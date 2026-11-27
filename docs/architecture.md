@@ -2246,6 +2246,16 @@ retain bits and negation flips the sign bit. Matrix products call strict
 multiply and add separately. Reduction uses the fixed strided/halving order
 specified in the language definition, with explicit absent-lane state.
 
+Certified fixed SIMD vectors with Float32 lanes use the same word storage and
+aggregate call ABI. Admission checks the raw SIMD payload, canonical shape,
+operand roles and full source and destination extents independently. Each
+arithmetic instruction writes an independent destination through one bounded
+lane loop, calling the same strict Float32 helpers; negation flips each lane's
+sign bit. Other lane types and remainder remain outside the device profile.
+This preserves the source operations' semantics without promising hardware
+SIMD registers. Ordinary UInt64 loops without generated-loop witnesses, including
+the current `mem.filled` expansion, remain unsupported.
+
 Source device functions are `func.func` with ordinary `cf` control flow and
 memref locals, staged with SPIR-V helpers, globals and wrappers in a private
 `gpu.module`. Map, reduction and matrix wrappers keep the runtime entry

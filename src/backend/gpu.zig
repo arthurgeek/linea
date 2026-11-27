@@ -96,9 +96,14 @@ fn writeDeviceName(w: *std.Io.Writer, id: FunctionId, projection: ?Projection) !
     try w.print("@linea_dev{d}", .{id.index()});
 }
 
-fn writeHelperCall(w: *std.Io.Writer, usage: ?*DeviceUsage, helper: Helper, result: u32, left: u32, right: u32) !void {
+fn writeNamedHelperCall(w: *std.Io.Writer, usage: ?*DeviceUsage, helper: Helper, result: []const u8, left: []const u8, right: []const u8) !void {
     if (usage) |used| used.helpers.insert(helper);
-    try w.print("      %v{d} = spirv.FunctionCall @linea_f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{ result, @tagName(helper), left, right, helper.result() });
+    try w.print("      %{s} = spirv.FunctionCall @linea_f32_{s}(%{s}, %{s}) : (i32, i32) -> {s}\n", .{ result, @tagName(helper), left, right, helper.result() });
+}
+
+fn writeHelperCall(w: *std.Io.Writer, usage: ?*DeviceUsage, helper: Helper, result: u32, left: u32, right: u32) !void {
+    var names: [3][32]u8 = undefined;
+    try writeNamedHelperCall(w, usage, helper, try std.fmt.bufPrint(&names[0], "v{d}", .{result}), try std.fmt.bufPrint(&names[1], "v{d}", .{left}), try std.fmt.bufPrint(&names[2], "v{d}", .{right}));
 }
 
 fn writeHelperImports(w: *std.Io.Writer, helpers: std.EnumSet(Helper)) !void {
@@ -211,6 +216,8 @@ fn numericWords(module: *const Module, ty: TypeId) ?u32 {
     if (ty == .f32) return 1;
     if (module.types.matrixInfo(ty)) |matrix| {
         if (matrix.element != .f32) return null;
+    } else if (module.types.simdInfo(ty)) |vector| {
+        if (vector.element != .f32) return null;
     } else {
         var element = ty;
         while (module.types.get(element) == .array) element = module.types.get(element).array.element;
@@ -291,6 +298,41 @@ fn abiOperand(module: *const Module, f: *const Mir, addresses: []const ?Address,
     if (f.typeOf(inst) != ty or !aggregate(module, ty)) return false;
     const source = addresses[inst.index()] orelse return false;
     return source.canCopy(.{ .buffer = destination }, module, f, ty);
+}
+
+/// A SIMD instruction is a checked memory operation, not a vector-valued
+/// scalar instruction. Reprove its closed Float32 profile before reading it.
+fn simdOperationFits(module: *const Module, f: *const Mir, addresses: []const ?Address, id: InstId) bool {
+    if (f.resultRoleOf(id) != .none or !f.simdDataInRange(id)) return false;
+    const ty = f.typeOf(id);
+    if (ty.index() >= module.types.pool.len) return false;
+    const shape = module.types.simdInfo(ty) orelse return false;
+    if (shape.element != .f32) return false;
+    const op = f.simdOf(id);
+    if (op.element != .f32 or op.lanes != shape.lanes or (op.lhs_scalar and op.rhs_scalar)) return false;
+    switch (op.operation) {
+        .add, .sub, .mul, .div => if (op.rhs == .none) return false,
+        .neg => if (op.rhs != .none or op.lhs_scalar or op.rhs_scalar) return false,
+        .rem => return false,
+    }
+    if (op.destination.index() >= f.insts.len or op.lhs.index() >= f.insts.len) return false;
+    if (f.typeOf(op.destination) != ty or f.resultRoleOf(op.destination) != .managed_address or f.tagOf(op.destination) != .addr_of) return false;
+    const slot = f.localOf(op.destination);
+    if (slot.index() >= f.locals.len or slot.index() < f.param_count or f.slotRoleOf(slot) != .value or f.locals[slot.index()] != ty) return false;
+    const destination = addresses[op.destination.index()] orelse return false;
+    if (!destination.fits(module, f, ty)) return false;
+    for ([_]InstId{ op.lhs, op.rhs }, [_]bool{ op.lhs_scalar, op.rhs_scalar }) |operand, is_scalar| {
+        if (operand == .none) continue;
+        if (operand.index() >= f.insts.len) return false;
+        if (is_scalar) {
+            if (!valueOfType(f, operand, .f32)) return false;
+        } else {
+            if (f.typeOf(operand) != ty or f.resultRoleOf(operand) != .managed_address) return false;
+            const source = addresses[operand.index()] orelse return false;
+            if (!source.fits(module, f, ty) or std.meta.eql(source.buffer, destination.buffer)) return false;
+        }
+    }
+    return true;
 }
 
 fn gpuType(ty: TypeId) []const u8 {
@@ -391,6 +433,7 @@ const Plan = struct {
                     } else if (!valueOfType(f, inst, f.locals[f.localOf(inst).index()]) or
                         (!scalar(ty) and indices.at(inst, inst) == null)) return null;
                 },
+                .simd_arithmetic => if (!simdOperationFits(self.module, f, addresses, inst)) return null,
                 .neg => if (f.typeOf(inst) != .f32 or !valueOfType(f, f.unaryOf(inst), .f32)) return null,
                 .add, .sub, .mul, .div, .rem => {
                     const ty = f.typeOf(inst);
@@ -610,6 +653,55 @@ fn writeCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, body: Body
     try writeBufferCopy(w, module, f, prefix, body.addresses[pair.rhs.index()].?.buffer, pair.rhs, body.addresses[pair.lhs.index()].?.buffer, pair.lhs, numericWords(module, f.typeOf(inst)).?);
 }
 
+/// Scalar IEEE bit helpers are applied in a bounded lane loop. The public
+/// value remains an exact dense word buffer; no GPU register-SIMD is promised.
+fn writeSimd(w: *std.Io.Writer, module: *const Module, f: *const Mir, body: Body, inst: InstId, usage: ?*DeviceUsage) !void {
+    const n = inst.index();
+    const op = f.simdOf(inst);
+    const destination = body.addresses[op.destination.index()].?.buffer;
+    try w.print("      %simd{d}_destination_base = arith.index_castui %a{d} : i32 to index\n", .{ n, op.destination.index() });
+    for ([_]InstId{ op.lhs, op.rhs }, [_]bool{ op.lhs_scalar, op.rhs_scalar }, [_][]const u8{ "left", "right" }) |operand, is_scalar, side| {
+        if (operand == .none or is_scalar) continue;
+        try w.print("      %simd{d}_{s}_base = arith.index_castui %a{d} : i32 to index\n", .{ n, side, operand.index() });
+    }
+    if (op.operation == .neg) try w.print("      %simd{d}_sign = arith.constant -2147483648 : i32\n", .{n});
+    try w.print("      %simd{d}_count = arith.constant {d} : index\n      scf.for %simd{d}_lane = %slot_index to %simd{d}_count step %index_one {{\n", .{ n, op.lanes, n, n });
+    var names: [3][64]u8 = undefined;
+    var operands: [2][]const u8 = undefined;
+    for ([_]InstId{ op.lhs, op.rhs }, [_]bool{ op.lhs_scalar, op.rhs_scalar }, [_][]const u8{ "left", "right" }, 0..) |operand, is_scalar, side, i| {
+        if (operand == .none) continue;
+        if (is_scalar) {
+            operands[i] = try std.fmt.bufPrint(&names[i], "v{d}", .{operand.index()});
+            continue;
+        }
+        operands[i] = try std.fmt.bufPrint(&names[i], "simd{d}_{s}", .{ n, side });
+        const source = body.addresses[operand.index()].?.buffer;
+        try w.print("        %simd{d}_{s}_index = arith.addi %simd{d}_{s}_base, %simd{d}_lane : index\n        %{s} = memref.load ", .{ n, side, n, side, n, operands[i] });
+        try source.write(w);
+        try w.print("[%simd{d}_{s}_index] : ", .{ n, side });
+        try writeBufferType(w, module, source.ty(f));
+        try w.writeByte('\n');
+    }
+    const result = try std.fmt.bufPrint(&names[2], "simd{d}_value", .{n});
+    if (op.operation == .neg) {
+        try w.print("        %{s} = arith.xori %{s}, %simd{d}_sign : i32\n", .{ result, operands[0], n });
+    } else {
+        const helper: Helper = switch (op.operation) {
+            .add => .add,
+            .sub => .sub,
+            .mul => .mul,
+            .div => .div,
+            else => unreachable,
+        };
+        try writeNamedHelperCall(w, usage, helper, result, operands[0], operands[1]);
+    }
+    try w.print("        %simd{d}_destination_index = arith.addi %simd{d}_destination_base, %simd{d}_lane : index\n        memref.store %{s}, ", .{ n, n, n, result });
+    try destination.write(w);
+    try w.print("[%simd{d}_destination_index] : ", .{n});
+    try writeBufferType(w, module, destination.ty(f));
+    try w.writeAll("\n      }\n");
+}
+
 fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: ?*DeviceUsage) !void {
     const f = module.functionOf(id);
     try w.writeAll("    func.func ");
@@ -725,6 +817,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     try w.writeByte('\n');
                 },
                 .copy_value, .move_value => try writeCopy(w, module, f, body, inst),
+                .simd_arithmetic => try writeSimd(w, module, f, body, inst, usage),
                 .check => {
                     const value = f.checkOf(inst).value;
                     try w.print("      %v{d} = arith.ori %v{d}, %v{d} : {s}\n", .{ n, value.index(), value.index(), gpuType(f.typeOf(inst)) });
@@ -970,4 +1063,223 @@ test "device proof checks scalar uses, parameter conventions and complete copy e
         }
     }
     try std.testing.expect(!unexpected);
+}
+
+// The device profile is an independent proof, including when a corrupted MIR
+// module is supplied directly. Build its canonical lane type without a frontend.
+test "GPU SIMD proof closes payload roles shapes and complete memory extents" {
+    const types = @import("../sema/types.zig");
+    const node = @import("../syntax/node.zig");
+    const span = @import("../support/span.zig").Span.empty;
+    const Case = enum {
+        add,
+        sub,
+        mul,
+        div,
+        neg,
+        add_left,
+        sub_left,
+        mul_left,
+        div_left,
+        add_right,
+        sub_right,
+        mul_right,
+        div_right,
+        nine,
+        large,
+        integer,
+        double,
+        zero,
+        impostor,
+        bad_element,
+        bad_count,
+        bad_flags,
+        bad_operation,
+        missing_payload,
+        lhs_outside,
+        destination_outside,
+        missing_rhs,
+        neg_with_rhs,
+        both_scalars,
+        scalar_address,
+        vector_value,
+        result_value,
+        destination_value,
+        destination_parameter,
+        destination_alias,
+        short_destination,
+        short_source,
+        remainder,
+    };
+    var unexpected = false;
+    var small_size: usize = 0;
+    var large_size: usize = 0;
+    for (std.enums.values(Case)) |case| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var pool = try types.Typing.Builder.init(gpa);
+        defer pool.deinit();
+        const decl = node.DeclId.at(3);
+        const parameter = try pool.intern(.{ .parameter = .{ .name = "T", .owner = decl.index(), .index = 0 } });
+        const length = try pool.intern(.{ .parameter = .{ .name = "lanes", .owner = decl.index(), .index = 1, .length = true } });
+        const storage = try pool.arrayOfLength(parameter, length);
+        const template = try pool.addStruct("Vector", .copyable, &.{.{ .name = "data", .ty = storage }});
+        try pool.noteTemplate(decl, 0, template);
+        pool.simd_decl = if (case == .impostor) .none else decl;
+        const lanes: u32 = switch (case) {
+            .nine => 9,
+            .large => 4097,
+            .zero => 0,
+            else => 3,
+        };
+        const element: TypeId = switch (case) {
+            .integer => .i32,
+            .double => .f64,
+            else => .f32,
+        };
+        const vector = try pool.instantiate(template, decl, &.{ element, try pool.lengthOf(lanes) });
+        const signature = try pool.internCallable(&.{
+            .{ .spelling = "values", .ty = vector, .convention = .read, .default = .absent },
+            .{ .spelling = "scalar", .ty = .f32, .convention = .read, .default = .absent },
+        }, vector, &.{}, .read);
+        try pool.setExprCount(0);
+        const typing = try pool.finish(.empty);
+        const layouts = try gpa.alloc(types.Layout, typing.pool.len);
+        for (layouts, 0..) |*layout, i| layout.* = typing.layoutOf(TypeId.at(@intCast(i)));
+        var b = Mir.Builder.init(gpa);
+        defer b.deinit();
+        b.signature = signature;
+        b.return_type = vector;
+        b.param_count = 2;
+        const block = try b.addBlock();
+        const parameter_slot = try b.addLocal(vector, .managed_address);
+        const scalar_slot = try b.addLocal(.f32, .value);
+        const output_slot = try b.addLocal(if (case == .short_destination) .f32 else vector, .value);
+        const input = try b.addInst(block, .{ .tag = .load, .result_role = .managed_address, .ty = vector, .span = span, .data = .{ .local = parameter_slot } });
+        const scalar_value = try b.addInst(block, .{ .tag = .load, .ty = .f32, .span = span, .data = .{ .local = scalar_slot } });
+        const destination = try b.addInst(block, .{ .tag = .addr_of, .result_role = .managed_address, .ty = vector, .span = span, .data = .{ .local = output_slot } });
+        var operation: mir_mod.Inst.Simd = .{ .operation = .add, .destination = destination, .lhs = input, .rhs = input, .element = element, .lanes = lanes };
+        operation.operation = switch (case) {
+            .sub, .sub_left, .sub_right => .sub,
+            .mul, .mul_left, .mul_right => .mul,
+            .div, .div_left, .div_right => .div,
+            .neg, .neg_with_rhs => .neg,
+            .remainder => .rem,
+            else => .add,
+        };
+        if (case == .neg) operation.rhs = .none;
+        switch (case) {
+            .add_left, .sub_left, .mul_left, .div_left => {
+                operation.lhs = scalar_value;
+                operation.lhs_scalar = true;
+            },
+            .add_right, .sub_right, .mul_right, .div_right => {
+                operation.rhs = scalar_value;
+                operation.rhs_scalar = true;
+            },
+            .bad_element => operation.element = .f64,
+            .bad_count => operation.lanes += 1,
+            .missing_rhs => operation.rhs = .none,
+            .both_scalars => {
+                operation.lhs = scalar_value;
+                operation.rhs = scalar_value;
+                operation.lhs_scalar = true;
+                operation.rhs_scalar = true;
+            },
+            .scalar_address => {
+                operation.lhs = try b.addInst(block, .{ .tag = .addr_of, .result_role = .managed_address, .ty = .f32, .span = span, .data = .{ .local = scalar_slot } });
+                operation.lhs_scalar = true;
+            },
+            .destination_parameter => operation.destination = input,
+            .destination_alias => operation.lhs = destination,
+            .short_source => {
+                const offset = try b.addInst(block, .{ .tag = .constant, .ty = .u64, .span = span, .data = .{ .constant = 4 } });
+                operation.lhs = try b.addInst(block, .{ .tag = .field_addr, .result_role = .managed_address, .ty = vector, .span = span, .data = .{ .field = .{ .base = input, .offset = offset } } });
+            },
+            else => {},
+        }
+        const arithmetic = try b.addSimd(block, vector, span, operation);
+        _ = try b.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = span, .data = .{ .unary = destination } });
+        const functions = try gpa.dupe(Mir, &.{try b.finish(block, .from(0))});
+        const f = &functions[0];
+        const at = f.insts.items(.data)[arithmetic.index()].simd.index();
+        switch (case) {
+            .bad_flags => @constCast(f.extra)[at + 6] = @enumFromInt(4),
+            .bad_operation => @constCast(f.extra)[at + 5] = @enumFromInt(99),
+            .missing_payload => f.insts.items(.data)[arithmetic.index()].simd = .at(@intCast(f.extra.len)),
+            .lhs_outside => @constCast(f.extra)[at + 1] = .at(@intCast(f.insts.len + 1)),
+            .destination_outside => @constCast(f.extra)[at] = .at(@intCast(f.insts.len + 1)),
+            .vector_value => f.insts.items(.result_role)[input.index()] = .value,
+            .result_value => f.insts.items(.result_role)[arithmetic.index()] = .value,
+            .destination_value => f.insts.items(.result_role)[destination.index()] = .value,
+            else => {},
+        }
+        const module: Module = .{
+            .functions = functions,
+            .external = &.{false},
+            .bytes = &.{},
+            .names = try gpa.dupe([]const u8, &.{"simd_test"}),
+            .origins = &.{},
+            .types = typing,
+            .layouts = layouts,
+            .representations = try mir_mod.deriveRepresentations(gpa, &typing, layouts),
+            .entry = .none,
+        };
+        var plan: Plan = .{ .gpa = gpa, .module = &module };
+        defer plan.deinit();
+        const admitted = try plan.admits(.at(0));
+        const expected = switch (case) {
+            .add, .sub, .mul, .div, .neg, .add_left, .sub_left, .mul_left, .div_left, .add_right, .sub_right, .mul_right, .div_right, .nine, .large => true,
+            else => false,
+        };
+        if (expected) {
+            var sink: Sink = .init(gpa);
+            const valid = try verify(gpa, &module, &sink);
+            if (!valid) for (sink.list.items) |diagnostic| std.debug.print("valid SIMD fixture: {s}\n", .{diagnostic.message});
+            try std.testing.expect(valid);
+        }
+        if (admitted != expected) {
+            std.debug.print("unexpected GPU SIMD admission for {s}: {}\n", .{ @tagName(case), admitted });
+            unexpected = true;
+        }
+        if (admitted) {
+            var output: std.Io.Writer.Allocating = .init(gpa);
+            defer output.deinit();
+            var usage: DeviceUsage = .{};
+            defer usage.deinit(gpa);
+            try writeFunction(gpa, &output.writer, &module, .at(0), plan.functions.get(.at(0)).?, null, &usage);
+            var imports: std.Io.Writer.Allocating = .init(gpa);
+            defer imports.deinit();
+            try writeHelperImports(&imports.writer, usage.helpers);
+            try std.testing.expect(std.mem.indexOf(u8, output.written(), "scf.for") != null);
+            try std.testing.expect(std.mem.indexOf(u8, output.written(), "vector<") == null);
+            try std.testing.expect(std.mem.indexOf(u8, output.written(), "arith.addf") == null);
+            if (operation.operation == .neg) {
+                try std.testing.expectEqual(@as(usize, 0), usage.helpers.count());
+                try std.testing.expectEqual(@as(usize, 0), imports.written().len);
+                try std.testing.expect(std.mem.indexOf(u8, output.written(), "arith.xori") != null);
+            } else {
+                const helper: Helper = switch (operation.operation) {
+                    .add => .add,
+                    .sub => .sub,
+                    .mul => .mul,
+                    .div => .div,
+                    else => unreachable,
+                };
+                try std.testing.expect(usage.helpers.contains(helper));
+                try std.testing.expectEqual(@as(usize, 1), usage.helpers.count());
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, imports.written(), "spirv.func @linea_f32_"));
+                const left = if (operation.lhs_scalar) try std.fmt.allocPrint(gpa, "v{d}", .{operation.lhs.index()}) else try std.fmt.allocPrint(gpa, "simd{d}_left", .{arithmetic.index()});
+                const right = if (operation.rhs_scalar) try std.fmt.allocPrint(gpa, "v{d}", .{operation.rhs.index()}) else try std.fmt.allocPrint(gpa, "simd{d}_right", .{arithmetic.index()});
+                const call = try std.fmt.allocPrint(gpa, "spirv.FunctionCall @linea_f32_{s}(%{s}, %{s})", .{ @tagName(helper), left, right });
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), call));
+            }
+            if (case == .nine) small_size = output.written().len;
+            if (case == .large) large_size = output.written().len;
+        }
+    }
+    try std.testing.expect(!unexpected);
+    // Growing the public width changes constants/types, never N instructions.
+    try std.testing.expect(small_size > 0 and large_size < small_size + 1024);
 }

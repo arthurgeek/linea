@@ -1,9 +1,9 @@
-The library tests itself. Only the seven named GPU outcomes vary with hardware;
+The library tests itself. Only the named GPU outcomes vary with hardware;
 GPU marks a separately validated pass or skip. The summary counts non-GPU passes;
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2005 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2009 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark calibration bounds the work on a clock that never advances
   ok    bench.benchmark callback failure during calibration stops before any further invocation
   ok    bench.benchmark callbacks accept functions, closures and return the first error
@@ -380,6 +380,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    fs.skipping a directory's children leaves them out
   ok    fs.temporary names have a fixed ascii extent and a single terminator
   ok    fs.writing a file reports the bytes written
+  ok    gpu.SIMD CPU ordinary bodies and independent scalar component oracles agree
+  GPU   gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits
   GPU   gpu.an arena handle copies rows directly without changing their bits
   GPU   gpu.an arena opens without committing bytes and rejects a zero budget reservation
   GPU   gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies
@@ -1684,6 +1686,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    session.the dual of a protocol is what its peer does
   ok    session.the dual of the dual is the protocol
   ok    session.values sent in a row arrive in the order they were sent
+  ok    simd.vector construction copies lanes and indexing names independent storage
+  ok    simd.vector construction preserves scalar lane types and floating bits
   ok    task.a cancelled slot runs nothing and gives the body back
   ok    task.a client reaches the state its owner holds
   ok    task.a copied key names the same registration
@@ -2010,4 +2014,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 1998 passed, 0 failed
+  non-GPU: 2001 passed, 0 failed

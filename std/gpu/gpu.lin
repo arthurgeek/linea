@@ -1,4 +1,5 @@
 import std.mem
+import std.simd
 import std.tensor
 import std.testing
 
@@ -358,4 +359,241 @@ fn _half(value: Float32) -> Float32 {
 
 fn _host_only(value: Float32) -> Float32 {
     Float32(Float64(value) * 0.5)
+}
+
+// These are ordinary numerical functions, callable on the CPU as well as GPU.
+// Every SIMD operation retains the corresponding scalar rounding step.
+fn _simd_gpu_work[let lanes: UInt64](a: simd.Vector[Float32, lanes], b: simd.Vector[Float32, lanes]) -> simd.Vector[Float32, lanes] {
+    let sum = a + b
+    let difference = a - b
+    let product = sum * difference
+    let quotient = product / b
+    let add_left = Float32(0.5) + quotient
+    let add_right = add_left + Float32(0.25)
+    let sub_left = Float32(0.5) - add_right
+    let sub_right = sub_left - Float32(0.25)
+    let mul_left = Float32(0.75) * sub_right
+    let mul_right = mul_left * Float32(0.5)
+    let div_left = Float32(2.0) / mul_right
+    let div_right = div_left / Float32(0.75)
+    return -div_right
+}
+
+fn _simd_gpu_three(value: Float32) -> Float32 {
+    let result = _simd_gpu_work(simd.vector([value, value * 2.0, value * 3.0]), simd.vector([Float32(2.0), 2.0, 2.0]))
+    if value < 1.0 {
+        result[0]
+    } else if value < 2.0 {
+        result[1]
+    } else {
+        result[2]
+    }
+}
+
+fn _simd_gpu_four(value: Float32) -> Float32 {
+    let result = _simd_gpu_work(simd.vector([value, value * 2.0, value * 3.0, value * 4.0]), simd.vector([Float32(2.0), 2.0, 2.0, 2.0]))
+    if value < 1.0 {
+        result[0]
+    } else if value < 2.0 {
+        result[1]
+    } else if value < 3.0 {
+        result[2]
+    } else {
+        result[3]
+    }
+}
+
+fn _simd_gpu_nine(value: Float32) -> Float32 {
+    let result = _simd_gpu_work(simd.vector([value, value * 2.0, value * 3.0, value * 4.0, value * 5.0, value * 6.0, value * 7.0, value * 8.0, value * 9.0]), simd.vector([Float32(2.0), 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]))
+    if value < 1.0 {
+        result[0]
+    } else if value < 2.0 {
+        result[1]
+    } else if value < 3.0 {
+        result[2]
+    } else if value < 4.0 {
+        result[3]
+    } else if value < 5.0 {
+        result[4]
+    } else if value < 6.0 {
+        result[5]
+    } else if value < 7.0 {
+        result[6]
+    } else if value < 8.0 {
+        result[7]
+    } else {
+        result[8]
+    }
+}
+
+fn _simd_gpu_half(value: Float32) -> Float32 {
+    let input = simd.vector([value, value, value, value, value, value, value, value, value])
+    let result = input * Float32(0.5)
+    result[8]
+}
+
+fn _simd_gpu_round(value: Float32) -> Float32 {
+    let input = simd.vector([value, value, value])
+    let almost_one: Float32 = 0.999999940395355224609375
+    let result = input * almost_one + Float32(-1.0)
+    result[2]
+}
+
+fn _simd_gpu_neg(value: Float32) -> Float32 {
+    let input = simd.vector([value, value, value, value, value, value, value, value, value])
+    let result = -input
+    result[8]
+}
+
+fn _simd_gpu_int(value: Float32) -> Float32 {
+    let input = simd.vector([Int32(1), 2, 3])
+    let result = input + input
+    if result[0] == 2 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn _simd_gpu_double(value: Float32) -> Float32 {
+    let input = simd.vector([Float64(1.0), 2.0, 3.0])
+    let result = input + input
+    if result[0] == 2.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+// The ordinary array_filled loop currently has no admitted device witness.
+// Keep that separate profile limitation explicit rather than weakening proof.
+fn _simd_gpu_filled(value: Float32) -> Float32 {
+    let lanes = simd.vector(mem.filled[Float32, 3](value))
+    let doubled = lanes + lanes
+    doubled[0]
+}
+
+fn _simd_scalar_work(a: Float32) -> Float32 {
+    let sum = a + 2.0
+    let difference = a - 2.0
+    let product = sum * difference
+    let quotient = product / 2.0
+    let add_left = Float32(0.5) + quotient
+    let add_right = add_left + 0.25
+    let sub_left = Float32(0.5) - add_right
+    let sub_right = sub_left - 0.25
+    let mul_left = Float32(0.75) * sub_right
+    let mul_right = mul_left * 0.5
+    let div_left = Float32(2.0) / mul_right
+    let div_right = div_left / 0.75
+    return -div_right
+}
+
+fn _simd_gpu_samples() -> [Float32; 20] {
+    [Float32(0.0), 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, -0.0, Float32.from_bits(1), Float32.from_bits(2), Float32.from_bits(2147483649), Float32.from_bits(2143289345), Float32.from_bits(2139095041), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(1065353217), 1.25, -3.5]
+}
+
+// Each selector input 0..N-1 observes a different component, never a checksum.
+// Other values exercise IEEE edge cases at the first or last selected component.
+fn _simd_expected(value: Float32, lanes: UInt64, mode: UInt8) -> UInt32 {
+    if mode == 1 {
+        return (value * Float32(0.5)).to_bits()
+    }
+    if mode == 2 {
+        let almost_one: Float32 = 0.999999940395355224609375
+        return (value * almost_one + Float32(-1.0)).to_bits()
+    }
+    if mode == 3 {
+        let bits = value.to_bits()
+        return if bits < 2147483648 {
+            bits + 2147483648
+        } else {
+            bits - 2147483648
+        }
+    }
+    var component = UInt64(0)
+    while component + 1 < lanes && !(value < Float32(component + 1)) {
+        component += 1
+    }
+    _simd_scalar_work(value * Float32(component + 1)).to_bits()
+}
+
+fn _simd_check_gpu(device: Device, body: fn(value: Float32) -> Float32, lanes: UInt64, mode: UInt8) -> Result[(), testing.Failure] where carries() {
+    let values = _simd_gpu_samples()
+    var expected: [UInt32; 20] = mem.filled(UInt32(0))
+    for index in UInt64(0)..20 {
+        expected[index] = _simd_expected(values[index], lanes, mode)
+    }
+    defer let input = device.upload(values.as_slice(), [UInt64(20)]).unwrap()
+    defer let output = match input.map(body) {
+        Ok(value) => value,
+        Err(error) => {
+            let failed: Option[GpuError] = .Some(error)
+            return testing.assert_eq(failed, .None, "SIMD GPU map failed")
+        },
+    }
+    defer let actual = download(output).unwrap()
+    testing.assert_eq(actual.length(), UInt64(20), "SIMD GPU result length changed")?
+    for index in UInt64(0)..20 {
+        testing.assert_eq(actual[index].to_bits(), expected[index], "SIMD GPU component raw bits changed")?
+    }
+    .Ok(())
+}
+
+test "SIMD CPU ordinary bodies and independent scalar component oracles agree" {
+    testing.assert_eq(_simd_gpu_filled(7.0).to_bits(), Float32(14.0).to_bits(), "filled remains an ordinary CPU operation")?
+    let samples = _simd_gpu_samples()
+    for index in UInt64(0)..20 {
+        let value = samples[index]
+        testing.assert_eq(_simd_gpu_three(value).to_bits(), _simd_expected(value, 3, 0), "CPU three-lane component changed")?
+        testing.assert_eq(_simd_gpu_four(value).to_bits(), _simd_expected(value, 4, 0), "CPU four-lane component changed")?
+        testing.assert_eq(_simd_gpu_nine(value).to_bits(), _simd_expected(value, 9, 0), "CPU nine-lane component changed")?
+        testing.assert_eq(_simd_gpu_half(value).to_bits(), _simd_expected(value, 9, 1), "CPU subnormal tail changed")?
+        testing.assert_eq(_simd_gpu_round(value).to_bits(), _simd_expected(value, 3, 2), "CPU separate rounding changed")?
+        testing.assert_eq(_simd_gpu_neg(value).to_bits(), _simd_expected(value, 9, 3), "CPU negation payload changed")?
+    }
+    testing.assert_eq(_simd_gpu_round(Float32.from_bits(1065353217)).to_bits(), UInt32(0), "multiply/add was contracted")?
+    testing.assert_eq(_simd_gpu_half(Float32.from_bits(2)).to_bits(), UInt32(1), "SIMD subnormal was flushed")?
+    testing.assert_eq(_simd_gpu_int(7.0), Float32(7.0), "integer SIMD body stopped being CPU-callable")?
+    testing.assert_eq(_simd_gpu_double(7.0), Float32(7.0), "Float64 SIMD body stopped being CPU-callable")?
+}
+
+test "SIMD GPU Float32 operations and helper calls preserve raw component bits" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(error) => {
+            testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    _simd_check_gpu(device, _simd_gpu_three, 3, 0)?
+    _simd_check_gpu(device, _simd_gpu_four, 4, 0)?
+    _simd_check_gpu(device, _simd_gpu_nine, 9, 0)?
+    _simd_check_gpu(device, _simd_gpu_half, 9, 1)?
+    _simd_check_gpu(device, _simd_gpu_round, 3, 2)?
+    _simd_check_gpu(device, _simd_gpu_neg, 9, 3)?
+    let values = [Float32(7.0)]
+    defer let input = device.upload(values.as_slice(), [UInt64(1)]).unwrap()
+    let int_refused = match input.map(_simd_gpu_int) {
+        Err(error) => error == .UnsupportedFunction,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+    let double_refused = match input.map(_simd_gpu_double) {
+        Err(error) => error == .UnsupportedFunction,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+    let filled_refused = match input.map(_simd_gpu_filled) {
+        Err(error) => error == .UnsupportedFunction,
+        Ok(value) => {
+            value.release()
+            false
+        },
+    }
+    testing.assert(int_refused && double_refused && filled_refused, "unsupported SIMD body did not fail closed")?
 }
