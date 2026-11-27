@@ -1,0 +1,141 @@
+import std.bench
+import std.mem
+import std.tensor
+import std.testing
+
+// Allocation-inclusive public CPU tensor matmul baselines. The input tensors
+// persist across iterations. Output allocation, increasing-k multiplication and
+// addition, one opaque result observation, and output release are all timed.
+// A candidate may vectorize columns, but must not change any cell's k order.
+@derive(Display, Release, From[tensor.CpuError], From[bench.SampleError[tensor.CpuError]])
+enum MatmulError {
+    Cpu(tensor.CpuError),
+    Sample(bench.SampleError[tensor.CpuError]),
+}
+
+// An independent scalar reference: one explicitly rounded product followed by
+// one explicitly rounded addition, with k increasing for every output cell.
+// Neither tensor.matmul nor a library reduction participates in this oracle.
+fn reference_cell(left: mem.Slice[Float32], right: mem.Slice[Float32], inner: UInt64, columns: UInt64, row: UInt64, column: UInt64) -> Float32 {
+    var answer = Float32(0.0)
+    var k = UInt64(0)
+    while k < inner {
+        let product = left[row * inner + k] * right[k * columns + column]
+        answer = answer + product
+        k += 1
+    }
+    answer
+}
+
+fn check_values(left: mem.Slice[Float32], right: mem.Slice[Float32], output: mem.Slice[Float32], rows: UInt64, inner: UInt64, columns: UInt64) -> Result[(), testing.Failure] where carries() {
+    testing.assert_eq(left.length(), rows * inner, "left fixture extent changed")?
+    testing.assert_eq(right.length(), inner * columns, "right fixture extent changed")?
+    testing.assert_eq(output.length(), rows * columns, "matmul output extent changed")?
+    for row in UInt64(0)..rows {
+        for column in UInt64(0)..columns {
+            let expected = reference_cell(left, right, inner, columns, row, column)
+            testing.assert_eq(output[row * columns + column].to_bits(), expected.to_bits(), "matmul cell disagrees with increasing-k scalar reference")?
+        }
+    }
+    .Ok(())
+}
+
+fn verify_product(left: tensor.Matrix[Float32, tensor.Cpu], right: tensor.Matrix[Float32, tensor.Cpu], original_left: mem.Slice[Float32], original_right: mem.Slice[Float32], rows: UInt64, inner: UInt64, columns: UInt64) -> Result[(), testing.Failure] where carries() {
+    testing.assert_eq(left.dimensions(), [rows, inner], "left tensor shape changed")?
+    testing.assert_eq(right.dimensions(), [inner, columns], "right tensor shape changed")?
+    defer let output = left.matmul(right).unwrap()
+    testing.assert_eq(output.dimensions(), [rows, columns], "product shape changed")?
+    check_values(original_left, original_right, output.values(), rows, inner, columns)?
+    for index in UInt64(0)..original_left.length() {
+        testing.assert_eq(left.values()[index].to_bits(), original_left[index].to_bits(), "matmul changed a left input")?
+    }
+    for index in UInt64(0)..original_right.length() {
+        testing.assert_eq(right.values()[index].to_bits(), original_right[index].to_bits(), "matmul changed a right input")?
+    }
+    .Ok(())
+}
+
+fn check_known[let left_count: UInt64, let right_count: UInt64, let output_count: UInt64](left_values: [Float32; left_count], right_values: [Float32; right_count], expected: [Float32; output_count], rows: UInt64, inner: UInt64, columns: UInt64) -> Result[(), testing.Failure] where carries() {
+    let a = bench.black_box(copy(left_values))
+    let b = bench.black_box(copy(right_values))
+    check_values(a.as_slice(), b.as_slice(), expected.as_slice(), rows, inner, columns)?
+    defer let left = bench.black_box(tensor.from_slice(a.as_slice(), [rows, inner]).unwrap())
+    defer let right = bench.black_box(tensor.from_slice(b.as_slice(), [inner, columns]).unwrap())
+    verify_product(left, right, a.as_slice(), b.as_slice(), rows, inner, columns)
+}
+
+fn left_fixture(rows: UInt64, inner: UInt64) -> mem.Vec[Float32] {
+    mem.Vec.from_fn(count: rows * inner, initializer: |index| Float32((index * 17 + 3) % 29) / 17.0 - 0.75).unwrap()
+}
+
+fn right_fixture(inner: UInt64, columns: UInt64) -> mem.Vec[Float32] {
+    mem.Vec.from_fn(count: inner * columns, initializer: |index| Float32((index * 11 + 5) % 31) / 31.0 - 0.5).unwrap()
+}
+
+fn check_generated(rows: UInt64, inner: UInt64, columns: UInt64) -> Result[(), testing.Failure] where carries() {
+    defer let a = bench.black_box(left_fixture(rows, inner))
+    defer let b = bench.black_box(right_fixture(inner, columns))
+    defer let left = bench.black_box(tensor.from_slice(a.as_slice(), [rows, inner]).unwrap())
+    defer let right = bench.black_box(tensor.from_slice(b.as_slice(), [inner, columns]).unwrap())
+    verify_product(left, right, a.as_slice(), b.as_slice(), rows, inner, columns)
+}
+
+fn measure(rows: UInt64, inner: UInt64, columns: UInt64) -> Result[bench.Measurement, MatmulError] {
+    defer let a = bench.black_box(left_fixture(rows, inner))
+    defer let b = bench.black_box(right_fixture(inner, columns))
+    defer let left = bench.black_box(tensor.from_slice(a.as_slice(), [rows, inner])?)
+    defer let right = bench.black_box(tensor.from_slice(b.as_slice(), [inner, columns])?)
+    // Check the same opaque input tensors used by every timed invocation.
+    verify_product(left, right, a.as_slice(), b.as_slice(), rows, inner, columns).unwrap()
+    .Ok(
+        bench.try_iter(
+            [left, right] |iteration| -> Result[UInt32, tensor.CpuError] {
+                defer let product = bench.black_box(left.matmul(right)?)
+                .Ok(product.values()[iteration % product.values().length()].to_bits())
+            },
+        )?,
+    )
+}
+
+bench "tensor CPU matmul alloc compute release 3x7 by 7x9" -> Result[bench.Measurement, MatmulError] {
+    measure(3, 7, 9)
+}
+
+bench "tensor CPU matmul alloc compute release 8x17 by 17x3" -> Result[bench.Measurement, MatmulError] {
+    measure(8, 17, 3)
+}
+
+bench "tensor CPU matmul alloc compute release 32x63 by 63x65" -> Result[bench.Measurement, MatmulError] {
+    measure(32, 63, 65)
+}
+
+bench "tensor CPU matmul alloc compute release 64x64 by 64x64" -> Result[bench.Measurement, MatmulError] {
+    measure(64, 64, 64)
+}
+
+test "tensor matmul rectangular fixture has independently known cells" {
+    check_known(
+        [Float32(1.0), 2.0, 3.0, -1.0, 0.5, 4.0],
+        [Float32(1.0), 2.0, 3.0, 4.0, 5.0, -1.0, 0.0, 1.0, 2.0, 3.0, 2.0, -2.0, 0.0, 1.0, -1.0],
+        [Float32(5.0), -4.0, 5.0, 11.0, 8.0, 6.5, -10.0, -2.5, 1.0, -7.5],
+        2,
+        3,
+        5,
+    )?
+}
+
+test "tensor matmul cancellation and multiplication rounding keep increasing k" {
+    check_known([Float32(16777216.0), 1.0, -16777216.0, 3.0], [Float32(1.0), 1.0, 1.0, 1.0], [Float32(3.0)], 1, 4, 1)?
+    check_known([Float32.from_bits(1065353217), -1.0], [Float32.from_bits(1065353215), 1.0], [Float32(0.0)], 1, 2, 1)?
+}
+
+test "tensor matmul fixtures cover tails empty dimensions and exact floating bits" {
+    check_generated(3, 7, 9)?
+    check_generated(8, 17, 3)?
+    check_generated(32, 63, 65)?
+    check_generated(64, 64, 64)?
+    check_generated(1, 0, 3)?
+    check_generated(0, 7, 5)?
+    check_known([Float32.from_bits(1)], [Float32(1.0)], [Float32.from_bits(1)], 1, 1, 1)?
+    check_known([Float32.from_bits(2143289345)], [Float32(1.0)], [Float32.from_bits(2143289344)], 1, 1, 1)?
+}
