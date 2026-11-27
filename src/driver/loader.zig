@@ -8040,3 +8040,33 @@ test "a nested library module's public traits are passed on by the module enclos
         }
     }
 }
+
+test "simd metadata is certified only for the loaded canonical vector declaration" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink: Sink = .init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.simd
+        \\struct Vector[T, let lanes: UInt64] { data: [T; lanes] }
+        \\fn main() -> UInt8 {
+        \\    let value = simd.vector([UInt16(1), 2, 3])
+        \\    let impostor = Vector[UInt16, 3] { data = [UInt16(7), 8, 9] }
+        \\    if value[1] == 2 && impostor.data[0] == 7 { 0 } else { 1 }
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(semantics.typing.simd_decl != .none);
+    var found = false;
+    for (semantics.typing.pool, 0..) |_, i| {
+        const ty: @import("../sema/types.zig").TypeId = @enumFromInt(@as(u32, @intCast(i)));
+        if (semantics.typing.simdInfo(ty)) |info| {
+            try testing.expectEqual(semantics.typing.simd_decl, semantics.typing.instanceOf(ty).?.decl);
+            if (info.element == .u16 and info.lanes == 3) found = true;
+        }
+    }
+    try testing.expect(found);
+}

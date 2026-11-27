@@ -754,6 +754,7 @@ fn typecheckInternal(
     // spells their instances as tuples.
     c.builder.tuple_decls = resolution.tuple_decls;
     c.builder.matrix_decl = intrinsics.structIn(program, ast, "num", "Matrix");
+    c.builder.simd_decl = intrinsics.structIn(program, ast, "simd", "Vector");
     c.builder.open_types = &c.open_types;
     defer gpa.free(c.constraint_subjects);
     defer gpa.free(c.expression_owners);

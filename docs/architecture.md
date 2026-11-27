@@ -74,6 +74,13 @@ No multi-component selection is represented as a contiguous place projection.
 Call exclusivity compares component sets against the same element identities
 used by indexing.
 
+The retained type pool also records the canonical `std.simd.Vector` declaration.
+Its SIMD query certifies the one-array generic representation, parameter ownership
+and supported concrete scalar/positive lane count. Generic and unsupported
+storage has no concrete SIMD certificate. The builder, frozen pool and retained
+continuations share that query; ordinary library construction and Index keep
+array layout and ownership independent of hardware representation.
+
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns
 element, dimensions and storage order. Typing and MIR lowering consume that

@@ -7183,6 +7183,7 @@ pub const Typing = struct {
     /// monomorphisation.
     tuple_decls: [node.max_tuple_arity - 1]DeclId = [_]DeclId{DeclId.none} ** (node.max_tuple_arity - 1),
     matrix_decl: DeclId = .none,
+    simd_decl: DeclId = .none,
     /// Trusted scalar math declarations with fully validated signatures.
     float_math: @import("intrinsics.zig").FloatMath = .{},
     expr_types: []const TypeId,
@@ -8372,6 +8373,43 @@ pub const Typing = struct {
     /// the number of instantiations times the number of questions asked of it.
     pub fn instanceOf(self: *const Typing, t: TypeId) ?Instance {
         return lookupInstance(self.instance_of, self.instances, t);
+    }
+
+    pub const SimdInfo = struct {
+        element: TypeId,
+        lanes: u32,
+    };
+
+    /// A concrete SIMD shape requires the canonical nominal declaration and
+    /// its generic lane storage, independent of any matching concrete fields.
+    pub fn simdInfo(self: *const Typing, t: TypeId) ?SimdInfo {
+        const instance = self.instanceOf(t) orelse return null;
+        if (self.simd_decl == .none or instance.decl != self.simd_decl) return null;
+        const args = self.argsOf(instance);
+        if (args.len != 2) return null;
+        const structure = switch (self.get(instance.template)) {
+            .struct_ => |value| value,
+            else => return null,
+        };
+        if (structure.field_count != 1) return null;
+        const storage = switch (self.get(self.fields.items(.ty)[structure.first_field])) {
+            .array => |value| value,
+            else => return null,
+        };
+        const element = self.get(storage.element);
+        const lanes = self.get(storage.length);
+        if (element != .parameter or lanes != .parameter) return null;
+        if (element.parameter.owner != instance.decl.index() or
+            lanes.parameter.owner != instance.decl.index() or
+            element.parameter.index != 0 or element.parameter.length or
+            lanes.parameter.index != 1 or !lanes.parameter.length) return null;
+        if (args[0].integerInfo() == null and !args[0].isFloat()) return null;
+        const count = switch (self.get(args[1])) {
+            .length => |value| value.value,
+            else => return null,
+        };
+        if (count == 0) return null;
+        return .{ .element = args[0], .lanes = count };
     }
 
     pub const MatrixInfo = struct {
@@ -9882,6 +9920,7 @@ pub const Typing = struct {
         /// as tuples.
         tuple_decls: [node.max_tuple_arity - 1]DeclId = [_]DeclId{DeclId.none} ** (node.max_tuple_arity - 1),
         matrix_decl: DeclId = .none,
+        simd_decl: DeclId = .none,
         observation_traits: []const bool = &.{},
         closure_args: std.ArrayList(TypeId) = .empty,
         interned_closures: Chain(.newest_first) = .empty,
@@ -10220,6 +10259,11 @@ pub const Typing = struct {
         /// where the type is not one.
         pub fn instanceOf(self: *const Builder, t: TypeId) ?Instance {
             return lookupInstance(self.instance_of.items, self.instances.items, t);
+        }
+
+        pub fn simdInfo(self: *const Builder, t: TypeId) ?Typing.SimdInfo {
+            const typing = self.view();
+            return typing.simdInfo(t);
         }
 
         pub fn matrixInfo(self: *const Builder, t: TypeId) ?Typing.MatrixInfo {
@@ -13414,6 +13458,7 @@ pub const Typing = struct {
                 .raw_accesses = .{ .storage = self.certified_storage, .buffer = self.certified_buffer, .slice = self.certified_slice, .address = self.certified_address, .carried = self.certified_carried, .protocol_dual = self.certified_protocol_dual, .protocol_step = self.certified_protocol_step, .closure_entry_type = self.certified_closure_entry, .closure = self.certified_closure, .endpoint = self.certified_endpoint, .foreign_bytes = self.certified_foreign_bytes, .c_text = self.certified_c_text, .c_text_list = self.certified_c_text_list },
                 .tuple_decls = self.tuple_decls,
                 .matrix_decl = self.matrix_decl,
+                .simd_decl = self.simd_decl,
                 .implementation_selections = self.implementation_selections,
                 .closure_release = self.closure_release,
                 .open_types = self.open_types,
@@ -15257,6 +15302,7 @@ pub const Typing = struct {
                 .closure_release = self.closure_release,
                 .tuple_decls = self.tuple_decls,
                 .matrix_decl = self.matrix_decl,
+                .simd_decl = self.simd_decl,
                 // Empty here and filled by the checker, which allocated it and
                 // owns it. This pass only ever borrowed it to read.
                 .decl_returns = .empty,
@@ -15370,6 +15416,7 @@ pub const Typing = struct {
             b.certified_endpoint = t.raw_accesses.endpoint;
             b.tuple_decls = t.tuple_decls;
             b.matrix_decl = t.matrix_decl;
+            b.simd_decl = t.simd_decl;
             b.implementations_settled = true;
             b.implementation_selections = try t.implementation_selections.clone(gpa);
             try b.pool.appendSlice(gpa, t.pool);
@@ -18301,4 +18348,88 @@ test "retained typing preserves certified matrix identity and generic representa
     defer reopened.deinit();
     try testing.expectEqual(decl, reopened.matrix_decl);
     try testing.expectEqual(info, reopened.matrixInfo(matrix).?);
+}
+
+test "simd certification preserves nominal identity and concrete scalar lanes through retention" {
+    const gpa = testing.allocator;
+    var builder = try Typing.Builder.init(gpa);
+    defer builder.deinit();
+    const decl = DeclId.at(3);
+    const element = try builder.intern(.{ .parameter = .{ .name = "T", .owner = decl.index(), .index = 0 } });
+    const lanes = try builder.intern(.{ .parameter = .{ .name = "lanes", .owner = decl.index(), .index = 1, .length = true } });
+    const data = try builder.arrayOfLength(element, lanes);
+    const template = try builder.addStruct("Vector", .copyable, &.{.{ .name = "data", .ty = data }});
+    try builder.noteTemplate(decl, 0, template);
+    const four = try builder.lengthOf(4);
+    const vector = try builder.instantiate(template, decl, &.{ .f32, four });
+    try testing.expect(builder.simdInfo(vector) == null);
+    builder.simd_decl = decl;
+    const info = builder.simdInfo(vector).?;
+    try testing.expectEqual(TypeId.f32, info.element);
+    try testing.expectEqual(@as(u32, 4), info.lanes);
+    for (TypeId.integers ++ TypeId.floats) |scalar| {
+        const value = try builder.instantiate(template, decl, &.{ scalar, four });
+        try testing.expectEqual(scalar, builder.simdInfo(value).?.element);
+    }
+    const odd = try builder.instantiate(template, decl, &.{ .u8, try builder.lengthOf(7) });
+    try testing.expectEqual(@as(u32, 7), builder.simdInfo(odd).?.lanes);
+    const empty = try builder.instantiate(template, decl, &.{ .f32, try builder.lengthOf(0) });
+    try testing.expect(builder.simdInfo(empty) == null);
+    const boolean = try builder.instantiate(template, decl, &.{ .bool_, four });
+    try testing.expect(builder.simdInfo(boolean) == null);
+    const symbolic = try builder.instantiate(template, decl, &.{ element, lanes });
+    try testing.expect(builder.simdInfo(symbolic) == null);
+    builder.simd_decl = DeclId.at(4);
+    try testing.expect(builder.simdInfo(vector) == null);
+    builder.simd_decl = decl;
+    try builder.setExprCount(0);
+    var finished = try builder.finish(.empty);
+    defer finished.deinit(gpa);
+    var reopened = try Typing.Builder.reopen(gpa, &finished);
+    defer reopened.deinit();
+    try testing.expectEqual(decl, reopened.simd_decl);
+    try testing.expectEqual(info, reopened.simdInfo(vector).?);
+}
+
+test "simd certification refuses malformed generic storage even when concrete fields agree" {
+    const gpa = testing.allocator;
+    var builder = try Typing.Builder.init(gpa);
+    defer builder.deinit();
+    const decl = DeclId.at(3);
+    const element = try builder.intern(.{ .parameter = .{ .name = "T", .owner = decl.index(), .index = 0 } });
+    const lanes = try builder.intern(.{ .parameter = .{ .name = "lanes", .owner = decl.index(), .index = 1, .length = true } });
+    const data = try builder.arrayOfLength(element, lanes);
+    const template = try builder.addStruct("Vector", .copyable, &.{.{ .name = "data", .ty = data }});
+    try builder.noteTemplate(decl, 0, template);
+    const four = try builder.lengthOf(4);
+    const vector = try builder.instantiate(template, decl, &.{ .f32, four });
+    builder.simd_decl = decl;
+    const field = builder.get(template).struct_.first_field;
+    const wrong_owner = try builder.intern(.{ .parameter = .{ .name = "T", .owner = 9, .index = 0 } });
+    const wrong_index = try builder.intern(.{ .parameter = .{ .name = "T", .owner = decl.index(), .index = 1 } });
+    const wrong_length = try builder.intern(.{ .parameter = .{ .name = "lanes", .owner = decl.index(), .index = 1 } });
+    const wrong_lane_owner = try builder.intern(.{ .parameter = .{ .name = "lanes", .owner = 9, .index = 1, .length = true } });
+    const wrong_lane_index = try builder.intern(.{ .parameter = .{ .name = "lanes", .owner = decl.index(), .index = 0, .length = true } });
+    const malformed = [_]TypeId{
+        try builder.arrayOfLength(.f32, lanes),
+        try builder.arrayOfLength(element, four),
+        try builder.arrayOfLength(wrong_owner, lanes),
+        try builder.arrayOfLength(wrong_index, lanes),
+        try builder.arrayOfLength(element, wrong_length),
+        try builder.arrayOfLength(element, wrong_lane_owner),
+        try builder.arrayOfLength(element, wrong_lane_index),
+        try builder.arrayOfLength(data, lanes),
+        element,
+    };
+    for (malformed) |storage| {
+        builder.fields.slice().items(.ty)[field] = storage;
+        try testing.expect(builder.simdInfo(vector) == null);
+    }
+    builder.fields.slice().items(.ty)[field] = data;
+    try testing.expect(builder.simdInfo(vector) != null);
+    const template_index = @intFromEnum(template);
+    builder.pool.items[template_index].struct_.field_count = 2;
+    try testing.expect(builder.simdInfo(vector) == null);
+    builder.pool.items[template_index].struct_.field_count = 1;
+    try testing.expect(builder.simdInfo(vector) != null);
 }

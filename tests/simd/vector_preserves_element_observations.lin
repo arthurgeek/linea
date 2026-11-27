@@ -1,0 +1,8 @@
+import std.simd
+
+fn main() -> UInt8 {
+    var value = UInt8(5)
+    let lanes = simd.vector([borrow value])
+    value = 7
+    *lanes[0]
+}

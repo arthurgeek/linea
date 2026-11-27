@@ -1,0 +1,9 @@
+error[O-Leak]: `lanes` (a linear `simd.Vector[Ticket, 1]`) is still owned when this path leaves
+ --> tests/simd/vector_preserves_settlement_obligations.lin:7:9
+  |
+7 |     let _ = lanes
+  |         ^ `_` does not settle it
+8 | }
+  | - the block ends here
+  |
+  = help: give it to something that takes it

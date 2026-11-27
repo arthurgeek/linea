@@ -2743,6 +2743,19 @@ certifies the standard declaration and its generic representation; a same-named
 user type has no built-in arithmetic
 ([ADR 0314](adr/0314-fixed-matrices-have-nominal-arithmetic-and-ordered-products.md)).
 
+`simd.Vector[T, lanes]` stores an inline array, constructed by
+`simd.vector(values)` from `[T; lanes]` with `T: Copyable`. Construction copies
+the observed array into independent storage. Ordinary `Index[UInt64]` reads or
+mutates one lane with the array's bounds checks. Copyability, linear settlement
+and carried observations follow the element storage; the nominal wrapper does
+not erase them. Supported concrete SIMD metadata requires a positive lane count
+and Float32, Float64, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32 or UInt64.
+Generic storage and other copyable elements may still use construction and
+indexing; they carry no supported numerical SIMD certificate. The compiler
+certifies the canonical library declaration and its generic field parameters,
+so a same-named user record acquires no SIMD metadata
+([ADR 0323](adr/0323-a-simd-vector-has-canonical-inline-lane-storage.md)).
+
 A numeric array selects components with one to four letters from `xyzw` or
 `rgba`; the two naming families cannot mix in one selection. The letters
 name positions zero through three, and every selected position must exist

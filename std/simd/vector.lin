@@ -1,0 +1,60 @@
+import std.testing
+
+// Lanes use ordinary inline array storage. Copying and settlement follow the
+// element type; hardware vector operations do not change this representation.
+@(copyable, opaque)
+@derive(Release where T: Discardable)
+struct Vector[T, let lanes: UInt64] {
+    data: [T; lanes],
+}
+
+// Copy the observed lanes into an independent value.
+pub fn vector[T: Copyable, let lanes: UInt64](values: [T; lanes]) -> Vector[T, lanes] where carries(values) {
+    .{ data = copy(values) }
+}
+
+test "vector construction copies lanes and indexing names independent storage" {
+    var source = [UInt32(2), 3, 5, 7]
+    var lanes = vector(source)
+    source[0] = 13
+    lanes[1] = 11
+    testing.assert_eq(lanes[0], UInt32(2), "construction retained the source's storage")?
+    testing.assert_eq(source[1], UInt32(3), "index assignment changed the source")?
+    testing.assert_eq(lanes[1], UInt32(11), "index assignment missed its lane")?
+    let empty: Vector[UInt8, 0] = vector([])
+    empty.release()
+}
+
+test "vector construction preserves scalar lane types and floating bits" {
+    let i8 = vector([Int8(-3), 4])
+    let i16 = vector([Int16(-300), 400])
+    let i32 = vector([Int32(-30000), 40000])
+    let i64 = vector([Int64(-3000000), 4000000])
+    let u8 = vector([UInt8(3), 4])
+    let u16 = vector([UInt16(300), 400])
+    let u32 = vector([UInt32(30000), 40000])
+    let u64 = vector([UInt64(3000000), 4000000])
+    let f32 = vector([Float32.from_bits(2147483648), Float32.from_bits(2)])
+    let negative_zero: UInt64 = 9223372036854775808
+    let f64 = vector([Float64.from_bits(negative_zero), Float64.from_bits(2)])
+    testing.assert_eq(i8[0], Int8(-3), "Int8 lane changed")?
+    testing.assert_eq(i16[0], Int16(-300), "Int16 lane changed")?
+    testing.assert_eq(i32[0], Int32(-30000), "Int32 lane changed")?
+    testing.assert_eq(i64[0], Int64(-3000000), "Int64 lane changed")?
+    testing.assert_eq(u8[1], UInt8(4), "UInt8 lane changed")?
+    testing.assert_eq(u16[1], UInt16(400), "UInt16 lane changed")?
+    testing.assert_eq(u32[1], UInt32(40000), "UInt32 lane changed")?
+    testing.assert_eq(u64[1], UInt64(4000000), "UInt64 lane changed")?
+    testing.assert_eq(f32[0].to_bits(), UInt32(2147483648), "Float32 signed zero changed")?
+    testing.assert_eq(f32[1].to_bits(), UInt32(2), "Float32 subnormal changed")?
+    testing.assert_eq(f64[0].to_bits(), negative_zero, "Float64 signed zero changed")?
+    testing.assert_eq(f64[1].to_bits(), UInt64(2), "Float64 subnormal changed")?
+}
+
+impl[T, let lanes: UInt64] Index[UInt64] for Vector[T, lanes] {
+    type Elem = T
+
+    proj at(inout self: Self, i: UInt64) -> T where carries(self) {
+        self.data[i]
+    }
+}
