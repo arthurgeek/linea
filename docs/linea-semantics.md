@@ -2696,8 +2696,8 @@ remainder would be zero.
 **[T-Operands]** Scalar arithmetic operands must be numeric and have the same
 type. The left operand determines the type and the right is checked against it;
 a disagreement is diagnosed at the differing operand. Enum tags, `Bool` and
-aggregates other than the numeric arrays and fixed matrices described below are
-not numeric. Unary `-e` requires a numeric scalar, numeric array or numeric matrix.
+aggregates other than the numeric arrays, fixed matrices and SIMD vectors described
+below are not numeric. Unary `-e` requires one of these numeric values.
 
 A fixed array of numeric scalars supports elementwise `+`, `-`, `*`, `/` and,
 for integer elements, `%`. Two array operands have the same element type and
@@ -2755,6 +2755,30 @@ indexing; they carry no supported numerical SIMD certificate. The compiler
 certifies the canonical library declaration and its generic field parameters,
 so a same-named user record acquires no SIMD metadata
 ([ADR 0323](adr/0323-a-simd-vector-has-canonical-inline-lane-storage.md)).
+
+Two supported SIMD vectors with identical element type and lane count support
+lane-wise `+`, `-`, `*` and `/`; integer vectors also support `%`. Unary negation
+uses each lane's scalar rule. Each binary operation also accepts a scalar of
+exactly the element type, on either side, broadcasting it to every lane.
+Incompatible element types or counts and a zero-lane arithmetic shape are
+[T-Operands]. Compound
+assignment requires the operation's result to have exactly the destination type.
+A generic SIMD body may carry a symbolic count; a concrete unsupported arithmetic
+shape is refused during instance discovery, which `linea check` also runs.
+
+Both operands evaluate once, left to right, before their lanes are read. Results
+have independent storage. Integer overflow, division by zero and the signed
+minimum/-1 division or remainder trap as scalars do; the first invalid lane in
+increasing order determines the failure kind. Checks precede unsafe machine
+operations. Floating lanes preserve separately rounded operations, canonical
+computed NaNs, subnormals and the sign-bit behavior of negation. No reassociation
+or contraction is permitted. SIMD arithmetic is not a constant expression.
+
+CPU lowering uses bounded loops over 128-bit memory chunks and exact smaller
+tails. It never rounds a three-lane object's access up to four elements. Checked
+integer intermediates use twice the scalar width; the target may legalize these
+operations into multiple instructions. Vector memory has ordinary aggregate
+layout and scalar element alignment, independent of hardware register alignment.
 
 A numeric array selects components with one to four letters from `xyzw` or
 `rgba`; the two naming families cannot mix in one selection. The letters

@@ -1,0 +1,6 @@
+import std.simd
+
+fn main() -> UInt8 {
+    let negative = -simd.vector([UInt8(0), 1])
+    negative[0]
+}

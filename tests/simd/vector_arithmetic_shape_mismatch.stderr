@@ -1,0 +1,5 @@
+error[T-Operands]: SIMD operands `simd.Vector[UInt32, 2]` and `simd.Vector[UInt32, 3]` are incompatible
+ --> tests/simd/vector_arithmetic_shape_mismatch.lin:6:24
+  |
+6 |     let _result = left + right
+  |                        ^ SIMD operands need identical scalar types and lane counts; a scalar operand must match the element type

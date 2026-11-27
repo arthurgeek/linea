@@ -8070,3 +8070,68 @@ test "simd metadata is certified only for the loaded canonical vector declaratio
     }
     try testing.expect(found);
 }
+
+test "simd MIR verifier independently refuses corrupted lane facts and destination roles" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink: Sink = .init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.simd
+        \\fn main() -> UInt8 {
+        \\    let left = simd.vector([Float32(1.0), 2.0, 3.0])
+        \\    let right = simd.vector([Float32(4.0), 5.0, 6.0])
+        \\    let result = left + right
+        \\    UInt8(result[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var module = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.TestUnexpectedResult;
+    defer module.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    var found = false;
+    for (module.functions) |*function| {
+        for (function.insts.items(.tag), 0..) |tag, i| {
+            if (tag != .simd_arithmetic) continue;
+            const id: @import("../mir/mir.zig").InstId = @enumFromInt(@as(u32, @intCast(i)));
+            const at = function.insts.items(.data)[i].simd.index();
+            const saved = function.simdOf(id);
+            const extra = @constCast(function.extra);
+            for (0..6) |mutation| {
+                var corrupted = saved;
+                switch (mutation) {
+                    0 => corrupted.element = .bool_,
+                    1 => corrupted.lanes += 1,
+                    2 => corrupted.destination = saved.lhs,
+                    3 => corrupted.lhs_scalar = true,
+                    4 => corrupted.rhs = .none,
+                    5 => corrupted.operation = .rem,
+                    else => unreachable,
+                }
+                @memcpy(extra[at..][0..@TypeOf(saved).extra_len], &corrupted.encode());
+                var refused: Sink = .init(gpa);
+                try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &module, &refused));
+                try testing.expect(refused.hasErrors());
+                @memcpy(extra[at..][0..@TypeOf(saved).extra_len], &saved.encode());
+            }
+            for ([_]usize{ 5, 6 }) |field| {
+                extra[at + field] = @enumFromInt(99);
+                var refused: Sink = .init(gpa);
+                try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &module, &refused));
+                try testing.expect(refused.hasErrors());
+                @memcpy(extra[at..][0..@TypeOf(saved).extra_len], &saved.encode());
+            }
+            const saved_index = function.insts.items(.data)[i].simd;
+            function.insts.items(.data)[i].simd = @enumFromInt(@as(u32, @intCast(function.extra.len)));
+            var refused: Sink = .init(gpa);
+            try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &module, &refused));
+            try testing.expect(refused.hasErrors());
+            function.insts.items(.data)[i].simd = saved_index;
+            found = true;
+        }
+    }
+    try testing.expect(found);
+}

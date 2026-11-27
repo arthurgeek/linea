@@ -1,0 +1,15 @@
+import std.simd
+
+fn twice[let n: UInt64](value: simd.Vector[Float32, n]) -> simd.Vector[Float32, n] {
+    value + value
+}
+
+fn main() -> UInt8 {
+    let pair = twice(simd.vector([Float32(1.0), 2.0]))
+    let five = twice(simd.vector([Float32(3.0), 4.0, 5.0, 6.0, 7.0]))
+    if pair[1] == 4.0 && five[0] == 6.0 && five[4] == 14.0 {
+        0
+    } else {
+        1
+    }
+}

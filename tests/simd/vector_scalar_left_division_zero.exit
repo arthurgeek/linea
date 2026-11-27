@@ -1,0 +1,2 @@
+trap
+linea: division by zero at tests/simd/vector_scalar_left_division_zero.lin:5:29

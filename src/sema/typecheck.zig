@@ -19776,7 +19776,11 @@ const Checker = struct {
         const t = if (expected != null and expected.?.elementwise_operand) inner else Expected.typeOf(expected) orelse inner;
         if (self.builder.get(t) == .array)
             return self.expect(id, try self.checkArrayArithmeticConstant(id, t), expected);
-        if (self.builder.matrixInfo(t) != null) {
+        if (self.builder.simdShape(t)) |shape| {
+            if ((self.builder.arrayCount(shape.lanes) orelse 1) == 0)
+                return self.reportAtOp(.t_operands, id, "`{s}` has no supported SIMD arithmetic shape", .{try self.typeName(t)}, "SIMD arithmetic requires at least one lane");
+        }
+        if (self.builder.matrixInfo(t) != null or self.builder.simdShape(t) != null) {
             try self.markNotConstant(id);
             return self.expect(id, t, expected);
         }
@@ -22312,11 +22316,20 @@ const Checker = struct {
             .ty = place,
             .at = .{ .file = self.ast.fileOfExpr(a.lhs), .span = self.ast.exprSpan(a.lhs) },
             .reason = .operand,
-            .elementwise_operand = self.builder.get(place) == .array or self.builder.matrixInfo(place) != null,
+            .elementwise_operand = self.builder.get(place) == .array or self.builder.matrixInfo(place) != null or self.builder.simdShape(place) != null,
         });
         if (rhs == .poison) return try self.record(id, .poison);
         if (rhs == .never) return self.expect(id, .never, expected);
         if (!try self.arithmeticOperandsFit(id, place, rhs)) return .poison;
+
+        if (self.builder.simdShape(place) != null or self.builder.simdShape(rhs) != null) {
+            const result = try self.checkSimdArithmetic(id, place, rhs, .{
+                .ty = place,
+                .at = .{ .file = self.ast.fileOfExpr(a.lhs), .span = self.ast.exprSpan(a.lhs) },
+                .reason = .operand,
+            });
+            return self.expect(id, if (result == .poison) .poison else .unit, expected);
+        }
 
         if (self.builder.matrixInfo(place) != null or self.builder.matrixInfo(rhs) != null) {
             const result = try self.checkMatrixArithmetic(id, place, rhs, .{
@@ -41317,6 +41330,7 @@ const Checker = struct {
 
     fn arithmeticElement(self: *const Checker, t: TypeId) TypeId {
         if (self.builder.matrixInfo(t)) |matrix| return matrix.element;
+        if (self.builder.simdShape(t)) |vector| return vector.element;
         return switch (self.builder.get(t)) {
             .array => |array| array.element,
             else => t,
@@ -41672,6 +41686,18 @@ const Checker = struct {
     }
 
     fn arithmeticOperandsFit(self: *Checker, id: ExprId, lhs: TypeId, rhs: TypeId) std.mem.Allocator.Error!bool {
+        const left_simd = self.builder.simdShape(lhs);
+        const right_simd = self.builder.simdShape(rhs);
+        if (left_simd != null or right_simd != null) {
+            const same = left_simd != null and right_simd != null and lhs == rhs;
+            const broadcast = ((left_simd != null and right_simd == null and try self.meet(left_simd.?.element, rhs, self.literalSite(id))) or
+                (right_simd != null and left_simd == null and try self.meet(lhs, right_simd.?.element, self.literalSite(id))));
+            if (same or broadcast) return true;
+            const operands = self.ast.binary(id);
+            self.foldFailed(id, &.{ operands.lhs, operands.rhs });
+            _ = try self.reportAtOp(.t_operands, id, "SIMD operands `{s}` and `{s}` are incompatible", .{ try self.typeName(lhs), try self.typeName(rhs) }, "SIMD operands need identical scalar types and lane counts; a scalar operand must match the element type");
+            return false;
+        }
         const both_arrays = self.builder.get(lhs) == .array and self.builder.get(rhs) == .array;
         if (try self.meet(self.arithmeticElement(lhs), self.arithmeticElement(rhs), self.literalSite(id)) and
             (!both_arrays or try self.meet(lhs, rhs, self.literalSite(id)))) return true;
@@ -41679,6 +41705,18 @@ const Checker = struct {
         self.foldFailed(id, &.{ operands.lhs, operands.rhs });
         _ = try self.reportAtOp(.t_operands, id, "arithmetic operands `{s}` and `{s}` are incompatible", .{ try self.typeName(lhs), try self.typeName(rhs) }, "both operands need the same scalar type; two array operands also need the same length");
         return false;
+    }
+
+    fn checkSimdArithmetic(self: *Checker, id: ExprId, lhs: TypeId, rhs: TypeId, expected: ?Expected) !TypeId {
+        const result = if (self.builder.simdShape(lhs) != null) lhs else rhs;
+        const shape = self.builder.simdShape(result).?;
+        if (!self.arithmeticHolds(shape.element) or (self.builder.arrayCount(shape.lanes) orelse 1) == 0)
+            return self.reportAtOp(.t_operands, id, "`{s}` has no supported SIMD arithmetic shape", .{try self.typeName(result)}, "SIMD arithmetic requires numeric scalar elements and at least one lane");
+        const op = self.ast.exprTag(id).compounds() orelse self.ast.exprTag(id);
+        if (op == .rem and self.arithmeticElement(result).isFloat()) return self.reportNoRemainder(id, result);
+        self.foldFailed(id, &.{ self.ast.binary(id).lhs, self.ast.binary(id).rhs });
+        try self.markNotConstant(id);
+        return self.expect(id, result, expected);
     }
 
     fn checkMatrixArithmetic(self: *Checker, id: ExprId, lhs: TypeId, rhs: TypeId, expected: ?Expected) !TypeId {
@@ -41769,6 +41807,8 @@ const Checker = struct {
         if (!try self.arithmeticOperandsFit(id, lhs, rhs)) return .poison;
         if (self.builder.matrixInfo(lhs) != null or self.builder.matrixInfo(rhs) != null)
             return self.checkMatrixArithmetic(id, lhs, rhs, expected);
+        if (self.builder.simdShape(lhs) != null or self.builder.simdShape(rhs) != null)
+            return self.checkSimdArithmetic(id, lhs, rhs, expected);
 
         const result_type = if (self.builder.get(rhs) == .array) rhs else lhs;
         const element = self.arithmeticElement(result_type);

@@ -29,6 +29,7 @@ pub fn witnessOf(tag: Inst.Tag) []const u8 {
         .benchmark_barrier,
         .load,
         .store,
+        .simd_arithmetic,
         .add,
         .sub,
         .mul,

@@ -1,0 +1,7 @@
+import std.simd
+
+fn main() -> UInt8 {
+    let input = simd.vector([UInt8(1), 5, 3])
+    let _result = UInt8(4) - input
+    0
+}

@@ -24,6 +24,24 @@ Float64 or one of the eight fixed-width integer elements. Symbolic arguments,
 zero lengths, unsupported element types and malformed representations acquire
 no concrete SIMD certificate. They do not become a second scalar category.
 
+One generic shape query supplies the element and length type identities;
+concrete metadata delegates to it. Source arithmetic checks a symbolic shape
+through ordinary numeric bounds. Instance discovery rejects unsupported concrete
+shapes before MIR, including zero-width specializations of otherwise valid
+symbolic bodies. `linea check` runs that same instantiation check.
+
+Supported numerical vectors have checked lane-wise arithmetic and integer
+remainder and unary negation. Binary arithmetic also accepts a scalar of the
+element type in either operand position, broadcast to each lane. Vector operand
+types and lane counts match exactly. A single checked MIR operation records the canonical
+shape, operator, destination and operand roles. Verification independently
+checks those facts, full storage extents and destination independence; storage
+analysis reads the inputs and initializes an independent scalar-only result.
+The CPU backend emits vector arithmetic, exact-width loads/stores and bounded
+chunk loops. Integer intermediates widen, guards precede division, and scalar
+floating semantics are preserved. Wider or odd public shapes change neither
+the aggregate ABI nor their memory extent.
+
 Retained typing preserves and relocates the declaration identity. A builder
 view, a finished pool and a reopened builder ask the same representation query.
 Constructor and indexing behavior remain ordinary library code; certifying

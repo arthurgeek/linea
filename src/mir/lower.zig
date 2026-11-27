@@ -1494,6 +1494,7 @@ const Lowerer = struct {
             .store_raw,
             .copy_value,
             .move_value,
+            .simd_arithmetic,
             .benchmark_barrier,
             .call_noreturn,
             .call_indirect_noreturn,
@@ -1781,6 +1782,8 @@ const Lowerer = struct {
                 }
                 const v = try self.expr(operand);
                 if (try self.typeAt(operand) == .never) break :blk v;
+                if (self.types().simdInfo(ty) != null)
+                    break :blk self.simdArithmetic(.negate, self.opSpan(id), ty, v, .none);
                 if (self.types().matrixInfo(ty) != null)
                     break :blk self.matrixArithmetic(.negate, self.opSpan(id), ty, span, v, .none);
                 if (self.types().get(ty) == .array)
@@ -4522,6 +4525,8 @@ const Lowerer = struct {
         lhs: InstId,
         operand: InstId,
     ) std.mem.Allocator.Error!InstId {
+        if (self.types().simdInfo(ty) != null)
+            return self.simdArithmetic(op, checked_at, ty, lhs, operand);
         if (self.types().matrixInfo(self.b.insts.items(.ty)[lhs.index()]) != null or
             self.types().matrixInfo(self.b.insts.items(.ty)[operand.index()]) != null)
             return self.matrixArithmetic(op, checked_at, ty, span, lhs, operand);
@@ -4552,6 +4557,30 @@ const Lowerer = struct {
         const r = try self.emit(tag, ty, span, .{ .binary = .{ .lhs = lhs, .rhs = rhs } });
         if (ty.isFloat()) return r;
         return self.check(r, ty, checked_at, .overflow);
+    }
+
+    fn simdArithmetic(self: *Lowerer, op: syntax_node.Expr.Tag, at: Span, ty: TypeId, lhs: InstId, rhs: InstId) !InstId {
+        const info = self.types().simdInfo(ty).?;
+        const destination = try self.baseFor(ty, at, null);
+        _ = try self.b.addSimd(self.block, ty, self.b.located_at orelse at, .{
+            .operation = switch (op) {
+                .add => .add,
+                .sub => .sub,
+                .mul => .mul,
+                .div => .div,
+                .rem => .rem,
+                .negate => .neg,
+                else => unreachable,
+            },
+            .destination = destination,
+            .lhs = lhs,
+            .rhs = rhs,
+            .element = info.element,
+            .lanes = info.lanes,
+            .lhs_scalar = self.b.insts.items(.ty)[lhs.index()] != ty,
+            .rhs_scalar = rhs != .none and self.b.insts.items(.ty)[rhs.index()] != ty,
+        });
+        return destination;
     }
 
     fn negateValue(self: *Lowerer, value: InstId, ty: TypeId, checked_at: Span, span: Span) !InstId {

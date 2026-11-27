@@ -1481,7 +1481,15 @@ const Discovery = struct {
         // Every reached expression is emitted at its concrete type. Settling
         // it is discovery work even where the expression contributes no call
         // key of its own.
-        _ = try self.through(self.typing.exprType(id));
+        const concrete = try self.through(self.typing.exprType(id));
+        const arithmetic_type = switch (self.ast.exprTag(id)) {
+            .add, .sub, .mul, .div, .rem, .negate => concrete,
+            .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => try self.through(self.typing.exprType(self.ast.binary(id).lhs)),
+            else => TypeId.poison,
+        };
+        if (self.pool.simdShape(arithmetic_type) != null and self.pool.simdInfo(arithmetic_type) == null) {
+            try self.sink.addError(.t_operands, self.ast.fileOfExpr(id), self.ast.exprSpan(id), "this instantiation has no supported SIMD arithmetic shape", "SIMD arithmetic requires a supported numeric scalar and at least one concrete lane");
+        }
 
         // A checked constant contributes its retained value and concrete type,
         // with no calls or dependencies left to discover in its initializer.

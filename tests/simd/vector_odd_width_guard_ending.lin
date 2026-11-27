@@ -1,0 +1,23 @@
+import std.mem
+import std.simd
+
+fn main() -> UInt8 {
+    // from_fn reserves exactly two 12-byte values. The second ends at byte 24,
+    // an eight-byte boundary followed immediately by the checking allocator's guard.
+    defer let singles: mem.Vec[simd.Vector[Float32, 3]] = mem.Vec.from_fn(
+        count: 2,
+        initializer: |_index| simd.vector([Float32(1.0), 2.0, 3.0]),
+    ).unwrap()
+    let single_result = singles[1] + simd.vector([Float32(4.0), 5.0, 6.0])
+    // One 24-byte Float64 value also ends exactly at that guard boundary.
+    defer let doubles: mem.Vec[simd.Vector[Float64, 3]] = mem.Vec.from_fn(
+        count: 1,
+        initializer: |_index| simd.vector([Float64(1.0), 2.0, 3.0]),
+    ).unwrap()
+    let double_result = doubles[0] + simd.vector([Float64(4.0), 5.0, 6.0])
+    if single_result[0] == 5.0 && single_result[2] == 9.0 && singles[1][2] == 3.0 && double_result[0] == 5.0 && double_result[2] == 9.0 && doubles[0][2] == 3.0 {
+        0
+    } else {
+        1
+    }
+}

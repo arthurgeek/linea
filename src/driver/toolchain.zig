@@ -708,6 +708,7 @@ test "GPU images are serialized and checked against Vulkan" {
 fn lowerToLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates) !?Failure {
     if (try runTool(gpa, io, .mlir_opt, &.{
         Tool.mlir_opt.command(),
+        "--convert-vector-to-llvm",
         "--convert-arith-to-llvm",
         "--convert-cf-to-llvm",
         "--convert-func-to-llvm",

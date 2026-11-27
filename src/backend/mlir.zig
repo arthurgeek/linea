@@ -1918,7 +1918,7 @@ const FunctionEmitter = struct {
         try self.w.print("\":{d}:{d})\n", .{ at.line, at.column });
     }
 
-    fn writeValue(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+    pub fn writeValue(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
         switch (self.mir.tagOf(id)) {
             .borrow, .observe => return self.writeValue(self.mir.unaryOf(id)),
             else => {},
@@ -1986,6 +1986,7 @@ const FunctionEmitter = struct {
                 }
             },
 
+            .simd_arithmetic => try @import("simd.zig").emit(self, id),
             .add => try self.binaryArith(id, "addi", "addf"),
             .sub => try self.binaryArith(id, "subi", "subf"),
             .mul => try self.multiply(id),
@@ -3082,6 +3083,13 @@ const FunctionEmitter = struct {
     /// Branches to a block that reports the failure and aborts. The block sits
     /// between the two halves of the test, which costs nothing: control flow is
     /// explicit, so the order blocks appear in the text does not matter.
+    pub fn simdTrap(self: *FunctionEmitter, condition: []const u8, kind: TrapKind, span: Span) std.Io.Writer.Error!void {
+        const n = self.fresh();
+        try self.w.print("    %k{d} = arith.andi %{s}, %{s} : i1", .{ n, condition, condition });
+        try self.here(span);
+        try self.trapIf(n, kind, span);
+    }
+
     fn trapIf(self: *FunctionEmitter, cond: u32, kind: TrapKind, span: Span) std.Io.Writer.Error!void {
         try self.w.print("    cf.cond_br %k{d}, ^t{d}, ^c{d}", .{ cond, cond, cond });
         try self.here(span);

@@ -1,0 +1,7 @@
+import std.simd
+
+fn main() -> UInt8 {
+    let input = simd.vector([Int32(2), Int32.min])
+    let output = input / simd.vector([Int32(0), -1])
+    UInt8(output[0])
+}

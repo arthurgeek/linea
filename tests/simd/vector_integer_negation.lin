@@ -1,0 +1,12 @@
+import std.simd
+
+fn main() -> UInt8 {
+    let input = simd.vector([Int16(-4), 0, 7])
+    let negative = -input
+    let zero = -simd.vector([UInt64(0)])
+    if negative[0] == 4 && negative[1] == 0 && negative[2] == -7 && zero[0] == 0 {
+        0
+    } else {
+        1
+    }
+}

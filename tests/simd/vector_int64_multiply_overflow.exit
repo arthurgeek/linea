@@ -1,0 +1,2 @@
+trap
+linea: integer overflow at tests/simd/vector_int64_multiply_overflow.lin:5:24

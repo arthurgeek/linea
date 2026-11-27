@@ -1,0 +1,37 @@
+import std.simd
+
+fn scalar[T](sink value: T) -> T {
+    value
+}
+
+fn main() -> UInt8 {
+    let float32_0_left: simd.Vector[Float32, 3] = scalar(4.0) + simd.vector([8.0, 12.0, 16.0])
+    let float32_0_right: simd.Vector[Float32, 3] = simd.vector([8.0, 12.0, 16.0]) + scalar(4.0)
+    let float32_1_left: simd.Vector[Float32, 3] = scalar(4.0) - simd.vector([8.0, 12.0, 16.0])
+    let float32_1_right: simd.Vector[Float32, 3] = simd.vector([8.0, 12.0, 16.0]) - scalar(4.0)
+    let float32_2_left: simd.Vector[Float32, 3] = scalar(4.0) * simd.vector([8.0, 12.0, 16.0])
+    let float32_2_right: simd.Vector[Float32, 3] = simd.vector([8.0, 12.0, 16.0]) * scalar(4.0)
+    let float32_3_left: simd.Vector[Float32, 3] = scalar(4.0) / simd.vector([8.0, 12.0, 16.0])
+    let float32_3_right: simd.Vector[Float32, 3] = simd.vector([8.0, 12.0, 16.0]) / scalar(4.0)
+    let int32_0_left: simd.Vector[Int32, 3] = scalar(5) + simd.vector([8, 12, 16])
+    let int32_0_right: simd.Vector[Int32, 3] = simd.vector([8, 12, 16]) + scalar(5)
+    let int32_1_left: simd.Vector[Int32, 3] = scalar(5) - simd.vector([8, 12, 16])
+    let int32_1_right: simd.Vector[Int32, 3] = simd.vector([8, 12, 16]) - scalar(5)
+    let int32_2_left: simd.Vector[Int32, 3] = scalar(5) * simd.vector([8, 12, 16])
+    let int32_2_right: simd.Vector[Int32, 3] = simd.vector([8, 12, 16]) * scalar(5)
+    let int32_3_left: simd.Vector[Int32, 3] = scalar(5) / simd.vector([8, 12, 16])
+    let int32_3_right: simd.Vector[Int32, 3] = simd.vector([8, 12, 16]) / scalar(5)
+    let int32_4_left: simd.Vector[Int32, 3] = scalar(5) % simd.vector([8, 12, 16])
+    let int32_4_right: simd.Vector[Int32, 3] = simd.vector([8, 12, 16]) % scalar(5)
+    var compound: simd.Vector[Int32, 3] = simd.vector([8, 12, 16])
+    compound += scalar(3)
+    compound -= scalar(1)
+    compound *= scalar(2)
+    compound /= scalar(2)
+    compound %= scalar(7)
+    if float32_0_left[1] == 4.0 + 12.0 && float32_0_right[1] == 12.0 + 4.0 && float32_1_left[1] == 4.0 - 12.0 && float32_1_right[1] == 12.0 - 4.0 && float32_2_left[1] == 4.0 * 12.0 && float32_2_right[1] == 12.0 * 4.0 && float32_3_left[1] == 4.0 / 12.0 && float32_3_right[1] == 12.0 / 4.0 && int32_0_left[1] == 5 + 12 && int32_0_right[1] == 12 + 5 && int32_1_left[1] == 5 - 12 && int32_1_right[1] == 12 - 5 && int32_2_left[1] == 5 * 12 && int32_2_right[1] == 12 * 5 && int32_3_left[1] == 5 / 12 && int32_3_right[1] == 12 / 5 && int32_4_left[1] == 5 % 12 && int32_4_right[1] == 12 % 5 && compound[0] == 3 && compound[1] == 0 && compound[2] == 4 {
+        0
+    } else {
+        1
+    }
+}

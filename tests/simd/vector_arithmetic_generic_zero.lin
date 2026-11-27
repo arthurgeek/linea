@@ -1,0 +1,11 @@
+import std.simd
+
+fn twice[let n: UInt64](value: simd.Vector[Float32, n]) -> simd.Vector[Float32, n] {
+    value + value
+}
+
+fn main() -> UInt8 {
+    let empty: simd.Vector[Float32, 0] = simd.vector([])
+    let _result = twice(empty)
+    0
+}

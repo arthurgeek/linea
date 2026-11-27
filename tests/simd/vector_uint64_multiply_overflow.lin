@@ -1,0 +1,7 @@
+import std.simd
+
+fn main() -> UInt8 {
+    let input = simd.vector([UInt64(1), UInt64.max])
+    let output = input * simd.vector([UInt64(2), 2])
+    UInt8(output[0])
+}

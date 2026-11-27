@@ -1,0 +1,5 @@
+error[T-Operands]: this instantiation has no supported SIMD arithmetic shape
+ --> tests/simd/vector_arithmetic_generic_zero.lin:4:5
+  |
+4 |     value + value
+  |     ^^^^^^^^^^^^^ SIMD arithmetic requires a supported numeric scalar and at least one concrete lane

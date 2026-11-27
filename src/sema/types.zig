@@ -8375,14 +8375,19 @@ pub const Typing = struct {
         return lookupInstance(self.instance_of, self.instances, t);
     }
 
+    pub const SimdShape = struct {
+        element: TypeId,
+        lanes: TypeId,
+    };
+
     pub const SimdInfo = struct {
         element: TypeId,
         lanes: u32,
     };
 
-    /// A concrete SIMD shape requires the canonical nominal declaration and
-    /// its generic lane storage, independent of any matching concrete fields.
-    pub fn simdInfo(self: *const Typing, t: TypeId) ?SimdInfo {
+    /// One nominal representation answer serves generic checking and concrete
+    /// lowering. Neither matching names nor substituted fields establish it.
+    pub fn simdShape(self: *const Typing, t: TypeId) ?SimdShape {
         const instance = self.instanceOf(t) orelse return null;
         if (self.simd_decl == .none or instance.decl != self.simd_decl) return null;
         const args = self.argsOf(instance);
@@ -8403,13 +8408,15 @@ pub const Typing = struct {
             lanes.parameter.owner != instance.decl.index() or
             element.parameter.index != 0 or element.parameter.length or
             lanes.parameter.index != 1 or !lanes.parameter.length) return null;
-        if (args[0].integerInfo() == null and !args[0].isFloat()) return null;
-        const count = switch (self.get(args[1])) {
-            .length => |value| value.value,
-            else => return null,
-        };
+        return .{ .element = args[0], .lanes = args[1] };
+    }
+
+    pub fn simdInfo(self: *const Typing, t: TypeId) ?SimdInfo {
+        const shape = self.simdShape(t) orelse return null;
+        if (shape.element.integerInfo() == null and !shape.element.isFloat()) return null;
+        const count = self.arrayCount(shape.lanes) orelse return null;
         if (count == 0) return null;
-        return .{ .element = args[0], .lanes = count };
+        return .{ .element = shape.element, .lanes = count };
     }
 
     pub const MatrixInfo = struct {
@@ -10259,6 +10266,11 @@ pub const Typing = struct {
         /// where the type is not one.
         pub fn instanceOf(self: *const Builder, t: TypeId) ?Instance {
             return lookupInstance(self.instance_of.items, self.instances.items, t);
+        }
+
+        pub fn simdShape(self: *const Builder, t: TypeId) ?Typing.SimdShape {
+            const typing = self.view();
+            return typing.simdShape(t);
         }
 
         pub fn simdInfo(self: *const Builder, t: TypeId) ?Typing.SimdInfo {
@@ -18379,6 +18391,8 @@ test "simd certification preserves nominal identity and concrete scalar lanes th
     try testing.expect(builder.simdInfo(boolean) == null);
     const symbolic = try builder.instantiate(template, decl, &.{ element, lanes });
     try testing.expect(builder.simdInfo(symbolic) == null);
+    try testing.expectEqual(element, builder.simdShape(symbolic).?.element);
+    try testing.expectEqual(lanes, builder.simdShape(symbolic).?.lanes);
     builder.simd_decl = DeclId.at(4);
     try testing.expect(builder.simdInfo(vector) == null);
     builder.simd_decl = decl;

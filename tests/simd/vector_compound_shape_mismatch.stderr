@@ -1,0 +1,10 @@
+error[N-Unused]: `left` is never used
+ --> tests/simd/vector_compound_shape_mismatch.lin:4:9
+  |
+4 |     var left = simd.vector([UInt32(1), 2])
+  |         ^^^^ bind it as `_` if the value is not wanted
+error[T-Operands]: SIMD operands `simd.Vector[UInt32, 2]` and `simd.Vector[UInt32, 3]` are incompatible
+ --> tests/simd/vector_compound_shape_mismatch.lin:5:10
+  |
+5 |     left += simd.vector([UInt32(3), 4, 5])
+  |          ^^ SIMD operands need identical scalar types and lane counts; a scalar operand must match the element type

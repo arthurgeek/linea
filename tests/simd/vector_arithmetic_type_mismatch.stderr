@@ -1,0 +1,6 @@
+error[T-Operands]: expected `UInt32`, found `UInt64`
+ --> tests/simd/vector_arithmetic_type_mismatch.lin:6:26
+  |
+6 |     let _result = left + right
+  |                   ---- expected because of this operand
+  |                          ^^^^^ expected `UInt32`, found `UInt64`

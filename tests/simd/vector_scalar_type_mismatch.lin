@@ -1,0 +1,7 @@
+import std.simd
+
+fn main() -> UInt8 {
+    let input = simd.vector([Float32(1.0), 2.0])
+    let _result = input + Float64(3.0)
+    0
+}

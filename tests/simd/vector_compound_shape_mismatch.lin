@@ -1,0 +1,7 @@
+import std.simd
+
+fn main() -> UInt8 {
+    var left = simd.vector([UInt32(1), 2])
+    left += simd.vector([UInt32(3), 4, 5])
+    0
+}

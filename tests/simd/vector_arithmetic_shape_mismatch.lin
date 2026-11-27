@@ -1,0 +1,8 @@
+import std.simd
+
+fn main() -> UInt8 {
+    let left = simd.vector([UInt32(1), 2])
+    let right = simd.vector([UInt32(3), 4, 5])
+    let _result = left + right
+    0
+}
