@@ -143,6 +143,8 @@
             pkgs.nodejs
             # Transcript cases drive the HTTP examples with `curl`.
             pkgs.curl
+            # Private benchmark provenance capture and its transcript tests.
+            pkgs.python3
             # The C-interop cases link SQLite with `"link": ["sqlite3"]` and
             # include its header; the shell's compiler wrapper puts both on
             # the search paths.
