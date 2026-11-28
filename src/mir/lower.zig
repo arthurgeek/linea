@@ -4602,7 +4602,10 @@ const Lowerer = struct {
             .rem => .rem,
             else => unreachable,
         };
-        const r = try self.emit(tag, ty, span, .{ .binary = .{ .lhs = lhs, .rhs = rhs } });
+        // Some failures, such as signed MIN/-1, must be guarded before the
+        // backend executes the operation. Retain the same operator location
+        // there as on its explicit MIR checks.
+        const r = try self.emit(tag, ty, checked_at, .{ .binary = .{ .lhs = lhs, .rhs = rhs } });
         if (ty.isFloat()) return r;
         return self.check(r, ty, checked_at, .overflow);
     }
@@ -7536,6 +7539,38 @@ test "division checks its divisor before dividing" {
         }
     }
     try testing.expect(saw_divisor_check);
+}
+
+test "source arithmetic locates machine guards at its operator" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const source =
+        \\fn main() -> UInt8 {
+        \\    var lhs: Int64 = 12
+        \\    let rhs: Int64 = 3
+        \\    let quotient = lhs / rhs
+        \\    lhs %= rhs
+        \\    UInt8(quotient)
+        \\}
+    ;
+    const module = try lowerSource(arena.allocator(), source);
+    const divide = std.mem.indexOf(u8, source, "lhs / rhs").? + 4;
+    const remainder = std.mem.indexOf(u8, source, "lhs %= rhs").? + 4;
+    var seen: usize = 0;
+    for (module.functions) |*function| {
+        for (function.insts.items(.tag), 0..) |tag, index| {
+            if (tag != .div and tag != .rem) continue;
+            const expected: Span = if (tag == .div)
+                .{ .start = @intCast(divide), .end = @intCast(divide + 1) }
+            else
+                .{ .start = @intCast(remainder), .end = @intCast(remainder + 2) };
+            // A backend must guard signed MIN/-1 before it can execute this
+            // operation. Its retained location must match the explicit checks.
+            try testing.expectEqual(expected, function.spanOf(InstId.at(@intCast(index))));
+            seen += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), seen);
 }
 
 test "a binding becomes a store and a use becomes a load" {

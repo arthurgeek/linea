@@ -1,0 +1,284 @@
+import arithmetic
+import std.bench
+import std.env
+import std.mem
+
+fn probe_i8(requested: Bool, kind: UInt64, seed: UInt64) -> UInt8 {
+    var left: [Int8; 17] = mem.filled(Int8(seed))
+    var right: [Int8; 17] = mem.filled(Int8(1))
+    if kind == 0 {
+        left[16] = Int8.max
+        right[16] = 1
+    } else if kind == 1 {
+        left[0] = Int8.min
+        right[0] = -1
+        right[1] = 0
+    } else {
+        right[0] = 0
+        left[1] = Int8.min
+        right[1] = -1
+    }
+    let plain: [Int8; 17] = bench.black_box(left)
+    let packed: @simd [Int8; 17] = bench.black_box(copy(plain))
+    let other = bench.black_box(right)
+    let result = if kind == 0 {
+        if requested {
+            arithmetic.add_i8(packed, other)
+        } else {
+            arithmetic.add_i8(plain, other)
+        }
+    } else {
+        if requested {
+            arithmetic.divide_i8(packed, other)
+        } else {
+            arithmetic.divide_i8(plain, other)
+        }
+    }
+    UInt8(result[0])
+}
+
+fn probe_i16(requested: Bool, kind: UInt64, seed: UInt64) -> UInt8 {
+    var left: [Int16; 9] = mem.filled(Int16(seed))
+    var right: [Int16; 9] = mem.filled(Int16(1))
+    if kind == 0 {
+        left[8] = Int16.max
+        right[8] = 1
+    } else if kind == 1 {
+        left[0] = Int16.min
+        right[0] = -1
+        right[1] = 0
+    } else {
+        right[0] = 0
+        left[1] = Int16.min
+        right[1] = -1
+    }
+    let plain: [Int16; 9] = bench.black_box(left)
+    let packed: @simd [Int16; 9] = bench.black_box(copy(plain))
+    let other = bench.black_box(right)
+    let result = if kind == 0 {
+        if requested {
+            arithmetic.add_i16(packed, other)
+        } else {
+            arithmetic.add_i16(plain, other)
+        }
+    } else {
+        if requested {
+            arithmetic.divide_i16(packed, other)
+        } else {
+            arithmetic.divide_i16(plain, other)
+        }
+    }
+    UInt8(result[0])
+}
+
+fn probe_i32(requested: Bool, kind: UInt64, seed: UInt64) -> UInt8 {
+    var left: [Int32; 5] = mem.filled(Int32(seed))
+    var right: [Int32; 5] = mem.filled(Int32(1))
+    if kind == 0 {
+        left[4] = Int32.max
+        right[4] = 1
+    } else if kind == 1 {
+        left[0] = Int32.min
+        right[0] = -1
+        right[1] = 0
+    } else {
+        right[0] = 0
+        left[1] = Int32.min
+        right[1] = -1
+    }
+    let plain: [Int32; 5] = bench.black_box(left)
+    let packed: @simd [Int32; 5] = bench.black_box(copy(plain))
+    let other = bench.black_box(right)
+    let result = if kind == 0 {
+        if requested {
+            arithmetic.add_i32(packed, other)
+        } else {
+            arithmetic.add_i32(plain, other)
+        }
+    } else {
+        if requested {
+            arithmetic.divide_i32(packed, other)
+        } else {
+            arithmetic.divide_i32(plain, other)
+        }
+    }
+    UInt8(result[0])
+}
+
+fn probe_i64(requested: Bool, kind: UInt64, seed: UInt64) -> UInt8 {
+    var left: [Int64; 3] = mem.filled(Int64(seed))
+    var right: [Int64; 3] = mem.filled(Int64(1))
+    if kind == 0 {
+        left[2] = Int64.max
+        right[2] = 1
+    } else if kind == 1 {
+        left[0] = Int64.min
+        right[0] = -1
+        right[1] = 0
+    } else {
+        right[0] = 0
+        left[1] = Int64.min
+        right[1] = -1
+    }
+    let plain: [Int64; 3] = bench.black_box(left)
+    let packed: @simd [Int64; 3] = bench.black_box(copy(plain))
+    let other = bench.black_box(right)
+    let result = if kind == 0 {
+        if requested {
+            arithmetic.add_i64(packed, other)
+        } else {
+            arithmetic.add_i64(plain, other)
+        }
+    } else {
+        if requested {
+            arithmetic.divide_i64(packed, other)
+        } else {
+            arithmetic.divide_i64(plain, other)
+        }
+    }
+    UInt8(result[0])
+}
+
+fn probe_u8(requested: Bool, kind: UInt64, seed: UInt64) -> UInt8 {
+    var left: [UInt8; 17] = mem.filled(UInt8(seed))
+    var right: [UInt8; 17] = mem.filled(UInt8(1))
+    if kind == 0 {
+        left[16] = UInt8.max
+        right[16] = 1
+    } else {
+        right[16] = 0
+    }
+    let plain: [UInt8; 17] = bench.black_box(left)
+    let packed: @simd [UInt8; 17] = bench.black_box(copy(plain))
+    let other = bench.black_box(right)
+    let result = if kind == 0 {
+        if requested {
+            arithmetic.add_u8(packed, other)
+        } else {
+            arithmetic.add_u8(plain, other)
+        }
+    } else {
+        if requested {
+            arithmetic.divide_u8(packed, other)
+        } else {
+            arithmetic.divide_u8(plain, other)
+        }
+    }
+    UInt8(result[0])
+}
+
+fn probe_u16(requested: Bool, kind: UInt64, seed: UInt64) -> UInt8 {
+    var left: [UInt16; 9] = mem.filled(UInt16(seed))
+    var right: [UInt16; 9] = mem.filled(UInt16(1))
+    if kind == 0 {
+        left[8] = UInt16.max
+        right[8] = 1
+    } else {
+        right[8] = 0
+    }
+    let plain: [UInt16; 9] = bench.black_box(left)
+    let packed: @simd [UInt16; 9] = bench.black_box(copy(plain))
+    let other = bench.black_box(right)
+    let result = if kind == 0 {
+        if requested {
+            arithmetic.add_u16(packed, other)
+        } else {
+            arithmetic.add_u16(plain, other)
+        }
+    } else {
+        if requested {
+            arithmetic.divide_u16(packed, other)
+        } else {
+            arithmetic.divide_u16(plain, other)
+        }
+    }
+    UInt8(result[0])
+}
+
+fn probe_u32(requested: Bool, kind: UInt64, seed: UInt64) -> UInt8 {
+    var left: [UInt32; 5] = mem.filled(UInt32(seed))
+    var right: [UInt32; 5] = mem.filled(UInt32(1))
+    if kind == 0 {
+        left[4] = UInt32.max
+        right[4] = 1
+    } else {
+        right[4] = 0
+    }
+    let plain: [UInt32; 5] = bench.black_box(left)
+    let packed: @simd [UInt32; 5] = bench.black_box(copy(plain))
+    let other = bench.black_box(right)
+    let result = if kind == 0 {
+        if requested {
+            arithmetic.add_u32(packed, other)
+        } else {
+            arithmetic.add_u32(plain, other)
+        }
+    } else {
+        if requested {
+            arithmetic.divide_u32(packed, other)
+        } else {
+            arithmetic.divide_u32(plain, other)
+        }
+    }
+    UInt8(result[0])
+}
+
+fn probe_u64(requested: Bool, kind: UInt64, seed: UInt64) -> UInt8 {
+    var left: [UInt64; 3] = mem.filled(UInt64(seed))
+    var right: [UInt64; 3] = mem.filled(UInt64(1))
+    if kind == 0 {
+        left[2] = UInt64.max
+        right[2] = 1
+    } else {
+        right[2] = 0
+    }
+    let plain: [UInt64; 3] = bench.black_box(left)
+    let packed: @simd [UInt64; 3] = bench.black_box(copy(plain))
+    let other = bench.black_box(right)
+    let result = if kind == 0 {
+        if requested {
+            arithmetic.add_u64(packed, other)
+        } else {
+            arithmetic.add_u64(plain, other)
+        }
+    } else {
+        if requested {
+            arithmetic.divide_u64(packed, other)
+        } else {
+            arithmetic.divide_u64(plain, other)
+        }
+    }
+    UInt8(result[0])
+}
+fn main() -> UInt8 {
+    let count = env.args().count()
+    if count == 1 {
+        return 0
+    }
+    let selector = count - 2
+    let requested = selector % 2 == 1
+    let seed = bench.black_box((selector / 2) % 2 + 1)
+    match selector / 2 {
+        0 => probe_i8(requested, 0, seed),
+        1 => probe_i8(requested, 1, seed),
+        2 => probe_i8(requested, 2, seed),
+        3 => probe_i16(requested, 0, seed),
+        4 => probe_i16(requested, 1, seed),
+        5 => probe_i16(requested, 2, seed),
+        6 => probe_i32(requested, 0, seed),
+        7 => probe_i32(requested, 1, seed),
+        8 => probe_i32(requested, 2, seed),
+        9 => probe_i64(requested, 0, seed),
+        10 => probe_i64(requested, 1, seed),
+        11 => probe_i64(requested, 2, seed),
+        12 => probe_u8(requested, 0, seed),
+        13 => probe_u8(requested, 1, seed),
+        14 => probe_u16(requested, 0, seed),
+        15 => probe_u16(requested, 1, seed),
+        16 => probe_u32(requested, 0, seed),
+        17 => probe_u32(requested, 1, seed),
+        18 => probe_u64(requested, 0, seed),
+        19 => probe_u64(requested, 1, seed),
+        _ => 99,
+    }
+}
