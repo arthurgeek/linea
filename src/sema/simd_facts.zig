@@ -76,6 +76,21 @@ pub const Graph = struct {
         self.queue.appendAssumeCapacity(id);
     }
 
+    pub const Targets = struct {
+        graph: *const Graph,
+        edge: u32,
+        pub fn next(self: *Targets) ?FactId {
+            if (self.edge == no_edge) return null;
+            const edge = self.graph.edges.items[self.edge];
+            self.edge = edge.next;
+            return edge.target;
+        }
+    };
+
+    pub fn targets(self: *const Graph, source: FactId) Targets {
+        return .{ .graph = self, .edge = self.nodes.items[source.index()].first_edge };
+    }
+
     pub fn solve(self: *Graph) void {
         std.debug.assert(!self.sealed);
         while (self.cursor < self.queue.items.len) : (self.cursor += 1) {
@@ -107,6 +122,168 @@ pub const Graph = struct {
         std.debug.assert(self.sealed);
         return self.lowerBound(id);
     }
+};
+
+/// Symbolic inputs belong to logical bodies; zero names a written request.
+pub const OriginId = enum(u32) { constant = 0, _ };
+pub const SupportId = enum(u32) { empty = 0, _ };
+
+/// Canonical persistent sets of request origins. Patricia branches share their
+/// unchanged subtrees, so a common join feeding many outputs is one root, not
+/// an output × input relation. Union and substitution caches live for this pass.
+/// Trie recursion is bounded by the 32 bits of OriginId, never source depth.
+pub const Supports = struct {
+    const Branch = struct { bit: u5, zero: SupportId, one: SupportId };
+    const Key = union(enum) { input: OriginId, branch: Branch };
+    const Node = struct { key: Key, sample: u32 };
+    const Pair = struct { first: SupportId, second: SupportId };
+    pub const Binding = struct { origin: OriginId, value: SupportId };
+
+    gpa: std.mem.Allocator,
+    nodes: std.ArrayList(Node) = .empty,
+    known: std.AutoHashMapUnmanaged(Key, SupportId) = .empty,
+    unions: std.AutoHashMapUnmanaged(Pair, SupportId) = .empty,
+    union_visits: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator) Supports {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *Supports) void {
+        self.nodes.deinit(self.gpa);
+        self.known.deinit(self.gpa);
+        self.unions.deinit(self.gpa);
+    }
+
+    fn node(self: *const Supports, id: SupportId) Node {
+        std.debug.assert(id != .empty);
+        return self.nodes.items[@intFromEnum(id) - 1];
+    }
+
+    fn intern(self: *Supports, key: Key) !SupportId {
+        const slot = try self.known.getOrPut(self.gpa, key);
+        if (slot.found_existing) return slot.value_ptr.*;
+        errdefer _ = self.known.remove(key);
+        const ordinal = std.math.cast(u32, self.nodes.items.len + 1) orelse return error.OutOfMemory;
+        const sample = switch (key) {
+            .input => |origin| @intFromEnum(origin),
+            .branch => |branch| self.node(branch.zero).sample,
+        };
+        try self.nodes.append(self.gpa, .{ .key = key, .sample = sample });
+        const id: SupportId = @enumFromInt(ordinal);
+        slot.value_ptr.* = id;
+        return id;
+    }
+
+    pub fn input(self: *Supports, origin: OriginId) !SupportId {
+        return self.intern(.{ .input = origin });
+    }
+
+    fn rank(node_value: Node) i8 {
+        return switch (node_value.key) {
+            .input => -1,
+            .branch => |branch| branch.bit,
+        };
+    }
+
+    pub fn join(self: *Supports, first: SupportId, second: SupportId) std.mem.Allocator.Error!SupportId {
+        if (first == .empty) return second;
+        if (second == .empty or first == second) return first;
+        const pair: Pair = if (@intFromEnum(first) < @intFromEnum(second))
+            .{ .first = first, .second = second }
+        else
+            .{ .first = second, .second = first };
+        if (self.unions.get(pair)) |known| return known;
+        self.union_visits += 1;
+        const a = self.node(first);
+        const b = self.node(second);
+        const ar = rank(a);
+        const br = rank(b);
+        const differing = a.sample ^ b.sample;
+        const split: i8 = if (differing == 0) -1 else @intCast(31 - @clz(differing));
+        const result = if (split > @max(ar, br)) separated: {
+            const bit: u5 = @intCast(split);
+            const first_zero = a.sample & (@as(u32, 1) << bit) == 0;
+            break :separated try self.intern(.{ .branch = .{ .bit = bit, .zero = if (first_zero) first else second, .one = if (first_zero) second else first } });
+        } else if (ar == br) matching: {
+            std.debug.assert(ar >= 0);
+            break :matching try self.intern(.{ .branch = .{
+                .bit = a.key.branch.bit,
+                .zero = try self.join(a.key.branch.zero, b.key.branch.zero),
+                .one = try self.join(a.key.branch.one, b.key.branch.one),
+            } });
+        } else if (ar > br) contained: {
+            var branch = a.key.branch;
+            if (b.sample & (@as(u32, 1) << branch.bit) == 0)
+                branch.zero = try self.join(branch.zero, second)
+            else
+                branch.one = try self.join(branch.one, second);
+            break :contained try self.intern(.{ .branch = branch });
+        } else contained: {
+            var branch = b.key.branch;
+            if (a.sample & (@as(u32, 1) << branch.bit) == 0)
+                branch.zero = try self.join(first, branch.zero)
+            else
+                branch.one = try self.join(first, branch.one);
+            break :contained try self.intern(.{ .branch = branch });
+        };
+        try self.unions.put(self.gpa, pair, result);
+        return result;
+    }
+
+    pub fn contains(self: *const Supports, root: SupportId, origin: OriginId) bool {
+        var at = root;
+        while (at != .empty) {
+            const value = self.node(at);
+            switch (value.key) {
+                .input => |held| return held == origin,
+                .branch => |branch| at = if (@intFromEnum(origin) & (@as(u32, 1) << branch.bit) == 0) branch.zero else branch.one,
+            }
+        }
+        return false;
+    }
+
+    /// One immutable call substitution. Its index is sized by the callee's
+    /// actual input ports; all outputs share one memo of visited support nodes.
+    /// A changed input mapping owns a fresh substitution, never stale results.
+    pub const Substitution = struct {
+        gpa: std.mem.Allocator,
+        store: *Supports,
+        inputs: std.AutoHashMapUnmanaged(OriginId, SupportId) = .empty,
+        memo: std.AutoHashMapUnmanaged(SupportId, SupportId) = .empty,
+        visits: usize = 0,
+
+        pub fn init(gpa: std.mem.Allocator, store: *Supports, bindings: []const Binding) !Substitution {
+            var self: Substitution = .{ .gpa = gpa, .store = store };
+            errdefer self.deinit();
+            for (bindings) |binding| {
+                std.debug.assert(binding.origin != .constant);
+                const slot = try self.inputs.getOrPut(gpa, binding.origin);
+                std.debug.assert(!slot.found_existing);
+                slot.value_ptr.* = binding.value;
+            }
+            return self;
+        }
+
+        pub fn deinit(self: *Substitution) void {
+            self.inputs.deinit(self.gpa);
+            self.memo.deinit(self.gpa);
+        }
+
+        pub fn apply(self: *Substitution, root: SupportId) std.mem.Allocator.Error!SupportId {
+            if (root == .empty) return .empty;
+            if (self.memo.get(root)) |known| return known;
+            self.visits += 1;
+            const value = self.store.node(root);
+            const result = switch (value.key) {
+                .input => |origin| if (origin == .constant) root else self.inputs.get(origin) orelse
+                    @panic("compiler defect: request summary input has no call substitution"),
+                .branch => |branch| try self.store.join(try self.apply(branch.zero), try self.apply(branch.one)),
+            };
+            try self.memo.put(self.gpa, root, result);
+            return result;
+        }
+    };
 };
 
 pub const ComponentId = enum(u32) { root = 0, _ };
@@ -257,4 +434,75 @@ test "simd facts owned insertion survives a post-insert allocation failure" {
             try facts.expressions.put(gpa, .at(1), @enumFromInt(0));
         }
     }.run, .{});
+}
+
+test "simd shared support DAG keeps dense fanout and substitutions compact" {
+    const width = 256;
+    var store = Supports.init(testing.allocator);
+    defer store.deinit();
+    var common: SupportId = .empty;
+    var mapping: [width]Supports.Binding = undefined;
+    for (0..width) |i| {
+        const origin: OriginId = @enumFromInt(@as(u32, @intCast(i + 1)));
+        common = try store.join(common, try store.input(origin));
+        mapping[i] = .{ .origin = origin, .value = try store.input(@enumFromInt(@as(u32, @intCast(i + width + 1)))) };
+    }
+    // All output ports name this shared formula; substitution must traverse it
+    // once for the call, rather than expanding every output × input pair.
+    var substitution = try Supports.Substitution.init(testing.allocator, &store, &mapping);
+    defer substitution.deinit();
+    var selected: SupportId = .empty;
+    for (0..width) |_| {
+        const result = try substitution.apply(common);
+        if (selected == .empty) selected = result else try testing.expectEqual(selected, result);
+    }
+    try testing.expectEqual(@as(usize, 2 * width - 1), substitution.visits);
+    try testing.expect(store.nodes.items.len < 16 * width);
+    try testing.expect(store.union_visits < 16 * width);
+    // A literal request is independent of the function's formal inputs.
+    const forced = try store.join(common, try store.input(.constant));
+    const mapped = try substitution.apply(forced);
+    try testing.expect(store.contains(mapped, .constant));
+    try testing.expect(!store.contains(selected, .constant));
+    var no_inputs = try Supports.Substitution.init(testing.allocator, &store, &.{});
+    defer no_inputs.deinit();
+    try testing.expectEqual(try store.input(.constant), try no_inputs.apply(try store.input(.constant)));
+}
+
+test "simd shared support DAG is canonical under union and source order" {
+    var store = Supports.init(testing.allocator);
+    defer store.deinit();
+    const first = try store.input(@enumFromInt(1));
+    const second = try store.input(@enumFromInt(17));
+    const third = try store.input(@enumFromInt(256));
+    const forward = try store.join(try store.join(first, second), third);
+    const reverse = try store.join(third, try store.join(second, first));
+    try testing.expectEqual(forward, reverse);
+    try testing.expectEqual(forward, try store.join(forward, first));
+    try testing.expectEqual(forward, try store.join(.empty, forward));
+}
+
+fn exerciseSupportAllocationFailure(gpa: std.mem.Allocator) !void {
+    var store = Supports.init(gpa);
+    defer store.deinit();
+    const first = try store.input(@enumFromInt(1));
+    const second = try store.input(@enumFromInt(2));
+    const third = try store.input(@enumFromInt(17));
+    const common = try store.join(first, second);
+    const forced = try store.join(common, try store.input(.constant));
+    var substitution = try Supports.Substitution.init(gpa, &store, &.{
+        .{ .origin = @enumFromInt(1), .value = .empty },
+        .{ .origin = @enumFromInt(2), .value = third },
+    });
+    defer substitution.deinit();
+    const mapped = try substitution.apply(forced);
+    try testing.expect(store.contains(mapped, .constant));
+    try testing.expect(store.contains(mapped, @enumFromInt(17)));
+    try testing.expect(!store.contains(mapped, @enumFromInt(1)));
+    try testing.expect(!store.contains(mapped, @enumFromInt(2)));
+    try testing.expectEqual(mapped, try substitution.apply(forced));
+}
+
+test "simd shared support DAG allocation failures preserve one owner" {
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseSupportAllocationFailure, .{});
 }

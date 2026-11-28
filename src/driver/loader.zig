@@ -8867,6 +8867,57 @@ test "simd publication retains function addresses and foreign callbacks" {
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
 }
 
+test "simd final demand avoids pending return context signatures" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn early(values: [Float32; 4]) -> [Float32; 4] { copy(values) }
+        \\fn late(values: [Float32; 4]) -> [Float32; 4] { early(early(values)) }
+        \\fn merge(left: [Float32; 4], right: [Float32; 4]) -> [Float32; 4] { left + right }
+        \\fn main() -> UInt8 {
+        \\    let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let short = early(values)
+        \\    let long = late(values)
+        \\    let result = merge(short, long)
+        \\    UInt8(result[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var requested: usize = 0;
+    var merge_instance: @import("../sema/instantiate.zig").InstanceId = .none;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.representations.len != 0) requested += 1;
+        if (instance.key.body == .declaration and std.mem.eql(u8, ast.tokenText(ast.declName(instance.key.body.declaration)), "merge")) {
+            try testing.expectEqualSlices(bool, &.{ true, true }, instance.key.representations);
+            try testing.expect(merge_instance == .none);
+            merge_instance = .at(@intCast(ordinal));
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), requested);
+    try testing.expect(merge_instance != .none);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    var vector_ops: usize = 0;
+    for (module.functions[merge_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+        vector_ops += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), vector_ops);
+    // Three real signatures: early(Q), late(Q), merge(Q,Q). A pending late
+    // result must not create merge(Q,P) before the same dependency settles.
+    try testing.expectEqual(requested, instances.builder.request_contexts_created);
+}
+
 test "simd recursive request context keys preserve parameter order under source permutations" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
@@ -8947,6 +8998,7 @@ test "simd recursive request context keys preserve parameter order under source 
                 try testing.expectEqual(@as(usize, 1), recursive_calls);
             }
             try testing.expectEqual(@as([2][3]bool, @splat(@splat(true))), signatures);
+            try testing.expectEqual(@as(usize, 4), instances.builder.request_contexts_created);
         }
     }
 }

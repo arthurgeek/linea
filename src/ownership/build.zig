@@ -1043,6 +1043,13 @@ const Builder = struct {
     /// consuming. Nothing about the operator decides it.
     fn expr(self: *Builder, id: ExprId, position: Position) std.mem.Allocator.Error!void {
         if (id == ExprId.none) return;
+        // Checking already distinguished a function/constructor address from
+        // runtime indexing. Its generic arguments are type syntax, not values
+        // to execute. Closures keep the ordinary capture-source walk below.
+        if (self.calls.functionValueOf(self.typing, id)) |function_value| switch (function_value.target) {
+            .declared, .constructor => return,
+            .closure => {},
+        };
         if (self.typing.borrowed_temporaries.contains(id)) try self.noteTemporary(id);
 
         const tag = self.ast.exprTag(id);
