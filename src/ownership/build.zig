@@ -3694,3 +3694,50 @@ test "semantic value flow retains numeric joins and executed defer sites without
     try testing.expectEqual(@as(usize, 4), retained_numeric);
     try testing.expectEqual(@as(usize, 2), retained_placed);
 }
+
+test "semantic value flow retains checked writable parameter and capture inputs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var sink = Sink.init(scratch);
+    var interner: Interner = .empty;
+    const source: Source = .{ .path = "inputs.lin", .text =
+        \\fn update(inout values: [UInt8; 2]) { values = [3, 4] }
+        \\fn outer(inout values: [UInt8; 2]) {
+        \\    var change = inout [inout values] || { values = [5, 6] }
+        \\    &change()
+        \\    update(&values)
+        \\}
+        \\fn main() -> UInt8 { var values: [UInt8; 2] = [1, 2]; outer(&values); values[0] }
+    };
+    const tokens = try tokenize(scratch, &source, .from(0), &sink, &interner);
+    var ast = try parse(scratch, &source, .from(0), tokens, &sink);
+    var res = try resolve_mod.resolveTree(scratch, &ast, &sink);
+    var typing = try typecheckTree(scratch, &res, &sink);
+    try testing.expect(!sink.hasErrors());
+    var cfg = try build(testing.allocator, &res.expanded, &res.resolution, &typing);
+    var cfg_alive = true;
+    defer if (cfg_alive) cfg.deinit(testing.allocator);
+    const cancelled: std.AutoHashMapUnmanaged(cfg_mod.Placement, void) = .empty;
+    var retained = try cfg_mod.ValueFlow.init(testing.allocator, scratch, &cfg, &cancelled);
+    defer retained.deinit(testing.allocator);
+    var total: usize = 0;
+    var captures: usize = 0;
+    for (cfg.functions) |function| {
+        const key: cfg_mod.ValueFlow.BodyKey = if (function.decl != .none) .{ .declaration = function.decl } else .{ .closure = function.lambda };
+        const body = retained.bodyFor(key).?;
+        const writable = retained.writebacksOf(body);
+        try testing.expectEqualSlices(resolve_mod.BindingId, function.inouts, writable);
+        total += writable.len;
+        for (writable) |binding| if (res.resolution.kindOf(binding) == .capture) {
+            captures += 1;
+        };
+    }
+    try testing.expectEqual(@as(usize, 3), total);
+    try testing.expectEqual(@as(usize, 1), captures);
+    cfg.deinit(testing.allocator);
+    cfg_alive = false;
+    total = 0;
+    for (retained.bodies) |body| total += retained.writebacksOf(body).len;
+    try testing.expectEqual(@as(usize, 3), total);
+}

@@ -275,10 +275,14 @@ fn checkBodies(
     for (cfg.uncaptured) |u| try c.reportUncaptured(u);
     for (cfg.functions) |*f| try c.function(f);
     try c.reportDeadSchedules();
-    try @import("dependencies.zig").check(gpa, program, res, typing, &cfg, &c.cancelled.at, sink);
+    var aliases: @import("dependencies.zig").AliasProjection = .{};
+    defer aliases.deinit(gpa, retained);
+    try @import("dependencies.zig").checkWithAliases(gpa, retained, program, res, typing, &cfg, &c.cancelled.at, sink, &aliases);
     var plan = try DisposalPlan.init(retained, cfg.placements, &c.cancelled.at, cfg.ops, &cfg.static_reads);
     errdefer plan.deinit(retained);
-    plan.value_flow = try cfg_mod.ValueFlow.init(retained, scratch, &cfg, &c.cancelled.at);
+    plan.value_flow = try cfg_mod.ValueFlow.initWithCallInputs(retained, scratch, &cfg, &c.cancelled.at, &aliases.inputs);
+    plan.value_flow.aliases = aliases.routes;
+    aliases.routes = .{};
     @memcpy(@constCast(plan.value_flow.dominators), dominator_answers);
     return plan;
 }

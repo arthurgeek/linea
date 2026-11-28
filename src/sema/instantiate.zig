@@ -1434,8 +1434,17 @@ const SourceBody = struct {
     decl: DeclId,
     body: ExprId,
     params: []const BindingId,
+    captures: []const @import("resolve.zig").ResolvedCapture = &.{},
     returns: TypeId,
     signature: TypeId,
+
+    fn inputCount(self: SourceBody) usize {
+        return self.params.len + self.captures.len;
+    }
+
+    fn inputBinding(self: SourceBody, ordinal: usize) BindingId {
+        return if (ordinal < self.params.len) self.params[ordinal] else self.captures[ordinal - self.params.len].binding;
+    }
 };
 
 fn sourceBody(ast: *const Ast, resolution: *const Resolution, typing: *const Typing, key: InstanceKey) ?SourceBody {
@@ -1455,6 +1464,7 @@ fn sourceBody(ast: *const Ast, resolution: *const Resolution, typing: *const Typ
                 .decl = descriptor.enclosing,
                 .body = descriptor.body,
                 .params = resolution.closureParameters(closure),
+                .captures = resolution.closureCaptures(closure),
                 .returns = signature.result,
                 .signature = descriptor.signature,
             };
@@ -1691,7 +1701,7 @@ const Discovery = struct {
                 .constructor => |constructor| {
                     _ = try self.reference(.{ .body = .{ .constructor = constructor }, .args = self.instance.args, .self_ty = self.instance.self_ty, .impl_args = self.instance.impl_args });
                 },
-                .closure => try self.closureReached(value.closure_type),
+                .closure => try self.closureReached(value.closure_type, null),
                 .declared => |decl| {
                     const args = try self.gpa.alloc(TypeId, value.type_args.len);
                     defer self.gpa.free(args);
@@ -1934,10 +1944,16 @@ const Discovery = struct {
 
     /// Interns the closure instance a value of `written` runs as, read at this
     /// instance; a value of any other callable type names no body here.
-    fn closureReached(self: *Discovery, written: TypeId) std.mem.Allocator.Error!void {
+    fn closureReached(self: *Discovery, written: TypeId, call_expression: ?ExprId) std.mem.Allocator.Error!void {
         const concrete = try self.through(written);
         switch (self.pool.get(concrete)) {
-            .closure => |closure| _ = try self.reference(closureKey(self.pool, closure)),
+            .closure => |closure| {
+                const key = closureKey(self.pool, closure);
+                if (call_expression) |expression|
+                    try self.internCalled(expression, key)
+                else
+                    _ = try self.reference(key);
+            },
             else => {},
         }
     }
@@ -1956,11 +1972,11 @@ const Discovery = struct {
         const named = switch (normal.target) {
             .closure_recovery, .array_view, .array_length => return,
             .declared => |decl| decl,
-            .closure => return self.closureReached(self.typing.exprType(call_node.callee)),
+            .closure => return self.closureReached(self.typing.exprType(call_node.callee), id),
             // A callable typed by a generic parameter reaches the closure body
             // that parameter settles to; any other callable is called
             // indirectly and names no body.
-            .generic_callable => |parameter| return self.closureReached(parameter),
+            .generic_callable => |parameter| return self.closureReached(parameter, id),
             .indirect, .erased => return,
         };
         if (try self.renderedInterpolation(id, named)) return;
@@ -3162,6 +3178,7 @@ const RequestBody = struct {
     placement: ?@import("../ownership/cfg.zig").Placement = null,
     unplaced_calls: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
     placed_calls: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    alias_inputs: @import("../ownership/cfg.zig").OpRange = .{ .start = 0, .end = 0 },
 
     fn build(flow: *RequestFlow, owner: InstanceId) !void {
         const key = flow.out.builder.instances.items[owner.index()].key;
@@ -3178,13 +3195,26 @@ const RequestBody = struct {
         defer body.loops.deinit(flow.gpa);
         defer body.unplaced_calls.deinit(flow.gpa);
         defer body.placed_calls.deinit(flow.gpa);
+        const execution_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = if (key.body == .closure)
+            .{ .closure = flow.typing.closureOf(key.body.closure).expr }
+        else
+            .{ .declaration = source.decl };
+        // Generated constructors borrow their enclosing declaration only for
+        // generic scope. They have no authored execution stream of their own.
+        const execution_body = if (source.body == .none) null else flow.disposals.value_flow.bodyFor(execution_key);
+        var writeback_bindings: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
+        defer writeback_bindings.deinit(flow.gpa);
+        if (execution_body) |execution| for (flow.disposals.value_flow.writebacksOf(execution)) |binding| {
+            try writeback_bindings.put(flow.gpa, binding, {});
+        };
         const written = if (key.body == .closure)
             ast.lambda(flow.typing.closureOf(key.body.closure).expr).params
         else
             ast.declParams(source.decl);
-        std.debug.assert(key.representations.len == 0 or key.representations.len == source.params.len);
+        std.debug.assert(key.representations.len == 0 or key.representations.len == source.inputCount());
         var component_cursor: usize = 0;
-        for (source.params, 0..) |binding, ordinal| {
+        for (0..source.inputCount()) |ordinal| {
+            const binding = source.inputBinding(ordinal);
             const request = ordinal < written.len and writtenSimdRequest(ast, flow.resolution, written[ordinal].written);
             const supplied = key.representations.len != 0 and key.representations[ordinal];
             const fact = try flow.createValue(try body.through(flow.typing.bindingType(binding)), request or supplied);
@@ -3199,7 +3229,7 @@ const RequestBody = struct {
             }
             try body.binding_requests.put(flow.gpa, binding, request);
             try body.define(binding, fact);
-            if (ordinal < written.len and written[ordinal].convention == .inout) {
+            if (writeback_bindings.contains(binding)) {
                 const exit = try flow.graph().add(request);
                 try facts.writebacks.put(flow.gpa, .{ .parameter = @intCast(ordinal), .component = .root }, exit);
             }
@@ -3211,13 +3241,6 @@ const RequestBody = struct {
         else
             ast.declReturnRef(source.decl);
         try facts.results.append(flow.gpa, try flow.createValue(answer, writtenSimdRequest(ast, flow.resolution, result_written)));
-        const execution_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = if (key.body == .closure)
-            .{ .closure = flow.typing.closureOf(key.body.closure).expr }
-        else
-            .{ .declaration = source.decl };
-        // Generated constructors borrow their enclosing declaration only for
-        // generic scope. They have no authored execution stream of their own.
-        const execution_body = if (source.body == .none) null else flow.disposals.value_flow.bodyFor(execution_key);
         const used_execution = if (execution_body) |execution| try body.fromFlow(execution) else false;
         if (!used_execution) {
             if (source.body != .none) {
@@ -3246,7 +3269,8 @@ const RequestBody = struct {
             const range = execution.blocks[block_ordinal].operations;
             for (range.start..range.end) |ordinal| {
                 const tag = operations.items(.tag)[ordinal];
-                if (tag == .lent or tag == .value) return false;
+                if (tag == .lent) return false;
+                if (tag == .value and (operations.items(.projection)[ordinal] != .field or self.flow.program.ast.exprTag(operations.items(.expression)[ordinal]) != .lambda)) return false;
             }
         }
         var consumer = try RequestExecution.init(self, source);
@@ -3320,7 +3344,33 @@ const RequestBody = struct {
                     if (source != .none) try self.join(try self.expr(source), self.facts.results.items[0]);
                     try self.publishWritebacks();
                 },
-                .held, .committed => {},
+                .value => {
+                    // The checked execution stream emits each environment
+                    // field after its own initializer, before the next one.
+                    const expression = operations.items(.expression)[ordinal];
+                    const ty = try self.through(self.flow.typing.exprType(expression));
+                    const destination = self.expressionFact(expression) orelse fresh: {
+                        const fact = try self.flow.createValue(ty, false);
+                        try self.noteExpression(expression, fact);
+                        break :fresh fact;
+                    };
+                    // Field-name resolution belongs to checked Typing; the
+                    // reopened concrete type pool holds layout, not that map.
+                    const closure = self.flow.resolution.closures.closureOf(expression);
+                    const environment = self.flow.typing.closureOf(closure).environment;
+                    const field = self.flow.typing.fieldIndexByName(environment, operations.items(.projection)[ordinal].field).?;
+                    const child = try self.flow.values.project(self.flow, self.flow.values.by_fact.get(destination).?, .{ .field = @enumFromInt(field) });
+                    try self.join(try self.expr(operations.items(.source)[ordinal]), self.flow.values.rootFact(child));
+                },
+                .committed => {
+                    const expression = operations.items(.expression)[ordinal];
+                    if (self.flow.program.ast.exprTag(expression) == .call) {
+                        self.alias_inputs = operations.items(.alias_inputs)[ordinal];
+                        defer self.alias_inputs = .{ .start = 0, .end = 0 };
+                        _ = try self.expr(expression);
+                    }
+                },
+                .held => {},
                 else => unreachable,
             }
         }
@@ -3378,7 +3428,7 @@ const RequestBody = struct {
     fn publishWritebacks(self: *RequestBody) !void {
         var exits = self.facts.writebacks.iterator();
         while (exits.next()) |exit| {
-            const binding = self.source.params[exit.key_ptr.parameter];
+            const binding = self.source.inputBinding(exit.key_ptr.parameter);
             if (self.execution) |execution| {
                 try self.join(try execution.read(binding), exit.value_ptr.*);
             } else if (self.bindings.get(binding)) |definition| try self.join(definition.fact, exit.value_ptr.*);
@@ -3541,6 +3591,18 @@ const RequestBody = struct {
         try self.flow.transport(source, destination);
     }
 
+    fn writeRoot(self: *RequestBody, binding: BindingId, source: FactId, weak: bool) !void {
+        const flow = self.flow;
+        const replacement = try flow.createValue(try self.through(flow.typing.bindingType(binding)), self.binding_requests.get(binding) orelse false);
+        if (weak) {
+            if (self.execution) |execution| {
+                try self.join(try execution.read(binding), replacement);
+            } else if (self.bindings.get(binding)) |previous| try self.join(previous.fact, replacement);
+        }
+        try self.join(source, replacement);
+        try self.define(binding, replacement);
+    }
+
     fn writePlace(self: *RequestBody, expression: ExprId, source: FactId) !void {
         const flow = self.flow;
         const ast = &flow.program.ast;
@@ -3558,10 +3620,7 @@ const RequestBody = struct {
             else => return,
         } else return;
         if (path.items.len == 0) {
-            const replacement = try flow.createValue(try self.through(flow.typing.bindingType(binding)), self.binding_requests.get(binding) orelse false);
-            try self.join(source, replacement);
-            try self.define(binding, replacement);
-            return;
+            return self.writeRoot(binding, source, false);
         }
         const previous = if (self.execution) |execution|
             try execution.read(binding)
@@ -3776,9 +3835,79 @@ const RequestBody = struct {
     }
 
     fn captureSources(self: *RequestBody, id: ExprId) std.mem.Allocator.Error!void {
-        for (self.flow.program.ast.lambda(id).captures) |captured| {
-            _ = try self.expr(captured.source);
+        const flow = self.flow;
+        const root = self.expressionFact(id) orelse return;
+        const value = flow.values.by_fact.get(root).?;
+        const closure_type = RequestValues.ordinaryType(flow, flow.values.typeOf(value));
+        const has_environment = flow.out.pool.get(closure_type) == .closure;
+        for (flow.program.ast.lambda(id).captures, 0..) |captured, ordinal| {
+            const source = try self.expr(captured.source);
+            if (!has_environment) continue;
+            const destination = try flow.values.project(flow, value, .{ .field = @enumFromInt(ordinal) });
+            try self.join(source, flow.values.rootFact(destination));
         }
+    }
+
+    const CaptureCertainty = struct {
+        complete: bool = true,
+        targets: usize = 0,
+
+        fn consider(self: *CaptureCertainty, route: @import("../ownership/cfg.zig").AliasRoutes.Fact, same_loan: bool, duplicate: bool) bool {
+            if (!same_loan or route.origin.root == .none or route.origin.path != .root or route.origin.external or route.origin.temporary != .none or route.invalid != .none or route.ambient or route.symbolic or route.exclusions != .empty) {
+                self.complete = false;
+                return false;
+            }
+            if (!duplicate) self.targets += 1;
+            return true;
+        }
+
+        fn strong(self: CaptureCertainty, unattributed: bool) bool {
+            return self.complete and !unattributed and self.targets == 1;
+        }
+    };
+
+    fn captureWritebacks(self: *RequestBody, source: SourceBody, destinations: []const ?FactId) !void {
+        const flow = self.flow;
+        const aliases = &flow.disposals.value_flow.aliases;
+        const StringId = @import("../support/interner.zig").StringId;
+        const Target = struct { capture: usize, root: BindingId };
+        var names: std.AutoHashMapUnmanaged(StringId, usize) = .empty;
+        defer names.deinit(flow.gpa);
+        for (source.captures, 0..) |captured_input, ordinal| {
+            const name = flow.program.ast.tokenName(flow.resolution.captureNameToken(captured_input.binding));
+            try names.put(flow.gpa, name, ordinal);
+        }
+        var targets: std.AutoHashMapUnmanaged(Target, void) = .empty;
+        defer targets.deinit(flow.gpa);
+        const certainty = try flow.gpa.alloc(CaptureCertainty, source.captures.len);
+        defer flow.gpa.free(certainty);
+        @memset(certainty, .{});
+        var unattributed = false;
+        for (aliases.callInput(self.alias_inputs, .callee)) |route| {
+            if (route.carrier == .root) {
+                unattributed = true;
+                continue;
+            }
+            const carrier = aliases.pathAt(route.carrier);
+            if (carrier.step != .field) {
+                unattributed = true;
+                continue;
+            }
+            const ordinal = names.get(carrier.step.field) orelse {
+                unattributed = true;
+                continue;
+            };
+            if (destinations[ordinal] == null) continue;
+            if (carrier.tail != .root) {
+                certainty[ordinal].complete = false;
+                continue;
+            }
+            const target: Target = .{ .capture = ordinal, .root = route.origin.root };
+            if (!certainty[ordinal].consider(route, route.origin.lent == source.captures[ordinal].source, targets.contains(target))) continue;
+            try targets.put(flow.gpa, target, {});
+        }
+        var target = targets.keyIterator();
+        while (target.next()) |entry| try self.writeRoot(entry.root, destinations[entry.capture].?, !certainty[entry.capture].strong(unattributed));
     }
 
     fn call(self: *RequestBody, id: ExprId, result: FactId, array: bool) !void {
@@ -3845,6 +3974,27 @@ const RequestBody = struct {
             if (array and writtenSimdRequest(ast, flow.resolution, ast.declReturnRef(source.decl)))
                 try self.join(try flow.graph().add(true), result);
             return;
+        }
+        if (source.captures.len != 0) {
+            const closure_fact = try self.expr(node_call.callee);
+            const closure_value = flow.values.by_fact.get(closure_fact).?;
+            const closure_execution = flow.disposals.value_flow.bodyFor(.{ .closure = flow.typing.closureOf(key.body.closure).expr }).?;
+            var writable: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
+            defer writable.deinit(flow.gpa);
+            for (flow.disposals.value_flow.writebacksOf(closure_execution)) |binding| try writable.put(flow.gpa, binding, {});
+            const destinations = try flow.gpa.alloc(?FactId, source.captures.len);
+            defer flow.gpa.free(destinations);
+            @memset(destinations, null);
+            for (source.captures, 0..) |captured_input, ordinal| {
+                const captured = try flow.values.project(flow, closure_value, .{ .field = @enumFromInt(ordinal) });
+                try arguments.append(flow.gpa, flow.values.rootFact(captured));
+                if (writable.contains(captured_input.binding)) {
+                    const written = try flow.createValue(RequestValues.ordinaryType(flow, flow.values.typeOf(captured)), false);
+                    destinations[ordinal] = written;
+                    try writes.append(flow.gpa, .{ .parameter = @intCast(source.params.len + ordinal), .destination = written });
+                }
+            }
+            try self.captureWritebacks(source, destinations);
         }
         const owned: RequestFlow.Call = take: {
             const args = try arguments.toOwnedSlice(flow.gpa);
@@ -4310,4 +4460,39 @@ fn componentWalkAllocationFailure(gpa: std.mem.Allocator) !void {
 
 test "simd component walking allocation failures keep one path owner" {
     try testing.checkAllAllocationFailures(testing.allocator, componentWalkAllocationFailure, .{});
+}
+
+test "simd capture write certainty includes unsupported alias alternatives" {
+    const AliasRoutes = @import("../ownership/cfg.zig").AliasRoutes;
+    const precise: AliasRoutes.Fact = .{
+        .carrier = .root,
+        .origin = .{ .root = @enumFromInt(4), .path = .root, .external = false, .temporary = .none, .lent = @enumFromInt(8) },
+        .invalid = .none,
+        .ambient = false,
+        .symbolic = false,
+        .exclusions = .empty,
+    };
+    var single: RequestBody.CaptureCertainty = .{};
+    try std.testing.expect(single.consider(precise, true, false));
+    try std.testing.expect(single.consider(precise, true, true));
+    try std.testing.expect(single.strong(false));
+    try std.testing.expect(!single.strong(true));
+    var alternatives = [_]AliasRoutes.Fact{precise} ** 7;
+    alternatives[0].origin.path = @enumFromInt(1);
+    alternatives[1].origin.external = true;
+    alternatives[2].ambient = true;
+    alternatives[3].symbolic = true;
+    alternatives[4].exclusions = @enumFromInt(1);
+    alternatives[5].invalid = @enumFromInt(9);
+    alternatives[6].origin.root = .none;
+    for (alternatives) |alternative| {
+        var mixed: RequestBody.CaptureCertainty = .{};
+        try std.testing.expect(mixed.consider(precise, true, false));
+        try std.testing.expect(!mixed.consider(alternative, true, false));
+        try std.testing.expect(!mixed.strong(false));
+    }
+    var different_loan: RequestBody.CaptureCertainty = .{};
+    try std.testing.expect(different_loan.consider(precise, true, false));
+    try std.testing.expect(!different_loan.consider(precise, false, true));
+    try std.testing.expect(!different_loan.strong(false));
 }

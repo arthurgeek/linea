@@ -1,0 +1,44 @@
+import transport
+import std.bench
+import std.env
+
+fn main() -> UInt8 {
+    let offset = Float32(env.args().count())
+    let plain: [Float32; 4] = bench.black_box([offset + 1.0, offset + 2.0, offset + 3.0, offset + 4.0])
+    let qualified: @simd [Float32; 4] = copy(plain)
+    let aliased: transport.Requested = copy(plain)
+    let alias_plain = transport.alias_consumer(plain)
+    let alias_requested = transport.alias_consumer(aliased)
+    let result_plain = transport.result_consumer(transport.ordinary_result(plain))
+    let result_requested = transport.result_consumer(transport.requested_result(plain))
+    let returned_plain = transport.returned_consumer(transport.choose(bench.black_box(true), plain, plain))
+    let returned_early = transport.returned_consumer(transport.choose(bench.black_box(true), qualified, plain))
+    let returned_tail = transport.returned_consumer(transport.choose(bench.black_box(false), plain, qualified))
+    let forward = transport.independent(qualified, plain)
+    let reverse = transport.independent(plain, qualified)
+    let generic_first_requested = transport.generic_consumer(forward._0)
+    let generic_second_plain = transport.generic_consumer(forward._1)
+    let generic_first_plain = transport.generic_consumer(reverse._0)
+    let generic_second_requested = transport.generic_consumer(reverse._1)
+    var captured: [Float32; 4] = copy(plain)
+    let capture_plain = transport.capture_consumer(captured)
+    var promote = inout [inout captured, qualified] || {
+        captured = copy(qualified)
+    }
+    &promote()
+    let capture_requested = transport.capture_consumer(captured)
+    var overwrite = inout [inout captured, plain] || {
+        captured = copy(plain)
+    }
+    &overwrite()
+    let capture_overwritten = transport.capture_consumer(captured)
+    let answers = [alias_plain, alias_requested, result_plain, result_requested, returned_plain, returned_early, returned_tail, generic_first_requested, generic_second_plain, generic_first_plain, generic_second_requested, capture_plain, capture_requested, capture_overwritten]
+    for answer in answers {
+        for lane in UInt64(0)..4 {
+            if answer[lane].to_bits() != (plain[lane] + plain[lane]).to_bits() {
+                return 1
+            }
+        }
+    }
+    0
+}

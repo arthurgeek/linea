@@ -873,7 +873,25 @@ const Store = struct {
     }
 };
 
+pub const AliasProjection = struct {
+    routes: cfg_mod.AliasRoutes = .{},
+    inputs: std.AutoHashMapUnmanaged(OpId, cfg_mod.OpRange) = .empty,
+    pub fn deinit(self: *AliasProjection, scratch: Allocator, retained: Allocator) void {
+        self.routes.deinit(retained);
+        self.inputs.deinit(scratch);
+    }
+};
+const AliasTarget = struct { retained: Allocator, projection: *AliasProjection };
+
 pub fn check(gpa: Allocator, program: *const ExpandedProgram, res: *const Resolution, typing: *const Typing, cfg: *const Cfg, cancelled: *const std.AutoHashMapUnmanaged(cfg_mod.Placement, void), sink: *Sink) !void {
+    return checkWithAliasTarget(gpa, program, res, typing, cfg, cancelled, sink, null);
+}
+
+pub fn checkWithAliases(gpa: Allocator, retained: Allocator, program: *const ExpandedProgram, res: *const Resolution, typing: *const Typing, cfg: *const Cfg, cancelled: *const std.AutoHashMapUnmanaged(cfg_mod.Placement, void), sink: *Sink, aliases: *AliasProjection) !void {
+    return checkWithAliasTarget(gpa, program, res, typing, cfg, cancelled, sink, .{ .retained = retained, .projection = aliases });
+}
+
+fn checkWithAliasTarget(gpa: Allocator, program: *const ExpandedProgram, res: *const Resolution, typing: *const Typing, cfg: *const Cfg, cancelled: *const std.AutoHashMapUnmanaged(cfg_mod.Placement, void), sink: *Sink, alias_target: ?AliasTarget) !void {
     // Opened by the first escape report that asks whether a local owner lends
     // allocations, and shared by every function after it: the typing it
     // reopens is the program's, so one per function would be the program's
@@ -899,7 +917,7 @@ pub fn check(gpa: Allocator, program: *const ExpandedProgram, res: *const Resolu
             if (needed) break;
         }
         if (!needed) continue;
-        const initial: Analysis = .{ .gpa = gpa, .ast = &program.ast, .program = program, .res = res, .typing = typing, .cfg = cfg, .function = function, .cancelled = cancelled, .sink = sink, .store = .{ .gpa = gpa }, .escape_pool = &escape_pool };
+        const initial: Analysis = .{ .gpa = gpa, .ast = &program.ast, .program = program, .res = res, .typing = typing, .cfg = cfg, .function = function, .cancelled = cancelled, .sink = sink, .store = .{ .gpa = gpa }, .escape_pool = &escape_pool, .alias_target = alias_target };
         var analysis = initial;
         defer analysis.deinit();
         if (!try analysis.seedsDependencies()) continue;
@@ -908,6 +926,92 @@ pub fn check(gpa: Allocator, program: *const ExpandedProgram, res: *const Resolu
         try analysis.analyze();
     }
 }
+
+const AliasExporter = struct {
+    alias_sets: std.AutoHashMapUnmanaged(SetId, cfg_mod.AliasRoutes.SetId) = .empty,
+    alias_paths: std.AutoHashMapUnmanaged(PathId, cfg_mod.AliasRoutes.PathId) = .empty,
+    alias_exclusions: std.AutoHashMapUnmanaged(ExclusionsId, cfg_mod.AliasRoutes.ExclusionsId) = .empty,
+
+    fn deinit(self: *AliasExporter, gpa: Allocator) void {
+        self.alias_sets.deinit(gpa);
+        self.alias_paths.deinit(gpa);
+        self.alias_exclusions.deinit(gpa);
+    }
+
+    fn exportAliasPath(self: *AliasExporter, gpa: Allocator, store: *const Store, target: AliasTarget, original: PathId) !cfg_mod.AliasRoutes.PathId {
+        if (original == .root) return .root;
+        if (self.alias_paths.get(original)) |known| return known;
+        var pending: std.ArrayList(PathId) = .empty;
+        defer pending.deinit(gpa);
+        var at = original;
+        while (at != .root and !self.alias_paths.contains(at)) {
+            try pending.append(gpa, at);
+            at = store.path(at).tail;
+        }
+        var tail: cfg_mod.AliasRoutes.PathId = if (at == .root) .root else self.alias_paths.get(at).?;
+        while (pending.pop()) |raw| {
+            const head = store.path(raw).head;
+            const step: cfg_mod.AliasRoutes.Step = if (head == element)
+                .element
+            else if (head == observed)
+                .observed
+            else if (head == opaque_projection)
+                .opaque_projection
+            else if (head >= indexed_element)
+                .{ .range = .{ .first = rangeFirst(head), .last = rangeLast(head) } }
+            else if (head >= (@as(u96, 1) << 65))
+                .{ .payload = .{ .variant = @enumFromInt(@as(u32, @truncate(head >> 32))), .index = @truncate(head) } }
+            else
+                .{ .field = @enumFromInt(@as(u32, @intCast(head))) };
+            tail = try target.projection.routes.addPath(target.retained, .{ .step = step, .tail = tail });
+            try self.alias_paths.put(gpa, raw, tail);
+        }
+        return tail;
+    }
+
+    fn exportAliasExclusions(self: *AliasExporter, gpa: Allocator, store: *const Store, target: AliasTarget, original: ExclusionsId) !cfg_mod.AliasRoutes.ExclusionsId {
+        if (original == .empty) return .empty;
+        if (self.alias_exclusions.get(original)) |known| return known;
+        var pending: std.ArrayList(ExclusionsId) = .empty;
+        defer pending.deinit(gpa);
+        var at = original;
+        while (at != .empty and !self.alias_exclusions.contains(at)) {
+            try pending.append(gpa, at);
+            at = store.exclusions.items[@intFromEnum(at) - 1].next;
+        }
+        var tail: cfg_mod.AliasRoutes.ExclusionsId = if (at == .empty) .empty else self.alias_exclusions.get(at).?;
+        while (pending.pop()) |raw| {
+            const exclusion = store.exclusions.items[@intFromEnum(raw) - 1];
+            tail = try target.projection.routes.addExclusion(target.retained, .{ .path = try self.exportAliasPath(gpa, store, target, exclusion.path), .next = tail });
+            try self.alias_exclusions.put(gpa, raw, tail);
+        }
+        return tail;
+    }
+
+    fn exportAliasSet(self: *AliasExporter, gpa: Allocator, store: *const Store, target: AliasTarget, original: SetId) !cfg_mod.AliasRoutes.SetId {
+        if (original == .empty) return .empty;
+        if (self.alias_sets.get(original)) |known| return known;
+        var facts: std.ArrayList(cfg_mod.AliasRoutes.Fact) = .empty;
+        defer facts.deinit(gpa);
+        for (store.facts(original)) |fact| try facts.append(gpa, .{
+            .carrier = try self.exportAliasPath(gpa, store, target, fact.path),
+            .origin = .{
+                .root = fact.origin.place.root,
+                .path = try self.exportAliasPath(gpa, store, target, fact.origin.place.path),
+                .external = fact.origin.external,
+                .temporary = fact.origin.temporary,
+                .lent = fact.origin.lent,
+            },
+            .invalid = fact.invalid,
+            .ambient = fact.ambient,
+            .symbolic = fact.symbolic,
+            .exclusions = try self.exportAliasExclusions(gpa, store, target, fact.exclusions),
+        });
+        const exported = try target.projection.routes.addSet(target.retained, facts.items);
+        try self.alias_sets.put(gpa, original, exported);
+        return exported;
+    }
+};
 
 const Analysis = struct {
     gpa: Allocator,
@@ -920,6 +1024,8 @@ const Analysis = struct {
     cancelled: *const std.AutoHashMapUnmanaged(cfg_mod.Placement, void),
     sink: *Sink,
     store: Store,
+    alias_target: ?AliasTarget = null,
+    alias_exporter: AliasExporter = .{},
     /// The typing reopened for escape helps, shared by every function the
     /// check walks; see `check`.
     escape_pool: *?Typing.Builder,
@@ -1002,6 +1108,7 @@ const Analysis = struct {
     const Arrival = struct { cell: Cell, owner: BindingId };
 
     fn deinit(self: *Analysis) void {
+        self.alias_exporter.deinit(self.gpa);
         self.store.deinit();
         self.arrivals.deinit(self.gpa);
         self.call_results.deinit(self.gpa);
@@ -2129,12 +2236,40 @@ const Analysis = struct {
         for (kept) |held| try self.put(state, Cell.alias(held.binding), held.set);
     }
 
-    fn applyCall(self: *Analysis, state: *State, id: ExprId, report: bool) !void {
+    /// Record only the final checked call boundary, before its existing
+    /// dependency merges. Each source set/path exports once per function; no
+    /// solver retry or second CFG walk contributes retained rows.
+    fn recordAliasInputs(self: *Analysis, state: *const State, normal: types.NormalizedCall, op: OpId) !void {
+        const target = self.alias_target orelse return;
+        if (target.projection.inputs.contains(op)) return;
+        var small = std.heap.stackFallback(16 * @sizeOf(SetId), self.gpa);
+        const scratch = small.get();
+        var inputs: std.ArrayList(SetId) = .empty;
+        defer inputs.deinit(scratch);
+        try inputs.ensureTotalCapacityPrecise(scratch, normal.args.len + 1);
+        const callee = if (normal.target.calleeIsValue()) try self.value(state, self.ast.call(normal.at).callee) else SetId.empty;
+        inputs.appendAssumeCapacity(callee);
+        var any = callee != .empty;
+        for (normal.args) |argument| {
+            const set = if (argument == .none) SetId.empty else try self.value(state, argument);
+            inputs.appendAssumeCapacity(set);
+            any = any or set != .empty;
+        }
+        if (!any) return;
+        const start = std.math.cast(u32, target.projection.routes.inputs.items.len) orelse return error.OutOfMemory;
+        try target.projection.routes.inputs.ensureUnusedCapacity(target.retained, inputs.items.len);
+        for (inputs.items) |input| target.projection.routes.inputs.appendAssumeCapacity(try self.alias_exporter.exportAliasSet(self.gpa, &self.store, target, input));
+        const end = std.math.cast(u32, target.projection.routes.inputs.items.len) orelse return error.OutOfMemory;
+        try target.projection.inputs.put(self.gpa, op, .{ .start = start, .end = end });
+    }
+
+    fn applyCall(self: *Analysis, state: *State, id: ExprId, report: bool, op: OpId) !void {
         const normalized = self.typing.call_index.callOf(self.typing, id) orelse return;
         const signature = switch (self.typing.get(normalized.signature)) {
             .callable => |s| s,
             else => return,
         };
+        if (report) try self.recordAliasInputs(state, normalized, op);
         // The result is read before the merges below.
         try self.call_results.put(self.gpa, id, try self.contractResult(state, id));
         // A callee may move what a place lent to it `inout` holds from one
@@ -3747,7 +3882,7 @@ const Analysis = struct {
                 .dies => try self.invalidate(state, null, self.cfg.opRun(op), at),
                 .temporaries_end => try self.invalidateTemporaries(state, at),
                 .committed => switch (self.ast.exprTag(at)) {
-                    .call => try self.applyCall(state, at, report),
+                    .call => try self.applyCall(state, at, report, op),
                     .marked => try self.applyLentStep(state, at),
                     // The operation runs once both operands are evaluated, so
                     // what each observes must survive the other's effects.
@@ -4203,4 +4338,48 @@ test "dependency joins retain only replacements shared by all predecessors" {
     try std.testing.expectEqual(SetId.empty, try store.select(joined, zero));
     try std.testing.expect(try store.select(joined, one) != .empty);
     try std.testing.expectEqual(try store.intern(&.{original}), try store.join(joined, try store.intern(&.{original})));
+}
+
+fn aliasProjectionAllocationFailure(gpa: Allocator) !void {
+    var store: Store = .{ .gpa = gpa };
+    var store_alive = true;
+    defer if (store_alive) store.deinit();
+    var projection: AliasProjection = .{};
+    defer projection.deinit(gpa, gpa);
+    var exporter: AliasExporter = .{};
+    defer exporter.deinit(gpa);
+    const field = try store.prepend(7, .root);
+    const observed_field = try store.prepend(observed, field);
+    const excluded = try store.internExclusion(field, .empty);
+    const source = try store.intern(&.{.{
+        .path = field,
+        .origin = .{ .place = .{ .root = @enumFromInt(3), .path = observed_field }, .lent = @enumFromInt(4) },
+        .ambient = true,
+        .symbolic = true,
+        .exclusions = excluded,
+    }});
+    const target: AliasTarget = .{ .retained = gpa, .projection = &projection };
+    const exported = try exporter.exportAliasSet(gpa, &store, target, source);
+    const count = projection.routes.facts.items.len;
+    try std.testing.expectEqual(exported, try exporter.exportAliasSet(gpa, &store, target, source));
+    try std.testing.expectEqual(count, projection.routes.facts.items.len);
+    store.deinit();
+    store_alive = false;
+    const facts = projection.routes.factsOf(exported);
+    try std.testing.expectEqual(@as(usize, 1), facts.len);
+    try std.testing.expectEqual(@as(u32, 3), facts[0].origin.root.index());
+    try std.testing.expectEqual(@as(u32, 4), facts[0].origin.lent.index());
+    try std.testing.expect(facts[0].ambient and facts[0].symbolic);
+    try std.testing.expect(projection.routes.pathAt(facts[0].carrier).step == .field);
+    try std.testing.expect(projection.routes.pathAt(facts[0].origin.path).step == .observed);
+    const exclusion = projection.routes.exclusions.items[@intFromEnum(facts[0].exclusions) - 1];
+    try std.testing.expectEqual(facts[0].carrier, exclusion.path);
+}
+
+test "checked alias route projection owns shared paths and exclusions after scratch teardown" {
+    try aliasProjectionAllocationFailure(std.testing.allocator);
+}
+
+test "checked alias route projection allocation failures preserve one owner" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, aliasProjectionAllocationFailure, .{});
 }
