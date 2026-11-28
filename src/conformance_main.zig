@@ -13481,9 +13481,9 @@ const WrittenTypePurpose = enum { display, identity };
 /// records it; the point of the property this serves is to compare that record
 /// against the program, so here the program is read again and independently.
 ///
-/// Null where the text alone does not say which type is meant: an array, whose
-/// name the pool builds from a length the source writes as an expression, and a
-/// settled reference, which is what a settled type may not be and the checker
+/// Null where the text alone does not say which type is meant: an array whose
+/// length cannot be read as a source constant within the bounded alias reading,
+/// and a settled reference, which is what a settled type may not be and the checker
 /// refuses.
 ///
 /// **Owned by the caller, always.** A name with no arguments is a slice of the
@@ -13506,8 +13506,31 @@ fn writtenTypeName(
     self_is: []const u8,
     purpose: WrittenTypePurpose,
 ) !?[]const u8 {
-    if (ref.kind == .callable) {
-        const callable = ast.callableType(ref);
+    return writtenTypeNameWithin(gpa, ast, res, memo, ref, self_is, purpose, null, 0);
+}
+
+fn writtenTypeNameWithin(
+    gpa: std.mem.Allocator,
+    ast: *const Ast,
+    res: *const Resolution,
+    memo: *constfold.Memo,
+    ref: node_mod.TypeRef,
+    self_is: []const u8,
+    purpose: WrittenTypePurpose,
+    reading: ?*const SourceReading,
+    depth: u32,
+) !?[]const u8 {
+    if (depth > source_alias_depth) return null;
+    const current = switch (sourceReadingStep(ast, res, ref, reading)) {
+        .substitute => |next| return writtenTypeNameWithin(gpa, ast, res, memo, next.reference, self_is, purpose, next.reading, depth + 1),
+        .alias => |next| {
+            const through = next;
+            return writtenTypeNameWithin(gpa, ast, res, memo, ast.declReturnRef(through.alias), self_is, purpose, &through, depth + 1);
+        },
+        .ready => |written| written,
+    };
+    if (current.kind == .callable) {
+        const callable = ast.callableType(current);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         try out.appendSlice(gpa, "fn(");
@@ -13516,7 +13539,7 @@ fn writtenTypeName(
             // A parameter's name is not part of the type it spells.
             try out.appendSlice(gpa, @tagName(param.convention));
             try out.append(gpa, ' ');
-            const ty = try writtenTypeName(gpa, ast, res, memo, param.written, self_is, purpose) orelse {
+            const ty = try writtenTypeNameWithin(gpa, ast, res, memo, param.written, self_is, purpose, reading, depth + 1) orelse {
                 out.deinit(gpa);
                 return null;
             };
@@ -13542,7 +13565,7 @@ fn writtenTypeName(
         // without one as the checker names it.
         if (!callable.result.wasWritten()) return try out.toOwnedSlice(gpa);
         try out.appendSlice(gpa, " -> ");
-        const result = try writtenTypeName(gpa, ast, res, memo, callable.result, self_is, purpose) orelse {
+        const result = try writtenTypeNameWithin(gpa, ast, res, memo, callable.result, self_is, purpose, reading, depth + 1) orelse {
             out.deinit(gpa);
             return null;
         };
@@ -13550,16 +13573,33 @@ fn writtenTypeName(
         try out.appendSlice(gpa, result);
         return try out.toOwnedSlice(gpa);
     }
-    if (ref.kind != .named) return null;
-    if (ref.name == TokenId.none) return null;
+    if (current.kind == .array) {
+        if (current.inferred_length != .none) return null;
+        const elements = ast.typeArgs(current.args);
+        if (elements.len != 1) return null;
+        const element = try writtenTypeNameWithin(gpa, ast, res, memo, elements[0], self_is, purpose, reading, depth + 1) orelse return null;
+        defer gpa.free(element);
+        const length = try writtenTypeNameWithin(gpa, ast, res, memo, node_mod.lengthArgument(ast, current.at, current.length), self_is, purpose, reading, depth + 1) orelse return null;
+        defer gpa.free(length);
+        return try std.fmt.allocPrint(gpa, "[{s}; {s}]", .{ element, length });
+    }
+    if (current.kind == .length_argument) {
+        const folded = (try constfold.foldConstant(gpa, ast, res.nameSites(), memo, current.length)).checked() orelse return null;
+        return switch (folded) {
+            .integer => |n| try std.fmt.allocPrint(gpa, "{d}", .{n}),
+            else => null,
+        };
+    }
+    if (current.kind != .named) return null;
+    if (current.name == TokenId.none) return null;
 
-    const spelled = ast.tokenText(ref.name);
+    const spelled = ast.tokenText(current.name);
     // `Self` is an ordinary identifier, so the spelling is what tells it from a
     // declared type -- and inside an implementation it stands for the type that
     // implementation is for.
     const head = if (std.mem.eql(u8, spelled, "Self")) self_is else spelled;
 
-    const args = ast.typeArgs(ref.args);
+    const args = ast.typeArgs(current.args);
     if (args.len == 0) return try gpa.dupe(u8, head);
 
     var out: std.ArrayList(u8) = .empty;
@@ -13568,7 +13608,7 @@ fn writtenTypeName(
     try out.append(gpa, '[');
     for (args, 0..) |a, i| {
         if (i > 0) try out.appendSlice(gpa, ", ");
-        const name = try writtenTypeName(gpa, ast, res, memo, a, self_is, purpose) orelse {
+        const name = try writtenTypeNameWithin(gpa, ast, res, memo, a, self_is, purpose, reading, depth + 1) orelse {
             out.deinit(gpa);
             return null;
         };
@@ -13858,6 +13898,9 @@ fn checkSettledRefs(
             // `where` clause: `H: http.Handler[mem.SystemAllocator, ()]`
             // writes a settled reference as an argument, and the argument
             // table the population counts from holds it.
+            // Supertrait requirements own type arguments too, independently
+            // counted from the flat table by settledRefsWritten.
+            try heldBoundArguments(gpa, &work, ast, program, typing, in_library, d, ast.declBounds(d));
             for (ast.declTypeParams(d)) |parameter| {
                 try heldBoundArguments(gpa, &work, ast, program, typing, in_library, d, ast.boundsOf(parameter));
             }
@@ -14844,6 +14887,35 @@ const SourceReading = struct {
     outer: ?*const SourceReading,
 };
 
+const SourceReadingStep = union(enum) {
+    substitute: struct { reference: node_mod.TypeRef, reading: ?*const SourceReading },
+    alias: SourceReading,
+    ready: node_mod.TypeRef,
+};
+
+/// Both source oracles read aliases and their lexical argument bindings here.
+/// No checked type answer or associated selection participates in this step.
+fn sourceReadingStep(ast: *const Ast, res: *const Resolution, ref: node_mod.TypeRef, reading: ?*const SourceReading) SourceReadingStep {
+    const x = ast.withoutTypeGroups(ref);
+    if (reading) |read| {
+        if ((x.kind == .named or x.kind == .length_argument) and x.args.len() == 0 and x.name != .none and ast.tokenTag(x.name) == .identifier) {
+            for (ast.declTypeParams(read.alias), 0..) |param, i| {
+                if (ast.tokenName(param.name) != ast.tokenName(x.name)) continue;
+                if (i < read.args.len)
+                    return .{ .substitute = .{ .reference = read.args[i], .reading = read.outer } };
+                // An omitted alias argument reads its declared default in the
+                // alias's lexical scope; an explicit argument reads outside it.
+                if (param.default.wasWritten())
+                    return .{ .substitute = .{ .reference = param.default, .reading = reading } };
+            }
+        }
+    }
+    if ((x.kind == .named or x.kind == .selection) and x.name != .none) {
+        if (res.aliasReachedBy(x.name)) |alias| return .{ .alias = .{ .alias = alias, .args = ast.typeArgs(x.args), .outer = reading } };
+    }
+    return .{ .ready = x };
+}
+
 /// The deepest alias nesting the oracle reads; a program nesting more is one
 /// the oracle cannot canonicalise, and `writeSourceType` fails with
 /// `error.TooDeep` rather than writing a text that two different types share.
@@ -14861,22 +14933,15 @@ fn writeSourceType(
     reading: ?*const SourceReading,
     depth: u32,
 ) SourceTypeError!void {
-    const x = ast.withoutTypeGroups(ref);
     if (depth > source_alias_depth) return error.TooDeep;
-    if (reading) |read| {
-        if ((x.kind == .named or x.kind == .length_argument) and x.args.len() == 0 and x.name != .none and ast.tokenTag(x.name) == .identifier) {
-            for (ast.declTypeParams(read.alias), 0..) |param, i| {
-                if (ast.tokenName(param.name) != ast.tokenName(x.name) or i >= read.args.len) continue;
-                return writeSourceType(gpa, ast, res, memo, out, read.args[i], read.outer, depth + 1);
-            }
-        }
-    }
-    if ((x.kind == .named or x.kind == .selection) and x.name != TokenId.none) {
-        if (res.aliasReachedBy(x.name)) |alias| {
-            const through: SourceReading = .{ .alias = alias, .args = ast.typeArgs(x.args), .outer = reading };
-            return writeSourceType(gpa, ast, res, memo, out, ast.declReturnRef(alias), &through, depth + 1);
-        }
-    }
+    const x = switch (sourceReadingStep(ast, res, ref, reading)) {
+        .substitute => |next| return writeSourceType(gpa, ast, res, memo, out, next.reference, next.reading, depth + 1),
+        .alias => |next| {
+            const through = next;
+            return writeSourceType(gpa, ast, res, memo, out, ast.declReturnRef(through.alias), &through, depth + 1);
+        },
+        .ready => |written| written,
+    };
     switch (x.kind) {
         .named, .selection => {
             // A type is the declaration a name reached, however it was
@@ -15082,6 +15147,9 @@ test "source bound identity answers unknown past its depth, never same" {
     // A chain the oracle cannot read to the end is unknown against itself too:
     // equal spellings past the depth are not evidence of one type.
     try testing.expectEqual(Sameness.unknown, try sameSourceBoundArgs(gpa, &ast, &res.resolution, &memo, a, c));
+    const spelled = try writtenTypeName(gpa, &ast, &res.resolution, &memo, ast.typeArgs(a)[0], "", .identity);
+    defer if (spelled) |name| gpa.free(name);
+    try testing.expect(spelled == null);
 }
 
 /// `pct.Thing`: the reference whose head names a module, held to the type that
@@ -24305,4 +24373,159 @@ test "derive arguments receive every selected reference oracle visit" {
     try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
     try testing.expectEqual(@as(usize, 0), failures.items.len);
     try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));
+}
+
+test "settled reference source aliases retain exact array element and extent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var checked = try lsp_analysis.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text =
+        \\alias Packed[T = Float32] = @simd [T; 4]
+        \\trait Provider {
+        \\    type Values
+        \\    fn echo(sink value: Self.Values) -> Self.Values
+        \\}
+        \\struct Requested {}
+        \\impl Provider for Requested {
+        \\    type Values = Packed
+        \\    fn echo(sink value: Self.Values) -> Self.Values { value }
+        \\}
+        \\fn _wrong_shapes(_element: [Float64; 4], _extent: [Float32; 3]) {}
+        \\fn main() -> UInt8 {
+        \\    let value: Requested.Values = [1.0, 2.0, 3.0, 4.0]
+        \\    let answer = Requested.echo(value)
+        \\    if answer[0] == 1.0 { 0 } else { 1 }
+        \\}
+    }}, "main.lin");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    var failures: std.ArrayList(Failure) = .empty;
+    var properties: std.EnumMap(Property, u32) = .{};
+    var passed_over: std.EnumMap(Property, u32) = .{};
+    var declined: PassedSettledRefs = .{};
+    const in_library = try libraryFiles(gpa, &checked.program);
+    try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
+    try testing.expectEqual(@as(usize, 0), failures.items.len);
+    try testing.expect((properties.get(.settled_refs) orelse 0) > 0);
+    const ast = &checked.program.ast;
+    var selected_token: TokenId = .none;
+    var wrong_types: [2]@import("sema/types.zig").TypeId = .{ .poison, .poison };
+    for (0..ast.declCount()) |ordinal| {
+        const declaration = node_mod.DeclId.at(@intCast(ordinal));
+        const name = ast.tokenText(ast.declName(declaration));
+        if (std.mem.eql(u8, name, "echo") and ast.declBody(declaration) != .none)
+            selected_token = ast.declParams(declaration)[0].written.name;
+        if (std.mem.eql(u8, name, "_wrong_shapes")) {
+            const parameters = checked.semantics.res.parametersOf(declaration);
+            for (&wrong_types, parameters) |*wrong, binding| wrong.* = checked.semantics.typing.bindingType(binding);
+        }
+    }
+    try testing.expect(selected_token != .none);
+    const observed = &@constCast(checked.semantics.typing.written_types)[selected_token.index()];
+    const original = observed.*;
+    defer observed.* = original;
+    for (wrong_types) |wrong| {
+        try testing.expect(wrong != .poison);
+        observed.* = wrong;
+        var mutant_failures: std.ArrayList(Failure) = .empty;
+        var mutant_properties: std.EnumMap(Property, u32) = .{};
+        var mutant_passed_over: std.EnumMap(Property, u32) = .{};
+        var mutant_declined: PassedSettledRefs = .{};
+        try checkSettledRefs(gpa, &mutant_failures, &mutant_properties, &mutant_passed_over, &mutant_declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
+        try testing.expectEqual(@as(usize, 1), mutant_failures.items.len);
+        try testing.expectEqualStrings("[Float32; 4]", mutant_failures.items[0].expected);
+        try testing.expectEqualStrings(checked.semantics.typing.nameOf(wrong), mutant_failures.items[0].actual);
+    }
+}
+
+test "settled reference source supertrait bounds receive every oracle visit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var checked = try lsp_analysis.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text =
+        \\trait Element { type Item }
+        \\trait Parent[phantom X] {}
+        \\trait Child[T: Element]: Parent[T.Item] {}
+        \\fn _use[X: Element, _P: Child[X]]() {}
+        \\fn main() -> UInt8 { 0 }
+    }}, "main.lin");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    var failures: std.ArrayList(Failure) = .empty;
+    var properties: std.EnumMap(Property, u32) = .{};
+    var passed_over: std.EnumMap(Property, u32) = .{};
+    var declined: PassedSettledRefs = .{};
+    const in_library = try libraryFiles(gpa, &checked.program);
+    const written = settledRefsWritten(&checked.program.ast, &checked.program, in_library);
+    try testing.expectEqual(@as(u32, 1), written);
+    try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
+    try testing.expectEqual(@as(usize, 0), failures.items.len);
+    try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));
+}
+
+test "settled reference source alias arguments and names have independent ownership" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: Source = .{ .path = "source-alias-names.lin", .text =
+        \\alias Row[T, let n: UInt64] = @simd [T; n]
+        \\alias Four[A] = Row[A, 4]
+        \\alias Packed = Four[Float32]
+        \\fn main() -> UInt8 { 0 }
+        \\fn _probe(_value: Packed) {}
+    };
+    var sink = Sink.init(gpa);
+    var names: Interner = .empty;
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &names);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    const resolved = try resolveTree(gpa, &ast, &sink);
+    try testing.expect(!sink.hasErrors());
+    const probe = node_mod.DeclId.at(@intCast(ast.declCount() - 1));
+    const written = ast.declParams(probe)[0].written;
+    const Exercise = struct {
+        fn run(allocator: std.mem.Allocator, tree: *const Ast, resolution: *const Resolution, ref: node_mod.TypeRef) !void {
+            var memo: constfold.Memo = .empty;
+            defer memo.deinit(allocator);
+            const display = (try writtenTypeName(allocator, tree, resolution, &memo, ref, "", .display)).?;
+            defer allocator.free(display);
+            const identity = (try writtenTypeName(allocator, tree, resolution, &memo, ref, "", .identity)).?;
+            defer allocator.free(identity);
+            try testing.expect(display.ptr != identity.ptr);
+            try testing.expectEqualStrings("[Float32; 4]", display);
+            try testing.expectEqualStrings(display, identity);
+        }
+    };
+    var counted = testing.FailingAllocator.init(testing.allocator, .{});
+    try Exercise.run(counted.allocator(), &ast, &resolved.resolution, written);
+    try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    try testing.checkAllAllocationFailures(testing.allocator, Exercise.run, .{ &ast, &resolved.resolution, written });
+}
+
+test "settled reference source alias defaults retain lexical parameter bindings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: Source = .{ .path = "source-alias-defaults.lin", .text =
+        \\alias Row[T = Float32, let n: UInt64 = 4] = @simd [T; n]
+        \\alias Packed = Row
+        \\alias Explicit = Row[Float64]
+        \\fn main() -> UInt8 { 0 }
+        \\fn _probe(_default: Packed, _explicit: Explicit) {}
+    };
+    var sink = Sink.init(gpa);
+    var names: Interner = .empty;
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &names);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    const resolved = try resolveTree(gpa, &ast, &sink);
+    try testing.expect(!sink.hasErrors());
+    const probe = node_mod.DeclId.at(@intCast(ast.declCount() - 1));
+    var memo: constfold.Memo = .empty;
+    defer memo.deinit(gpa);
+    const expected = [_][]const u8{ "[Float32; 4]", "[Float64; 4]" };
+    for (ast.declParams(probe), expected) |parameter, want| {
+        const actual = try writtenTypeName(gpa, &ast, &resolved.resolution, &memo, parameter.written, "", .identity);
+        defer if (actual) |name| gpa.free(name);
+        try testing.expect(actual != null);
+        try testing.expectEqualStrings(want, actual.?);
+    }
 }
