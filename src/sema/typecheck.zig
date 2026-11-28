@@ -48115,6 +48115,8 @@ test "checked library prefix retains nominal and parameter identities" {
         \\pub struct Box[T] { value: T }
         \\pub fn identity[T](sink value: T) -> T { value }
         \\pub trait Measure { fn measure(self: Self) -> UInt8 }
+        \\pub trait Element[phantom T] { type Item }
+        \\pub fn keep[T: Element[UInt16]](sink value: T.Item) -> T.Item where carries(value) { value }
     };
     const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
     const ast = try parse(gpa, &source, .from(0), tokens, &sink);
@@ -48142,11 +48144,22 @@ test "checked library prefix retains nominal and parameter identities" {
     }
     try testing.expectEqual(resolved.resolution.bindingCount(), prefix.seed.binding_owners.len);
     try testing.expectEqual(resolved.expanded.ast.exprCount(), prefix.seed.expression_owners.len);
+    try testing.expectEqual(@as(u32, 2), prefix.typing.associated_selections.count());
     var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
     defer continued.deinit();
     try testing.expectEqual(@as(u32, 0), sink.error_count);
     try testing.expectEqualSlices(TypeId, prefix.typing.expr_types, continued.typing.expr_types);
     try testing.expectEqual(prefix.typing.pool.len, continued.typing.pool.len);
+    try testing.expectEqual(prefix.typing.associated_selections.count(), continued.typing.associated_selections.count());
+    try testing.expectEqualSlices(TypeId, prefix.typing.associated_arguments, continued.typing.associated_arguments);
+    var selections = prefix.typing.associated_selections.iterator();
+    while (selections.next()) |selection| {
+        const original = prefix.typing.associatedSelectionAt(selection.key_ptr.*).?;
+        const attached = continued.typing.associatedSelectionAt(selection.key_ptr.*).?;
+        try testing.expectEqualDeep(original, attached);
+        try testing.expectEqualSlices(TypeId, &.{.u16}, attached.args);
+        try testing.expect(original.args.ptr != attached.args.ptr);
+    }
 }
 
 test "parameter heads bind receiver and trait key parameters" {
