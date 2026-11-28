@@ -123,7 +123,7 @@ fn writeInst(
     // than left out along with the name.
     if (tag.isTerminator()) {
         try w.print("  {s}", .{@tagName(tag)});
-    } else if (tag == .store or tag == .store_indirect or tag == .store_raw or tag == .copy_value or tag == .move_value or tag == .simd_arithmetic) {
+    } else if (tag == .store or tag == .store_indirect or tag == .store_raw or tag == .copy_value or tag == .move_value or tag == .simd_arithmetic or tag == .simd_mask) {
         try w.print("  {s} {s}", .{ @tagName(tag), module.types.nameOf(ty) });
     } else {
         try w.print("  %{d} = {s} {s}", .{ id.index(), @tagName(tag), module.types.nameOf(ty) });
@@ -131,6 +131,11 @@ fn writeInst(
     }
 
     switch (tag) {
+        .simd_mask => {
+            const operation = mir.maskOf(id);
+            try w.print(" {s} {s}x{d} %{d}, %{d}, %{d}", .{ @tagName(operation.operation), module.types.nameOf(operation.element), operation.lanes, operation.destination.index(), operation.lhs.index(), operation.rhs.index() });
+            if (operation.mask != .none) try w.print(", %{d}", .{operation.mask.index()});
+        },
         .simd_arithmetic => {
             const operation = mir.simdOf(id);
             try w.print(" {s} {s}x{d} %{d}, %{d}", .{ @tagName(operation.operation), module.types.nameOf(operation.element), operation.lanes, operation.destination.index(), operation.lhs.index() });

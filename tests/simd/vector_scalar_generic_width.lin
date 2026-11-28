@@ -1,16 +1,16 @@
-import std.simd
-
-fn add[let n: UInt64](v: simd.Vector[Float32, n], factor: Float32) -> simd.Vector[Float32, n] {
+fn add[let n: UInt64](v: [Float32; n], factor: Float32) -> [Float32; n] {
     v + factor
 }
 
-fn subtract[let n: UInt64](v: simd.Vector[Float32, n], factor: Float32) -> simd.Vector[Float32, n] {
+fn subtract[let n: UInt64](v: [Float32; n], factor: Float32) -> [Float32; n] {
     factor - v
 }
 
 fn main() -> UInt8 {
-    let a = add(simd.vector([Float32(1.0), 2.0]), 3.0)
-    let b = subtract(simd.vector([Float32(1.0), 2.0, 3.0]), 4.0)
+    let lanes_0: @simd [Float32; 2] = [Float32(1.0), 2.0]
+    let a = add(lanes_0, 3.0)
+    let lanes_1: @simd [Float32; 3] = [Float32(1.0), 2.0, 3.0]
+    let b = subtract(lanes_1, 4.0)
     if a[1] == 5.0 && b[2] == 1.0 {
         0
     } else {

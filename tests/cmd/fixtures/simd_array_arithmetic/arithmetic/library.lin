@@ -1,0 +1,239 @@
+pub fn add_f32[let n: UInt64](values: [Float32; n], other: [Float32; n]) -> [Float32; n] {
+    values + other
+}
+
+pub fn sub_f32[let n: UInt64](values: [Float32; n], other: [Float32; n]) -> [Float32; n] {
+    values - other
+}
+
+pub fn mul_f32[let n: UInt64](values: [Float32; n], other: [Float32; n]) -> [Float32; n] {
+    values * other
+}
+
+pub fn div_f32[let n: UInt64](values: [Float32; n], other: [Float32; n]) -> [Float32; n] {
+    values / other
+}
+
+pub fn neg_f32[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    -values
+}
+
+pub fn add_f64[let n: UInt64](values: [Float64; n], other: [Float64; n]) -> [Float64; n] {
+    values + other
+}
+
+pub fn sub_f64[let n: UInt64](values: [Float64; n], other: [Float64; n]) -> [Float64; n] {
+    values - other
+}
+
+pub fn mul_f64[let n: UInt64](values: [Float64; n], other: [Float64; n]) -> [Float64; n] {
+    values * other
+}
+
+pub fn div_f64[let n: UInt64](values: [Float64; n], other: [Float64; n]) -> [Float64; n] {
+    values / other
+}
+
+pub fn neg_f64[let n: UInt64](values: [Float64; n]) -> [Float64; n] {
+    -values
+}
+
+pub fn add_i8[let n: UInt64](values: [Int8; n], other: [Int8; n]) -> [Int8; n] {
+    values + other
+}
+
+pub fn sub_i8[let n: UInt64](values: [Int8; n], other: [Int8; n]) -> [Int8; n] {
+    values - other
+}
+
+pub fn mul_i8[let n: UInt64](values: [Int8; n], other: [Int8; n]) -> [Int8; n] {
+    values * other
+}
+
+pub fn div_i8[let n: UInt64](values: [Int8; n], other: [Int8; n]) -> [Int8; n] {
+    values / other
+}
+
+pub fn rem_i8[let n: UInt64](values: [Int8; n], other: [Int8; n]) -> [Int8; n] {
+    values % other
+}
+
+pub fn neg_i8[let n: UInt64](values: [Int8; n]) -> [Int8; n] {
+    -values
+}
+
+pub fn add_i16[let n: UInt64](values: [Int16; n], other: [Int16; n]) -> [Int16; n] {
+    values + other
+}
+
+pub fn sub_i16[let n: UInt64](values: [Int16; n], other: [Int16; n]) -> [Int16; n] {
+    values - other
+}
+
+pub fn mul_i16[let n: UInt64](values: [Int16; n], other: [Int16; n]) -> [Int16; n] {
+    values * other
+}
+
+pub fn div_i16[let n: UInt64](values: [Int16; n], other: [Int16; n]) -> [Int16; n] {
+    values / other
+}
+
+pub fn rem_i16[let n: UInt64](values: [Int16; n], other: [Int16; n]) -> [Int16; n] {
+    values % other
+}
+
+pub fn neg_i16[let n: UInt64](values: [Int16; n]) -> [Int16; n] {
+    -values
+}
+
+pub fn add_i32[let n: UInt64](values: [Int32; n], other: [Int32; n]) -> [Int32; n] {
+    values + other
+}
+
+pub fn sub_i32[let n: UInt64](values: [Int32; n], other: [Int32; n]) -> [Int32; n] {
+    values - other
+}
+
+pub fn mul_i32[let n: UInt64](values: [Int32; n], other: [Int32; n]) -> [Int32; n] {
+    values * other
+}
+
+pub fn div_i32[let n: UInt64](values: [Int32; n], other: [Int32; n]) -> [Int32; n] {
+    values / other
+}
+
+pub fn rem_i32[let n: UInt64](values: [Int32; n], other: [Int32; n]) -> [Int32; n] {
+    values % other
+}
+
+pub fn neg_i32[let n: UInt64](values: [Int32; n]) -> [Int32; n] {
+    -values
+}
+
+pub fn add_i64[let n: UInt64](values: [Int64; n], other: [Int64; n]) -> [Int64; n] {
+    values + other
+}
+
+pub fn sub_i64[let n: UInt64](values: [Int64; n], other: [Int64; n]) -> [Int64; n] {
+    values - other
+}
+
+pub fn mul_i64[let n: UInt64](values: [Int64; n], other: [Int64; n]) -> [Int64; n] {
+    values * other
+}
+
+pub fn div_i64[let n: UInt64](values: [Int64; n], other: [Int64; n]) -> [Int64; n] {
+    values / other
+}
+
+pub fn rem_i64[let n: UInt64](values: [Int64; n], other: [Int64; n]) -> [Int64; n] {
+    values % other
+}
+
+pub fn neg_i64[let n: UInt64](values: [Int64; n]) -> [Int64; n] {
+    -values
+}
+
+pub fn add_u8[let n: UInt64](values: [UInt8; n], other: [UInt8; n]) -> [UInt8; n] {
+    values + other
+}
+
+pub fn sub_u8[let n: UInt64](values: [UInt8; n], other: [UInt8; n]) -> [UInt8; n] {
+    values - other
+}
+
+pub fn mul_u8[let n: UInt64](values: [UInt8; n], other: [UInt8; n]) -> [UInt8; n] {
+    values * other
+}
+
+pub fn div_u8[let n: UInt64](values: [UInt8; n], other: [UInt8; n]) -> [UInt8; n] {
+    values / other
+}
+
+pub fn rem_u8[let n: UInt64](values: [UInt8; n], other: [UInt8; n]) -> [UInt8; n] {
+    values % other
+}
+
+pub fn neg_u8[let n: UInt64](values: [UInt8; n]) -> [UInt8; n] {
+    -values
+}
+
+pub fn add_u16[let n: UInt64](values: [UInt16; n], other: [UInt16; n]) -> [UInt16; n] {
+    values + other
+}
+
+pub fn sub_u16[let n: UInt64](values: [UInt16; n], other: [UInt16; n]) -> [UInt16; n] {
+    values - other
+}
+
+pub fn mul_u16[let n: UInt64](values: [UInt16; n], other: [UInt16; n]) -> [UInt16; n] {
+    values * other
+}
+
+pub fn div_u16[let n: UInt64](values: [UInt16; n], other: [UInt16; n]) -> [UInt16; n] {
+    values / other
+}
+
+pub fn rem_u16[let n: UInt64](values: [UInt16; n], other: [UInt16; n]) -> [UInt16; n] {
+    values % other
+}
+
+pub fn neg_u16[let n: UInt64](values: [UInt16; n]) -> [UInt16; n] {
+    -values
+}
+
+pub fn add_u32[let n: UInt64](values: [UInt32; n], other: [UInt32; n]) -> [UInt32; n] {
+    values + other
+}
+
+pub fn sub_u32[let n: UInt64](values: [UInt32; n], other: [UInt32; n]) -> [UInt32; n] {
+    values - other
+}
+
+pub fn mul_u32[let n: UInt64](values: [UInt32; n], other: [UInt32; n]) -> [UInt32; n] {
+    values * other
+}
+
+pub fn div_u32[let n: UInt64](values: [UInt32; n], other: [UInt32; n]) -> [UInt32; n] {
+    values / other
+}
+
+pub fn rem_u32[let n: UInt64](values: [UInt32; n], other: [UInt32; n]) -> [UInt32; n] {
+    values % other
+}
+
+pub fn neg_u32[let n: UInt64](values: [UInt32; n]) -> [UInt32; n] {
+    -values
+}
+
+pub fn add_u64[let n: UInt64](values: [UInt64; n], other: [UInt64; n]) -> [UInt64; n] {
+    values + other
+}
+
+pub fn sub_u64[let n: UInt64](values: [UInt64; n], other: [UInt64; n]) -> [UInt64; n] {
+    values - other
+}
+
+pub fn mul_u64[let n: UInt64](values: [UInt64; n], other: [UInt64; n]) -> [UInt64; n] {
+    values * other
+}
+
+pub fn div_u64[let n: UInt64](values: [UInt64; n], other: [UInt64; n]) -> [UInt64; n] {
+    values / other
+}
+
+pub fn rem_u64[let n: UInt64](values: [UInt64; n], other: [UInt64; n]) -> [UInt64; n] {
+    values % other
+}
+
+pub fn neg_u64[let n: UInt64](values: [UInt64; n]) -> [UInt64; n] {
+    -values
+}
+
+pub fn chain_f32[let n: UInt64](values: [Float32; n], other: [Float32; n]) -> [Float32; n] {
+    (values * other) + values
+}
+
+pub fn chain_f64[let n: UInt64](values: [Float64; n], other: [Float64; n]) -> [Float64; n] {
+    (values * other) + values
+}

@@ -57,6 +57,7 @@ comptime {
     _ = @import("mir/storage.zig");
     _ = @import("mir/notes.zig");
     _ = @import("backend/mlir.zig");
+    _ = @import("backend/structured.zig");
     _ = @import("backend/text.zig");
     _ = @import("backend/gpu.zig");
     _ = @import("backend/gpu_ranges.zig");
@@ -69,6 +70,7 @@ comptime {
     _ = @import("support/runtime_symbols.zig");
     _ = @import("support/symbol.zig");
     _ = @import("sema/instantiate.zig");
+    _ = @import("sema/simd_facts.zig");
     _ = @import("driver/loader.zig");
     _ = @import("driver/library_encoding.zig");
     _ = @import("driver/library_cache.zig");

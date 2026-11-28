@@ -1,0 +1,26 @@
+import std.io
+import std.testing
+
+fn twice(values: [Float32; 4]) -> [Float32; 4] {
+    values * 2.0
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let ordinary: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let packed: @simd [Float32; 4] = copy(ordinary)
+    let first = twice(ordinary)
+    let second = twice(packed)
+    io.println("ordinary: [{first[0]}, {first[1]}, {first[2]}, {first[3]}]")?
+    io.println("SIMD: [{second[0]}, {second[1]}, {second[2]}, {second[3]}]")?
+    .Ok(0)
+}
+
+test "an unchanged array function keeps strict floating bits for SIMD callers" {
+    let values: @simd [Float32; 4] = [Float32.from_bits(2147483648), Float32.from_bits(1), Float32.from_bits(2139095040), Float32.from_bits(2143289345)]
+    let result = twice(values)
+    let expected = [UInt32(2147483648), 2, 2139095040, 2143289344]
+    for lane in UInt64(0)..4 {
+        testing.assert_eq(result[lane].to_bits(), expected[lane], "SIMD changed scalar multiplication semantics")?
+    }
+    testing.assert_eq(values[3].to_bits(), UInt32(2143289345), "multiplication changed its input NaN payload")?
+}

@@ -1,7 +1,8 @@
-import std.simd
+import std.bench
 
 fn main() -> UInt8 {
-    let input = simd.vector([UInt64(1), UInt64.max])
-    let output = input * simd.vector([UInt64(2), 2])
+    let input: @simd [UInt64; 2] = bench.black_box([UInt64(1), UInt64.max])
+    let lanes_0: @simd [UInt64; 2] = bench.black_box([UInt64(2), 2])
+    let output = input * lanes_0
     UInt8(output[0])
 }

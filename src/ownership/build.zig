@@ -176,11 +176,14 @@ pub fn buildRemaining(
     errdefer gpa.free(placements);
     const uncaptured = try b.uncaptured.toOwnedSlice(gpa);
     errdefer gpa.free(uncaptured);
+    const value_events = try b.value_events.toOwnedSlice(gpa);
+    errdefer gpa.free(value_events);
 
     return .{
         .functions = functions,
         .blocks = blocks,
         .ops = ops,
+        .value_events = value_events,
         .edges = edges,
         .exits = exits.freeze(),
         .declared_in_loops = depths,
@@ -220,6 +223,7 @@ const Builder = struct {
     blocks: std.ArrayList(Block) = .empty,
     exit_blocks: std.ArrayList(BlockId) = .empty,
     ops: OpList = .empty,
+    value_events: std.ArrayList(cfg_mod.ValueEvent) = .empty,
     edges: std.ArrayList(BlockId) = .empty,
 
     /// Where operations are appended. Control flow moves it, so every emit
@@ -326,6 +330,7 @@ const Builder = struct {
         self.blocks.deinit(self.gpa);
         self.exit_blocks.deinit(self.gpa);
         self.ops.deinit(self.gpa);
+        self.value_events.deinit(self.gpa);
         self.edges.deinit(self.gpa);
         self.loops.deinit(self.gpa);
         self.live.deinit(self.gpa);
@@ -385,6 +390,16 @@ const Builder = struct {
 
     fn value(self: *Builder, at: ExprId, source: ExprId) !void {
         if (self.at == .none) return;
+        // Record execution before the ownership-only dependency filter. Later
+        // consumers reuse this order and the actual placed exit, rather than
+        // interpreting syntax control flow or inflating checker operations.
+        try self.value_events.append(self.gpa, .{
+            .block = self.at,
+            .after_ops = @intCast(self.ops.len),
+            .expression = at,
+            .source = source,
+            .placement = if (self.placing.schedule == .none) null else .{ .schedule = self.placing.schedule, .exit = self.placing.exit },
+        });
         const ty = self.typing.exprType(at);
         if (!self.typing.mayCarryDependencies(ty)) return;
         try self.emit(.value, .{ .root = .none }, at);
@@ -3592,4 +3607,83 @@ test "ownership continuation omits exact retained bodies and their closures" {
     try testing.expectEqual(@as(usize, 4), whole.functions.len);
     try testing.expectEqual(@as(usize, 2), remainder.functions.len);
     for (remainder.functions) |function| try testing.expect(!declarations.contains(function.owner));
+}
+
+test "semantic value flow retains numeric joins and executed defer sites without checker operations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var sink = Sink.init(scratch);
+    var interner: Interner = .empty;
+    const source: Source = .{ .path = "case.lin", .text =
+        \\fn choose(flag: Bool, first: [UInt8; 2], second: [UInt8; 2]) -> [UInt8; 2] {
+        \\    var output: [UInt8; 2] = [0, 0]
+        \\    defer output = second + second
+        \\    if flag { output = first + first; return copy(output) }
+        \\    output = second + first
+        \\    copy(output)
+        \\}
+        \\fn main() -> UInt8 { let result = choose(true, [1, 2], [3, 4]); result[0] }
+    };
+    const tokens = try tokenize(scratch, &source, .from(0), &sink, &interner);
+    var ast = try parse(scratch, &source, .from(0), tokens, &sink);
+    var res = try resolve_mod.resolveTree(scratch, &ast, &sink);
+    var typing = try typecheckTree(scratch, &res, &sink);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var cfg = try build(testing.allocator, &res.expanded, &res.resolution, &typing);
+    var cfg_alive = true;
+    defer if (cfg_alive) cfg.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 63), cfg.ops.len);
+    try testing.expectEqual(@as(usize, 4), cfg.blocks.len);
+    try testing.expectEqual(@as(usize, 2), cfg.placements.len);
+    var numeric_values: usize = 0;
+    var placed_values: usize = 0;
+    var placements: std.AutoHashMapUnmanaged(cfg_mod.Placement, void) = .empty;
+    defer placements.deinit(testing.allocator);
+    for (cfg.value_events) |event| {
+        try testing.expect(event.block.index() < cfg.blocks.len);
+        const block = cfg.blocks[event.block.index()];
+        try testing.expect(event.after_ops >= block.ops.start and event.after_ops <= block.ops.end);
+        if (res.expanded.ast.exprTag(event.expression) != .add) continue;
+        if (typing.get(typing.exprType(event.expression)) != .array) continue;
+        numeric_values += 1;
+        if (event.placement) |placement| {
+            try testing.expect(res.expanded.ast.exprTag(placement.schedule) == .assign);
+            try placements.put(testing.allocator, placement, {});
+            placed_values += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 4), numeric_values);
+    try testing.expectEqual(@as(usize, 2), placed_values);
+    try testing.expectEqual(@as(u32, 2), placements.count());
+    const cancelled: std.AutoHashMapUnmanaged(cfg_mod.Placement, void) = .empty;
+    var projection = try cfg_mod.ValueFlow.init(testing.allocator, scratch, &cfg, &cancelled);
+    defer projection.deinit(testing.allocator);
+    try testing.expect(projection.operations.len < cfg.ops.len);
+    try testing.expectEqual(cfg.blocks.len, projection.blocks.len);
+    try testing.expectEqual(cfg.edges.len, projection.edges.len);
+    try testing.expectEqual(cfg.value_events.len, projection.values.len);
+    for (cfg.functions) |function| {
+        const key: cfg_mod.ValueFlow.BodyKey = if (function.decl != .none)
+            .{ .declaration = function.decl }
+        else
+            .{ .closure = function.lambda };
+        const retained_body = projection.bodyFor(key).?;
+        try testing.expectEqual(function.entry, retained_body.entry);
+        try testing.expectEqual(function.blocks, retained_body.blocks);
+    }
+    cfg.deinit(testing.allocator);
+    cfg_alive = false;
+    // Nothing in the retained execution projection borrows checker storage.
+    var retained_numeric: usize = 0;
+    var retained_placed: usize = 0;
+    for (projection.values) |event| {
+        if (res.expanded.ast.exprTag(event.expression) != .add) continue;
+        if (typing.get(typing.exprType(event.expression)) != .array) continue;
+        retained_numeric += 1;
+        if (event.placement != null) retained_placed += 1;
+    }
+    try testing.expectEqual(@as(usize, 4), retained_numeric);
+    try testing.expectEqual(@as(usize, 2), retained_placed);
 }

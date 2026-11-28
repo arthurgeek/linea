@@ -145,7 +145,7 @@ true of a different implementation.
 | [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310 and 0322 |
 | [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322 |
 | [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310 |
-| [0323](0323-a-simd-vector-has-canonical-inline-lane-storage.md) | A SIMD vector has canonical inline lane storage | Accepted |
+| [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted |
 | [0084](0084-test-is-a-reserved-word-not-a-contextual-one.md) | `test` is a reserved word, not a contextual one | Accepted; function-modifier premise superseded by 0277 |
 | [0247](0247-a-test-in-an-impl-is-a-member-of-nothing.md) | A test in an inherent `impl` is a member of nothing | Accepted; extended by 0269; namespace clause superseded by 0277 |
 | [0269](0269-a-test-in-a-trait-declaration-is-a-member-of-nothing.md) | A test in a trait declaration is a member of nothing | Accepted; extends 0247; namespace clause superseded by 0277 |

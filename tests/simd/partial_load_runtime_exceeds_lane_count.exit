@@ -1,0 +1,2 @@
+trap
+linea: panic: SIMD partial load: active count exceeds lane count at std/simd/memory.lin:L:C

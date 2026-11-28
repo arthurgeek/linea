@@ -1,23 +1,37 @@
 import std.mem
-import std.simd
 
 fn main() -> UInt8 {
     // from_fn reserves exactly two 12-byte values. The second ends at byte 24,
     // an eight-byte boundary followed immediately by the checking allocator's guard.
-    defer let singles: mem.Vec[simd.Vector[Float32, 3]] = mem.Vec.from_fn(
+    let singles: mem.Vec[@simd [Float32; 3]] = mem.Vec.from_fn(
         count: 2,
-        initializer: |_index| simd.vector([Float32(1.0), 2.0, 3.0]),
+        initializer: |_index| {
+            let lanes: @simd [Float32; 3] = [1.0, 2.0, 3.0]
+            lanes
+        },
     ).unwrap()
-    let single_result = singles[1] + simd.vector([Float32(4.0), 5.0, 6.0])
+    let single_increment: @simd [Float32; 3] = [4.0, 5.0, 6.0]
+    let single_result = singles[1] + single_increment
     // One 24-byte Float64 value also ends exactly at that guard boundary.
-    defer let doubles: mem.Vec[simd.Vector[Float64, 3]] = mem.Vec.from_fn(
+    let doubles: mem.Vec[@simd [Float64; 3]] = mem.Vec.from_fn(
         count: 1,
-        initializer: |_index| simd.vector([Float64(1.0), 2.0, 3.0]),
+        initializer: |_index| {
+            let lanes: @simd [Float64; 3] = [1.0, 2.0, 3.0]
+            lanes
+        },
     ).unwrap()
-    let double_result = doubles[0] + simd.vector([Float64(4.0), 5.0, 6.0])
-    if single_result[0] == 5.0 && single_result[2] == 9.0 && singles[1][2] == 3.0 && double_result[0] == 5.0 && double_result[2] == 9.0 && doubles[0][2] == 3.0 {
+    let double_increment: @simd [Float64; 3] = [4.0, 5.0, 6.0]
+    let double_result = doubles[0] + double_increment
+    let answer: UInt8 = if single_result[0] == 5.0 && single_result[2] == 9.0 && singles[1][2] == 3.0 && double_result[0] == 5.0 && double_result[2] == 9.0 && doubles[0][2] == 3.0 {
         0
     } else {
         1
     }
+    var pending_doubles = doubles.drain()
+    for _row in &pending_doubles {}
+    pending_doubles.finish().unwrap()
+    var pending_singles = singles.drain()
+    for _row in &pending_singles {}
+    pending_singles.finish().unwrap()
+    answer
 }

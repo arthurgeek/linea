@@ -708,6 +708,7 @@ test "GPU images are serialized and checked against Vulkan" {
 fn lowerToLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates) !?Failure {
     if (try runTool(gpa, io, .mlir_opt, &.{
         Tool.mlir_opt.command(),
+        "--convert-scf-to-cf",
         "--convert-vector-to-llvm",
         "--convert-arith-to-llvm",
         "--convert-cf-to-llvm",
@@ -1057,4 +1058,100 @@ test "a run's directory is deleted when the process that made it ends" {
     output.janitor.stdin = null;
     _ = try output.janitor.wait(io);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, output.directory, .{}));
+}
+
+test "simd mask native execution matches scalar comparisons and selected raw bits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    const module = try @import("../mir/mask_test.zig").nativeProgram(gpa);
+    var table: @import("../support/source.zig").FileTable = .{};
+    _ = try table.add(gpa, .{ .path = "mask-native.lin", .text = "mask native proof" });
+    var sink = @import("../diagnostics/sink.zig").Sink.init(gpa);
+    var emitted: std.Io.Writer.Allocating = .init(gpa);
+    const accepted = try @import("../backend/mlir.zig").emit(gpa, &emitted.writer, &module, &table, &sink, .{ .locations = false, .sanitize = @import("../backend/mlir.zig").Sanitizer.named(@import("runtime_test_options").sanitize) });
+    if (!accepted) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
+    try testing.expect(accepted);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const output = try std.fs.path.join(gpa, &.{ directory, "mask-native" });
+    const mid = try Intermediates.of(gpa, output);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = emitted.written() });
+    for ([_][]const u8{ "0", "3" }) |opt| {
+        if (try build(gpa, io, .{ .mid = mid, .out_path = output, .runtime_path = @import("runtime_test_options").checked_runtime, .opt = opt, .sanitize = @import("runtime_test_options").sanitize })) |failure| {
+            std.debug.print("native mask O{s}: {s}: {s}\n", .{ opt, failure.tool.command(), failure.output });
+            return error.NativeMaskBuildFailed;
+        }
+        const result = try std.process.run(gpa, io, .{ .argv = &.{output} });
+        switch (result.term) {
+            .exited => |code| {
+                if (code != 0) std.debug.print("native mask O{s} case/status{d}: {s}\n", .{ opt, code, result.stderr });
+                try testing.expectEqual(@as(u8, 0), code);
+            },
+            else => {
+                std.debug.print("native mask O{s} terminated: {any}: {s}\n", .{ opt, result.term, result.stderr });
+                return error.NativeMaskExecutionFailed;
+            },
+        }
+        try testing.expectEqual(@as(usize, 0), result.stdout.len);
+        try testing.expectEqual(@as(usize, 0), result.stderr.len);
+    }
+}
+
+test "simd mask exact guard tails preserve Bool bytes and selected NaN bits" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]@import("../sema/types.zig").TypeId{ .f32, .f64 }) |element| {
+        for ([_]u32{ 3, 9 }) |lanes| {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const module = try @import("../mir/mask_test.zig").guardProgram(a, element, lanes);
+            var table: @import("../support/source.zig").FileTable = .{};
+            _ = try table.add(a, .{ .path = "mask-guard.lin", .text = "mask guard proof" });
+            var sink = @import("../diagnostics/sink.zig").Sink.init(a);
+            var emitted: std.Io.Writer.Allocating = .init(a);
+            const accepted = try @import("../backend/mlir.zig").emit(a, &emitted.writer, &module, &table, &sink, .{ .locations = false, .sanitize = @import("../backend/mlir.zig").Sanitizer.named(@import("runtime_test_options").sanitize) });
+            if (!accepted) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
+            try testing.expect(accepted);
+            try testing.expect(std.mem.endsWith(u8, emitted.written(), "}\n"));
+            emitted.writer.end -= 2;
+            // These wrappers are test scaffolding, not exported source or a
+            // canonical library ABI. All pointers are initialized mmap regions.
+            for ([_][]const u8{ "eq", "lt", "le", "select" }) |operation| {
+                try emitted.writer.print("  func.func @test_{s}(%dst: !llvm.ptr, %a: !llvm.ptr, %b: !llvm.ptr, %mask: !llvm.ptr) {{\n    func.call @\"lin.guard_{s}\"(%dst, %a, %b, %mask) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }}\n", .{ operation, operation });
+            }
+            try emitted.writer.writeAll("}\n");
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+            const output = try std.fs.path.join(a, &.{ directory, "mask-guard" });
+            const native = try std.fs.path.join(a, &.{ directory, "guard.c" });
+            const mid = try Intermediates.of(a, output);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = emitted.written() });
+            const c = try std.fmt.allocPrint(a, "#define LANES {d}\n#define WORD_BITS {d}\n{s}", .{ lanes, element.floatBits().?, @embedFile("testdata/simd_mask_guard.c") });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = native, .data = c });
+            for ([_][]const u8{ "0", "3" }) |opt| {
+                if (try build(a, io, .{ .mid = mid, .out_path = output, .runtime_path = @import("runtime_test_options").checked_runtime, .opt = opt, .sanitize = @import("runtime_test_options").sanitize, .native = &.{native} })) |failure| {
+                    std.debug.print("mask guard {s}x{d} O{s}: {s}: {s}\n", .{ @tagName(element), lanes, opt, failure.tool.command(), failure.output });
+                    return error.MaskGuardBuildFailed;
+                }
+                const result = try std.process.run(a, io, .{ .argv = &.{output} });
+                switch (result.term) {
+                    .exited => |code| {
+                        if (code != 0) std.debug.print("mask guard {s}x{d} O{s}: status{d}: {s}\n", .{ @tagName(element), lanes, opt, code, result.stderr });
+                        try testing.expectEqual(@as(u8, 0), code);
+                    },
+                    else => {
+                        std.debug.print("mask guard {s}x{d} O{s}: {any}: {s}\n", .{ @tagName(element), lanes, opt, result.term, result.stderr });
+                        return error.MaskGuardExecutionFailed;
+                    },
+                }
+                try testing.expectEqual(@as(usize, 0), result.stdout.len);
+                try testing.expectEqual(@as(usize, 0), result.stderr.len);
+            }
+        }
+    }
 }

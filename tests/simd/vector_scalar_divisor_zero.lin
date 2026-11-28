@@ -1,7 +1,7 @@
-import std.simd
+import std.bench
 
 fn main() -> UInt8 {
-    let input = simd.vector([Int32(1), 2, 3])
+    let input: @simd [Int32; 3] = bench.black_box([Int32(1), 2, 3])
     let _result = input / Int32(0)
     0
 }

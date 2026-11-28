@@ -314,6 +314,18 @@ pub const Block = struct {
 /// One written deferred expression at the exit that runs it.
 pub const Placement = struct { schedule: ExprId, exit: ExprId };
 
+/// A value at the execution point the existing semantic walk chose. Numeric
+/// aggregates need this even when they carry no ownership dependencies.
+/// `after_ops` is an insertion count in the ownership stream, not an OpId:
+/// several values can occur between two checker operations, including at end.
+pub const ValueEvent = struct {
+    block: BlockId,
+    after_ops: u32,
+    expression: ExprId,
+    source: ExprId,
+    placement: ?Placement,
+};
+
 /// The ordered deferred expressions that ownership permits at each exit, and
 /// what the program does with each place it names.
 /// No scheduling, cancellation or move decision remains for lowering.
@@ -322,7 +334,264 @@ pub const Placement = struct { schedule: ExprId, exit: ExprId };
 /// is the number of exits with schedules and U is the number of place uses
 /// the program wrote. Lookup is expected O(1), followed
 /// by one traversal of the expressions that exit actually runs.
+/// The semantic execution facts later dataflow passes need. This drops the
+/// ownership state, scope/liveness tables, diagnostics and checker-only ops.
+/// Arrays belong to the compilation; a body only reads its actual ranges.
+pub const ValueFlow = struct {
+    pub const BodyKey = union(enum) { declaration: DeclId, closure: ExprId };
+    pub const Body = struct { key: BodyKey, entry: BlockId, blocks: OpRange };
+    pub const FlowBlock = struct { operations: OpRange, values: OpRange, edges: OpRange };
+    pub const Operation = struct {
+        tag: Op.Tag,
+        /// The number of checker operations before this event, used only to
+        /// merge it with the values the same execution walk recorded.
+        ordinal: u32,
+        expression: ExprId,
+        source: ExprId,
+        place: Place,
+        projection: Projection,
+        placement: ?Placement,
+        pending_for: ExprId,
+        replaces: bool,
+        exclusive: bool,
+    };
+
+    bodies: []const Body = &.{},
+    blocks: []const FlowBlock = &.{},
+    edges: []const BlockId = &.{},
+    values: []const ValueEvent = &.{},
+    operations: std.MultiArrayList(Operation) = .empty,
+    by_body: std.AutoHashMapUnmanaged(BodyKey, u32) = .empty,
+    pattern_parts: std.AutoHashMapUnmanaged(ExprId, PatternPart) = .empty,
+    dominators: []const BlockId = &.{},
+
+    pub const empty: ValueFlow = .{};
+
+    pub fn deinit(self: *ValueFlow, gpa: std.mem.Allocator) void {
+        gpa.free(self.bodies);
+        gpa.free(self.blocks);
+        gpa.free(self.edges);
+        gpa.free(self.values);
+        self.operations.deinit(gpa);
+        self.by_body.deinit(gpa);
+        self.pattern_parts.deinit(gpa);
+        gpa.free(self.dominators);
+    }
+
+    pub fn bodyFor(self: *const ValueFlow, key: BodyKey) ?Body {
+        const index = self.by_body.get(key) orelse return null;
+        return self.bodies[index];
+    }
+
+    fn placed(schedule: ExprId, exit: ExprId) ?Placement {
+        std.debug.assert((schedule == .none) == (exit == .none));
+        return if (schedule == .none) null else .{ .schedule = schedule, .exit = exit };
+    }
+
+    fn survives(placement: ?Placement, cancelled: *const std.AutoHashMapUnmanaged(Placement, void)) bool {
+        return if (placement) |site| !cancelled.contains(site) else true;
+    }
+
+    /// One compilation-wide projection, not a function-sized program table.
+    /// O(blocks + ops + values + edges) time and scratch; retained storage has
+    /// only the actual semantic events and the original control edges.
+    pub fn init(retained: std.mem.Allocator, scratch: std.mem.Allocator, cfg: *const Cfg, cancelled: *const std.AutoHashMapUnmanaged(Placement, void)) !ValueFlow {
+        var result: ValueFlow = .empty;
+        errdefer result.deinit(retained);
+        const blocks = try retained.alloc(FlowBlock, cfg.blocks.len);
+        result.blocks = blocks;
+        const dominators = try retained.alloc(BlockId, blocks.len);
+        result.dominators = dominators;
+        @memset(dominators, .none);
+        const counts = try scratch.alloc(u32, blocks.len);
+        defer scratch.free(counts);
+        @memset(counts, 0);
+        var kept: usize = 0;
+        for (cfg.value_events) |event| if (survives(event.placement, cancelled)) {
+            counts[event.block.index()] += 1;
+            kept += 1;
+        };
+        const values = try retained.alloc(ValueEvent, kept);
+        result.values = values;
+        var start: u32 = 0;
+        for (blocks, counts, cfg.blocks) |*block, *count, original| {
+            block.* = .{
+                .operations = .{ .start = 0, .end = 0 },
+                .values = .{ .start = start, .end = start + count.* },
+                .edges = original.edges,
+            };
+            start += count.*;
+            count.* = block.values.start;
+        }
+        // Stable bucket by actual block: no scan over all values per body.
+        for (cfg.value_events) |event| if (survives(event.placement, cancelled)) {
+            const cursor = &counts[event.block.index()];
+            values[cursor.*] = event;
+            cursor.* += 1;
+        };
+        for (cfg.blocks, blocks) |original, *block| {
+            block.operations.start = @intCast(result.operations.len);
+            const recorded = values[block.values.start..block.values.end];
+            var value_cursor: usize = 0;
+            for (original.ops.start..original.ops.end) |ordinal| {
+                const tag = cfg.ops.items(.tag)[ordinal];
+                switch (tag) {
+                    .value, .read, .consume, .init, .lent, .returned, .held, .committed => {},
+                    else => continue,
+                }
+                const placement = placed(cfg.ops.items(.schedule)[ordinal], cfg.ops.items(.exit)[ordinal]);
+                if (!survives(placement, cancelled)) continue;
+                const expression = cfg.ops.items(.at)[ordinal];
+                const source = cfg.ops.items(.source)[ordinal];
+                // Normal value events are already recorded before filtering.
+                // Keep specialized capture/projection value ops that did not
+                // pass through Builder.value, rather than duplicating either.
+                if (tag == .value and cfg.ops.items(.projection)[ordinal] == .whole) {
+                    while (value_cursor < recorded.len and recorded[value_cursor].after_ops < ordinal) : (value_cursor += 1) {}
+                    var at = value_cursor;
+                    var recorded_value = false;
+                    while (at < recorded.len and recorded[at].after_ops == ordinal) : (at += 1) {
+                        if (recorded[at].expression == expression and recorded[at].source == source) {
+                            recorded_value = true;
+                            break;
+                        }
+                    }
+                    if (recorded_value) continue;
+                }
+                try result.operations.append(retained, .{
+                    .tag = tag,
+                    .ordinal = @intCast(ordinal),
+                    .expression = expression,
+                    .source = source,
+                    .place = cfg.ops.items(.place)[ordinal],
+                    .projection = cfg.ops.items(.projection)[ordinal],
+                    .placement = placement,
+                    .pending_for = cfg.ops.items(.pending_for)[ordinal],
+                    .replaces = cfg.ops.items(.replaces)[ordinal],
+                    .exclusive = cfg.ops.items(.exclusive)[ordinal],
+                });
+            }
+            block.operations.end = @intCast(result.operations.len);
+        }
+        result.edges = try retained.dupe(BlockId, cfg.edges);
+        result.pattern_parts = try cfg.pattern_parts.clone(retained);
+        const bodies = try retained.alloc(Body, cfg.functions.len);
+        result.bodies = bodies;
+        for (cfg.functions, bodies, 0..) |function, *body, ordinal| {
+            const key: BodyKey = if (function.decl != .none) .{ .declaration = function.decl } else .{ .closure = function.lambda };
+            body.* = .{ .key = key, .entry = function.entry, .blocks = function.blocks };
+            const slot = try result.by_body.getOrPut(retained, key);
+            std.debug.assert(!slot.found_existing);
+            slot.value_ptr.* = @intCast(ordinal);
+        }
+        return result;
+    }
+    fn mappedExpression(expressions: []const ExprId, expression: ExprId) error{InvalidDisposalImport}!ExprId {
+        return if (expression == .none) .none else try DisposalPlan.relocatedExpression(expressions, expression);
+    }
+
+    fn mappedPlacement(expressions: []const ExprId, placement: ?Placement) error{InvalidDisposalImport}!?Placement {
+        return if (placement) |site| .{
+            .schedule = try mappedExpression(expressions, site.schedule),
+            .exit = try mappedExpression(expressions, site.exit),
+        } else null;
+    }
+
+    fn mappedProjection(expressions: []const ExprId, projection: Projection) error{InvalidDisposalImport}!Projection {
+        return switch (projection) {
+            .part => |at| .{ .part = try mappedExpression(expressions, at) },
+            .index => |at| .{ .index = try mappedExpression(expressions, at) },
+            else => projection,
+        };
+    }
+
+    /// Prefix BindingIds and StringIds are fixed by resolve.importPrefix and
+    /// the expanded interner prefix. Syntax IDs use its existing relocation;
+    /// fresh semantic block/range IDs move after the cached flow's arrays.
+    pub fn imported(gpa: std.mem.Allocator, cached: *const ValueFlow, expressions: []const ExprId, relocation: @import("../syntax/relocation.zig").Relocation, fresh: *const ValueFlow) !ValueFlow {
+        var result: ValueFlow = .empty;
+        errdefer result.deinit(gpa);
+        const blocks = try gpa.alloc(FlowBlock, cached.blocks.len + fresh.blocks.len);
+        result.blocks = blocks;
+        @memcpy(blocks[0..cached.blocks.len], cached.blocks);
+        const block_offset: u32 = @intCast(cached.blocks.len);
+        const operation_offset: u32 = @intCast(cached.operations.len);
+        const value_offset: u32 = @intCast(cached.values.len);
+        const edge_offset: u32 = @intCast(cached.edges.len);
+        for (fresh.blocks, blocks[cached.blocks.len..]) |old, *new| new.* = .{
+            .operations = .{ .start = old.operations.start + operation_offset, .end = old.operations.end + operation_offset },
+            .values = .{ .start = old.values.start + value_offset, .end = old.values.end + value_offset },
+            .edges = .{ .start = old.edges.start + edge_offset, .end = old.edges.end + edge_offset },
+        };
+        const edges = try gpa.alloc(BlockId, cached.edges.len + fresh.edges.len);
+        result.edges = edges;
+        @memcpy(edges[0..cached.edges.len], cached.edges);
+        for (fresh.edges, edges[cached.edges.len..]) |old, *new| new.* = if (old == .none) .none else .at(old.index() + block_offset);
+        const dominators = try gpa.alloc(BlockId, blocks.len);
+        result.dominators = dominators;
+        @memcpy(dominators[0..cached.blocks.len], cached.dominators);
+        for (fresh.dominators, dominators[cached.blocks.len..]) |old, *new| new.* = if (old == .none) .none else .at(old.index() + block_offset);
+        var old_parts = cached.pattern_parts.iterator();
+        while (old_parts.next()) |entry| {
+            var part = entry.value_ptr.*;
+            part.within = try mappedExpression(expressions, part.within);
+            part.holder = try mappedExpression(expressions, part.holder);
+            part.step = try mappedProjection(expressions, part.step);
+            try result.pattern_parts.put(gpa, try mappedExpression(expressions, entry.key_ptr.*), part);
+        }
+        var fresh_parts = fresh.pattern_parts.iterator();
+        while (fresh_parts.next()) |entry| {
+            const slot = try result.pattern_parts.getOrPut(gpa, entry.key_ptr.*);
+            if (slot.found_existing) return error.InvalidDisposalImport;
+            slot.value_ptr.* = entry.value_ptr.*;
+        }
+        const values = try gpa.alloc(ValueEvent, cached.values.len + fresh.values.len);
+        result.values = values;
+        for (cached.values, values[0..cached.values.len]) |old, *new| {
+            new.* = old;
+            new.expression = try mappedExpression(expressions, old.expression);
+            new.source = try mappedExpression(expressions, old.source);
+            new.placement = try mappedPlacement(expressions, old.placement);
+        }
+        for (fresh.values, values[cached.values.len..]) |old, *new| {
+            new.* = old;
+            new.block = .at(old.block.index() + block_offset);
+        }
+        for (0..cached.operations.len) |ordinal| {
+            var op = cached.operations.get(ordinal);
+            op.expression = try mappedExpression(expressions, op.expression);
+            op.source = try mappedExpression(expressions, op.source);
+            op.pending_for = try mappedExpression(expressions, op.pending_for);
+            op.placement = try mappedPlacement(expressions, op.placement);
+            op.projection = try mappedProjection(expressions, op.projection);
+            try result.operations.append(gpa, op);
+        }
+        for (0..fresh.operations.len) |ordinal| try result.operations.append(gpa, fresh.operations.get(ordinal));
+        const bodies = try gpa.alloc(Body, cached.bodies.len + fresh.bodies.len);
+        result.bodies = bodies;
+        for (cached.bodies, bodies[0..cached.bodies.len]) |old, *new| {
+            new.* = old;
+            new.key = switch (old.key) {
+                .declaration => |decl| .{ .declaration = relocation.id(DeclId, decl) },
+                .closure => |closure| .{ .closure = try mappedExpression(expressions, closure) },
+            };
+        }
+        for (fresh.bodies, bodies[cached.bodies.len..]) |old, *new| {
+            new.* = old;
+            new.entry = .at(old.entry.index() + block_offset);
+            new.blocks = .{ .start = old.blocks.start + block_offset, .end = old.blocks.end + block_offset };
+        }
+        for (bodies, 0..) |body, ordinal| {
+            const slot = try result.by_body.getOrPut(gpa, body.key);
+            if (slot.found_existing) return error.InvalidDisposalImport;
+            slot.value_ptr.* = @intCast(ordinal);
+        }
+        return result;
+    }
+};
+
 pub const DisposalPlan = struct {
+    value_flow: ValueFlow = .empty,
     expressions: []const ExprId = &.{},
     by_exit: std.AutoHashMapUnmanaged(ExprId, Range) = .empty,
     /// How the program wrote each place use that names a place ownership
@@ -463,6 +732,7 @@ pub const DisposalPlan = struct {
         gpa.free(self.expressions);
         self.by_exit.deinit(gpa);
         self.uses.deinit(gpa);
+        self.value_flow.deinit(gpa);
         self.* = undefined;
     }
 };
@@ -545,6 +815,7 @@ pub const CheckedOwnership = struct {
     declarations: *const std.AutoHashMapUnmanaged(DeclId, void),
     disposals: *const DisposalPlan,
     expressions: []const ExprId,
+    relocation: @import("../syntax/relocation.zig").Relocation,
 };
 
 /// What the ownership pass walks.
@@ -558,6 +829,7 @@ pub const Cfg = struct {
     functions: []const Function,
     blocks: []const Block,
     ops: OpList.Slice,
+    value_events: []const ValueEvent = &.{},
     edges: []const BlockId,
     /// Whether reaching the end of each block leaves the function. An exit
     /// block is where `O-Leak` and `O-Reinit` are asked.
@@ -613,6 +885,7 @@ pub const Cfg = struct {
         gpa.free(self.functions);
         gpa.free(self.blocks);
         self.ops.deinit(gpa);
+        gpa.free(self.value_events);
         gpa.free(self.edges);
         self.exits.deinit(gpa);
         gpa.free(self.declared_in_loops);

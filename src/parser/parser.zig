@@ -3208,9 +3208,7 @@ const Parser = struct {
             const before = self.cursor.current();
 
             const ty = self.cursor.current();
-            if (self.cursor.at(.identifier) or self.cursor.at(.l_bracket) or
-                self.startsCallableType() or self.cursor.at(.keyword_borrow) or self.cursor.at(.l_paren))
-            {
+            if (self.startsWrittenType()) {
                 // Positional, so no name -- what a variant carries is reached
                 // by matching rather than by naming.
                 const written = try self.parseWrittenType();
@@ -3268,9 +3266,7 @@ const Parser = struct {
                     try self.reportAt(.s_field, self.cursor.current(), "expected `:`", "a field is always annotated");
                 } else {
                     const ty = self.cursor.current();
-                    if (self.cursor.at(.identifier) or self.cursor.at(.l_bracket) or self.startsCallableType() or
-                        self.cursor.at(.keyword_borrow) or self.cursor.at(.l_paren))
-                    {
+                    if (self.startsWrittenType()) {
                         const written = try self.parseWrittenType();
                         // A keyword taken in the field's name declares no
                         // field, so no literal is asked to give it a value.
@@ -3838,9 +3834,7 @@ const Parser = struct {
                 // `main`'s is read as a refused result instead, so an entry
                 // point is not refused a second time by [S-Entry].
                 if (main) returns = .{ .at = arrow, .name = .none };
-            } else if (self.cursor.at(.identifier) or self.cursor.at(.l_bracket) or
-                self.cursor.at(.l_paren) or self.startsCallableType() or self.cursor.at(.keyword_borrow))
-            {
+            } else if (self.startsWrittenType()) {
                 // Which type the name reaches is a question about names, so the
                 // parser records what was written and the checker answers it.
                 // Through the one reader, `()` included: a second place that
@@ -3960,9 +3954,7 @@ const Parser = struct {
             const return_type = self.cursor.current();
             if (try self.refuseWrittenUnit(arrow, if (is_benchmark) "a benchmark writing no result answers `Result[bench.Measurement, mem.Oom]`" else "a test writing no result answers `Result[(), testing.Failure]`", remove_written_unit, null)) {
                 // Read as the omitted result it should have been.
-            } else if (self.cursor.at(.identifier) or self.cursor.at(.l_bracket) or
-                self.cursor.at(.l_paren) or self.startsCallableType() or self.cursor.at(.keyword_borrow))
-            {
+            } else if (self.startsWrittenType()) {
                 self.result_may_split = true;
                 returns = try self.parseWrittenType();
             } else {
@@ -4396,6 +4388,15 @@ const Parser = struct {
             try self.builder.addTypeRef(referent);
             return .{ .kind = .borrow, .at = at, .name = .none, .args = .{ .start = start, .end = start + 1 } };
         }
+        var qualified_at: TokenId = .none;
+        if (self.startsSimdType()) {
+            qualified_at = self.cursor.advance();
+            _ = self.cursor.advance();
+            if (!self.cursor.at(.l_bracket)) {
+                try self.reportAt(.s_type, qualified_at, "SIMD qualification requires an array type", "write `@simd [T; N]`");
+                qualified_at = .none;
+            }
+        }
         var base = if (self.cursor.at(.l_bracket))
             try self.parseArrayType()
         else if (self.cursor.at(.l_paren))
@@ -4404,6 +4405,10 @@ const Parser = struct {
             try self.parseCallableType()
         else
             try self.parseNamedType();
+        if (qualified_at != .none) {
+            base.simd = true;
+            base.at = qualified_at;
+        }
         measure.operand();
         var reported_split = false;
         while (self.cursor.at(.dot)) {
@@ -4526,6 +4531,19 @@ const Parser = struct {
                 if (depth == 0) return;
             }
         }
+    }
+
+    fn startsWrittenType(self: *const Parser) bool {
+        return self.cursor.at(.identifier) or self.cursor.at(.l_bracket) or
+            self.cursor.at(.l_paren) or self.cursor.at(.keyword_borrow) or
+            self.startsCallableType() or self.startsSimdType();
+    }
+
+    fn startsSimdType(self: *const Parser) bool {
+        if (!self.cursor.at(.at_sign)) return false;
+        var look = self.cursor;
+        _ = look.advance();
+        return look.at(.identifier) and std.mem.eql(u8, look.textOf(look.current()), "simd");
     }
 
     fn startsCallableType(self: *const Parser) bool {
@@ -4734,9 +4752,7 @@ const Parser = struct {
                 if (self.cursor.eat(.comma) == null) break;
                 continue;
             }
-            if (!self.cursor.at(.identifier) and !self.cursor.at(.l_bracket) and
-                !self.cursor.at(.l_paren) and !self.startsCallableType() and !self.cursor.at(.keyword_borrow))
-            {
+            if (!self.startsWrittenType()) {
                 try self.reportAt(.s_type, name, "expected a type", "an argument is a type");
                 // The argument stands as a missing type, so later passes see
                 // the list's length without reporting the same argument again.
@@ -12816,5 +12832,62 @@ test "benchmark declarations refuse invalid case shapes" {
             if (std.mem.eql(u8, diagnostic.message, case.message)) found = true;
         }
         try testing.expect(found);
+    }
+}
+
+test "simd qualified array type syntax accepts numeric and Bool lanes" {
+    const cases = [_][]const u8{
+        "fn consume(_value: @simd [Float32; 4]) {}",
+        "fn consume(_value: @simd [Bool; 9]) {}",
+        "fn consume[let n: UInt64](_value: @simd [Float32; n]) {}",
+    };
+    for (cases) |text| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const codes = try codesOf(arena.allocator(), text);
+        try testing.expectEqual(@as(usize, 0), codes.len);
+    }
+}
+
+test "simd qualified array refuses a nonarray as a type error" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const codes = try codesOf(arena.allocator(), "fn consume(_value: @simd Float32) {}");
+    try testing.expect(std.mem.indexOfScalar(?Code, codes, .s_nesting) == null);
+    try testing.expect(std.mem.indexOfScalar(?Code, codes, .s_type) != null);
+}
+
+test "simd qualified array syntax reaches every written type position" {
+    const cases = [_][]const u8{
+        "fn produce() -> @simd [Float32; 4] { [1.0, 2.0, 3.0, 4.0] }",
+        "fn produce(values: borrow @simd [Float32; 4]) -> borrow @simd [Float32; 4] where borrows(values) { values }",
+        "fn local() { let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0] }",
+        "fn take(_f: fn() -> @simd [Float32; 4]) {}",
+        "fn local() { let f = [] || -> @simd [Float32; 4] { [1.0, 2.0, 3.0, 4.0] } }",
+        "enum Packet { Data(@simd [Float32; 4]) }",
+        "struct Holder { values: @simd [Float32; 4] }",
+    };
+    for (cases) |text| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const codes = try codesOf(arena.allocator(), text);
+        if (codes.len != 0) std.debug.print("\nqualified type position: {s}\ncodes: {any}\n", .{ text, codes });
+        try testing.expectEqual(@as(usize, 0), codes.len);
+    }
+}
+
+test "simd generic arguments use the ordinary written type reader" {
+    const cases = [_][]const u8{
+        "fn consume(_values: mem.Vec[@simd [Float32; 3]]) {}",
+        "fn local() { let _values = make[@simd [Float32; 3]]() }",
+        "type Wrapped = Wrapper[@simd [Float32; 3]]",
+        "fn consume(_values: Wrapper[borrow @simd [Bool; 9]]) {}",
+    };
+    for (cases) |text| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const codes = try codesOf(arena.allocator(), text);
+        if (codes.len != 0) std.debug.print("\ngeneric type argument: {s}\ncodes: {any}\n", .{ text, codes });
+        try testing.expectEqual(@as(usize, 0), codes.len);
     }
 }

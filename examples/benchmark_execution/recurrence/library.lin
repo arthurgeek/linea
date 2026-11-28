@@ -1,0 +1,16 @@
+// The same ordinary array functions serve ordinary and requested SIMD callers.
+// Every lane follows the scalar recurrence with separately rounded operations.
+pub fn stage[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    values * 0.75 + (values * values) * 0.125
+}
+
+fn four_stages[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    stage(stage(stage(stage(values))))
+}
+
+pub fn evolve[let n: UInt64](initial: [Float32; n]) -> [Float32; n] {
+    let first = four_stages(four_stages(initial))
+    let second = four_stages(four_stages(first))
+    let third = four_stages(four_stages(second))
+    four_stages(four_stages(third))
+}

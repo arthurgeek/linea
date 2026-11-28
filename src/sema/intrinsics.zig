@@ -43,6 +43,98 @@ pub const FloatMath = struct {
     }
 };
 
+/// Canonical ordinary array helpers whose concrete numeric bodies may use
+/// checked SIMD operations. These remain ordinary functions, not raw accesses:
+/// discovery and ownership still inspect their checked source bodies.
+pub const ArrayMasks = struct {
+    pub const Operation = enum(u8) { eq, lt, le, select };
+    const names = [_][]const u8{ "equal", "less", "less_equal", "select" };
+    declarations: [names.len]DeclId = @splat(.none),
+
+    pub fn candidates(program: *const ExpandedProgram) ArrayMasks {
+        var result: ArrayMasks = .{};
+        for (names, &result.declarations) |name, *declaration|
+            declaration.* = program.libraryDeclIn("simd", name) orelse .none;
+        return result;
+    }
+
+    pub fn operationOf(self: ArrayMasks, declaration: DeclId) ?Operation {
+        if (declaration == .none) return null;
+        for (self.declarations, 0..) |known, ordinal|
+            if (known == declaration) return @enumFromInt(ordinal);
+        return null;
+    }
+
+    fn checked(self: ArrayMasks, ast: *const Ast, typing: *const Typing) ArrayMasks {
+        var result: ArrayMasks = .{};
+        for (self.declarations, 0..) |declaration, ordinal| {
+            if (declaration == .none or ast.declIsExtern(declaration) or ast.declIsExport(declaration) or
+                ast.declVisibility(declaration) != .pub_ or ast.declBody(declaration) == .none or
+                ast.declWherePredicates(declaration).len != 0) continue;
+            const type_params = ast.declTypeParams(declaration);
+            if (type_params.len != 2 or type_params[0].kind != .type or type_params[1].kind != .length) continue;
+            var ordinary = true;
+            for (type_params) |parameter| if (parameter.default.wasWritten() or parameter.phantom) {
+                ordinary = false;
+            };
+            for (ast.declParams(declaration)) |parameter|
+                if (parameter.default != .none or parameter.pattern != .none or parameter.convention != .read) {
+                    ordinary = false;
+                };
+            if (!ordinary) continue;
+            const signature = switch (typing.get(typing.declSignature(declaration))) {
+                .callable => |signature| signature,
+                else => continue,
+            };
+            if (validSignature(typing, declaration, @enumFromInt(ordinal), signature)) result.declarations[ordinal] = declaration;
+        }
+        return result;
+    }
+
+    fn validSignature(typing: *const Typing, owner: DeclId, operation: Operation, signature: types_mod.CallableSignature) bool {
+        const selecting = operation == .select;
+        const params = typing.callableParams(signature);
+        if (signature.invocation != .read or params.len != (if (selecting) @as(usize, 3) else 2)) return false;
+        for (params) |parameter| if (parameter.convention != .read or parameter.default != .absent) return false;
+        const data_index: usize = if (selecting) 1 else 0;
+        const data_type = params[data_index].ty;
+        const data = switch (typing.get(data_type)) {
+            .array => |array| array,
+            else => return false,
+        };
+        const element = switch (typing.get(data.element)) {
+            .parameter => |parameter| parameter,
+            else => return false,
+        };
+        const length = switch (typing.get(data.length)) {
+            .parameter => |parameter| parameter,
+            else => return false,
+        };
+        if (element.owner != owner.index() or element.index != 0 or element.length or
+            length.owner != owner.index() or length.index != 1 or !length.length or
+            params[data_index + 1].ty != data_type) return false;
+        const mask_type = if (selecting) params[0].ty else signature.result;
+        const mask = switch (typing.get(mask_type)) {
+            .array => |array| array,
+            else => return false,
+        };
+        if (mask.element != .bool_ or mask.length != data.length) return false;
+        if (!selecting) return signature.contracts.len == 0;
+        if (signature.result != data_type or element.requirement != .copyable or signature.contracts.len != 2) return false;
+        var sources: u8 = 0;
+        for (signature.contracts) |contract| {
+            if (contract.kind != .carries or contract.destination != null or contract.borrows_source or
+                contract.target.len != 0 or contract.source.fields.len != 0 or contract.source.root != .parameter) return false;
+            const ordinal = contract.source.root.parameter;
+            if (ordinal != 1 and ordinal != 2) return false;
+            const bit = @as(u8, 1) << @as(u3, @intCast(ordinal));
+            if (sources & bit != 0) return false;
+            sources |= bit;
+        }
+        return sources == 6;
+    }
+};
+
 /// Whether `t` is a handle to an object C holds ([T-ExternHandle]): a newtype
 /// that is not `copyable` and is either sealed in a module its root's
 /// manifest grants `extern`, in any root, or a newtype over a handle. Only a
@@ -326,6 +418,7 @@ pub const RawAccesses = struct {
     /// value, which lowering writes with a counted loop.
     array_filled: DeclId = DeclId.none,
     benchmark_barrier: DeclId = DeclId.none,
+    array_masks: ArrayMasks = .{},
     take: DeclId = DeclId.none,
     put: DeclId = DeclId.none,
     place: DeclId = DeclId.none,
@@ -489,6 +582,7 @@ pub const RawAccesses = struct {
             .environment_span = rawAccessDecl(program, ast, "environment_span", 1),
             .stride = rawAccessDecl(program, ast, "slot_stride", 1),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
+            .array_masks = ArrayMasks.candidates(program),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
             .take = rawAccessDecl(program, ast, "slot_take", 2),
             .put = rawAccessDecl(program, ast, "slot_put", 3),
@@ -525,6 +619,7 @@ pub const RawAccesses = struct {
     /// Scalar operations become intrinsics only after their complete signatures are checked.
     pub fn withCheckedScalars(self: RawAccesses, program: *const ExpandedProgram, ast: *const Ast, typing: *const Typing) RawAccesses {
         var checked = self;
+        checked.array_masks = self.array_masks.checked(ast, typing);
         checked.argument_count = libraryExternDecl(program, ast, typing, "linea_arg_count");
         checked.argument_entry = libraryExternDecl(program, ast, typing, "linea_arg_span");
         checked.environment_count = libraryExternDecl(program, ast, typing, "linea_env_count");
@@ -1044,4 +1139,60 @@ fn matchesExternSignature(ast: *const Ast, typing: *const Typing, d: DeclId, par
 // build filtered to one of them, which would otherwise never look inside it.
 comptime {
     _ = RawAccesses;
+}
+
+test "SIMD mask helper certificates require complete ordinary array signatures" {
+    const t = std.testing;
+    var pool = try Typing.Builder.init(t.allocator);
+    defer pool.deinit();
+    const owner: DeclId = .at(7);
+    const element = try pool.addParameter("T", owner.index(), 0, .unrestricted, &.{});
+    const length = try pool.addParameter("n", owner.index(), 1, .unrestricted, &.{});
+    pool.pool.items[@intFromEnum(length)].parameter.length = true;
+    const values = try pool.arrayOfLength(element, length);
+    const mask = try pool.arrayOfLength(.bool_, length);
+    const other = try pool.arrayOfLength(.bool_, try pool.lengthOf(3));
+    const params = [_]types_mod.CallableParam{
+        .{ .spelling = "value", .ty = values, .convention = .read, .default = .absent },
+        .{ .spelling = "value", .ty = values, .convention = .read, .default = .absent },
+    };
+    const good = try pool.internCallable(&params, mask, &.{}, .read);
+    const wrong_count = try pool.internCallable(&params, other, &.{}, .read);
+    const wrong_result = try pool.internCallable(&params, values, &.{}, .read);
+    var bad_params = params;
+    bad_params[1].ty = mask;
+    const wrong_input = try pool.internCallable(&bad_params, mask, &.{}, .read);
+    bad_params = params;
+    bad_params[0].convention = .inout;
+    const inout_input = try pool.internCallable(&bad_params, mask, &.{}, .read);
+    pool.pool.items[@intFromEnum(element)].parameter.requirement = .copyable;
+    const select_params = [_]types_mod.CallableParam{
+        .{ .spelling = "mask", .ty = mask, .convention = .read, .default = .absent },
+        params[0],
+        params[1],
+    };
+    const contracts = [_]types_mod.CallableContract{
+        .{ .kind = .carries, .source = .{ .root = .{ .parameter = 1 } } },
+        .{ .kind = .carries, .source = .{ .root = .{ .parameter = 2 } } },
+    };
+    const select_good = try pool.internCallable(&select_params, values, &contracts, .read);
+    const missing_carrier = try pool.internCallable(&select_params, values, contracts[0..1], .read);
+    var bad_select_params = select_params;
+    bad_select_params[0].ty = other;
+    const wrong_mask = try pool.internCallable(&bad_select_params, values, &contracts, .read);
+    const view = pool.view();
+    try t.expect(ArrayMasks.validSignature(&view, owner, .select, view.get(select_good).callable));
+    try t.expect(!ArrayMasks.validSignature(&view, owner, .select, view.get(missing_carrier).callable));
+    try t.expect(!ArrayMasks.validSignature(&view, owner, .select, view.get(wrong_mask).callable));
+    try t.expect(ArrayMasks.validSignature(&view, owner, .eq, view.get(good).callable));
+    try t.expect(!ArrayMasks.validSignature(&view, owner, .eq, view.get(wrong_count).callable));
+    try t.expect(!ArrayMasks.validSignature(&view, owner, .eq, view.get(wrong_result).callable));
+    try t.expect(!ArrayMasks.validSignature(&view, owner, .eq, view.get(wrong_input).callable));
+    try t.expect(!ArrayMasks.validSignature(&view, owner, .eq, view.get(inout_input).callable));
+    try t.expect(!ArrayMasks.validSignature(&view, .at(8), .eq, view.get(good).callable));
+    var certified: ArrayMasks = .{};
+    certified.declarations[0] = owner;
+    try t.expectEqual(@as(?ArrayMasks.Operation, .eq), certified.operationOf(owner));
+    try t.expectEqual(@as(?ArrayMasks.Operation, null), certified.operationOf(.at(8)));
+    try t.expectEqual(@as(?ArrayMasks.Operation, null), certified.operationOf(.none));
 }

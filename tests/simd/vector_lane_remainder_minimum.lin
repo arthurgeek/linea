@@ -1,7 +1,8 @@
-import std.simd
+import std.bench
 
 fn main() -> UInt8 {
-    let input = simd.vector([Int8(8), Int8.min])
-    let output = input % simd.vector([Int8(2), -1])
+    let input: @simd [Int8; 2] = bench.black_box([Int8(8), Int8.min])
+    let lanes_0: @simd [Int8; 2] = bench.black_box([Int8(2), -1])
+    let output = input % lanes_0
     UInt8(output[0])
 }

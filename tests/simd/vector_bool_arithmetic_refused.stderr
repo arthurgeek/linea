@@ -1,5 +1,5 @@
-error[T-Operands]: `simd.Vector[Bool, 2]` has no supported SIMD arithmetic shape
- --> tests/simd/vector_bool_arithmetic_refused.lin:5:25
+error[T-Operands]: `[Bool; 2]` is not a number
+ --> tests/simd/vector_bool_arithmetic_refused.lin:3:25
   |
-5 |     let _result = input + input
-  |                         ^ SIMD arithmetic requires numeric scalar elements and at least one lane
+3 |     let _result = input + input
+  |                         ^ an array compares through its elements, so their type must implement the trait

@@ -3178,6 +3178,11 @@ pub fn build(b: *std.Build) void {
     conformance_runner.dependOn(&b.addInstallArtifact(conformance, .{}).step);
     // Relative imports from `test_main` make shared compiler files one module
     // instance. The unit-only scope runs this same universe without integrations.
+    // Native backend regressions link the exact checked archive built by this
+    // graph. This private binding is absent from production compiler modules.
+    const runtime_test_options = b.addOptions();
+    runtime_test_options.addOptionPath("checked_runtime", checked_runtime_archive);
+    runtime_test_options.addOption(?[]const u8, "sanitize", sanitize.flag());
     const debug_test_module = joined: {
         const module = b.createModule(.{
             .root_source_file = b.path("src/test_main.zig"),
@@ -3187,6 +3192,7 @@ pub fn build(b: *std.Build) void {
         addCompilerAssets(module, runtime_source, runtime_imports, semantics, library, corpus, lsp_kit, tracy_options);
         addConformanceAssets(b, module);
         module.addOptions("test_options", test_options);
+        module.addOptions("runtime_test_options", runtime_test_options);
         linkTracyClient(b, module, profiling);
         break :joined module;
     };
@@ -3202,6 +3208,7 @@ pub fn build(b: *std.Build) void {
     });
     addCompilerAssets(fuzz_module, runtime_source, runtime_imports, semantics, library, corpus, lsp_kit, tracy_options);
     fuzz_module.addOptions("test_options", test_options);
+    fuzz_module.addOptions("runtime_test_options", runtime_test_options);
     linkTracyClient(b, fuzz_module, profiling);
     // Every fuzz target by default. A target whose one input compiles whole
     // programs is named `fuzz-slow:` so it can be searched apart with a run

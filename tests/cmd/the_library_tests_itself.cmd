@@ -1686,8 +1686,8 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    session.the dual of a protocol is what its peer does
   ok    session.the dual of the dual is the protocol
   ok    session.values sent in a row arrive in the order they were sent
-  ok    simd.vector construction copies lanes and indexing names independent storage
-  ok    simd.vector construction preserves scalar lane types and floating bits
+  ok    simd.SIMD arrays copy and index ordinary independent array storage
+  ok    simd.SIMD arrays preserve scalar element types and floating bits
   ok    task.a cancelled slot runs nothing and gives the body back
   ok    task.a client reaches the state its owner holds
   ok    task.a copied key names the same registration

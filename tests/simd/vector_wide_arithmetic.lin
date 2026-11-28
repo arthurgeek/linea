@@ -1,10 +1,10 @@
-import std.simd
-
 fn main() -> UInt8 {
-    let bytes = simd.vector([Int8(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35])
+    let bytes: @simd [Int8; 35] = [Int8(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
     let halves = (bytes + Int8(1)) / Int8(2)
-    let doubles = simd.vector([Int64(2), 4, 6, 8, 10]) / Int64(2)
-    let floats = simd.vector([Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]) + Float32(1.0)
+    let lanes_0: @simd [Int64; 5] = [Int64(2), 4, 6, 8, 10]
+    let doubles = lanes_0 / Int64(2)
+    let lanes_1: @simd [Float32; 9] = [Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    let floats = lanes_1 + Float32(1.0)
     if halves[0] == 1 && halves[15] == 8 && halves[16] == 9 && halves[31] == 16 && halves[34] == 18 && doubles[4] == 5 && floats[8] == 10.0 {
         0
     } else {

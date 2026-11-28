@@ -1,0 +1,21 @@
+import std.mem
+
+fn observe(inout values: [Float32; 4]) -> borrow [Float32; 4] where borrows(values) {
+    borrow values
+}
+
+fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
+    var pending = rows.drain()
+    for _row in &pending {}
+    pending.finish().unwrap()
+}
+
+fn main() -> UInt8 {
+    var owner: mem.Vec[[Float32; 4]] = mem.Vec.new()
+    defer discard_rows(owner)
+    let values: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    &owner.push(values).unwrap()
+    let seen = observe(&owner[0])
+    &owner.reserve(64).unwrap()
+    UInt8((*seen)[0])
+}

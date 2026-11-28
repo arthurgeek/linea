@@ -28,6 +28,18 @@ const lower = @import("../mir/lower.zig").lowerProgram;
 const Purpose = @import("../mir/lower.zig").Purpose;
 const runner = @import("runner.zig");
 
+/// Preserve ordinary entry-point loading. A case-only inspection then asks the
+/// existing loader to discover all owned case modules, including unimported
+/// ones for a directory. A named file retains the loader's file-only contract.
+fn loadInspection(gpa: std.mem.Allocator, io: std.Io, table: *FileTable, sink: *Sink, interner: *Interner, path: []const u8) !@import("../syntax/program.zig").Program {
+    var program = try loader.loadFromDisk(gpa, io, table, sink, interner, path, .program, true);
+    if (sink.hasErrors() or inspection.hasEntryPoint(&program)) return program;
+    program.deinit(gpa);
+    table.deinit(gpa);
+    table.* = .empty;
+    return loader.loadFromDisk(gpa, io, table, sink, interner, path, .benchmarks, true);
+}
+
 /// Where a test binary, or the program `run` executes, is built.
 ///
 /// Not beside the source: a root is a directory somebody wrote, and for a
@@ -923,9 +935,8 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     var filter: []const u8 = "";
     var deny_skips = false;
     var storage: toolchain.Storage = if (cmd.tag == .@"test") .checked else .unchecked;
-    // What a lowering is for. Only `emit-mlir` offers the choice today, and
-    // it offers it so that a test binary's generated entry point can be read
-    // before anything trusts it.
+    // `emit-mlir` explicitly chooses a test executable. Readable inspection
+    // selects the existing case purpose after loading a root with no main.
     var purpose: Purpose = if (cmd.tag == .@"test") .tests else if (cmd.tag == .bench) .benchmarks else .program;
     var path: ?[]const u8 = null;
     var inspect: inspection.Request = .{};
@@ -1079,7 +1090,9 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
 
     // Every root loads from disk, the standard library's included: its
     // manifest is what makes it the library, wherever it sits.
-    const loaded = if (checked_library) |checked|
+    const loaded = if (is_dump_mlir)
+        loadInspection(gpa, io, &table, &sink, &interner, file_path)
+    else if (checked_library) |checked|
         checked.loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose)
     else
         loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose, true);
@@ -1187,6 +1200,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
         }
         return if (named_std) exit_usage else exit_io;
     };
+    if (is_dump_mlir) purpose = inspection.defaultPurpose(&program);
     const ast = program.ast;
 
     // A library has nothing to run: it declares no entry point, and [M-Entry]

@@ -1,7 +1,5 @@
-import std.simd
-
-fn lanes[T: Copyable, let n: UInt64](items: [T; n]) -> simd.Vector[T, n] {
-    simd.vector(items)
+fn lanes[T: Copyable, let n: UInt64](items: [T; n]) -> [T; n] {
+    copy(items)
 }
 
 fn scalar[T](sink value: T) -> T {
@@ -9,12 +7,12 @@ fn scalar[T](sink value: T) -> T {
 }
 
 fn main() -> UInt8 {
-    let sum: simd.Vector[Float32, 3] = simd.vector([1.0, 2.0, 3.0]) + simd.vector([4.0, 5.0, 6.0])
-    let generic: simd.Vector[Float32, 3] = lanes([1.0, 2.0, 3.0]) + lanes([4.0, 5.0, 6.0])
-    let right: simd.Vector[Float32, 3] = simd.vector([1.0, 2.0, 3.0]) * scalar(2.0)
-    let left: simd.Vector[Float32, 3] = scalar(2.0) * simd.vector([1.0, 2.0, 3.0])
-    var compound: simd.Vector[Float32, 3] = simd.vector([1.0, 2.0, 3.0])
-    compound += simd.vector([4.0, 5.0, 6.0])
+    let sum: @simd [Float32; 3] = [1.0, 2.0, 3.0] + [4.0, 5.0, 6.0]
+    let generic: @simd [Float32; 3] = lanes([1.0, 2.0, 3.0]) + lanes([4.0, 5.0, 6.0])
+    let right: @simd [Float32; 3] = [1.0, 2.0, 3.0] * scalar(2.0)
+    let left: @simd [Float32; 3] = scalar(2.0) * [1.0, 2.0, 3.0]
+    var compound: @simd [Float32; 3] = [1.0, 2.0, 3.0]
+    compound += [4.0, 5.0, 6.0]
     compound *= scalar(2.0)
     if sum[0] == 5.0 && generic[2] == 9.0 && right[2] == 6.0 && left[1] == 4.0 && compound[2] == 18.0 {
         0

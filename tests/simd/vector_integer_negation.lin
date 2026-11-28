@@ -1,9 +1,8 @@
-import std.simd
-
 fn main() -> UInt8 {
-    let input = simd.vector([Int16(-4), 0, 7])
+    let input: @simd [Int16; 3] = [Int16(-4), 0, 7]
     let negative = -input
-    let zero = -simd.vector([UInt64(0)])
+    let lanes_0: @simd [UInt64; 1] = [UInt64(0)]
+    let zero = -lanes_0
     if negative[0] == 4 && negative[1] == 0 && negative[2] == -7 && zero[0] == 0 {
         0
     } else {

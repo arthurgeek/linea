@@ -1,8 +1,6 @@
-import std.simd
-
 fn main() -> UInt8 {
-    let a_int8 = simd.vector([Int8(2), 6])
-    let b_int8 = simd.vector([Int8(3), 2])
+    let a_int8: @simd [Int8; 2] = [Int8(2), 6]
+    let b_int8: @simd [Int8; 2] = [Int8(3), 2]
     let sum_int8 = a_int8 + b_int8
     let difference_int8 = sum_int8 - b_int8
     let product_int8 = a_int8 * b_int8
@@ -14,8 +12,8 @@ fn main() -> UInt8 {
     if remainder_int8[0] != 0 || remainder_int8[1] != 0 {
         return 2
     }
-    let a_int16 = simd.vector([Int16(2), 6])
-    let b_int16 = simd.vector([Int16(3), 2])
+    let a_int16: @simd [Int16; 2] = [Int16(2), 6]
+    let b_int16: @simd [Int16; 2] = [Int16(3), 2]
     let sum_int16 = a_int16 + b_int16
     let difference_int16 = sum_int16 - b_int16
     let product_int16 = a_int16 * b_int16
@@ -27,8 +25,8 @@ fn main() -> UInt8 {
     if remainder_int16[0] != 0 || remainder_int16[1] != 0 {
         return 2
     }
-    let a_int32 = simd.vector([Int32(2), 6])
-    let b_int32 = simd.vector([Int32(3), 2])
+    let a_int32: @simd [Int32; 2] = [Int32(2), 6]
+    let b_int32: @simd [Int32; 2] = [Int32(3), 2]
     let sum_int32 = a_int32 + b_int32
     let difference_int32 = sum_int32 - b_int32
     let product_int32 = a_int32 * b_int32
@@ -40,8 +38,8 @@ fn main() -> UInt8 {
     if remainder_int32[0] != 0 || remainder_int32[1] != 0 {
         return 2
     }
-    let a_int64 = simd.vector([Int64(2), 6])
-    let b_int64 = simd.vector([Int64(3), 2])
+    let a_int64: @simd [Int64; 2] = [Int64(2), 6]
+    let b_int64: @simd [Int64; 2] = [Int64(3), 2]
     let sum_int64 = a_int64 + b_int64
     let difference_int64 = sum_int64 - b_int64
     let product_int64 = a_int64 * b_int64
@@ -53,8 +51,8 @@ fn main() -> UInt8 {
     if remainder_int64[0] != 0 || remainder_int64[1] != 0 {
         return 2
     }
-    let a_uint8 = simd.vector([UInt8(2), 6])
-    let b_uint8 = simd.vector([UInt8(3), 2])
+    let a_uint8: @simd [UInt8; 2] = [UInt8(2), 6]
+    let b_uint8: @simd [UInt8; 2] = [UInt8(3), 2]
     let sum_uint8 = a_uint8 + b_uint8
     let difference_uint8 = sum_uint8 - b_uint8
     let product_uint8 = a_uint8 * b_uint8
@@ -66,8 +64,8 @@ fn main() -> UInt8 {
     if remainder_uint8[0] != 0 || remainder_uint8[1] != 0 {
         return 2
     }
-    let a_uint16 = simd.vector([UInt16(2), 6])
-    let b_uint16 = simd.vector([UInt16(3), 2])
+    let a_uint16: @simd [UInt16; 2] = [UInt16(2), 6]
+    let b_uint16: @simd [UInt16; 2] = [UInt16(3), 2]
     let sum_uint16 = a_uint16 + b_uint16
     let difference_uint16 = sum_uint16 - b_uint16
     let product_uint16 = a_uint16 * b_uint16
@@ -79,8 +77,8 @@ fn main() -> UInt8 {
     if remainder_uint16[0] != 0 || remainder_uint16[1] != 0 {
         return 2
     }
-    let a_uint32 = simd.vector([UInt32(2), 6])
-    let b_uint32 = simd.vector([UInt32(3), 2])
+    let a_uint32: @simd [UInt32; 2] = [UInt32(2), 6]
+    let b_uint32: @simd [UInt32; 2] = [UInt32(3), 2]
     let sum_uint32 = a_uint32 + b_uint32
     let difference_uint32 = sum_uint32 - b_uint32
     let product_uint32 = a_uint32 * b_uint32
@@ -92,8 +90,8 @@ fn main() -> UInt8 {
     if remainder_uint32[0] != 0 || remainder_uint32[1] != 0 {
         return 2
     }
-    let a_uint64 = simd.vector([UInt64(2), 6])
-    let b_uint64 = simd.vector([UInt64(3), 2])
+    let a_uint64: @simd [UInt64; 2] = [UInt64(2), 6]
+    let b_uint64: @simd [UInt64; 2] = [UInt64(3), 2]
     let sum_uint64 = a_uint64 + b_uint64
     let difference_uint64 = sum_uint64 - b_uint64
     let product_uint64 = a_uint64 * b_uint64
@@ -105,8 +103,8 @@ fn main() -> UInt8 {
     if remainder_uint64[0] != 0 || remainder_uint64[1] != 0 {
         return 2
     }
-    let a_float32 = simd.vector([Float32(2.0), 6.0])
-    let b_float32 = simd.vector([Float32(3.0), 2.0])
+    let a_float32: @simd [Float32; 2] = [Float32(2.0), 6.0]
+    let b_float32: @simd [Float32; 2] = [Float32(3.0), 2.0]
     let sum_float32 = a_float32 + b_float32
     let difference_float32 = sum_float32 - b_float32
     let product_float32 = a_float32 * b_float32
@@ -114,8 +112,8 @@ fn main() -> UInt8 {
     if sum_float32[0] != 5.0 || difference_float32[1] != 6.0 || product_float32[0] != 6.0 || quotient_float32[1] != 6.0 {
         return 1
     }
-    let a_float64 = simd.vector([Float64(2.0), 6.0])
-    let b_float64 = simd.vector([Float64(3.0), 2.0])
+    let a_float64: @simd [Float64; 2] = [Float64(2.0), 6.0]
+    let b_float64: @simd [Float64; 2] = [Float64(3.0), 2.0]
     let sum_float64 = a_float64 + b_float64
     let difference_float64 = sum_float64 - b_float64
     let product_float64 = a_float64 * b_float64

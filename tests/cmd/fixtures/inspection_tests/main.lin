@@ -1,0 +1,9 @@
+fn checked_value(value: UInt64) -> UInt64 {
+    value + 1
+}
+
+test "visible correctness body" {
+    if checked_value(2) != 3 {
+        panic("test helper changed")
+    }
+}

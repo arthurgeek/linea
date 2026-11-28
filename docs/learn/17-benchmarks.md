@@ -98,13 +98,13 @@ puts every case in every position once. Set up reusable inputs before timing.
 If a device operation runs asynchronously, explicitly wait for completion
 inside the callback to include execution.
 
-## The same algorithm on CPU and GPU
+## The same work across CPU execution policies and GPU
 
-`examples/benchmark_cpu_gpu` applies a nonlinear recurrence to 65,536
+`examples/benchmark_execution` applies a nonlinear recurrence to 65,536
 `Float32` elements (256 KiB of input and another 256 KiB of output). Each
 output uses 32 dependent stages. The element function is ordinary Linea:
 
-<!-- guide: excerpt examples/benchmark_cpu_gpu/main.lin -->
+<!-- guide: excerpt examples/benchmark_execution/main.lin -->
 ```linea
 fn evolve_value(initial: Float32) -> Float32 {
     let first = four_stages(four_stages(initial))
@@ -125,27 +125,57 @@ The tensor algorithm has one definition too. Storage selects a sequential CPU
 map or a GPU dispatch; both call `evolve_value`, with the same strict
 `Float32` operations and order.
 
-<!-- guide: excerpt examples/benchmark_cpu_gpu/main.lin -->
+<!-- guide: excerpt examples/benchmark_execution/main.lin -->
 ```linea
 fn evolve[S: tensor.Storage[Float32]](input: tensor.Vector[Float32, S]) -> Result[tensor.Vector[Float32, S], S.Error] where carries(.Ok: input) {
     input.map(evolve_value)
 }
 ```
 
-Run `linea test examples/benchmark_cpu_gpu` for the CPU and GPU correctness
+CPU chunk cases call the same ordinary generic array recurrence, with a
+plain or requested input type. The array operations use the same separately
+rounded expression at each lane as `stage`. The shared library implementation
+is independent of the caller's execution policy:
+
+<!-- guide: excerpt examples/benchmark_execution/recurrence/library.lin -->
+```linea
+pub fn stage[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    values * 0.75 + (values * values) * 0.125
+}
+```
+
+The SIMD callback preserves the chunk's original input and replaces its output:
+
+<!-- guide: excerpt examples/benchmark_execution/main.lin -->
+```linea
+fn evolve_chunk_simd(sink chunk: Chunk) -> Chunk {
+    var result = chunk
+    let values: @simd [Float32; 1024] = copy(result.input)
+    result.output = recurrence.evolve(values)
+    result
+}
+```
+
+The ordinary callback makes the same copy and calls the same `recurrence.evolve`
+function with `[Float32; 1024]`. Both callbacks run 32 stages per lane and retain
+inputs between iterations. The native optimizer can also vectorize ordinary
+loops at `-O3`; the labels distinguish source requests, and do not imply that
+an ordinary row uses only scalar machine instructions.
+
+Run `linea test examples/benchmark_execution` for the CPU and GPU correctness
 tests. The GPU test reports an explicit skip when no device is available.
-Use `linea test --deny-skips --filter GPU examples/benchmark_cpu_gpu` to
+Use `linea test --deny-skips --filter GPU examples/benchmark_execution` to
 require actual GPU execution: a skipped test makes that command fail.
-From a checkout, run `nix develop -c zig build run -j2 -- test -O 3 examples/benchmark_cpu_gpu --deny-skips`.
+From a checkout, run `nix develop -c zig build run -j2 -- test -O 3 examples/benchmark_execution --deny-skips`.
 This builds and uses that checkout's compiler and bundled standard library.
 A `linea` found through `PATH` may be an older installation with different
 bundled library APIs.
-Run `linea bench --filter CPU examples/benchmark_cpu_gpu` to measure only
+Run `linea bench --filter CPU examples/benchmark_execution` to measure only
 the CPU cases, including on a compiler built with `-Dgpu=false`.
-`linea test --deny-skips --filter CPU examples/benchmark_cpu_gpu` likewise
+`linea test --deny-skips --filter CPU examples/benchmark_execution` likewise
 qualifies the CPU tests without selecting the GPU test. Run
-`linea bench examples/benchmark_cpu_gpu` on a machine with a supported GPU
-to measure all six named cases. A GPU case reports `Gpu(Unavailable)` and
+`linea bench examples/benchmark_execution` on a machine with a supported GPU
+to measure all ten named cases. A GPU case reports `Gpu(Unavailable)` and
 fails if no device is available; it never substitutes CPU work. Unsupported
 device functions and other GPU errors also fail the case.
 
@@ -160,24 +190,37 @@ Each reported iteration processes the whole tensor: 65,536 elements with
 for one element or one stage; the formatter chooses readable time units.
 The cases include:
 
-- **CPU sequential:** output allocation, sequential computation, observation
+- **CPU ordinary tensor sequential:** output allocation, sequential computation, observation
   of the owned result and a runtime-selected output word, and release.
-- **CPU chunks sequential:** 64 owned chunks of 1,024 elements through
+- **CPU ordinary/SIMD chunks sequential:** 64 owned chunks of 1,024 elements through
   `task.map(.Sequential, ...)`, including result-vector allocation and chunk
-  movement. Each chunk retains its input and a separate output array.
-- **CPU chunks 4 OS threads:** the same chunks through `task.map(.Threads(4), ...)`
+  movement. Each callback copies the retained input array and produces a
+  separate output array, using the ordinary or requested shared recurrence.
+- **CPU ordinary/SIMD chunks 4 OS threads:** the same chunks through `task.map(.Threads(4), ...)`
   on system I/O, including worker startup, dispatch, result collection and
   joining. Four is the worker limit, not a request to use every machine core.
-- **CPU chunks 4 fibers 4 carriers:** the same policy on a persistent
+- **CPU ordinary/SIMD chunks 4 fibers 4 carriers:** the same policy on a persistent
   `io.Loop.open(carriers: 4)`. The four carrier threads permit CPU work to run
   in parallel. Loop creation and the root fiber's startup are outside timing;
   worker fiber preparation, scheduling, result collection and joining are inside.
+- **CPU SIMD direct blocks sequential:** one output-vector allocation, 64
+  loads/copies of 1,024 input elements, the requested array recurrence,
+  output insertion, observation and release. The block loads and copies
+  belong to timing. This adapter uses the resident input slice directly.
 - **GPU resident:** output allocation, kernel/pipeline preparation, dispatch,
   waiting for completion, observation of the owned result, and release.
 - **GPU upload compute download:** input upload, the same resident computation,
   output download, observation of the owned host result and a runtime-selected
   output word, and release of all per-iteration resources. Device opening and
   input generation remain outside.
+
+Compare each ordinary chunk row with its SIMD counterpart to assess the
+explicit request with matching task, copy and allocation boundaries. The tensor
+and direct-block rows use different adapters; their durations compare complete
+execution strategies. The tests compare all 65,536 output words and retained
+input words, check result order, and exercise both system-thread and fiber
+routes outside timing. A separate five-element oracle uses independently
+rounded Float32 reference words for both ordinary and requested array calls.
 
 `map` already waits for completion before returning. Observing a device
 buffer's descriptor alone would not wait for asynchronous work. Here the

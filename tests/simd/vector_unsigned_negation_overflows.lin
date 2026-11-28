@@ -1,6 +1,7 @@
-import std.simd
+import std.bench
 
 fn main() -> UInt8 {
-    let negative = -simd.vector([UInt8(0), 1])
+    let lanes_0: @simd [UInt8; 2] = bench.black_box([UInt8(0), 1])
+    let negative = -lanes_0
     negative[0]
 }

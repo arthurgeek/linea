@@ -23,6 +23,7 @@ Values, functions, control flow, and ordinary errors.
 - [character_counts.lin](character_counts.lin): counts letters, digits, and whitespace; `match` and bytes.
 - [temperature_extremes.lin](temperature_extremes.lin): finds a week's coldest and warmest readings; `copied`, `min` and `max`.
 - [temperature_readings.lin](temperature_readings.lin): calibrates and averages readings; `for read` and `for inout`.
+- [simd_arrays.lin](simd_arrays.lin): calls one ordinary array function with plain and SIMD-qualified arrays; strict floating-point tests.
 - [loyalty_points.lin](loyalty_points.lin): awards points under two reward plans; structs holding functions.
 - [print_orders.lin](print_orders.lin): prices print jobs; structs, defaults, and `..base` updates.
 - [shipping_quotes.lin](shipping_quotes.lin): quotes delivery from a rate card; enums and explicit `copy`.
@@ -106,6 +107,8 @@ device results resident. See the [tensor chapter](../docs/learn/15-gpu-tensors.m
 - [tensor_pipeline.lin](tensor_pipeline.lin): runs one generic matrix, map, zip and reduction algorithm on CPU storage, then on a device when available; explicit uploads, downloads, capability recovery and exact-bit comparison.
 - [gpu_readings.lin](gpu_readings.lin): calibrates readings with an ordinary function and reduces their resident tensor to a total.
 - [gpu_matrix.lin](gpu_matrix.lin): multiplies matrices, maps over the resident product and downloads the final result.
+
+- [benchmark_execution](benchmark_execution/main.lin): compares ordinary and SIMD CPU arrays sequentially, on threads and on fibers, alongside GPU compute and explicit transfers; run with `linea bench -O3 examples/benchmark_execution`.
 
 ## TCP servers
 

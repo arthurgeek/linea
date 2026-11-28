@@ -1,7 +1,5 @@
-import std.simd
-
 fn read_lane(index: UInt64) -> UInt8 {
-    let lanes = simd.vector([UInt8(2), 3, 5])
+    let lanes: @simd [UInt8; 3] = [UInt8(2), 3, 5]
     lanes[index]
 }
 

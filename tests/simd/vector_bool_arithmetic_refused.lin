@@ -1,7 +1,5 @@
-import std.simd
-
 fn main() -> UInt8 {
-    let input = simd.vector([true, false])
+    let input: @simd [Bool; 2] = [true, false]
     let _result = input + input
     0
 }

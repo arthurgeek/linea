@@ -140,6 +140,303 @@ const Dep = struct {
 /// A byte range: an offset and a length.
 const Range = struct { off: u32, len: u32 };
 
+/// Derived MAY-uninitialized bytes, not a producer certificate. Sets are
+/// immutable and interned; Values holds their IDs on the existing CFG trail.
+/// Each root's partition contains only its static MIR access boundaries.
+/// Translated copy holes round outwards to that partition, so copy loops
+/// cannot manufacture one endpoint/fixpoint step per byte of a large type.
+const Initialization = struct {
+    const Set = u32;
+    const Boundary = struct { root: Entity, offset: u32 };
+
+    gpa: std.mem.Allocator,
+    tracked: []bool,
+    partitions: []Segment,
+    endpoints: []u32,
+    current: []Set,
+    initial: []Set,
+    sets: std.ArrayList([]const Range) = .empty,
+    interned: std.StringHashMapUnmanaged(Set) = .empty,
+
+    fn deinit(self: *Initialization) void {
+        for (self.sets.items) |set| self.gpa.free(set);
+        self.sets.deinit(self.gpa);
+        self.interned.deinit(self.gpa);
+        self.gpa.free(self.tracked);
+        self.gpa.free(self.partitions);
+        self.gpa.free(self.endpoints);
+        self.gpa.free(self.current);
+        self.gpa.free(self.initial);
+    }
+
+    fn create(phase: *const Phase) !Initialization {
+        const gpa = phase.gpa;
+        const mir = phase.mir;
+        const tracked = try gpa.alloc(bool, phase.entity_count);
+        errdefer gpa.free(tracked);
+        @memset(tracked, false);
+        const first = try gpa.alloc(u32, phase.entity_count);
+        defer gpa.free(first);
+        @memset(first, Phase.none);
+        const next = try gpa.alloc(u32, mir.insts.len);
+        defer gpa.free(next);
+        @memset(next, Phase.none);
+        var pending: std.ArrayList(Entity) = .empty;
+        defer pending.deinit(gpa);
+        for (0..mir.insts.len) |i| {
+            const id = InstId.at(@intCast(i));
+            if (phase.initializationDestination(id)) |root| {
+                next[i] = first[root];
+                first[root] = @intCast(i);
+            }
+            if (mir.tagOf(id) == .simd_mask) {
+                const operation = mir.maskOf(id);
+                for ([_]InstId{ operation.lhs, operation.rhs, operation.mask }) |value| {
+                    if (value == .none) continue;
+                    const root = phase.base[value.index()].root;
+                    if (root == no_entity or tracked[root]) continue;
+                    tracked[root] = true;
+                    try pending.append(gpa, root);
+                }
+            }
+        }
+        // Follow writers by an index, not one instruction scan per root.
+        while (pending.pop()) |root| {
+            var i = first[root];
+            while (i != Phase.none) : (i = next[i]) {
+                const id = InstId.at(i);
+                var inputs: [3]InstId = @splat(.none);
+                switch (mir.tagOf(id)) {
+                    .copy_value, .move_value => inputs[0] = mir.binaryOf(id).rhs,
+                    .simd_arithmetic => {
+                        const operation = mir.simdOf(id);
+                        if (!operation.lhs_scalar) inputs[0] = operation.lhs;
+                        if (!operation.rhs_scalar) inputs[1] = operation.rhs;
+                    },
+                    .simd_mask => {
+                        const operation = mir.maskOf(id);
+                        inputs = .{ operation.lhs, operation.rhs, operation.mask };
+                    },
+                    else => {},
+                }
+                for (inputs) |input| {
+                    if (input == .none) continue;
+                    const source = phase.base[input.index()].root;
+                    if (source == no_entity or tracked[source]) continue;
+                    tracked[source] = true;
+                    try pending.append(gpa, source);
+                }
+            }
+        }
+        var boundaries: std.ArrayList(Boundary) = .empty;
+        defer boundaries.deinit(gpa);
+        for (tracked, 0..) |yes, root| {
+            if (!yes) continue;
+            try boundaries.append(gpa, .{ .root = @intCast(root), .offset = 0 });
+            try boundaries.append(gpa, .{ .root = @intCast(root), .offset = phase.root_extent[root] });
+        }
+        for (phase.base, 0..) |base, i| {
+            const id = InstId.at(@intCast(i));
+            if (mir.resultRoleOf(id) == .managed_address) try addBoundary(phase, tracked, &boundaries, base, mir.typeOf(id));
+            // Physical copy/store windows can differ from their address's
+            // type. Every subtract/kill endpoint must come from the actual
+            // access too, so later iterations cannot refine the partition.
+            switch (mir.tagOf(id)) {
+                .copy_value, .move_value => {
+                    const pair = mir.binaryOf(id);
+                    try addBoundary(phase, tracked, &boundaries, phase.base[pair.lhs.index()], mir.typeOf(id));
+                    try addBoundary(phase, tracked, &boundaries, phase.base[pair.rhs.index()], mir.typeOf(id));
+                },
+                .store_indirect => try addBoundary(phase, tracked, &boundaries, phase.base[mir.binaryOf(id).lhs.index()], mir.typeOf(id)),
+                .simd_mask => try addBoundary(phase, tracked, &boundaries, phase.base[mir.maskOf(id).destination.index()], mir.typeOf(id)),
+                .simd_arithmetic => try addBoundary(phase, tracked, &boundaries, phase.base[mir.simdOf(id).destination.index()], mir.typeOf(id)),
+                .call, .call_noreturn, .call_indirect, .call_indirect_noreturn => {
+                    const call = phase.initializationCall(id);
+                    for (call.args, phase.module.types.callableParams(call.signature)) |argument, parameter| {
+                        if (parameter.convention == .sink) try addBoundary(phase, tracked, &boundaries, phase.base[argument.index()], parameter.ty);
+                    }
+                },
+                else => {},
+            }
+        }
+        std.mem.sort(Boundary, boundaries.items, {}, struct {
+            fn less(_: void, a: Boundary, b: Boundary) bool {
+                return a.root < b.root or (a.root == b.root and a.offset < b.offset);
+            }
+        }.less);
+        const partitions = try gpa.alloc(Segment, phase.entity_count);
+        errdefer gpa.free(partitions);
+        @memset(partitions, .{ .start = 0, .len = 0 });
+        var endpoints: std.ArrayList(u32) = .empty;
+        errdefer endpoints.deinit(gpa);
+        for (boundaries.items) |boundary| {
+            const partition = &partitions[boundary.root];
+            if (partition.len != 0 and endpoints.items[endpoints.items.len - 1] == boundary.offset) continue;
+            if (partition.len == 0) partition.start = @intCast(endpoints.items.len);
+            try endpoints.append(gpa, boundary.offset);
+            partition.len += 1;
+        }
+        const current = try gpa.alloc(Set, phase.entity_count);
+        errdefer gpa.free(current);
+        @memset(current, 0);
+        const initial = try gpa.alloc(Set, phase.entity_count);
+        errdefer gpa.free(initial);
+        @memset(initial, 0);
+        var result: Initialization = .{ .gpa = gpa, .tracked = tracked, .partitions = partitions, .endpoints = try endpoints.toOwnedSlice(gpa), .current = current, .initial = initial };
+        errdefer {
+            for (result.sets.items) |set| gpa.free(set);
+            result.sets.deinit(gpa);
+            result.interned.deinit(gpa);
+            gpa.free(result.endpoints);
+        }
+        try result.sets.append(gpa, &.{});
+        for (tracked, 0..) |yes, root| {
+            if (!yes or root < mir.param_count or phase.root_kind[root] != .owned or phase.root_extent[root] == 0) continue;
+            initial[root] = try result.keep(&.{.{ .off = 0, .len = phase.root_extent[root] }});
+        }
+        @memcpy(current, initial);
+        return result;
+    }
+
+    fn addBoundary(phase: *const Phase, tracked: []const bool, boundaries: *std.ArrayList(Boundary), base: Base, ty: TypeId) !void {
+        if (base.root == no_entity or !tracked[base.root]) return;
+        const access = phase.accessOf(base, ty);
+        if (access.isStrided()) return;
+        const extent = phase.root_extent[base.root];
+        if (access.off > extent or access.len > extent - access.off) return;
+        try boundaries.append(phase.gpa, .{ .root = base.root, .offset = access.off });
+        try boundaries.append(phase.gpa, .{ .root = base.root, .offset = access.off + access.len });
+    }
+
+    fn keep(self: *Initialization, ranges: []const Range) !Set {
+        if (ranges.len == 0) return 0;
+        const key = std.mem.sliceAsBytes(ranges);
+        if (self.interned.get(key)) |id| return id;
+        const owned = try self.gpa.dupe(Range, ranges);
+        errdefer self.gpa.free(owned);
+        try self.sets.ensureUnusedCapacity(self.gpa, 1);
+        const id: Set = @intCast(self.sets.items.len);
+        try self.interned.put(self.gpa, std.mem.sliceAsBytes(owned), id);
+        self.sets.appendAssumeCapacity(owned);
+        return id;
+    }
+
+    fn append(ranges: *std.ArrayList(Range), gpa: std.mem.Allocator, range: Range) !void {
+        if (range.len == 0) return;
+        if (ranges.items.len != 0) {
+            const previous = &ranges.items[ranges.items.len - 1];
+            if (range.off <= previous.off + previous.len) {
+                previous.len = @max(previous.off + previous.len, range.off + range.len) - previous.off;
+                return;
+            }
+        }
+        try ranges.append(gpa, range);
+    }
+
+    fn unionOf(self: *Initialization, a: Set, b: Set) !Set {
+        if (a == b or b == 0) return a;
+        if (a == 0) return b;
+        var ranges: std.ArrayList(Range) = .empty;
+        defer ranges.deinit(self.gpa);
+        const left = self.sets.items[a];
+        const right = self.sets.items[b];
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < left.len or j < right.len) {
+            const range = if (j == right.len or (i < left.len and left[i].off <= right[j].off)) take: {
+                const next_range = left[i];
+                i += 1;
+                break :take next_range;
+            } else take: {
+                const next_range = right[j];
+                j += 1;
+                break :take next_range;
+            };
+            try append(&ranges, self.gpa, range);
+        }
+        return self.keep(ranges.items);
+    }
+
+    fn without(self: *Initialization, set: Set, window: Range) !Set {
+        if (set == 0 or window.len == 0) return set;
+        var ranges: std.ArrayList(Range) = .empty;
+        defer ranges.deinit(self.gpa);
+        for (self.sets.items[set]) |range| {
+            const end = range.off + range.len;
+            const cut_end = window.off + window.len;
+            if (end <= window.off or range.off >= cut_end) {
+                try append(&ranges, self.gpa, range);
+            } else {
+                if (range.off < window.off) try append(&ranges, self.gpa, .{ .off = range.off, .len = window.off - range.off });
+                if (end > cut_end) try append(&ranges, self.gpa, .{ .off = cut_end, .len = end - cut_end });
+            }
+        }
+        return self.keep(ranges.items);
+    }
+
+    fn filled(self: *Initialization, root: Entity, access: Access) !Set {
+        // A scalar written at an unknown index preserves existing coverage;
+        // it does not prove coverage of every possible destination.
+        if (access.isStrided()) return self.current[root];
+        return self.without(self.current[root], .{ .off = access.off, .len = access.len });
+    }
+
+    fn covers(self: *const Initialization, root: Entity, access: Access) bool {
+        if (root == no_entity or !self.tracked[root]) return true;
+        for (self.sets.items[self.current[root]]) |range| if (access.meets(range.off, range.len)) return false;
+        return true;
+    }
+
+    fn bounds(self: *const Initialization, root: Entity) []const u32 {
+        const partition = self.partitions[root];
+        return self.endpoints[partition.start..][0..partition.len];
+    }
+
+    fn outward(self: *const Initialization, root: Entity, range: Range) Range {
+        const points = self.bounds(root);
+        var low: usize = 0;
+        var high = points.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (points[middle] <= range.off) low = middle + 1 else high = middle;
+        }
+        const start = points[low - 1];
+        low = 0;
+        high = points.len;
+        const end = range.off + range.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (points[middle] < end) low = middle + 1 else high = middle;
+        }
+        return .{ .off = start, .len = points[low] - start };
+    }
+
+    fn accessHoles(self: *Initialization, root: Entity, access: Access) !Set {
+        var ranges: std.ArrayList(Range) = .empty;
+        defer ranges.deinit(self.gpa);
+        const points = self.bounds(root);
+        for (points[0 .. points.len - 1], points[1..]) |start, end| {
+            if (access.meets(start, end - start)) try append(&ranges, self.gpa, .{ .off = start, .len = end - start });
+        }
+        return self.keep(ranges.items);
+    }
+
+    fn copied(self: *Initialization, source: Base, destination: Base, access: Access, size: u32) !Set {
+        if (source.root == no_entity or !self.tracked[source.root]) return 0;
+        if (access.isStrided()) return if (self.covers(source.root, access)) 0 else self.accessHoles(destination.root, .{ .off = destination.off, .len = size });
+        var ranges: std.ArrayList(Range) = .empty;
+        defer ranges.deinit(self.gpa);
+        for (self.sets.items[self.current[source.root]]) |range| {
+            const start = @max(range.off, access.off);
+            const end = @min(range.off + range.len, access.off + access.len);
+            if (start >= end) continue;
+            const shifted: Range = .{ .off = destination.off + (start - access.off), .len = end - start };
+            try append(&ranges, self.gpa, self.outward(destination.root, shifted));
+        }
+        return self.keep(ranges.items);
+    }
+};
+
 /// The variant whose payload an address lies in, and the bytes of the enum
 /// holding it, `[at, at + len)` of the root; `none` where the address lies
 /// in no payload a `field_addr` named, or where its bytes are not exact.
@@ -403,6 +700,7 @@ const Values = struct {
     deps: SetId = empty_set,
     stale: MarkId = empty_set,
     events: SetId = empty_set,
+    holes: Initialization.Set = 0,
 };
 
 const Change = union(enum) {
@@ -419,7 +717,7 @@ const Change = union(enum) {
 
 const Segment = struct { start: u32, len: u32 };
 
-const Refusal = struct { kind: enum { stale, moved, lent_and_moved }, at: InstId, entity: Entity, cause: InstId };
+const Refusal = struct { kind: enum { stale, moved, lent_and_moved, uninitialized }, at: InstId, entity: Entity, cause: InstId };
 
 /// Whether the dense dual runs beside the trail. It repeats the fixpoint with
 /// one state per block and scans every entity at each invalidation, which is
@@ -436,6 +734,7 @@ pub const Phase = struct {
     id: FunctionId,
     sink: *Sink,
     ok: bool = true,
+    initialization: ?Initialization = null,
 
     slot_count: u32,
     entity_count: u32,
@@ -694,6 +993,7 @@ pub const Phase = struct {
     }
 
     fn deinit(self: *Phase) void {
+        if (self.initialization) |*initialization| initialization.deinit();
         const gpa = self.gpa;
         gpa.free(self.root_kind);
         gpa.free(self.root_extent);
@@ -1350,7 +1650,7 @@ pub const Phase = struct {
     // -- State changes, logged. --
 
     fn valuesOf(self: *const Phase, e: Entity) Values {
-        return .{ .moved = self.moved[e], .moved_at = self.moved_at[e], .deps = self.deps[e], .stale = self.stale[e], .events = self.events[e] };
+        return .{ .moved = self.moved[e], .moved_at = self.moved_at[e], .deps = self.deps[e], .stale = self.stale[e], .events = self.events[e], .holes = if (self.initialization) |initialization| initialization.current[e] else 0 };
     }
 
     fn store(self: *Phase, e: Entity, v: Values) void {
@@ -1359,6 +1659,7 @@ pub const Phase = struct {
         self.deps[e] = v.deps;
         self.stale[e] = v.stale;
         self.events[e] = v.events;
+        if (self.initialization) |*initialization| initialization.current[e] = v.holes;
     }
 
     fn fullyStale(self: *const Phase, v: Values) bool {
@@ -1861,8 +2162,133 @@ pub const Phase = struct {
         try self.set(src.root, v);
     }
 
+    fn initializationDestination(self: *const Phase, id: InstId) ?Entity {
+        const mir = self.mir;
+        const address: InstId = switch (mir.tagOf(id)) {
+            .copy_value, .move_value, .store_indirect => mir.binaryOf(id).lhs,
+            .simd_arithmetic => mir.simdOf(id).destination,
+            .simd_mask => mir.maskOf(id).destination,
+            .store => return slotEntity(mir.storeOf(id).local),
+            else => return null,
+        };
+        const root = self.base[address.index()].root;
+        return if (root == no_entity) null else root;
+    }
+
+    fn setHoles(self: *Phase, root: Entity, holes: Initialization.Set) !void {
+        var value = self.valuesOf(root);
+        value.holes = holes;
+        try self.set(root, value);
+    }
+
+    fn initializeWindow(self: *Phase, base: Base, ty: TypeId) !void {
+        const initialization = if (self.initialization) |*value| value else return;
+        if (base.root == no_entity or !initialization.tracked[base.root]) return;
+        const access = self.accessOf(base, ty);
+        try self.setHoles(base.root, try initialization.filled(base.root, access));
+    }
+
+    fn initializationKill(self: *Phase, base: Base, ty: TypeId) !void {
+        const initialization = if (self.initialization) |*value| value else return;
+        if (base.root == no_entity or !initialization.tracked[base.root]) return;
+        const killed = try initialization.accessHoles(base.root, self.accessOf(base, ty));
+        try self.setHoles(base.root, try initialization.unionOf(initialization.current[base.root], killed));
+    }
+
+    fn initializationConsume(self: *Phase, base: Base, ty: TypeId) !void {
+        // A lent root remains its lender's value under the existing ABI;
+        // owned and returned storage lose coverage over the consumed window.
+        if (base.root != no_entity and self.root_kind[base.root] != .lent) try self.initializationKill(base, ty);
+    }
+
+    fn initializationCall(self: *const Phase, id: InstId) struct { args: []const InstId, signature: types_mod.CallableSignature } {
+        const mir = self.mir;
+        return if (mir.tagOf(id) == .call or mir.tagOf(id) == .call_noreturn) call: {
+            const call = mir.callOf(id);
+            break :call .{ .args = call.args, .signature = self.signatureOf(self.module.functionOf(call.func).signature) };
+        } else call: {
+            const call = mir.indirectCallOf(id);
+            break :call .{ .args = call.args, .signature = self.signatureOf(mir.typeOf(call.callee)) };
+        };
+    }
+
+    fn initializationTransfer(self: *Phase, id: InstId) !void {
+        const initialization = if (self.initialization) |*value| value else return;
+        const mir = self.mir;
+        switch (mir.tagOf(id)) {
+            .store => {
+                const stored = mir.storeOf(id);
+                const root = slotEntity(stored.local);
+                if (initialization.tracked[root]) try self.setHoles(root, 0);
+            },
+            .store_indirect => try self.initializeWindow(self.base[mir.binaryOf(id).lhs.index()], mir.typeOf(id)),
+            .copy_value, .move_value => {
+                const copy = mir.binaryOf(id);
+                const source = self.base[copy.rhs.index()];
+                const destination = self.base[copy.lhs.index()];
+                const ty = mir.typeOf(id);
+                const source_access = self.accessOf(source, ty);
+                const destination_access = self.accessOf(destination, ty);
+                const writes_tracked = destination.root != no_entity and initialization.tracked[destination.root];
+                const complete = initialization.covers(source.root, source_access);
+                // Snapshot source holes before a move kills its source. This
+                // also preserves the source-before-destination self-move rule.
+                const written = if (writes_tracked and !destination_access.isStrided())
+                    try initialization.copied(source, destination, source_access, self.layoutSize(ty))
+                else
+                    0;
+                if (mir.tagOf(id) == .move_value) try self.initializationConsume(source, ty);
+                if (!writes_tracked) return;
+                if (destination_access.isStrided()) {
+                    if (!complete) try self.initializationKill(destination, ty);
+                    return;
+                }
+                const remaining = try initialization.without(initialization.current[destination.root], .{ .off = destination_access.off, .len = destination_access.len });
+                try self.setHoles(destination.root, try initialization.unionOf(remaining, written));
+            },
+            .call, .call_noreturn, .call_indirect, .call_indirect_noreturn => {
+                const call = self.initializationCall(id);
+                for (call.args, self.module.types.callableParams(call.signature)) |argument, parameter| {
+                    if (parameter.convention == .sink) try self.initializationConsume(self.base[argument.index()], parameter.ty);
+                }
+                // Parameters, typed SSA values and normal call-return values
+                // retain the existing value-ABI contract. Inout does not grant
+                // new coverage over holes, and cannot erase prior coverage.
+            },
+            else => {},
+        }
+    }
+
+    fn initializationSimd(self: *Phase, id: InstId, mask: bool) !void {
+        const initialization = if (self.initialization) |*value| value else return;
+        const mir = self.mir;
+        var operands: [3]InstId = @splat(.none);
+        const destination = if (mask) operation: {
+            const operation = mir.maskOf(id);
+            operands = .{ operation.lhs, operation.rhs, operation.mask };
+            break :operation operation.destination;
+        } else operation: {
+            const operation = mir.simdOf(id);
+            if (!operation.lhs_scalar) operands[0] = operation.lhs;
+            if (!operation.rhs_scalar) operands[1] = operation.rhs;
+            break :operation operation.destination;
+        };
+        var complete = true;
+        for (operands) |operand| {
+            if (operand == .none) continue;
+            const base = self.base[operand.index()];
+            if (initialization.covers(base.root, self.accessOf(base, mir.typeOf(operand)))) continue;
+            complete = false;
+            if (mask) try self.refuse(.uninitialized, id, base.root, operand);
+        }
+        const base = self.base[destination.index()];
+        if (base.root == no_entity or !initialization.tracked[base.root]) return;
+        if (complete) try self.initializeWindow(base, mir.typeOf(id)) else try self.initializationKill(base, mir.typeOf(id));
+    }
+
     fn step(self: *Phase, id: InstId) !void {
         const mir = self.mir;
+        try self.initializationTransfer(id);
         // An instruction run again makes a new value, so what was moved out
         // of the one it made last time is not moved out of this one. A field
         // place is not a value an address makes: it is moved out until a
@@ -1884,7 +2310,7 @@ pub const Phase = struct {
             .store => {
                 const st = mir.storeOf(id);
                 const v = self.instEntity(st.value);
-                try self.set(slotEntity(st.local), .{ .deps = self.deps[v], .stale = self.stale[v] });
+                try self.set(slotEntity(st.local), .{ .deps = self.deps[v], .stale = self.stale[v], .holes = self.valuesOf(slotEntity(st.local)).holes });
                 if (self.settled_places.items.len != 0) try self.refillSettledIn(slotEntity(st.local));
             },
             .benchmark_barrier => {
@@ -1932,12 +2358,22 @@ pub const Phase = struct {
                 const stored = try self.storedAt(p.rhs, self.accessOf(dst, mir.typeOf(id)));
                 try self.writeFrom(id, p.lhs, dst, mir.typeOf(id), stored.deps, stored.marks);
             },
+            .simd_mask => {
+                const operation = mir.maskOf(id);
+                for ([_]InstId{ operation.lhs, operation.rhs, operation.mask }) |operand| {
+                    if (operand == .none) continue;
+                    try self.use(id, operand, self.base[operand.index()], mir.typeOf(operand), false);
+                }
+                try self.initializationSimd(id, true);
+                try self.writeFrom(id, operation.destination, self.base[operation.destination.index()], mir.typeOf(id), empty_set, empty_set);
+            },
             .simd_arithmetic => {
                 const operation = mir.simdOf(id);
                 if (operation.lhs_scalar) try self.useValue(id, operation.lhs) else try self.use(id, operation.lhs, self.base[operation.lhs.index()], mir.typeOf(id), false);
                 if (operation.rhs != .none) {
                     if (operation.rhs_scalar) try self.useValue(id, operation.rhs) else try self.use(id, operation.rhs, self.base[operation.rhs.index()], mir.typeOf(id), false);
                 }
+                try self.initializationSimd(id, false);
                 try self.writeFrom(id, operation.destination, self.base[operation.destination.index()], mir.typeOf(id), empty_set, empty_set);
             },
             .copy_value, .move_value => {
@@ -2403,6 +2839,10 @@ pub const Phase = struct {
         const mir = self.mir;
         self.prepare(addresses);
         try self.prepareFieldPlaces();
+        for (mir.insts.items(.tag)) |tag| if (tag == .simd_mask) {
+            self.initialization = try Initialization.create(self);
+            break;
+        };
         try self.controlFlow();
 
         const cells = @as(usize, self.order.len) * self.entity_count;
@@ -2644,6 +3084,7 @@ pub const Phase = struct {
             .deps = try self.unionOf(a.deps, b.deps),
             .stale = try self.markUnion(a.stale, b.stale),
             .events = try self.unionOf(a.events, b.events),
+            .holes = if (self.initialization) |*initialization| try initialization.unionOf(a.holes, b.holes) else 0,
         };
     }
 
@@ -2685,6 +3126,9 @@ pub const Phase = struct {
         const in = try self.gpa.alloc(Values, n * width);
         defer self.gpa.free(in);
         @memset(in, .{});
+        if (self.initialization) |initialization| for (initialization.initial, 0..) |holes, e| {
+            in[e].holes = holes;
+        };
         const computed = try self.gpa.alloc(bool, n);
         defer self.gpa.free(computed);
         @memset(computed, false);
@@ -2760,6 +3204,7 @@ pub const Phase = struct {
                 .moved => try std.fmt.allocPrint(arena, "%{d} reads {s} after %{d} moved it out", .{
                     r.at.index(), name, r.cause.index(),
                 }),
+                .uninitialized => try std.fmt.allocPrint(arena, "%{d} reads {s} before its complete initialization", .{ r.at.index(), name }),
                 .lent_and_moved => try std.fmt.allocPrint(arena, "%{d} lends {s} to its callee and moves it out through %{d}", .{
                     r.at.index(), name, r.cause.index(),
                 }),
@@ -2777,6 +3222,7 @@ pub const Phase = struct {
                 .message = switch (r.kind) {
                     .stale => "the storage changed here",
                     .moved, .lent_and_moved => "the value moved out here",
+                    .uninitialized => "this address does not prove a complete initialized value",
                 },
                 .style = .secondary,
             };
@@ -4276,4 +4722,214 @@ fn expectLinearWorkBetween(program: fn (std.mem.Allocator, u32) anyerror![]u8, s
     try testing.expect(large.bytes < small.bytes * 20);
     try testing.expect(large.bytes >= small.bytes * 3);
     try testing.expect(large.records < small.records * 20);
+}
+
+const InitializationCase = enum {
+    parameters,
+    literal,
+    partial,
+    copy_holes,
+    whole_copy,
+    move_refill,
+    one_arm,
+    both_arms,
+    arithmetic,
+    call_result,
+    mask_result,
+    arithmetic_holes,
+    loop_copy,
+    loop_holes,
+    narrow_copy,
+    wide_copy,
+    lent_move,
+    partial_move,
+};
+
+fn initializationModule(gpa: std.mem.Allocator, case: InitializationCase) !Module {
+    const fixture = try @import("mask_test.zig").make(gpa, .select, .f32, 3);
+    const original = fixture.module.functions[0];
+    const numeric = original.locals[0];
+    const mask_ty = original.locals[2];
+    var b = Mir.Builder.init(gpa);
+    defer b.deinit();
+    b.signature = original.signature;
+    b.return_type = numeric;
+    b.param_count = 3;
+    const entry = try b.addBlock();
+    for ([_]TypeId{ numeric, numeric, mask_ty }) |ty| _ = try b.addLocal(ty, .managed_address);
+    const destination_slot = try b.addLocal(numeric, .value);
+    const first_slot = try b.addLocal(mask_ty, .value);
+    const second_slot = try b.addLocal(mask_ty, .value);
+    const arithmetic_slot = try b.addLocal(numeric, .value);
+    const at = Span.empty;
+    const left = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = numeric, .span = at, .data = .{ .local = .at(0) } });
+    const right = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = numeric, .span = at, .data = .{ .local = .at(1) } });
+    const mask = try b.addInst(entry, .{ .tag = .load, .result_role = .managed_address, .ty = mask_ty, .span = at, .data = .{ .local = .at(2) } });
+    const destination = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = numeric, .span = at, .data = .{ .local = destination_slot } });
+    const first = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = mask_ty, .span = at, .data = .{ .local = first_slot } });
+    const second = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = mask_ty, .span = at, .data = .{ .local = second_slot } });
+    const arithmetic = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = numeric, .span = at, .data = .{ .local = arithmetic_slot } });
+    const yes = try b.addInst(entry, .{ .tag = .constant, .ty = .bool_, .span = at, .data = .{ .constant = 1 } });
+    var block = entry;
+    var selected_mask = mask;
+    var selected_left = left;
+    switch (case) {
+        .parameters => {},
+        .literal, .partial, .copy_holes => {
+            const count: u32 = if (case == .literal) 3 else 2;
+            for (0..count) |i| try initializationStore(&b, block, first, yes, @intCast(i));
+            selected_mask = first;
+            if (case == .copy_holes) {
+                _ = try b.addInst(block, .{ .tag = .copy_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = second, .rhs = first } } });
+                selected_mask = second;
+            }
+        },
+        .whole_copy, .move_refill => {
+            _ = try b.addInst(block, .{ .tag = .copy_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = first, .rhs = mask } } });
+            selected_mask = first;
+            if (case == .move_refill) {
+                _ = try b.addInst(block, .{ .tag = .move_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = second, .rhs = first } } });
+                try initializationStore(&b, block, first, yes, 0);
+            }
+        },
+        .one_arm, .both_arms => {
+            const then_block = try b.addBlock();
+            const else_block = try b.addBlock();
+            const joined = try b.addBlock();
+            const zero = try b.addInst(block, .{ .tag = .constant, .ty = .u64, .span = at, .data = .{ .constant = 0 } });
+            const condition_at = try b.addInst(block, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .bool_, .span = at, .data = .{ .field = .{ .base = mask, .offset = zero, .part = .at(0) } } });
+            const condition = try b.addInst(block, .{ .tag = .load_indirect, .ty = .bool_, .span = at, .data = .{ .unary = condition_at } });
+            _ = try b.setTerminator(block, .{ .tag = .branch, .ty = .unit, .span = at, .data = .{ .branch = .{ .cond = condition, .then_block = then_block, .else_block = else_block } } });
+            _ = try b.addInst(then_block, .{ .tag = .copy_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = first, .rhs = mask } } });
+            if (case == .both_arms) _ = try b.addInst(else_block, .{ .tag = .copy_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = first, .rhs = mask } } });
+            for ([_]BlockId{ then_block, else_block }) |arm| _ = try b.setTerminator(arm, .{ .tag = .jump, .ty = .unit, .span = at, .data = .{ .target = joined } });
+            block = joined;
+            selected_mask = first;
+        },
+        .arithmetic, .arithmetic_holes => {
+            _ = try b.addSimd(block, numeric, at, .{ .operation = .add, .destination = arithmetic, .lhs = if (case == .arithmetic_holes) destination else left, .rhs = right, .element = .f32, .lanes = 3 });
+            selected_left = arithmetic;
+        },
+        .lent_move => {
+            _ = try b.addInst(block, .{ .tag = .move_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = first, .rhs = mask } } });
+        },
+        .partial_move => {
+            _ = try b.addInst(block, .{ .tag = .copy_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = first, .rhs = mask } } });
+            _ = try b.addInst(block, .{ .tag = .move_value, .ty = .bool_, .span = at, .data = .{ .binary = .{ .lhs = second, .rhs = first } } });
+            selected_mask = first;
+        },
+        .narrow_copy => {
+            _ = try b.addInst(block, .{ .tag = .copy_value, .ty = .bool_, .span = at, .data = .{ .binary = .{ .lhs = first, .rhs = mask } } });
+            selected_mask = first;
+        },
+        .wide_copy => {
+            const zero = try b.addInst(block, .{ .tag = .constant, .ty = .u64, .span = at, .data = .{ .constant = 0 } });
+            const narrow = try b.addInst(block, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .bool_, .span = at, .data = .{ .field = .{ .base = arithmetic, .offset = zero } } });
+            _ = try b.addInst(block, .{ .tag = .copy_value, .ty = numeric, .span = at, .data = .{ .binary = .{ .lhs = narrow, .rhs = left } } });
+            selected_left = arithmetic;
+        },
+        .mask_result => {
+            _ = try b.addMask(block, mask_ty, at, .{ .operation = .eq, .destination = first, .lhs = left, .rhs = right, .element = .f32, .lanes = 3 });
+            selected_mask = first;
+        },
+        .loop_copy, .loop_holes => {
+            _ = try b.addInst(block, .{ .tag = .copy_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = first, .rhs = mask } } });
+            if (case == .loop_copy) {
+                _ = try b.addInst(block, .{ .tag = .copy_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = second, .rhs = mask } } });
+            } else for (0..2) |i| try initializationStore(&b, block, second, yes, @intCast(i));
+            const header = try b.addBlock();
+            const body = try b.addBlock();
+            const exit = try b.addBlock();
+            _ = try b.setTerminator(block, .{ .tag = .jump, .ty = .unit, .span = at, .data = .{ .target = header } });
+            const zero = try b.addInst(header, .{ .tag = .constant, .ty = .u64, .span = at, .data = .{ .constant = 0 } });
+            const condition_at = try b.addInst(header, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .bool_, .span = at, .data = .{ .field = .{ .base = mask, .offset = zero, .part = .at(0) } } });
+            const condition = try b.addInst(header, .{ .tag = .load_indirect, .ty = .bool_, .span = at, .data = .{ .unary = condition_at } });
+            _ = try b.setTerminator(header, .{ .tag = .branch, .ty = .unit, .span = at, .data = .{ .branch = .{ .cond = condition, .then_block = body, .else_block = exit } } });
+            _ = try b.addInst(body, .{ .tag = .copy_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = first, .rhs = second } } });
+            _ = try b.addInst(body, .{ .tag = .copy_value, .ty = mask_ty, .span = at, .data = .{ .binary = .{ .lhs = second, .rhs = first } } });
+            _ = try b.setTerminator(body, .{ .tag = .jump, .ty = .unit, .span = at, .data = .{ .target = header } });
+            block = exit;
+            selected_mask = first;
+        },
+        .call_result => selected_left = try b.addCall(block, .managed_address, numeric, at, .at(1), &.{ left, right, mask }),
+    }
+    _ = try b.addMask(block, numeric, at, .{ .operation = .select, .destination = destination, .lhs = selected_left, .rhs = right, .mask = selected_mask, .element = .f32, .lanes = 3 });
+    _ = try b.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = at, .data = .{ .unary = destination } });
+    var module = fixture.module;
+    const function = try b.finish(entry, .from(0));
+    module.functions = if (case == .call_result) try gpa.dupe(Mir, &.{ function, original }) else try gpa.dupe(Mir, &.{function});
+    module.external = if (case == .call_result) &.{ false, false } else &.{false};
+    module.names = if (case == .call_result) try gpa.dupe([]const u8, &.{ "initialization", "initialized_abi_value" }) else try gpa.dupe([]const u8, &.{"initialization"});
+    return module;
+}
+
+fn initializationStore(b: *Mir.Builder, block: BlockId, base: InstId, value: InstId, index: u32) !void {
+    const offset = try b.addInst(block, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = index } });
+    const address = try b.addInst(block, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .bool_, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = offset, .part = .at(index) } } });
+    _ = try b.addInst(block, .{ .tag = .store_indirect, .ty = .bool_, .span = Span.empty, .data = .{ .binary = .{ .lhs = address, .rhs = value } } });
+}
+
+test "SIMD initialization composes exact writes copies moves and CFG joins" {
+    var unexpected = false;
+    for (std.enums.values(InitializationCase)) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const module = try initializationModule(gpa, case);
+        var sink = Sink.init(gpa);
+        const accepted = try verify_mod.verify(gpa, &module, &sink);
+        const expected = switch (case) {
+            .partial, .copy_holes, .move_refill, .one_arm, .arithmetic_holes, .loop_holes, .narrow_copy, .partial_move => false,
+            else => true,
+        };
+        var initialization_refusal = false;
+        for (sink.items()) |said| if (std.mem.indexOf(u8, said.message, "before its complete initialization") != null) {
+            initialization_refusal = true;
+        };
+        if (accepted != expected or (!expected and !initialization_refusal)) {
+            std.debug.print("SIMD initialization {s}: expected {} found {}\n", .{ @tagName(case), expected, accepted });
+            for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
+            unexpected = true;
+        }
+    }
+    try testing.expect(!unexpected);
+}
+
+test "SIMD initialization partitions bound translated holes and unknown stores" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const large = 1_000_000_000;
+    var initialization: Initialization = .{
+        .gpa = gpa,
+        .tracked = try gpa.dupe(bool, &.{ true, true }),
+        .partitions = try gpa.dupe(Segment, &.{ .{ .start = 0, .len = 4 }, .{ .start = 4, .len = 4 } }),
+        .endpoints = try gpa.dupe(u32, &.{ 0, 4, 8, large, 0, 4, 8, large }),
+        .current = try gpa.dupe(Initialization.Set, &.{ 0, 0 }),
+        .initial = try gpa.dupe(Initialization.Set, &.{ 0, 0 }),
+    };
+    defer initialization.deinit();
+    try initialization.sets.append(gpa, &.{});
+    initialization.current[0] = try initialization.keep(&.{.{ .off = 4, .len = 4 }});
+    const access: Access = .{ .off = 0, .len = 1, .steps = [_]Step{.{ .elem = 1, .extent = large }} ++ ([_]Step{.{}} ** (verify_mod.max_computed_steps - 1)), .depth = 1 };
+    try testing.expectEqual(initialization.current[0], try initialization.filled(0, access));
+    try testing.expectEqual(@as(Initialization.Set, 0), try initialization.filled(1, access));
+    try testing.expect(!initialization.covers(0, Access.whole(large)));
+    try testing.expect(initialization.covers(0, .{ .off = 0, .len = 4 }));
+    try testing.expectEqual(@as(Initialization.Set, 0), try initialization.filled(0, .{ .off = 4, .len = 4 }));
+    // Translating a hole one byte on each copy would need a billion steps
+    // without outward rounding to the finite, IR-sized partition.
+    var changes: usize = 0;
+    while (true) {
+        const copied = try initialization.copied(.{ .root = 0 }, .{ .root = 1, .off = 1 }, .{ .off = 0, .len = large - 1 }, large - 1);
+        const back = try initialization.unionOf(initialization.current[0], copied);
+        initialization.current[1] = copied;
+        if (back == initialization.current[0]) break;
+        initialization.current[0] = back;
+        changes += 1;
+        try testing.expect(changes <= 3);
+    }
+    try testing.expectEqualSlices(Range, &.{.{ .off = 4, .len = large - 4 }}, initialization.sets.items[initialization.current[0]]);
+    try testing.expect(initialization.endpoints.len == 8);
+    try testing.expect(initialization.sets.items.len <= 5);
 }

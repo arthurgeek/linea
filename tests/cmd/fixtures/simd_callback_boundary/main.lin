@@ -1,0 +1,61 @@
+import std.bench
+import std.env
+import std.mem
+
+extern fn boundary_identity(visit: fn(inout values: [Float32; 4]) -> UInt32, inout values: [Float32; 4]) -> UInt32
+
+extern fn boundary_dispatch(visit: fn(inout values: [Float32; 4]) -> UInt32, inout values: [Float32; 4]) -> UInt32
+
+fn first(inout values: [Float32; 4]) -> UInt32 {
+    UInt32(values[0])
+}
+
+fn double_and_identify(inout values: [Float32; 4]) -> UInt32 {
+    values = values + values
+    boundary_identity(first, &values)
+}
+
+fn other(inout values: [Float32; 4]) -> UInt32 {
+    double_and_identify(&values)
+}
+
+fn call_through_value(apply: fn(inout values: [Float32; 4]) -> UInt32, inout values: [Float32; 4]) -> UInt32 {
+    apply(&values)
+}
+
+fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
+    var pending = rows.drain()
+    for _row in &pending {}
+    pending.finish().unwrap()
+}
+
+fn main() -> UInt8 {
+    var plain: [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+    var requested: @simd [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+    if double_and_identify(&plain) != 2 || double_and_identify(&requested) != 2 {
+        return 1
+    }
+    var indirect: @simd [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+    let selected: fn(inout values: [Float32; 4]) -> UInt32 = if env.args().count() % 2 == 0 {
+        double_and_identify
+    } else {
+        other
+    }
+    if call_through_value(selected, &indirect) != 2 {
+        return 2
+    }
+    var foreign: mem.Vec[@simd [Float32; 4]] = mem.Vec.new()
+    defer discard_rows(foreign)
+    let row: @simd [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+    &foreign.push(row).unwrap()
+    if boundary_dispatch(double_and_identify, &foreign[0]) != 2 {
+        return 3
+    }
+    for lane in UInt64(0)..4 {
+        let expected = (Float32(lane + 1) * 2.0).to_bits()
+        if plain[lane].to_bits() != expected || requested[lane].to_bits() != expected || indirect[lane].to_bits() != expected || foreign[0][lane].to_bits() != expected {
+            return 4
+        }
+    }
+    0
+}

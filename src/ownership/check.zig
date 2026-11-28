@@ -208,7 +208,10 @@ pub fn checkWithRetained(
 ) (std.mem.Allocator.Error || error{InvalidDisposalImport})!DisposalPlan {
     var fresh = try checkBodies(retained, scratch, program, res, typing, sink, checked.declarations);
     defer fresh.deinit(retained);
-    return DisposalPlan.imported(retained, checked.disposals, checked.expressions, &fresh);
+    var result = try DisposalPlan.imported(retained, checked.disposals, checked.expressions, &fresh);
+    errdefer result.deinit(retained);
+    result.value_flow = try cfg_mod.ValueFlow.imported(retained, &checked.disposals.value_flow, checked.expressions, checked.relocation, &fresh.value_flow);
+    return result;
 }
 
 fn checkBodies(
@@ -240,6 +243,11 @@ fn checkBodies(
     // One entry per scope in the program, filled once below.
     const tracked = try gpa.alloc(cfg_mod.ScopeId, cfg.scopes.len);
     defer gpa.free(tracked);
+    // One pass-wide answer for the graph ownership already analyses. Later
+    // request dataflow reuses these dominators instead of computing them again.
+    const dominator_answers = try gpa.alloc(BlockId, cfg.blocks.len);
+    defer gpa.free(dominator_answers);
+    @memset(dominator_answers, .none);
 
     var c: Checker = .{
         .gpa = gpa,
@@ -251,6 +259,7 @@ fn checkBodies(
         .cfg = &cfg,
         .slot_of = slot_of,
         .tracked = tracked,
+        .dominator_answers = dominator_answers,
     };
     defer c.seen.deinit(gpa);
     defer c.reached.deinit(gpa);
@@ -267,7 +276,11 @@ fn checkBodies(
     for (cfg.functions) |*f| try c.function(f);
     try c.reportDeadSchedules();
     try @import("dependencies.zig").check(gpa, program, res, typing, &cfg, &c.cancelled.at, sink);
-    return DisposalPlan.init(retained, cfg.placements, &c.cancelled.at, cfg.ops, &cfg.static_reads);
+    var plan = try DisposalPlan.init(retained, cfg.placements, &c.cancelled.at, cfg.ops, &cfg.static_reads);
+    errdefer plan.deinit(retained);
+    plan.value_flow = try cfg_mod.ValueFlow.init(retained, scratch, &cfg, &c.cancelled.at);
+    @memcpy(@constCast(plan.value_flow.dominators), dominator_answers);
+    return plan;
 }
 
 const Checker = struct {
@@ -278,6 +291,7 @@ const Checker = struct {
     typing: *const Typing,
     sink: *Sink,
     cfg: *const Cfg,
+    dominator_answers: []BlockId = &.{},
     /// Which slot of the current function's state vector each binding holds.
     /// `no_slot` for one the function never names, which is nearly all of them.
     slot_of: []u32,
@@ -2528,6 +2542,12 @@ const Checker = struct {
 
         var doms = try self.dominatorsOf(order, count, &preds);
         defer doms.deinit(self.gpa);
+        if (self.dominator_answers.len != 0) for (doms.idom, 0..) |parent, ordinal| {
+            self.dominator_answers[f.blocks.start + ordinal] = if (parent == Dominators.unreached)
+                .none
+            else
+                .at(f.blocks.start + parent);
+        };
 
         var flow = try Flow.init(self.gpa, n, count, doms.idom);
         defer flow.deinit(self.gpa);

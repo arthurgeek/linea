@@ -17,6 +17,7 @@ const Ast = @import("../syntax/ast.zig").Ast;
 const ExpandedProgram = @import("../syntax/expanded_program.zig").ExpandedProgram;
 const syntax_node = @import("../syntax/node.zig");
 const ExprId = syntax_node.ExprId;
+const InstanceId = instantiate_mod.InstanceId;
 const DeclId = syntax_node.DeclId;
 const StmtId = syntax_node.StmtId;
 const resolve_mod = @import("../sema/resolve.zig");
@@ -31,6 +32,7 @@ const typecheck = @import("../sema/typecheck.zig").typecheck;
 const isCatchAll = @import("../sema/typecheck.zig").isCatchAll;
 const lentReceiver = @import("../sema/typecheck.zig").lentReceiver;
 const DisposalPlan = @import("../ownership/cfg.zig").DisposalPlan;
+const Placement = @import("../ownership/cfg.zig").Placement;
 const checkOwnershipTree = @import("../ownership/check.zig").checkTree;
 const typecheckTree = @import("../sema/typecheck.zig").typecheckTree;
 const rendersDisplayItself = @import("../sema/typecheck.zig").rendersDisplayItself;
@@ -229,7 +231,7 @@ pub fn lower(
 
     // Discovery is complete: emission iterates the immutable answer once and
     // no body can append work behind this cursor.
-    for (instances.instances) |instance| {
+    for (instances.instances, 0..) |instance, instance_index| {
         const w = instance.key;
         const source_decl = switch (w.body) {
             .declaration => |decl| decl,
@@ -281,6 +283,7 @@ pub fn lower(
             &touched,
             &array_proofs,
             origin,
+            InstanceId.at(@intCast(instance_index)),
             &mono,
             library,
         );
@@ -647,6 +650,7 @@ fn lowerBuiltInBody(
     local_of_binding: []LocalId,
     touched: *std.ArrayList(u32),
     instance: mir_mod.Origin,
+    instance_id: InstanceId,
     mono: *Mono,
     library: LibraryDecls,
 ) !Mir {
@@ -683,6 +687,7 @@ fn lowerBuiltInBody(
         .mono = mono,
         .calls = calls,
         .instance = .{ .decl = DeclId.none },
+        .instance_id = instance_id,
         .library = library,
         .answers = b.return_type,
     };
@@ -1049,6 +1054,7 @@ fn lowerFunction(
     /// The declaration to lower and what this instantiation makes of every
     /// parameter its types hold.
     instance: mir_mod.Origin,
+    instance_id: InstanceId,
     mono: *Mono,
     library: LibraryDecls,
 ) !Mir {
@@ -1056,7 +1062,7 @@ fn lowerFunction(
     if (instance.body == .erased_entry or instance.body == .erased_settle)
         return lowerErasedBody(gpa, ast, resolution, typing, disposals, calls, local_of_binding, touched, instance, mono, library);
     if (instance.body == .built_in)
-        return lowerBuiltInBody(gpa, ast, resolution, typing, disposals, calls, local_of_binding, touched, instance, mono, library);
+        return lowerBuiltInBody(gpa, ast, resolution, typing, disposals, calls, local_of_binding, touched, instance, instance_id, mono, library);
     const d = instance.decl;
     const SourceBody = struct {
         body: ExprId,
@@ -1206,6 +1212,7 @@ fn lowerFunction(
         .mono = mono,
         .calls = calls,
         .instance = instance,
+        .instance_id = instance_id,
         .library = library,
         .answers = b.return_type,
         .array_elisions = &array_elisions,
@@ -1269,7 +1276,8 @@ fn lowerFunction(
 
     const body = source.body;
     const span = if (instance.body == .constructor) ast.exprSpan(instance.body.constructor.expr) else if (body == ExprId.none) ast.tokenSpan(ast.declName(d)) else ast.exprSpan(body);
-    const result = if (instance.body == .constructor) blk: {
+    const mask_result = if (instance.body == .declaration) try l.maskHelperBody(d, param_types, span) else null;
+    const result = if (mask_result) |value| value else if (instance.body == .constructor) blk: {
         const parameter = mono.pool.callableParams(mono.pool.get(b.signature).callable)[0];
         const payload = try l.loadLocal(LocalId.at(0), parameter.ty, span);
         if (parameter.ty == .never) break :blk payload;
@@ -1401,9 +1409,10 @@ const Lowerer = struct {
     /// ownership pass already sees: it stops walking there and records no
     /// placement for that exit.
     unreached: std.AutoHashMapUnmanaged(mir_mod.BlockId, void) = .empty,
-    /// Whether a deferred expression is being emitted. Nested exits in a
-    /// rejected deferred body must not re-enter its enclosing placement.
-    placing: bool = false,
+    /// The existing ownership placement being emitted. Nested exits in a
+    /// rejected deferred body must not re-enter it; source facts can also
+    /// distinguish the same deferred expression at different exits.
+    placement: ?Placement = null,
     /// The slots a projection's path is being read through, innermost last.
     ///
     /// A bracket that routes is the implementation's path with its receiver
@@ -1443,6 +1452,7 @@ const Lowerer = struct {
     /// The declaration being lowered and what it was instantiated with, so
     /// every type this body reads is read through them.
     instance: mir_mod.Origin,
+    instance_id: InstanceId = .none,
     /// The extern declarations a call is replaced for, answered once for the
     /// program rather than asked per call site.
     library: LibraryDecls,
@@ -1475,6 +1485,18 @@ const Lowerer = struct {
         return self.substituted(self.typing.bindingType(b));
     }
 
+    /// Read a named value through the ordinary binding/parameter convention.
+    /// A lent aggregate's slot holds its address, not the aggregate bytes.
+    fn bindingValue(self: *Lowerer, target: BindingId, ty: TypeId, span: Span) std.mem.Allocator.Error!InstId {
+        if (target == BindingId.none) return self.poison(span);
+        if (try self.uninhabitedRead(ty, span)) |unreachable_value| return unreachable_value;
+        if (self.mono.pool.get(ty) == .closure and self.mono.pool.get(ty).closure.environment == .unit)
+            return self.nothing(ty, span);
+        if (try self.addressBehind(target, ty, span)) |address|
+            return self.readThrough(address, ty, span);
+        return self.loadLocal(self.local_of_binding[target.index()], ty, span);
+    }
+
     /// Discovery's sealed type pool.
     ///
     /// Every structural question goes through here; what the checker decided
@@ -1487,6 +1509,47 @@ const Lowerer = struct {
         return self.instance.through(&self.mono.pool, t);
     }
 
+    fn representationMode(self: *const Lowerer, id: ExprId) bool {
+        if (self.instance_id == .none or self.mono.instances.representation_graph == null) return false;
+        return self.mono.instances.modeFor(self.instance_id, id);
+    }
+
+    /// Specialize one certified ordinary helper instance. Qualification is a
+    /// lowering request; unsupported elements and empty arrays keep the same
+    /// checked source body and all ordinary call/storage conventions.
+    fn maskHelperBody(self: *Lowerer, declaration: DeclId, params: []const TypeId, span: Span) !?InstId {
+        const mask_operation = self.typing.raw_accesses.array_masks.operationOf(declaration) orelse return null;
+        const graph = self.mono.instances.representation_graph orelse return null;
+        const facts = self.mono.instances.factsFor(self.instance_id) orelse return null;
+        var requested = false;
+        for (facts.parameters.items) |fact| requested = requested or graph.qualified(fact);
+        if (!requested) return null;
+        const selecting = mask_operation == .select;
+        const data_index: usize = if (selecting) 1 else 0;
+        const numeric = params[data_index];
+        const shape = self.types().numericArrayInfo(numeric) orelse return null;
+        const bindings = self.res.parametersOf(declaration);
+        const left = try self.bindingValue(bindings[data_index], numeric, span);
+        const right = try self.bindingValue(bindings[data_index + 1], numeric, span);
+        const mask = if (selecting) try self.bindingValue(bindings[0], params[0], span) else InstId.none;
+        const destination = try self.baseFor(self.answers, span, null);
+        _ = try self.b.addMask(self.block, self.answers, span, .{
+            .operation = switch (mask_operation) {
+                .eq => .eq,
+                .lt => .lt,
+                .le => .le,
+                .select => .select,
+            },
+            .destination = destination,
+            .lhs = left,
+            .rhs = right,
+            .mask = mask,
+            .element = shape.element,
+            .lanes = shape.lanes,
+        });
+        return destination;
+    }
+
     fn emit(self: *Lowerer, tag: Inst.Tag, ty: TypeId, span: Span, data: Inst.Data) !InstId {
         const role: mir_mod.ResultRole = switch (tag) {
             .store,
@@ -1495,6 +1558,7 @@ const Lowerer = struct {
             .copy_value,
             .move_value,
             .simd_arithmetic,
+            .simd_mask,
             .benchmark_barrier,
             .call_noreturn,
             .call_indirect_noreturn,
@@ -1735,21 +1799,7 @@ const Lowerer = struct {
 
             .unit_literal => self.nothing(.unit, span),
 
-            .name_ref, .param_argument => blk: {
-                const target = self.res.targetOf(id);
-                if (target == BindingId.none) break :blk self.poison(span);
-                if (try self.uninhabitedRead(ty, span)) |unreachable_value| break :blk unreachable_value;
-                if (self.mono.pool.get(ty) == .closure and self.mono.pool.get(ty).closure.environment == .unit)
-                    break :blk self.nothing(ty, span);
-
-                // A lend is an address rather than storage. For a value that
-                // lives in memory that address *is* the value, so there is
-                // nothing behind it to load.
-                if (try self.addressBehind(target, ty, span)) |p| {
-                    break :blk self.readThrough(p, ty, span);
-                }
-                break :blk self.loadLocal(self.local_of_binding[target.index()], ty, span);
-            },
+            .name_ref, .param_argument => self.bindingValue(self.res.targetOf(id), ty, span),
 
             .marked => self.addressOf(id, span),
 
@@ -1782,7 +1832,7 @@ const Lowerer = struct {
                 }
                 const v = try self.expr(operand);
                 if (try self.typeAt(operand) == .never) break :blk v;
-                if (self.types().simdInfo(ty) != null)
+                if (self.types().numericArrayInfo(ty) != null and self.representationMode(id))
                     break :blk self.simdArithmetic(.negate, self.opSpan(id), ty, v, .none);
                 if (self.types().matrixInfo(ty) != null)
                     break :blk self.matrixArithmetic(.negate, self.opSpan(id), ty, span, v, .none);
@@ -1801,7 +1851,7 @@ const Lowerer = struct {
                 if (try self.typeAt(pair.lhs) == .never) break :blk lhs;
                 const rhs = try self.expr(pair.rhs);
                 if (try self.typeAt(pair.rhs) == .never) break :blk rhs;
-                break :blk self.arithmetic(self.ast.exprTag(id), self.opSpan(id), ty, span, lhs, rhs);
+                break :blk self.sourceArithmetic(id, self.ast.exprTag(id), self.opSpan(id), ty, span, lhs, rhs);
             },
 
             .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => self.compoundAssign(id, span),
@@ -3655,10 +3705,10 @@ const Lowerer = struct {
 
     /// Emits the ordered schedule ownership recorded for this exit.
     fn runScheduledAt(self: *Lowerer, exit: ExprId) std.mem.Allocator.Error!void {
-        if (self.placing or self.unreached.contains(self.block)) return;
-        self.placing = true;
-        defer self.placing = false;
+        if (self.placement != null or self.unreached.contains(self.block)) return;
+        defer self.placement = null;
         for (self.disposals.schedulesAt(exit)) |scheduled| {
+            self.placement = .{ .schedule = scheduled, .exit = exit };
             _ = try self.expr(scheduled);
         }
     }
@@ -4525,8 +4575,6 @@ const Lowerer = struct {
         lhs: InstId,
         operand: InstId,
     ) std.mem.Allocator.Error!InstId {
-        if (self.types().simdInfo(ty) != null)
-            return self.simdArithmetic(op, checked_at, ty, lhs, operand);
         if (self.types().matrixInfo(self.b.insts.items(.ty)[lhs.index()]) != null or
             self.types().matrixInfo(self.b.insts.items(.ty)[operand.index()]) != null)
             return self.matrixArithmetic(op, checked_at, ty, span, lhs, operand);
@@ -4559,8 +4607,14 @@ const Lowerer = struct {
         return self.check(r, ty, checked_at, .overflow);
     }
 
+    fn sourceArithmetic(self: *Lowerer, id: ExprId, op: syntax_node.Expr.Tag, at: Span, ty: TypeId, span: Span, lhs: InstId, rhs: InstId) !InstId {
+        if (self.types().numericArrayInfo(ty) != null and self.representationMode(id))
+            return self.simdArithmetic(op, at, ty, lhs, rhs);
+        return self.arithmetic(op, at, ty, span, lhs, rhs);
+    }
+
     fn simdArithmetic(self: *Lowerer, op: syntax_node.Expr.Tag, at: Span, ty: TypeId, lhs: InstId, rhs: InstId) !InstId {
-        const info = self.types().simdInfo(ty).?;
+        const info = self.types().numericArrayInfo(ty).?;
         const destination = try self.baseFor(ty, at, null);
         _ = try self.b.addSimd(self.block, ty, self.b.located_at orelse at, .{
             .operation = switch (op) {
@@ -4577,8 +4631,8 @@ const Lowerer = struct {
             .rhs = rhs,
             .element = info.element,
             .lanes = info.lanes,
-            .lhs_scalar = self.b.insts.items(.ty)[lhs.index()] != ty,
-            .rhs_scalar = rhs != .none and self.b.insts.items(.ty)[rhs.index()] != ty,
+            .lhs_scalar = self.b.insts.items(.ty)[lhs.index()] == info.element,
+            .rhs_scalar = rhs != .none and self.b.insts.items(.ty)[rhs.index()] == info.element,
         });
         return destination;
     }
@@ -4845,7 +4899,7 @@ const Lowerer = struct {
             const right = try self.snapshotSwizzleOperand(operand, try self.typeAt(a.rhs), span);
             const base = try self.swizzleBase(swizzle, span);
             const was = try self.readSwizzle(swizzle, base, ty, span, null);
-            const value = try self.arithmetic(op, self.opSpan(id), ty, span, was, right);
+            const value = try self.sourceArithmetic(id, op, self.opSpan(id), ty, span, was, right);
             try self.writeSwizzle(swizzle, base, value, ty, span);
             return self.nothing(.unit, span);
         };
@@ -4856,7 +4910,7 @@ const Lowerer = struct {
             if (at == InstId.none) return self.poison(span);
             if (ty == .never) return at;
             const was = try self.readThrough(at, ty, span);
-            try self.writeThrough(at, ty, try self.arithmetic(op, self.opSpan(id), ty, span, was, operand), span);
+            try self.writeThrough(at, ty, try self.sourceArithmetic(id, op, self.opSpan(id), ty, span, was, operand), span);
             return self.nothing(.unit, span);
         }
 
@@ -4868,13 +4922,13 @@ const Lowerer = struct {
         // assignment to the same binding.
         if (try self.addressBehind(target, ty, span)) |p| {
             const was = try self.readThrough(p, ty, span);
-            try self.writeThrough(p, ty, try self.arithmetic(op, self.opSpan(id), ty, span, was, operand), span);
+            try self.writeThrough(p, ty, try self.sourceArithmetic(id, op, self.opSpan(id), ty, span, was, operand), span);
             return self.nothing(.unit, span);
         }
 
         const local = self.local_of_binding[target.index()];
         const was = try self.loadLocal(local, ty, span);
-        try self.storeLocal(local, ty, span, try self.arithmetic(op, self.opSpan(id), ty, span, was, operand));
+        try self.storeLocal(local, ty, span, try self.sourceArithmetic(id, op, self.opSpan(id), ty, span, was, operand));
         return self.nothing(.unit, span);
     }
 
@@ -5428,6 +5482,22 @@ const Lowerer = struct {
         return self.afterNoreturn(span);
     }
 
+    /// A logical fallback, resolved only when discovery supplied no selected
+    /// source-call target. A compacted table need not retain an unused ordinary
+    /// instance alongside the selected representation.
+    const SourceCallee = union(enum) {
+        body: instantiate_mod.InstanceKey,
+        closure: types_mod.ClosureType,
+
+        fn resolve(self: SourceCallee, mono: *const Mono) FunctionId {
+            const found = switch (self) {
+                .body => |key| mono.instances.lookupBody(key.body, key.args, key.self_ty, key.impl_args),
+                .closure => |closure| mono.instances.lookupClosure(&mono.pool, closure),
+            } orelse @panic("compiler defect: lowering asked for a source callee instantiation never discovered");
+            return FunctionId.at(found.index());
+        }
+    };
+
     /// A call the program wrote, recorded against its expression so a reader
     /// finds the callee of that expression rather than of whatever else was
     /// lowered at its span.
@@ -5436,10 +5506,18 @@ const Lowerer = struct {
         written: ExprId,
         ty: TypeId,
         span: Span,
-        callee: FunctionId,
+        callee: SourceCallee,
         args: []const InstId,
     ) std.mem.Allocator.Error!InstId {
-        const call = try self.directCall(ty, span, callee, args);
+        // Discovery records representation specialization against the same
+        // source call for named, generated and closure bodies. All retain
+        // their ordinary array ABI and use this one target selection.
+        const selected = if (self.instance_id == .none) null else selected: {
+            const facts = self.mono.instances.factsFor(self.instance_id) orelse break :selected null;
+            break :selected facts.calls.get(written);
+        };
+        const target = if (selected) |instance| FunctionId.at(instance.index()) else callee.resolve(self.mono);
+        const call = try self.directCall(ty, span, target, args);
         if (ty != .never) try self.b.recordCallSite(written, call);
         return call;
     }
@@ -5640,8 +5718,7 @@ const Lowerer = struct {
             .named => .{ named, TypeId.poison, @as([]const TypeId, &.{}) },
             .implemented => |body| .{ body.member, body.held, body.impl_args },
             .generated => |body| {
-                const target = self.mono.instances.lookupBody(body, &.{}, .poison, &.{}).?;
-                return self.sourceCall(id, ty, span, FunctionId.at(target.index()), args.items);
+                return self.sourceCall(id, ty, span, .{ .body = .{ .body = body, .args = &.{}, .self_ty = .poison } }, args.items);
             },
         };
 
@@ -5743,7 +5820,7 @@ const Lowerer = struct {
             try self.storeLocal(local, element, span, value);
             return self.loadLocal(local, element, span);
         }
-        const callee = self.mono.idFor(d, settled, held, impl_args);
+        const callee: SourceCallee = .{ .body = .{ .body = .{ .declaration = d }, .args = settled, .self_ty = held, .impl_args = impl_args } };
         if (self.ast.declIsExtern(d)) {
             if (self.library.raw.errnoValue(&self.mono.pool, ty) != null) return self.errnoCall(id, ty, span, callee, args.items);
         }
@@ -5753,7 +5830,7 @@ const Lowerer = struct {
     /// A call to an `extern` answering `ffi.Errno[R]`: C's `R`, then the
     /// runtime's read of `errno`, emitted next so no code between the two can
     /// change it, and the `Errno` built from both.
-    fn errnoCall(self: *Lowerer, written: ExprId, ty: TypeId, span: Span, callee: FunctionId, args: []const InstId) !InstId {
+    fn errnoCall(self: *Lowerer, written: ExprId, ty: TypeId, span: Span, callee: SourceCallee, args: []const InstId) !InstId {
         const value_field = self.errnoField(ty, .value);
         const code_field = self.errnoField(ty, .code);
         const value = try self.sourceCall(written, value_field.ty, span, callee, args);
@@ -5904,7 +5981,7 @@ const Lowerer = struct {
         }
         if (environment != .unit)
             try args.append(self.gpa, try self.fieldAddr(value, environment, 0, .none, span));
-        const callee = self.mono.idForClosure(self.mono.pool.get(closure_type).closure);
+        const callee: SourceCallee = .{ .closure = self.mono.pool.get(closure_type).closure };
         return self.sourceCall(written, ty, span, callee, args.items);
     }
 

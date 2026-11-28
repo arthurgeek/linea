@@ -1,2 +1,2 @@
 trap
-linea: integer overflow at tests/simd/vector_division_reports_first_overflow.lin:5:24
+linea: integer overflow at tests/simd/vector_division_reports_first_overflow.lin:6:24

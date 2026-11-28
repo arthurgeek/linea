@@ -1047,6 +1047,7 @@ const Function = struct {
 
         switch (mir.tagOf(id).payload()) {
             .simd => if (!try self.simdArithmetic(id)) return false,
+            .simd_mask => if (!try self.simdMask(id)) return false,
             .constant => {},
             .trap => {
                 const trap = mir.trapOf(id);
@@ -1416,6 +1417,7 @@ const Function = struct {
             // These either transport values, produce managed addresses or no
             // value, or enforce their own non-pointer computation class above.
             .simd_arithmetic,
+            .simd_mask,
             .load,
             .store,
             .load_raw,
@@ -1453,8 +1455,8 @@ const Function = struct {
             try self.report(mir.spanOf(id), "%{d} SIMD arithmetic metadata is out of range", .{id.index()});
             return false;
         }
-        const shape = self.module.types.simdInfo(mir.typeOf(id)) orelse {
-            try self.report(mir.spanOf(id), "%{d} SIMD arithmetic requires a canonical concrete vector", .{id.index()});
+        const shape = self.module.types.numericArrayInfo(mir.typeOf(id)) orelse {
+            try self.report(mir.spanOf(id), "%{d} SIMD arithmetic requires a concrete builtin numeric array", .{id.index()});
             return false;
         };
         const operation = mir.simdOf(id);
@@ -1468,15 +1470,7 @@ const Function = struct {
             try self.report(mir.spanOf(id), "%{d} SIMD arithmetic has inconsistent operation metadata", .{id.index()});
             return false;
         }
-        if (!try self.operandInRange(id, operation.destination) or !try self.operandInRange(id, operation.lhs)) return false;
-        if (mir.tagOf(operation.destination) == .addr_of and !try self.localInRange(id, mir.localOf(operation.destination))) return false;
-        if (mir.typeOf(operation.destination) != mir.typeOf(id) or mir.resultRoleOf(operation.destination) != .managed_address or
-            mir.tagOf(operation.destination) != .addr_of or mir.localOf(operation.destination).index() < mir.param_count or
-            mir.slotRoleOf(mir.localOf(operation.destination)) != .value)
-        {
-            try self.report(mir.spanOf(id), "%{d} SIMD arithmetic destination is not its complete vector storage", .{id.index()});
-            return false;
-        }
+        if (!try self.simdDestination(id, operation.destination) or !try self.operandInRange(id, operation.lhs)) return false;
         const inputs = [_]InstId{ operation.lhs, operation.rhs };
         const scalars = [_]bool{ operation.lhs_scalar, operation.rhs_scalar };
         for (inputs, scalars) |operand, scalar| {
@@ -1486,6 +1480,62 @@ const Function = struct {
             const expected_role: mir_mod.ResultRole = if (scalar) .value else .managed_address;
             if (mir.typeOf(operand) != expected_type or mir.resultRoleOf(operand) != expected_role) {
                 try self.report(mir.spanOf(id), "%{d} SIMD arithmetic operand has incompatible lane storage", .{id.index()});
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn maskStorage(self: *const Function, ty: TypeId, lanes: u32) bool {
+        const array = switch (self.module.types.get(ty)) {
+            .array => |a| a,
+            else => return false,
+        };
+        return array.element == .bool_ and self.module.types.arrayCount(array.length) == lanes;
+    }
+
+    fn simdDestination(self: *Function, id: InstId, destination: InstId) !bool {
+        const mir = self.mir;
+        if (!try self.operandInRange(id, destination)) return false;
+        if (mir.tagOf(destination) == .addr_of and !try self.localInRange(id, mir.localOf(destination))) return false;
+        if (mir.typeOf(destination) != mir.typeOf(id) or mir.resultRoleOf(destination) != .managed_address or
+            mir.tagOf(destination) != .addr_of or mir.localOf(destination).index() < mir.param_count or
+            mir.slotRoleOf(mir.localOf(destination)) != .value or mir.locals[mir.localOf(destination).index()] != mir.typeOf(id))
+        {
+            try self.report(mir.spanOf(id), "%{d} SIMD destination is not its complete independent storage", .{id.index()});
+            return false;
+        }
+        return true;
+    }
+
+    fn simdMask(self: *Function, id: InstId) !bool {
+        const mir = self.mir;
+        if (!mir.maskDataInRange(id)) {
+            try self.report(mir.spanOf(id), "%{d} SIMD mask metadata is out of range", .{id.index()});
+            return false;
+        }
+        const operation = mir.maskOf(id);
+        if (!try self.simdDestination(id, operation.destination)) return false;
+        for ([_]InstId{ operation.lhs, operation.rhs }) |operand| if (!try self.operandInRange(id, operand)) return false;
+        const numeric = mir.typeOf(operation.lhs);
+        const shape = self.module.types.numericArrayInfo(numeric) orelse {
+            try self.report(mir.spanOf(id), "%{d} SIMD mask requires concrete builtin numeric array lanes", .{id.index()});
+            return false;
+        };
+        const select = operation.operation == .select;
+        if (operation.element != shape.element or operation.lanes != shape.lanes or
+            mir.typeOf(operation.rhs) != numeric or mir.resultRoleOf(operation.lhs) != .managed_address or
+            mir.resultRoleOf(operation.rhs) != .managed_address or
+            (if (select) mir.typeOf(id) != numeric else !self.maskStorage(mir.typeOf(id), shape.lanes)) or
+            (select != (operation.mask != .none)))
+        {
+            try self.report(mir.spanOf(id), "%{d} SIMD mask has inconsistent shapes or operand roles", .{id.index()});
+            return false;
+        }
+        if (select) {
+            if (!try self.operandInRange(id, operation.mask)) return false;
+            if (mir.resultRoleOf(operation.mask) != .managed_address or !self.maskStorage(mir.typeOf(operation.mask), shape.lanes)) {
+                try self.report(mir.spanOf(id), "%{d} SIMD selection requires complete Bool-byte mask storage", .{id.index()});
                 return false;
             }
         }
@@ -1527,6 +1577,14 @@ const Function = struct {
                 .store => blk: {
                     single[0] = mir.storeOf(user).value;
                     break :blk single[0..1];
+                },
+                .simd_mask => blk: {
+                    const operation = mir.maskOf(user);
+                    single[0] = operation.destination;
+                    single[1] = operation.lhs;
+                    single[2] = operation.rhs;
+                    single[3] = operation.mask;
+                    break :blk single[0..if (operation.mask == .none) @as(usize, 3) else 4];
                 },
                 .simd => blk: {
                     const operation = mir.simdOf(user);
@@ -2063,6 +2121,7 @@ const Function = struct {
                 .copy_value,
                 .move_value,
                 .simd_arithmetic,
+                .simd_mask,
                 .benchmark_barrier,
                 .call_noreturn,
                 .call_indirect_noreturn,
@@ -2271,6 +2330,20 @@ const Function = struct {
                 },
                 .load_raw => try self.moves(id, mir.typeOf(id), "reads", span),
                 .store_raw => try self.moves(id, mir.typeOf(id), "writes", span),
+                .simd_mask => {
+                    const operation = mir.maskOf(id);
+                    const destination = places[operation.destination.index()];
+                    for ([_]InstId{ operation.lhs, operation.rhs, operation.mask }) |operand| {
+                        if (operand == .none) continue;
+                        const source = places[operand.index()];
+                        if (destination == .slot and source == .slot and destination.slot.local == source.slot.local) {
+                            try self.report(span, "%{d} SIMD mask overwrites an input instead of independent storage", .{id.index()});
+                        }
+                        try self.through(id, source, mir.typeOf(operand), "reads SIMD mask storage", span);
+                    }
+                    try self.writable(id, destination, "initializes SIMD mask storage", span);
+                    try self.through(id, destination, mir.typeOf(id), "initializes SIMD mask storage", span);
+                },
                 .simd_arithmetic => {
                     const operation = mir.simdOf(id);
                     const destination = places[operation.destination.index()];
@@ -6570,4 +6643,78 @@ test "benchmark barrier requires a managed source and returns no value" {
             if (!got.ok) try expectSaid(got.said, "benchmark barrier requires a managed storage address and Unit");
         }
     }
+}
+
+test "simd mask verification refuses corrupt shapes roles and short initialized extents" {
+    const cases = enum { valid_equal, valid_less, valid_less_equal, valid_select, raw_operation, missing_payload, wrong_element, wrong_lanes, missing_rhs, missing_mask, unexpected_mask, operand_outside, scalar_input, scalar_mask, result_value, destination_value, destination_parameter, short_destination, short_source, uninitialized_mask, uninitialized_input, alias, byte_mask, wrong_mask_count, zero, impostor, non_numeric };
+    var unexpected = false;
+    for (std.enums.values(cases)) |case| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const operation: mir_mod.Inst.Mask.Operation = switch (case) {
+            .valid_equal, .unexpected_mask => .eq,
+            .valid_less => .lt,
+            .valid_less_equal => .le,
+            else => .select,
+        };
+        const fixture = try @import("mask_test.zig").configured(gpa, operation, if (case == .non_numeric) .bool_ else .f32, if (case == .zero) 0 else 3, .{ .mask_element = if (case == .byte_mask) .u8 else .bool_, .mask_lanes = if (case == .wrong_mask_count) 4 else null, .impostor = case == .impostor });
+        const f = &fixture.module.functions[0];
+        const start = f.insts.items(.data)[fixture.operation.index()].simd_mask.index();
+        const extra = @constCast(f.extra);
+        switch (case) {
+            .raw_operation => extra[start + 6] = .at(99),
+            .missing_payload => f.insts.items(.data)[fixture.operation.index()].simd_mask = .at(@intCast(f.extra.len)),
+            .wrong_element => extra[start + 4] = @enumFromInt(@intFromEnum(TypeId.f64)),
+            .wrong_lanes => extra[start + 5] = .at(4),
+            .missing_rhs => extra[start + 2] = .none,
+            .missing_mask => extra[start + 3] = .none,
+            .unexpected_mask => extra[start + 3] = fixture.mask,
+            .operand_outside => extra[start + 1] = .at(@intCast(f.insts.len)),
+            .scalar_input => f.insts.items(.result_role)[fixture.left.index()] = .value,
+            .scalar_mask => f.insts.items(.result_role)[fixture.mask.index()] = .value,
+            .result_value => f.insts.items(.result_role)[fixture.operation.index()] = .value,
+            .destination_value => f.insts.items(.result_role)[fixture.destination.index()] = .value,
+            .destination_parameter => extra[start] = fixture.left,
+            .short_destination => @constCast(f.locals)[3] = .f32,
+            .short_source => {
+                f.insts.items(.data)[fixture.offset.index()] = .{ .constant = 4 };
+                extra[start + 1] = fixture.shifted;
+            },
+            .uninitialized_mask => extra[start + 3] = fixture.uninitialized_mask,
+            .uninitialized_input => extra[start + 1] = fixture.uninitialized_input,
+            .alias => {
+                extra[start] = fixture.initialized;
+                extra[start + 1] = fixture.initialized;
+                f.insts.items(.data)[f.terminatorOf(f.entry).index()] = .{ .unary = fixture.initialized };
+            },
+            else => {},
+        }
+        var sink = Sink.init(gpa);
+        const accepted = try verify(gpa, &fixture.module, &sink);
+        const expected = switch (case) {
+            .valid_equal, .valid_less, .valid_less_equal, .valid_select => true,
+            else => false,
+        };
+        if (accepted != expected) {
+            unexpected = true;
+            std.debug.print("mask verification {s}: expected{} got{}\n", .{ @tagName(case), expected, accepted });
+            var dump: std.Io.Writer.Allocating = .init(gpa);
+            try @import("dump.zig").dumpModule(&dump.writer, &fixture.module);
+            std.debug.print("{s}", .{dump.written()});
+            for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
+        }
+    }
+    try testing.expect(!unexpected);
+}
+
+test "simd mask native oracle program verifies its complete initialized storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const module = try @import("mask_test.zig").nativeProgram(gpa);
+    var sink = Sink.init(gpa);
+    const accepted = try verify(gpa, &module, &sink);
+    if (!accepted) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
+    try testing.expect(accepted);
 }

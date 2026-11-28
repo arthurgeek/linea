@@ -2155,6 +2155,7 @@ const Printer = struct {
                 try self.writeTypeArgs(ref.args, ref.name);
             },
             .array => {
+                if (ref.simd) try self.write("@simd ");
                 try self.write("[");
                 const written = self.ast.typeArgs(ref.args);
                 if (written.len != 0) try self.writeWrittenType(written[0]);

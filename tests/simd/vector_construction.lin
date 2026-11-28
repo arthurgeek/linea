@@ -1,7 +1,5 @@
-import std.simd
-
 fn main() -> UInt8 {
-    var left = simd.vector([UInt32(2), 3, 5, 7])
+    var left: @simd [UInt32; 4] = [UInt32(2), 3, 5, 7]
     var right = copy(left)
     right[1] = 11
     left[0] = 13

@@ -867,6 +867,7 @@ pub const TypeRef = struct {
     /// What was written. A tag rather than an absent name: an absent name
     /// leaves every reader compiling unchanged while meaning something new.
     kind: Kind = .named,
+    simd: bool = false,
     /// Where it begins. Every written type occupies tokens and the first is a
     /// fact about it, which `name` is not: an array names nothing, and a
     /// reader that wants a position rather than a name had nothing to point

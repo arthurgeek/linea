@@ -51,7 +51,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         const run = hardwareTests(b, compiler, runtime, path, "GPU", expected);
         step.dependOn(&run.step);
     }
-    const benchmark = hardwareTests(b, compiler, runtime, "examples/benchmark_cpu_gpu", "GPU", &.{"GPU map matches every reference result bit"});
+    const benchmark = hardwareTests(b, compiler, runtime, "examples/benchmark_execution", "GPU", &.{"GPU map matches every reference result bit"});
     step.dependOn(&benchmark.step);
     const pipeline = hardwareTests(b, compiler, runtime, "examples/tensor_pipeline.lin", "GPU", &.{
         "GPU pipeline matches the complete host algorithm",

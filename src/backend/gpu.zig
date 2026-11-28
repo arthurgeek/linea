@@ -216,8 +216,6 @@ fn numericWords(module: *const Module, ty: TypeId) ?u32 {
     if (ty == .f32) return 1;
     if (module.types.matrixInfo(ty)) |matrix| {
         if (matrix.element != .f32) return null;
-    } else if (module.types.simdInfo(ty)) |vector| {
-        if (vector.element != .f32) return null;
     } else {
         var element = ty;
         while (module.types.get(element) == .array) element = module.types.get(element).array.element;
@@ -306,7 +304,7 @@ fn simdOperationFits(module: *const Module, f: *const Mir, addresses: []const ?A
     if (f.resultRoleOf(id) != .none or !f.simdDataInRange(id)) return false;
     const ty = f.typeOf(id);
     if (ty.index() >= module.types.pool.len) return false;
-    const shape = module.types.simdInfo(ty) orelse return false;
+    const shape = module.types.numericArrayInfo(ty) orelse return false;
     if (shape.element != .f32) return false;
     const op = f.simdOf(id);
     if (op.element != .f32 or op.lanes != shape.lanes or (op.lhs_scalar and op.rhs_scalar)) return false;
@@ -327,7 +325,10 @@ fn simdOperationFits(module: *const Module, f: *const Mir, addresses: []const ?A
         if (is_scalar) {
             if (!valueOfType(f, operand, .f32)) return false;
         } else {
-            if (f.typeOf(operand) != ty or f.resultRoleOf(operand) != .managed_address) return false;
+            const operand_type = f.typeOf(operand);
+            if (operand_type.index() >= module.types.pool.len or
+                operand_type != ty or
+                f.resultRoleOf(operand) != .managed_address) return false;
             const source = addresses[operand.index()] orelse return false;
             if (!source.fits(module, f, ty) or std.meta.eql(source.buffer, destination.buffer)) return false;
         }
@@ -433,6 +434,7 @@ const Plan = struct {
                     } else if (!valueOfType(f, inst, f.locals[f.localOf(inst).index()]) or
                         (!scalar(ty) and indices.at(inst, inst) == null)) return null;
                 },
+                .simd_mask => return null,
                 .simd_arithmetic => if (!simdOperationFits(self.module, f, addresses, inst)) return null,
                 .neg => if (f.typeOf(inst) != .f32 or !valueOfType(f, f.unaryOf(inst), .f32)) return null,
                 .add, .sub, .mul, .div, .rem => {
@@ -1069,9 +1071,12 @@ test "device proof checks scalar uses, parameter conventions and complete copy e
 // module is supplied directly. Build its canonical lane type without a frontend.
 test "GPU SIMD proof closes payload roles shapes and complete memory extents" {
     const types = @import("../sema/types.zig");
-    const node = @import("../syntax/node.zig");
     const span = @import("../support/span.zig").Span.empty;
     const Case = enum {
+        array,
+        operand_count_mismatch,
+        operand_element_mismatch,
+        operand_type_outside,
         add,
         sub,
         mul,
@@ -1120,13 +1125,6 @@ test "GPU SIMD proof closes payload roles shapes and complete memory extents" {
         const gpa = arena.allocator();
         var pool = try types.Typing.Builder.init(gpa);
         defer pool.deinit();
-        const decl = node.DeclId.at(3);
-        const parameter = try pool.intern(.{ .parameter = .{ .name = "T", .owner = decl.index(), .index = 0 } });
-        const length = try pool.intern(.{ .parameter = .{ .name = "lanes", .owner = decl.index(), .index = 1, .length = true } });
-        const storage = try pool.arrayOfLength(parameter, length);
-        const template = try pool.addStruct("Vector", .copyable, &.{.{ .name = "data", .ty = storage }});
-        try pool.noteTemplate(decl, 0, template);
-        pool.simd_decl = if (case == .impostor) .none else decl;
         const lanes: u32 = switch (case) {
             .nine => 9,
             .large => 4097,
@@ -1138,9 +1136,18 @@ test "GPU SIMD proof closes payload roles shapes and complete memory extents" {
             .double => .f64,
             else => .f32,
         };
-        const vector = try pool.instantiate(template, decl, &.{ element, try pool.lengthOf(lanes) });
+        const storage = try pool.arrayOfLength(element, try pool.lengthOf(lanes));
+        const vector = if (case == .impostor)
+            try pool.addStruct("Vector", .copyable, &.{.{ .name = "data", .ty = storage }})
+        else
+            storage;
+        const input_type = switch (case) {
+            .operand_count_mismatch => try pool.arrayOfLength(element, try pool.lengthOf(2)),
+            .operand_element_mismatch => try pool.arrayOfLength(.f64, try pool.lengthOf(lanes)),
+            else => vector,
+        };
         const signature = try pool.internCallable(&.{
-            .{ .spelling = "values", .ty = vector, .convention = .read, .default = .absent },
+            .{ .spelling = "values", .ty = input_type, .convention = .read, .default = .absent },
             .{ .spelling = "scalar", .ty = .f32, .convention = .read, .default = .absent },
         }, vector, &.{}, .read);
         try pool.setExprCount(0);
@@ -1153,10 +1160,10 @@ test "GPU SIMD proof closes payload roles shapes and complete memory extents" {
         b.return_type = vector;
         b.param_count = 2;
         const block = try b.addBlock();
-        const parameter_slot = try b.addLocal(vector, .managed_address);
+        const parameter_slot = try b.addLocal(input_type, .managed_address);
         const scalar_slot = try b.addLocal(.f32, .value);
         const output_slot = try b.addLocal(if (case == .short_destination) .f32 else vector, .value);
-        const input = try b.addInst(block, .{ .tag = .load, .result_role = .managed_address, .ty = vector, .span = span, .data = .{ .local = parameter_slot } });
+        const input = try b.addInst(block, .{ .tag = .load, .result_role = .managed_address, .ty = input_type, .span = span, .data = .{ .local = parameter_slot } });
         const scalar_value = try b.addInst(block, .{ .tag = .load, .ty = .f32, .span = span, .data = .{ .local = scalar_slot } });
         const destination = try b.addInst(block, .{ .tag = .addr_of, .result_role = .managed_address, .ty = vector, .span = span, .data = .{ .local = output_slot } });
         var operation: mir_mod.Inst.Simd = .{ .operation = .add, .destination = destination, .lhs = input, .rhs = input, .element = element, .lanes = lanes };
@@ -1197,6 +1204,10 @@ test "GPU SIMD proof closes payload roles shapes and complete memory extents" {
                 const offset = try b.addInst(block, .{ .tag = .constant, .ty = .u64, .span = span, .data = .{ .constant = 4 } });
                 operation.lhs = try b.addInst(block, .{ .tag = .field_addr, .result_role = .managed_address, .ty = vector, .span = span, .data = .{ .field = .{ .base = input, .offset = offset } } });
             },
+            .operand_type_outside => {
+                const local = try b.addLocal(vector, .value);
+                operation.lhs = try b.addInst(block, .{ .tag = .addr_of, .result_role = .managed_address, .ty = .at(@intCast(typing.pool.len)), .span = span, .data = .{ .local = local } });
+            },
             else => {},
         }
         const arithmetic = try b.addSimd(block, vector, span, operation);
@@ -1230,7 +1241,7 @@ test "GPU SIMD proof closes payload roles shapes and complete memory extents" {
         defer plan.deinit();
         const admitted = try plan.admits(.at(0));
         const expected = switch (case) {
-            .add, .sub, .mul, .div, .neg, .add_left, .sub_left, .mul_left, .div_left, .add_right, .sub_right, .mul_right, .div_right, .nine, .large => true,
+            .array, .add, .sub, .mul, .div, .neg, .add_left, .sub_left, .mul_left, .div_left, .add_right, .sub_right, .mul_right, .div_right, .nine, .large => true,
             else => false,
         };
         if (expected) {

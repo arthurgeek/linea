@@ -1,0 +1,171 @@
+import std.bench
+import std.env
+import std.mem
+import std.simd
+
+fn exercise[T: Owned + Copyable + Comparable, let n: UInt64](low: T, high: T, shape: [Bool; n]) -> UInt8 {
+    if !simd.all(shape) {
+        return 7
+    }
+    let left: @simd [T; n] = mem.filled(bench.black_box(copy(low)))
+    var right: [T; n] = mem.filled(bench.black_box(copy(high)))
+    for index in UInt64(0)..n {
+        if index % 2 == 0 {
+            right[index] = copy(low)
+        }
+    }
+    let high_lanes: [T; n] = mem.filled(bench.black_box(copy(high)))
+    let plain_left: [T; n] = mem.filled(bench.black_box(copy(low)))
+    let same = simd.equal(left, right)
+    let lower = simd.less(left, right)
+    let lower_or_same = simd.less_equal(left, right)
+    let selected = simd.select(same, left, high_lanes)
+    let plain_same = simd.equal(plain_left, right)
+    let plain_lower = simd.less(plain_left, right)
+    let plain_lower_or_same = simd.less_equal(plain_left, right)
+    let plain_selected = simd.select(plain_same, plain_left, high_lanes)
+    for index in UInt64(0)..n {
+        let expected_right = if index % 2 == 0 { copy(low) } else { copy(high) }
+        if same[index] != (low == expected_right) || plain_same[index] != (low == expected_right) {
+            return 1
+        }
+        if lower[index] != (low < expected_right) || plain_lower[index] != (low < expected_right) {
+            return 2
+        }
+        if lower_or_same[index] != (low <= expected_right) || plain_lower_or_same[index] != (low <= expected_right) {
+            return 3
+        }
+        let expected = if low == expected_right { copy(low) } else { copy(high) }
+        if selected[index] != expected || plain_selected[index] != expected {
+            return 4
+        }
+        if left[index] != low || plain_left[index] != low || right[index] != expected_right || high_lanes[index] != high {
+            return 5
+        }
+    }
+    if simd.any(lower) != (n > 1) || !simd.all(lower_or_same) {
+        return 6
+    }
+    0
+}
+
+fn floating_bits() -> UInt8 {
+    let mask: @simd [Bool; 4] = bench.black_box([true, false, true, false])
+    let left32: [Float32; 4] = bench.black_box([Float32.from_bits(2141192193), 1.0, Float32.from_bits(2147483648), 2.0])
+    let right32: [Float32; 4] = bench.black_box([3.0, Float32.from_bits(4288675841), 4.0, 0.0])
+    let left64: [Float64; 4] = bench.black_box([Float64.from_bits(9218868437227405313), 1.0, Float64.from_bits(9223372036854775808), 2.0])
+    let right64: [Float64; 4] = bench.black_box([3.0, Float64.from_bits(18442240474082181121), 4.0, 0.0])
+    let selected32 = simd.select(mask, left32, right32)
+    let selected64 = simd.select(mask, left64, right64)
+    let expected32 = [UInt32(2141192193), 4288675841, 2147483648, 0]
+    let expected64 = [UInt64(9218868437227405313), 18442240474082181121, 9223372036854775808, 0]
+    for index in UInt64(0)..4 {
+        if selected32[index].to_bits() != expected32[index] || selected64[index].to_bits() != expected64[index] {
+            return 1
+        }
+    }
+    let edges32: @simd [Float32; 9] = bench.black_box([
+        Float32.from_bits(2141192193), Float32.from_bits(4288675841), 0.0, Float32.from_bits(2147483648),
+        Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(1), Float32.from_bits(2147483649), 1.0,
+    ])
+    let edges64: @simd [Float64; 9] = bench.black_box([
+        Float64.from_bits(9218868437227405313), Float64.from_bits(18442240474082181121), 0.0, Float64.from_bits(9223372036854775808),
+        Float64.from_bits(9218868437227405312), Float64.from_bits(18442240474082181120), Float64.from_bits(1), Float64.from_bits(9223372036854775809), 1.0,
+    ])
+    let zeros32: [Float32; 9] = mem.filled(0.0)
+    let zeros64: [Float64; 9] = mem.filled(0.0)
+    let equal32 = simd.equal(edges32, zeros32)
+    let equal64 = simd.equal(edges64, zeros64)
+    let less32 = simd.less(edges32, zeros32)
+    let less64 = simd.less(edges64, zeros64)
+    let less_equal32 = simd.less_equal(edges32, zeros32)
+    let less_equal64 = simd.less_equal(edges64, zeros64)
+    let take_all: [Bool; 9] = bench.black_box(mem.filled[Bool, 9](true))
+    let preserved32 = simd.select(take_all, edges32, zeros32)
+    let preserved64 = simd.select(take_all, edges64, zeros64)
+    let edge_bits32 = [UInt32(2141192193), 4288675841, 0, 2147483648, 2139095040, 4286578688, 1, 2147483649, 1065353216]
+    let edge_bits64 = [UInt64(9218868437227405313), 18442240474082181121, 0, 9223372036854775808, 9218868437227405312, 18442240474082181120, 1, 9223372036854775809, 4607182418800017408]
+    let expected_equal = [false, false, true, true, false, false, false, false, false]
+    let expected_less = [false, false, false, false, false, true, false, true, false]
+    let expected_less_equal = [false, false, true, true, false, true, false, true, false]
+    for index in UInt64(0)..9 {
+        if preserved32[index].to_bits() != edge_bits32[index] || preserved64[index].to_bits() != edge_bits64[index] {
+            return 5
+        }
+        if edges32[index].to_bits() != edge_bits32[index] || edges64[index].to_bits() != edge_bits64[index] {
+            return 6
+        }
+        if equal32[index] != expected_equal[index] || equal64[index] != expected_equal[index] {
+            return 2
+        }
+        if less32[index] != expected_less[index] || less64[index] != expected_less[index] {
+            return 3
+        }
+        if less_equal32[index] != expected_less_equal[index] || less_equal64[index] != expected_less_equal[index] {
+            return 4
+        }
+    }
+    0
+}
+
+fn main() -> UInt8 {
+    if floating_bits() != 0 {
+        return 10
+    }
+    if exercise[UInt8, 17](0, 255, mem.filled[Bool, 17](true)) != 0 {
+        return 31
+    }
+    if exercise[Int8, 17](-128, 127, mem.filled[Bool, 17](true)) != 0 {
+        return 32
+    }
+    if exercise[UInt16, 9](0, 65535, mem.filled[Bool, 9](true)) != 0 {
+        return 33
+    }
+    if exercise[Int16, 9](-32768, 32767, mem.filled[Bool, 9](true)) != 0 {
+        return 34
+    }
+    if exercise[UInt32, 5](0, 4294967295, mem.filled[Bool, 5](true)) != 0 {
+        return 35
+    }
+    if exercise[Int32, 5](-2147483648, 2147483647, mem.filled[Bool, 5](true)) != 0 {
+        return 36
+    }
+    if exercise[UInt64, 9](0, 18446744073709551615, mem.filled[Bool, 9](true)) != 0 {
+        return 37
+    }
+    if exercise[Int64, 9](-9223372036854775808, 9223372036854775807, mem.filled[Bool, 9](true)) != 0 {
+        return 38
+    }
+    let seed = bench.black_box(env.args().count() % 3)
+    if exercise[UInt8, 3](UInt8(seed), UInt8(seed + 4), mem.filled[Bool, 3](true)) != 0 || exercise[UInt8, 17](UInt8(seed), UInt8(seed + 4), mem.filled[Bool, 17](true)) != 0 {
+        return 11
+    }
+    if exercise[Int8, 3](Int8(seed) - 2, Int8(seed) + 4, mem.filled[Bool, 3](true)) != 0 || exercise[Int8, 17](Int8(seed) - 2, Int8(seed) + 4, mem.filled[Bool, 17](true)) != 0 {
+        return 12
+    }
+    if exercise[UInt16, 3](UInt16(seed), UInt16(seed + 4), mem.filled[Bool, 3](true)) != 0 || exercise[UInt16, 9](UInt16(seed), UInt16(seed + 4), mem.filled[Bool, 9](true)) != 0 {
+        return 13
+    }
+    if exercise[Int16, 3](Int16(seed) - 2, Int16(seed) + 4, mem.filled[Bool, 3](true)) != 0 || exercise[Int16, 9](Int16(seed) - 2, Int16(seed) + 4, mem.filled[Bool, 9](true)) != 0 {
+        return 14
+    }
+    if exercise[UInt32, 3](UInt32(seed), UInt32(seed + 4), mem.filled[Bool, 3](true)) != 0 || exercise[UInt32, 5](UInt32(seed), UInt32(seed + 4), mem.filled[Bool, 5](true)) != 0 {
+        return 15
+    }
+    if exercise[Int32, 3](Int32(seed) - 2, Int32(seed) + 4, mem.filled[Bool, 3](true)) != 0 || exercise[Int32, 5](Int32(seed) - 2, Int32(seed) + 4, mem.filled[Bool, 5](true)) != 0 {
+        return 16
+    }
+    if exercise[UInt64, 3](seed, seed + 4, mem.filled[Bool, 3](true)) != 0 || exercise[UInt64, 9](seed, seed + 4, mem.filled[Bool, 9](true)) != 0 {
+        return 17
+    }
+    if exercise[Int64, 3](Int64(seed) - 2, Int64(seed) + 4, mem.filled[Bool, 3](true)) != 0 || exercise[Int64, 9](Int64(seed) - 2, Int64(seed) + 4, mem.filled[Bool, 9](true)) != 0 {
+        return 18
+    }
+    if exercise[Float32, 3](Float32(seed) - 2.0, Float32(seed) + 4.0, mem.filled[Bool, 3](true)) != 0 || exercise[Float32, 5](Float32(seed) - 2.0, Float32(seed) + 4.0, mem.filled[Bool, 5](true)) != 0 {
+        return 19
+    }
+    if exercise[Float64, 3](Float64(seed) - 2.0, Float64(seed) + 4.0, mem.filled[Bool, 3](true)) != 0 || exercise[Float64, 9](Float64(seed) - 2.0, Float64(seed) + 4.0, mem.filled[Bool, 9](true)) != 0 {
+        return 20
+    }
+    0
+}

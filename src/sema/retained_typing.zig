@@ -66,7 +66,7 @@ fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, sav
     } else if (comptime in(name, &.{
         "pool",            "closures",        "closure_release",             "raw_accesses", "float_math", "calls",       "recovered_call_args", "recovered_calls",
         "function_values", "implementations", "suppressed_generated_bodies", "projected",    "traversals", "expansions",  "range_places",        "postfix",
-        "named",           "templates",       "instances",                   "owned_bounds", "standins",   "tuple_decls", "matrix_decl",         "simd_decl",
+        "named",           "templates",       "instances",                   "owned_bounds", "standins",   "tuple_decls", "matrix_decl",
     })) {
         @field(result, name) = try mapValue(gpa, relocation, @field(saved, name));
     } else if (comptime in(name, &.{ "expr_types", "construction_types" })) {
@@ -213,7 +213,7 @@ fn supplyIndex(gpa: Allocator, r: Relocation, source: *const types.SupplyIndex) 
     return result;
 }
 
-test "retained typing relocates generated semantic records and simd identity without changing type handles" {
+test "retained typing relocates generated semantic records without changing type handles" {
     const testing = std.testing;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -264,7 +264,6 @@ test "retained typing relocates generated semantic records and simd identity wit
     const sqrt_index = @intFromEnum(@import("../support/float_math.zig").Operation.sqrt);
     saved.float_math.declarations[sqrt_index] = .at(2);
     saved.matrix_decl = .at(2);
-    saved.simd_decl = .at(2);
     try saved.literal_values.put(gpa, .at(2), .{ .integer = 7 });
     try saved.swizzles.put(gpa, .at(3), .{ .base = .at(2), .receiver = .u16, .observations = 1, .lanes = .{ 2, 0, 0, 0 }, .count = 2 });
     try saved.contract_variants.put(gpa, .at(2), .{ .receiver = .u16, .ordinal = @enumFromInt(3) });
@@ -282,8 +281,6 @@ test "retained typing relocates generated semantic records and simd identity wit
     try testing.expectEqual(node.DeclId.at(5), attached.float_math.declarations[sqrt_index]);
     try testing.expectEqual(node.DeclId.at(5), attached.matrix_decl);
     try testing.expectEqual(node.DeclId.at(2), saved.matrix_decl);
-    try testing.expectEqual(node.DeclId.at(5), attached.simd_decl);
-    try testing.expectEqual(node.DeclId.at(2), saved.simd_decl);
     try testing.expectEqual(node.DeclId.at(2), saved.float_math.declarations[sqrt_index]);
     try testing.expectEqual(@as(u32, 5), attached.pool[0].parameter.owner);
     try testing.expectEqual(node.DeclId.at(5), attached.pool[0].parameter.traits[0].trait);

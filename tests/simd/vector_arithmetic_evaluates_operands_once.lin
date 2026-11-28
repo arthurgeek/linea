@@ -1,8 +1,7 @@
-import std.simd
-
-fn operand(inout order: UInt64, marker: UInt64) -> simd.Vector[UInt64, 2] {
+fn operand(inout order: UInt64, marker: UInt64) -> [UInt64; 2] {
     order = order * 10 + marker
-    simd.vector([marker, marker + 1])
+    let lanes_0: @simd [UInt64; 2] = [marker, marker + 1]
+    lanes_0
 }
 
 fn main() -> UInt8 {

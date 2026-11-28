@@ -1,9 +1,10 @@
 # Linea
 
 Linea is a general-purpose systems programming language combining linear ownership,
-mutable value semantics, and typed concurrency, with explicit CPU and GPU execution.
-Ordinary numerical functions can be compiled ahead of time for both CPU and GPU
-execution, without handwritten kernels or separate device-language semantics.
+mutable value semantics, typed concurrency, and explicit SIMD and GPU execution.
+Ordinary numerical functions can compile ahead of time for CPU and GPU from the
+same function bodies, with the same scalar arithmetic rules. GPU storage and
+data transfers stay explicit in the calling code.
 
 The compiler is written in Zig and produces native code through MLIR and LLVM,
 with Vulkan compute for GPU execution. Linea is unreleased and changes without notice.
@@ -157,6 +158,11 @@ and swizzles such as `point.xy = point.yx`. `num.Matrix` adds fixed dimensions,
 matrix products, and matrix-vector products. These values live inline and use
 the same checked integer and strict floating-point arithmetic as scalars.
 
+`@simd [Float32; 4]` requests SIMD arithmetic while keeping ordinary array
+storage. A function taking `[Float32; 4]` can handle plain and qualified arrays
+with the same body; the compiler retains statically known specialization through
+calls and results. See the [SIMD arrays example](examples/simd_arrays.lin).
+
 For larger shaped computations, `std.tensor` provides Float32 tensors backed by
 CPU or GPU storage. An algorithm can be generic over storage: the same `map`,
 `zip_with`, reduction, and matrix operations select CPU computation or GPU dispatch.
@@ -202,9 +208,9 @@ Start with [numerical values](docs/learn/16-numerical-values.md) and
 [shared tensor pipeline](examples/tensor_pipeline.lin) runs one algorithm on both
 storage types; [numerical GPU work](examples/numerical_gpu.lin) uses local
 vectors and matrices inside an ordinary mapped function. The
-[CPU/GPU benchmark](examples/benchmark_cpu_gpu/main.lin) checks matching output
-bits and measures sequential CPU work, parallel work on threads or fibers,
-resident GPU work, and upload-compute-download separately.
+[Execution benchmark](examples/benchmark_execution/main.lin) checks matching output
+bits and compares ordinary and SIMD array work sequentially, on threads and on
+fibers, alongside resident GPU work and upload-compute-download.
 [Measuring a workload](docs/learn/17-benchmarks.md) explains the timing
 boundaries and how to compare results on your hardware.
 
@@ -240,7 +246,7 @@ linea bench examples/benchmark_suite
 - [notes](examples/notes/main.lin): CLI note-taking app with subcommands, tabular rendering, and atomic JSON persistence.
 - [guest-book](examples/guest-book/main.lin): full-stack web application combining SQLite, C FFI, concurrent HTTP routing, cookies, and HTML templating.
 - [delivery routes](examples/delivery_routes.lin): bounded task mapping, streaming results, and fibers on a shared loop.
-- [CPU/GPU benchmark](examples/benchmark_cpu_gpu/main.lin): one numerical algorithm, correctness tests, and explicit measurement of compute and transfer costs.
+- [Execution benchmark](examples/benchmark_execution/main.lin): ordinary and SIMD arrays, sequential and parallel CPU policies, GPU execution, and explicit compute and transfer costs.
 - [All examples](examples/README.md): complete programs from introductory scripts to network services.
 
 ## Learn

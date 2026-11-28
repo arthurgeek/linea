@@ -1,8 +1,6 @@
-import std.simd
-
 struct Ticket { number: UInt8 }
 
-fn _duplicate(value: simd.Vector[Ticket, 1]) -> simd.Vector[Ticket, 1] {
+fn _duplicate(value: @simd [Ticket; 1]) -> @simd [Ticket; 1] {
     copy(value)
 }
 

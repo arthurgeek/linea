@@ -1,3 +1,5 @@
+import recurrence
+import std.simd
 import std.bench
 import std.gpu
 import std.io
@@ -24,13 +26,14 @@ test "CPU map retains every raw result bit" {
     testing.assert_eq(evolve_value(2.0).to_bits(), Float32(2.0).to_bits(), "two is a fixed point")?
 }
 
-@derive(Display, Release, From[gpu.GpuError], From[tensor.CpuError], From[mem.Oom], From[io.IoError], From[task.PrepareError], From[bench.SampleError[gpu.GpuError]], From[bench.SampleError[tensor.CpuError]])
+@derive(Display, Release, From[gpu.GpuError], From[tensor.CpuError], From[mem.Oom], From[io.IoError], From[task.PrepareError], From[bench.SampleError[gpu.GpuError]], From[bench.SampleError[tensor.CpuError]], From[bench.SampleError[mem.Oom]])
 enum BenchError {
     Gpu(gpu.GpuError),
     Cpu(tensor.CpuError),
     Allocation(mem.Oom),
     GpuSample(bench.SampleError[gpu.GpuError]),
     CpuSample(bench.SampleError[tensor.CpuError]),
+    AllocationSample(bench.SampleError[mem.Oom]),
     Execution(io.IoError),
     Task(task.PrepareError),
     Mismatch,
@@ -110,7 +113,7 @@ test "GPU map matches every reference result bit" {
     verify_gpu(input, values.as_slice()).unwrap()
 }
 
-bench "CPU sequential 65536 x 32 stages" -> Result[bench.Measurement, BenchError] {
+bench "CPU ordinary tensor sequential 65536 x 32 stages" -> Result[bench.Measurement, BenchError] {
     defer let values = bench.black_box(inputs()?)
     defer let input = tensor.from_slice(values.as_slice(), [values.length()])?
     verify_cpu(input, values.as_slice())?
@@ -199,10 +202,20 @@ fn chunk_inputs(values: mem.Slice[Float32]) -> Result[mem.Vec[Chunk], mem.Oom] {
 
 fn evolve_chunk(sink chunk: Chunk) -> Chunk {
     var result = chunk
-    for lane in UInt64(0)..1024 {
-        result.output[lane] = evolve_value(result.input[lane])
-    }
+    let values: [Float32; 1024] = copy(result.input)
+    result.output = recurrence.evolve(values)
     result
+}
+
+fn evolve_chunk_simd(sink chunk: Chunk) -> Chunk {
+    var result = chunk
+    let values: @simd [Float32; 1024] = copy(result.input)
+    result.output = recurrence.evolve(values)
+    result
+}
+
+fn run_chunks_simd(sink policy: task.Policy, sink chunks: mem.Vec[Chunk]) -> mem.Vec[Chunk] {
+    task.map(policy, chunks, evolve_chunk_simd)
 }
 
 fn run_chunks(sink policy: task.Policy, sink chunks: mem.Vec[Chunk]) -> mem.Vec[Chunk] {
@@ -280,18 +293,155 @@ fn measure_chunked(policy: task.Policy) -> Result[bench.Measurement, BenchError]
     )
 }
 
-bench "CPU chunks sequential 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
+bench "CPU ordinary chunks sequential 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
     measure_chunked(.Sequential)
 }
 
-bench "CPU chunks 4 OS threads 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
+bench "CPU ordinary chunks 4 OS threads 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
     measure_chunked(.Threads(4))
 }
 
-bench "CPU chunks 4 fibers 4 carriers 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
+bench "CPU ordinary chunks 4 fibers 4 carriers 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
     let execution = io.Loop.open(carriers: 4)?
     let body = sink [] |sink me: Chan[Send[Result[bench.Measurement, BenchError], End]]| {
         me.send(measure_chunked(.Threads(4))).close()
+    }
+    let (result, done) = task.start(body, on: execution)?.recv()
+    done.close()
+    result
+}
+
+
+test "CPU ordinary and SIMD arrays match independent rounded reference words" {
+    let values: [Float32; 5] = bench.black_box([-2.0, -0.5, 0.0, 0.5, 2.0])
+    let requested: @simd [Float32; 5] = copy(values)
+    let ordinary = recurrence.evolve(values)
+    let packed = recurrence.evolve(requested)
+    let expected: [UInt32; 5] = [3097652694, 3088853574, 0, 949631515, 1073741824]
+    let input_bits: [UInt32; 5] = [3221225472, 3204448256, 0, 1056964608, 1073741824]
+    for index in UInt64(0)..5 {
+        testing.assert_eq(ordinary[index].to_bits(), expected[index], "ordinary array changed independently rounded bits")?
+        testing.assert_eq(packed[index].to_bits(), expected[index], "SIMD array changed independently rounded bits")?
+        testing.assert_eq(values[index].to_bits(), input_bits[index], "array recurrence changed input bits")?
+    }
+}
+
+fn evolve_simd_blocks(values: mem.Slice[Float32]) -> Result[mem.Vec[Float32], mem.Oom] {
+    var output: mem.Vec[Float32] = mem.Vec.new()
+    match &output.reserve(values.length()) {
+        Err(error) => {
+            output.release()
+            return .Err(error)
+        },
+        Ok(_) => (),
+    }
+    for block in UInt64(0)..64 {
+        // The load/copy and output stores are inside each measured iteration.
+        let loaded: @simd [Float32; 1024] = simd.load_partial[Float32, 1024](values.subspan(block * 1024, 1024).unwrap(), 1024, 0.0)
+        let result = recurrence.evolve(loaded)
+        for lane in UInt64(0)..1024 {
+            &output.push(result[lane]).unwrap()
+        }
+    }
+    .Ok(output)
+}
+
+fn verify_simd_blocks(values: mem.Slice[Float32]) -> Result[(), BenchError] {
+    defer let output = evolve_simd_blocks(values)?
+    for index in UInt64(0)..values.length() {
+        if output[index].to_bits() != evolve_value(values[index]).to_bits() {
+            return .Err(.Mismatch)
+        }
+    }
+    .Ok(())
+}
+
+fn checked_system_simd_chunk(sink chunk: Chunk) -> Chunk {
+    testing.assert(task.current_carrier().is_none(), "SIMD system chunk ran as a fiber").unwrap()
+    evolve_chunk_simd(chunk)
+}
+
+fn checked_fiber_simd_chunk(sink chunk: Chunk) -> Chunk {
+    testing.assert(task.current_carrier().is_some(), "SIMD chunk did not run as a fiber").unwrap()
+    evolve_chunk_simd(chunk)
+}
+
+fn check_fiber_simd_chunks() -> Result[(), BenchError] {
+    defer let values = inputs()?
+    let first = task.map(.Threads(4), chunk_inputs(values.as_slice())?, checked_fiber_simd_chunk)
+    match verify_chunks(first, values.as_slice()) {
+        Err(error) => {
+            first.release()
+            return .Err(error)
+        },
+        Ok(_) => (),
+    }
+    defer let results = run_chunks_simd(.Threads(4), first)
+    verify_chunks(results, values.as_slice())
+}
+
+fn verify_fiber_simd_chunks() -> Result[(), BenchError] {
+    let execution = io.Loop.open(carriers: 4)?
+    let body = sink [] |sink me: Chan[Send[Result[(), BenchError], End]]| {
+        me.send(check_fiber_simd_chunks()).close()
+    }
+    let (result, done) = task.start(body, on: execution)?.recv()
+    done.close()
+    result
+}
+
+test "CPU SIMD full and chunk policies retain inputs order and every raw result bit" {
+    defer let values = inputs().unwrap()
+    verify_simd_blocks(values.as_slice()).unwrap()
+    for policy in [task.Policy.Sequential, .Threads(4)] {
+        let first = task.map(copy(policy), chunk_inputs(values.as_slice()).unwrap(), checked_system_simd_chunk)
+        verify_chunks(first, values.as_slice()).unwrap()
+        defer let results = run_chunks_simd(policy, first)
+        verify_chunks(results, values.as_slice()).unwrap()
+    }
+    verify_fiber_simd_chunks().unwrap()
+}
+
+fn measure_simd_chunked(policy: task.Policy) -> Result[bench.Measurement, BenchError] {
+    defer let values = bench.black_box(inputs()?)
+    defer var chunks = run_chunks_simd(copy(policy), chunk_inputs(values.as_slice())?)
+    verify_chunks(chunks, values.as_slice())?
+    .Ok(
+        bench.iter(
+            inout [inout chunks, policy] |iteration| {
+                let previous = chunks
+                chunks = bench.black_box(run_chunks_simd(copy(policy), previous))
+                chunks[iteration % 64].output[iteration % 1024].to_bits()
+            },
+        )?,
+    )
+}
+
+bench "CPU SIMD direct blocks sequential 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
+    defer let values = bench.black_box(inputs()?)
+    verify_simd_blocks(values.as_slice())?
+    .Ok(
+        bench.try_iter(
+            [values] |iteration| -> Result[UInt32, mem.Oom] {
+                defer let output = bench.black_box(evolve_simd_blocks(values.as_slice())?)
+                .Ok(output[iteration % output.length()].to_bits())
+            },
+        )?,
+    )
+}
+
+bench "CPU SIMD chunks sequential 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
+    measure_simd_chunked(.Sequential)
+}
+
+bench "CPU SIMD chunks 4 OS threads 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
+    measure_simd_chunked(.Threads(4))
+}
+
+bench "CPU SIMD chunks 4 fibers 4 carriers 64 x 1024 x 32 stages" -> Result[bench.Measurement, BenchError] {
+    let execution = io.Loop.open(carriers: 4)?
+    let body = sink [] |sink me: Chan[Send[Result[bench.Measurement, BenchError], End]]| {
+        me.send(measure_simd_chunked(.Threads(4))).close()
     }
     let (result, done) = task.start(body, on: execution)?.recv()
     done.close()

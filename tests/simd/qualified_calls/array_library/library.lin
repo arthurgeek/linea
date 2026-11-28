@@ -1,0 +1,40 @@
+pub fn double(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}
+
+pub fn middle(values: [Float32; 4]) -> [Float32; 4] {
+    double(values)
+}
+
+pub fn outer(values: [Float32; 4]) -> [Float32; 4] {
+    middle(values)
+}
+
+pub fn independent(left: [Float32; 4], right: [Float32; 4]) -> ([Float32; 4], [Float32; 4]) {
+    (left + left, right + right)
+}
+
+pub fn generic[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    values + values
+}
+
+pub fn bump(inout values: [Float32; 4]) {
+    values += [Float32(1.0), 2.0, 3.0, 4.0]
+}
+
+pub fn bump_and_observe(inout values: [Float32; 4]) -> borrow [Float32; 4] where borrows(values) {
+    bump(&values)
+    borrow values
+}
+
+pub fn total[let n: UInt64](values: [Float32; n]) -> Float32 {
+    var answer = Float32(0.0)
+    for index in UInt64(0)..n {
+        answer += values[index]
+    }
+    answer
+}
+
+pub fn add(left: [Float32; 4], right: [Float32; 4]) -> [Float32; 4] {
+    left + right
+}

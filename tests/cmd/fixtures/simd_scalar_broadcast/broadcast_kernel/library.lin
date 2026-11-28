@@ -1,0 +1,7 @@
+pub fn divide(scalar: Float32, values: [Float32; 5]) -> [Float32; 5] {
+    scalar / values
+}
+
+pub fn subtract(values: [Float32; 5], scalar: Float32) -> [Float32; 5] {
+    values - scalar
+}

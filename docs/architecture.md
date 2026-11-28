@@ -74,20 +74,23 @@ No multi-component selection is represented as a contiguous place projection.
 Call exclusivity compares component sets against the same element identities
 used by indexing.
 
-The retained type pool also records the canonical `std.simd.Vector` declaration.
-Its shared shape query certifies the one-array generic representation and
-parameter ownership; concrete SIMD metadata adds supported scalar and positive
-lane count checks. Source typing reads symbolic shapes, and instance discovery
-refuses unsupported concrete arithmetic shapes before MIR. The builder, frozen
-pool and retained continuations share the same nominal query. Ordinary library
-construction and Index keep array layout and ownership independent of hardware
-representation. A checked SIMD MIR memory operation records the operator, shape,
-input roles and independent destination in the function’s side array, preserving
-the ordinary instruction payload size. The verifier rechecks shape and typed
-read/write extents; storage analysis initializes the complete independent result.
-The host backend emits strict vector operations over bounded 128-bit memory
-chunks and exact smaller tails, with widening integer arithmetic and division
-guards before unsafe operations. Public storage keeps its scalar alignment.
+SIMD requests are retained at array type uses and in per-instance representation
+facts, separately from the canonical logical array TypeId. Typing, constant
+folding, ownership and trait selection use the ordinary array rules. Instance
+discovery settles argument, result and component requests before publishing the
+specialized call targets that MIR lowering consumes. Representation facts use the canonical array type and retain independent
+component requests for each concrete instance.
+The shared numerical-array shape query validates only the builtin element type
+and concrete positive length needed by a selected vector operation; it does not
+request SIMD by itself.
+
+A checked SIMD MIR memory operation records the operator, shape, input roles and
+independent destination in the function's side array, preserving the ordinary
+instruction payload size. The verifier rechecks shape and typed read/write
+extents; storage analysis initializes the complete independent result. The host
+backend emits strict vector operations over bounded 128-bit memory chunks and
+exact smaller tails, with widening integer arithmetic and division guards before
+unsafe operations. Public array storage keeps its scalar alignment.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns

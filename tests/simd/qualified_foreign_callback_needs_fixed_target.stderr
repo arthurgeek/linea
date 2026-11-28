@@ -1,0 +1,5 @@
+error[T-ExternCallback]: C calls a callback through an entry made for one function, and this value has none fixed
+ --> tests/simd/qualified_foreign_callback_needs_fixed_target/main.lin:4:23
+  |
+4 |     boundary_dispatch(visit, &values)
+  |                       ^^^^^ pass a function by name, or a lambda that captures nothing

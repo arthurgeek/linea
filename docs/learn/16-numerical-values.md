@@ -52,6 +52,51 @@ the next position; `.x` and `.y` select its coordinates before the board's bound
 are checked. Keeping both offsets together avoids parallel tables whose indexes
 must stay aligned.
 
+## Explicit SIMD through ordinary array functions
+
+Qualify an array type with `@simd` to request SIMD arithmetic. Its element
+storage, alignment, indexing and ownership stay those of an ordinary array.
+Library functions keep ordinary array signatures: the compiler specializes a
+statically known call for its qualified arguments and preserves that information
+through the result.
+
+```linea
+import std.io
+
+fn twice(values: [Float32; 4]) -> [Float32; 4] {
+    values * 2.0
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let ordinary: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let packed: @simd [Float32; 4] = copy(ordinary)
+    let first = twice(ordinary)
+    let second = twice(packed)
+    io.println("ordinary: [{first[0]}, {first[1]}, {first[2]}, {first[3]}]")?
+    io.println("SIMD: [{second[0]}, {second[1]}, {second[2]}, {second[3]}]")?
+    .Ok(0)
+}
+```
+
+```text
+ordinary: [2.0, 4.0, 6.0, 8.0]
+SIMD: [2.0, 4.0, 6.0, 8.0]
+```
+
+The same `twice` body handles both calls. The qualifier selects vector lowering
+for supported lane-wise operations; it preserves scalar overflow checks,
+separate floating-point rounding and computed-NaN canonicalization. Float32,
+Float64 and the fixed-width integer types are supported. Widths are portable:
+the backend splits larger or odd-sized arrays into bounded chunks and exact
+tails rather than changing their storage extent.
+
+Specialization follows code available to the compiler. An opaque external call
+uses its declared ABI without a runtime representation tag. GPU residency and
+transfers remain the separate tensor capabilities described in the
+[GPU tensor chapter](15-gpu-tensors.md). The
+[SIMD arrays example](../../examples/simd_arrays.lin) also checks negative zero,
+subnormal values, infinity and canonical computed NaNs by their exact bits.
+
 ## Fixed matrices
 
 `num.matrix` constructs a fixed-size matrix from nested rows. The array types

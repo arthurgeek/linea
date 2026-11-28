@@ -1,2 +1,2 @@
 trap
-linea: index out of bounds at tests/simd/vector_index_checks_bounds.lin:5:5
+linea: index out of bounds at tests/simd/vector_index_checks_bounds.lin:3:5

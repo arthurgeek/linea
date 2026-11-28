@@ -4892,6 +4892,7 @@ fn checkProgramInternal(
                 .declarations = &declarations,
                 .disposals = &prefix.disposals,
                 .expressions = expressions,
+                .relocation = relocation.?,
             });
         }
         break :blk try checkOwnership(gpa, temporary.allocator(), &expanded, &res, &typing, passes_sink);
@@ -7652,12 +7653,16 @@ test "slow: checked construction derives survive library reuse and fallback" {
 /// The program, its file table and names live in `gpa`, which must be an
 /// arena the caller keeps while it reads the result.
 fn checkedWithLibrary(prefix: *LibraryPrefix, gpa: std.mem.Allocator, sink: *Sink, text: []const u8) !Semantics {
+    return checkedWithLibraryInputs(prefix, gpa, sink, "main.lin", &.{.{ .path = "main.lin", .text = text }});
+}
+
+fn checkedWithLibraryInputs(prefix: *LibraryPrefix, gpa: std.mem.Allocator, sink: *Sink, entry: []const u8, files: []const InMemoryFile) !Semantics {
     const table = try gpa.create(FileTable);
     table.* = .empty;
     const names = try gpa.create(Interner);
     names.* = .empty;
     const program = try gpa.create(Program);
-    program.* = try prefix.loadFromMemory(gpa, table, sink, names, "main.lin", &.{.{ .path = "main.lin", .text = text }}, .program, .borrow);
+    program.* = try prefix.loadFromMemory(gpa, table, sink, names, entry, files, .program, .borrow);
     return checkProgram(gpa, gpa, program, names, sink, .program);
 }
 
@@ -8041,36 +8046,6 @@ test "a nested library module's public traits are passed on by the module enclos
     }
 }
 
-test "simd metadata is certified only for the loaded canonical vector declaration" {
-    var prefix = try LibraryPrefix.init(testing.allocator);
-    defer prefix.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const gpa = arena.allocator();
-    var sink: Sink = .init(gpa);
-    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
-        \\import std.simd
-        \\struct Vector[T, let lanes: UInt64] { data: [T; lanes] }
-        \\fn main() -> UInt8 {
-        \\    let value = simd.vector([UInt16(1), 2, 3])
-        \\    let impostor = Vector[UInt16, 3] { data = [UInt16(7), 8, 9] }
-        \\    if value[1] == 2 && impostor.data[0] == 7 { 0 } else { 1 }
-        \\}
-    );
-    defer semantics.deinit(gpa);
-    try testing.expect(!sink.hasErrors());
-    try testing.expect(semantics.typing.simd_decl != .none);
-    var found = false;
-    for (semantics.typing.pool, 0..) |_, i| {
-        const ty: @import("../sema/types.zig").TypeId = @enumFromInt(@as(u32, @intCast(i)));
-        if (semantics.typing.simdInfo(ty)) |info| {
-            try testing.expectEqual(semantics.typing.simd_decl, semantics.typing.instanceOf(ty).?.decl);
-            if (info.element == .u16 and info.lanes == 3) found = true;
-        }
-    }
-    try testing.expect(found);
-}
-
 test "simd MIR verifier independently refuses corrupted lane facts and destination roles" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
@@ -8079,10 +8054,9 @@ test "simd MIR verifier independently refuses corrupted lane facts and destinati
     const gpa = arena.allocator();
     var sink: Sink = .init(gpa);
     var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
-        \\import std.simd
         \\fn main() -> UInt8 {
-        \\    let left = simd.vector([Float32(1.0), 2.0, 3.0])
-        \\    let right = simd.vector([Float32(4.0), 5.0, 6.0])
+        \\    let left: @simd [Float32; 3] = [1.0, 2.0, 3.0]
+        \\    let right: [Float32; 3] = [4.0, 5.0, 6.0]
         \\    let result = left + right
         \\    UInt8(result[0])
         \\}
@@ -8134,4 +8108,903 @@ test "simd MIR verifier independently refuses corrupted lane facts and destinati
         }
     }
     try testing.expect(found);
+}
+
+test "simd qualifiers preserve unchanged ordinary arithmetic bodies" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink: Sink = .init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn qualification_double(values: [Float32; 4]) -> [Float32; 4] {
+        \\    values + values
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let qualified: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    let a = qualification_double(plain)
+        \\    let b = qualification_double(qualified)
+        \\    UInt8(a[0] + b[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    var declaration: @import("../syntax/node.zig").DeclId = .none;
+    for (0..ast.declCount()) |i| {
+        const d: @import("../syntax/node.zig").DeclId = .at(@intCast(i));
+        if (std.mem.eql(u8, ast.tokenText(ast.declName(d)), "qualification_double")) declaration = d;
+    }
+    try testing.expect(declaration != .none);
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    var count: usize = 0;
+    var first_name: ?[]const u8 = null;
+    for (instances.table().instances) |instance| {
+        if (instance.key.body != .declaration or instance.key.body.declaration != declaration) continue;
+        if (first_name) |name| try testing.expect(!std.mem.eql(u8, name, instance.name)) else first_name = instance.name;
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), count);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var modes: [2]bool = @splat(false);
+    for (module.functions, module.origins) |function, origin| {
+        if (origin.decl != declaration) continue;
+        const signature = module.types.get(function.signature).callable;
+        const parameter = module.types.callableParams(signature)[0].ty;
+        try testing.expect(module.types.get(parameter) == .array);
+        var vector_arithmetic = false;
+        for (function.insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+            vector_arithmetic = true;
+        };
+        try testing.expectEqual(parameter, function.return_type);
+        try testing.expect(!modes[@intFromBool(vector_arithmetic)]);
+        modes[@intFromBool(vector_arithmetic)] = true;
+    }
+    try testing.expect(modes[0] and modes[1]);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd requests preserve one logical array type" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn main() -> UInt8 {
+        \\    let _ordinary: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let _requested: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    0
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const statements = ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)));
+    try testing.expectEqual(@as(usize, 2), statements.len);
+    const ordinary = semantics.typing.bindingType(semantics.res.bindingOf(statements[0]));
+    const requested = semantics.typing.bindingType(semantics.res.bindingOf(statements[1]));
+    try testing.expectEqual(ordinary, requested);
+    try testing.expect(!ast.stmtData(statements[0]).annotation.simd);
+    try testing.expect(ast.stmtData(statements[1]).annotation.simd);
+}
+
+test "simd flow joins definitions and loop backedges without tainting a strong overwrite" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn flow(flag: Bool, plain: [Float32; 4], requested: [Float32; 4]) -> Float32 {
+        \\    var working = copy(plain)
+        \\    if flag { working = copy(requested) } else { working = copy(plain) }
+        \\    let joined = working + working
+        \\    working = copy(plain)
+        \\    let overwritten = working + working
+        \\    var repeated = copy(plain)
+        \\    var index: UInt64 = 0
+        \\    var sum = Float32(0.0)
+        \\    while index < 2 {
+        \\        let prior = repeated + repeated
+        \\        sum += prior[0]
+        \\        repeated = copy(requested)
+        \\        index += 1
+        \\    }
+        \\    let loop_result = repeated + repeated
+        \\    joined[0] + overwritten[0] + loop_result[0] + sum
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    UInt8(flow(true, plain, requested))
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const table = instances.table();
+    const ast = &semantics.expanded.ast;
+    var found = false;
+    var selected: @import("../sema/instantiate.zig").InstanceId = .none;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.body != .declaration or instance.key.representations.len == 0) continue;
+        const decl = instance.key.body.declaration;
+        if (!std.mem.eql(u8, ast.tokenText(ast.declName(decl)), "flow")) continue;
+        selected = .at(@intCast(ordinal));
+        var pending: std.ArrayList(node.ExprId) = .empty;
+        defer pending.deinit(gpa);
+        try pending.append(gpa, ast.declBody(decl));
+        const names = [_][]const u8{ "joined", "overwritten", "prior", "loop_result" };
+        const expected = [_]bool{ true, false, true, true };
+        var seen: [names.len]bool = @splat(false);
+        while (pending.pop()) |expression| switch (ast.exprTag(expression)) {
+            .block => for (ast.blockStmts(ast.blockOf(expression))) |statement| {
+                const data = ast.stmtData(statement);
+                if (data.init == .none) continue;
+                try pending.append(gpa, data.init);
+                if (ast.stmtTag(statement) != .let_decl) continue;
+                const name = ast.tokenText(semantics.res.declaringToken(semantics.res.bindingOf(statement)));
+                for (names, expected, 0..) |want, mode, index| {
+                    if (!std.mem.eql(u8, name, want)) continue;
+                    const actual = table.modeFor(selected, data.init);
+                    if (mode != actual) std.debug.print("{s}: expected mode {any}, found {any}\n", .{ name, mode, actual });
+                    try testing.expectEqual(mode, actual);
+                    seen[index] = true;
+                }
+            },
+            .conditional => {
+                const conditional = ast.conditional(expression);
+                try pending.append(gpa, conditional.then);
+                if (conditional.otherwise != .none) try pending.append(gpa, conditional.otherwise);
+            },
+            .while_ => try pending.append(gpa, ast.binary(expression).rhs),
+            else => {},
+        };
+        for (seen) |present| try testing.expect(present);
+        found = true;
+    }
+    try testing.expect(found);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var vectors: usize = 0;
+    for (module.functions[selected.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+        vectors += 1;
+    };
+    try testing.expectEqual(@as(usize, 3), vectors);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd requests survive unchanged generic black box transport" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.bench
+        \\fn transport(values: [Float32; 4]) -> [Float32; 4] {
+        \\    bench.black_box(copy(values))
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let requested: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let through = transport(requested)
+        \\    let answer = through + through
+        \\    UInt8(answer[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var main_instance: @import("../sema/instantiate.zig").InstanceId = .none;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.body == .declaration and instance.key.body.declaration == semantics.res.entry)
+            main_instance = .at(@intCast(ordinal));
+    }
+    try testing.expect(main_instance != .none);
+    var found = false;
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        if (ast.stmtTag(statement) != .let_decl) continue;
+        const name = ast.tokenText(semantics.res.declaringToken(semantics.res.bindingOf(statement)));
+        if (!std.mem.eql(u8, name, "answer")) continue;
+        try testing.expect(table.modeFor(main_instance, ast.stmtData(statement).init));
+        found = true;
+    }
+    try testing.expect(found);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var vectors: usize = 0;
+    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+        vectors += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), vectors);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd returned components preserve independent generic argument positions" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn independent[V: Owned + Copyable](left: V, right: V) -> (V, V) {
+        \\    (copy(left), copy(right))
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    let forward = independent(requested, plain)
+        \\    let reverse = independent(plain, requested)
+        \\    let forward_first = forward._0 + forward._0
+        \\    let forward_second = forward._1 + forward._1
+        \\    let reverse_first = reverse._0 + reverse._0
+        \\    let reverse_second = reverse._1 + reverse._1
+        \\    UInt8(forward_first[0] + forward_second[0] + reverse_first[0] + reverse_second[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var main_instance: @import("../sema/instantiate.zig").InstanceId = .none;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.body == .declaration and instance.key.body.declaration == semantics.res.entry)
+            main_instance = .at(@intCast(ordinal));
+    }
+    try testing.expect(main_instance != .none);
+    const wanted = [_][]const u8{ "forward_first", "forward_second", "reverse_first", "reverse_second" };
+    const modes = [_]bool{ true, false, false, true };
+    var seen: [wanted.len]bool = @splat(false);
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        if (ast.stmtTag(statement) != .let_decl) continue;
+        const name = ast.tokenText(semantics.res.declaringToken(semantics.res.bindingOf(statement)));
+        for (wanted, modes, 0..) |expected, mode, ordinal| {
+            if (!std.mem.eql(u8, name, expected)) continue;
+            const actual = table.modeFor(main_instance, ast.stmtData(statement).init);
+            if (mode != actual) std.debug.print("{s}: expected mode {any}, found {any}\n", .{ name, mode, actual });
+            try testing.expectEqual(mode, actual);
+            seen[ordinal] = true;
+        }
+    }
+    for (seen) |present| try testing.expect(present);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var vectors: usize = 0;
+    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+        vectors += 1;
+    };
+    try testing.expectEqual(@as(usize, 2), vectors);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd component inputs specialize unchanged ordinary tuple parameters independently" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn components(pair: ([Float32; 4], [Float32; 4])) -> Float32 {
+        \\    let first = pair._0 + pair._0
+        \\    let second = pair._1 + pair._1
+        \\    first[0] + second[0]
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    let left = components((copy(requested), copy(plain)))
+        \\    let right = components((copy(plain), copy(requested)))
+        \\    let ordinary = components((copy(plain), copy(plain)))
+        \\    UInt8(left + right + ordinary + plain[0] + requested[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var main_instance: @import("../sema/instantiate.zig").InstanceId = .none;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.body == .declaration and instance.key.body.declaration == semantics.res.entry)
+            main_instance = .at(@intCast(ordinal));
+    }
+    const wanted = [_][]const u8{ "left", "right", "ordinary" };
+    const expected = [_][2]bool{ .{ true, false }, .{ false, true }, .{ false, false } };
+    var targets: [3]@import("../sema/instantiate.zig").InstanceId = @splat(.none);
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        if (ast.stmtTag(statement) != .let_decl) continue;
+        const name = ast.tokenText(semantics.res.declaringToken(semantics.res.bindingOf(statement)));
+        for (wanted, 0..) |item, ordinal| {
+            if (!std.mem.eql(u8, name, item)) continue;
+            const target = table.factsFor(main_instance).?.calls.get(ast.stmtData(statement).init).?;
+            targets[ordinal] = target;
+            const decl = table.instances[target.index()].key.body.declaration;
+            var component: usize = 0;
+            for (ast.blockStmts(ast.blockOf(ast.declBody(decl)))) |local| {
+                if (ast.stmtTag(local) != .let_decl) continue;
+                try testing.expect(component < 2);
+                const actual = table.modeFor(target, ast.stmtData(local).init);
+                if (expected[ordinal][component] != actual)
+                    std.debug.print("{s} component{d}: expected {any}, found {any}\n", .{ item, component, expected[ordinal][component], actual });
+                try testing.expectEqual(expected[ordinal][component], actual);
+                component += 1;
+            }
+            try testing.expectEqual(@as(usize, 2), component);
+        }
+    }
+    for (targets) |target| try testing.expect(target != .none);
+    try testing.expect(targets[0] != targets[1] and targets[0] != targets[2] and targets[1] != targets[2]);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    for (targets, 0..) |target, ordinal| {
+        var vectors: usize = 0;
+        for (module.functions[target.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+            vectors += 1;
+        };
+        try testing.expectEqual(@as(usize, if (ordinal == 2) 0 else 1), vectors);
+    }
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd canonical mask summaries preserve mask-only selection requests" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.simd
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    let requested_mask = simd.less(requested, plain)
+        \\    let ordinary_mask = simd.less(plain, plain)
+        \\    let requested_selection = simd.select(requested_mask, plain, plain)
+        \\    let ordinary_selection = simd.select(ordinary_mask, plain, plain)
+        \\    let requested_sum = requested_selection + requested_selection
+        \\    let ordinary_sum = ordinary_selection + ordinary_selection
+        \\    UInt8(requested_sum[0] + ordinary_sum[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var main_instance: @import("../sema/instantiate.zig").InstanceId = .none;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.body == .declaration and instance.key.body.declaration == semantics.res.entry)
+            main_instance = .at(@intCast(ordinal));
+    }
+    const wanted = [_][]const u8{ "requested_mask", "ordinary_mask", "requested_selection", "ordinary_selection", "requested_sum", "ordinary_sum" };
+    const modes = [_]bool{ true, false, true, false, true, false };
+    var seen: [wanted.len]bool = @splat(false);
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        if (ast.stmtTag(statement) != .let_decl) continue;
+        const name = ast.tokenText(semantics.res.declaringToken(semantics.res.bindingOf(statement)));
+        for (wanted, modes, 0..) |expected, mode, ordinal| {
+            if (!std.mem.eql(u8, name, expected)) continue;
+            const actual = table.modeFor(main_instance, ast.stmtData(statement).init);
+            if (mode != actual) std.debug.print("{s}: expected mode {any}, found {any}\n", .{ name, mode, actual });
+            try testing.expectEqual(mode, actual);
+            seen[ordinal] = true;
+        }
+    }
+    for (seen) |present| try testing.expect(present);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var vectors: usize = 0;
+    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+        vectors += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), vectors);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd logical call discovery is shared across representation contexts" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn inner(values: [Float32; 4]) -> [Float32; 4] { values + values }
+        \\fn outer(values: [Float32; 4]) -> [Float32; 4] { inner(values) }
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    let ordinary = outer(plain)
+        \\    let vector = outer(requested)
+        \\    UInt8(ordinary[0] + vector[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    var logical: usize = 0;
+    var requested: usize = 0;
+    for (instances.table().instances) |instance| {
+        if (instance.key.representations.len == 0 and instance.key.component_requests.len == 0) logical += 1 else requested += 1;
+    }
+    try testing.expect(requested >= 2);
+    try testing.expectEqual(logical, instances.builder.discovery_visits);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd record field versions preserve construction and strong overwrite independently" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\struct Holder { left: [Float32; 4], right: [Float32; 4] }
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    var holder = Holder { left = copy(requested), right = copy(plain) }
+        \\    let before = holder.left + holder.left
+        \\    holder.left = copy(plain)
+        \\    let after = holder.left + holder.left
+        \\    holder.right = copy(requested)
+        \\    let sibling = holder.right + holder.right
+        \\    let retained = holder.left + holder.left
+        \\    UInt8(before[0] + after[0] + sibling[0] + retained[0] + plain[0] + requested[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var main_instance: @import("../sema/instantiate.zig").InstanceId = .none;
+    for (table.instances, 0..) |instance, ordinal| if (instance.key.body == .declaration and instance.key.body.declaration == semantics.res.entry) {
+        main_instance = .at(@intCast(ordinal));
+    };
+    const wanted = [_][]const u8{ "before", "after", "sibling", "retained" };
+    const modes = [_]bool{ true, false, true, false };
+    var seen: [wanted.len]bool = @splat(false);
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        if (ast.stmtTag(statement) != .let_decl) continue;
+        const name = ast.tokenText(semantics.res.declaringToken(semantics.res.bindingOf(statement)));
+        for (wanted, modes, 0..) |expected, mode, ordinal| {
+            if (!std.mem.eql(u8, name, expected)) continue;
+            const actual = table.modeFor(main_instance, ast.stmtData(statement).init);
+            if (mode != actual) std.debug.print("{s}: expected mode {any}, found {any}\n", .{ name, mode, actual });
+            try testing.expectEqual(mode, actual);
+            seen[ordinal] = true;
+        }
+    }
+    for (seen) |present| try testing.expect(present);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var vectors: usize = 0;
+    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+        vectors += 1;
+    };
+    try testing.expectEqual(@as(usize, 2), vectors);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd request discovery reads only runtime callee operands" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn generic[T, let n: UInt64](_values: [T; n]) -> UInt8 { 0 }
+        \\fn main() -> UInt8 { generic[UInt8, 4]([1, 2, 3, 4]) }
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var module = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)).?;
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd inout record and projected field effects preserve strong versions" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\struct Holder { left: [Float32; 4], right: [Float32; 4] }
+        \\fn write_record(inout target: Holder, source: [Float32; 4]) { target.left = copy(source) }
+        \\fn write_array(inout target: [Float32; 4], source: [Float32; 4]) { target = copy(source) }
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    var holder = Holder { left = copy(plain), right = copy(requested) }
+        \\    write_record(&holder, requested)
+        \\    let from_record = holder.left + holder.left
+        \\    write_record(&holder, plain)
+        \\    let cleared_record = holder.left + holder.left
+        \\    write_array(&holder.left, requested)
+        \\    let from_field = holder.left + holder.left
+        \\    write_array(&holder.left, plain)
+        \\    let cleared_field = holder.left + holder.left
+        \\    let sibling = holder.right + holder.right
+        \\    UInt8(from_record[0] + cleared_record[0] + from_field[0] + cleared_field[0] + sibling[0] + plain[0] + requested[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var main_instance: @import("../sema/instantiate.zig").InstanceId = .none;
+    for (table.instances, 0..) |instance, ordinal| if (instance.key.body == .declaration and instance.key.body.declaration == semantics.res.entry) {
+        main_instance = .at(@intCast(ordinal));
+    };
+    const wanted = [_][]const u8{ "from_record", "cleared_record", "from_field", "cleared_field", "sibling" };
+    const modes = [_]bool{ true, false, true, false, true };
+    var seen: [wanted.len]bool = @splat(false);
+    var correct = true;
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        if (ast.stmtTag(statement) != .let_decl) continue;
+        const name = ast.tokenText(semantics.res.declaringToken(semantics.res.bindingOf(statement)));
+        for (wanted, modes, 0..) |expected, mode, ordinal| {
+            if (!std.mem.eql(u8, name, expected)) continue;
+            const actual = table.modeFor(main_instance, ast.stmtData(statement).init);
+            if (mode != actual) {
+                std.debug.print("{s}: expected mode {any}, found {any}\n", .{ name, mode, actual });
+                correct = false;
+            }
+            seen[ordinal] = true;
+        }
+    }
+    for (seen) |present| try testing.expect(present);
+    try testing.expect(correct);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var vectors: usize = 0;
+    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+        vectors += 1;
+    };
+    try testing.expectEqual(@as(usize, 3), vectors);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd request discovery reads checked function values without type argument syntax" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn ignore[T, U](_first: T, _second: U) -> UInt8 { 0 }
+        \\fn main() -> UInt8 {
+        \\    let picked = ignore[UInt8, Bool]
+        \\    picked(1, false)
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var module = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)).?;
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd final publication keeps only reachable selected call contexts" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink: Sink = .init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn publication_double(values: [Float32; 4]) -> [Float32; 4] { values + values }
+        \\fn main() -> UInt8 {
+        \\    let requested: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let answer = publication_double(requested)
+        \\    UInt8(answer[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var main_instance: @import("../sema/instantiate.zig").InstanceId = .none;
+    var declaration: @import("../syntax/node.zig").DeclId = .none;
+    var published: usize = 0;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.body != .declaration) continue;
+        const decl = instance.key.body.declaration;
+        if (decl == semantics.res.entry) main_instance = .at(@intCast(ordinal));
+        if (std.mem.eql(u8, ast.tokenText(ast.declName(decl)), "publication_double")) {
+            declaration = decl;
+            published += 1;
+        }
+    }
+    try testing.expect(main_instance != .none and declaration != .none);
+    var written: @import("../syntax/node.zig").ExprId = .none;
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        if (ast.stmtTag(statement) != .let_decl) continue;
+        const binding = semantics.res.bindingOf(statement);
+        if (std.mem.eql(u8, ast.tokenText(semantics.res.declaringToken(binding)), "answer")) written = ast.stmtData(statement).init;
+    }
+    try testing.expect(written != .none);
+    const selected = table.factsFor(main_instance).?.calls.get(written).?;
+    try testing.expectEqual(declaration, table.instances[selected.index()].key.body.declaration);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var seen_call = false;
+    for (module.functions[main_instance.index()].call_sites) |site| {
+        if (site.expr != written) continue;
+        const actual = module.functions[main_instance.index()].insts.items(.data)[site.call.index()].call.func;
+        try testing.expectEqual(selected.index(), actual.index());
+        seen_call = true;
+    }
+    try testing.expect(seen_call);
+    var vectors: usize = 0;
+    for (module.functions[selected.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+        vectors += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), vectors);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    try testing.expectEqual(@as(usize, 1), published);
+}
+
+test "simd publication retains function addresses and foreign callbacks" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink: Sink = .init(gpa);
+    const text =
+        \\extern fn publication_invoke(callback: fn(value: UInt8) -> UInt8, value: UInt8) -> UInt8
+        \\fn publication_callback(value: UInt8) -> UInt8 { value }
+        \\fn publication_address(values: [Float32; 4]) -> [Float32; 4] { values + values }
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    let indirect = publication_address
+        \\    let first = publication_address(requested)
+        \\    let second = indirect(plain)
+        \\    let via_c = publication_invoke(publication_callback, 1)
+        \\    UInt8(first[0] + second[0]) + via_c
+        \\}
+    ;
+    var semantics = try checkedWithLibraryInputs(&prefix, gpa, &sink, "publication", &.{
+        .{ .path = "publication/linea.json", .text = "{ \"extern\": [\".\"] }" },
+        .{ .path = "publication/main.lin", .text = text },
+    });
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var main_instance: @import("../sema/instantiate.zig").InstanceId = .none;
+    var callback_decl: @import("../syntax/node.zig").DeclId = .none;
+    var array_bodies: usize = 0;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.body != .declaration) continue;
+        const decl = instance.key.body.declaration;
+        if (decl == semantics.res.entry) main_instance = .at(@intCast(ordinal));
+        const name = ast.tokenText(ast.declName(decl));
+        if (std.mem.eql(u8, name, "publication_address")) array_bodies += 1;
+        if (std.mem.eql(u8, name, "publication_callback")) callback_decl = decl;
+    }
+    try testing.expect(main_instance != .none and callback_decl != .none);
+    try testing.expectEqual(@as(usize, 2), array_bodies);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var ordinary_address = false;
+    var foreign_address = false;
+    for (module.functions[main_instance.index()].insts.items(.tag), module.functions[main_instance.index()].insts.items(.data)) |tag, data| {
+        if (tag == .function_addr) {
+            const target = data.function;
+            if (!std.mem.eql(u8, ast.tokenText(ast.declName(module.origins[target.index()].decl)), "publication_address")) continue;
+            var vectors: usize = 0;
+            for (module.functions[target.index()].insts.items(.tag)) |operation| if (operation == .simd_arithmetic) {
+                vectors += 1;
+            };
+            try testing.expectEqual(@as(usize, 0), vectors);
+            ordinary_address = true;
+        }
+        if (tag == .foreign_function_addr) {
+            try testing.expectEqual(callback_decl, module.origins[data.function.index()].decl);
+            foreign_address = true;
+        }
+    }
+    try testing.expect(ordinary_address and foreign_address);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd recursive request context keys preserve parameter order under source permutations" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    const left =
+        \\fn rotate_left(first: [Float32; 4], second: [Float32; 4], remaining: UInt8) -> [Float32; 4] {
+        \\    if remaining == 0 { first + first } else { rotate_right(second, first, remaining - 1) }
+        \\}
+    ;
+    const right =
+        \\fn rotate_right(first: [Float32; 4], second: [Float32; 4], remaining: UInt8) -> [Float32; 4] {
+        \\    if remaining == 0 { second + second } else { rotate_left(second, first, remaining - 1) }
+        \\}
+    ;
+    const before_calls =
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+    ;
+    const plain_call = "    let ordinary = rotate_left(plain, plain, 2)\n";
+    const first_call = "    let first = rotate_left(requested, plain, 2)\n";
+    const second_call = "    let second = rotate_left(plain, requested, 2)\n";
+    const after_calls = "    UInt8(ordinary[0] + first[0] + second[0])\n}\n";
+    for ([_]bool{ false, true }) |reverse_declarations| {
+        for ([_]bool{ false, true }) |reverse_calls| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const gpa = arena.allocator();
+            var sink = Sink.init(gpa);
+            const text = try std.fmt.allocPrint(gpa, "{s}\n{s}\n{s}\n{s}{s}{s}{s}", .{
+                if (reverse_declarations) right else left,
+                if (reverse_declarations) left else right,
+                before_calls,
+                if (reverse_calls) second_call else plain_call,
+                first_call,
+                if (reverse_calls) plain_call else second_call,
+                after_calls,
+            });
+            var semantics = try checkedWithLibrary(&prefix, gpa, &sink, text);
+            defer semantics.deinit(gpa);
+            try testing.expect(!sink.hasErrors());
+            var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+            defer instances.deinit();
+            try testing.expect(!sink.hasErrors());
+            var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+            defer module.deinit(gpa);
+            try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+            const table = instances.table();
+            const ast = &semantics.expanded.ast;
+            var signatures: [2][3]bool = @splat(@splat(false));
+            for (table.instances, 0..) |instance, ordinal| {
+                if (instance.key.body != .declaration) continue;
+                const name = ast.tokenText(ast.declName(instance.key.body.declaration));
+                const side: usize = if (std.mem.eql(u8, name, "rotate_left")) 0 else if (std.mem.eql(u8, name, "rotate_right")) 1 else continue;
+                const modes = instance.key.representations;
+                const first_mode = modes.len != 0 and modes[0];
+                const second_mode = modes.len != 0 and modes[1];
+                try testing.expect(!(first_mode and second_mode));
+                const signature: usize = if (first_mode) 1 else if (second_mode) 2 else 0;
+                try testing.expect(!signatures[side][signature]);
+                signatures[side][signature] = true;
+                var vectors: usize = 0;
+                for (module.functions[ordinal].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+                    vectors += 1;
+                };
+                try testing.expectEqual(@as(usize, @intFromBool(if (side == 0) first_mode else second_mode)), vectors);
+                var calls = table.factsFor(.at(@intCast(ordinal))).?.calls.valueIterator();
+                var recursive_calls: usize = 0;
+                while (calls.next()) |target| {
+                    const callee = table.instances[target.index()];
+                    if (callee.key.body != .declaration) continue;
+                    const target_name = ast.tokenText(ast.declName(callee.key.body.declaration));
+                    if (!std.mem.eql(u8, target_name, if (side == 0) "rotate_right" else "rotate_left")) continue;
+                    const selected = callee.key.representations;
+                    try testing.expectEqual(second_mode, selected.len != 0 and selected[0]);
+                    try testing.expectEqual(first_mode, selected.len != 0 and selected[1]);
+                    recursive_calls += 1;
+                }
+                try testing.expectEqual(@as(usize, 1), recursive_calls);
+            }
+            try testing.expectEqual(@as([2][3]bool, @splat(@splat(true))), signatures);
+        }
+    }
+}
+
+test "simd written binding requests survive plain overwrite while inherited requests end" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+        \\    var pinned: @simd [Float32; 4] = copy(plain)
+        \\    var inherited = requested
+        \\    let pinned_before = pinned + pinned
+        \\    let inherited_before = inherited + inherited
+        \\    pinned = copy(plain)
+        \\    inherited = plain
+        \\    let pinned_after = pinned + pinned
+        \\    let inherited_after = inherited + inherited
+        \\    UInt8(pinned_before[0] + inherited_before[0] + pinned_after[0] + inherited_after[0])
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const table = instances.table();
+    var selected: @import("../sema/instantiate.zig").InstanceId = .none;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.body == .declaration and instance.key.body.declaration == semantics.res.entry)
+            selected = .at(@intCast(ordinal));
+    }
+    try testing.expect(selected != .none);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    var vectors: usize = 0;
+    for (module.functions[selected.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+        vectors += 1;
+    };
+    try testing.expectEqual(@as(usize, 3), vectors);
+    const ast = &semantics.expanded.ast;
+    const names = [_][]const u8{ "pinned_before", "inherited_before", "pinned_after", "inherited_after" };
+    const modes = [_]bool{ true, true, true, false };
+    var found: [names.len]bool = @splat(false);
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        if (ast.stmtTag(statement) != .let_decl) continue;
+        const name = ast.tokenText(semantics.res.declaringToken(semantics.res.bindingOf(statement)));
+        for (names, modes, 0..) |want, mode, ordinal| {
+            if (!std.mem.eql(u8, name, want)) continue;
+            try testing.expectEqual(mode, table.modeFor(selected, ast.stmtData(statement).init));
+            found[ordinal] = true;
+        }
+    }
+    for (found) |seen| try testing.expect(seen);
 }

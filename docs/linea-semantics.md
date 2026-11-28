@@ -2696,8 +2696,8 @@ remainder would be zero.
 **[T-Operands]** Scalar arithmetic operands must be numeric and have the same
 type. The left operand determines the type and the right is checked against it;
 a disagreement is diagnosed at the differing operand. Enum tags, `Bool` and
-aggregates other than the numeric arrays, fixed matrices and SIMD vectors described
-below are not numeric. Unary `-e` requires one of these numeric values.
+aggregates other than the numeric arrays and fixed matrices described below are
+not numeric. Unary `-e` requires one of these numeric values.
 
 A fixed array of numeric scalars supports elementwise `+`, `-`, `*`, `/` and,
 for integer elements, `%`. Two array operands have the same element type and
@@ -2743,42 +2743,39 @@ certifies the standard declaration and its generic representation; a same-named
 user type has no built-in arithmetic
 ([ADR 0314](adr/0314-fixed-matrices-have-nominal-arithmetic-and-ordered-products.md)).
 
-`simd.Vector[T, lanes]` stores an inline array, constructed by
-`simd.vector(values)` from `[T; lanes]` with `T: Copyable`. Construction copies
-the observed array into independent storage. Ordinary `Index[UInt64]` reads or
-mutates one lane with the array's bounds checks. Copyability, linear settlement
-and carried observations follow the element storage; the nominal wrapper does
-not erase them. Supported concrete SIMD metadata requires a positive lane count
-and Float32, Float64, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32 or UInt64.
-Generic storage and other copyable elements may still use construction and
-indexing; they carry no supported numerical SIMD certificate. The compiler
-certifies the canonical library declaration and its generic field parameters,
-so a same-named user record acquires no SIMD metadata
-([ADR 0323](adr/0323-a-simd-vector-has-canonical-inline-lane-storage.md)).
+`@simd [T; lanes]` requests SIMD lowering for an ordinary fixed array. It is
+not another type: qualified and unqualified arrays with the same element type
+and length have the same logical identity, storage layout and scalar alignment.
+Construction uses ordinary array literals, copies and generic functions. There
+is no separate vector wrapper, constructor, conversion or compatibility API.
 
-Two supported SIMD vectors with identical element type and lane count support
-lane-wise `+`, `-`, `*` and `/`; integer vectors also support `%`. Unary negation
-uses each lane's scalar rule. Each binary operation also accepts a scalar of
-exactly the element type, on either side, broadcasting it to every lane.
-Incompatible element types or counts and a zero-lane arithmetic shape are
-[T-Operands]. Compound
-assignment requires the operation's result to have exactly the destination type.
-A generic SIMD body may carry a symbolic count; a concrete unsupported arithmetic
-shape is refused during instance discovery, which `linea check` also runs.
+The qualifier does not change typing, inference, constant folding, indexing,
+swizzles, ownership, trait selection or settlement. The existing array rules
+above determine which operations are valid, including empty arrays, nonnumeric
+elements and compile-time arithmetic errors. `@simd [Bool; lanes]` has ordinary
+Boolean-array semantics; it does not make Boolean values numeric.
 
-Both operands evaluate once, left to right, before their lanes are read. Results
-have independent storage. Integer overflow, division by zero and the signed
-minimum/-1 division or remainder trap as scalars do; the first invalid lane in
-increasing order determines the failure kind. Checks precede unsafe machine
-operations. Floating lanes preserve separately rounded operations, canonical
-computed NaNs, subnormals and the sign-bit behavior of negation. No reassociation
-or contraction is permitted. SIMD arithmetic is not a constant expression.
+An ordinary function accepting `[T; lanes]` accepts either form without an
+adapter. Concrete compilation retains SIMD requests separately from logical
+types, through statically known arguments, results, components and control-flow
+joins. Distinct argument and component positions remain independent. An opaque
+foreign boundary uses its declared ABI and does not promise specialization of
+an unavailable body. No runtime request tag or hidden transfer is introduced
+([ADR 0323](adr/0323-simd-qualifies-an-ordinary-array.md)).
+
+A requested nonempty numerical array lowers to actual vector operations for
+Float32, Float64 and the eight fixed-width integer types. Each operation retains
+its scalar semantics: integer checks precede unsafe machine operations, and the
+first invalid element in increasing order determines the failure kind. Floating
+operations round separately, canonicalize computed NaNs and preserve subnormal
+values. Negation and copying preserve the scalar bit rules. No reassociation or
+contraction is permitted.
 
 CPU lowering uses bounded loops over 128-bit memory chunks and exact smaller
-tails. It never rounds a three-lane object's access up to four elements. Checked
-integer intermediates use twice the scalar width; the target may legalize these
-operations into multiple instructions. Vector memory has ordinary aggregate
-layout and scalar element alignment, independent of hardware register alignment.
+tails. It never rounds a three-element object's access up to four elements.
+Checked integer intermediates use twice the scalar width; the target may
+legalize these operations into multiple instructions. Physical vector register
+alignment does not change the array's public storage alignment.
 
 A numeric array selects components with one to four letters from `xyzw` or
 `rgba`; the two naming families cannot mix in one selection. The letters
