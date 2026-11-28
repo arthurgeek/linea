@@ -15,7 +15,11 @@ fn main() -> UInt8 {
             return 1
         }
     }
-    let amount = if count > 1 { UInt8(255) } else { UInt8(count) }
+    let amount = if count > 1 {
+        UInt8(255)
+    } else {
+        UInt8(count)
+    }
     let checked = ordinary_kernel.checked_add([UInt8(1), 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], amount)
     for lane in UInt64(0)..17 {
         if checked[lane] != 2 {

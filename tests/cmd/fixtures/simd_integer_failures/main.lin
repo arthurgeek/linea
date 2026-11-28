@@ -250,6 +250,7 @@ fn probe_u64(requested: Bool, kind: UInt64, seed: UInt64) -> UInt8 {
     }
     UInt8(result[0])
 }
+
 fn main() -> UInt8 {
     let count = env.args().count()
     if count == 1 {
