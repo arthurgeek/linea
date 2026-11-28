@@ -23,6 +23,14 @@ fn call_through_value(apply: fn(inout values: [Float32; 4]) -> UInt32, inout val
     apply(&values)
 }
 
+fn twice_known(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}
+
+fn apply_known[F: Owned + Copyable + fn(values: [Float32; 4]) -> [Float32; 4]](transform: F, values: [Float32; 4]) -> [Float32; 4] {
+    transform(values)
+}
+
 fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
     var pending = rows.drain()
     for _row in &pending {}
@@ -55,6 +63,21 @@ fn main() -> UInt8 {
         let expected = (Float32(lane + 1) * 2.0).to_bits()
         if plain[lane].to_bits() != expected || requested[lane].to_bits() != expected || indirect[lane].to_bits() != expected || foreign[0][lane].to_bits() != expected {
             return 4
+        }
+    }
+    let seed = Float32(env.args().count())
+    let input = bench.black_box([seed, -0.0, Float32.from_bits(1), Float32.from_bits(2141196852)])
+    let qualified: @simd [Float32; 4] = copy(input)
+    let known = |values: [Float32; 4]| {
+        twice_known(values)
+    }
+    let before = apply_known(known, input)
+    let packed = apply_known(known, qualified)
+    let after = apply_known(known, input)
+    for lane in UInt64(0)..4 {
+        let expected = (input[lane] + input[lane]).to_bits()
+        if before[lane].to_bits() != expected || packed[lane].to_bits() != expected || after[lane].to_bits() != expected {
+            return 5
         }
     }
     0

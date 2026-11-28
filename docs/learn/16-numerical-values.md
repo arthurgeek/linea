@@ -90,8 +90,33 @@ Float64 and the fixed-width integer types are supported. Widths are portable:
 the backend splits larger or odd-sized arrays into bounded chunks and exact
 tails rather than changing their storage extent.
 
-Specialization follows code available to the compiler. An opaque external call
-uses its declared ABI without a runtime representation tag. GPU residency and
+Generic callbacks can preserve a concrete source closure too. The callback's
+array signature stays ordinary:
+
+<!-- guide: excerpt tests/cmd/fixtures/simd_callback_boundary/main.lin -->
+```linea
+fn apply_known[F: Owned + Copyable + fn(values: [Float32; 4]) -> [Float32; 4]](transform: F, values: [Float32; 4]) -> [Float32; 4] {
+    transform(values)
+}
+```
+
+In the checked callback example, `input` is ordinary and `qualified` is SIMD.
+The same concrete lambda and helper handle all three calls:
+
+<!-- guide: excerpt tests/cmd/fixtures/simd_callback_boundary/main.lin -->
+```linea
+let known = |values: [Float32; 4]| {
+    twice_known(values)
+}
+let before = apply_known(known, input)
+let packed = apply_known(known, qualified)
+let after = apply_known(known, input)
+```
+
+Specialization follows retained source identity. A value typed as an ordinary
+`fn(...)` function pointer uses its declared ABI, including when passed to a
+generic callback. An opaque external call also uses its declared ABI without a
+runtime representation tag. GPU residency and
 transfers remain the separate tensor capabilities described in the
 [GPU tensor chapter](15-gpu-tensors.md). The
 [SIMD arrays example](../../examples/simd_arrays.lin) also checks negative zero,
