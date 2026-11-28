@@ -442,6 +442,7 @@ lowers the expanded tree into a different semantic representation.
 | `Resolution` | `sema/resolve.zig` | side table over the expanded `Ast` | `targets`, `written`, `kinds`, `decls`, `type_names` with the trait rows indexed by module and by member name, `prelude`, qualified variant ordinals, references in constraint subjects and requirements, binding and lexical-scope tables, and both directions of `ExprId` ↔ `ClosureId` |
 | `Typing` | `sema/typecheck.zig` | side table over the expanded `Ast` | the type `pool`, expression and binding types including `Never`, checked literal and named constant values, interpolation value formats, normalised declaration constraints, capability and implementation-applicability answers, closure descriptors, function values, normalised call targets and arguments with their shared `call_index`, private storage declaration identities, context-dependent variant selections, implicit test-success sites, and match payload-disposal facts, implementations, instantiations, layouts, and generated member bodies suppressed during semantic recovery |
 | `Cfg` | `ownership/build.zig` | blocks, ops, and ordered schedule placements | separate control flow *for the ownership rules* for each declaration body and accepted lambda body, built and discarded within `check` |
+| `DisposalPlan.value_flow` | `ownership/check.zig` | flat execution events, control edges and sparse side tables | the builder's semantic value order, exact deferred placements, checked writable inputs, and final dependency-checker place, value and call-input origins with owned shared sets and paths |
 | `mir.Module` | `mir/lower.zig` | explicit control flow | `functions`, `names`, `origins`, the byte pool, read-only `statics`, `layouts`, type `representations`, instruction result roles, local slot roles, normal and noreturn call forms, message-bearing traps, the optional `zeroed_allocator` identity, `entry` — and a copy of the `Typing` it was lowered against |
 | MLIR | `backend/mlir.zig` | text | — |
 
@@ -1799,6 +1800,32 @@ place: it is a value computed on the spot, and is moved into whatever receives
 it. Lowering never re-derives which of the three a position is from syntax;
 `Ast.isSelection` answers only the structural question of whether an address is
 walked.
+
+The plan's `ValueFlow` retains the semantic execution events the ownership
+builder recorded before filtering values that carry no dependencies. Bodies
+index their own block, operation and value ranges. This projection discards
+checker state, liveness, scopes and diagnostics; it retains the original
+control edges and exact `(schedule, exit)` placements. `Cfg.readExpression`
+identifies the source a copy reads, before the copy's result exists. The
+dependency checker's liveness and the retained read use that same answer;
+the copy's value event is recorded once.
+
+The dependency checker's final reporting walk exports its existing
+`actualPlace` and `value` answers through `AliasExporter`. Place reads are
+captured before invalidation or replacement, values after their dependencies
+have been evaluated, and call inputs before the call merges its effects.
+`AliasRoutes` owns shared sets, paths and exclusions in the caller's retained
+allocator. `ValueFlow.place_origins` and `value_origins` use typed retained
+operation and event IDs, rather than an expression alone: the same expression
+can execute at different deferred exits. A missing row differs from a checked
+empty set. Neither says whether an array operation requests SIMD.
+
+Export work follows the final answered operations and the distinct facts and
+paths exported; it adds no checker operation or CFG walk. Sparse maps are
+sized by the answers they contain, not by the program for each body. Prefix
+import relocates syntax references, offsets fresh operation/event IDs and
+origin-set IDs, and preserves prefix binding and string IDs. Neither the plan
+nor its origin answers borrow the released checker scratch.
 
 **Adding a decision a later pass needs.** Record it in a side table in the pass
 that decides it, keyed by the representation's own IDs, and have every later

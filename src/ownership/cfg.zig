@@ -337,9 +337,9 @@ pub const ValueEvent = struct {
 /// The semantic execution facts later dataflow passes need. This drops the
 /// ownership state, scope/liveness tables, diagnostics and checker-only ops.
 /// Arrays belong to the compilation; a body only reads its actual ranges.
-/// Owned projection of the dependency checker's already settled call-input
+/// Owned projection of the dependency checker's final place, value and call
 /// origins. Sets, paths and exclusions are shared; no checker state or source
-/// execution is retained here. Operation columns name exact input ranges.
+/// execution is retained here. Exact execution rows name the answers.
 pub const AliasRoutes = struct {
     pub const PathId = enum(u32) { root = 0, _ };
     pub const SetId = enum(u32) { empty = 0, _ };
@@ -475,6 +475,30 @@ pub const AliasRoutes = struct {
 };
 
 pub const ValueFlow = struct {
+    pub const OperationId = enum(u32) {
+        _,
+        pub fn at(i: u32) OperationId {
+            return @enumFromInt(i);
+        }
+        pub fn index(self: OperationId) usize {
+            return @intFromEnum(self);
+        }
+    };
+    pub const EventId = enum(u32) {
+        _,
+        pub fn at(i: u32) EventId {
+            return @enumFromInt(i);
+        }
+        pub fn index(self: EventId) usize {
+            return @intFromEnum(self);
+        }
+    };
+    pub const ValueSite = union(enum) { event: EventId, operation: OperationId };
+    pub const AliasAnswers = struct {
+        calls: ?*const std.AutoHashMapUnmanaged(OpId, OpRange) = null,
+        places: ?*const std.AutoHashMapUnmanaged(OpId, AliasRoutes.SetId) = null,
+        values: ?*const std.AutoHashMapUnmanaged(OpId, AliasRoutes.SetId) = null,
+    };
     pub const BodyKey = union(enum) { declaration: DeclId, closure: ExprId };
     pub const Body = struct {
         key: BodyKey,
@@ -506,6 +530,10 @@ pub const ValueFlow = struct {
     edges: []const BlockId = &.{},
     values: []const ValueEvent = &.{},
     operations: std.MultiArrayList(Operation) = .empty,
+    /// Final checked answers, keyed by the exact retained execution row.
+    /// Absence is not the proved empty dependency set.
+    place_origins: std.AutoHashMapUnmanaged(OperationId, AliasRoutes.SetId) = .empty,
+    value_origins: std.AutoHashMapUnmanaged(ValueSite, AliasRoutes.SetId) = .empty,
     by_body: std.AutoHashMapUnmanaged(BodyKey, u32) = .empty,
     pattern_parts: std.AutoHashMapUnmanaged(ExprId, PatternPart) = .empty,
     dominators: []const BlockId = &.{},
@@ -520,6 +548,8 @@ pub const ValueFlow = struct {
         gpa.free(self.edges);
         gpa.free(self.values);
         self.operations.deinit(gpa);
+        self.place_origins.deinit(gpa);
+        self.value_origins.deinit(gpa);
         self.by_body.deinit(gpa);
         self.pattern_parts.deinit(gpa);
         gpa.free(self.dominators);
@@ -536,6 +566,18 @@ pub const ValueFlow = struct {
         return self.writable_bindings[body.writebacks.start..body.writebacks.end];
     }
 
+    pub fn placeOriginsOf(self: *const ValueFlow, operation: OperationId) ?AliasRoutes.SetId {
+        return self.place_origins.get(operation);
+    }
+
+    pub fn valueOriginsOf(self: *const ValueFlow, event: EventId) ?AliasRoutes.SetId {
+        return self.value_origins.get(.{ .event = event });
+    }
+
+    pub fn operationValueOriginsOf(self: *const ValueFlow, operation: OperationId) ?AliasRoutes.SetId {
+        return self.value_origins.get(.{ .operation = operation });
+    }
+
     fn placed(schedule: ExprId, exit: ExprId) ?Placement {
         std.debug.assert((schedule == .none) == (exit == .none));
         return if (schedule == .none) null else .{ .schedule = schedule, .exit = exit };
@@ -549,10 +591,10 @@ pub const ValueFlow = struct {
     /// O(blocks + ops + values + edges) time and scratch; retained storage has
     /// only the actual semantic events and the original control edges.
     pub fn init(retained: std.mem.Allocator, scratch: std.mem.Allocator, cfg: *const Cfg, cancelled: *const std.AutoHashMapUnmanaged(Placement, void)) !ValueFlow {
-        return initWithCallInputs(retained, scratch, cfg, cancelled, null);
+        return initWithAliasAnswers(retained, scratch, cfg, cancelled, .{});
     }
 
-    pub fn initWithCallInputs(retained: std.mem.Allocator, scratch: std.mem.Allocator, cfg: *const Cfg, cancelled: *const std.AutoHashMapUnmanaged(Placement, void), call_inputs: ?*const std.AutoHashMapUnmanaged(OpId, OpRange)) !ValueFlow {
+    pub fn initWithAliasAnswers(retained: std.mem.Allocator, scratch: std.mem.Allocator, cfg: *const Cfg, cancelled: *const std.AutoHashMapUnmanaged(Placement, void), answers: AliasAnswers) !ValueFlow {
         var result: ValueFlow = .empty;
         errdefer result.deinit(retained);
         const blocks = try retained.alloc(FlowBlock, cfg.blocks.len);
@@ -593,12 +635,12 @@ pub const ValueFlow = struct {
             for (original.ops.start..original.ops.end) |ordinal| {
                 const tag = cfg.ops.items(.tag)[ordinal];
                 switch (tag) {
-                    .value, .read, .consume, .init, .lent, .returned, .held, .committed => {},
+                    .value, .read, .copied, .consume, .init, .lent, .returned, .held, .committed => {},
                     else => continue,
                 }
                 const placement = placed(cfg.ops.items(.schedule)[ordinal], cfg.ops.items(.exit)[ordinal]);
                 if (!survives(placement, cancelled)) continue;
-                const expression = cfg.ops.items(.at)[ordinal];
+                const expression = if (tag == .copied) cfg.readExpression(.at(@intCast(ordinal))) else cfg.ops.items(.at)[ordinal];
                 const source = cfg.ops.items(.source)[ordinal];
                 // Normal value events are already recorded before filtering.
                 // Keep specialized capture/projection value ops that did not
@@ -609,14 +651,19 @@ pub const ValueFlow = struct {
                     var recorded_value = false;
                     while (at < recorded.len and recorded[at].after_ops == ordinal) : (at += 1) {
                         if (recorded[at].expression == expression and recorded[at].source == source) {
+                            if (answers.values) |origins| if (origins.get(.at(@intCast(ordinal)))) |set| {
+                                const event = EventId.at(std.math.cast(u32, @as(usize, block.values.start) + at) orelse return error.OutOfMemory);
+                                try result.value_origins.put(retained, .{ .event = event }, set);
+                            };
                             recorded_value = true;
                             break;
                         }
                     }
                     if (recorded_value) continue;
                 }
+                const retained_op = OperationId.at(std.math.cast(u32, result.operations.len) orelse return error.OutOfMemory);
                 try result.operations.append(retained, .{
-                    .tag = tag,
+                    .tag = if (tag == .copied) .read else tag,
                     .ordinal = @intCast(ordinal),
                     .expression = expression,
                     .source = source,
@@ -626,8 +673,10 @@ pub const ValueFlow = struct {
                     .pending_for = cfg.ops.items(.pending_for)[ordinal],
                     .replaces = cfg.ops.items(.replaces)[ordinal],
                     .exclusive = cfg.ops.items(.exclusive)[ordinal],
-                    .alias_inputs = if (call_inputs) |inputs| inputs.get(.at(@intCast(ordinal))) orelse .{ .start = 0, .end = 0 } else .{ .start = 0, .end = 0 },
+                    .alias_inputs = if (answers.calls) |inputs| inputs.get(.at(@intCast(ordinal))) orelse .{ .start = 0, .end = 0 } else .{ .start = 0, .end = 0 },
                 });
+                if (answers.places) |origins| if (origins.get(.at(@intCast(ordinal)))) |set| try result.place_origins.put(retained, retained_op, set);
+                if (tag == .value) if (answers.values) |origins| if (origins.get(.at(@intCast(ordinal)))) |set| try result.value_origins.put(retained, .{ .operation = retained_op }, set);
             }
             block.operations.end = @intCast(result.operations.len);
         }
@@ -740,6 +789,23 @@ pub const ValueFlow = struct {
                 op.alias_inputs.end += @intCast(cached.aliases.inputs.items.len);
             }
             try result.operations.append(gpa, op);
+        }
+        var old_places = cached.place_origins.iterator();
+        while (old_places.next()) |entry| try result.place_origins.put(gpa, entry.key_ptr.*, entry.value_ptr.*);
+        var new_places = fresh.place_origins.iterator();
+        while (new_places.next()) |entry| {
+            const id = OperationId.at(std.math.cast(u32, entry.key_ptr.index() + cached.operations.len) orelse return error.OutOfMemory);
+            try result.place_origins.put(gpa, id, AliasRoutes.setOffset(entry.value_ptr.*, cached.aliases.sets.items.len));
+        }
+        var old_values = cached.value_origins.iterator();
+        while (old_values.next()) |entry| try result.value_origins.put(gpa, entry.key_ptr.*, entry.value_ptr.*);
+        var new_values = fresh.value_origins.iterator();
+        while (new_values.next()) |entry| {
+            const site: ValueSite = switch (entry.key_ptr.*) {
+                .event => |event| .{ .event = .at(std.math.cast(u32, event.index() + cached.values.len) orelse return error.OutOfMemory) },
+                .operation => |operation| .{ .operation = .at(std.math.cast(u32, operation.index() + cached.operations.len) orelse return error.OutOfMemory) },
+            };
+            try result.value_origins.put(gpa, site, AliasRoutes.setOffset(entry.value_ptr.*, cached.aliases.sets.items.len));
         }
         const writable_bindings = try gpa.alloc(BindingId, cached.writable_bindings.len + fresh.writable_bindings.len);
         result.writable_bindings = writable_bindings;
@@ -1098,6 +1164,12 @@ pub const Cfg = struct {
         return self.ops.items(.at)[id.index()];
     }
 
+    /// A copy reads its source before its own value exists. Both dependency
+    /// liveness and the retained semantic read use this same execution fact.
+    pub fn readExpression(self: *const Cfg, id: OpId) ExprId {
+        return if (self.opTag(id) == .copied) self.ops.items(.source)[id.index()] else self.opAt(id);
+    }
+
     pub fn opReading(self: *const Cfg, id: OpId) bool {
         return self.ops.items(.reading)[id.index()];
     }
@@ -1375,6 +1447,77 @@ test "a place is whole only when nothing has been selected from it" {
     // Same root, different places: a move takes the whole binding, so the two
     // must not compare equal.
     try testing.expectEqual(whole.root, part.root);
+}
+
+fn originImportFixture(gpa: std.mem.Allocator, owner: BindingId, temporary: ExprId) !ValueFlow {
+    var result: ValueFlow = .empty;
+    errdefer result.deinit(gpa);
+    result.blocks = try gpa.dupe(ValueFlow.FlowBlock, &.{.{ .operations = .{ .start = 0, .end = 3 }, .values = .{ .start = 0, .end = 1 }, .edges = .{ .start = 0, .end = 0 } }});
+    result.dominators = try gpa.dupe(BlockId, &.{.entry});
+    result.values = try gpa.dupe(ValueEvent, &.{.{ .block = .entry, .after_ops = 1, .expression = temporary, .source = .none, .placement = null }});
+    for (0..3) |ordinal| try result.operations.append(gpa, .{
+        .tag = if (ordinal == 1) .value else .read,
+        .ordinal = @intCast(ordinal),
+        .expression = temporary,
+        .source = .none,
+        .place = .{ .root = owner },
+        .projection = .whole,
+        .placement = null,
+        .pending_for = .none,
+        .replaces = false,
+        .exclusive = false,
+    });
+    const set = try result.aliases.addSet(gpa, &.{.{
+        .carrier = .root,
+        .origin = .{ .root = owner, .path = .root, .external = false, .temporary = temporary, .lent = .none },
+        .invalid = .none,
+        .ambient = false,
+        .symbolic = false,
+        .exclusions = .empty,
+    }});
+    try result.place_origins.put(gpa, .at(0), set);
+    try result.place_origins.put(gpa, .at(2), .empty);
+    try result.value_origins.put(gpa, .{ .event = .at(0) }, set);
+    try result.value_origins.put(gpa, .{ .operation = .at(1) }, set);
+    return result;
+}
+
+fn exerciseOriginImport(gpa: std.mem.Allocator) !void {
+    var cached = try originImportFixture(testing.allocator, .at(7), .at(1));
+    defer cached.deinit(testing.allocator);
+    var fresh = try originImportFixture(testing.allocator, .at(8), .at(2));
+    defer fresh.deinit(testing.allocator);
+    const expressions = [_]ExprId{ .none, .at(11) };
+    const relocation: @import("../syntax/relocation.zig").Relocation = .{ .source = .{}, .destination = .{} };
+    var result = try ValueFlow.imported(gpa, &cached, &expressions, relocation, &fresh);
+    defer result.deinit(gpa);
+    const first = result.placeOriginsOf(.at(0)).?;
+    const second = result.placeOriginsOf(.at(3)).?;
+    try testing.expect(first != second);
+    try testing.expectEqual(@as(usize, 1), result.aliases.factsOf(first).len);
+    try testing.expectEqual(@as(usize, 1), result.aliases.factsOf(second).len);
+    try testing.expectEqual(BindingId.at(7), result.aliases.factsOf(first)[0].origin.root);
+    try testing.expectEqual(BindingId.at(8), result.aliases.factsOf(second)[0].origin.root);
+    try testing.expectEqual(ExprId.at(11), result.aliases.factsOf(first)[0].origin.temporary);
+    try testing.expectEqual(ExprId.at(2), result.aliases.factsOf(second)[0].origin.temporary);
+    try testing.expectEqual(first, result.valueOriginsOf(.at(0)).?);
+    try testing.expectEqual(second, result.valueOriginsOf(.at(1)).?);
+    try testing.expectEqual(first, result.operationValueOriginsOf(.at(1)).?);
+    try testing.expectEqual(second, result.operationValueOriginsOf(.at(4)).?);
+    try testing.expectEqual(@as(?AliasRoutes.SetId, .empty), result.placeOriginsOf(.at(2)));
+    try testing.expectEqual(@as(?AliasRoutes.SetId, .empty), result.placeOriginsOf(.at(5)));
+    try testing.expect(result.placeOriginsOf(.at(1)) == null);
+    try testing.expect(result.valueOriginsOf(.at(2)) == null);
+    try testing.expectEqual(@as(u32, 3), result.blocks[1].operations.start);
+    try testing.expectEqual(@as(u32, 1), result.blocks[1].values.start);
+}
+
+test "checked origin imports relocate row namespaces and preserve absent versus empty" {
+    try exerciseOriginImport(testing.allocator);
+}
+
+test "checked origin import allocation failures preserve input owners" {
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseOriginImport, .{});
 }
 
 test "block exit state is stored outside the row" {

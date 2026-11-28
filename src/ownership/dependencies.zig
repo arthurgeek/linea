@@ -876,9 +876,13 @@ const Store = struct {
 pub const AliasProjection = struct {
     routes: cfg_mod.AliasRoutes = .{},
     inputs: std.AutoHashMapUnmanaged(OpId, cfg_mod.OpRange) = .empty,
+    places: std.AutoHashMapUnmanaged(OpId, cfg_mod.AliasRoutes.SetId) = .empty,
+    values: std.AutoHashMapUnmanaged(OpId, cfg_mod.AliasRoutes.SetId) = .empty,
     pub fn deinit(self: *AliasProjection, scratch: Allocator, retained: Allocator) void {
         self.routes.deinit(retained);
         self.inputs.deinit(scratch);
+        self.places.deinit(scratch);
+        self.values.deinit(scratch);
     }
 };
 const AliasTarget = struct { retained: Allocator, projection: *AliasProjection };
@@ -2261,6 +2265,25 @@ const Analysis = struct {
         for (inputs.items) |input| target.projection.routes.inputs.appendAssumeCapacity(try self.alias_exporter.exportAliasSet(self.gpa, &self.store, target, input));
         const end = std.math.cast(u32, target.projection.routes.inputs.items.len) orelse return error.OutOfMemory;
         try target.projection.inputs.put(self.gpa, op, .{ .start = start, .end = end });
+    }
+
+    fn recordOriginAnswer(self: *Analysis, answers: *std.AutoHashMapUnmanaged(OpId, cfg_mod.AliasRoutes.SetId), op: OpId, set: SetId) !void {
+        const target = self.alias_target.?;
+        if (answers.contains(op)) return;
+        const exported = try self.alias_exporter.exportAliasSet(self.gpa, &self.store, target, set);
+        try answers.put(self.gpa, op, exported);
+    }
+
+    fn recordPlaceOrigin(self: *Analysis, state: *const State, expression: ExprId, op: OpId) !void {
+        const target = self.alias_target orelse return;
+        const answer = try self.actualPlace(state, expression);
+        try self.recordOriginAnswer(&target.projection.places, op, answer);
+    }
+
+    fn recordValueOrigin(self: *Analysis, state: *const State, expression: ExprId, op: OpId) !void {
+        const target = self.alias_target orelse return;
+        const answer = try self.value(state, expression);
+        try self.recordOriginAnswer(&target.projection.values, op, answer);
     }
 
     fn applyCall(self: *Analysis, state: *State, id: ExprId, report: bool, op: OpId) !void {
@@ -3792,10 +3815,14 @@ const Analysis = struct {
             const place = self.cfg.opPlace(op);
             const source = self.cfg.ops.items(.source)[op.index()];
             switch (self.cfg.opTag(op)) {
-                .value => try self.evaluate(state, op),
+                .value => {
+                    try self.evaluate(state, op);
+                    if (report and self.cfg.ops.items(.projection)[op.index()] == .whole) try self.recordValueOrigin(state, at, op);
+                },
                 .returned => try self.returned(state, op, report),
                 .read, .copied => {
-                    const read_at = self.readPlace(op);
+                    const read_at = self.cfg.readExpression(op);
+                    if (report) try self.recordPlaceOrigin(state, read_at, op);
                     try self.use(state, read_at, report);
                     // Reading a place lent `inout` ends the lend; a value
                     // still holding it is stale from here.
@@ -3807,6 +3834,7 @@ const Analysis = struct {
                     }
                 },
                 .consume => {
+                    if (report) try self.recordPlaceOrigin(state, at, op);
                     try self.use(state, at, report);
                     const selected = try self.selectedPath(at);
                     if (place.root != .none) try self.invalidate(state, .{ .root = place.root, .path = selected.path }, null, at);
@@ -3834,6 +3862,7 @@ const Analysis = struct {
                         continue;
                     }
                     const assignment = self.cfg.ops.items(.replaces)[op.index()];
+                    if (report and assignment) try self.recordPlaceOrigin(state, at, op);
                     const path = if (assignment) (try self.selectedPath(at)).path else PathId.root;
                     var incoming = try self.value(state, if (source != .none) source else if (assignment) .none else at);
                     const projection = self.cfg.ops.items(.projection)[op.index()];
@@ -3899,16 +3928,6 @@ const Analysis = struct {
             }
             for (cells) |cell| try self.put(state, cell, .empty);
         }
-    }
-
-    /// The place an access reads. A copy is recorded at the `copy` expression,
-    /// whose own value is defined only after the read, so what it reads is the
-    /// place the operation records as its source; taking the expression
-    /// instead would read the copy's result before it exists, and inside a
-    /// loop that is the result of the pass before.
-    fn readPlace(self: *const Analysis, op: OpId) ExprId {
-        if (self.cfg.opTag(op) == .copied) return self.cfg.ops.items(.source)[op.index()];
-        return self.cfg.opAt(op);
     }
 
     fn addUses(self: *Analysis, uses: *std.ArrayList(Cell), expr: ExprId) Allocator.Error!void {
@@ -4016,7 +4035,7 @@ const Analysis = struct {
                     }
                 }
             },
-            .read, .consume, .copied => try self.addPlaceUses(cells, self.readPlace(op)),
+            .read, .consume, .copied => try self.addPlaceUses(cells, self.cfg.readExpression(op)),
             .returned => {
                 try self.addUses(cells, source);
                 for (self.function.inouts) |parameter| {
