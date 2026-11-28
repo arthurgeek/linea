@@ -9060,3 +9060,95 @@ test "simd written binding requests survive plain overwrite while inherited requ
     }
     for (found) |seen| try testing.expect(seen);
 }
+
+test "simd executed defer placements select their own reaching request contexts" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\import std.bench
+        \\fn observe(values: [Float32; 4]) -> [Float32; 4] { values + values }
+        \\fn exits(flag: Bool, plain: [Float32; 4], requested: @simd [Float32; 4]) -> UInt8 {
+        \\    var current: [Float32; 4] = copy(plain)
+        \\    defer { let _observed = observe(current) }
+        \\    if flag { return 0 }
+        \\    current = copy(requested)
+        \\    0
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+        \\    exits(bench.black_box(true), plain, plain) + exits(bench.black_box(false), plain, plain)
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    const table = instances.table();
+    var observer_bodies: usize = 0;
+    for (table.instances) |instance| {
+        if (instance.key.body == .declaration and std.mem.eql(u8, ast.tokenText(ast.declName(instance.key.body.declaration)), "observe")) observer_bodies += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), observer_bodies);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    var scalar_calls: usize = 0;
+    var vector_calls: usize = 0;
+    for (module.functions) |function| for (function.call_sites) |site| {
+        const instruction = function.insts.items(.data)[site.call.index()];
+        const callee = instruction.call.func;
+        const origin = module.origins[callee.index()];
+        if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
+        var vector = false;
+        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
+            vector = true;
+        };
+        if (vector) vector_calls += 1 else scalar_calls += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), scalar_calls);
+    try testing.expectEqual(@as(usize, 1), vector_calls);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}
+
+test "simd generated constructors do not replay enclosing execution templates" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\enum Wrapped[T] { Value(T) }
+        \\fn main() -> UInt8 {
+        \\    let make: fn(sink payload: UInt8) -> Wrapped[UInt8] = Wrapped.Value
+        \\    let wrapped = make(11)
+        \\    match wrapped { Value(code) => if code == 11 { 0 } else { 1 } }
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const table = instances.table();
+    var constructors: usize = 0;
+    for (table.instances, 0..) |instance, ordinal| {
+        if (instance.key.body != .constructor) continue;
+        constructors += 1;
+        const facts = table.factsFor(.at(@intCast(ordinal))).?;
+        // The enclosing declaration supplies generic scope, never executable
+        // source for this generated body. Replaying it per constructor would
+        // multiply template work by the number of addresses in that body.
+        try testing.expectEqual(@as(u32, 0), facts.expressions.count());
+        try testing.expectEqual(@as(u32, 0), facts.placed_expressions.count());
+    }
+    try testing.expect(constructors != 0);
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+}

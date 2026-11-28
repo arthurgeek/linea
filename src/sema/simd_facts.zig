@@ -294,10 +294,17 @@ pub const ParameterComponent = struct { parameter: u32, component: ComponentId }
 /// graph owns nodes; these maps contain typed references and are sized by the
 /// instance's evaluated expressions, projections and calls. Building/pending
 /// is distinct from a proven ordinary result.
+pub const Site = struct {
+    expression: ExprId,
+    placement: @import("../ownership/cfg.zig").Placement,
+};
+
 pub const Facts = struct {
     state: State = .building,
     expressions: std.AutoHashMapUnmanaged(ExprId, FactId) = .empty,
     calls: std.AutoHashMapUnmanaged(ExprId, InstanceId) = .empty,
+    placed_expressions: std.AutoHashMapUnmanaged(Site, FactId) = .empty,
+    placed_calls: std.AutoHashMapUnmanaged(Site, InstanceId) = .empty,
     parameters: std.ArrayList(FactId) = .empty,
     results: std.ArrayList(FactId) = .empty,
     /// Includes the joined exit definition of known inout/captured places.
@@ -307,6 +314,8 @@ pub const Facts = struct {
     pub fn deinit(self: *Facts, gpa: std.mem.Allocator) void {
         self.expressions.deinit(gpa);
         self.calls.deinit(gpa);
+        self.placed_expressions.deinit(gpa);
+        self.placed_calls.deinit(gpa);
         self.parameters.deinit(gpa);
         self.results.deinit(gpa);
         self.writebacks.deinit(gpa);
@@ -505,4 +514,124 @@ fn exerciseSupportAllocationFailure(gpa: std.mem.Allocator) !void {
 
 test "simd shared support DAG allocation failures preserve one owner" {
     try testing.checkAllAllocationFailures(testing.allocator, exerciseSupportAllocationFailure, .{});
+}
+/// Persistent local binding definitions for a single-predecessor region.
+/// Writes path-copy at most32 Patricia key branches; unchanged block states
+/// share their root. No block clones all function bindings or follows a source
+/// CFG chain once per name. Roots are producer-only and never cross passes.
+pub const Definitions = struct {
+    pub const Root = enum(u32) { empty = 0, _ };
+    const BindingId = @import("resolve.zig").BindingId;
+    const Fork = struct { bit: u5, zero: Root, one: Root };
+    const Node = union(enum) {
+        leaf: struct { binding: BindingId, definition: FactId },
+        fork: Fork,
+    };
+    const Stored = struct { value: Node, sample: BindingId };
+    gpa: std.mem.Allocator,
+    nodes: std.ArrayList(Stored) = .empty,
+    visits: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator) Definitions {
+        return .{ .gpa = gpa };
+    }
+    pub fn deinit(self: *Definitions) void {
+        self.nodes.deinit(self.gpa);
+    }
+    fn node(self: *const Definitions, root: Root) Node {
+        std.debug.assert(root != .empty);
+        return self.nodes.items[@intFromEnum(root) - 1].value;
+    }
+    fn add(self: *Definitions, value: Node) !Root {
+        const ordinal = std.math.cast(u32, self.nodes.items.len + 1) orelse return error.OutOfMemory;
+        const representative = switch (value) {
+            .leaf => |leaf| leaf.binding,
+            .fork => |fork| self.nodes.items[@intFromEnum(fork.zero) - 1].sample,
+        };
+        try self.nodes.append(self.gpa, .{ .value = value, .sample = representative });
+        return @enumFromInt(ordinal);
+    }
+    pub fn get(self: *Definitions, root: Root, binding: BindingId) ?FactId {
+        var at = root;
+        while (at != .empty) {
+            self.visits += 1;
+            switch (self.node(at)) {
+                .leaf => |leaf| return if (leaf.binding == binding) leaf.definition else null,
+                .fork => |fork| at = if (@intFromEnum(binding) & (@as(u32, 1) << fork.bit) == 0) fork.zero else fork.one,
+            }
+        }
+        return null;
+    }
+    pub fn put(self: *Definitions, root: Root, binding: BindingId, definition: FactId) std.mem.Allocator.Error!Root {
+        if (root == .empty) return self.add(.{ .leaf = .{ .binding = binding, .definition = definition } });
+        self.visits += 1;
+        const original = self.node(root);
+        if (original == .leaf and original.leaf.binding == binding) {
+            if (original.leaf.definition == definition) return root;
+            return self.add(.{ .leaf = .{ .binding = binding, .definition = definition } });
+        }
+        const differing = @intFromEnum(self.nodes.items[@intFromEnum(root) - 1].sample) ^ @intFromEnum(binding);
+        const split: i8 = if (differing == 0) -1 else @intCast(31 - @clz(differing));
+        if (original == .leaf or split > original.fork.bit) {
+            const bit: u5 = @intCast(split);
+            const added = try self.add(.{ .leaf = .{ .binding = binding, .definition = definition } });
+            const zero = @intFromEnum(binding) & (@as(u32, 1) << bit) == 0;
+            return self.add(.{ .fork = .{ .bit = bit, .zero = if (zero) added else root, .one = if (zero) root else added } });
+        }
+        var fork = original.fork;
+        if (@intFromEnum(binding) & (@as(u32, 1) << fork.bit) == 0)
+            fork.zero = try self.put(fork.zero, binding, definition)
+        else
+            fork.one = try self.put(fork.one, binding, definition);
+        if (std.meta.eql(fork, original.fork)) return root;
+        return self.add(.{ .fork = fork });
+    }
+};
+
+test "simd reaching definitions share unchanged roots and bound chain work" {
+    var definitions = Definitions.init(testing.allocator);
+    defer definitions.deinit();
+    var root: Definitions.Root = .empty;
+    var earlier: Definitions.Root = .empty;
+    const count = 512;
+    for (0..count) |ordinal| {
+        const binding: Definitions.BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
+        root = try definitions.put(root, binding, @enumFromInt(@as(u32, @intCast(ordinal))));
+        if (ordinal == count / 2 - 1) earlier = root;
+    }
+    for (0..count) |ordinal| {
+        const binding: Definitions.BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
+        try testing.expectEqual(@as(?FactId, @enumFromInt(@as(u32, @intCast(ordinal)))), definitions.get(root, binding));
+        if (ordinal < count / 2)
+            try testing.expectEqual(definitions.get(root, binding), definitions.get(earlier, binding))
+        else
+            try testing.expectEqual(@as(?FactId, null), definitions.get(earlier, binding));
+    }
+    const target: Definitions.BindingId = @enumFromInt(7919);
+    const changed = try definitions.put(root, target, @enumFromInt(9999));
+    try testing.expectEqual(@as(?FactId, @enumFromInt(1)), definitions.get(root, target));
+    try testing.expectEqual(@as(?FactId, @enumFromInt(9999)), definitions.get(changed, target));
+    try testing.expectEqual(root, try definitions.put(root, target, @enumFromInt(1)));
+    // Snapshots for unmodified blocks are one root, with no per-binding work.
+    const before = definitions.visits;
+    for (0..count) |_| {
+        const inherited = changed;
+        try testing.expectEqual(@as(?FactId, @enumFromInt(9999)), definitions.get(inherited, target));
+    }
+    try testing.expect(definitions.visits - before <= count * 33);
+    try testing.expect(definitions.nodes.items.len <= (count + 1) * 33);
+}
+
+fn definitionAllocationFailure(gpa: std.mem.Allocator) !void {
+    var definitions = Definitions.init(gpa);
+    defer definitions.deinit();
+    const first = try definitions.put(.empty, @enumFromInt(1), @enumFromInt(10));
+    const second = try definitions.put(first, @enumFromInt(0x80000001), @enumFromInt(11));
+    const replaced = try definitions.put(second, @enumFromInt(1), @enumFromInt(12));
+    try testing.expectEqual(@as(?FactId, @enumFromInt(10)), definitions.get(first, @enumFromInt(1)));
+    try testing.expectEqual(@as(?FactId, @enumFromInt(12)), definitions.get(replaced, @enumFromInt(1)));
+}
+
+test "simd reaching definition allocation failures preserve prior snapshots" {
+    try testing.checkAllAllocationFailures(testing.allocator, definitionAllocationFailure, .{});
 }

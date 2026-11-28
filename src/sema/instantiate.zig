@@ -843,10 +843,30 @@ pub const InstanceTable = struct {
     }
 
     pub fn modeFor(self: *const InstanceTable, instance: InstanceId, expression: ExprId) bool {
+        return self.modeAt(instance, expression, null);
+    }
+
+    pub fn modeAt(self: *const InstanceTable, instance: InstanceId, expression: ExprId, placement: ?@import("../ownership/cfg.zig").Placement) bool {
         const facts = self.factsFor(instance) orelse
             @panic("compiler defect: representation instance was not discovered");
-        return facts.expressionMode(self.representation_graph orelse
-            @panic("compiler defect: representation graph was not retained"), expression);
+        const graph = self.representation_graph orelse
+            @panic("compiler defect: representation graph was not retained");
+        if (placement) |site| {
+            const fact = facts.placed_expressions.get(.{ .expression = expression, .placement = site }) orelse
+                @panic("compiler defect: placed SIMD expression fact was not discovered");
+            std.debug.assert(facts.state == .sealed);
+            return graph.qualified(fact);
+        }
+        return facts.expressionMode(graph, expression);
+    }
+
+    pub fn callAt(self: *const InstanceTable, instance: InstanceId, expression: ExprId, placement: ?@import("../ownership/cfg.zig").Placement) ?InstanceId {
+        const facts = self.factsFor(instance) orelse return null;
+        std.debug.assert(facts.state == .sealed);
+        return if (placement) |site|
+            facts.placed_calls.get(.{ .expression = expression, .placement = site })
+        else
+            facts.calls.get(expression);
     }
 
     /// Reads the concrete choice retained by checking or discovery. An absent row is a
@@ -2479,6 +2499,7 @@ const RequestFlow = struct {
     const Call = struct {
         caller: InstanceId,
         expression: ExprId,
+        placement: ?@import("../ownership/cfg.zig").Placement = null,
         logical: InstanceId,
         arguments: []FactId,
         result: ?FactId,
@@ -2521,6 +2542,11 @@ const RequestFlow = struct {
             const facts = builder.representation_facts.get(owner).?;
             var calls = facts.calls.valueIterator();
             while (calls.next()) |callee| if (remap[callee.index()] == .none) {
+                remap[callee.index()] = callee.*;
+                reached.appendAssumeCapacity(callee.*);
+            };
+            var placed_calls = facts.placed_calls.valueIterator();
+            while (placed_calls.next()) |callee| if (remap[callee.index()] == .none) {
                 remap[callee.index()] = callee.*;
                 reached.appendAssumeCapacity(callee.*);
             };
@@ -2581,6 +2607,14 @@ const RequestFlow = struct {
         var facts = published_facts.valueIterator();
         while (facts.next()) |row| {
             var calls = row.*.calls.valueIterator();
+            while (calls.next()) |callee| {
+                callee.* = remap[callee.index()];
+                std.debug.assert(callee.* != .none);
+            }
+        }
+        facts = published_facts.valueIterator();
+        while (facts.next()) |row| {
+            var calls = row.*.placed_calls.valueIterator();
             while (calls.next()) |callee| {
                 callee.* = remap[callee.index()];
                 std.debug.assert(callee.* != .none);
@@ -3004,11 +3038,14 @@ const RequestSummaries = struct {
             defer ids.deinit(self.gpa);
             var expressions = template.expressions.iterator();
             while (expressions.next()) |entry| try facts.expressions.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
+            var placed = template.placed_expressions.iterator();
+            while (placed.next()) |entry| try facts.placed_expressions.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
             for (template.parameters.items) |fact| try facts.parameters.append(self.gpa, try self.concreteFact(&substitution, &graph, &ids, fact));
             for (template.results.items) |fact| try facts.results.append(self.gpa, try self.concreteFact(&substitution, &graph, &ids, fact));
             var writes = template.writebacks.iterator();
             while (writes.next()) |entry| try facts.writebacks.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
             facts.calls = try template.calls.clone(self.gpa);
+            facts.placed_calls = try template.placed_calls.clone(self.gpa);
             // Call expressions are indexed per logical body below; no body
             // rewalk or scan of the program participates in this loop.
             for (self.body_calls[logical.index()].items) |call_index| {
@@ -3037,10 +3074,18 @@ const RequestSummaries = struct {
                     builder.request_contexts_created += 1;
                     try flow.logical_origins.put(self.gpa, target.id, call.logical);
                 }
-                try facts.calls.put(self.gpa, call.expression, target.id);
+                if (call.placement) |site|
+                    try facts.placed_calls.put(self.gpa, .{ .expression = call.expression, .placement = site }, target.id)
+                else
+                    try facts.calls.put(self.gpa, call.expression, target.id);
             }
             var calls = facts.calls.valueIterator();
             while (calls.next()) |callee| {
+                const slot = try reached.getOrPut(self.gpa, callee.*);
+                if (!slot.found_existing) try pending.append(self.gpa, callee.*);
+            }
+            var placed_calls = facts.placed_calls.valueIterator();
+            while (placed_calls.next()) |callee| {
                 const slot = try reached.getOrPut(self.gpa, callee.*);
                 if (!slot.found_existing) try pending.append(self.gpa, callee.*);
             }
@@ -3113,6 +3158,10 @@ const RequestBody = struct {
     changes: std.ArrayList(Change) = .empty,
     loops: std.ArrayList(*Loop) = .empty,
     stamp: usize = 0,
+    execution: ?*RequestExecution = null,
+    placement: ?@import("../ownership/cfg.zig").Placement = null,
+    unplaced_calls: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    placed_calls: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
 
     fn build(flow: *RequestFlow, owner: InstanceId) !void {
         const key = flow.out.builder.instances.items[owner.index()].key;
@@ -3127,6 +3176,8 @@ const RequestBody = struct {
         defer body.binding_requests.deinit(flow.gpa);
         defer body.changes.deinit(flow.gpa);
         defer body.loops.deinit(flow.gpa);
+        defer body.unplaced_calls.deinit(flow.gpa);
+        defer body.placed_calls.deinit(flow.gpa);
         const written = if (key.body == .closure)
             ast.lambda(flow.typing.closureOf(key.body.closure).expr).params
         else
@@ -3164,7 +3215,10 @@ const RequestBody = struct {
             .{ .closure = flow.typing.closureOf(key.body.closure).expr }
         else
             .{ .declaration = source.decl };
-        const used_execution = if (flow.disposals.value_flow.bodyFor(execution_key)) |execution| try body.fromFlow(execution) else false;
+        // Generated constructors borrow their enclosing declaration only for
+        // generic scope. They have no authored execution stream of their own.
+        const execution_body = if (source.body == .none) null else flow.disposals.value_flow.bodyFor(execution_key);
+        const used_execution = if (execution_body) |execution| try body.fromFlow(execution) else false;
         if (!used_execution) {
             if (source.body != .none) {
                 const tail = try body.expr(source.body);
@@ -3173,32 +3227,69 @@ const RequestBody = struct {
             if (source.body != .none and try body.through(flow.typing.exprType(source.body)) != .never)
                 try body.publishWritebacks();
         }
+        // The same written call can run only as scheduled executions. Keep
+        // those exact rows rather than an invented ordinary/null-site call.
+        // Other logical expansion/default call provenance is left intact.
+        var placed_calls = body.placed_calls.keyIterator();
+        while (placed_calls.next()) |expression| {
+            if (!body.unplaced_calls.contains(expression.*)) _ = facts.calls.remove(expression.*);
+        }
     }
 
-    /// Consume the canonical execution stream for straight-line bodies. Control
-    /// bodies remain on the existing equation builder until the SSA migration
-    /// finishes; this is a producing-pass migration, not a source restriction.
-    fn fromFlow(self: *RequestBody, body: @import("../ownership/cfg.zig").ValueFlow.Body) !bool {
+    /// Control order, joins, loop edges and disposal placement come from the
+    /// ownership producer. Specialized alias/capture operations are connected
+    /// in the following migration slice; no new source restriction is added.
+    fn fromFlow(self: *RequestBody, source: @import("../ownership/cfg.zig").ValueFlow.Body) !bool {
         const execution = &self.flow.disposals.value_flow;
-        if (body.blocks.end - body.blocks.start != 1) return false;
-        const execution_block = execution.blocks[body.blocks.start];
         const operations = execution.operations.slice();
-        for (execution_block.operations.start..execution_block.operations.end) |ordinal| {
-            const tag = operations.items(.tag)[ordinal];
-            if (tag == .lent or tag == .value) return false;
+        for (source.blocks.start..source.blocks.end) |block_ordinal| {
+            const range = execution.blocks[block_ordinal].operations;
+            for (range.start..range.end) |ordinal| {
+                const tag = operations.items(.tag)[ordinal];
+                if (tag == .lent or tag == .value) return false;
+            }
         }
-        var completed = false;
+        var consumer = try RequestExecution.init(self, source);
+        defer consumer.deinit();
+        self.execution = &consumer;
+        defer {
+            self.execution = null;
+            self.placement = null;
+        }
+        try consumer.run();
+        return true;
+    }
+
+    fn expressionFact(self: *RequestBody, id: ExprId) ?FactId {
+        return if (self.placement) |site|
+            self.facts.placed_expressions.get(.{ .expression = id, .placement = site })
+        else
+            self.facts.expressions.get(id);
+    }
+
+    fn noteExpression(self: *RequestBody, id: ExprId, fact: FactId) !void {
+        if (self.placement) |site|
+            try self.facts.placed_expressions.put(self.flow.gpa, .{ .expression = id, .placement = site }, fact)
+        else
+            try self.facts.expressions.put(self.flow.gpa, id, fact);
+    }
+
+    fn executeBlock(self: *RequestBody, id: @import("../ownership/cfg.zig").BlockId) !void {
+        const execution = &self.flow.disposals.value_flow;
+        const execution_block = execution.blocks[id.index()];
+        const operations = execution.operations.slice();
         var op: usize = execution_block.operations.start;
         var value: usize = execution_block.values.start;
         while (op < execution_block.operations.end or value < execution_block.values.end) {
             if (value < execution_block.values.end and (op == execution_block.operations.end or execution.values[value].after_ops <= operations.items(.ordinal)[op])) {
                 const event = execution.values[value];
+                self.placement = event.placement;
                 value += 1;
                 if (event.source != .none or self.flow.program.ast.exprTag(event.expression) == .block) {
                     const ty = try self.through(self.flow.typing.exprType(event.expression));
-                    const destination = self.facts.expressions.get(event.expression) orelse fresh: {
+                    const destination = self.expressionFact(event.expression) orelse fresh: {
                         const fact = try self.flow.createValue(ty, false);
-                        try self.facts.expressions.put(self.flow.gpa, event.expression, fact);
+                        try self.noteExpression(event.expression, fact);
                         break :fresh fact;
                     };
                     if (event.source != .none) try self.join(try self.expr(event.source), destination);
@@ -3207,6 +3298,7 @@ const RequestBody = struct {
             }
             const ordinal = op;
             op += 1;
+            self.placement = operations.items(.placement)[ordinal];
             switch (operations.items(.tag)[ordinal]) {
                 .read, .consume => _ = try self.expr(operations.items(.expression)[ordinal]),
                 .init => {
@@ -3217,28 +3309,25 @@ const RequestBody = struct {
                     if (operations.items(.replaces)[ordinal]) {
                         if (source != .none) try self.writePlace(operations.items(.expression)[ordinal], try self.expr(source));
                     } else {
-                        const statement = self.flow.resolution.stmtOf(binding);
-                        const request = statement != .none and writtenSimdRequest(&self.flow.program.ast, self.flow.resolution, self.flow.program.ast.stmtData(statement).annotation);
-                        try self.binding_requests.put(self.flow.gpa, binding, request);
+                        const request = self.binding_requests.get(binding) orelse false;
                         const fact = try self.flow.createValue(try self.through(self.flow.typing.bindingType(binding)), request);
                         if (source != .none) try self.join(try self.expr(source), fact);
                         try self.define(binding, fact);
                     }
                 },
                 .returned => {
-                    completed = true;
                     const source = operations.items(.source)[ordinal];
                     if (source != .none) try self.join(try self.expr(source), self.facts.results.items[0]);
+                    try self.publishWritebacks();
                 },
                 .held, .committed => {},
                 else => unreachable,
             }
         }
-        if (completed) try self.publishWritebacks();
-        return true;
     }
 
     fn define(self: *RequestBody, binding: BindingId, fact: FactId) !void {
+        if (self.execution) |execution| return execution.define(binding, fact);
         try self.changes.append(self.flow.gpa, .{ .binding = binding, .previous = self.bindings.get(binding) });
         self.stamp += 1;
         try self.bindings.put(self.flow.gpa, binding, .{ .fact = fact, .stamp = self.stamp });
@@ -3278,6 +3367,8 @@ const RequestBody = struct {
     }
 
     fn read(self: *RequestBody, binding: BindingId, use: FactId) !void {
+        if (binding == .none) return;
+        if (self.execution) |execution| return self.join(try execution.read(binding), use);
         const definition = self.bindings.get(binding) orelse return;
         try self.join(definition.fact, use);
         if (self.loops.items.len != 0)
@@ -3288,7 +3379,9 @@ const RequestBody = struct {
         var exits = self.facts.writebacks.iterator();
         while (exits.next()) |exit| {
             const binding = self.source.params[exit.key_ptr.parameter];
-            if (self.bindings.get(binding)) |definition| try self.join(definition.fact, exit.value_ptr.*);
+            if (self.execution) |execution| {
+                try self.join(try execution.read(binding), exit.value_ptr.*);
+            } else if (self.bindings.get(binding)) |definition| try self.join(definition.fact, exit.value_ptr.*);
         }
     }
 
@@ -3464,14 +3557,19 @@ const RequestBody = struct {
             .name_ref, .param_argument => break :root flow.resolution.targetOf(at),
             else => return,
         } else return;
-        const old = self.bindings.get(binding) orelse return;
-        const original = flow.values.by_fact.get(old.fact) orelse return;
         if (path.items.len == 0) {
-            const replacement = try flow.createValue(flow.values.typeOf(original), self.binding_requests.get(binding) orelse false);
+            const replacement = try flow.createValue(try self.through(flow.typing.bindingType(binding)), self.binding_requests.get(binding) orelse false);
             try self.join(source, replacement);
             try self.define(binding, replacement);
             return;
         }
+        const previous = if (self.execution) |execution|
+            try execution.read(binding)
+        else if (self.bindings.get(binding)) |old|
+            old.fact
+        else
+            return;
+        const original = flow.values.by_fact.get(previous) orelse return;
         var parents: std.ArrayList(RequestValues.ValueId) = .empty;
         defer parents.deinit(flow.gpa);
         var current = original;
@@ -3500,10 +3598,10 @@ const RequestBody = struct {
         const flow = self.flow;
         const ast = &flow.program.ast;
         if (id == .none) return flow.graph().add(false);
-        if (self.facts.expressions.get(id)) |known| return known;
+        if (self.expressionFact(id)) |known| return known;
         const ty = try self.through(flow.typing.exprType(id));
         const result = try flow.createValue(ty, false);
-        try self.facts.expressions.put(flow.gpa, id, result);
+        try self.noteExpression(id, result);
         // Checking already classified a function address, including its
         // generic application syntax. Preserve runtime capture-source visits,
         // but never reinterpret written type arguments as array indices.
@@ -3511,6 +3609,12 @@ const RequestBody = struct {
             if (ast.exprTag(id) == .lambda) try self.captureSources(id);
             return result;
         }
+        // Executed control values are joined by ValueFlow events; their
+        // source structure must not run a second statement/CFG interpreter.
+        if (self.execution != null) switch (ast.exprTag(id)) {
+            .block, .conditional, .while_, .loop_, .return_, .break_, .continue_, .for_, .for_read, .for_inout, .match_, .match_read, .unwrap_else, .assign => return result,
+            else => {},
+        };
         const array = self.isArray(ty);
         switch (ast.exprTag(id)) {
             .name_ref, .param_argument => try self.read(flow.resolution.targetOf(id), result),
@@ -3730,9 +3834,14 @@ const RequestBody = struct {
             }
         }
         const logical = self.facts.calls.get(id) orelse return;
+        if (self.placement != null)
+            try self.placed_calls.put(flow.gpa, id, {})
+        else
+            try self.unplaced_calls.put(flow.gpa, id, {});
         const key = flow.out.builder.instances.items[logical.index()].key;
         const source = sourceBody(ast, flow.resolution, flow.typing, key) orelse return;
         if (source.body == .none) {
+            if (self.placement) |site| try self.facts.placed_calls.put(flow.gpa, .{ .expression = id, .placement = site }, logical);
             if (array and writtenSimdRequest(ast, flow.resolution, ast.declReturnRef(source.decl)))
                 try self.join(try flow.graph().add(true), result);
             return;
@@ -3741,9 +3850,204 @@ const RequestBody = struct {
             const args = try arguments.toOwnedSlice(flow.gpa);
             errdefer flow.gpa.free(args);
             const writebacks = try writes.toOwnedSlice(flow.gpa);
-            break :take .{ .caller = self.owner, .expression = id, .logical = logical, .arguments = args, .result = result, .writebacks = writebacks };
+            break :take .{ .caller = self.owner, .expression = id, .placement = self.placement, .logical = logical, .arguments = args, .result = result, .writebacks = writebacks };
         };
         try flow.noteCall(owned);
+    }
+};
+
+/// Consumes the ownership pass's execution order and control edges. The only
+/// new topology is sparse reaching-definition inputs at demanded CFG joins.
+/// Single-predecessor regions share persistent definition roots, so a long
+/// chain never copies or searches all live bindings at each block.
+const RequestExecution = struct {
+    const Cfg = @import("../ownership/cfg.zig");
+    const BlockId = Cfg.BlockId;
+    const Range = struct { start: usize, end: usize };
+    const Input = struct { block: BlockId, binding: BindingId };
+    const Work = struct { block: BlockId, region: BlockId, definitions: RepresentationFacts.Definitions.Root };
+    body: *RequestBody,
+    source: Cfg.ValueFlow.Body,
+    definitions: RepresentationFacts.Definitions,
+    predecessors: []Range = &.{},
+    incoming: []BlockId = &.{},
+    children: []Range = &.{},
+    descendants: []BlockId = &.{},
+    regions: []BlockId = &.{},
+    exits: []RepresentationFacts.Definitions.Root = &.{},
+    inputs: std.AutoHashMapUnmanaged(Input, RepresentationFacts.FactId) = .empty,
+    pending: std.ArrayList(Input) = .empty,
+    initial: RepresentationFacts.Definitions.Root = .empty,
+    current: RepresentationFacts.Definitions.Root = .empty,
+    region: BlockId = .none,
+    block_visits: usize = 0,
+    input_edges: usize = 0,
+
+    fn init(body: *RequestBody, source: Cfg.ValueFlow.Body) !RequestExecution {
+        var self: RequestExecution = .{ .body = body, .source = source, .definitions = .init(body.flow.gpa) };
+        errdefer self.deinit();
+        const gpa = body.flow.gpa;
+        const count = source.blocks.end - source.blocks.start;
+        self.predecessors = try gpa.alloc(Range, count);
+        @memset(self.predecessors, .{ .start = 0, .end = 0 });
+        self.children = try gpa.alloc(Range, count);
+        @memset(self.children, .{ .start = 0, .end = 0 });
+        self.regions = try gpa.alloc(BlockId, count);
+        @memset(self.regions, .none);
+        self.exits = try gpa.alloc(RepresentationFacts.Definitions.Root, count);
+        @memset(self.exits, .empty);
+        const flow = &body.flow.disposals.value_flow;
+        var total: usize = 0;
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            if (!self.reached(.at(ordinal))) continue;
+            const block = flow.blocks[ordinal];
+            for (flow.edges[block.edges.start..block.edges.end]) |target| {
+                if (!self.reached(target)) continue;
+                self.predecessors[self.local(target)].end += 1;
+                total += 1;
+            }
+        }
+        self.incoming = try gpa.alloc(BlockId, total);
+        var offset: usize = 0;
+        for (self.predecessors) |*range| {
+            const length = range.end;
+            range.* = .{ .start = offset, .end = offset };
+            offset += length;
+        }
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            if (!self.reached(.at(ordinal))) continue;
+            const block = flow.blocks[ordinal];
+            for (flow.edges[block.edges.start..block.edges.end]) |target| {
+                if (!self.reached(target)) continue;
+                const range = &self.predecessors[self.local(target)];
+                self.incoming[range.end] = .at(ordinal);
+                range.end += 1;
+            }
+        }
+        total = 0;
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            const id: BlockId = .at(ordinal);
+            if (!self.reached(id) or id == source.entry) continue;
+            const range = self.predecessors[self.local(id)];
+            if (range.end - range.start != 1) continue;
+            self.children[self.local(self.incoming[range.start])].end += 1;
+            total += 1;
+        }
+        self.descendants = try gpa.alloc(BlockId, total);
+        offset = 0;
+        for (self.children) |*range| {
+            const length = range.end;
+            range.* = .{ .start = offset, .end = offset };
+            offset += length;
+        }
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            const id: BlockId = .at(ordinal);
+            if (!self.reached(id) or id == source.entry) continue;
+            const predecessors = self.predecessors[self.local(id)];
+            if (predecessors.end - predecessors.start != 1) continue;
+            const range = &self.children[self.local(self.incoming[predecessors.start])];
+            self.descendants[range.end] = id;
+            range.end += 1;
+        }
+        const operations = flow.operations.slice();
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            const range = flow.blocks[ordinal].operations;
+            for (range.start..range.end) |operation| {
+                if (operations.items(.tag)[operation] != .init) continue;
+                const binding = operations.items(.place)[operation].root;
+                if (binding == .none or body.binding_requests.contains(binding)) continue;
+                const statement = body.flow.resolution.stmtOf(binding);
+                const request = statement != .none and writtenSimdRequest(&body.flow.program.ast, body.flow.resolution, body.flow.program.ast.stmtData(statement).annotation);
+                try body.binding_requests.put(gpa, binding, request);
+            }
+        }
+        var bindings = body.bindings.iterator();
+        while (bindings.next()) |entry|
+            self.initial = try self.definitions.put(self.initial, entry.key_ptr.*, entry.value_ptr.fact);
+        return self;
+    }
+
+    fn deinit(self: *RequestExecution) void {
+        const gpa = self.body.flow.gpa;
+        self.definitions.deinit();
+        gpa.free(self.predecessors);
+        gpa.free(self.incoming);
+        gpa.free(self.children);
+        gpa.free(self.descendants);
+        gpa.free(self.regions);
+        gpa.free(self.exits);
+        self.inputs.deinit(gpa);
+        self.pending.deinit(gpa);
+    }
+
+    fn local(self: *const RequestExecution, block: BlockId) usize {
+        std.debug.assert(block.index() >= self.source.blocks.start and block.index() < self.source.blocks.end);
+        return block.index() - self.source.blocks.start;
+    }
+
+    fn reached(self: *const RequestExecution, block: BlockId) bool {
+        return block != .none and self.body.flow.disposals.value_flow.dominators[block.index()] != .none;
+    }
+
+    fn input(self: *RequestExecution, region: BlockId, binding: BindingId) !RepresentationFacts.FactId {
+        if (region == self.source.entry) {
+            if (self.definitions.get(self.initial, binding)) |known| return known;
+        }
+        const key: Input = .{ .block = region, .binding = binding };
+        if (self.inputs.get(key)) |known| return known;
+        const fact = try self.body.flow.createValue(try self.body.through(self.body.flow.typing.bindingType(binding)), self.body.binding_requests.get(binding) orelse false);
+        try self.inputs.put(self.body.flow.gpa, key, fact);
+        try self.pending.append(self.body.flow.gpa, key);
+        return fact;
+    }
+
+    fn read(self: *RequestExecution, binding: BindingId) !RepresentationFacts.FactId {
+        return self.definitions.get(self.current, binding) orelse try self.input(self.region, binding);
+    }
+
+    fn define(self: *RequestExecution, binding: BindingId, fact: RepresentationFacts.FactId) !void {
+        self.current = try self.definitions.put(self.current, binding, fact);
+    }
+
+    fn run(self: *RequestExecution) !void {
+        const gpa = self.body.flow.gpa;
+        var work: std.ArrayList(Work) = .empty;
+        defer work.deinit(gpa);
+        for (self.source.blocks.start..self.source.blocks.end) |ordinal| {
+            const id: BlockId = .at(ordinal);
+            if (!self.reached(id)) continue;
+            const predecessors = self.predecessors[self.local(id)];
+            if (id != self.source.entry and predecessors.end - predecessors.start == 1) continue;
+            try work.append(gpa, .{ .block = id, .region = id, .definitions = .empty });
+        }
+        while (work.pop()) |item| {
+            self.block_visits += 1;
+            const at = self.local(item.block);
+            std.debug.assert(self.regions[at] == .none);
+            self.regions[at] = item.region;
+            self.region = item.region;
+            self.current = item.definitions;
+            try self.body.executeBlock(item.block);
+            self.exits[at] = self.current;
+            const children = self.children[at];
+            for (self.descendants[children.start..children.end]) |child|
+                try work.append(gpa, .{ .block = child, .region = item.region, .definitions = self.current });
+        }
+        // Each region's input is minted before its incoming dependencies are
+        // followed. Backedges therefore close finite equations without source
+        // reexecution, native recursion, or an arbitrary traversal-depth cap.
+        var cursor: usize = 0;
+        while (cursor < self.pending.items.len) : (cursor += 1) {
+            const key = self.pending.items[cursor];
+            const destination = self.inputs.get(key).?;
+            const predecessors = self.predecessors[self.local(key.block)];
+            for (self.incoming[predecessors.start..predecessors.end]) |predecessor| {
+                self.input_edges += 1;
+                const at = self.local(predecessor);
+                const source = self.definitions.get(self.exits[at], key.binding) orelse try self.input(self.regions[at], key.binding);
+                try self.body.join(source, destination);
+            }
+        }
     }
 };
 

@@ -1511,7 +1511,7 @@ const Lowerer = struct {
 
     fn representationMode(self: *const Lowerer, id: ExprId) bool {
         if (self.instance_id == .none or self.mono.instances.representation_graph == null) return false;
-        return self.mono.instances.modeFor(self.instance_id, id);
+        return self.mono.instances.modeAt(self.instance_id, id, self.placement);
     }
 
     /// Specialize one certified ordinary helper instance. Qualification is a
@@ -5512,10 +5512,7 @@ const Lowerer = struct {
         // Discovery records representation specialization against the same
         // source call for named, generated and closure bodies. All retain
         // their ordinary array ABI and use this one target selection.
-        const selected = if (self.instance_id == .none) null else selected: {
-            const facts = self.mono.instances.factsFor(self.instance_id) orelse break :selected null;
-            break :selected facts.calls.get(written);
-        };
+        const selected = if (self.instance_id == .none) null else self.mono.instances.callAt(self.instance_id, written, self.placement);
         const target = if (selected) |instance| FunctionId.at(instance.index()) else callee.resolve(self.mono);
         const call = try self.directCall(ty, span, target, args);
         if (ty != .never) try self.b.recordCallSite(written, call);
