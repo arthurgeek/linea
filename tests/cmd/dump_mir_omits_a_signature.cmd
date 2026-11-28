@@ -1,6 +1,6 @@
 Dump mir omits a signature.
 
-  $ linea dump-mir "$LINEA_ROOT"/tests/cmd/fixtures/a_signature_is_not_a_function.lin > out
+  $ linea dump-mir --scope=all --detail=full "$LINEA_ROOT"/tests/cmd/fixtures/a_signature_is_not_a_function.lin > out
   $ cat out
   function ;main
   local $0 Account value storage=bytes

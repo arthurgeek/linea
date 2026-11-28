@@ -3,7 +3,7 @@ under another symbol is called by that symbol, as the build calls it. C
 calls `twice_of` through an `__asm__` label naming `twice_impl`.
 
   $ linea dump-asm "$LINEA_ROOT"/tests/ffi/a_c_function_under_an_asm_label_is_called_by_it > label.s
-  $ grep -o 'twice_[a-z]*' label.s | sort -u
+  $ sed '/^[;#]/d' label.s | grep -o 'twice_[a-z]*' | sort -u
   twice_impl
 
 A declaration C's prototype refuses is refused before any assembly is

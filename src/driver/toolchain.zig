@@ -725,31 +725,27 @@ fn lowerToLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates) !?Failure
     });
 }
 
-/// Turns emitted MLIR into the assembly a build would ship, for a debugging
-/// aid: the same lowering a build runs, then `cc -S` at the same level,
-/// stopping before any link -- so no runtime is needed and what lands at
-/// `asm_path` is exactly what a build at that level compiles, with no
-/// stability promised about its text.
-pub fn assemble(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    mid: Intermediates,
-    asm_path: []const u8,
-    opt: []const u8,
-) !?Failure {
-    if (try lowerToLlvm(gpa, io, mid)) |f| return f;
+/// The production lowering and Clang optimizer, stopped at native assembly.
+pub fn assemble(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, asm_path: []const u8, opt: []const u8) !?Failure {
+    return nativeText(gpa, io, mid, asm_path, opt, false);
+}
 
-    return runTool(gpa, io, .cc, &.{
-        Tool.cc.command(),
-        try std.fmt.allocPrint(gpa, "-O{s}", .{opt}),
-        "-Wno-override-module",
-        "-S",
-        "-o",
-        asm_path,
-        "-x",
-        "ir",
-        mid.assembly,
-    });
+/// The production Clang optimizer's LLVM output. The translated .ll retained
+/// by --keep is its input, not this optimized stopping point.
+pub fn optimizedLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, output: []const u8, opt: []const u8) !?Failure {
+    return nativeText(gpa, io, mid, output, opt, true);
+}
+
+fn nativeText(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, output: []const u8, opt: []const u8, llvm: bool) !?Failure {
+    if (try lowerToLlvm(gpa, io, mid)) |failure| return failure;
+    const level = try std.fmt.allocPrint(gpa, "-O{s}", .{opt});
+    defer gpa.free(level);
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(gpa);
+    try args.appendSlice(gpa, &.{ Tool.cc.command(), level, "-Wno-override-module", "-S" });
+    if (llvm) try args.append(gpa, "-emit-llvm");
+    try args.appendSlice(gpa, &.{ "-o", output, "-x", "ir", mid.assembly });
+    return runTool(gpa, io, .cc, args.items);
 }
 
 /// Compiles one C file for its diagnostics alone, answering with what `cc`

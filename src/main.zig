@@ -63,6 +63,8 @@ comptime {
     _ = @import("backend/gpu_ranges.zig");
     _ = @import("driver/toolchain.zig");
     _ = @import("driver/inspection.zig");
+    _ = @import("driver/native_text.zig");
+    _ = @import("driver/native_inspection.zig");
     _ = @import("driver/prototypes.zig");
     _ = @import("support/generated_calls.zig");
     _ = @import("support/module_route.zig");

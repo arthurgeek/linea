@@ -1,0 +1,73 @@
+@(opaque, copyable)
+struct Str {
+    bytes: std.mem.Slice[UInt8],
+}
+
+@(opaque, copyable, derive(Release))
+struct Slice[UInt8] {
+    at: UInt64,
+    len: UInt64,
+}
+
+export fn ;marker(index: UInt64) -> UInt8 {
+    let bytes = std.text;Str.as_bytes("visible-only-constant")
+    bytes[work;identity[UInt64](index) % std.mem;Slice[UInt8].length(bytes)]
+}
+
+export fn ;unrelated(index: UInt64) -> UInt8 {
+    let bytes = std.text;Str.as_bytes("unrelated-never-selected")
+    bytes[index % std.mem;Slice[UInt8].length(bytes)]
+}
+
+export fn ;magnitude(value: Float64) -> Float64 {
+    std.scalar;Float64.abs(work;identity[Float64](value))
+}
+
+pub fn std.text;Str.as_bytes(self: std.text.Str) -> std.mem.Slice[UInt8] where carries(self) {
+    copy(self.bytes)
+}
+
+pub fn work;identity[UInt64](value: UInt64) -> UInt64 {
+    copy(value)
+}
+
+pub fn std.mem;Slice[UInt8].length(self: std.mem.Slice[UInt8]) -> UInt64 {
+    self.len
+}
+
+pub fn work;identity[Float64](value: Float64) -> Float64 {
+    copy(value)
+}
+
+pub fn std.scalar;Float64.abs(self: Float64) -> Float64 {
+    if std.scalar;Float64.is_nan(self) {
+        let sign_bit: UInt64 = 9223372036854775808
+        std.scalar;Float64.from_bits(std.scalar;Float64.to_bits(self) % sign_bit)
+    } else if self < 0.0 {
+        -self
+    } else if self == 0.0 {
+        0.0
+    } else {
+        self
+    }
+}
+
+pub fn std.scalar;Float64.is_nan(self: Float64) -> Bool {
+    self != self
+}
+
+pub fn std.scalar;Float64.to_bits(self: Float64) -> UInt64 {
+    std.mem;float64_to_bits(self)
+}
+
+pub fn std.scalar;Float64.from_bits(bits: UInt64) -> Float64 {
+    std.mem;float64_from_bits(bits)
+}
+
+internal fn std.mem;float64_to_bits(value: Float64) -> UInt64 {
+    linea_float64_to_bits(value)
+}
+
+internal fn std.mem;float64_from_bits(bits: UInt64) -> Float64 {
+    linea_float64_from_bits(bits)
+}

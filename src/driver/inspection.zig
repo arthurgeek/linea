@@ -53,6 +53,15 @@ pub const Request = struct {
 
 pub const SelectionError = error{ UnknownFunction, AmbiguousFunction, FunctionOutsideScope, UnmaterializedFunction };
 
+pub fn selectionProblem(err: SelectionError) []const u8 {
+    return switch (err) {
+        error.UnknownFunction => "unknown source function",
+        error.AmbiguousFunction => "ambiguous source function",
+        error.FunctionOutsideScope => "source function outside --scope=user",
+        error.UnmaterializedFunction => "source function has no materialized implementation",
+    };
+}
+
 /// One bit per materialized function, including concrete generic instances.
 /// The caller owns the slice. No source identities are copied or inferred
 /// from backend symbols.
@@ -165,18 +174,22 @@ pub fn writeHeader(w: *std.Io.Writer, program: *const ExpandedProgram, module: *
 /// Comments distinguish a source declaration's instances from generated
 /// bodies whose substitution owner is that declaration.
 pub fn writeIdentity(w: *std.Io.Writer, program: *const ExpandedProgram, module: *const Module, index: usize) std.Io.Writer.Error!void {
+    return writeIdentityPrefix(w, program, module, index, "// ");
+}
+
+pub fn writeIdentityPrefix(w: *std.Io.Writer, program: *const ExpandedProgram, module: *const Module, index: usize, prefix: []const u8) std.Io.Writer.Error!void {
     if (index >= module.origins.len or module.origins[index].decl == .none) return;
     const origin = module.origins[index];
     const original = program.originalDeclId(origin.decl);
     const kind = if (original != origin.decl) "generated_declaration" else @tagName(origin.body);
-    try w.print("// source {s} ", .{kind});
+    try w.print("{s}source {s} ", .{ prefix, kind });
     try writeSourceName(w, program, origin.decl);
     try w.print(" originalDeclId={d} instance={d} args=[", .{ original.index(), index });
     for (origin.args, 0..) |arg, i| {
         if (i != 0) try w.writeAll(", ");
         try w.writeAll(module.types.nameOf(arg));
     }
-    try w.print("] self={s} impl_args=[", .{module.types.nameOf(origin.self_ty)});
+    try w.print("] self={s} impl_args=[", .{if (origin.self_ty == .poison) "none" else module.types.nameOf(origin.self_ty)});
     for (origin.impl_args, 0..) |arg, i| {
         if (i != 0) try w.writeAll(", ");
         try w.writeAll(module.types.nameOf(arg));
@@ -258,4 +271,30 @@ test "inspection roots keep main and otherwise choose authored case purposes" {
         try std.testing.expectEqual(case.entry, hasEntryPoint(&program));
         try std.testing.expectEqual(case.purpose, defaultPurpose(&program));
     }
+}
+
+test "inspection header records absent Self as none" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = @import("../diagnostics/sink.zig").Sink.init(gpa);
+    var names: @import("../support/interner.zig").Interner = .empty;
+    var parsing = @import("../parser/parser.zig").Modules.init(gpa, &sink, &names);
+    defer parsing.deinit();
+    const decls = try parsing.add(&.{.{ .file = .from(0), .source = .{ .path = "project/main.lin", .text = "fn example() {}" } }});
+    const ast = try parsing.finish();
+    var modules = [_]@import("../syntax/program.zig").Module{
+        .{ .name = "project", .dir = "project", .files = &.{.from(0)}, .decls = decls, .imports = &.{} },
+    };
+    const source: Program = .{ .modules = &modules, .ast = ast };
+    var expanded = try ExpandedProgram.borrowSource(gpa, &source);
+    var types = try @import("../sema/types.zig").Typing.Builder.init(gpa);
+    var module: Module = undefined;
+    module.origins = &.{.{ .decl = .at(decls.start) }};
+    module.types = types.view();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    try writeIdentityPrefix(&out.writer, &expanded, &module, 0, "; ");
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), " self=none ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "<unknown>") == null);
 }

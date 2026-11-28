@@ -407,6 +407,8 @@ Commands stop at the stage that supplies their result:
 | `check` | Diagnostics through instance discovery; exit 0 on success |
 | `emit-mlir` | Verified MLIR text |
 | `dump-mlir` | Source-focused inspection projection of production MLIR |
+| `dump-llvm` | Source-selected production-optimized LLVM IR |
+| `dump-asm` | Source-selected production-optimized native assembly |
 | `build` | Compiled executable or library object |
 | `run` | Executes the compiled program and returns its exit status |
 
@@ -2332,7 +2334,7 @@ directory, and the outcome cache keys on their bytes.
 Holds every `extern` naming a C function, and every `export` its root's C
 declares, to the prototype its root's C declarations give it
 ([T-ExternPrototype], ADR 0262). It runs in the driver for `check`, `build`,
-`run`, `test`, `emit-mlir`, `dump-mlir` and `dump-asm` (`holdsCDeclarations` names every
+`run`, `test`, `emit-mlir`, `dump-mlir`, `dump-llvm` and `dump-asm` (`holdsCDeclarations` names every
 command), and in the conformance runner, after
 the semantic passes accepted the program and before lowering, because it
 starts a process, which no pass may. The loader records each root's C
@@ -2571,9 +2573,10 @@ child filling one pipe cannot deadlock against the other.
 ### MLIR inspection
 
 `emit-mlir` writes the exact complete backend artifact, including dependency
-implementations and device images. `dump-mlir` is a Debug-only debugging aid, like the other dump commands. It uses
-the same producers with a
-FunctionId-indexed definition projection. Its default `--scope=user` includes
+implementations and device images. Semantic and native inspection commands are
+available in every compiler mode; only token and AST dumps remain Debug-only.
+`dump-mlir` uses the same producers with a FunctionId-indexed definition
+projection. Its default `--scope=user` includes
 all modules whose loaded root is primary; `--scope=all` includes dependency
 and standard-library bodies too. `--function=module.function` selects an authored
 source declaration and all its concrete instances. Instance comments distinguish
@@ -2606,3 +2609,32 @@ are not a claim that the projection serializes into a valid Vulkan shader.
 Production images retain those bodies and pass the separate SPIR-V validator;
 success certifies only the requested stage. `build --keep` retains full exact
 compilation intermediates.
+
+
+MIR and monomorphized-source inspection use the same source selection and
+compact instance-name table. Their full renderers remain available to compiler
+and conformance diagnostics. Supporting type/static declarations remain; only
+already materialized function bodies are selected. Case-only roots use the
+existing production benchmark/test purpose in these views too.
+
+### Native inspection
+
+`dump-asm` and `dump-llvm` compile the complete production module before source
+selection. The former stops Clang at assembly, the latter at optimized LLVM
+text, both at the build's default O2 unless `-O` selects another level. The
+translated `.ll` retained by `--keep` remains pre-Clang input. Selection never
+changes optimizer inputs, inlining or preservation attributes.
+
+The backend exposes transient FunctionId-to-native-symbol bindings using its
+actual internal/entry/export/callback naming and checked adapter discovery.
+The driver combines those bindings with the same retained source selection as
+MLIR inspection. Extern bindings use the same checked C-symbol resolver as
+emission, and generated providers remain support rather than source definitions. Its native-text index records spans and symbol references,
+not another semantic representation. Every selected body is printed verbatim;
+inlined library instructions remain. Referenced constants, aliases and native
+support are retained transitively, including referenced GPU image payloads. A missing standalone symbol body is reported
+without guessing the optimizer's reason. Unsupported function boundaries fail
+explicitly; `--scope=all --detail=full` without a function filter preserves the
+exact raw artifact. A projected view need not assemble or link alone. Native
+locations are not advertised because adding location metadata would change the
+production compilation being inspected. See ADR 0324.

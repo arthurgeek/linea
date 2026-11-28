@@ -15,7 +15,7 @@ unimported case modules from both spellings of this library root.
   $ mlir-opt file -o /dev/null
   $ cmp -s directory file
   $ linea dump-mlir --function work.twice "$root/main.lin" > helper
-  $ grep -c 'func.func.* {' helper
+  $ grep -c 'func.func.* {$' helper
   1
   $ grep -q 'llvm.intr.umul.with.overflow' helper
   $ linea dump-mlir "$LINEA_ROOT/tests/cmd/fixtures/inspection_tests" > tests
@@ -25,7 +25,7 @@ unimported case modules from both spellings of this library root.
   $ sed '/^  func.func.*visible workload/s/visible workload/hidden body/' directory > missing-body
   $ if awk -v kind=directory -f "$checker" missing-body > actual 2>&1; then cat actual; exit 1; fi
   $ linea emit-mlir "$root" > exact
-  $ if grep -q 'func.func.* {' exact; then cat exact; exit 1; fi
+  $ if grep -q 'func.func.* {$' exact; then cat exact; exit 1; fi
   $ linea dump-mlir "$LINEA_ROOT/examples/hello.lin" > main
-  $ grep -c 'func.func.* {' main
+  $ grep -c 'func.func.* {$' main
   2

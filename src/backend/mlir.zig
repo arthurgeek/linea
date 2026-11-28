@@ -796,6 +796,89 @@ fn writeForeignExtension(w: *std.Io.Writer, module: *const Module, ty: TypeId) s
     if (foreignExtension(module, ty)) |extension| try w.print(" {s}", .{extension});
 }
 
+/// Exact production symbols, keyed by MIR identity. The driver may use this
+/// short-lived view after native optimization; it never changes emission.
+pub const NativeSymbols = struct {
+    primary: []?[]const u8,
+    adapters: []Adapter,
+
+    pub const Adapter = struct {
+        function: FunctionId,
+        name: []const u8,
+        kind: enum { entry, exported, called_back, runtime_called_back },
+    };
+
+    pub fn deinit(self: NativeSymbols, gpa: std.mem.Allocator) void {
+        for (self.primary) |name| if (name) |held| gpa.free(held);
+        gpa.free(self.primary);
+        for (self.adapters) |adapter| gpa.free(adapter.name);
+        gpa.free(self.adapters);
+    }
+};
+
+/// Shares the emitter's checked foreign-entry discovery and name components.
+/// Work is linear in functions, instructions, C aliases and adapter plans,
+/// with one primary binding slot per materialized function or declaration.
+pub fn nativeSymbols(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, foreign_symbols: []const ForeignSymbol) !?NativeSymbols {
+    const linked = try linkSymbols(gpa, module, foreign_symbols);
+    defer gpa.free(linked);
+    const entries = (try foreignEntries(gpa, module, sink)) orelse return null;
+    defer {
+        for (entries) |one| one.body.deinit(gpa);
+        gpa.free(entries);
+    }
+    const primary = try gpa.alloc(?[]const u8, module.functions.len);
+    @memset(primary, null);
+    errdefer {
+        for (primary) |name| if (name) |held| gpa.free(held);
+        gpa.free(primary);
+    }
+    for (primary, 0..) |*name, i| {
+        const id = FunctionId.at(@intCast(i));
+        if (module.isExternal(id)) {
+            name.* = try gpa.dupe(u8, linked[i]);
+            continue;
+        }
+        const parts = primarySymbol(module, id);
+        name.* = try std.mem.concat(gpa, u8, &.{ parts.prefix, parts.name });
+    }
+    var adapters: std.ArrayList(NativeSymbols.Adapter) = .empty;
+    errdefer {
+        for (adapters.items) |adapter| gpa.free(adapter.name);
+        adapters.deinit(gpa);
+    }
+    for (entries) |one| {
+        const parts: SymbolParts = switch (one.entry) {
+            .exported => |name| .{ .prefix = "", .name = name },
+            .called_back => callbackSymbol(module, one.id, false),
+            .runtime_called_back => callbackSymbol(module, one.id, true),
+        };
+        const name = try std.mem.concat(gpa, u8, &.{ parts.prefix, parts.name });
+        errdefer gpa.free(name);
+        try adapters.append(gpa, .{ .function = one.id, .name = name, .kind = switch (one.entry) {
+            .exported => .exported,
+            .called_back => .called_back,
+            .runtime_called_back => .runtime_called_back,
+        } });
+    }
+    if (module.entry != .none) {
+        const name = try gpa.dupe(u8, runtime_symbols.entry_signature.symbol);
+        errdefer gpa.free(name);
+        try adapters.append(gpa, .{ .function = module.entry, .name = name, .kind = .entry });
+    }
+    return .{ .primary = primary, .adapters = try adapters.toOwnedSlice(gpa) };
+}
+
+const SymbolParts = struct { prefix: []const u8, name: []const u8 };
+
+fn primarySymbol(module: *const Module, id: FunctionId) SymbolParts {
+    return .{ .prefix = if (module.isExternal(id)) "" else symbol_names.defined_prefix, .name = module.nameOf(id) };
+}
+
+fn callbackSymbol(module: *const Module, id: FunctionId, trusted: bool) SymbolParts {
+    return .{ .prefix = if (trusted) symbol_names.defined_prefix ++ "runtime_callback." else symbol_names.callback_prefix, .name = module.nameOf(id) };
+}
+
 /// Which C-callable entry to a body is being written: the symbol an export
 /// publishes, or the private entry a callback passed to C is called through.
 const ForeignEntry = union(enum) {
@@ -930,7 +1013,8 @@ fn writeMigrationGuard(w: *std.Io.Writer, signature: runtime_symbols.Signature) 
 /// Writes the name of a callback's C-callable entry.
 fn writeCalledBackName(w: *std.Io.Writer, module: *const Module, id: FunctionId, trusted: bool) std.Io.Writer.Error!void {
     try w.writeByte('@');
-    try writeSymbolName(w, module.nameOf(id), if (trusted) symbol_names.defined_prefix ++ "runtime_callback." else symbol_names.callback_prefix);
+    const parts = callbackSymbol(module, id, trusted);
+    try writeSymbolName(w, parts.name, parts.prefix);
 }
 
 fn writeDisplayedCalledBackName(w: *std.Io.Writer, module: *const Module, id: FunctionId, trusted: bool, display_names: ?[]const ?[]const u8) std.Io.Writer.Error!void {
@@ -3605,16 +3689,10 @@ fn linkSymbols(gpa: std.mem.Allocator, module: *const Module, foreign_symbols: [
 /// rebuilt, because a name computed twice is a name that can differ, and every
 /// reference to a declaration must spell it the way its definition does.
 fn writeSymbol(w: *std.Io.Writer, module: *const Module, id: FunctionId) std.Io.Writer.Error!void {
-    const name = module.nameOf(id);
-    std.debug.assert(symbol_names.holds(name));
-    if (module.isExternal(id)) {
-        // Somebody else's symbol, spelled as they spelled it: the prefix is
-        // this language's claim on a name it defined, and this is not one.
-        try writeSymbolName(w, name, "");
-    } else {
-        std.debug.assert(name.len <= symbol_names.max_len);
-        try writeSymbolName(w, name, symbol_names.defined_prefix);
-    }
+    const parts = primarySymbol(module, id);
+    std.debug.assert(symbol_names.holds(parts.name));
+    if (!module.isExternal(id)) std.debug.assert(parts.name.len <= symbol_names.max_len);
+    try writeSymbolName(w, parts.name, parts.prefix);
 }
 
 fn writeDisplayedSymbol(w: *std.Io.Writer, module: *const Module, id: FunctionId, display_names: ?[]const ?[]const u8) std.Io.Writer.Error!void {
@@ -4767,4 +4845,29 @@ test "simd float recipes use structured vector SSA only for unobserved single-wr
             try testing.expect(std.mem.indexOf(u8, text, "fastmath") == null);
         }
     }
+}
+
+test "native symbol bindings reuse canonical C aliases for extern declarations" {
+    const gpa = testing.allocator;
+    // This view consumes identity tables only; no external MIR body is read.
+    var functions: [2]Mir = undefined;
+    var names = [_][]const u8{ "first", "alias" };
+    const module: Module = .{
+        .functions = &functions,
+        .external = &.{ true, true },
+        .bytes = &.{},
+        .names = &names,
+        .origins = &.{},
+        .layouts = &.{},
+        .entry = .none,
+    };
+    var sink = Sink.init(gpa);
+    defer sink.list.deinit(gpa);
+    const symbols = (try nativeSymbols(gpa, &module, &sink, &.{.{ .name = "alias", .symbol = "first" }})).?;
+    defer symbols.deinit(gpa);
+    try testing.expect(symbols.primary[0] != null);
+    try testing.expect(symbols.primary[1] != null);
+    try testing.expectEqualStrings("first", symbols.primary[0].?);
+    try testing.expectEqualStrings("first", symbols.primary[1].?);
+    try testing.expectEqual(@as(usize, 0), symbols.adapters.len);
 }

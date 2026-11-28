@@ -241,6 +241,17 @@ linea test examples/numerical_gpu.lin
 linea bench examples/benchmark_suite
 ```
 
+## Inspect generated code
+
+`linea help` lists semantic inspection in released compilers too. Use
+`linea dump-mir PATH` for materialized code, `linea dump-llvm PATH` for optimized
+LLVM, or `linea dump-asm PATH` for the assembly produced at the build's default
+O2. Native inspection compiles the complete Linea module before choosing what to
+show. `--function=module.function` selects every concrete instance of a source
+declaration; `--scope=all --detail=full` prints the exact native artifact.
+A missing standalone native body is reported without guessing why it vanished.
+The lower-level `emit-mlir` command retains its exact complete output contract.
+
 ## Featured examples
 
 - [notes](examples/notes/main.lin): CLI note-taking app with subcommands, tabular rendering, and atomic JSON persistence.

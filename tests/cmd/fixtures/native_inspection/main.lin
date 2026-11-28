@@ -1,0 +1,15 @@
+import work
+
+export fn marker(index: UInt64) -> UInt8 {
+    let bytes = "visible-only-constant".as_bytes()
+    bytes[work.identity(index) % bytes.length()]
+}
+
+export fn unrelated(index: UInt64) -> UInt8 {
+    let bytes = "unrelated-never-selected".as_bytes()
+    bytes[index % bytes.length()]
+}
+
+export fn magnitude(value: Float64) -> Float64 {
+    work.identity(value).abs()
+}
