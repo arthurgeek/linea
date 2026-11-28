@@ -9297,3 +9297,198 @@ test "simd checked capture effects preserve strong writeback modes" {
     try testing.expectEqual(expected.len, calls);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
 }
+
+test "simd checked type application recipes preserve argument and default provenance" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\struct Pair[A, B] { first: A, second: B }
+        \\alias Swapped[A, B] = Pair[B, A]
+        \\alias Defaulted[A = @simd [UInt8; 2], B = [UInt8; 2]] = Pair[A, B]
+        \\fn observe(values: [UInt8; 2]) -> UInt8 {
+        \\    let doubled = values + values
+        \\    doubled[0]
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: Pair[[UInt8; 2], [UInt8; 2]] = .{ first = [1, 2], second = [3, 4] }
+        \\    let forward: Pair[@simd [UInt8; 2], [UInt8; 2]] = .{ first = [5, 6], second = [7, 8] }
+        \\    let reverse: Swapped[@simd [UInt8; 2], [UInt8; 2]] = .{ first = [9, 10], second = [11, 12] }
+        \\    let _defaulted: Defaulted = .{ first = [13, 14], second = [15, 16] }
+        \\    let baseline = observe(ordinary.first)
+        \\    let requested_first = observe(forward.first)
+        \\    let ordinary_second = observe(forward.second)
+        \\    let ordinary_first = observe(reverse.first)
+        \\    let requested_second = observe(reverse.second)
+        \\    if baseline == 2 && requested_first == 10 && ordinary_second == 14 && ordinary_first == 18 && requested_second == 22 { 0 } else { 1 }
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    var applications: usize = 0;
+    var logical: ?@import("../sema/types.zig").TypeId = null;
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        const written = ast.stmtData(statement).annotation;
+        if (!written.wasWritten()) continue;
+        const recipe = semantics.typing.typeApplicationAt(written.name) orelse continue;
+        try testing.expectEqual(@as(u32, 2), recipe.parameter_count);
+        const binding = semantics.res.bindingOf(statement);
+        const ty = semantics.typing.bindingType(binding);
+        if (logical) |previous| try testing.expectEqual(previous, ty) else logical = ty;
+        const first = recipe.argumentAt(ast, 0);
+        const second = recipe.argumentAt(ast, 1);
+        const defaulted = std.mem.eql(u8, ast.tokenText(ast.declName(recipe.declaration)), "Defaulted");
+        try testing.expectEqual(defaulted, first.origin == .defaulted);
+        try testing.expectEqual(defaulted, second.origin == .defaulted);
+        try testing.expectEqual(if (defaulted) recipe.declaration else semantics.res.entry, first.within);
+        try testing.expectEqual(applications != 0, first.reference.simd);
+        try testing.expect(!second.reference.simd);
+        applications += 1;
+    }
+    try testing.expectEqual(@as(usize, 4), applications);
+    var aliases: usize = 0;
+    for (0..ast.declCount()) |ordinal| {
+        const declaration: @import("../syntax/node.zig").DeclId = @enumFromInt(ordinal);
+        if (!std.mem.eql(u8, ast.tokenText(ast.declName(declaration)), "Swapped")) continue;
+        const body = ast.declReturnRef(declaration);
+        const recipe = semantics.typing.typeApplicationAt(body.name).?;
+        try testing.expectEqual(declaration, recipe.within);
+        const first = recipe.argumentAt(ast, 0);
+        const second = recipe.argumentAt(ast, 1);
+        try testing.expectEqual(@as(u32, 1), semantics.res.paramIndexOf(semantics.res.writtenAt(first.reference.name)));
+        try testing.expectEqual(@as(u32, 0), semantics.res.paramIndexOf(semantics.res.writtenAt(second.reference.name)));
+        aliases += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), aliases);
+}
+
+test "simd call type defaults retain every canonical owner association" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\struct Wrapper[T = @simd [UInt8; 2]] { values: [T; 0] }
+        \\impl[T] Wrapper[T] {
+        \\    fn create() -> Self { .{ values = [] } }
+        \\}
+        \\fn both[A = @simd [UInt8; 2], B = UInt16]() -> ([A; 0], [B; 0]) { ([], []) }
+        \\fn inferred[V: Owned + Copyable = @simd [UInt8; 2]](values: V) -> V { copy(values) }
+        \\fn main() -> UInt8 {
+        \\    let _pair = both()
+        \\    let _wrapped = Wrapper.create()
+        \\    let _plain = inferred([UInt8(1), UInt8(2)])
+        \\    0
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    var checked: usize = 0;
+    var qualified_default_type: ?@import("../sema/types.zig").TypeId = null;
+    for (ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))) |statement| {
+        const call = ast.stmtData(statement).init;
+        const normal = semantics.typing.call_index.callOf(&semantics.typing, call) orelse continue;
+        if (normal.target != .declared) continue;
+        const declaration = normal.target.declared;
+        const name = ast.tokenText(ast.declName(declaration));
+        if (std.mem.eql(u8, name, "both")) {
+            for (0..2) |ordinal| {
+                const found = semantics.typing.callTypeDefault(call, declaration, @intCast(ordinal));
+                try testing.expect(found != null);
+                const source = found.?;
+                try testing.expectEqual(declaration, source.declaration);
+                try testing.expectEqual(@as(u32, @intCast(ordinal)), source.ordinal);
+            }
+            const result = semantics.typing.get(normal.signature).callable.result;
+            qualified_default_type = semantics.typing.get(semantics.typing.fieldType(result, 0)).array.element;
+            checked += 1;
+        } else if (std.mem.eql(u8, name, "create")) {
+            const implementation = semantics.typing.implementationOf(declaration).?;
+            const found = semantics.typing.callTypeDefault(call, implementation.decl, 0);
+            try testing.expect(found != null);
+            const source = found.?;
+            try testing.expectEqualStrings("Wrapper", ast.tokenText(ast.declName(source.declaration)));
+            try testing.expectEqual(@as(u32, 0), source.ordinal);
+            checked += 1;
+        } else if (std.mem.eql(u8, name, "inferred")) {
+            try testing.expect(semantics.typing.callTypeDefault(call, declaration, 0) == null);
+            const signature = semantics.typing.get(normal.signature).callable;
+            try testing.expectEqual(qualified_default_type.?, semantics.typing.callableParams(signature)[0].ty);
+            checked += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), checked);
+}
+
+test "simd call type defaults exclude a refused outer call" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\trait Only {}
+        \\fn outer[A: Only = UInt8]() -> [A; 0] { [] }
+        \\fn main() -> UInt8 { let _bad = outer(); 0 }
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(sink.hasErrors());
+    var bound_errors: usize = 0;
+    for (sink.items()) |diagnostic| if (diagnostic.code == .t_bound) {
+        bound_errors += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), bound_errors);
+    const ast = &semantics.expanded.ast;
+    const statement = ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))[0];
+    const outer = ast.stmtData(statement).init;
+    try testing.expect(semantics.typing.call_index.callOf(&semantics.typing, outer) == null);
+    const declaration = semantics.res.declaredBy(semantics.res.targetOf(ast.call(outer).callee));
+    try testing.expect(semantics.typing.callTypeDefault(outer, declaration, 0) == null);
+}
+
+test "simd call type defaults retain accepted inner calls when outer refuses" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\trait Only {}
+        \\fn inner[A = UInt16, B = UInt8]() -> ([A; 0], [B; 0]) { ([], []) }
+        \\fn outer[V, A: Only = UInt8](_value: V) -> [A; 0] { [] }
+        \\fn main() -> UInt8 { let _bad = outer(inner()); 0 }
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(sink.hasErrors());
+    var bound_errors: usize = 0;
+    for (sink.items()) |diagnostic| if (diagnostic.code == .t_bound) {
+        bound_errors += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), bound_errors);
+    const ast = &semantics.expanded.ast;
+    const statement = ast.blockStmts(ast.blockOf(ast.declBody(semantics.res.entry)))[0];
+    const outer = ast.stmtData(statement).init;
+    try testing.expect(semantics.typing.call_index.callOf(&semantics.typing, outer) == null);
+    const declaration = semantics.res.declaredBy(semantics.res.targetOf(ast.call(outer).callee));
+    const inner = ast.call(outer).args[0];
+    const accepted = semantics.typing.call_index.callOf(&semantics.typing, inner);
+    try testing.expect(accepted != null);
+    for (0..2) |ordinal| {
+        const source = semantics.typing.callTypeDefault(inner, accepted.?.target.declared, @intCast(ordinal));
+        try testing.expect(source != null);
+        try testing.expectEqual(accepted.?.target.declared, source.?.declaration);
+        try testing.expectEqual(@as(u32, @intCast(ordinal)), source.?.ordinal);
+    }
+    try testing.expect(semantics.typing.callTypeDefault(outer, declaration, 1) == null);
+}

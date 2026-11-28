@@ -56,11 +56,12 @@ pub fn attach(gpa: Allocator, saved: *const types.Typing, relocation: Relocation
 fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, saved: *const types.Typing, relocation: Relocation, result: *types.Typing) !void {
     const name = field.name;
     if (comptime in(name, &.{
-        "literal_values",          "conversion_targets",  "integer_properties", "length_reads",      "selected_places",         "place_projections",         "swizzles",
-        "implicit_test_successes", "field_names",         "type_selections",    "contract_variants", "readonly_places",         "carried_places",            "borrowed_temporaries",
-        "constant_values",         "contract_parameters", "variant_uses",       "part_selections",   "interpolation_positions", "refused",                   "folded_indices",
-        "field_name_spellings",    "traversal_positions", "expansion_of_impl",  "try_conversions",   "declined_contracts",      "adopted_contracts",         "binding_labels",
-        "aliased",                 "defaulted_contracts", "fixed_functions",    "refused_members",   "written_arrays",          "value_names_in_type_slots",
+        "literal_values",            "conversion_targets",  "integer_properties", "length_reads",        "selected_places",         "place_projections", "swizzles",
+        "implicit_test_successes",   "field_names",         "type_selections",    "contract_variants",   "readonly_places",         "carried_places",    "borrowed_temporaries",
+        "constant_values",           "contract_parameters", "variant_uses",       "part_selections",     "interpolation_positions", "refused",           "folded_indices",
+        "field_name_spellings",      "traversal_positions", "expansion_of_impl",  "try_conversions",     "declined_contracts",      "adopted_contracts", "binding_labels",
+        "call_type_defaults",        "type_applications",   "aliased",            "defaulted_contracts", "fixed_functions",         "refused_members",   "written_arrays",
+        "value_names_in_type_slots",
     })) {
         @field(result, name) = try mapMap(gpa, relocation, @field(saved, name));
     } else if (comptime in(name, &.{
@@ -346,4 +347,36 @@ test "retained typing relocates generated semantic records without changing type
     try testing.expectEqual(node.DeclId.at(5), attached.supply_index.signatureOf(.at(0)).?);
     try testing.expectEqual(@as(u32, 2), saved.pool[0].parameter.owner);
     try testing.expectEqual(node.ExprId.at(3), saved.calls[0].at);
+}
+
+test "type application recipes relocate fresh syntax and retain prefix identities" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    const prefix: types.TypeApplication = .{ .declaration = .at(1), .within = .at(0), .written = .{ .start = 0, .end = 2 }, .parameter_count = 2 };
+    const fresh: types.TypeApplication = .{ .declaration = .at(2), .within = .at(3), .written = .{ .start = 2, .end = 4 }, .parameter_count = 2 };
+    try saved.type_applications.put(gpa, .at(1), prefix);
+    try saved.type_applications.put(gpa, .at(2), fresh);
+    const relocation: Relocation = .{ .source = .{ .decls = 2, .tokens = 2, .type_refs = 2 }, .destination = .{ .decls = 5, .tokens = 6, .type_refs = 7 } };
+    const attached = try attach(gpa, &saved, relocation);
+    try std.testing.expectEqualDeep(prefix, attached.typeApplicationAt(.at(1)).?);
+    try std.testing.expectEqualDeep(types.TypeApplication{ .declaration = .at(5), .within = .at(6), .written = .{ .start = 7, .end = 9 }, .parameter_count = 2 }, attached.typeApplicationAt(.at(6)).?);
+    try std.testing.expect(attached.typeApplicationAt(.at(2)) == null);
+    try std.testing.expectEqualDeep(fresh, saved.typeApplicationAt(.at(2)).?);
+}
+
+test "call type default sources relocate formal and declaration owners independently" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    try saved.call_type_defaults.put(gpa, .{ .call = .at(1), .owner = .at(1), .ordinal = 0 }, .{ .declaration = .at(1), .ordinal = 1 });
+    try saved.call_type_defaults.put(gpa, .{ .call = .at(2), .owner = .at(2), .ordinal = 1 }, .{ .declaration = .at(3), .ordinal = 0 });
+    const relocation: Relocation = .{ .source = .{ .decls = 2, .exprs = 2 }, .destination = .{ .decls = 5, .exprs = 6 } };
+    const attached = try attach(gpa, &saved, relocation);
+    try std.testing.expectEqualDeep(types.DefaultSource{ .declaration = .at(1), .ordinal = 1 }, attached.callTypeDefault(.at(1), .at(1), 0).?);
+    try std.testing.expectEqualDeep(types.DefaultSource{ .declaration = .at(6), .ordinal = 0 }, attached.callTypeDefault(.at(6), .at(5), 1).?);
+    try std.testing.expect(attached.callTypeDefault(.at(2), .at(2), 1) == null);
+    try std.testing.expectEqualDeep(types.DefaultSource{ .declaration = .at(3), .ordinal = 0 }, saved.callTypeDefault(.at(2), .at(2), 1).?);
 }

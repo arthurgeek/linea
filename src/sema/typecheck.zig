@@ -792,6 +792,8 @@ fn typecheckInternal(
         c.constant_materializations.deinit(gpa);
     }
     defer c.field_name_spellings.deinit(gpa);
+    defer c.type_applications.deinit(gpa);
+    defer c.call_type_defaults.deinit(gpa);
     defer c.decl_of_type.deinit(gpa);
     defer c.named_postfix_functions.deinit(gpa);
     defer c.decided_marks.deinit(gpa);
@@ -2118,6 +2120,10 @@ fn typecheckInternal(
     // Handed on rather than freed: what a written type settled to is the
     // checker's answer, and every renderer below here was working it out again.
     typing.written_types = c.written_types;
+    typing.type_applications = c.type_applications;
+    c.type_applications = .empty;
+    typing.call_type_defaults = c.call_type_defaults;
+    c.call_type_defaults = .empty;
     typing.written_arrays = c.written_arrays;
     c.written_arrays = .empty;
     typing.variant_uses = c.variant_uses;
@@ -6540,6 +6546,7 @@ const Checker = struct {
     /// back at. Holds one entry per call that took a default, so its size is
     /// the number of such calls.
     defaulted_calls: std.AutoHashMapUnmanaged(ExprId, DefaultedFill) = .empty,
+    call_type_defaults: std.AutoHashMapUnmanaged(types_mod.CallTypeArgumentKey, types_mod.DefaultSource) = .empty,
     /// The `let` or `var` written without a type whose initialiser is such a
     /// call, by binding: its type is the default's doing, not its author's.
     defaulted_bindings: std.AutoHashMapUnmanaged(BindingId, ExprId) = .empty,
@@ -6548,6 +6555,7 @@ const Checker = struct {
     /// a fallible write here would sit after the pool already owns the name it
     /// minted, and failing there would strand it.
     written_types: []TypeId = &.{},
+    type_applications: std.AutoHashMapUnmanaged(TokenId, types_mod.TypeApplication) = .empty,
     /// Which arms name none of what the variant they select carries.
     variant_uses: std.AutoHashMapUnmanaged(ExprId, types_mod.VariantUse) = .empty,
     /// What each accepted part of a pattern selects; see `Typing`.
@@ -7035,7 +7043,7 @@ const Checker = struct {
         @memcpy(self.binding_owners[0..prefix.seed.binding_owners.len], prefix.seed.binding_owners);
         for (prefix.seed.declarations, 0..) |checked, i| self.defaults_folded[i] = checked;
         for (0..saved.binding_types.len()) |i| self.constant_taken[i] = self.res.kindOf(BindingId.at(@intCast(i))) == .constant;
-        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
+        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
             @field(self, field) = try @field(saved, field).clone(gpa);
         }
         var plans = saved.constant_materializations.iterator();
@@ -11520,6 +11528,18 @@ const Checker = struct {
         );
     }
 
+    fn noteTypeApplication(self: *Checker, owner: DeclId, at: TokenId, declaration: DeclId, written: node.TypeRefRange, count: usize) !void {
+        if (at == .none) return;
+        // As with writtenType, a signature token retains its declaration's
+        // reading, never a later call's temporary Self substitution.
+        if (self.self_settled and self.ast.declIsSignature(owner)) return;
+        const recipe: types_mod.TypeApplication = .{ .declaration = declaration, .within = owner, .written = written, .parameter_count = @intCast(count) };
+        const entry = try self.type_applications.getOrPut(self.gpa, at);
+        if (entry.found_existing) {
+            std.debug.assert(std.meta.eql(entry.value_ptr.*, recipe));
+        } else entry.value_ptr.* = recipe;
+    }
+
     /// A head and the arguments written after it, settled into one type.
     ///
     /// The head is handed in rather than looked up, because how a name reaches
@@ -11545,7 +11565,10 @@ const Checker = struct {
         const required: u32 = if (of) |d| self.ast.declRequiredTypeParams(d) else 0;
         const written = args.len();
 
-        if (wanted == 0 and written == 0) return head;
+        if (wanted == 0 and written == 0) {
+            if (head != .poison) if (of) |declaration| try self.noteTypeApplication(owner, tok, declaration, args, 0);
+            return head;
+        }
         if (head == .poison) return .poison;
 
         if (written > wanted or written < required) {
@@ -11571,6 +11594,7 @@ const Checker = struct {
         const valid = std.mem.indexOfScalar(TypeId, supplied[0..written], .poison) == null;
         try self.fillDefaults(decl, supplied, written);
         for (written..wanted) |i| try self.checkCarriedOmission(owner, tok, decl, i);
+        if (valid) try self.noteTypeApplication(owner, tok, decl, args, wanted);
         const made = try self.builder.instantiate(head, decl, supplied);
 
         // Bound validation waits until representations and callable effects
@@ -12058,7 +12082,7 @@ const Checker = struct {
     /// generic over an allocator is [T-DefaultedAllocator] at the call's whole
     /// callee, so the allocator is passed or written; the call is recorded as
     /// having taken a default, so a mismatch it causes names it.
-    fn takeDefault(self: *Checker, call: ExprId, decl: node.DeclId, index: usize) std.mem.Allocator.Error!TypeId {
+    fn takeDefault(self: *Checker, call: ExprId, decl: node.DeclId, index: usize, pending: *std.ArrayList(CallTypeDefault)) std.mem.Allocator.Error!TypeId {
         const parameters = self.ast.declTypeParams(decl);
         if (self.allocator_decl) |allocator| {
             if (try self.isAllocatorParameter(decl, parameters[index], allocator)) {
@@ -12069,7 +12093,10 @@ const Checker = struct {
             }
         }
         const filled = try self.defaultAt(decl, index);
-        if (filled != .poison) try self.recordDefaultTaken(call, decl, index, filled);
+        if (filled != .poison) {
+            try self.recordDefaultTaken(call, decl, index, filled);
+            try pending.append(self.sink.arena, .{ .key = .{ .call = call, .owner = decl, .ordinal = @intCast(index) }, .source = .{ .declaration = decl, .ordinal = @intCast(index) } });
+        }
         return filled;
     }
 
@@ -12089,7 +12116,7 @@ const Checker = struct {
     /// the type gives that parameter no default. A default allocator taken
     /// inside a declaration generic over an allocator is [T-DefaultedAllocator]
     /// at `call`.
-    fn headDefaultOf(self: *Checker, call: ExprId, member: node.DeclId, index: u32) std.mem.Allocator.Error!?TypeId {
+    fn headDefaultOf(self: *Checker, call: ExprId, member: node.DeclId, index: u32, pending: *std.ArrayList(CallTypeDefault)) std.mem.Allocator.Error!?TypeId {
         const id = self.builder.view().implementationIdOf(member) orelse return null;
         const implementation = self.implementations[id.index()];
         const instance = self.builder.instanceOf(implementation.ty) orelse return null;
@@ -12099,8 +12126,9 @@ const Checker = struct {
                 .parameter => |written| {
                     if (written.owner != implementation.decl.index() or written.index != index) continue;
                     if (!parameters[i].default.wasWritten()) return null;
-                    const filled = try self.takeDefault(call, instance.decl, i);
+                    const filled = try self.takeDefault(call, instance.decl, i, pending);
                     if (filled == .poison) return null;
+                    try pending.append(self.sink.arena, .{ .key = .{ .call = call, .owner = implementation.decl, .ordinal = index }, .source = .{ .declaration = instance.decl, .ordinal = @intCast(i) } });
                     return filled;
                 },
                 else => {},
@@ -12533,7 +12561,11 @@ const Checker = struct {
 
         const named = try self.aliasedType(alias);
         try self.checkCarriedOmission(owner, tok, alias, alias_body);
-        if (wanted == 0 or named == .poison) return named;
+        if (named == .poison) return named;
+        if (wanted == 0) {
+            try self.noteTypeApplication(owner, tok, alias, args, 0);
+            return named;
+        }
 
         // Read into a run of this application's own before any is kept: an
         // argument may itself apply an alias, which keeps its arguments first.
@@ -12560,6 +12592,7 @@ const Checker = struct {
                 .args_len = @intCast(wanted),
             });
         }
+        try self.noteTypeApplication(owner, tok, alias, args, wanted);
         const applied = try self.builder.substitute(named, @intCast(alias.index()), supplied);
         // A settled reference the alias holds over one of its parameters is
         // settled by the substitution, which finds no implementation while
@@ -27412,6 +27445,9 @@ const Checker = struct {
 
         const signature = try self.builder.internCallable(callable_params, returns, contracts, .read);
 
+        // append transfers the argument arrays to calls; no fallible work may
+        // follow it while their errdefers are still armed.
+        try self.call_type_defaults.ensureUnusedCapacity(self.gpa, @intCast(settled.default_sources.len));
         const at: u32 = @intCast(self.calls.items.len);
         try self.calls.append(self.gpa, .{
             .at = id,
@@ -27428,6 +27464,14 @@ const Checker = struct {
         });
         observations_owned = false;
         self.call_of[id.index()] = at;
+        // Publish provenance with the same accepted row, never from an
+        // incomplete inference attempt or a later recheck of this expression.
+        for (settled.default_sources) |association| {
+            const entry = self.call_type_defaults.getOrPutAssumeCapacity(association.key);
+            if (entry.found_existing) {
+                std.debug.assert(std.meta.eql(entry.value_ptr.*, association.source));
+            } else entry.value_ptr.* = association.source;
+        }
         return result;
     }
 
@@ -39196,9 +39240,16 @@ const Checker = struct {
     /// `head` is empty where the callee is a member of no implementation, or of
     /// one declaring no parameters -- which is the degenerate case of the same
     /// walk rather than a path beside it.
+    const CallTypeDefault = struct {
+        key: types_mod.CallTypeArgumentKey,
+        source: types_mod.DefaultSource,
+    };
+
     const Bindings = struct {
         own: []const TypeId = &.{},
         head: []const TypeId = &.{},
+        // Attempt-local until checkCallOf publishes its first complete row.
+        default_sources: []const CallTypeDefault = &.{},
     };
 
     /// A supplied argument, or the count supplied by an array literal,
@@ -39348,6 +39399,7 @@ const Checker = struct {
         written: []const TypeId,
     ) std.mem.Allocator.Error!?Bindings {
         const params = self.ast.declParams(d);
+        var pending_defaults: std.ArrayList(CallTypeDefault) = .empty;
 
         var slots: [2]Settling = undefined;
         var count: usize = 0;
@@ -39707,7 +39759,7 @@ const Checker = struct {
         if (!context_refused) for (settling) |s| {
             if (s.owner != over) continue;
             for (s.found, 0..) |*f, k| {
-                if (f.* == .poison) f.* = try self.headDefaultOf(id, d, @intCast(k)) orelse continue;
+                if (f.* == .poison) f.* = try self.headDefaultOf(id, d, @intCast(k), &pending_defaults) orelse continue;
             }
         };
 
@@ -39722,7 +39774,7 @@ const Checker = struct {
             for (s.found, s.generics, 0..) |*f, g, k| {
                 if (!g.default.wasWritten()) continue;
                 if (f.* == .poison) {
-                    f.* = try self.takeDefault(id, d, k);
+                    f.* = try self.takeDefault(id, d, k, &pending_defaults);
                     taken[k] = true;
                     continue;
                 }
@@ -39734,6 +39786,7 @@ const Checker = struct {
                 if (default != .poison and try self.meet(f.*, default, self.literalSite(id))) {
                     f.* = try self.builder.resolveOpen(f.*, &self.open_types);
                     try self.recordDefaultTaken(id, d, k, default);
+                    try pending_defaults.append(self.sink.arena, .{ .key = .{ .call = id, .owner = d, .ordinal = @intCast(k) }, .source = .{ .declaration = d, .ordinal = @intCast(k) } });
                     taken[k] = true;
                 }
             }
@@ -39835,7 +39888,7 @@ const Checker = struct {
             else => {},
         };
 
-        var out: Bindings = .{};
+        var out: Bindings = .{ .default_sources = pending_defaults.items };
         for (settling) |s| {
             if (s.owner == d) out.own = s.found else out.head = s.found;
         }
@@ -48262,4 +48315,96 @@ test "call argument checking preserves callable parameters across nested signatu
         }
         try testing.expect(found);
     }
+}
+
+test "accepted call default provenance growth releases normalized call storage on failure" {
+    const Trace = struct {
+        const Allocation = struct { address: usize, len: usize, live: bool };
+        allocations: std.ArrayList(Allocation) = .empty,
+        refuse_at: ?usize = null,
+        refused: bool = false,
+        attempted_len: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+
+        fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.refuse_at == self.allocations.items.len) {
+                self.refused = true;
+                self.attempted_len = len;
+                return null;
+            }
+            const memory = testing.allocator.rawAlloc(len, alignment, return_address) orelse return null;
+            self.allocations.append(testing.allocator, .{ .address = @intFromPtr(memory), .len = len, .live = true }) catch {
+                testing.allocator.rawFree(memory[0..len], alignment, return_address);
+                return null;
+            };
+            return memory;
+        }
+
+        // Both runs use the same growing-buffer policy, so the recorded
+        // allocation index remains exact without depending on heap addresses.
+        fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+            return false;
+        }
+
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+
+        fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            for (self.allocations.items) |*allocation| {
+                if (allocation.live and allocation.address == @intFromPtr(memory.ptr)) {
+                    allocation.live = false;
+                    break;
+                }
+            }
+            testing.allocator.rawFree(memory, alignment, return_address);
+        }
+    };
+
+    // Parsing and resolution are kept once. Only the checker uses the
+    // refusing allocator; its real heap ownership is checked, not hidden
+    // behind an arena that would tolerate freeing transferred storage twice.
+    var kept = std.heap.ArenaAllocator.init(testing.allocator);
+    defer kept.deinit();
+    const source: Source = .{ .path = "default-ownership.lin", .text =
+        \\fn make[T = UInt8](_given: UInt8) -> [T; 0] { [] }
+        \\fn main() -> UInt8 { let _missing = make(7); 0 }
+    };
+    var earlier = Sink.init(kept.allocator());
+    var interner: Interner = .empty;
+    const tokens = try tokenize(kept.allocator(), &source, .from(0), &earlier, &interner);
+    var ast = try parse(kept.allocator(), &source, .from(0), tokens, &earlier);
+    const resolved = try resolveTree(kept.allocator(), &ast, &earlier);
+    try testing.expectEqual(@as(u32, 0), earlier.error_count);
+
+    var trace: Trace = .{};
+    defer trace.allocations.deinit(testing.allocator);
+    var sink = Sink.init(kept.allocator());
+    var typing = try typecheckTree(trace.allocator(), &resolved, &sink);
+    defer typing.deinit(trace.allocator());
+    try testing.expectEqual(@as(u32, 0), sink.error_count);
+    try testing.expectEqual(@as(usize, 1), typing.call_type_defaults.count());
+    try testing.expectEqual(@as(usize, 1), typing.calls.len);
+    try testing.expectEqual(@as(usize, 1), typing.calls[0].selection.own_args.len);
+    try testing.expectEqual(@as(usize, 1), typing.calls[0].args.len);
+
+    // Locate the allocation that actually owns the semantic map metadata,
+    // rather than guessing an index or depending on a source-line stack name.
+    const metadata = @intFromPtr(typing.call_type_defaults.metadata.?);
+    const growth = for (trace.allocations.items, 0..) |allocation, index| {
+        if (allocation.live and metadata >= allocation.address and metadata - allocation.address < allocation.len)
+            break index;
+    } else return error.TestUnexpectedResult;
+    var refusing: Trace = .{ .refuse_at = growth };
+    defer refusing.allocations.deinit(testing.allocator);
+    var rejected_sink = Sink.init(kept.allocator());
+    try testing.expectError(error.OutOfMemory, typecheckTree(refusing.allocator(), &resolved, &rejected_sink));
+    try testing.expect(refusing.refused);
+    try testing.expectEqual(trace.allocations.items[growth].len, refusing.attempted_len);
+    for (refusing.allocations.items) |allocation| try testing.expect(!allocation.live);
 }

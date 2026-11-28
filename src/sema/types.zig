@@ -7065,6 +7065,47 @@ pub const PiecePosition = enum {
     moved,
 };
 
+/// The source arguments accepted at one written type application. This
+/// retains the checker's declaration/default choice after logical TypeIds
+/// erase code-generation requests. All references point into immutable syntax.
+pub const TypeApplication = struct {
+    declaration: DeclId,
+    within: DeclId,
+    written: node.TypeRefRange,
+    parameter_count: u32,
+
+    pub const Argument = struct {
+        reference: node.TypeRef,
+        within: DeclId,
+        origin: enum { supplied, defaulted },
+    };
+
+    pub fn argumentAt(self: TypeApplication, ast: *const @import("../syntax/ast.zig").Ast, ordinal: u32) Argument {
+        std.debug.assert(ordinal < self.parameter_count);
+        const arguments = ast.typeArgs(self.written);
+        if (ordinal < arguments.len) return .{ .reference = arguments[ordinal], .within = self.within, .origin = .supplied };
+        const default = ast.declTypeParams(self.declaration)[ordinal].default;
+        std.debug.assert(default.wasWritten());
+        return .{ .reference = default, .within = self.declaration, .origin = .defaulted };
+    }
+};
+
+/// One type parameter of one checked call, including an enclosing
+/// implementation's parameters independently of the member's own parameters.
+pub const CallTypeArgumentKey = struct {
+    call: ExprId,
+    owner: DeclId,
+    ordinal: u32,
+};
+
+/// The declaration whose written default supplied a checked call argument.
+/// This may differ from the parameter's owner when an implementation forwards
+/// a nominal type's default through its head.
+pub const DefaultSource = struct {
+    declaration: DeclId,
+    ordinal: u32,
+};
+
 /// What the type checker produces: the pool of types, and the type of each
 /// expression. Named `Typing` rather than `Types` because only the first of
 /// those is types.
@@ -7403,6 +7444,10 @@ pub const Typing = struct {
     /// wrote it. `.poison` where that token wrote no type, which is also what
     /// a refused one settles to -- neither has a name worth printing.
     written_types: []const TypeId = &.{},
+    type_applications: std.AutoHashMapUnmanaged(TokenId, TypeApplication) = .empty,
+    /// Sparse: only parameters for which checking actually took a default.
+    /// Logical type equality cannot distinguish a default from inference.
+    call_type_defaults: std.AutoHashMapUnmanaged(CallTypeArgumentKey, DefaultSource) = .empty,
     /// Where the program first writes each array type, which no declaration
     /// names, and for an array type the check made by substitution, where the
     /// array it was made from is written.
@@ -7433,6 +7478,16 @@ pub const Typing = struct {
     pub fn dropsPayload(self: *const Typing, pattern: ExprId) bool {
         const arm = self.variant_uses.get(pattern) orelse return false;
         return arm.drops_payload;
+    }
+
+    /// The canonical declaration and supplied/default boundary retained at
+    /// a written type's head, before source requests are erased from TypeIds.
+    pub fn typeApplicationAt(self: *const Typing, at: TokenId) ?TypeApplication {
+        return self.type_applications.get(at);
+    }
+
+    pub fn callTypeDefault(self: *const Typing, call: ExprId, owner: DeclId, ordinal: u32) ?DefaultSource {
+        return self.call_type_defaults.get(.{ .call = call, .owner = owner, .ordinal = ordinal });
     }
 
     /// The type a written reference settled to, or null where that token
@@ -7574,6 +7629,8 @@ pub const Typing = struct {
 
     pub fn deinit(self: *Typing, gpa: std.mem.Allocator) void {
         self.field_name_spellings.deinit(gpa);
+        self.type_applications.deinit(gpa);
+        self.call_type_defaults.deinit(gpa);
         self.implementation_selections.deinit(gpa);
         self.literal_values.deinit(gpa);
         self.conversion_targets.deinit(gpa);
