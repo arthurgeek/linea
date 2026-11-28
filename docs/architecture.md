@@ -1202,6 +1202,38 @@ relocates source and declaration IDs while preserving TypeIds and argument-run
 offsets. The recorded bound alone does not describe every substitution along
 an inherited trait requirement chain.
 
+An authored nominal or alias type application retains its normalized logical
+argument vector beside the written argument recipe. The existing application
+checker supplies defaults and settles array lengths; later passes read that
+answer rather than resolving the same syntax again. Source-template arguments
+stay symbolic when a concrete call reads a shared signature. The optional
+argument run distinguishes an unavailable answer from a known empty vector.
+Retained attachment relocates source IDs while preserving logical TypeIds and
+argument-run offsets, and prefix cloning gives the run an independent owner.
+
+Canonical source-bound preparation records its accepted admission graph beside
+these selections. A typed admission ID names one original admitted key and its
+constructor-growth permission lane. Incoming edges retain the written root's
+lexical owner or the exact parent admission and inherited requirement. The
+existing bound traversal and dedup table produce those edges; no consumer
+reconstructs a closure or matches an erased argument to a source recipe.
+Parameter preparation and its normalized inline/where constraint record share
+one source index. Projected contextual promises retain their own normalized
+source occurrence; the primary associated-candidate enumeration carries that
+occurrence through candidate deduplication. An authored inherited `Self`
+selection captures its already-running traversal under the same template guard
+as its retained selection. All accepted contributing rows and growth lanes
+remain observable, including multiple routes to one selected logical key.
+
+Admission arguments, source rows and selected-ID runs have one retained owner;
+prefix attachment relocates declaration and syntax IDs while graph IDs stay
+stable. Incoming edges are indexed once as contiguous runs. States and edges
+are interned across canonical preparation versions, bounded by actual admitted
+keys/lanes and accepted traversal contributions rather than enumerated paths.
+Contextual queries do not retain a fresh full graph per invocation. This adds
+source metadata work proportional to the existing admission traversal; it does
+not claim zero frontend overhead in programs without representation requests.
+
 Canonical substitution answers scalar, parameter and uninstantiated nominal
 leaves without allocating. Structural traversal owns a query-local TypeId memo
 for one declaration and replacement vector. Recursive structural children share it; another query or

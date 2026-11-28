@@ -2869,6 +2869,39 @@ pub const TypeSelection = struct {
 
 /// The accepted trait key of one authored associated-type reference. Arguments
 /// remain symbolic in their declaration's scope; instances substitute them.
+pub const BoundAdmissionId = enum(u32) {
+    _,
+    pub fn index(self: BoundAdmissionId) usize {
+        return @intFromEnum(self);
+    }
+};
+pub const BoundAdmissionOwner = union(enum) {
+    parameter: struct { declaration: DeclId, ordinal: u32 },
+    declaration: DeclId,
+    constraint: struct { declaration: DeclId, ordinal: u32 },
+};
+pub const BoundAdmissionLanes = struct {
+    ordinary: ?BoundAdmissionId = null,
+    grown: ?BoundAdmissionId = null,
+};
+/// An occurrence from the original admitted list, prior to candidate dedup.
+pub const BoundAdmissionOccurrence = struct { source: BoundAdmissionOwner, row: u32 };
+pub const BoundAdmission = struct {
+    owner: BoundAdmissionOwner,
+    /// Representative chosen by the original admitted-key table, not a rematch.
+    representative: TokenId,
+    trait: DeclId,
+    args: []const TypeId,
+    through_growing: bool,
+};
+pub const BoundAdmissionInput = struct {
+    to: BoundAdmissionId,
+    source: union(enum) {
+        root: struct { within: DeclId, written: node.TraitBound },
+        inherited: struct { from: BoundAdmissionId, within: DeclId, written: node.TraitBound },
+    },
+};
+
 pub const AssociatedSelection = struct {
     trait: DeclId,
     receiver: TypeId,
@@ -2876,6 +2909,7 @@ pub const AssociatedSelection = struct {
     within: DeclId,
     args: []const TypeId,
     source_bound: ?AssociatedBoundSource = null,
+    admissions: []const BoundAdmissionId = &.{},
 };
 
 pub const AssociatedBoundSource = struct {
@@ -2891,6 +2925,7 @@ pub const AssociatedSelectionRecord = struct {
     within: DeclId,
     arguments: struct { start: u32, end: u32 },
     source_bound: ?AssociatedBoundSource = null,
+    admissions: struct { start: u32, end: u32 } = .{ .start = 0, .end = 0 },
 };
 
 pub const FieldOrdinal = enum(u32) {
@@ -6123,6 +6158,8 @@ pub const Standin = struct {
 
 /// One complete bound promise active while a declaration is checked.
 pub const ContextualConstraint = struct {
+    /// Canonical normalized source preparation, never part of logical identity.
+    admission_source: ?BoundAdmissionOwner = null,
     subject: TypeId,
     demand: Demand,
 };
@@ -7103,12 +7140,14 @@ pub const PiecePosition = enum {
 
 /// The source arguments accepted at one written type application. This
 /// retains the checker's declaration/default choice after logical TypeIds
-/// erase code-generation requests. All references point into immutable syntax.
+/// erase code-generation requests. Syntax references stay immutable; normalized
+/// logical arguments occupy one separately owned run in Typing.
 pub const TypeApplication = struct {
     declaration: DeclId,
     within: DeclId,
     written: node.TypeRefRange,
     parameter_count: u32,
+    logical_arguments: ?struct { start: u32, end: u32 } = null,
 
     pub const Argument = struct {
         reference: node.TypeRef,
@@ -7481,8 +7520,14 @@ pub const Typing = struct {
     /// a refused one settles to -- neither has a name worth printing.
     written_types: []const TypeId = &.{},
     type_applications: std.AutoHashMapUnmanaged(TokenId, TypeApplication) = .empty,
+    type_application_arguments: []const TypeId = &.{},
     associated_selections: std.AutoHashMapUnmanaged(TokenId, AssociatedSelectionRecord) = .empty,
     associated_arguments: []const TypeId = &.{},
+    associated_admissions: []const BoundAdmissionId = &.{},
+    bound_admissions: []const BoundAdmission = &.{},
+    bound_admission_inputs: []const BoundAdmissionInput = &.{},
+    bound_admission_starts: []const u32 = &.{},
+    bound_admission_sources: std.AutoHashMapUnmanaged(BoundAdmissionOwner, []const BoundAdmissionLanes) = .empty,
     /// Sparse: only parameters for which checking actually took a default.
     /// Logical type equality cannot distinguish a default from inference.
     call_type_defaults: std.AutoHashMapUnmanaged(CallTypeArgumentKey, DefaultSource) = .empty,
@@ -7524,6 +7569,19 @@ pub const Typing = struct {
         return self.type_applications.get(at);
     }
 
+    pub fn typeApplicationArgumentsAt(self: *const Typing, at: TokenId) ?[]const TypeId {
+        const application = self.type_applications.get(at) orelse return null;
+        const range = application.logical_arguments orelse return null;
+        return self.type_application_arguments[range.start..range.end];
+    }
+
+    pub fn admission(self: *const Typing, id: BoundAdmissionId) BoundAdmission {
+        return self.bound_admissions[id.index()];
+    }
+    pub fn admissionInputs(self: *const Typing, id: BoundAdmissionId) []const BoundAdmissionInput {
+        return self.bound_admission_inputs[self.bound_admission_starts[id.index()]..self.bound_admission_starts[id.index() + 1]];
+    }
+
     pub fn associatedSelectionAt(self: *const Typing, at: TokenId) ?AssociatedSelection {
         const row = self.associated_selections.get(at) orelse return null;
         return .{
@@ -7533,6 +7591,7 @@ pub const Typing = struct {
             .within = row.within,
             .args = self.associated_arguments[row.arguments.start..row.arguments.end],
             .source_bound = row.source_bound,
+            .admissions = self.associated_admissions[row.admissions.start..row.admissions.end],
         };
     }
 
@@ -7680,6 +7739,7 @@ pub const Typing = struct {
     pub fn deinit(self: *Typing, gpa: std.mem.Allocator) void {
         self.field_name_spellings.deinit(gpa);
         self.type_applications.deinit(gpa);
+        gpa.free(self.type_application_arguments);
         self.call_type_defaults.deinit(gpa);
         self.implementation_selections.deinit(gpa);
         self.literal_values.deinit(gpa);
@@ -7694,6 +7754,14 @@ pub const Typing = struct {
         self.field_names.deinit(gpa);
         self.binding_labels.deinit(gpa);
         self.type_selections.deinit(gpa);
+        gpa.free(self.associated_admissions);
+        for (self.bound_admissions) |state| gpa.free(state.args);
+        gpa.free(self.bound_admissions);
+        gpa.free(self.bound_admission_inputs);
+        gpa.free(self.bound_admission_starts);
+        var admission_sources = self.bound_admission_sources.valueIterator();
+        while (admission_sources.next()) |rows| gpa.free(rows.*);
+        self.bound_admission_sources.deinit(gpa);
         self.associated_selections.deinit(gpa);
         gpa.free(self.associated_arguments);
         self.value_names_in_type_slots.deinit(gpa);
@@ -8726,11 +8794,31 @@ pub const Typing = struct {
     /// Enumerate normalized promises on this exact subject in one scope.
     /// Returned argument slices borrow the immutable typing.
     pub fn appendBoundsWithin(self: *const Typing, gpa: std.mem.Allocator, owner: DeclId, subject: TypeId, out: *std.ArrayList(BoundTrait)) !void {
-        try out.appendSlice(gpa, self.boundsOn(subject));
+        return self.appendBoundsWithinProvenance(gpa, owner, subject, out, null);
+    }
+
+    /// The same canonical enumeration, with optional parallel source occurrence
+    /// identity for consumers which must retain the selected admitted recipe.
+    pub fn appendBoundsWithinProvenance(self: *const Typing, gpa: std.mem.Allocator, owner: DeclId, subject: TypeId, out: *std.ArrayList(BoundTrait), origins: ?*std.ArrayList(?BoundAdmissionOccurrence)) !void {
+        const own = self.boundsOn(subject);
+        // Preserve the ordinary query's bulk append and allocation pattern.
+        try out.appendSlice(gpa, own);
+        if (origins) |recorded| {
+            const source: ?BoundAdmissionOwner = if (self.standinOf(subject)) |standin|
+                .{ .declaration = standin.member }
+            else switch (self.get(subject)) {
+                .parameter => |parameter| .{ .parameter = .{ .declaration = DeclId.at(parameter.owner), .ordinal = parameter.index } },
+                else => null,
+            };
+            for (0..own.len) |row| try recorded.append(gpa, if (source) |key| .{ .source = key, .row = @intCast(row) } else null);
+        }
         var scope = owner;
         while (scope != .none) : (scope = self.contextual_constraints.parentOf(scope)) {
             for (self.contextual_constraints.run(scope)) |constraint| {
-                if (constraint.subject == subject) try out.appendSlice(gpa, constraint.demand.traits);
+                if (constraint.subject != subject) continue;
+                try out.appendSlice(gpa, constraint.demand.traits);
+                if (origins) |recorded| for (0..constraint.demand.traits.len) |row|
+                    try recorded.append(gpa, if (constraint.admission_source) |key| .{ .source = key, .row = @intCast(row) } else null);
             }
         }
     }

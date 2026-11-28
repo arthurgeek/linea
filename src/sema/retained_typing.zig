@@ -56,18 +56,19 @@ pub fn attach(gpa: Allocator, saved: *const types.Typing, relocation: Relocation
 fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, saved: *const types.Typing, relocation: Relocation, result: *types.Typing) !void {
     const name = field.name;
     if (comptime in(name, &.{
-        "literal_values",            "conversion_targets",    "integer_properties", "length_reads",        "selected_places",         "place_projections", "swizzles",
-        "implicit_test_successes",   "field_names",           "type_selections",    "contract_variants",   "readonly_places",         "carried_places",    "borrowed_temporaries",
-        "constant_values",           "contract_parameters",   "variant_uses",       "part_selections",     "interpolation_positions", "refused",           "folded_indices",
-        "field_name_spellings",      "traversal_positions",   "expansion_of_impl",  "try_conversions",     "declined_contracts",      "adopted_contracts", "binding_labels",
-        "call_type_defaults",        "type_applications",     "aliased",            "defaulted_contracts", "fixed_functions",         "refused_members",   "written_arrays",
-        "value_names_in_type_slots", "associated_selections",
+        "literal_values",            "conversion_targets",    "integer_properties",      "length_reads",        "selected_places",         "place_projections", "swizzles",
+        "implicit_test_successes",   "field_names",           "type_selections",         "contract_variants",   "readonly_places",         "carried_places",    "borrowed_temporaries",
+        "constant_values",           "contract_parameters",   "variant_uses",            "part_selections",     "interpolation_positions", "refused",           "folded_indices",
+        "field_name_spellings",      "traversal_positions",   "expansion_of_impl",       "try_conversions",     "declined_contracts",      "adopted_contracts", "binding_labels",
+        "call_type_defaults",        "type_applications",     "aliased",                 "defaulted_contracts", "fixed_functions",         "refused_members",   "written_arrays",
+        "value_names_in_type_slots", "associated_selections", "bound_admission_sources",
     })) {
         @field(result, name) = try mapMap(gpa, relocation, @field(saved, name));
     } else if (comptime in(name, &.{
-        "pool",            "closures",        "closure_release",             "raw_accesses", "float_math", "calls",       "recovered_call_args", "recovered_calls",
-        "function_values", "implementations", "suppressed_generated_bodies", "projected",    "traversals", "expansions",  "range_places",        "postfix",
-        "named",           "templates",       "instances",                   "owned_bounds", "standins",   "tuple_decls", "matrix_decl",
+        "pool",             "closures",               "closure_release",             "raw_accesses", "float_math", "calls",        "recovered_call_args", "recovered_calls",
+        "function_values",  "implementations",        "suppressed_generated_bodies", "projected",    "traversals", "expansions",   "range_places",        "postfix",
+        "bound_admissions", "bound_admission_inputs", "named",                       "templates",    "instances",  "owned_bounds", "standins",            "tuple_decls",
+        "matrix_decl",
     })) {
         @field(result, name) = try mapValue(gpa, relocation, @field(saved, name));
     } else if (comptime in(name, &.{ "expr_types", "construction_types" })) {
@@ -94,10 +95,10 @@ fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, sav
     } else if (comptime in(name, &.{ "supply_index", "defaults" })) {
         // Rebuilt below from relocated semantic records.
     } else if (comptime in(name, &.{
-        "capabilities",         "dependency_containment", "writer_containment",    "unshareable_containment", "constant_texts",        "constant_pool",   "constant_materializations", "variants",    "fields",
-        "interpolations",       "interpolation_pieces",   "interpolation_formats", "interpolation_borrows",   "interpolation_of",      "callable_params", "closure_args",              "template_of", "module_paths",
-        "instance_args",        "instance_of",            "owned_names",           "owned_contracts",         "owned_callable_bounds", "from_end",        "binding_types",             "generation",  "standin_args",
-        "associated_arguments", "standin_of",             "broken_types",          "alike_sources",           "templates_complete",
+        "capabilities",               "dependency_containment", "writer_containment",    "unshareable_containment", "constant_texts",        "constant_pool",   "constant_materializations", "variants",           "fields",
+        "interpolations",             "interpolation_pieces",   "interpolation_formats", "interpolation_borrows",   "interpolation_of",      "callable_params", "closure_args",              "template_of",        "module_paths",
+        "instance_args",              "instance_of",            "owned_names",           "owned_contracts",         "owned_callable_bounds", "from_end",        "binding_types",             "generation",         "standin_args",
+        "type_application_arguments", "associated_arguments",   "associated_admissions", "bound_admission_starts",  "standin_of",            "broken_types",    "alike_sources",             "templates_complete",
     })) {
         // Type, binding, closure, string and compact semantic-run IDs stay fixed.
     } else @compileError("classify retained Typing field: " ++ name);
@@ -421,4 +422,63 @@ test "associated selection recipes relocate syntax without changing argument run
     try std.testing.expect(attached.associatedSelectionAt(.at(2)) == null);
     try std.testing.expectEqualDeep(fresh, saved.associated_selections.get(.at(2)).?);
     try std.testing.expectEqualSlices(types.TypeId, saved.associated_arguments, attached.associated_arguments);
+}
+
+test "bound admission graphs relocate recipes and owners preserving state IDs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    saved.bound_admissions = &.{.{ .owner = .{ .parameter = .{ .declaration = .at(3), .ordinal = 1 } }, .representative = .at(4), .trait = .at(3), .args = &.{.u16}, .through_growing = false }};
+    saved.bound_admission_inputs = &.{.{
+        .to = @enumFromInt(0),
+        .source = .{ .inherited = .{
+            .from = @enumFromInt(0),
+            .within = .at(3),
+            .written = .{ .named = .{ .name = .at(4), .args = .{ .start = 2, .end = 3 } } },
+        } },
+    }};
+    saved.bound_admission_starts = &.{ 0, 1 };
+    saved.associated_admissions = &.{@enumFromInt(0)};
+    try saved.bound_admission_sources.put(gpa, .{ .parameter = .{ .declaration = .at(3), .ordinal = 1 } }, &.{.{ .ordinary = @enumFromInt(0) }});
+    const relocated = try attach(gpa, &saved, .{ .source = .{ .decls = 2, .tokens = 2, .type_refs = 2 }, .destination = .{ .decls = 5, .tokens = 6, .type_refs = 7 } });
+    const id: types.BoundAdmissionId = @enumFromInt(0);
+    const state = relocated.admission(id);
+    try std.testing.expectEqual(node.DeclId.at(6), state.owner.parameter.declaration);
+    try std.testing.expectEqual(node.DeclId.at(6), state.trait);
+    try std.testing.expectEqual(@import("../lexer/token.zig").TokenId.at(8), state.representative);
+    try std.testing.expectEqualSlices(types.TypeId, &.{.u16}, state.args);
+    const edge = relocated.admissionInputs(id)[0].source.inherited;
+    try std.testing.expectEqual(id, edge.from);
+    try std.testing.expectEqual(node.DeclId.at(6), edge.within);
+    try std.testing.expectEqual(@import("../lexer/token.zig").TokenId.at(8), edge.written.named.name);
+    try std.testing.expectEqual(@as(u32, 7), edge.written.named.args.start);
+    try std.testing.expectEqual(@as(u32, 8), edge.written.named.args.end);
+    try std.testing.expect(relocated.bound_admission_sources.contains(.{ .parameter = .{ .declaration = .at(6), .ordinal = 1 } }));
+    try std.testing.expectEqual(node.DeclId.at(3), saved.admission(id).trait);
+}
+
+test "logical type application argument runs preserve indices during source relocation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    saved.type_application_arguments = &.{ .u8, .u16, .u32 };
+    const prefix: types.TypeApplication = .{ .declaration = .at(1), .within = .at(0), .written = .{ .start = 0, .end = 2 }, .parameter_count = 1, .logical_arguments = .{ .start = 0, .end = 1 } };
+    const fresh: types.TypeApplication = .{ .declaration = .at(2), .within = .at(3), .written = .{ .start = 2, .end = 4 }, .parameter_count = 2, .logical_arguments = .{ .start = 1, .end = 3 } };
+    try saved.type_applications.put(gpa, .at(1), prefix);
+    try saved.type_applications.put(gpa, .at(2), fresh);
+    try saved.type_applications.put(gpa, .at(0), .{ .declaration = .at(1), .within = .at(0), .written = .empty, .parameter_count = 0, .logical_arguments = .{ .start = 3, .end = 3 } });
+    try saved.type_applications.put(gpa, .at(3), .{ .declaration = .at(2), .within = .at(3), .written = .empty, .parameter_count = 1 });
+    const relocation: Relocation = .{ .source = .{ .decls = 2, .tokens = 2, .type_refs = 2 }, .destination = .{ .decls = 5, .tokens = 6, .type_refs = 7 } };
+    const attached = try attach(gpa, &saved, relocation);
+    try std.testing.expectEqualDeep(prefix, attached.typeApplicationAt(.at(1)).?);
+    try std.testing.expectEqual(node.DeclId.at(5), attached.typeApplicationAt(.at(6)).?.declaration);
+    try std.testing.expectEqual(node.DeclId.at(6), attached.typeApplicationAt(.at(6)).?.within);
+    try std.testing.expectEqual(@as(u32, 7), attached.typeApplicationAt(.at(6)).?.written.start);
+    try std.testing.expectEqualSlices(types.TypeId, &.{ .u16, .u32 }, attached.typeApplicationArgumentsAt(.at(6)).?);
+    try std.testing.expectEqualSlices(types.TypeId, &.{.u8}, attached.typeApplicationArgumentsAt(.at(1)).?);
+    try std.testing.expectEqual(@as(usize, 0), attached.typeApplicationArgumentsAt(.at(0)).?.len);
+    try std.testing.expect(attached.typeApplicationArgumentsAt(.at(7)) == null);
+    try std.testing.expectEqualDeep(fresh, saved.typeApplicationAt(.at(2)).?);
 }

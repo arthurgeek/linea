@@ -775,6 +775,8 @@ fn typecheckInternal(
     defer c.type_selections.deinit(gpa);
     defer c.associated_selections.deinit(gpa);
     defer c.associated_arguments.deinit(gpa);
+    defer c.associated_admissions.deinit(gpa);
+    defer c.bound_admissions.deinit(gpa);
     defer c.value_names_in_type_slots.deinit(gpa);
     defer c.contract_variants.deinit(gpa);
     defer c.readonly_places.deinit(gpa);
@@ -795,6 +797,7 @@ fn typecheckInternal(
     }
     defer c.field_name_spellings.deinit(gpa);
     defer c.type_applications.deinit(gpa);
+    defer c.type_application_arguments.deinit(gpa);
     defer c.call_type_defaults.deinit(gpa);
     defer c.decl_of_type.deinit(gpa);
     defer c.named_postfix_functions.deinit(gpa);
@@ -1173,9 +1176,10 @@ fn typecheckInternal(
     for (0..ast.declCount()) |i| {
         const d = node.DeclId.at(@intCast(i));
         if (ast.declTag(d) != .associated_type) continue;
-        c.declared_traits[i] = try c.traitsBounding(
+        c.declared_traits[i] = try c.traitsBoundingSource(
             .{ .module = program.moduleOf(d), .owner = d },
             ast.declBounds(d),
+            .{ .declaration = d },
         );
     }
     c.builder.declared_traits = c.declared_traits;
@@ -1354,9 +1358,10 @@ fn typecheckInternal(
     for (0..ast.declCount()) |i| {
         const d = node.DeclId.at(@intCast(i));
         for (ast.declTypeParams(d), 0..) |_, k| {
-            const traits = try c.traitsBounding(
+            const traits = try c.traitsBoundingSource(
                 .{ .module = program.moduleOf(d), .owner = d },
                 c.parameterBounds(d, k),
+                .{ .parameter = .{ .declaration = d, .ordinal = @intCast(k) } },
             );
             try c.builder.setBoundTraits(param_types[i][k], traits);
         }
@@ -1377,9 +1382,10 @@ fn typecheckInternal(
         const d = node.DeclId.at(@intCast(i));
         if (ast.declTag(d) != .associated_type) continue;
         const previous = c.declared_traits[i];
-        const current = try c.traitsBounding(
+        const current = try c.traitsBoundingSource(
             .{ .module = program.moduleOf(d), .owner = d },
             ast.declBounds(d),
+            .{ .declaration = d },
         );
         errdefer types_mod.freeBoundTraits(gpa, current);
         try c.builder.owned_bounds.append(gpa, previous);
@@ -1430,9 +1436,10 @@ fn typecheckInternal(
         defer c.self_at_call = null;
         for (ast.declTypeParams(d), 0..) |_, k| {
             const bounds = c.parameterBounds(d, k);
-            const admits = try c.traitsBounding(
+            const admits = try c.traitsBoundingSource(
                 .{ .module = program.moduleOf(d), .owner = d },
                 bounds,
+                .{ .parameter = .{ .declaration = d, .ordinal = @intCast(k) } },
             );
             try c.builder.setBoundTraits(param_types[i][k], admits);
             var owned = try c.callablesBounding(
@@ -2008,6 +2015,12 @@ fn typecheckInternal(
         };
     }
     errdefer if (captured_seed) |seed| freeRetained(gpa, seed.*);
+    var bound_admissions = try c.bound_admissions.finish(gpa);
+    errdefer if (!handed_over) bound_admissions.deinit(gpa);
+    const associated_admissions = try c.associated_admissions.toOwnedSlice(gpa);
+    errdefer if (!handed_over) gpa.free(associated_admissions);
+    const type_application_arguments = try c.type_application_arguments.toOwnedSlice(gpa);
+    errdefer if (!handed_over) gpa.free(type_application_arguments);
     const associated_arguments = try c.associated_arguments.toOwnedSlice(gpa);
     errdefer if (!handed_over) gpa.free(associated_arguments);
     // The checker transfers its graph below; reopened builders clone borrowed graphs.
@@ -2035,6 +2048,11 @@ fn typecheckInternal(
     typing.type_selections = c.type_selections;
     c.type_selections = .empty;
     typing.associated_arguments = associated_arguments;
+    typing.associated_admissions = associated_admissions;
+    typing.bound_admissions = bound_admissions.states;
+    typing.bound_admission_inputs = bound_admissions.inputs;
+    typing.bound_admission_starts = bound_admissions.starts;
+    typing.bound_admission_sources = bound_admissions.sources;
     typing.associated_selections = c.associated_selections;
     c.associated_selections = .empty;
     typing.value_names_in_type_slots = c.value_names_in_type_slots;
@@ -2130,6 +2148,7 @@ fn typecheckInternal(
     // Handed on rather than freed: what a written type settled to is the
     // checker's answer, and every renderer below here was working it out again.
     typing.written_types = c.written_types;
+    typing.type_application_arguments = type_application_arguments;
     typing.type_applications = c.type_applications;
     c.type_applications = .empty;
     typing.call_type_defaults = c.call_type_defaults;
@@ -3140,6 +3159,7 @@ test "keepReached keeps the entry each name reaches" {
 /// One eligible associated declaration and its complete trait key.
 /// Argument storage belongs to the immutable typing used for lookup.
 pub const Associated = struct { sig: DeclId, trait: DeclId, args: []const TypeId };
+pub const AssociatedOccurrence = struct { candidate: u32, occurrence: types_mod.BoundAdmissionOccurrence };
 
 /// What `x.f()` and `Type.f()` may mean, and the one place that decides it.
 ///
@@ -3387,24 +3407,35 @@ pub const Reach = struct {
     /// Associated names use exact-subject promises first, then the same
     /// visible trait enumeration and prepared applicability as operations.
     pub fn associated(self: Reach, gpa: std.mem.Allocator, held: TypeId, wanted: ?StringId, out: *std.ArrayList(Associated)) !void {
+        return self.associatedProvenance(gpa, held, wanted, out, null);
+    }
+    pub fn associatedProvenance(self: Reach, gpa: std.mem.Allocator, held: TypeId, wanted: ?StringId, out: *std.ArrayList(Associated), origins: ?*std.ArrayList(AssociatedOccurrence)) !void {
         if (held == .poison) return;
         var bounds: std.ArrayList(types_mod.BoundTrait) = .empty;
         defer bounds.deinit(gpa);
-        try self.typing.appendBoundsWithin(gpa, self.scope, held, &bounds);
+        var occurrences: std.ArrayList(?types_mod.BoundAdmissionOccurrence) = .empty;
+        defer occurrences.deinit(gpa);
+        var recorded_occurrences: std.AutoHashMapUnmanaged(AssociatedOccurrence, void) = .empty;
+        defer recorded_occurrences.deinit(gpa);
+        try self.typing.appendBoundsWithinProvenance(gpa, self.scope, held, &bounds, if (origins != null) &occurrences else null);
         // Every key already in `out` and every one added here, so a key
         // reached along two routes is appended once without comparing it with
         // each key before it.
         var present: AssociatedSet = .empty;
         defer present.deinit(gpa);
-        for (out.items) |entry| try present.put(gpa, entry, {});
+        for (out.items, 0..) |entry, ordinal| try present.put(gpa, entry, @intCast(ordinal));
         const first = out.items.len;
-        for (bounds.items) |bound| {
+        for (bounds.items, 0..) |bound, bound_ordinal| {
             const trait = bound.trait;
             var members = self.res.signatures.typesOf(self.ast, trait);
             while (members.next()) |sig| {
                 if (!settlesAType(self.ast, sig)) continue;
                 if (wanted) |name| if (self.ast.tokenName(self.ast.declName(sig)) != name) continue;
-                try appendAssociated(gpa, out, &present, .{ .sig = sig, .trait = trait, .args = bound.args });
+                const candidate = try appendAssociated(gpa, out, &present, .{ .sig = sig, .trait = trait, .args = bound.args });
+                if (origins) |recorded| if (occurrences.items[bound_ordinal]) |occurrence| {
+                    const entry: AssociatedOccurrence = .{ .candidate = candidate, .occurrence = occurrence };
+                    if (!(try recorded_occurrences.getOrPut(gpa, entry)).found_existing) try recorded.append(gpa, entry);
+                };
             }
         }
         if (wanted != null and out.items.len != first) return;
@@ -3422,13 +3453,13 @@ pub const Reach = struct {
             if (promised.contains(self.ast.tokenName(self.ast.declName(candidate.sig)))) continue;
             keys.clearRetainingCapacity();
             _ = try self.index.keys(gpa, self.impls, self.typing, candidate.trait, held, self.scope, &keys);
-            for (keys.items) |args| try appendAssociated(gpa, out, &present, .{ .sig = candidate.sig, .trait = candidate.trait, .args = args });
+            for (keys.items) |args| _ = try appendAssociated(gpa, out, &present, .{ .sig = candidate.sig, .trait = candidate.trait, .args = args });
         }
     }
 
     /// Associated keys compared whole: the member, its trait and the trait's
     /// arguments.
-    const AssociatedSet = std.HashMapUnmanaged(Associated, void, struct {
+    const AssociatedSet = std.HashMapUnmanaged(Associated, u32, struct {
         pub fn hash(_: @This(), key: Associated) u64 {
             var h: std.hash.Wyhash = .init(@intFromEnum(key.sig));
             h.update(std.mem.asBytes(&key.trait));
@@ -3440,10 +3471,14 @@ pub const Reach = struct {
         }
     }, std.hash_map.default_max_load_percentage);
 
-    fn appendAssociated(gpa: std.mem.Allocator, out: *std.ArrayList(Associated), present: *AssociatedSet, candidate: Associated) !void {
+    fn appendAssociated(gpa: std.mem.Allocator, out: *std.ArrayList(Associated), present: *AssociatedSet, candidate: Associated) !u32 {
         const entry = try present.getOrPut(gpa, candidate);
-        if (entry.found_existing) return;
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = present.remove(candidate);
+        const index = std.math.cast(u32, out.items.len) orelse return error.OutOfMemory;
         try out.append(gpa, candidate);
+        entry.value_ptr.* = index;
+        return index;
     }
 
     /// The trait that would declare `wanted` for `held` if this module could
@@ -6233,6 +6268,117 @@ pub const LabelSources = struct {
     }
 };
 
+/// Pass-owned index of original accepted bound transitions. No closure is run here.
+const BoundAdmissionBuilder = struct {
+    const State = types_mod.BoundAdmission;
+    const Id = types_mod.BoundAdmissionId;
+    const Input = types_mod.BoundAdmissionInput;
+    const Owner = types_mod.BoundAdmissionOwner;
+    const Lanes = types_mod.BoundAdmissionLanes;
+    const Context = struct {
+        pub fn hash(_: @This(), key: State) u64 {
+            var h: std.hash.Wyhash = .init(0);
+            std.hash.autoHash(&h, key.owner);
+            std.hash.autoHash(&h, key.representative);
+            std.hash.autoHash(&h, key.trait);
+            std.hash.autoHash(&h, key.through_growing);
+            h.update(std.mem.sliceAsBytes(key.args));
+            return h.final();
+        }
+        pub fn eql(_: @This(), a: State, b: State) bool {
+            return std.meta.eql(a.owner, b.owner) and a.representative == b.representative and a.trait == b.trait and a.through_growing == b.through_growing and std.mem.eql(TypeId, a.args, b.args);
+        }
+    };
+    states: std.ArrayList(State) = .empty,
+    inputs: std.ArrayList(Input) = .empty,
+    index: std.HashMapUnmanaged(State, Id, Context, 80) = .empty,
+    input_index: std.AutoHashMapUnmanaged(Input, void) = .empty,
+    sources: std.AutoHashMapUnmanaged(Owner, []const Lanes) = .empty,
+
+    fn deinit(self: *BoundAdmissionBuilder, gpa: std.mem.Allocator) void {
+        for (self.states.items) |row| gpa.free(row.args);
+        self.states.deinit(gpa);
+        self.inputs.deinit(gpa);
+        self.index.deinit(gpa);
+        self.input_index.deinit(gpa);
+        var rows = self.sources.valueIterator();
+        while (rows.next()) |run| gpa.free(run.*);
+        self.sources.deinit(gpa);
+    }
+    fn state(self: *BoundAdmissionBuilder, gpa: std.mem.Allocator, key: State) !Id {
+        if (self.index.get(key)) |known| return known;
+        var owned = key;
+        owned.args = try gpa.dupe(TypeId, key.args);
+        errdefer gpa.free(owned.args);
+        const id: Id = @enumFromInt(std.math.cast(u32, self.states.items.len) orelse return error.OutOfMemory);
+        try self.states.ensureUnusedCapacity(gpa, 1);
+        try self.index.put(gpa, owned, id);
+        self.states.appendAssumeCapacity(owned);
+        return id;
+    }
+    fn input(self: *BoundAdmissionBuilder, gpa: std.mem.Allocator, edge: Input) !void {
+        const held = try self.input_index.getOrPut(gpa, edge);
+        if (held.found_existing) return;
+        errdefer _ = self.input_index.remove(edge);
+        try self.inputs.append(gpa, edge);
+    }
+    fn publish(self: *BoundAdmissionBuilder, gpa: std.mem.Allocator, owner: Owner, rows: []const Lanes) !void {
+        const owned = try gpa.dupe(Lanes, rows);
+        errdefer gpa.free(owned);
+        const entry = try self.sources.getOrPut(gpa, owner);
+        if (entry.found_existing) gpa.free(entry.value_ptr.*);
+        entry.value_ptr.* = owned;
+    }
+    fn seed(self: *BoundAdmissionBuilder, gpa: std.mem.Allocator, saved: *const Typing) !void {
+        for (saved.bound_admissions, 0..) |state_row, ordinal| {
+            const id = try self.state(gpa, state_row);
+            std.debug.assert(id.index() == ordinal);
+        }
+        for (saved.bound_admission_inputs) |edge| try self.input(gpa, edge);
+        var source = saved.bound_admission_sources.iterator();
+        while (source.next()) |entry| try self.publish(gpa, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    const Owned = struct {
+        states: []const State,
+        inputs: []const Input,
+        starts: []const u32,
+        sources: std.AutoHashMapUnmanaged(Owner, []const Lanes),
+        fn deinit(self: *Owned, gpa: std.mem.Allocator) void {
+            for (self.states) |row| gpa.free(row.args);
+            gpa.free(self.states);
+            gpa.free(self.inputs);
+            gpa.free(self.starts);
+            var rows = self.sources.valueIterator();
+            while (rows.next()) |run| gpa.free(run.*);
+            self.sources.deinit(gpa);
+        }
+    };
+    fn finish(self: *BoundAdmissionBuilder, gpa: std.mem.Allocator) !Owned {
+        if (self.states.items.len == 0) {
+            const sources = self.sources;
+            self.sources = .empty;
+            return .{ .states = &.{}, .inputs = &.{}, .starts = &.{}, .sources = sources };
+        }
+        const starts = try gpa.alloc(u32, self.states.items.len + 1);
+        errdefer gpa.free(starts);
+        @memset(starts, 0);
+        for (self.inputs.items) |edge| starts[edge.to.index() + 1] = std.math.add(u32, starts[edge.to.index() + 1], 1) catch return error.OutOfMemory;
+        for (1..starts.len) |at| starts[at] = std.math.add(u32, starts[at], starts[at - 1]) catch return error.OutOfMemory;
+        const inputs = try gpa.alloc(Input, self.inputs.items.len);
+        errdefer gpa.free(inputs);
+        const cursor = try gpa.dupe(u32, starts);
+        defer gpa.free(cursor);
+        for (self.inputs.items) |edge| {
+            inputs[cursor[edge.to.index()]] = edge;
+            cursor[edge.to.index()] += 1;
+        }
+        const states = try self.states.toOwnedSlice(gpa);
+        const sources = self.sources;
+        self.sources = .empty;
+        return .{ .states = states, .inputs = inputs, .starts = starts, .sources = sources };
+    }
+};
+
 const Checker = struct {
     const CallableDefaultSite = struct {
         module: ModuleId,
@@ -6569,6 +6715,7 @@ const Checker = struct {
     /// minted, and failing there would strand it.
     written_types: []TypeId = &.{},
     type_applications: std.AutoHashMapUnmanaged(TokenId, types_mod.TypeApplication) = .empty,
+    type_application_arguments: std.ArrayList(TypeId) = .empty,
     /// Which arms name none of what the variant they select carries.
     variant_uses: std.AutoHashMapUnmanaged(ExprId, types_mod.VariantUse) = .empty,
     /// What each accepted part of a pattern selects; see `Typing`.
@@ -6603,6 +6750,8 @@ const Checker = struct {
     type_selections: std.AutoHashMapUnmanaged(TokenId, types_mod.TypeSelection) = .empty,
     associated_selections: std.AutoHashMapUnmanaged(TokenId, types_mod.AssociatedSelectionRecord) = .empty,
     associated_arguments: std.ArrayList(TypeId) = .empty,
+    associated_admissions: std.ArrayList(types_mod.BoundAdmissionId) = .empty,
+    bound_admissions: BoundAdmissionBuilder = .{},
     value_names_in_type_slots: std.AutoHashMapUnmanaged(TokenId, void) = .empty,
     contract_variants: std.AutoHashMapUnmanaged(TokenId, types_mod.VariantIdentity) = .empty,
     readonly_places: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
@@ -7057,6 +7206,7 @@ const Checker = struct {
         @memcpy(self.expression_owners[0..prefix.seed.expression_owners.len], prefix.seed.expression_owners);
         @memcpy(self.binding_owners[0..prefix.seed.binding_owners.len], prefix.seed.binding_owners);
         for (prefix.seed.declarations, 0..) |checked, i| self.defaults_folded[i] = checked;
+        try self.type_application_arguments.appendSlice(gpa, saved.type_application_arguments);
         for (0..saved.binding_types.len()) |i| self.constant_taken[i] = self.res.kindOf(BindingId.at(@intCast(i))) == .constant;
         inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
             @field(self, field) = try @field(saved, field).clone(gpa);
@@ -7070,6 +7220,8 @@ const Checker = struct {
         self.defaults.values = try saved.defaults.values.clone(gpa);
         self.associated_selections = try saved.associated_selections.clone(gpa);
         try self.associated_arguments.appendSlice(gpa, saved.associated_arguments);
+        try self.associated_admissions.appendSlice(gpa, saved.associated_admissions);
+        try self.bound_admissions.seed(gpa, saved);
         self.written_arrays = try saved.written_arrays.clone(gpa);
         inline for (.{ "calls", "recovered_call_args", "recovered_calls", "function_values", "postfix", "named", "projected", "traversals", "expansions", "range_places" }) |field| {
             for (@field(saved, field)) |row| try @field(self, field).append(gpa, try copyRetained(gpa, row));
@@ -7216,7 +7368,14 @@ const Checker = struct {
                     .parameter => {},
                 }
                 const context: BoundInterning = .{ .module = self.program.moduleOf(d), .owner = d };
-                const traits = try self.traitsBounding(context, requirements);
+                // Parameter records already group exactly parameterBounds' inline
+                // and where promises. Reuse that canonical source graph; only
+                // projected subjects have their own normalized constraint source.
+                const admission_source: types_mod.BoundAdmissionOwner = switch (constraint.subject) {
+                    .parameter => |ordinal| .{ .parameter = .{ .declaration = d, .ordinal = ordinal } },
+                    .written => .{ .constraint = .{ .declaration = d, .ordinal = @intCast(at - range.start) } },
+                };
+                const traits = try self.traitsBoundingSource(context, requirements, admission_source);
                 errdefer types_mod.freeBoundTraits(self.gpa, traits);
                 // Every `Integer` is `Owned` and `Shareable`, so an `Integer`
                 // clause on an associated type promises what an `Owned` and a
@@ -7240,6 +7399,7 @@ const Checker = struct {
                 const callables = try self.callablesBounding(context, requirements, traits);
                 errdefer if (callables.len > 0) self.gpa.free(callables);
                 try contextual.append(self.gpa, .{
+                    .admission_source = admission_source,
                     .subject = resolved,
                     .demand = .{
                         .traits = traits,
@@ -10223,6 +10383,21 @@ const Checker = struct {
         return step;
     }
 
+    fn recordsAssociatedSource(self: *const Checker, owner: DeclId, ref: node.TypeRef, receiver: TypeId) bool {
+        if (ref.name == .none or receiver == .poison or self.refusedBefore(ref.name)) return false;
+        // A call may read a shared trait signature at its concrete Self. The
+        // source row describes the authored template, never that caller.
+        if (owner != .none and self.ast.declIsSignature(owner) and self.self_at_call != null) {
+            const held = self.builder.get(receiver);
+            if (held != .parameter or held.parameter.owner != owner.index() or
+                held.parameter.index != self.ast.declTypeParams(owner).len) return false;
+        }
+        if (ref.dot != .none) if (self.type_selections.get(ref.dot)) |selection| {
+            if (selection.base != .poison and selection.base != receiver) return false;
+        };
+        return true;
+    }
+
     fn noteAssociatedSelection(
         self: *Checker,
         owner: DeclId,
@@ -10232,28 +10407,25 @@ const Checker = struct {
         receiver: TypeId,
         member: DeclId,
         source_bound: ?types_mod.AssociatedBoundSource,
+        admissions: []const types_mod.BoundAdmissionId,
     ) std.mem.Allocator.Error!void {
-        if (ref.name == .none or receiver == .poison or self.refusedBefore(ref.name)) return;
-        // A call may read a shared trait signature at its concrete Self. The
-        // source row describes the authored template, never that caller.
-        if (owner != .none and self.ast.declIsSignature(owner) and self.self_at_call != null) {
-            const held = self.builder.get(receiver);
-            if (held != .parameter or held.parameter.owner != owner.index() or
-                held.parameter.index != self.ast.declTypeParams(owner).len) return;
-        }
-        if (ref.dot != .none) if (self.type_selections.get(ref.dot)) |selection| {
-            if (selection.base != .poison and selection.base != receiver) return;
-        };
+        if (!self.recordsAssociatedSource(owner, ref, receiver)) return;
         if (self.associated_selections.get(ref.name)) |old| {
             if (old.trait == trait and old.receiver == receiver and old.member == member and old.within == owner and
                 std.meta.eql(old.source_bound, source_bound) and
+                std.mem.eql(types_mod.BoundAdmissionId, self.associated_admissions.items[old.admissions.start..old.admissions.end], admissions) and
                 std.mem.eql(TypeId, self.associated_arguments.items[old.arguments.start..old.arguments.end], args)) return;
         }
         const start = std.math.cast(u32, self.associated_arguments.items.len) orelse return error.OutOfMemory;
         const total = std.math.add(usize, self.associated_arguments.items.len, args.len) catch return error.OutOfMemory;
         const end = std.math.cast(u32, total) orelse return error.OutOfMemory;
+        const admission_start = std.math.cast(u32, self.associated_admissions.items.len) orelse return error.OutOfMemory;
+        const admission_total = std.math.add(usize, self.associated_admissions.items.len, admissions.len) catch return error.OutOfMemory;
+        const admission_end = std.math.cast(u32, admission_total) orelse return error.OutOfMemory;
         try self.associated_selections.ensureUnusedCapacity(self.gpa, 1);
-        try self.associated_arguments.appendSlice(self.gpa, args);
+        try self.associated_arguments.ensureUnusedCapacity(self.gpa, args.len);
+        try self.associated_admissions.appendSlice(self.gpa, admissions);
+        self.associated_arguments.appendSliceAssumeCapacity(args);
         self.associated_selections.putAssumeCapacity(ref.name, .{
             .trait = trait,
             .receiver = receiver,
@@ -10261,6 +10433,7 @@ const Checker = struct {
             .within = owner,
             .arguments = .{ .start = start, .end = end },
             .source_bound = source_bound,
+            .admissions = .{ .start = admission_start, .end = admission_end },
         });
     }
 
@@ -10553,6 +10726,10 @@ const Checker = struct {
             return self.throughBounds(owner, ref, run, .{
                 .bounds = self.boundsOnParameter(head.ty),
                 .admitted = self.builder.boundsOn(head.ty),
+                .admission_source = switch (self.builder.get(head.ty)) {
+                    .parameter => |p| .{ .parameter = .{ .declaration = DeclId.at(p.owner), .ordinal = p.index } },
+                    else => null,
+                },
                 .named = base.name,
                 .ty = head.ty,
                 .settled_once = true,
@@ -10563,6 +10740,7 @@ const Checker = struct {
             return self.throughBounds(owner, ref, run, .{
                 .bounds = self.ast.declBounds(from.declared),
                 .admitted = self.builder.traitsDeclaredFor(@intCast(from.declared.index())),
+                .admission_source = .{ .declaration = from.declared },
                 .named = from.named,
                 .ty = from.ty,
                 .settled_once = from.settled_once,
@@ -10595,7 +10773,9 @@ const Checker = struct {
         reach.scope = scope;
         var candidates: std.ArrayList(Associated) = .empty;
         defer candidates.deinit(self.gpa);
-        try reach.associated(self.gpa, held, self.ast.tokenName(ref.name), &candidates);
+        var occurrences: std.ArrayList(AssociatedOccurrence) = .empty;
+        defer occurrences.deinit(self.gpa);
+        try reach.associatedProvenance(self.gpa, held, self.ast.tokenName(ref.name), &candidates, &occurrences);
         if (candidates.items.len != 1) {
             try self.noteRefused(run.last);
             if (candidates.items.len == 0) {
@@ -10606,11 +10786,22 @@ const Checker = struct {
             return .{};
         }
         const selected = candidates.items[0];
+        // Snapshot the selected admitted IDs before settling can reenter
+        // type interning; never recover them from logical arguments afterward.
+        var admissions: std.ArrayList(types_mod.BoundAdmissionId) = .empty;
+        defer admissions.deinit(self.gpa);
+        for (occurrences.items) |occurrence| {
+            std.debug.assert(occurrence.candidate == 0); // Exactly one candidate survived the existing check above.
+            const rows = self.bound_admissions.sources.get(occurrence.occurrence.source) orelse continue;
+            const lanes = rows[occurrence.occurrence.row];
+            if (lanes.ordinary) |id| try admissions.append(self.gpa, id);
+            if (lanes.grown) |id| try admissions.append(self.gpa, id);
+        }
         // Interning can move pool arrays backing the selected key.
         const args = try self.gpa.dupe(TypeId, selected.args);
         defer self.gpa.free(args);
         const settled = try self.settledReference(run, scope, selected.trait.index(), args, held, selected.sig, self.ast.tokenText(ref.name));
-        if (settled.ty != .poison) try self.noteAssociatedSelection(owner, ref, selected.trait, args, held, selected.sig, null);
+        if (settled.ty != .poison) try self.noteAssociatedSelection(owner, ref, selected.trait, args, held, selected.sig, null, admissions.items);
         return .{ .ty = settled.ty, .declared = selected.sig, .named = ref.name, .settled_once = true, .head_definition = settled.head_definition };
     }
 
@@ -10656,6 +10847,7 @@ const Checker = struct {
         /// The keys admitted by these declarations, including inherited bounds.
         /// A settled associated type still selects through its declared keys.
         admitted: []const types_mod.BoundTrait,
+        admission_source: ?types_mod.BoundAdmissionOwner = null,
         named: TokenId,
         ty: TypeId,
         settled_once: bool,
@@ -10758,7 +10950,7 @@ const Checker = struct {
         // terms of it.
         const settled = try self.builder.settledByWithin(self.generic, reading.impl, sig, reading.impl_args) orelse return .{};
 
-        try self.noteAssociatedSelection(owner, ref, reading.trait, reading.impl.args, reading.impl.ty, sig, null);
+        try self.noteAssociatedSelection(owner, ref, reading.trait, reading.impl.args, reading.impl.ty, sig, null, &.{});
 
         return .{
             .ty = settled,
@@ -10890,7 +11082,10 @@ const Checker = struct {
         // requires `Lookup[UInt64]` is the same two in either order. Two
         // written bounds of one trait were already counted as two
         // declarations, so a second entry here is one a supertrait requires.
-        const admitted = admittedAt(through.admitted, trait);
+        var selected_admissions: std.ArrayList(types_mod.BoundAdmissionId) = .empty;
+        defer selected_admissions.deinit(self.gpa);
+        const admission_rows = if (through.admission_source) |source| self.bound_admissions.sources.get(source) else null;
+        const admitted = try admittedAt(through.admitted, trait, if (admission_rows) |rows| .{ .gpa = self.gpa, .rows = rows, .selected = &selected_admissions } else null);
         if (admitted == .several) return self.refuseRequiredTwice(ref, run, self.ast.tokenText(through.named), trait, at);
         const supplied_args = if (!found.inherited)
             self.boundArgsWritten(through.admitted, trait, .{ .named = .{ .name = found.bound, .args = found.args } })
@@ -10916,7 +11111,7 @@ const Checker = struct {
             .trait = found.bound_trait,
             .within = owner,
             .written = found.written,
-        });
+        }, selected_admissions.items);
         return .{
             .ty = settled.ty,
             .declared = sig,
@@ -10969,9 +11164,17 @@ const Checker = struct {
         at: TokenId,
     ) std.mem.Allocator.Error!Selected {
         const sig = try self.declaredTypeNamed(declaring, run, at) orelse return .{};
-        const closure = try self.traitsBounding(.{ .module = self.program.moduleOf(sub), .owner = sub }, self.ast.declBounds(sub));
+        const authored = self.recordsAssociatedSource(owner, ref, held);
+        const source: types_mod.BoundAdmissionOwner = .{ .declaration = sub };
+        const closure = if (authored)
+            try self.traitsBoundingSource(.{ .module = self.program.moduleOf(sub), .owner = sub }, self.ast.declBounds(sub), source)
+        else
+            try self.traitsBounding(.{ .module = self.program.moduleOf(sub), .owner = sub }, self.ast.declBounds(sub));
         defer types_mod.freeBoundTraits(self.gpa, closure);
-        const raw = switch (admittedAt(closure, declaring)) {
+        var selected_admissions: std.ArrayList(types_mod.BoundAdmissionId) = .empty;
+        defer selected_admissions.deinit(self.gpa);
+        const rows = if (authored) self.bound_admissions.sources.get(source) else null;
+        const raw = switch (try admittedAt(closure, declaring, if (rows) |run_rows| .{ .gpa = self.gpa, .rows = run_rows, .selected = &selected_admissions } else null)) {
             .one => |admitted| admitted,
             .several => return self.refuseRequiredTwice(ref, run, "Self", declaring, at),
         };
@@ -10989,7 +11192,7 @@ const Checker = struct {
             .trait = raw.trait,
             .within = sub,
             .written = raw.written,
-        });
+        }, selected_admissions.items);
         return .{
             .ty = settled.ty,
             .declared = sig,
@@ -11003,10 +11206,16 @@ const Checker = struct {
     /// where the bounds require it at two different argument lists.
     const Admitted = union(enum) { one: types_mod.BoundTrait, several };
 
-    fn admittedAt(bounds: []const types_mod.BoundTrait, trait: node.DeclId) Admitted {
+    fn admittedAt(bounds: []const types_mod.BoundTrait, trait: node.DeclId, trace: ?struct { gpa: std.mem.Allocator, rows: []const types_mod.BoundAdmissionLanes, selected: *std.ArrayList(types_mod.BoundAdmissionId) }) std.mem.Allocator.Error!Admitted {
         var first: ?types_mod.BoundTrait = null;
-        for (bounds) |b| {
+        if (trace) |held| std.debug.assert(held.rows.len == bounds.len);
+        for (bounds, 0..) |b, ordinal| {
             if (b.trait != trait) continue;
+            if (trace) |held| {
+                const lanes = held.rows[ordinal];
+                if (lanes.ordinary) |id| try held.selected.append(held.gpa, id);
+                if (lanes.grown) |id| try held.selected.append(held.gpa, id);
+            }
             if (first) |seen| {
                 if (!std.mem.eql(TypeId, seen.args, b.args)) return .several;
             } else first = b;
@@ -11180,7 +11389,7 @@ const Checker = struct {
             sig,
             self.ast.tokenText(at),
         ));
-        if (settled != .poison) try self.noteAssociatedSelection(owner, ref, trait, trait_args, held, sig, null);
+        if (settled != .poison) try self.noteAssociatedSelection(owner, ref, trait, trait_args, held, sig, null, &.{});
         return .{
             .ty = settled,
             .declared = sig,
@@ -11604,16 +11813,29 @@ const Checker = struct {
         );
     }
 
-    fn noteTypeApplication(self: *Checker, owner: DeclId, at: TokenId, declaration: DeclId, written: node.TypeRefRange, count: usize) !void {
+    fn noteTypeApplication(self: *Checker, owner: DeclId, at: TokenId, declaration: DeclId, written: node.TypeRefRange, supplied: []const TypeId) !void {
         if (at == .none) return;
         // As with writtenType, a signature token retains its declaration's
         // reading, never a later call's temporary Self substitution.
         if (self.self_settled and self.ast.declIsSignature(owner)) return;
-        const recipe: types_mod.TypeApplication = .{ .declaration = declaration, .within = owner, .written = written, .parameter_count = @intCast(count) };
-        const entry = try self.type_applications.getOrPut(self.gpa, at);
-        if (entry.found_existing) {
-            std.debug.assert(std.meta.eql(entry.value_ptr.*, recipe));
-        } else entry.value_ptr.* = recipe;
+        var recipe: types_mod.TypeApplication = .{ .declaration = declaration, .within = owner, .written = written, .parameter_count = std.math.cast(u32, supplied.len) orelse return error.OutOfMemory };
+        if (self.type_applications.get(at)) |previous| {
+            recipe.logical_arguments = previous.logical_arguments;
+            std.debug.assert(std.meta.eql(previous, recipe));
+            if (previous.logical_arguments != null) return;
+        }
+        try self.type_applications.ensureUnusedCapacity(self.gpa, 1);
+        // Preserve the source recipe during recovery; publish a logical run
+        // only after every argument has an answer. A later canonical read may
+        // complete it. Repeated contextual reads never replace the source run.
+        if (std.mem.indexOfScalar(TypeId, supplied, .poison) == null) {
+            const start = std.math.cast(u32, self.type_application_arguments.items.len) orelse return error.OutOfMemory;
+            const length = std.math.add(usize, self.type_application_arguments.items.len, supplied.len) catch return error.OutOfMemory;
+            const finish = std.math.cast(u32, length) orelse return error.OutOfMemory;
+            try self.type_application_arguments.appendSlice(self.gpa, supplied);
+            recipe.logical_arguments = .{ .start = start, .end = finish };
+        }
+        self.type_applications.putAssumeCapacity(at, recipe);
     }
 
     /// A head and the arguments written after it, settled into one type.
@@ -11642,7 +11864,7 @@ const Checker = struct {
         const written = args.len();
 
         if (wanted == 0 and written == 0) {
-            if (head != .poison) if (of) |declaration| try self.noteTypeApplication(owner, tok, declaration, args, 0);
+            if (head != .poison) if (of) |declaration| try self.noteTypeApplication(owner, tok, declaration, args, &.{});
             return head;
         }
         if (head == .poison) return .poison;
@@ -11670,7 +11892,7 @@ const Checker = struct {
         const valid = std.mem.indexOfScalar(TypeId, supplied[0..written], .poison) == null;
         try self.fillDefaults(decl, supplied, written);
         for (written..wanted) |i| try self.checkCarriedOmission(owner, tok, decl, i);
-        if (valid) try self.noteTypeApplication(owner, tok, decl, args, wanted);
+        if (valid) try self.noteTypeApplication(owner, tok, decl, args, supplied);
         const made = try self.builder.instantiate(head, decl, supplied);
 
         // Bound validation waits until representations and callable effects
@@ -12639,7 +12861,7 @@ const Checker = struct {
         try self.checkCarriedOmission(owner, tok, alias, alias_body);
         if (named == .poison) return named;
         if (wanted == 0) {
-            try self.noteTypeApplication(owner, tok, alias, args, 0);
+            try self.noteTypeApplication(owner, tok, alias, args, &.{});
             return named;
         }
 
@@ -12668,7 +12890,7 @@ const Checker = struct {
                 .args_len = @intCast(wanted),
             });
         }
-        try self.noteTypeApplication(owner, tok, alias, args, wanted);
+        try self.noteTypeApplication(owner, tok, alias, args, supplied);
         const applied = try self.builder.substitute(named, @intCast(alias.index()), supplied);
         // A settled reference the alias holds over one of its parameters is
         // settled by the substitution, which finds no implementation while
@@ -36150,11 +36372,39 @@ const Checker = struct {
     /// bounds as written, so what a list admits does not depend on the order
     /// the traits are declared in, and a list reaching no growing bound is
     /// walked exactly as one where none is written.
+    const AdmissionCapture = struct {
+        owner: types_mod.BoundAdmissionOwner,
+        within: DeclId,
+        rows: std.ArrayList(types_mod.BoundAdmissionLanes) = .empty,
+    };
+    fn captureAdmission(self: *Checker, trace: ?*AdmissionCapture, out: []const types_mod.BoundTrait, at: u32, growing: bool, source: @FieldType(types_mod.BoundAdmissionInput, "source")) !void {
+        const capture = trace orelse return;
+        while (capture.rows.items.len < out.len) try capture.rows.append(self.gpa, .{});
+        const original = out[at];
+        const id = try self.bound_admissions.state(self.gpa, .{
+            .owner = capture.owner,
+            .representative = original.written.named.name,
+            .trait = original.trait,
+            .args = original.args,
+            .through_growing = growing,
+        });
+        try self.bound_admissions.input(self.gpa, .{ .to = id, .source = source });
+        if (growing) capture.rows.items[at].grown = id else capture.rows.items[at].ordinary = id;
+    }
+    fn traitsBoundingSource(self: *Checker, interning: BoundInterning, bounds: []const node.TraitBound, source: types_mod.BoundAdmissionOwner) std.mem.Allocator.Error![]const types_mod.BoundTrait {
+        return self.traitsBoundingCore(interning, bounds, source);
+    }
     fn traitsBounding(
         self: *Checker,
         interning: ?BoundInterning,
         bounds: []const node.TraitBound,
     ) std.mem.Allocator.Error![]const types_mod.BoundTrait {
+        return self.traitsBoundingCore(interning, bounds, null);
+    }
+    fn traitsBoundingCore(self: *Checker, interning: ?BoundInterning, bounds: []const node.TraitBound, source: ?types_mod.BoundAdmissionOwner) std.mem.Allocator.Error![]const types_mod.BoundTrait {
+        var capture: AdmissionCapture = .{ .owner = source orelse .{ .declaration = .none }, .within = if (interning) |scope| scope.owner else .none };
+        defer capture.rows.deinit(self.gpa);
+        const trace: ?*AdmissionCapture = if (source != null and bounds.len != 0) &capture else null;
         var out: std.ArrayList(types_mod.BoundTrait) = .empty;
         var seen: BoundTraitSet = .empty;
         defer seen.deinit(self.gpa);
@@ -36173,14 +36423,16 @@ const Checker = struct {
 
         for (bounds) |b| {
             if (b.kind == .callable) continue;
-            if (try self.admitIntegerComparisons(&out, &seen, context, b)) {
+            if (try self.admitIntegerComparisons(&out, &seen, context, b, trace, .{ .root = .{ .within = capture.within, .written = b } }, false)) {
                 try self.markAppended(&grown, &pending, out.items.len, false);
                 continue;
             }
             const t = traitAt(self.ast, self.res, b.named.name) orelse continue;
             const args = try self.internedBoundArgs(interning, b);
             const at = try self.admitOnce(&out, &seen, context, t, b, args);
-            try self.markReached(&grown, &pending, at, self.growing_trait_bounds.contains(b.named.name));
+            const root_growing = self.growing_trait_bounds.contains(b.named.name);
+            try self.captureAdmission(trace, out.items, at, root_growing, .{ .root = .{ .within = capture.within, .written = b } });
+            try self.markReached(&grown, &pending, at, root_growing);
         }
 
         // Walked as the list grows, so what a required trait requires is
@@ -36204,7 +36456,12 @@ const Checker = struct {
             };
             for (self.ast.declBounds(required)) |b| {
                 if (b.kind == .callable) continue;
-                if (try self.admitIntegerComparisons(&out, &seen, context, b)) {
+                const from_id: types_mod.BoundAdmissionId = if (trace) |held|
+                    (if (from_grown) held.rows.items[at].grown else held.rows.items[at].ordinary).?
+                else
+                    @enumFromInt(0);
+                const origin: @FieldType(types_mod.BoundAdmissionInput, "source") = .{ .inherited = .{ .from = from_id, .within = required, .written = b } };
+                if (try self.admitIntegerComparisons(&out, &seen, context, b, trace, origin, from_grown)) {
                     try self.markAppended(&grown, &pending, out.items.len, from_grown);
                     continue;
                 }
@@ -36221,9 +36478,11 @@ const Checker = struct {
                     b,
                     try self.substitutedBoundArgs(raw, required, supplied),
                 );
+                try self.captureAdmission(trace, out.items, reached, growing or from_grown, origin);
                 try self.markReached(&grown, &pending, reached, growing or from_grown);
             }
         }
+        if (trace) |held| try self.bound_admissions.publish(self.gpa, held.owner, held.rows.items);
         return out.toOwnedSlice(self.gpa);
     }
 
@@ -36262,11 +36521,14 @@ const Checker = struct {
 
     /// The closed integer family guarantees these same-type comparison traits.
     /// Admit their resolved declarations through the ordinary bound closure.
-    fn admitIntegerComparisons(self: *Checker, out: *std.ArrayList(types_mod.BoundTrait), seen: *BoundTraitSet, context: BoundTraitContext, bound: node.TraitBound) !bool {
+    fn admitIntegerComparisons(self: *Checker, out: *std.ArrayList(types_mod.BoundTrait), seen: *BoundTraitSet, context: BoundTraitContext, bound: node.TraitBound, trace: ?*AdmissionCapture, origin: @FieldType(types_mod.BoundAdmissionInput, "source"), growing: bool) !bool {
         const declared = traitAt(self.ast, self.res, bound.named.name);
         if (resolve_mod.boundNames(self.ast, bound.named.name, declared) != .integer) return false;
         for ([_]?node.DeclId{ self.equatable_decl, self.comparable_decl }) |trait| {
-            if (trait) |known| _ = try self.admitOnce(out, seen, context, known, bound, &.{});
+            if (trait) |known| {
+                const at = try self.admitOnce(out, seen, context, known, bound, &.{});
+                try self.captureAdmission(trace, out.items, at, growing, origin);
+            }
         }
         return true;
     }
@@ -48605,4 +48867,245 @@ test "accepted call default provenance growth releases normalized call storage o
     try testing.expect(refusing.refused);
     try testing.expectEqual(trace.allocations.items[growth].len, refusing.attempted_len);
     for (refusing.allocations.items) |allocation| try testing.expect(!allocation.live);
+}
+
+test "bound admission index preserves lanes contributions cycles and allocation failure ownership" {
+    const Exercise = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var graph: BoundAdmissionBuilder = .{};
+            defer graph.deinit(gpa);
+            const owner: types_mod.BoundAdmissionOwner = .{ .parameter = .{ .declaration = .at(3), .ordinal = 1 } };
+            const key: types_mod.BoundAdmission = .{ .owner = owner, .representative = .at(5), .trait = .at(7), .args = &.{ .u8, .u64 }, .through_growing = false };
+            const root = try graph.state(gpa, key);
+            try std.testing.expectEqual(root, try graph.state(gpa, key));
+            var growing = key;
+            growing.through_growing = true;
+            const second = try graph.state(gpa, growing);
+            try std.testing.expect(root != second);
+            const edge: types_mod.BoundAdmissionInput = .{ .to = root, .source = .{ .root = .{ .within = .at(3), .written = .{ .named = .{ .name = .at(5) } } } } };
+            try graph.input(gpa, edge);
+            try graph.input(gpa, edge);
+            try graph.input(gpa, .{ .to = second, .source = .{ .inherited = .{ .from = root, .within = .at(7), .written = .{ .named = .{ .name = .at(9) } } } } });
+            try graph.input(gpa, .{ .to = root, .source = .{ .inherited = .{ .from = second, .within = .at(7), .written = .{ .named = .{ .name = .at(10) } } } } });
+            try graph.publish(gpa, owner, &.{.{ .ordinary = root, .grown = second }});
+            try graph.publish(gpa, owner, &.{.{ .ordinary = root, .grown = second }});
+            var owned = try graph.finish(gpa);
+            defer owned.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 2), owned.states.len);
+            try std.testing.expectEqual(@as(usize, 3), owned.inputs.len);
+            try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, owned.starts);
+            try std.testing.expectEqual(@as(usize, 1), owned.sources.count());
+            var saved: Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+            saved.bound_admissions = owned.states;
+            saved.bound_admission_inputs = owned.inputs;
+            saved.bound_admission_starts = owned.starts;
+            saved.bound_admission_sources = owned.sources;
+            var clone: BoundAdmissionBuilder = .{};
+            defer clone.deinit(gpa);
+            try clone.seed(gpa, &saved);
+            try std.testing.expectEqual(root, try clone.state(gpa, key));
+            try std.testing.expect(clone.states.items[0].args.ptr != owned.states[0].args.ptr);
+            try std.testing.expectEqual(@as(usize, 3), clone.inputs.items.len);
+        }
+    };
+    try Exercise.run(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
+}
+
+test "bound admission actual checker finalization returns every allocation on failure" {
+    var kept = std.heap.ArenaAllocator.init(testing.allocator);
+    defer kept.deinit();
+    const source: Source = .{ .path = "inherited-finalization.lin", .text =
+        \\trait Parent[phantom T] { type Item }
+        \\trait Child[T]: Parent[T] {}
+        \\fn _pass[P: Child[UInt16]](sink input: P.Item) -> P.Item { input }
+        \\fn main() -> UInt8 { 0 }
+    };
+    var sink = Sink.init(kept.allocator());
+    var interner: Interner = .empty;
+    const tokens = try tokenize(kept.allocator(), &source, .from(0), &sink, &interner);
+    var ast = try parse(kept.allocator(), &source, .from(0), tokens, &sink);
+    const resolved = try resolveTree(kept.allocator(), &ast, &sink);
+    try testing.expect(!sink.hasErrors());
+    var typing = try typecheckTree(testing.allocator, &resolved, &sink);
+    defer typing.deinit(testing.allocator);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(typing.bound_admissions.len > 0 and typing.associated_admissions.len > 0);
+    var baseline_heap = testing.FailingAllocator.init(testing.allocator, .{});
+    var baseline: RefusesOne = .{ .backing = baseline_heap.allocator(), .refuse_at = std.math.maxInt(usize), .resize_in_place = false };
+    try typecheckOnly(baseline.allocator(), .{ .resolved = &resolved });
+    try testing.expectEqual(baseline_heap.allocated_bytes, baseline_heap.freed_bytes);
+    for (0..baseline.seen) |ordinal| {
+        var heap = testing.FailingAllocator.init(testing.allocator, .{});
+        var refusal: RefusesOne = .{ .backing = heap.allocator(), .refuse_at = ordinal, .resize_in_place = false };
+        try testing.expectError(error.OutOfMemory, typecheckOnly(refusal.allocator(), .{ .resolved = &resolved }));
+        try testing.expect(refusal.refused);
+        try testing.expectEqual(heap.allocated_bytes, heap.freed_bytes);
+    }
+    std.debug.print("admission real checker refused all {d} allocation positions, including finalization with shrinking refused\n", .{baseline.seen});
+}
+
+test "bound admission no Q repeated concrete calls retain one source graph" {
+    const Counts = struct { states: usize, edges: usize, arguments: usize, sources: u32, selections: usize };
+    var first: ?Counts = null;
+    var allocation_work: [3]usize = undefined;
+    for ([_]usize{ 1, 16, 64 }, 0..) |calls, probe| {
+        var kept = std.heap.ArenaAllocator.init(testing.allocator);
+        defer kept.deinit();
+        const gpa = kept.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(gpa,
+            \\trait Parent[phantom T] { type Value }
+            \\trait Child[T]: Parent[T] { fn same(sink input: Self.Value) -> Self.Value }
+            \\struct Receiver {}
+            \\impl Parent[UInt16] for Receiver { type Value=UInt16 }
+            \\impl Child[UInt16] for Receiver { fn same(sink input: Self.Value) -> Self.Value { input } }
+            \\fn pass[P: Child[UInt16]](sink input: P.Value) -> P.Value { P.same(input) }
+            \\fn main() -> UInt8 {
+        );
+        for (0..calls) |ordinal| try text.print(gpa, "\n let _value{d}=pass[Receiver](UInt16(1))", .{ordinal});
+        try text.appendSlice(gpa, "\n0\n}\n");
+        const source: Source = .{ .path = "no-q-inherited.lin", .text = text.items };
+        var sink = Sink.init(gpa);
+        var interner: Interner = .empty;
+        const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+        var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+        const resolved = try resolveTree(gpa, &ast, &sink);
+        var counted = testing.FailingAllocator.init(testing.allocator, .{});
+        var typing = try typecheckTree(counted.allocator(), &resolved, &sink);
+        if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+        try testing.expect(!sink.hasErrors());
+        // This source has inline parameter promises and an inherited Self
+        // signature, but no projected where subject. Their normalized parameter
+        // records must share the primary source, not retain duplicate graphs.
+        var source_keys = typing.bound_admission_sources.keyIterator();
+        while (source_keys.next()) |source_key| try testing.expect(source_key.* != .constraint);
+        var arguments: usize = 0;
+        for (typing.bound_admissions) |state| arguments += state.args.len;
+        const counts: Counts = .{ .states = typing.bound_admissions.len, .edges = typing.bound_admission_inputs.len, .arguments = arguments, .sources = typing.bound_admission_sources.count(), .selections = typing.associated_admissions.len };
+        if (first) |expected| try testing.expectEqualDeep(expected, counts) else first = counts;
+        std.debug.print("no-Q calls={d} graph={any} checker allocated={d}\n", .{ calls, counts, counted.allocated_bytes });
+        allocation_work[probe] = counted.allocated_bytes;
+        typing.deinit(counted.allocator());
+        try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    }
+    // 48 additional calls may cost at most four times 15 additional calls:
+    // linear growth with allowance for allocator capacity boundaries, no
+    // absolute byte ceiling or clock-dependent threshold.
+    try testing.expect(allocation_work[2] - allocation_work[1] <= 4 * (allocation_work[1] - allocation_work[0]));
+}
+
+test "type application recipes retain logical arguments erased by aliases" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const checked = try typingAsPrelude(gpa,
+        \\alias Erase[_T] = UInt8
+        \\alias Repeat[T, let n: UInt64 = 2] = [T; n]
+        \\alias Inside[T] = Erase[[T; 2]]
+        \\fn keep[T](value: Erase[Repeat[T]]) -> UInt8 { value }
+        \\fn main() -> UInt8 {
+        \\    let _first: Erase[Repeat[UInt16]] = 0
+        \\    let _second: Inside[UInt32] = 0
+        \\    let _left = keep[UInt16](0)
+        \\    let _right = keep[UInt32](0)
+        \\    0
+        \\}
+    , &sink);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    const ast = &checked.res.expanded.ast;
+    var entries = checked.typing.type_applications.iterator();
+    var erased: usize = 0;
+    var repeated: usize = 0;
+    while (entries.next()) |entry| {
+        const recipe = entry.value_ptr.*;
+        const arguments = checked.typing.typeApplicationArgumentsAt(entry.key_ptr.*) orelse {
+            try testing.expect(false);
+            return;
+        };
+        try testing.expectEqual(recipe.parameter_count, arguments.len);
+        const name = ast.tokenText(ast.declName(recipe.declaration));
+        if (std.mem.eql(u8, name, "Erase")) {
+            try testing.expectEqual(@as(usize, 1), arguments.len);
+            const array = checked.typing.get(arguments[0]).array;
+            try testing.expectEqual(@as(?u32, 2), checked.typing.arrayCount(array.length));
+            const within = ast.tokenText(ast.declName(recipe.within));
+            if (std.mem.eql(u8, within, "Inside") or std.mem.eql(u8, within, "keep")) {
+                const parameter = checked.typing.get(array.element).parameter;
+                try testing.expectEqual(recipe.within.index(), parameter.owner);
+                try testing.expectEqual(@as(u32, 0), parameter.index);
+            } else try testing.expectEqual(TypeId.u16, array.element);
+            erased += 1;
+        } else if (std.mem.eql(u8, name, "Repeat")) {
+            if (std.mem.eql(u8, ast.tokenText(ast.declName(recipe.within)), "keep")) {
+                const parameter = checked.typing.get(arguments[0]).parameter;
+                try testing.expectEqual(recipe.within.index(), parameter.owner);
+            } else try testing.expectEqual(TypeId.u16, arguments[0]);
+            try testing.expectEqual(@as(?u32, 2), checked.typing.arrayCount(arguments[1]));
+            repeated += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 3), erased);
+    try testing.expectEqual(@as(usize, 2), repeated);
+}
+
+test "type application logical arguments have one owner through finalization failures" {
+    var kept = std.heap.ArenaAllocator.init(testing.allocator);
+    defer kept.deinit();
+    const source: Source = .{ .path = "logical-arguments-owned.lin", .text =
+        \\alias Erase[_T] = UInt8
+        \\alias Repeat[T, let n: UInt64 = 2] = [T; n]
+        \\fn main() -> UInt8 { let _value: Erase[Repeat[UInt16]] = 0; 0 }
+    };
+    var sink = Sink.init(kept.allocator());
+    var names: Interner = .empty;
+    const tokens = try tokenize(kept.allocator(), &source, .from(0), &sink, &names);
+    var ast = try parse(kept.allocator(), &source, .from(0), tokens, &sink);
+    const resolved = try resolveTree(kept.allocator(), &ast, &sink);
+    try testing.expect(!sink.hasErrors());
+    var baseline_heap = testing.FailingAllocator.init(testing.allocator, .{});
+    var baseline: RefusesOne = .{ .backing = baseline_heap.allocator(), .refuse_at = std.math.maxInt(usize), .resize_in_place = false };
+    try typecheckOnly(baseline.allocator(), .{ .resolved = &resolved });
+    try testing.expectEqual(baseline_heap.allocated_bytes, baseline_heap.freed_bytes);
+    for (0..baseline.seen) |index| {
+        var heap = testing.FailingAllocator.init(testing.allocator, .{});
+        var refusal: RefusesOne = .{ .backing = heap.allocator(), .refuse_at = index, .resize_in_place = false };
+        try testing.expectError(error.OutOfMemory, typecheckOnly(refusal.allocator(), .{ .resolved = &resolved }));
+        try testing.expect(refusal.refused);
+        try testing.expectEqual(heap.allocated_bytes, heap.freed_bytes);
+    }
+}
+
+test "checked prefix retains independent logical type application arguments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var names: Interner = .empty;
+    const source: Source = .{ .path = "std/arguments.lin", .text =
+        \\pub alias Erase[_T] = UInt8
+        \\pub alias Inside[T] = Erase[[T; 2]]
+        \\pub fn keep[T](value: Inside[T]) -> UInt8 { value }
+    };
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &names);
+    const ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    var modules = [_]program_mod.Module{.{ .name = "std", .dir = "std", .files = &.{.from(0)}, .decls = .{ .start = 0, .end = ast.declCount() }, .imports = &.{}, .library = true, .externs = true }};
+    const program: Program = .{ .ast = ast, .modules = &modules, .kind = .library };
+    const resolved = try resolve_mod.resolve(gpa, &program, &names, &sink, .program);
+    var prefix = try typecheckLibraryPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink);
+    defer prefix.deinit();
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(prefix.typing.type_application_arguments.len != 0);
+    var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
+    defer continued.deinit();
+    try testing.expect(!sink.hasErrors());
+    try testing.expectEqualSlices(TypeId, prefix.typing.type_application_arguments, continued.typing.type_application_arguments);
+    try testing.expect(prefix.typing.type_application_arguments.ptr != continued.typing.type_application_arguments.ptr);
+    var entries = prefix.typing.type_applications.iterator();
+    while (entries.next()) |entry| {
+        try testing.expectEqualDeep(entry.value_ptr.*, continued.typing.type_applications.get(entry.key_ptr.*).?);
+        try testing.expectEqualSlices(TypeId, prefix.typing.typeApplicationArgumentsAt(entry.key_ptr.*).?, continued.typing.typeApplicationArgumentsAt(entry.key_ptr.*).?);
+    }
 }
