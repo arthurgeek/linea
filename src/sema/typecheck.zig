@@ -14645,6 +14645,7 @@ const Checker = struct {
         args: []const ExprId,
         walked: []bool,
         expected: ?Expected,
+        admissions: *std.ArrayList(types_mod.BoundAdmissionId),
     ) std.mem.Allocator.Error![]TypeId {
         const trait = self.traitDeclaring(d) orelse return &.{};
         const params = self.ast.declTypeParams(trait);
@@ -14653,7 +14654,7 @@ const Checker = struct {
         const out = try self.gpa.alloc(TypeId, params.len);
         errdefer self.gpa.free(out);
         @memset(out, .poison);
-        self.seedTraitArgsFromBound(trait, out);
+        try self.seedTraitArgsFromBound(trait, out, admissions);
         // The values this call's own literals fold to are queued from here.
         const values_from: u32 = @intCast(self.open_types.pending.items.len);
 
@@ -14806,23 +14807,40 @@ const Checker = struct {
     /// call's arguments settle which list it means.
     ///
     /// **Bound:** the bounds written on the one parameter.
-    fn seedTraitArgsFromBound(self: *const Checker, trait: node.DeclId, out: []TypeId) void {
+    fn seedTraitArgsFromBound(self: *Checker, trait: node.DeclId, out: []TypeId, admissions: *std.ArrayList(types_mod.BoundAdmissionId)) !void {
         const receiver = self.self_at_call orelse return;
         if (receiver == .poison) return;
+        const source: ?types_mod.BoundAdmissionOwner = if (self.builder.standinOf(receiver)) |standin|
+            .{ .declaration = standin.member }
+        else switch (self.builder.get(receiver)) {
+            .parameter => |parameter| .{ .parameter = .{ .declaration = node.DeclId.at(parameter.owner), .ordinal = parameter.index } },
+            else => null,
+        };
+        const rows = if (source) |owner| self.bound_admissions.sources.get(owner) else null;
         const named: u32 = @intCast(trait.index());
         var only: ?[]const TypeId = null;
-        for (self.builder.boundsOn(receiver)) |bound| {
+        const from = admissions.items.len;
+        for (self.builder.boundsOn(receiver), 0..) |bound, ordinal| {
             if (bound.trait.index() != named) continue;
-            // One list reached along two paths, as round a cycle of traits or
-            // through two traits that each require it, is still one list.
+            // Preserve every accepted source lane for the one logical list.
+            // Distinct logical lists still leave inference unanswered.
             if (only) |seen| {
-                if (std.mem.eql(TypeId, seen, bound.args)) continue;
-                return;
+                if (!std.mem.eql(TypeId, seen, bound.args)) {
+                    admissions.shrinkRetainingCapacity(from);
+                    return;
+                }
+            } else only = bound.args;
+            if (rows) |run| {
+                std.debug.assert(ordinal < run.len);
+                if (run[ordinal].ordinary) |id| try admissions.append(self.gpa, id);
+                if (run[ordinal].grown) |id| try admissions.append(self.gpa, id);
             }
-            only = bound.args;
         }
         const args = only orelse return;
-        if (args.len != out.len) return;
+        if (args.len != out.len) {
+            admissions.shrinkRetainingCapacity(from);
+            return;
+        }
         @memcpy(out, args);
     }
 
@@ -27425,6 +27443,8 @@ const Checker = struct {
         // stands where its members are written.
         var trait_decl: node.DeclId = .none;
         var trait_args: []const TypeId = &.{};
+        var trait_bound_admissions: std.ArrayList(types_mod.BoundAdmissionId) = .empty;
+        defer trait_bound_admissions.deinit(self.gpa);
 
         const enclosing_self = self.self_at_call;
         const enclosing_args = self.trait_args_at_call;
@@ -27444,7 +27464,7 @@ const Checker = struct {
             self.self_settled = true;
             implementation_at = if (self_settlement) |settled_self| settled_self.implementation else null;
             trait_decl = self.traitDeclaring(d) orelse node.DeclId.none;
-            trait_args = try self.settleTraitArgs(id, d, args, walked, expected);
+            trait_args = try self.settleTraitArgs(id, d, args, walked, expected, &trait_bound_admissions);
             // The other half of the key an implementation is found by. A
             // settled reference written in this signature is read through the
             // implementation this call reaches, and the arguments are as much
@@ -27742,6 +27762,8 @@ const Checker = struct {
         errdefer if (implementation) |selected| if (selected.args.len > 0) self.gpa.free(selected.args);
 
         const signature = try self.builder.internCallable(callable_params, returns, contracts, .read);
+        const bound_admissions = try trait_bound_admissions.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(bound_admissions);
 
         // append transfers the argument arrays to calls; no fallible work may
         // follow it while their errdefers are still armed.
@@ -27759,6 +27781,7 @@ const Checker = struct {
                 .impl_args = impl_args,
             },
             .written_type_arguments = written.len > 0,
+            .trait_bound_admissions = bound_admissions,
         });
         observations_owned = false;
         self.call_of[id.index()] = at;
@@ -49108,4 +49131,74 @@ test "checked prefix retains independent logical type application arguments" {
         try testing.expectEqualDeep(entry.value_ptr.*, continued.typing.type_applications.get(entry.key_ptr.*).?);
         try testing.expectEqualSlices(TypeId, prefix.typing.typeApplicationArgumentsAt(entry.key_ptr.*).?, continued.typing.typeApplicationArgumentsAt(entry.key_ptr.*).?);
     }
+}
+
+test "method bound provenance actual checker returns every allocation on failure" {
+    var kept = std.heap.ArenaAllocator.init(testing.allocator);
+    defer kept.deinit();
+    const source: Source = .{ .path = "inherited-finalization.lin", .text =
+        \\trait Make[phantom T] { fn make() -> UInt8 }
+        \\trait Child[T]: Make[T] {}
+        \\fn _pass[_P: Child[UInt16]]() -> UInt8 { _P.make() }
+        \\fn main() -> UInt8 { 0 }
+    };
+    var sink = Sink.init(kept.allocator());
+    var interner: Interner = .empty;
+    const tokens = try tokenize(kept.allocator(), &source, .from(0), &sink, &interner);
+    var ast = try parse(kept.allocator(), &source, .from(0), tokens, &sink);
+    const resolved = try resolveTree(kept.allocator(), &ast, &sink);
+    try testing.expect(!sink.hasErrors());
+    var typing = try typecheckTree(testing.allocator, &resolved, &sink);
+    defer typing.deinit(testing.allocator);
+    try testing.expect(!sink.hasErrors());
+    var found = false;
+    for (typing.calls) |call| if (call.trait_bound_admissions.len > 0) {
+        found = true;
+    };
+    try testing.expect(found);
+    var baseline_heap = testing.FailingAllocator.init(testing.allocator, .{});
+    var baseline: RefusesOne = .{ .backing = baseline_heap.allocator(), .refuse_at = std.math.maxInt(usize), .resize_in_place = false };
+    try typecheckOnly(baseline.allocator(), .{ .resolved = &resolved });
+    try testing.expectEqual(baseline_heap.allocated_bytes, baseline_heap.freed_bytes);
+    for (0..baseline.seen) |ordinal| {
+        var heap = testing.FailingAllocator.init(testing.allocator, .{});
+        var refusal: RefusesOne = .{ .backing = heap.allocator(), .refuse_at = ordinal, .resize_in_place = false };
+        try testing.expectError(error.OutOfMemory, typecheckOnly(refusal.allocator(), .{ .resolved = &resolved }));
+        try testing.expect(refusal.refused);
+        try testing.expectEqual(heap.allocated_bytes, heap.freed_bytes);
+    }
+    std.debug.print("admission real checker refused all {d} allocation positions, including finalization with shrinking refused\n", .{baseline.seen});
+}
+
+test "method bound provenance checked prefix owns independent admission runs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var names: Interner = .empty;
+    const source: Source = .{ .path = "std/arguments.lin", .text =
+        \\pub trait Make[phantom T] { fn make() -> UInt8 }
+        \\pub trait Child[T]: Make[T] {}
+        \\pub fn pass[_P: Child[UInt16]]() -> UInt8 { _P.make() }
+    };
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &names);
+    const ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    var modules = [_]program_mod.Module{.{ .name = "std", .dir = "std", .files = &.{.from(0)}, .decls = .{ .start = 0, .end = ast.declCount() }, .imports = &.{}, .library = true, .externs = true }};
+    const program: Program = .{ .ast = ast, .modules = &modules, .kind = .library };
+    const resolved = try resolve_mod.resolve(gpa, &program, &names, &sink, .program);
+    var prefix = try typecheckLibraryPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink);
+    defer prefix.deinit();
+    try testing.expect(!sink.hasErrors());
+    var continued = try typecheckWithPrefix(testing.allocator, &resolved.expanded, &resolved.resolution, &sink, &prefix, .{ .source = relocation_mod.Mark.of(&program.ast), .destination = relocation_mod.Mark.of(&program.ast) }, false);
+    defer continued.deinit();
+    try testing.expect(!sink.hasErrors());
+    var found = false;
+    for (prefix.typing.calls, continued.typing.calls) |original, copy| {
+        try testing.expectEqualSlices(types_mod.BoundAdmissionId, original.trait_bound_admissions, copy.trait_bound_admissions);
+        if (original.trait_bound_admissions.len == 0) continue;
+        try testing.expect(original.trait_bound_admissions.ptr != copy.trait_bound_admissions.ptr);
+        for (copy.trait_bound_admissions) |id| try testing.expectEqualDeep(prefix.typing.admission(id), continued.typing.admission(id));
+        found = true;
+    }
+    try testing.expect(found);
 }

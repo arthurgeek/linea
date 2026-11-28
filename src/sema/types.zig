@@ -2983,6 +2983,8 @@ pub const ReceiverAdjustment = struct {
 
 /// One complete checked call, including parameter-order arguments.
 pub const NormalizedCall = struct {
+    /// Accepted bound occurrences which supplied the trait argument list.
+    trait_bound_admissions: []const BoundAdmissionId = &.{},
     callee_convention: Convention = .read,
     at: ExprId,
     target: CallTarget,
@@ -3004,6 +3006,7 @@ pub const NormalizedCall = struct {
     }
 
     pub fn deinit(self: NormalizedCall, gpa: std.mem.Allocator) void {
+        gpa.free(self.trait_bound_admissions);
         gpa.free(self.args);
         gpa.free(self.receiver_adjustments);
         if (self.selection.own_args.len > 0) gpa.free(self.selection.own_args);

@@ -1225,6 +1225,19 @@ selection captures its already-running traversal under the same template guard
 as its retained selection. All accepted contributing rows and growth lanes
 remain observable, including multiple routes to one selected logical key.
 
+A normalized method call also owns `trait_bound_admissions`, the original
+admission IDs whose one logical trait-argument list seeded the call. The
+existing receiver-bound selection records every equal-list source lane during
+its own traversal; competing logical lists contribute no seed metadata. Only
+an accepted normalized call publishes the run. Prefix continuation deep-copies
+the run, and source relocation preserves its graph IDs while relocating the
+graph's lexical owners and recipes. Consumers read these IDs and the existing
+admission inputs rather than finding the bound again. Capture adds at most two
+IDs per selected bound row and a constant source-index lookup; it adds no
+per-body program-sized table or independent bound traversal. This is retained
+source evidence even for ordinary code, not a zero-cost qualification claim.
+
+
 Admission arguments, source rows and selected-ID runs have one retained owner;
 prefix attachment relocates declaration and syntax IDs while graph IDs stay
 stable. Incoming edges are indexed once as contiguous runs. States and edges

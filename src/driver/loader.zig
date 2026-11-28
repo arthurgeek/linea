@@ -9492,3 +9492,103 @@ test "simd call type defaults retain accepted inner calls when outer refuses" {
     }
     try testing.expect(semantics.typing.callTypeDefault(outer, declaration, 1) == null);
 }
+
+test "method bound provenance retains accepted receiver admissions" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\
+        \\trait Produce {
+        \\ fn make(input:[Float32;4]) -> Self
+        \\ fn doubled(sink self:Self) -> [Float32;4]
+        \\}
+        \\impl Produce for [Float32;4] {
+        \\ fn make(input:[Float32;4]) -> [Float32;4] { copy(input) }
+        \\ fn doubled(sink self:[Float32;4]) -> [Float32;4] { self + self }
+        \\}
+        \\trait Parent[phantom T] { type Values: Produce }
+        \\trait Child[T: Produce]: Parent[T] { fn make(input:[Float32;4]) -> [Float32;4] }
+        \\struct Receiver {}
+        \\impl[T: Produce] Parent[T] for Receiver { type Values = T }
+        \\impl[T: Produce] Child[T] for Receiver {
+        \\ fn make(input:[Float32;4]) -> [Float32;4] { fresh[Self.Values](input).doubled() }
+        \\}
+        \\fn fresh[T: Produce](input:[Float32;4]) -> T { T.make(input) }
+        \\fn dispatch[T:Produce,_P:Child[T]](input:[Float32;4]) -> [Float32;4] { _P.make(input) }
+        \\
+        \\fn main() -> UInt8 {
+        \\    let _answer = dispatch[@simd [Float32; 4], Receiver]([1.0, 2.0, 3.0, 4.0])
+        \\    0
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var found: usize = 0;
+    for (semantics.typing.calls) |call| {
+        const selected = call.selection.implementation orelse continue;
+        if (selected.args.len == 0) continue;
+        const ast = &semantics.expanded.ast;
+        if (call.target != .declared or !std.mem.eql(u8, ast.tokenText(ast.declName(call.target.declared)), "make")) continue;
+        found += 1;
+        try testing.expect(call.trait_bound_admissions.len > 0);
+        for (call.trait_bound_admissions) |id| {
+            const row = semantics.typing.admission(id);
+            try testing.expectEqual(selected.trait, @as(u32, @intCast(row.trait.index())));
+            try testing.expectEqualSlices(@import("../sema/types.zig").TypeId, selected.args, row.args);
+            try testing.expect(semantics.typing.admissionInputs(id).len > 0);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), found);
+}
+
+test "method bound provenance keeps equal logical contributions and rejects ambiguity" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    for ([_]bool{ false, true }) |ambiguous| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var sink = Sink.init(gpa);
+        const text = if (ambiguous)
+            \\trait Make[phantom T] { fn make() -> UInt8 }
+            \\fn _pass[_P: Make[UInt16] + Make[UInt32]]() -> UInt8 { _P.make() }
+            \\fn main() -> UInt8 { 0 }
+        else
+            \\alias Plain = [UInt8; 2]
+            \\alias Requested = @simd [UInt8; 2]
+            \\trait Make[phantom T] { fn make() -> UInt8 }
+            \\trait Child[T]: Make[T] {}
+            \\fn _pass[_P: Child[Plain] + Make[Requested]]() -> UInt8 { _P.make() }
+            \\fn main() -> UInt8 { 0 }
+        ;
+        var semantics = try checkedWithLibrary(&prefix, gpa, &sink, text);
+        defer semantics.deinit(gpa);
+        try testing.expectEqual(ambiguous, sink.hasErrors());
+        if (ambiguous) {
+            try testing.expectEqual(@as(usize, 1), sink.items().len);
+            try testing.expectEqual(Code.t_bound, sink.items()[0].code);
+        }
+        var found = false;
+        for (semantics.typing.calls) |call| {
+            const selected = call.selection.implementation orelse continue;
+            if (!selected.ofATrait()) continue;
+            const ast = &semantics.expanded.ast;
+            if (!std.mem.eql(u8, ast.tokenText(ast.declName(DeclId.at(selected.trait))), "Make")) continue;
+            if (call.trait_bound_admissions.len == 0) continue;
+            try testing.expect(!ambiguous);
+            var roots: usize = 0;
+            var inherited: usize = 0;
+            for (call.trait_bound_admissions) |id| for (semantics.typing.admissionInputs(id)) |edge| switch (edge.source) {
+                .root => roots += 1,
+                .inherited => inherited += 1,
+            };
+            try testing.expect(roots > 0 and inherited > 0);
+            found = true;
+        }
+        try testing.expectEqual(!ambiguous, found);
+    }
+}

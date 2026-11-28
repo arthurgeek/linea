@@ -482,3 +482,19 @@ test "logical type application argument runs preserve indices during source relo
     try std.testing.expect(attached.typeApplicationArgumentsAt(.at(7)) == null);
     try std.testing.expectEqualDeep(fresh, saved.typeApplicationAt(.at(2)).?);
 }
+
+test "method bound provenance call relocation preserves admission IDs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    saved.calls = &.{.{ .at = .at(3), .target = .{ .declared = .at(3) }, .signature = .u8, .args = &.{}, .trait_bound_admissions = &.{@enumFromInt(0)} }};
+    saved.bound_admissions = &.{.{ .owner = .{ .parameter = .{ .declaration = .at(3), .ordinal = 1 } }, .representative = .at(4), .trait = .at(3), .args = &.{.u16}, .through_growing = false }};
+    const relocated = try attach(gpa, &saved, .{ .source = .{ .decls = 2, .exprs = 2, .tokens = 2 }, .destination = .{ .decls = 5, .exprs = 6, .tokens = 6 } });
+    try std.testing.expectEqual(node.ExprId.at(7), relocated.calls[0].at);
+    try std.testing.expectEqual(node.DeclId.at(6), relocated.calls[0].target.declared);
+    try std.testing.expectEqualSlices(types.BoundAdmissionId, saved.calls[0].trait_bound_admissions, relocated.calls[0].trait_bound_admissions);
+    try std.testing.expect(saved.calls[0].trait_bound_admissions.ptr != relocated.calls[0].trait_bound_admissions.ptr);
+    try std.testing.expectEqual(node.DeclId.at(6), relocated.admission(relocated.calls[0].trait_bound_admissions[0]).trait);
+    try std.testing.expectEqual(node.DeclId.at(3), saved.admission(saved.calls[0].trait_bound_admissions[0]).trait);
+}
