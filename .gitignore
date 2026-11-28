@@ -16,3 +16,10 @@ zig-pkg/
 # is a six-figure-line diff that makes a grammar change unreviewable, and a
 # generated file in the tree can disagree with what it was generated from.
 editor-support/tree-sitter-linea/src/
+
+# Local design, planning and measurement documents.
+/docs/specs/
+/docs/plans/
+/docs/matrix-layout-measurements.md
+/docs/simd-optimization-follow-up.md
+/docs/gpu-qualification.md
