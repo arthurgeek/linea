@@ -1,0 +1,60 @@
+import array_kernel
+import std.bench
+import std.env
+import std.mem
+import std.simd
+
+fn discard_rows(sink rows: mem.Vec[@simd [Float32; 1]]) {
+    var pending = rows.drain()
+    for _row in &pending {}
+    pending.finish().unwrap()
+}
+
+fn main() -> UInt8 {
+    let seed = bench.black_box(Float32(env.args().count()))
+    let empty: [Float32; 0] = bench.black_box([])
+    let requested_empty: @simd [Float32; 0] = bench.black_box(copy(empty))
+    let plain_zero = array_kernel.twice(empty)
+    let requested_zero = array_kernel.twice(requested_empty)
+    let plain_mask_zero = simd.equal(empty, empty)
+    let requested_mask_zero = simd.equal(requested_empty, requested_empty)
+    let explicit_mask_zero: @simd [Bool; 0] = bench.black_box([])
+    let selected_zero = simd.select(plain_mask_zero, plain_zero, empty)
+    let requested_selected_zero = simd.select(explicit_mask_zero, requested_zero, requested_empty)
+    if selected_zero.length() != 0 || requested_selected_zero.length() != 0 || requested_mask_zero.length() != 0 {
+        return 1
+    }
+    // Two four-byte rows fill the checked allocator's eight-byte unit. The
+    // second row ends directly at its protected page, with scalar alignment.
+    let rows: mem.Vec[@simd [Float32; 1]] = mem.Vec.from_fn(
+        count: 2,
+        initializer: [seed] |_index| {
+            let row: @simd [Float32; 1] = [seed]
+            row
+        },
+    ).unwrap()
+    defer discard_rows(rows)
+    let ordinary: [Float32; 1] = bench.black_box([seed])
+    let plain_one = array_kernel.twice(ordinary)
+    let requested_one = array_kernel.twice(rows[1])
+    let explicit_one: @simd [Float32; 1] = bench.black_box([seed])
+    let direct_one = array_kernel.twice(explicit_one)
+    let plain_mask = simd.equal(ordinary, ordinary)
+    let requested_mask = simd.equal(rows[1], ordinary)
+    let direct_mask = simd.equal(explicit_one, ordinary)
+    let explicit_mask: @simd [Bool; 1] = bench.black_box([false])
+    let selected_one = simd.select(plain_mask, plain_one, ordinary)
+    let requested_selected_one = simd.select(requested_mask, requested_one, ordinary)
+    let masked_false = simd.select(explicit_mask, ordinary, requested_one)
+    let direct_selected_one = simd.select(direct_mask, direct_one, ordinary)
+    if direct_one[0].to_bits() != plain_one[0].to_bits() || direct_selected_one[0].to_bits() != plain_one[0].to_bits() || direct_mask[0] != true {
+        return 4
+    }
+    if plain_mask[0] != true || requested_mask[0] != true || plain_one[0].to_bits() != (seed + seed).to_bits() || requested_one[0].to_bits() != plain_one[0].to_bits() {
+        return 2
+    }
+    if selected_one[0].to_bits() != plain_one[0].to_bits() || requested_selected_one[0].to_bits() != plain_one[0].to_bits() || masked_false[0].to_bits() != plain_one[0].to_bits() || rows[1][0].to_bits() != seed.to_bits() {
+        return 3
+    }
+    0
+}
