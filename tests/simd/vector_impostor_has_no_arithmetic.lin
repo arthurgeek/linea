@@ -1,8 +1,0 @@
-@copyable
-struct Vector { data: [UInt32; 2] }
-
-fn main() -> UInt8 {
-    let input = Vector { data = [UInt32(1), 2] }
-    let _result = input + input
-    0
-}

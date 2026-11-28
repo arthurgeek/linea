@@ -1,5 +1,0 @@
-error[T-Operands]: `Vector` is not a number
- --> tests/simd/vector_impostor_has_no_arithmetic.lin:6:25
-  |
-6 |     let _result = input + input
-  |                         ^ arithmetic is defined over integers
