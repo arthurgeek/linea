@@ -9,13 +9,23 @@ fn advance(position: [Float32; 3], velocity: [Float32; 3], time: Float32) -> [Fl
 
 test "array arithmetic leaves its inputs available" {
     let position = [Float32(2.0), 3.0, 4.0]
-    let moved = advance(position, [Float32(1.0), 2.0, 3.0], 2.0)
+    let velocity = [Float32(1.0), 2.0, 3.0]
+    let moved = advance(position, velocity, 2.0)
+    // The caller requests SIMD; the array-taking function stays the same.
+    let packed: @simd [Float32; 3] = copy(position)
+    let packed_velocity: @simd [Float32; 3] = velocity
+    let packed_moved = advance(packed, packed_velocity, 2.0)
     testing.assert_eq(position[0], 2.0, "position remains unchanged")?
     testing.assert_eq(moved[0], 4.0, "movement uses the scalar time")?
+    for lane in UInt64(0)..3 {
+        testing.assert_eq(packed_moved[lane].to_bits(), moved[lane].to_bits(), "SIMD movement changed a component")?
+    }
 }
 
 fn main() -> Result[UInt8, io.IoError] {
-    var point = advance([2.0, 3.0, 4.0], [1.0, 2.0, 3.0], 2.0)
+    let position: @simd [Float32; 3] = [2.0, 3.0, 4.0]
+    let velocity: @simd [Float32; 3] = [1.0, 2.0, 3.0]
+    var point = advance(position, velocity, 2.0)
     point.xy = point.yx
     io.println("[{point.x}, {point.y}, {point.z}]")?
     let translation = num.matrix([[1.0, 0.0, point.x], [0.0, 1.0, point.y]])

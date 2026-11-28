@@ -23,6 +23,7 @@ Values, functions, control flow, and ordinary errors.
 - [character_counts.lin](character_counts.lin): counts letters, digits, and whitespace; `match` and bytes.
 - [temperature_extremes.lin](temperature_extremes.lin): finds a week's coldest and warmest readings; `copied`, `min` and `max`.
 - [temperature_readings.lin](temperature_readings.lin): calibrates and averages readings; `for read` and `for inout`.
+- [numerical_values.lin](numerical_values.lin): advances points with an ordinary array function and SIMD-qualified inputs, rearranges components, and applies fixed matrices.
 - [simd_arrays.lin](simd_arrays.lin): calls one ordinary array function with plain and SIMD-qualified arrays; strict floating-point tests.
 - [loyalty_points.lin](loyalty_points.lin): awards points under two reward plans; structs holding functions.
 - [print_orders.lin](print_orders.lin): prices print jobs; structs, defaults, and `..base` updates.
