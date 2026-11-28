@@ -2867,6 +2867,32 @@ pub const TypeSelection = struct {
     head_definition: bool = false,
 };
 
+/// The accepted trait key of one authored associated-type reference. Arguments
+/// remain symbolic in their declaration's scope; instances substitute them.
+pub const AssociatedSelection = struct {
+    trait: DeclId,
+    receiver: TypeId,
+    member: DeclId,
+    within: DeclId,
+    args: []const TypeId,
+    source_bound: ?AssociatedBoundSource = null,
+};
+
+pub const AssociatedBoundSource = struct {
+    trait: DeclId,
+    within: DeclId,
+    written: node.TraitBound,
+};
+
+pub const AssociatedSelectionRecord = struct {
+    trait: DeclId,
+    receiver: TypeId,
+    member: DeclId,
+    within: DeclId,
+    arguments: struct { start: u32, end: u32 },
+    source_bound: ?AssociatedBoundSource = null,
+};
+
 pub const FieldOrdinal = enum(u32) {
     _,
     pub fn index(self: FieldOrdinal) u32 {
@@ -3150,6 +3176,16 @@ pub const Implementation = struct {
     /// alone.
     pub fn ofATrait(self: Implementation) bool {
         return self.trait != no_trait;
+    }
+
+    /// Releases the payloads owned by a collected or finished row.
+    pub fn deinit(self: Implementation, gpa: std.mem.Allocator) void {
+        if (self.args.len > 0) gpa.free(self.args);
+        for (self.predicates) |predicate| {
+            freeBoundTraits(gpa, predicate.demand.traits);
+            if (predicate.demand.callables.len > 0) gpa.free(predicate.demand.callables);
+        }
+        if (self.predicates.len > 0) gpa.free(self.predicates);
     }
 };
 
@@ -7445,6 +7481,8 @@ pub const Typing = struct {
     /// a refused one settles to -- neither has a name worth printing.
     written_types: []const TypeId = &.{},
     type_applications: std.AutoHashMapUnmanaged(TokenId, TypeApplication) = .empty,
+    associated_selections: std.AutoHashMapUnmanaged(TokenId, AssociatedSelectionRecord) = .empty,
+    associated_arguments: []const TypeId = &.{},
     /// Sparse: only parameters for which checking actually took a default.
     /// Logical type equality cannot distinguish a default from inference.
     call_type_defaults: std.AutoHashMapUnmanaged(CallTypeArgumentKey, DefaultSource) = .empty,
@@ -7484,6 +7522,18 @@ pub const Typing = struct {
     /// a written type's head, before source requests are erased from TypeIds.
     pub fn typeApplicationAt(self: *const Typing, at: TokenId) ?TypeApplication {
         return self.type_applications.get(at);
+    }
+
+    pub fn associatedSelectionAt(self: *const Typing, at: TokenId) ?AssociatedSelection {
+        const row = self.associated_selections.get(at) orelse return null;
+        return .{
+            .trait = row.trait,
+            .receiver = row.receiver,
+            .member = row.member,
+            .within = row.within,
+            .args = self.associated_arguments[row.arguments.start..row.arguments.end],
+            .source_bound = row.source_bound,
+        };
     }
 
     pub fn callTypeDefault(self: *const Typing, call: ExprId, owner: DeclId, ordinal: u32) ?DefaultSource {
@@ -7644,6 +7694,8 @@ pub const Typing = struct {
         self.field_names.deinit(gpa);
         self.binding_labels.deinit(gpa);
         self.type_selections.deinit(gpa);
+        self.associated_selections.deinit(gpa);
+        gpa.free(self.associated_arguments);
         self.value_names_in_type_slots.deinit(gpa);
         self.contract_variants.deinit(gpa);
         self.readonly_places.deinit(gpa);
@@ -7691,14 +7743,7 @@ pub const Typing = struct {
         gpa.free(self.recovered_calls);
         for (self.function_values) |value| value.deinit(gpa);
         gpa.free(self.function_values);
-        for (self.implementations) |i| {
-            if (i.args.len > 0) gpa.free(i.args);
-            for (i.predicates) |predicate| {
-                freeBoundTraits(gpa, predicate.demand.traits);
-                if (predicate.demand.callables.len > 0) gpa.free(predicate.demand.callables);
-            }
-            if (i.predicates.len > 0) gpa.free(i.predicates);
-        }
+        for (self.implementations) |i| i.deinit(gpa);
         gpa.free(self.implementations);
         gpa.free(self.impl_of_decl);
         gpa.free(self.suppressed_generated_bodies);

@@ -1190,6 +1190,18 @@ the global concrete selection cache. Associated member substitution uses the
 selected concrete receiver; unresolved member identities retain the original
 receiver so an explicit observation implementation can define different members.
 
+Associated type selections also retain their checked key by the terminal source
+token: declaring trait, receiver, member, lexical owner and trait arguments.
+Where the selection comes from a written bound, the row retains that bound's
+resolved trait, lexical owner and syntax. This is source-template evidence;
+reading a shared signature at a concrete call must not replace its symbolic
+receiver. The recorder runs at the existing selection decisions and introduces
+no additional implementation lookup. Argument slices occupy one owned run in
+`Typing`, with checked ranges in the sparse selection table. Retained attachment
+relocates source and declaration IDs while preserving TypeIds and argument-run
+offsets. The recorded bound alone does not describe every substitution along
+an inherited trait requirement chain.
+
 Canonical substitution answers scalar, parameter and uninstantiated nominal
 leaves without allocating. Structural traversal owns a query-local TypeId memo
 for one declaration and replacement vector. Recursive structural children share it; another query or

@@ -773,6 +773,8 @@ fn typecheckInternal(
     defer c.try_conversions.deinit(gpa);
     defer c.field_names.deinit(gpa);
     defer c.type_selections.deinit(gpa);
+    defer c.associated_selections.deinit(gpa);
+    defer c.associated_arguments.deinit(gpa);
     defer c.value_names_in_type_slots.deinit(gpa);
     defer c.contract_variants.deinit(gpa);
     defer c.readonly_places.deinit(gpa);
@@ -1195,6 +1197,9 @@ fn typecheckInternal(
     // here: lowering asks the same question after instantiation that a call
     // asked before it, and the answer is keyed on them.
     defer gpa.free(implementations);
+    errdefer if (!handed_over) {
+        for (implementations) |implementation| implementation.deinit(gpa);
+    };
     c.implementations = implementations;
     c.impl_index = try types_mod.ImplIndex.build(gpa, implementations);
 
@@ -2003,6 +2008,8 @@ fn typecheckInternal(
         };
     }
     errdefer if (captured_seed) |seed| freeRetained(gpa, seed.*);
+    const associated_arguments = try c.associated_arguments.toOwnedSlice(gpa);
+    errdefer if (!handed_over) gpa.free(associated_arguments);
     // The checker transfers its graph below; reopened builders clone borrowed graphs.
     c.builder.constant_pool = &.{};
     var typing = try c.builder.finish(c.binding_types);
@@ -2027,6 +2034,9 @@ fn typecheckInternal(
     c.field_names = .empty;
     typing.type_selections = c.type_selections;
     c.type_selections = .empty;
+    typing.associated_arguments = associated_arguments;
+    typing.associated_selections = c.associated_selections;
+    c.associated_selections = .empty;
     typing.value_names_in_type_slots = c.value_names_in_type_slots;
     c.value_names_in_type_slots = .empty;
     typing.contract_variants = c.contract_variants;
@@ -4860,7 +4870,10 @@ fn collectImplementations(
     pool: anytype,
 ) ![]types_mod.Implementation {
     var out: std.ArrayList(types_mod.Implementation) = .empty;
-    errdefer out.deinit(gpa);
+    errdefer {
+        for (out.items) |implementation| implementation.deinit(gpa);
+        out.deinit(gpa);
+    }
 
     for (0..ast.declCount()) |i| {
         const d = node.DeclId.at(@intCast(i));
@@ -6588,6 +6601,8 @@ const Checker = struct {
     try_conversions: std.AutoHashMapUnmanaged(ExprId, types_mod.TryConversion) = .empty,
     field_names: std.AutoHashMapUnmanaged(TokenId, types_mod.FieldIdentity) = .empty,
     type_selections: std.AutoHashMapUnmanaged(TokenId, types_mod.TypeSelection) = .empty,
+    associated_selections: std.AutoHashMapUnmanaged(TokenId, types_mod.AssociatedSelectionRecord) = .empty,
+    associated_arguments: std.ArrayList(TypeId) = .empty,
     value_names_in_type_slots: std.AutoHashMapUnmanaged(TokenId, void) = .empty,
     contract_variants: std.AutoHashMapUnmanaged(TokenId, types_mod.VariantIdentity) = .empty,
     readonly_places: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
@@ -7053,6 +7068,8 @@ const Checker = struct {
             try self.constant_materializations.put(gpa, entry.key_ptr.*, .{ .fields = fields, .variant = entry.value_ptr.variant });
         }
         self.defaults.values = try saved.defaults.values.clone(gpa);
+        self.associated_selections = try saved.associated_selections.clone(gpa);
+        try self.associated_arguments.appendSlice(gpa, saved.associated_arguments);
         self.written_arrays = try saved.written_arrays.clone(gpa);
         inline for (.{ "calls", "recovered_call_args", "recovered_calls", "function_values", "postfix", "named", "projected", "traversals", "expansions", "range_places" }) |field| {
             for (@field(saved, field)) |row| try @field(self, field).append(gpa, try copyRetained(gpa, row));
@@ -10206,6 +10223,47 @@ const Checker = struct {
         return step;
     }
 
+    fn noteAssociatedSelection(
+        self: *Checker,
+        owner: DeclId,
+        ref: node.TypeRef,
+        trait: DeclId,
+        args: []const TypeId,
+        receiver: TypeId,
+        member: DeclId,
+        source_bound: ?types_mod.AssociatedBoundSource,
+    ) std.mem.Allocator.Error!void {
+        if (ref.name == .none or receiver == .poison or self.refusedBefore(ref.name)) return;
+        // A call may read a shared trait signature at its concrete Self. The
+        // source row describes the authored template, never that caller.
+        if (owner != .none and self.ast.declIsSignature(owner) and self.self_at_call != null) {
+            const held = self.builder.get(receiver);
+            if (held != .parameter or held.parameter.owner != owner.index() or
+                held.parameter.index != self.ast.declTypeParams(owner).len) return;
+        }
+        if (ref.dot != .none) if (self.type_selections.get(ref.dot)) |selection| {
+            if (selection.base != .poison and selection.base != receiver) return;
+        };
+        if (self.associated_selections.get(ref.name)) |old| {
+            if (old.trait == trait and old.receiver == receiver and old.member == member and old.within == owner and
+                std.meta.eql(old.source_bound, source_bound) and
+                std.mem.eql(TypeId, self.associated_arguments.items[old.arguments.start..old.arguments.end], args)) return;
+        }
+        const start = std.math.cast(u32, self.associated_arguments.items.len) orelse return error.OutOfMemory;
+        const total = std.math.add(usize, self.associated_arguments.items.len, args.len) catch return error.OutOfMemory;
+        const end = std.math.cast(u32, total) orelse return error.OutOfMemory;
+        try self.associated_selections.ensureUnusedCapacity(self.gpa, 1);
+        try self.associated_arguments.appendSlice(self.gpa, args);
+        self.associated_selections.putAssumeCapacity(ref.name, .{
+            .trait = trait,
+            .receiver = receiver,
+            .member = member,
+            .within = owner,
+            .arguments = .{ .start = start, .end = end },
+            .source_bound = source_bound,
+        });
+    }
+
     /// What a written settled reference names, `builder.settledAtWithin`'s
     /// answer. While declared types are being settled, a reference that
     /// reaches a member whose own written type is still being read, directly
@@ -10492,7 +10550,7 @@ const Checker = struct {
         if (refNamesSelf(self.ast, base)) return self.selfSelected(owner, ref, run, ref.name);
         if (base.kind == .named and self.headParameter(owner, base.name) != null) {
             const head = self.headParameter(owner, base.name).?;
-            return self.throughBounds(ref, run, .{
+            return self.throughBounds(owner, ref, run, .{
                 .bounds = self.boundsOnParameter(head.ty),
                 .admitted = self.builder.boundsOn(head.ty),
                 .named = base.name,
@@ -10502,7 +10560,7 @@ const Checker = struct {
         }
         if (from.ty == .poison) return .{};
         if (from.declared != .none and self.ast.declBounds(from.declared).len != 0) {
-            return self.throughBounds(ref, run, .{
+            return self.throughBounds(owner, ref, run, .{
                 .bounds = self.ast.declBounds(from.declared),
                 .admitted = self.builder.traitsDeclaredFor(@intCast(from.declared.index())),
                 .named = from.named,
@@ -10552,6 +10610,7 @@ const Checker = struct {
         const args = try self.gpa.dupe(TypeId, selected.args);
         defer self.gpa.free(args);
         const settled = try self.settledReference(run, scope, selected.trait.index(), args, held, selected.sig, self.ast.tokenText(ref.name));
+        if (settled.ty != .poison) try self.noteAssociatedSelection(owner, ref, selected.trait, args, held, selected.sig, null);
         return .{ .ty = settled.ty, .declared = selected.sig, .named = ref.name, .settled_once = true, .head_definition = settled.head_definition };
     }
 
@@ -10699,6 +10758,8 @@ const Checker = struct {
         // terms of it.
         const settled = try self.builder.settledByWithin(self.generic, reading.impl, sig, reading.impl_args) orelse return .{};
 
+        try self.noteAssociatedSelection(owner, ref, reading.trait, reading.impl.args, reading.impl.ty, sig, null);
+
         return .{
             .ty = settled,
             .declared = sig,
@@ -10733,6 +10794,7 @@ const Checker = struct {
     /// the type.
     fn throughBounds(
         self: *Checker,
+        owner: DeclId,
         ref: node.TypeRef,
         run: Run,
         through: ReadThrough,
@@ -10830,10 +10892,12 @@ const Checker = struct {
         // declarations, so a second entry here is one a supertrait requires.
         const admitted = admittedAt(through.admitted, trait);
         if (admitted == .several) return self.refuseRequiredTwice(ref, run, self.ast.tokenText(through.named), trait, at);
-        const args = if (!found.inherited)
+        const supplied_args = if (!found.inherited)
             self.boundArgsWritten(through.admitted, trait, .{ .named = .{ .name = found.bound, .args = found.args } })
         else
-            admitted.one;
+            admitted.one.args;
+        const args = try self.gpa.dupe(TypeId, supplied_args);
+        defer self.gpa.free(args);
 
         const sig = try self.declaredTypeNamed(trait, run, at) orelse return .{};
 
@@ -10848,6 +10912,11 @@ const Checker = struct {
             sig,
             self.ast.tokenText(at),
         );
+        if (settled.ty != .poison) try self.noteAssociatedSelection(owner, ref, trait, args, through.ty, sig, .{
+            .trait = found.bound_trait,
+            .within = owner,
+            .written = found.written,
+        });
         return .{
             .ty = settled.ty,
             .declared = sig,
@@ -10906,7 +10975,7 @@ const Checker = struct {
             .one => |admitted| admitted,
             .several => return self.refuseRequiredTwice(ref, run, "Self", declaring, at),
         };
-        const args = try self.substitutedBoundArgs(raw, sub, sub_args);
+        const args = try self.substitutedBoundArgs(raw.args, sub, sub_args);
         defer if (args.len > 0) self.gpa.free(args);
         const settled = try self.builder.settledAtWithin(
             self.generic,
@@ -10916,6 +10985,11 @@ const Checker = struct {
             sig,
             self.ast.tokenText(at),
         );
+        if (settled.ty != .poison) try self.noteAssociatedSelection(owner, ref, declaring, args, held, sig, .{
+            .trait = raw.trait,
+            .within = sub,
+            .written = raw.written,
+        });
         return .{
             .ty = settled.ty,
             .declared = sig,
@@ -10927,17 +11001,17 @@ const Checker = struct {
 
     /// The arguments `trait` is admitted at among `bounds`, or `several`
     /// where the bounds require it at two different argument lists.
-    const Admitted = union(enum) { one: []const TypeId, several };
+    const Admitted = union(enum) { one: types_mod.BoundTrait, several };
 
     fn admittedAt(bounds: []const types_mod.BoundTrait, trait: node.DeclId) Admitted {
-        var first: ?[]const TypeId = null;
+        var first: ?types_mod.BoundTrait = null;
         for (bounds) |b| {
             if (b.trait != trait) continue;
             if (first) |seen| {
-                if (!std.mem.eql(TypeId, seen, b.args)) return .several;
-            } else first = b.args;
+                if (!std.mem.eql(TypeId, seen.args, b.args)) return .several;
+            } else first = b;
         }
-        return .{ .one = first orelse &.{} };
+        return .{ .one = first orelse .{ .trait = trait } };
     }
 
     /// [N-Ambiguous] for a name two traits declare where the reader reaches
@@ -11099,14 +11173,16 @@ const Checker = struct {
         // A `where` equality of the body making the call reads the key as its
         // class's representative, as `settledAtWithin` does for every other
         // reading of a projection there.
+        const settled = self.builder.equatedWithin(self.generic, try self.builder.addSettledStandin(
+            @intCast(trait.index()),
+            trait_args,
+            held,
+            sig,
+            self.ast.tokenText(at),
+        ));
+        if (settled != .poison) try self.noteAssociatedSelection(owner, ref, trait, trait_args, held, sig, null);
         return .{
-            .ty = self.builder.equatedWithin(self.generic, try self.builder.addSettledStandin(
-                @intCast(trait.index()),
-                trait_args,
-                held,
-                sig,
-                self.ast.tokenText(at),
-            )),
+            .ty = settled,
             .declared = sig,
             .named = at,
         };
@@ -42025,6 +42101,112 @@ fn typingOf(gpa: std.mem.Allocator, text: []const u8, sink: *Sink) !types_mod.Ty
     return typecheckTree(gpa, &res, sink);
 }
 
+test "associated selections retain their canonical typed keys" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const checked = try typingAsPrelude(gpa,
+        \\trait Element[phantom T] { type Item }
+        \\struct Holder {}
+        \\impl Element[UInt16] for Holder { type Item = UInt32 }
+        \\fn keep[T: Element[UInt16]](sink value: T.Item) -> T.Item where carries(value) { value }
+        \\fn main() -> UInt8 {
+        \\    let value: Holder.Item = 4
+        \\    let _kept = keep[Holder](value)
+        \\    0
+        \\}
+    , &sink);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    const ast = &checked.res.expanded.ast;
+    var selections = checked.typing.type_selections.valueIterator();
+    var count: usize = 0;
+    while (selections.next()) |selection| {
+        const key = checked.typing.associatedSelectionAt(selection.member) orelse {
+            try testing.expect(false);
+            return;
+        };
+        try testing.expectEqualStrings("Element", ast.tokenText(ast.declName(key.trait)));
+        try testing.expectEqual(selection.declaration, key.member);
+        try testing.expectEqual(selection.owner, key.within);
+        try testing.expectEqual(selection.base, key.receiver);
+        try testing.expectEqualSlices(TypeId, &.{.u16}, key.args);
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), count);
+}
+
+test "associated signature keys remain symbolic after concrete calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const checked = try typingAsPrelude(gpa,
+        \\trait Element {
+        \\    type Item
+        \\    fn value(sink item: Self.Item) -> Self.Item where carries(item)
+        \\}
+        \\struct Holder {}
+        \\impl Element for Holder {
+        \\    type Item = UInt32
+        \\    fn value(sink item: Self.Item) -> Self.Item where carries(item) { item }
+        \\}
+        \\fn main() -> UInt8 { let _saved = Holder.value(UInt32(4)); 0 }
+    , &sink);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var selections = checked.typing.type_selections.valueIterator();
+    var count: usize = 0;
+    while (selections.next()) |selection| {
+        const key = checked.typing.associatedSelectionAt(selection.member) orelse {
+            try testing.expect(false);
+            return;
+        };
+        try testing.expectEqual(selection.base, key.receiver);
+        try testing.expectEqual(selection.owner, key.within);
+        try testing.expectEqualSlices(TypeId, &.{}, key.args);
+        if (checked.res.expanded.ast.declIsSignature(key.within)) {
+            const receiver = checked.typing.get(key.receiver).parameter;
+            try testing.expectEqual(key.within.index(), receiver.owner);
+        }
+        count += 1;
+    }
+    try testing.expectEqual(@as(usize, 4), count);
+}
+
+test "associated selection arguments have one owner through finalization failures" {
+    var kept = std.heap.ArenaAllocator.init(testing.allocator);
+    defer kept.deinit();
+    const source: Source = .{ .path = "associated-ownership.lin", .text =
+        \\trait Element[phantom T] { type Item }
+        \\struct Holder {}
+        \\impl Element[UInt16] for Holder { type Item = UInt32 }
+        \\fn main() -> UInt8 { let _value: Holder.Item = 4; 0 }
+    };
+    var sink = Sink.init(kept.allocator());
+    var interner: Interner = .empty;
+    const tokens = try tokenize(kept.allocator(), &source, .from(0), &sink, &interner);
+    var ast = try parse(kept.allocator(), &source, .from(0), tokens, &sink);
+    const resolved = try resolveTree(kept.allocator(), &ast, &sink);
+    try testing.expect(!sink.hasErrors());
+
+    var baseline_heap = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var baseline: RefusesOne = .{ .backing = baseline_heap.allocator(), .refuse_at = std.math.maxInt(usize), .resize_in_place = false };
+    try typecheckOnly(baseline.allocator(), .{ .resolved = &resolved });
+    try testing.expectEqual(baseline_heap.allocated_bytes, baseline_heap.freed_bytes);
+    // A heap may decline shrinking. Exercise the allocation that freezes the
+    // retained argument run, as well as every earlier allocation, on a real
+    // heap rather than an arena that would hide a lost ownership transfer.
+    for (0..baseline.seen) |index| {
+        var heap = std.testing.FailingAllocator.init(testing.allocator, .{});
+        var refusal: RefusesOne = .{ .backing = heap.allocator(), .refuse_at = index, .resize_in_place = false };
+        try testing.expectError(error.OutOfMemory, typecheckOnly(refusal.allocator(), .{ .resolved = &resolved }));
+        try testing.expect(refusal.refused);
+        try testing.expectEqual(heap.allocated_bytes, heap.freed_bytes);
+    }
+}
+
 fn checkSource(gpa: std.mem.Allocator, text: []const u8) !u32 {
     var sink = Sink.init(gpa);
     return checkSourceInto(gpa, text, &sink);
@@ -42097,6 +42279,7 @@ const RefusesOne = struct {
     refuse_at: usize,
     seen: usize = 0,
     refused: bool = false,
+    resize_in_place: bool = true,
 
     fn allocator(self: *RefusesOne) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -42114,11 +42297,13 @@ const RefusesOne = struct {
 
     fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
         const self: *RefusesOne = @ptrCast(@alignCast(context));
+        if (!self.resize_in_place) return false;
         return self.backing.rawResize(memory, alignment, new_len, return_address);
     }
 
     fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) ?[*]u8 {
         const self: *RefusesOne = @ptrCast(@alignCast(context));
+        if (!self.resize_in_place) return null;
         return self.backing.rawRemap(memory, alignment, new_len, return_address);
     }
 

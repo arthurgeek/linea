@@ -56,12 +56,12 @@ pub fn attach(gpa: Allocator, saved: *const types.Typing, relocation: Relocation
 fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, saved: *const types.Typing, relocation: Relocation, result: *types.Typing) !void {
     const name = field.name;
     if (comptime in(name, &.{
-        "literal_values",            "conversion_targets",  "integer_properties", "length_reads",        "selected_places",         "place_projections", "swizzles",
-        "implicit_test_successes",   "field_names",         "type_selections",    "contract_variants",   "readonly_places",         "carried_places",    "borrowed_temporaries",
-        "constant_values",           "contract_parameters", "variant_uses",       "part_selections",     "interpolation_positions", "refused",           "folded_indices",
-        "field_name_spellings",      "traversal_positions", "expansion_of_impl",  "try_conversions",     "declined_contracts",      "adopted_contracts", "binding_labels",
-        "call_type_defaults",        "type_applications",   "aliased",            "defaulted_contracts", "fixed_functions",         "refused_members",   "written_arrays",
-        "value_names_in_type_slots",
+        "literal_values",            "conversion_targets",    "integer_properties", "length_reads",        "selected_places",         "place_projections", "swizzles",
+        "implicit_test_successes",   "field_names",           "type_selections",    "contract_variants",   "readonly_places",         "carried_places",    "borrowed_temporaries",
+        "constant_values",           "contract_parameters",   "variant_uses",       "part_selections",     "interpolation_positions", "refused",           "folded_indices",
+        "field_name_spellings",      "traversal_positions",   "expansion_of_impl",  "try_conversions",     "declined_contracts",      "adopted_contracts", "binding_labels",
+        "call_type_defaults",        "type_applications",     "aliased",            "defaulted_contracts", "fixed_functions",         "refused_members",   "written_arrays",
+        "value_names_in_type_slots", "associated_selections",
     })) {
         @field(result, name) = try mapMap(gpa, relocation, @field(saved, name));
     } else if (comptime in(name, &.{
@@ -94,10 +94,10 @@ fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, sav
     } else if (comptime in(name, &.{ "supply_index", "defaults" })) {
         // Rebuilt below from relocated semantic records.
     } else if (comptime in(name, &.{
-        "capabilities",   "dependency_containment", "writer_containment",    "unshareable_containment", "constant_texts",        "constant_pool",   "constant_materializations", "variants",    "fields",
-        "interpolations", "interpolation_pieces",   "interpolation_formats", "interpolation_borrows",   "interpolation_of",      "callable_params", "closure_args",              "template_of", "module_paths",
-        "instance_args",  "instance_of",            "owned_names",           "owned_contracts",         "owned_callable_bounds", "from_end",        "binding_types",             "generation",  "standin_args",
-        "standin_of",     "broken_types",           "alike_sources",         "templates_complete",
+        "capabilities",         "dependency_containment", "writer_containment",    "unshareable_containment", "constant_texts",        "constant_pool",   "constant_materializations", "variants",    "fields",
+        "interpolations",       "interpolation_pieces",   "interpolation_formats", "interpolation_borrows",   "interpolation_of",      "callable_params", "closure_args",              "template_of", "module_paths",
+        "instance_args",        "instance_of",            "owned_names",           "owned_contracts",         "owned_callable_bounds", "from_end",        "binding_types",             "generation",  "standin_args",
+        "associated_arguments", "standin_of",             "broken_types",          "alike_sources",           "templates_complete",
     })) {
         // Type, binding, closure, string and compact semantic-run IDs stay fixed.
     } else @compileError("classify retained Typing field: " ++ name);
@@ -379,4 +379,46 @@ test "call type default sources relocate formal and declaration owners independe
     try std.testing.expectEqualDeep(types.DefaultSource{ .declaration = .at(6), .ordinal = 0 }, attached.callTypeDefault(.at(6), .at(5), 1).?);
     try std.testing.expect(attached.callTypeDefault(.at(2), .at(2), 1) == null);
     try std.testing.expectEqualDeep(types.DefaultSource{ .declaration = .at(3), .ordinal = 0 }, saved.callTypeDefault(.at(2), .at(2), 1).?);
+}
+
+test "associated selection recipes relocate syntax without changing argument runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    saved.associated_arguments = &.{ .u8, .u16, .u32 };
+    const prefix: types.AssociatedSelectionRecord = .{
+        .trait = .at(1),
+        .receiver = .u8,
+        .member = .at(0),
+        .within = .at(1),
+        .arguments = .{ .start = 0, .end = 1 },
+    };
+    const fresh: types.AssociatedSelectionRecord = .{
+        .trait = .at(2),
+        .receiver = .u64,
+        .member = .at(3),
+        .within = .at(4),
+        .arguments = .{ .start = 1, .end = 3 },
+        .source_bound = .{ .trait = .at(3), .within = .at(4), .written = .{ .named = .{ .name = .at(3), .args = .{ .start = 2, .end = 4 } } } },
+    };
+    try saved.associated_selections.put(gpa, .at(1), prefix);
+    try saved.associated_selections.put(gpa, .at(2), fresh);
+    const relocation: Relocation = .{ .source = .{ .decls = 2, .tokens = 2, .type_refs = 2 }, .destination = .{ .decls = 5, .tokens = 6, .type_refs = 7 } };
+    const attached = try attach(gpa, &saved, relocation);
+    try std.testing.expectEqualDeep(prefix, attached.associated_selections.get(.at(1)).?);
+    const mapped = attached.associatedSelectionAt(.at(6)).?;
+    try std.testing.expectEqual(node.DeclId.at(5), mapped.trait);
+    try std.testing.expectEqual(node.DeclId.at(6), mapped.member);
+    try std.testing.expectEqual(node.DeclId.at(7), mapped.within);
+    try std.testing.expectEqual(types.TypeId.u64, mapped.receiver);
+    try std.testing.expectEqualSlices(types.TypeId, &.{ .u16, .u32 }, mapped.args);
+    try std.testing.expectEqual(node.DeclId.at(6), mapped.source_bound.?.trait);
+    try std.testing.expectEqual(node.DeclId.at(7), mapped.source_bound.?.within);
+    try std.testing.expectEqual(@as(u32, 7), mapped.source_bound.?.written.named.name.index());
+    try std.testing.expectEqual(@as(u32, 7), mapped.source_bound.?.written.named.args.start);
+    try std.testing.expectEqual(@as(u32, 9), mapped.source_bound.?.written.named.args.end);
+    try std.testing.expect(attached.associatedSelectionAt(.at(2)) == null);
+    try std.testing.expectEqualDeep(fresh, saved.associated_selections.get(.at(2)).?);
+    try std.testing.expectEqualSlices(types.TypeId, saved.associated_arguments, attached.associated_arguments);
 }

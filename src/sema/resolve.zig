@@ -2963,6 +2963,9 @@ pub const Declaring = struct {
     /// where none does and one trait is bounded -- that one, so a message
     /// about a name nothing declares has a trait to name.
     bound: TokenId = .none,
+    /// The complete accepted bound, including its qualified source path.
+    written: node.TraitBound = .{},
+    bound_trait: DeclId = .none,
     /// The arguments that bound was written at, which are the other half of
     /// what settles a declared type read through it: one type may implement
     /// one trait once per argument list, so the trait alone names no
@@ -3123,6 +3126,8 @@ pub fn boundDeclaring(
             switch (found.declaring) {
                 1 => {
                     found.bound = b.named.name;
+                    found.written = b;
+                    found.bound_trait = trait;
                     found.args = b.named.args;
                     found.trait = declaring;
                     found.inherited = inherited;
@@ -3138,6 +3143,8 @@ pub fn boundDeclaring(
 
     if (found.declaring == 0 and found.traits == 1) {
         found.bound = sole.named.name;
+        found.written = sole;
+        found.bound_trait = sole_trait;
         found.args = sole.named.args;
         found.trait = sole_trait;
     }
