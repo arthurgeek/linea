@@ -521,8 +521,9 @@ measurement, an ordinary success value or an invalid declaration is [S-Test].
 Tests and benchmarks in the same module share the rule for duplicate names.
 
 `linea bench ROOT` discovers the root's benchmark cases, including its nested
-modules. It compiles with `-O 3` by default, accepts an explicit optimization
-level, and executes each selected case in a separate process, serially.
+modules. It uses the same default optimization level as `linea build`
+(`-O 2`), accepts an explicit level, and executes each selected case in a
+separate process, serially.
 `--filter TEXT` selects qualified names containing the text; an empty selection
 reports zero measured cases and exits successfully. An ordinary test runs
 through `linea test`; neither command runs the other kind of case. Code in a
