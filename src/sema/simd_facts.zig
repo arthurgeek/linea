@@ -289,6 +289,9 @@ pub const Supports = struct {
 pub const ComponentId = enum(u32) { root = 0, _ };
 pub const State = enum { building, sealed };
 pub const ParameterComponent = struct { parameter: u32, component: ComponentId };
+/// Compile-time source requests for a resolved generic parameter. These are
+/// distinct from value/capture inputs and never become runtime ABI arguments.
+pub const TypeParameterKey = struct { owner: @import("../syntax/node.zig").DeclId, ordinal: u32 };
 
 /// Sparse retained facts for one demanded instance. The owning compilation's
 /// graph owns nodes; these maps contain typed references and are sized by the
@@ -306,6 +309,7 @@ pub const Facts = struct {
     placed_expressions: std.AutoHashMapUnmanaged(Site, FactId) = .empty,
     placed_calls: std.AutoHashMapUnmanaged(Site, InstanceId) = .empty,
     parameters: std.ArrayList(FactId) = .empty,
+    type_parameters: std.AutoHashMapUnmanaged(TypeParameterKey, FactId) = .empty,
     results: std.ArrayList(FactId) = .empty,
     /// Includes the joined exit definition of known inout/captured places.
     /// A Unit result therefore does not discard the callee's write-back mode.
@@ -317,6 +321,7 @@ pub const Facts = struct {
         self.placed_expressions.deinit(gpa);
         self.placed_calls.deinit(gpa);
         self.parameters.deinit(gpa);
+        self.type_parameters.deinit(gpa);
         self.results.deinit(gpa);
         self.writebacks.deinit(gpa);
     }
@@ -519,74 +524,82 @@ test "simd shared support DAG allocation failures preserve one owner" {
 /// Writes path-copy at most32 Patricia key branches; unchanged block states
 /// share their root. No block clones all function bindings or follows a source
 /// CFG chain once per name. Roots are producer-only and never cross passes.
-pub const Definitions = struct {
-    pub const Root = enum(u32) { empty = 0, _ };
-    const BindingId = @import("resolve.zig").BindingId;
-    const Fork = struct { bit: u5, zero: Root, one: Root };
-    const Node = union(enum) {
-        leaf: struct { binding: BindingId, definition: FactId },
-        fork: Fork,
-    };
-    const Stored = struct { value: Node, sample: BindingId };
-    gpa: std.mem.Allocator,
-    nodes: std.ArrayList(Stored) = .empty,
-    visits: usize = 0,
+pub const Definitions = VersionMap(@import("resolve.zig").BindingId, FactId);
 
-    pub fn init(gpa: std.mem.Allocator) Definitions {
-        return .{ .gpa = gpa };
-    }
-    pub fn deinit(self: *Definitions) void {
-        self.nodes.deinit(self.gpa);
-    }
-    fn node(self: *const Definitions, root: Root) Node {
-        std.debug.assert(root != .empty);
-        return self.nodes.items[@intFromEnum(root) - 1].value;
-    }
-    fn add(self: *Definitions, value: Node) !Root {
-        const ordinal = std.math.cast(u32, self.nodes.items.len + 1) orelse return error.OutOfMemory;
-        const representative = switch (value) {
-            .leaf => |leaf| leaf.binding,
-            .fork => |fork| self.nodes.items[@intFromEnum(fork.zero) - 1].sample,
+/// Persistent indexed values over typed 32-bit keys. A Patricia branch
+/// consumes one discriminating bit, so lookups and immutable updates visit
+/// at most 32 branches irrespective of source/ancestry depth.
+pub fn VersionMap(comptime Key: type, comptime Value: type) type {
+    comptime std.debug.assert(@typeInfo(Key).@"enum".tag_type == u32);
+    return struct {
+        const Self = @This();
+        pub const Root = enum(u32) { empty = 0, _ };
+        const Fork = struct { bit: u5, zero: Root, one: Root };
+        const Node = union(enum) {
+            leaf: struct { binding: Key, definition: Value },
+            fork: Fork,
         };
-        try self.nodes.append(self.gpa, .{ .value = value, .sample = representative });
-        return @enumFromInt(ordinal);
-    }
-    pub fn get(self: *Definitions, root: Root, binding: BindingId) ?FactId {
-        var at = root;
-        while (at != .empty) {
-            self.visits += 1;
-            switch (self.node(at)) {
-                .leaf => |leaf| return if (leaf.binding == binding) leaf.definition else null,
-                .fork => |fork| at = if (@intFromEnum(binding) & (@as(u32, 1) << fork.bit) == 0) fork.zero else fork.one,
+        const Stored = struct { value: Node, sample: Key };
+        gpa: std.mem.Allocator,
+        nodes: std.ArrayList(Stored) = .empty,
+        visits: usize = 0,
+
+        pub fn init(gpa: std.mem.Allocator) Self {
+            return .{ .gpa = gpa };
+        }
+        pub fn deinit(self: *Self) void {
+            self.nodes.deinit(self.gpa);
+        }
+        fn node(self: *const Self, root: Root) Node {
+            std.debug.assert(root != .empty);
+            return self.nodes.items[@intFromEnum(root) - 1].value;
+        }
+        fn add(self: *Self, value: Node) !Root {
+            const ordinal = std.math.cast(u32, self.nodes.items.len + 1) orelse return error.OutOfMemory;
+            const representative = switch (value) {
+                .leaf => |leaf| leaf.binding,
+                .fork => |fork| self.nodes.items[@intFromEnum(fork.zero) - 1].sample,
+            };
+            try self.nodes.append(self.gpa, .{ .value = value, .sample = representative });
+            return @enumFromInt(ordinal);
+        }
+        pub fn get(self: *Self, root: Root, binding: Key) ?Value {
+            var at = root;
+            while (at != .empty) {
+                self.visits += 1;
+                switch (self.node(at)) {
+                    .leaf => |leaf| return if (leaf.binding == binding) leaf.definition else null,
+                    .fork => |fork| at = if (@intFromEnum(binding) & (@as(u32, 1) << fork.bit) == 0) fork.zero else fork.one,
+                }
             }
+            return null;
         }
-        return null;
-    }
-    pub fn put(self: *Definitions, root: Root, binding: BindingId, definition: FactId) std.mem.Allocator.Error!Root {
-        if (root == .empty) return self.add(.{ .leaf = .{ .binding = binding, .definition = definition } });
-        self.visits += 1;
-        const original = self.node(root);
-        if (original == .leaf and original.leaf.binding == binding) {
-            if (original.leaf.definition == definition) return root;
-            return self.add(.{ .leaf = .{ .binding = binding, .definition = definition } });
+        pub fn put(self: *Self, root: Root, binding: Key, definition: Value) std.mem.Allocator.Error!Root {
+            if (root == .empty) return self.add(.{ .leaf = .{ .binding = binding, .definition = definition } });
+            self.visits += 1;
+            const original = self.node(root);
+            if (original == .leaf and original.leaf.binding == binding) {
+                if (original.leaf.definition == definition) return root;
+                return self.add(.{ .leaf = .{ .binding = binding, .definition = definition } });
+            }
+            const differing = @intFromEnum(self.nodes.items[@intFromEnum(root) - 1].sample) ^ @intFromEnum(binding);
+            const split: i8 = if (differing == 0) -1 else @intCast(31 - @clz(differing));
+            if (original == .leaf or split > original.fork.bit) {
+                const bit: u5 = @intCast(split);
+                const added = try self.add(.{ .leaf = .{ .binding = binding, .definition = definition } });
+                const zero = @intFromEnum(binding) & (@as(u32, 1) << bit) == 0;
+                return self.add(.{ .fork = .{ .bit = bit, .zero = if (zero) added else root, .one = if (zero) root else added } });
+            }
+            var fork = original.fork;
+            if (@intFromEnum(binding) & (@as(u32, 1) << fork.bit) == 0)
+                fork.zero = try self.put(fork.zero, binding, definition)
+            else
+                fork.one = try self.put(fork.one, binding, definition);
+            if (std.meta.eql(fork, original.fork)) return root;
+            return self.add(.{ .fork = fork });
         }
-        const differing = @intFromEnum(self.nodes.items[@intFromEnum(root) - 1].sample) ^ @intFromEnum(binding);
-        const split: i8 = if (differing == 0) -1 else @intCast(31 - @clz(differing));
-        if (original == .leaf or split > original.fork.bit) {
-            const bit: u5 = @intCast(split);
-            const added = try self.add(.{ .leaf = .{ .binding = binding, .definition = definition } });
-            const zero = @intFromEnum(binding) & (@as(u32, 1) << bit) == 0;
-            return self.add(.{ .fork = .{ .bit = bit, .zero = if (zero) added else root, .one = if (zero) root else added } });
-        }
-        var fork = original.fork;
-        if (@intFromEnum(binding) & (@as(u32, 1) << fork.bit) == 0)
-            fork.zero = try self.put(fork.zero, binding, definition)
-        else
-            fork.one = try self.put(fork.one, binding, definition);
-        if (std.meta.eql(fork, original.fork)) return root;
-        return self.add(.{ .fork = fork });
-    }
-};
+    };
+}
 
 test "simd reaching definitions share unchanged roots and bound chain work" {
     var definitions = Definitions.init(testing.allocator);
@@ -595,19 +608,19 @@ test "simd reaching definitions share unchanged roots and bound chain work" {
     var earlier: Definitions.Root = .empty;
     const count = 512;
     for (0..count) |ordinal| {
-        const binding: Definitions.BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
+        const binding: @import("resolve.zig").BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
         root = try definitions.put(root, binding, @enumFromInt(@as(u32, @intCast(ordinal))));
         if (ordinal == count / 2 - 1) earlier = root;
     }
     for (0..count) |ordinal| {
-        const binding: Definitions.BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
+        const binding: @import("resolve.zig").BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
         try testing.expectEqual(@as(?FactId, @enumFromInt(@as(u32, @intCast(ordinal)))), definitions.get(root, binding));
         if (ordinal < count / 2)
             try testing.expectEqual(definitions.get(root, binding), definitions.get(earlier, binding))
         else
             try testing.expectEqual(@as(?FactId, null), definitions.get(earlier, binding));
     }
-    const target: Definitions.BindingId = @enumFromInt(7919);
+    const target: @import("resolve.zig").BindingId = @enumFromInt(7919);
     const changed = try definitions.put(root, target, @enumFromInt(9999));
     try testing.expectEqual(@as(?FactId, @enumFromInt(1)), definitions.get(root, target));
     try testing.expectEqual(@as(?FactId, @enumFromInt(9999)), definitions.get(changed, target));
@@ -634,4 +647,255 @@ fn definitionAllocationFailure(gpa: std.mem.Allocator) !void {
 
 test "simd reaching definition allocation failures preserve prior snapshots" {
     try testing.checkAllAllocationFailures(testing.allocator, definitionAllocationFailure, .{});
+}
+
+test "type request ports remain separate from value and other lexical parameter positions" {
+    const gpa = testing.allocator;
+    var graph = Graph.init(gpa);
+    defer graph.deinit();
+    var facts: Facts = .{};
+    defer facts.deinit(gpa);
+    const ordinary = try graph.add(false);
+    const requested = try graph.add(true);
+    try facts.parameters.append(gpa, ordinary);
+    try facts.type_parameters.put(gpa, .{ .owner = .at(2), .ordinal = 0 }, requested);
+    try facts.type_parameters.put(gpa, .{ .owner = .at(2), .ordinal = 1 }, ordinary);
+    try facts.type_parameters.put(gpa, .{ .owner = .at(3), .ordinal = 0 }, ordinary);
+    graph.solve();
+    graph.seal();
+    facts.seal(&graph);
+    try testing.expect(!graph.qualified(facts.parameters.items[0]));
+    try testing.expect(graph.qualified(facts.type_parameters.get(.{ .owner = .at(2), .ordinal = 0 }).?));
+    try testing.expect(!graph.qualified(facts.type_parameters.get(.{ .owner = .at(2), .ordinal = 1 }).?));
+    try testing.expect(!graph.qualified(facts.type_parameters.get(.{ .owner = .at(3), .ordinal = 0 }).?));
+}
+
+/// Quotients closed codegen behaviors, never runtime storage origins. Initial
+/// labels already contain the complete local body/ABI/mode/effect identity.
+/// Deterministic source-call slots distinguish successors. Reverse-edge and
+/// smaller-half refinement visits O((states + edges) log states) items; tables
+/// belong to this compilation-wide quotient, not to each source function.
+/// Retained member-buffer capacities use O(states log states + edges) space.
+pub const BehaviorPartition = struct {
+    pub const ClassId = enum(u32) { _ };
+    pub const SlotId = enum(u32) { _ };
+    pub const Edge = struct { source: InstanceId, target: InstanceId, slot: SlotId };
+    const Range = struct { start: usize = 0, end: usize = 0 };
+    const Group = struct { members: std.ArrayList(InstanceId) = .empty, queued: bool = false };
+    const Work = if (@import("builtin").is_test) struct { incoming: usize = 0, members: usize = 0, moved: usize = 0 } else void;
+
+    /// Labels are dense, source edges are deterministic by (source, slot), and
+    /// all referenced states belong to labels. The caller owns the result.
+    pub fn solve(gpa: std.mem.Allocator, labels: []const ClassId, edges: []const Edge) ![]InstanceId {
+        return execute(gpa, labels, edges, null);
+    }
+
+    fn execute(gpa: std.mem.Allocator, labels: []const ClassId, edges: []const Edge, work: ?*Work) ![]InstanceId {
+        const count = labels.len;
+        const classes = try gpa.dupe(ClassId, labels);
+        defer gpa.free(classes);
+        const positions = try gpa.alloc(usize, count);
+        defer gpa.free(positions);
+        const marked = try gpa.alloc(bool, count);
+        defer gpa.free(marked);
+        @memset(marked, false);
+        const incoming = try gpa.alloc(Range, count);
+        defer gpa.free(incoming);
+        @memset(incoming, .{});
+        for (edges) |edge| {
+            std.debug.assert(edge.source.index() < count and edge.target.index() < count);
+            incoming[edge.target.index()].end += 1;
+        }
+        const reverse = try gpa.alloc(usize, edges.len);
+        defer gpa.free(reverse);
+        var offset: usize = 0;
+        for (incoming) |*range| {
+            const size = range.end;
+            range.* = .{ .start = offset, .end = offset };
+            offset += size;
+        }
+        for (edges, 0..) |edge, index| {
+            const range = &incoming[edge.target.index()];
+            reverse[range.end] = index;
+            range.end += 1;
+        }
+        var groups: std.ArrayList(Group) = .empty;
+        defer {
+            for (groups.items) |*group| group.members.deinit(gpa);
+            groups.deinit(gpa);
+        }
+        try groups.ensureTotalCapacity(gpa, count);
+        var group_count: usize = 0;
+        for (labels) |label| {
+            std.debug.assert(@intFromEnum(label) < count);
+            group_count = @max(group_count, @as(usize, @intFromEnum(label)) + 1);
+        }
+        for (0..group_count) |_| groups.appendAssumeCapacity(.{});
+        for (labels, 0..) |label, index| {
+            const group = &groups.items[@intFromEnum(label)];
+            positions[index] = group.members.items.len;
+            try group.members.append(gpa, InstanceId.at(std.math.cast(u32, index) orelse return error.OutOfMemory));
+        }
+        var pending: std.ArrayList(ClassId) = .empty;
+        defer pending.deinit(gpa);
+        try pending.ensureTotalCapacity(gpa, count);
+        for (groups.items, 0..) |*group, index| {
+            std.debug.assert(group.members.items.len != 0);
+            group.queued = true;
+            pending.appendAssumeCapacity(@enumFromInt(std.math.cast(u32, index) orelse return error.OutOfMemory));
+        }
+        var moving: std.ArrayList(InstanceId) = .empty;
+        defer moving.deinit(gpa);
+        try moving.ensureTotalCapacity(gpa, count);
+        while (pending.pop()) |splitter| {
+            groups.items[@intFromEnum(splitter)].queued = false;
+            var actions: std.AutoHashMapUnmanaged(SlotId, std.ArrayList(InstanceId)) = .empty;
+            defer {
+                var lists = actions.valueIterator();
+                while (lists.next()) |list| list.deinit(gpa);
+                actions.deinit(gpa);
+            }
+            // Finish the reverse query before mutating any group: the splitter
+            // itself may be split by one of its predecessor actions below.
+            for (groups.items[@intFromEnum(splitter)].members.items) |target| {
+                const range = incoming[target.index()];
+                for (reverse[range.start..range.end]) |index| {
+                    const edge = edges[index];
+                    if (@import("builtin").is_test) {
+                        if (work) |probe| probe.incoming += 1;
+                    }
+                    const slot = try actions.getOrPut(gpa, edge.slot);
+                    if (!slot.found_existing) slot.value_ptr.* = .empty;
+                    try slot.value_ptr.append(gpa, edge.source);
+                }
+            }
+            var action = actions.valueIterator();
+            while (action.next()) |sources| {
+                var affected: std.AutoHashMapUnmanaged(ClassId, std.ArrayList(InstanceId)) = .empty;
+                defer {
+                    var lists = affected.valueIterator();
+                    while (lists.next()) |list| list.deinit(gpa);
+                    affected.deinit(gpa);
+                }
+                for (sources.items) |source| {
+                    const slot = try affected.getOrPut(gpa, classes[source.index()]);
+                    if (!slot.found_existing) slot.value_ptr.* = .empty;
+                    try slot.value_ptr.append(gpa, source);
+                }
+                var blocks = affected.iterator();
+                while (blocks.next()) |block| {
+                    const old = @intFromEnum(block.key_ptr.*);
+                    const selected = block.value_ptr.items;
+                    const size = groups.items[old].members.items.len;
+                    if (selected.len == size) continue;
+                    std.debug.assert(selected.len < size);
+                    moving.clearRetainingCapacity();
+                    if (selected.len <= size - selected.len) {
+                        moving.appendSliceAssumeCapacity(selected);
+                    } else {
+                        for (selected) |source| marked[source.index()] = true;
+                        for (groups.items[old].members.items) |source| {
+                            if (@import("builtin").is_test) {
+                                if (work) |probe| probe.members += 1;
+                            }
+                            if (!marked[source.index()]) moving.appendAssumeCapacity(source);
+                        }
+                        for (selected) |source| marked[source.index()] = false;
+                    }
+                    const made: ClassId = @enumFromInt(std.math.cast(u32, groups.items.len) orelse return error.OutOfMemory);
+                    {
+                        var group: Group = .{};
+                        errdefer group.members.deinit(gpa);
+                        try group.members.ensureTotalCapacity(gpa, moving.items.len);
+                        groups.appendAssumeCapacity(group);
+                    }
+                    // All allocation for this ownership transfer is complete.
+                    for (moving.items) |source| {
+                        if (@import("builtin").is_test) {
+                            if (work) |probe| probe.moved += 1;
+                        }
+                        const at = positions[source.index()];
+                        const last = groups.items[old].members.pop().?;
+                        if (at < groups.items[old].members.items.len) {
+                            groups.items[old].members.items[at] = last;
+                            positions[last.index()] = at;
+                        }
+                        positions[source.index()] = groups.items[@intFromEnum(made)].members.items.len;
+                        groups.items[@intFromEnum(made)].members.appendAssumeCapacity(source);
+                        classes[source.index()] = made;
+                    }
+                    // The old queued half keeps its pending entry. The newly
+                    // allocated half is always the smaller one, so an edge is
+                    // charged at most log(states) times after the initial pass.
+                    groups.items[@intFromEnum(made)].queued = true;
+                    pending.appendAssumeCapacity(made);
+                }
+            }
+        }
+        const result = try gpa.alloc(InstanceId, count);
+        errdefer gpa.free(result);
+        for (groups.items) |group| {
+            var representative = group.members.items[0];
+            for (group.members.items[1..]) |member| if (member.index() < representative.index()) {
+                representative = member;
+            };
+            for (group.members.items) |member| result[member.index()] = representative;
+        }
+        return result;
+    }
+};
+
+test "simd closed behaviors distinguish successor requests and merge irrelevant suffixes" {
+    const labels = [_]BehaviorPartition.ClassId{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(1), @enumFromInt(0), @enumFromInt(0), @enumFromInt(1) };
+    const targets = [_]u32{ 0, 1, 1, 2, 0, 0 };
+    var edges: [targets.len]BehaviorPartition.Edge = undefined;
+    for (targets, &edges, 0..) |target, *edge, index| edge.* = .{ .source = .at(@intCast(index)), .target = .at(target), .slot = @enumFromInt(0) };
+    const result = try BehaviorPartition.solve(testing.allocator, &labels, &edges);
+    defer testing.allocator.free(result);
+    try testing.expectEqual(result[0], result[1]);
+    try testing.expectEqual(result[0], result[4]);
+    try testing.expectEqual(result[2], result[5]);
+    try testing.expect(result[3] != result[0]);
+    try testing.expect(result[3] != result[2]);
+}
+
+test "simd closed behavior refinement indexes long chains and dense shared targets" {
+    const count = 4096;
+    const labels = try testing.allocator.alloc(BehaviorPartition.ClassId, count);
+    defer testing.allocator.free(labels);
+    @memset(labels, @enumFromInt(0));
+    labels[count - 1] = @enumFromInt(1);
+    const edges = try testing.allocator.alloc(BehaviorPartition.Edge, count);
+    defer testing.allocator.free(edges);
+    for (edges, 0..) |*edge, index| edge.* = .{ .source = .at(@intCast(index)), .target = .at(@intCast(@min(index + 1, count - 1))), .slot = @enumFromInt(0) };
+    var work: BehaviorPartition.Work = .{};
+    const chain = try BehaviorPartition.execute(testing.allocator, labels, edges, &work);
+    defer testing.allocator.free(chain);
+    for (chain, 0..) |representative, index| try testing.expectEqual(InstanceId.at(@intCast(index)), representative);
+    try testing.expect(work.incoming + work.members + work.moved < 64 * count);
+    @memset(labels, @enumFromInt(0));
+    for (edges) |*edge| edge.target = .at(0);
+    work = .{};
+    const dense = try BehaviorPartition.execute(testing.allocator, labels, edges, &work);
+    defer testing.allocator.free(dense);
+    for (dense) |representative| try testing.expectEqual(InstanceId.at(0), representative);
+    try testing.expect(work.incoming + work.members + work.moved <= count);
+}
+
+fn behaviorPartitionAllocationFailure(gpa: std.mem.Allocator) !void {
+    const labels = [_]BehaviorPartition.ClassId{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(1) };
+    const edges = [_]BehaviorPartition.Edge{
+        .{ .source = .at(0), .target = .at(1), .slot = @enumFromInt(0) },
+        .{ .source = .at(1), .target = .at(2), .slot = @enumFromInt(0) },
+        .{ .source = .at(2), .target = .at(2), .slot = @enumFromInt(0) },
+    };
+    const result = try BehaviorPartition.solve(gpa, &labels, &edges);
+    defer gpa.free(result);
+    try testing.expectEqual(InstanceId.at(0), result[0]);
+    try testing.expectEqual(InstanceId.at(1), result[1]);
+    try testing.expectEqual(InstanceId.at(2), result[2]);
+}
+
+test "simd closed behavior allocation failures retain input ownership" {
+    try testing.checkAllAllocationFailures(testing.allocator, behaviorPartitionAllocationFailure, .{});
 }

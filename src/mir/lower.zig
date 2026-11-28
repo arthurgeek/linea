@@ -6079,6 +6079,11 @@ const Lowerer = struct {
     }
 
     fn functionTarget(self: *Lowerer, value: types_mod.FunctionValue) std.mem.Allocator.Error!FunctionId {
+        if (value.target == .declared and self.instance_id != .none and self.mono.instances.representation_graph != null) {
+            const selected = self.mono.instances.callAt(self.instance_id, value.at, self.placement) orelse
+                @panic("compiler defect: declared function value has no sealed target");
+            return FunctionId.at(selected.index());
+        }
         return switch (value.target) {
             .constructor => |constructor| self.mono.idForConstructor(constructor, self.instance.args, self.instance.self_ty, self.instance.impl_args),
             .closure => self.mono.idForClosure(self.mono.pool.get(try self.substituted(value.closure_type)).closure),

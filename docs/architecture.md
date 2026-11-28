@@ -78,8 +78,44 @@ SIMD requests are retained at array type uses and in per-instance representation
 facts, separately from the canonical logical array TypeId. Typing, constant
 folding, ownership and trait selection use the ordinary array rules. Instance
 discovery settles argument, result and component requests before publishing the
-specialized call targets that MIR lowering consumes. Representation facts use the canonical array type and retain independent
-component requests for each concrete instance.
+specialized call targets that MIR lowering consumes. Representation facts use
+the canonical array type and retain independent component requests for each
+concrete instance.
+
+Discovery also records source-view request equations during that same checked
+execution walk. Authored expression and reaching-definition facts identify the
+equations; constructor fields use their checked ordinals. A borrowed value keeps
+its checked target and its own request seeds separately, so copying a requested
+view does not promote the owner's storage. These equations do not reuse the
+older component graph's ancestor backreferences as value identities.
+
+Complete source-view queries read the current instance's input signature and
+the canonical written type-use schema. Taking a function address supplies type
+arguments but no runtime actuals. Unsupported transfers and unresolved cycles
+remain unknown and use the existing support summary; they do not become an
+ordinary result. General recursive call-profile substitution remains a separate
+closure obligation from these complete local queries.
+
+Before publication, discovery may share closed codegen contexts with the same
+logical body, concrete types, ABI, root input requests and compile-time type
+requests. It compares every source operation's mode and exact deferred site,
+plus demanded return and writeback components. Ordinary and placed calls,
+address-taken references and cleanup calls supply the successor edges. A plain
+body that later calls a requested body therefore differs from a plain body that
+only calls itself. Incoming component requests that change none of these
+observations do not require another emitted body.
+
+This quotient identifies codegen behavior, never storage origins or request
+variables. Caller facts remain independent. Only actual competing contexts
+construct local behavior profiles; singleton groups keep their identity without
+building a successor graph. Reverse edges and smaller-half partition refinement
+bound indexed edge/member work by O((contexts + edges) log contexts), with sparse
+hash indexes. Split groups retain their member-buffer capacities, so retained
+partition storage is O(contexts log contexts + edges), rather than linear in
+the number of contexts. Publication prefers an equivalent base key, remaps retained roots
+and calls, and transfers each surviving key/fact owner once after allocation
+succeeds. It does not bound the request equations' earlier shape expansion.
+
 The shared numerical-array shape query validates only the builtin element type
 and concrete positive length needed by a selected vector operation; it does not
 request SIMD by itself.

@@ -480,7 +480,7 @@ const BodyNamer = struct {
 /// and name and the arguments it supplies, each spelled as a symbol spells a
 /// type, so a head's spelling, an alias or a default inside it names nothing
 /// differently.
-fn appendDeclarationName(gpa: std.mem.Allocator, out: *std.ArrayList(u8), program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, d: DeclId) !void {
+pub fn appendDeclarationName(gpa: std.mem.Allocator, out: *std.ArrayList(u8), program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, d: DeclId) !void {
     const ast = &program.ast;
     // A head too long to spell is written as a symbol writes it, by a digest.
     var shared: types_mod.SharedSpelling = .{};
