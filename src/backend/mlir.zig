@@ -18,6 +18,7 @@
 //! its temporary copy and empty return join without changing the MIR.
 
 const std = @import("std");
+const floating = @import("floating.zig");
 const gpu = @import("gpu.zig");
 const tracy = @import("../support/tracy.zig");
 const testing = std.testing;
@@ -95,44 +96,9 @@ comptime {
     if (register_bits != types_mod.Layout.tag_width * 8) @compileError("the register type is not as wide as an enum tag");
 }
 
-/// The MLIR type of an IEEE 754 binary float of `bits` bits.
-fn floatType(bits: u8) []const u8 {
-    return switch (bits) {
-        32 => "f32",
-        64 => "f64",
-        else => std.debug.panic("compiler defect: a float is {d} bits wide", .{bits}),
-    };
-}
-
-/// The bit pattern MLIR spells a float constant with, at the constant's own
-/// width. `value` is exact at that width: a `Float32` constant is carried as
-/// the double holding the same value.
-fn floatConstantBits(value: f64, bits: u8) u64 {
-    return switch (bits) {
-        32 => @as(u32, @bitCast(@as(f32, @floatCast(value)))),
-        64 => @bitCast(value),
-        else => std.debug.panic("compiler defect: a float is {d} bits wide", .{bits}),
-    };
-}
-
-/// The positive quiet NaN of a float of `bits` bits: the exponent all ones
-/// and only the top fraction bit set.
-fn canonicalNanBits(bits: u8) u64 {
-    return switch (bits) {
-        32 => 0x7FC00000,
-        64 => 0x7FF8000000000000,
-        else => std.debug.panic("compiler defect: a float is {d} bits wide", .{bits}),
-    };
-}
-
-/// The SSA names one canonicalisation writes: `result` is defined from `raw`,
-/// through `unordered` and `quiet`.
-const CanonicalNames = struct {
-    result: []const u8,
-    raw: []const u8,
-    unordered: []const u8,
-    quiet: []const u8,
-};
+const floatType = floating.floatType;
+const floatConstantBits = floating.constantBits;
+const CanonicalNames = floating.Names;
 
 /// Writes `%result` as `%raw` with every NaN made the positive quiet NaN,
 /// ending each line with the source location `here` gives, or with none.
@@ -145,13 +111,7 @@ const CanonicalNames = struct {
 /// it keeps the bits it chooses, and folding it can only produce the
 /// canonical NaN.
 fn writeCanonicalNan(w: *std.Io.Writer, names: CanonicalNames, bits: u8, here: ?FunctionEmitter.Here) std.Io.Writer.Error!void {
-    const t = floatType(bits);
-    try w.print("    %{s} = arith.cmpf uno, %{s}, %{s} : {s}", .{ names.unordered, names.raw, names.raw, t });
-    try endLine(w, here);
-    try w.print("    %{s} = arith.constant 0x{X} : {s}", .{ names.quiet, canonicalNanBits(bits), t });
-    try endLine(w, here);
-    try w.print("    %{s} = arith.select %{s}, %{s}, %{s} : {s}", .{ names.result, names.unordered, names.quiet, names.raw, t });
-    try endLine(w, here);
+    try floating.writeCanonicalNan(w, names, bits, .{}, here, endLine);
 }
 
 fn endLine(w: *std.Io.Writer, here: ?FunctionEmitter.Here) std.Io.Writer.Error!void {

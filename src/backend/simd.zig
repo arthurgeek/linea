@@ -1,4 +1,5 @@
 const std = @import("std");
+const floating_writer = @import("floating.zig");
 const mir = @import("../mir/mir.zig");
 const Span = @import("../support/span.zig").Span;
 const TypeId = @import("../sema/types.zig").TypeId;
@@ -26,12 +27,12 @@ fn laneBits(element: TypeId) u8 {
 }
 
 fn laneType(buffer: *[16]u8, element: TypeId) []const u8 {
-    return std.fmt.bufPrint(buffer, "{c}{d}", .{ @as(u8, if (element.isFloat()) 'f' else 'i'), laneBits(element) }) catch @panic("SIMD formatting exceeded its bounded buffer");
+    if (element.floatBits()) |bits| return floating_writer.floatType(bits);
+    return std.fmt.bufPrint(buffer, "i{d}", .{laneBits(element)}) catch @panic("SIMD formatting exceeded its bounded buffer");
 }
 
 fn valueType(buffer: *[40]u8, lanes: u32, element: []const u8, scalar: bool) []const u8 {
-    if (scalar) return element;
-    return std.fmt.bufPrint(buffer, "vector<{d}x{s}>", .{ lanes, element }) catch @panic("bounded SIMD type exceeded its buffer");
+    return floating_writer.shapedType(buffer, element, if (scalar) .scalar else .{ .vector = lanes });
 }
 
 /// A closed, function-sized optimization proof over already verified MIR.
@@ -340,9 +341,7 @@ fn Emitter(comptime Context: type) type {
         fn floating(self: *Self, lanes: u32, part: u32, element: []const u8) std.Io.Writer.Error!void {
             const n = self.number;
             var type_buffer: [40]u8 = undefined;
-            var predicate_buffer: [40]u8 = undefined;
             const ty = valueType(&type_buffer, lanes, element, self.scalar_chunk);
-            const predicate = valueType(&predicate_buffer, lanes, "i1", self.scalar_chunk);
             if (self.operation.operation == .neg) {
                 try self.writer().print("    %s{d}_{d}_result = arith.negf ", .{ n, part });
                 try self.writeFloatOperand(part, self.operation.lhs, 'a', self.operation.lhs_scalar);
@@ -361,9 +360,17 @@ fn Emitter(comptime Context: type) type {
             try self.writer().writeAll(", ");
             try self.writeFloatOperand(part, self.operation.rhs, 'b', self.operation.rhs_scalar);
             try self.writer().print(" : {s}\n", .{ty});
-            try self.writer().print("    %s{d}_{d}_nan = arith.cmpf uno, %s{d}_{d}_raw, %s{d}_{d}_raw : {s}\n", .{ n, part, n, part, n, part, ty });
-            try self.writer().print("    %s{d}_{d}_quiet = arith.constant {s}{s}{s} : {s}\n", .{ n, part, if (self.scalar_chunk) "" else "dense<", if (self.bits() == 32) "0x7FC00000" else "0x7FF8000000000000", if (self.scalar_chunk) "" else ">", ty });
-            try self.writer().print("    %s{d}_{d}_result = arith.select %s{d}_{d}_nan, %s{d}_{d}_quiet, %s{d}_{d}_raw : {s}, {s}\n", .{ n, part, n, part, n, part, n, part, predicate, ty });
+            var buffers: [4][64]u8 = undefined;
+            const names: floating_writer.Names = .{
+                .raw = std.fmt.bufPrint(&buffers[0], "s{d}_{d}_raw", .{ n, part }) catch @panic("bounded SIMD SSA name exceeded its buffer"),
+                .unordered = std.fmt.bufPrint(&buffers[1], "s{d}_{d}_nan", .{ n, part }) catch @panic("bounded SIMD SSA name exceeded its buffer"),
+                .quiet = std.fmt.bufPrint(&buffers[2], "s{d}_{d}_quiet", .{ n, part }) catch @panic("bounded SIMD SSA name exceeded its buffer"),
+                .result = std.fmt.bufPrint(&buffers[3], "s{d}_{d}_result", .{ n, part }) catch @panic("bounded SIMD SSA name exceeded its buffer"),
+            };
+            try floating_writer.writeCanonicalNan(self.writer(), names, self.bits(), .{
+                .shape = if (self.scalar_chunk) .scalar else .{ .vector = lanes },
+                .select_types = .predicate_and_value,
+            }, {}, floating_writer.newline);
         }
 
         fn integerOperand(self: *Self, part: u32, letter: u8, value: mir.InstId, scalar: bool, element: []const u8) std.Io.Writer.Error!void {
