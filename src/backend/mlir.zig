@@ -214,7 +214,14 @@ pub fn emit(
     var bulk_plans = try @import("bulk.zig").Plans.init(gpa, module);
     defer bulk_plans.deinit(gpa);
     if (requested_options.dynamic_stages) try bulk_plans.enableDynamic(gpa, module, measureDynamicScaffold);
+    var region_index = try @import("lane_region_vector.zig").Index.init(gpa, requested_options.vector_regions);
+    defer region_index.deinit(gpa);
+    if (@import("lane_region_vector.zig").invalid(module, &region_index)) |failure| {
+        try sink.add(.{ .severity = .err, .message = try std.fmt.allocPrint(sink.arena, "compiler defect: invalid vector emission selection {d}: {s}", .{ failure.row, @tagName(failure.reason) }) });
+        return false;
+    }
     var options = requested_options;
+    options.region_index = &region_index;
     options.bulk_plans = &bulk_plans;
 
     // Every C-callable entry is built and checked before anything is
@@ -504,6 +511,10 @@ pub const Sanitizer = enum {
 
 /// What emission is asked to add to the module beyond what the MIR says.
 pub const Options = struct {
+    /// Independently admitted source regions with target-selected shapes.
+    vector_regions: []const @import("lane_region_vector.zig").Selection = &.{},
+    /// Owned by this emission call, indexed once by source function and entry.
+    region_index: ?*const @import("lane_region_vector.zig").Index = null,
     /// Stage eligible pure dynamic maps after their verified original walk.
     /// Tests may disable this to compare the untouched source lowering.
     dynamic_stages: bool = true,
@@ -1659,6 +1670,18 @@ fn emitFunction(
     link_symbols: []const []const u8,
     sources: ?*const EmissionSources,
 ) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
+    if (options.region_index) |index| {
+        var selections = index.of(id);
+        var any = false;
+        while (selections.next()) |selection| {
+            any = true;
+            try @import("lane_region_vector.zig").emitClones(gpa, w, module, selection);
+        }
+        if (any) {
+            try emitFunctionBody(gpa, w, module, f, map, path, id, file_symbol, options, link_symbols, null, sources);
+            return;
+        }
+    }
     if (options.bulk_plans) |plans| if (module.returnsIndirectly(id)) if (plans.get(id)) |plan| {
         try emitBulkWrapper(w, module, f, id, options, plan);
         try emitFunctionBody(gpa, w, module, f, map, path, id, file_symbol, options, link_symbols, .fallback, sources);
@@ -1699,6 +1722,7 @@ fn emitFunctionBody(
     var requested_latches: std.AutoHashMapUnmanaged(InstId, void) = .empty;
     defer requested_latches.deinit(gpa);
     for (mir.loop_requests) |request| {
+        if (options.region_index) |index| if (index.handles(id, request.header)) continue;
         try requested_latches.put(gpa, mir.terminatorOf(request.latch), {});
     }
     var requested_headers: std.AutoHashMapUnmanaged(mir_mod.BlockId, void) = .empty;
@@ -1721,7 +1745,7 @@ fn emitFunctionBody(
         .requested_latches = requested_latches,
         .requested_calls = requested_calls,
         .options = options,
-        .dynamic_plan = if (options.bulk_plans) |plans| plans.getDynamic(id) else null,
+        .dynamic_plan = if (options.region_index != null and options.region_index.?.first.contains(id)) null else if (options.bulk_plans) |plans| plans.getDynamic(id) else null,
     };
 
     try writeInternalSignatureAs(w, module, mir, id, true, options.display_names, helper);
@@ -1903,6 +1927,7 @@ fn emitFunctionBody(
             continue;
         }
         if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.entry_predecessor) try e.dynamicGuard(plan);
+        if (options.region_index) |index| if (index.at(id, b)) |selection| try @import("lane_region_vector.zig").emitEntry(gpa, &e, selection, b);
         // Every block has one: `Mir.Builder.finish` refuses to produce a
         // function where one does not.
         try e.inst(mir.terminatorOf(b));
@@ -2386,6 +2411,13 @@ const FunctionEmitter = struct {
         try schedule.end(self.w);
         try self.w.print("    cf.br ^b{d}", .{loop.exit.index()});
         try self.here(self.sourceAt(self.mir.terminatorOf(preheader)));
+    }
+
+    /// The packet loop advances only the private UInt64 control slot. The
+    /// original header and scalar body remain the exact remainder execution.
+    pub fn storeLoopCounter(self: *FunctionEmitter, local: mir_mod.LocalId, value: []const u8) std.Io.Writer.Error!void {
+        std.debug.assert(self.mir.locals[local.index()] == .u64 and self.mir.slotRoleOf(local) == .value);
+        try self.w.print("    llvm.store {s}, %s{d} : i64, !llvm.ptr\n", .{ value, local.index() });
     }
 
     pub fn writeValue(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {

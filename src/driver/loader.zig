@@ -21002,7 +21002,6 @@ fn checkLaneNativeRecipes(gpa: std.mem.Allocator, module: *const @import("../mir
         try testing.expectEqualStrings("", result.stderr);
     }
 }
-
 test "lane vector emitter allocation failures preserve caller reports and writer errors" {
     try checkLaneFunctionRecipes(checkLaneVectorAllocations);
 }
@@ -21107,6 +21106,135 @@ fn checkLaneSourceTraces(gpa: std.mem.Allocator, module: *const @import("../mir/
     try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{ &report, traced_recipe.? });
 }
 
+const LaneRegionFixtureCheck = *const fn (std.mem.Allocator, *const @import("../mir/mir.zig").Module, @import("../mir/mir.zig").FunctionId, *const @import("../backend/lane_regions.zig").Report, *FileTable, *Sink) anyerror!void;
+
+test "lane regions bind ordinary lending loop memory and transitive scalar helpers" {
+    try checkOrdinaryLaneRegions(null);
+}
+
+fn checkOrdinaryLaneRegions(check: ?LaneRegionFixtureCheck) !void {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const text =
+        \\fn square(x: Float32) -> Float32 { x * x }
+        \\fn compute(x: Float32) -> Float32 { square(x) * 0.125 + x * 0.75 }
+        \\fn transform[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+        \\ var output = copy(values)
+        \\ for inout value in output { value = compute(value) }
+        \\ output
+        \\}
+        \\fn rewritten[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+        \\ var output = copy(values)
+        \\ for inout value in output {
+        \\     let old = value
+        \\     let next = compute(old)
+        \\     value = next
+        \\ }
+        \\ output
+        \\}
+        \\fn checked(x: Float32) -> Float32 { Float32(Int64(x)) }
+        \\fn blocked(values: [Float32; 5]) -> [Float32; 5] {
+        \\ var output = copy(values)
+        \\ for inout value in output { value = checked(value) }
+        \\ output
+        \\}
+        \\fn observed(values: [Float32; 5]) -> Float32 {
+        \\ var output = copy(values)
+        \\ var last: Float32 = 0.0
+        \\ for inout value in output { last = compute(value); value = last }
+        \\ last
+        \\}
+        \\fn main() -> UInt8 {
+        \\ let input: [Float32; 5] = [-2.0, -1.0, 0.0, 0.5, 2.0]
+        \\ let requested: @simd [Float32; 5] = copy(input)
+        \\ let a = transform(input)
+        \\ let b = transform(requested)
+        \\ let c = rewritten(requested)
+        \\ let d = blocked(input)
+        \\ let e = observed(input)
+        \\ if a == b && b == c && d[0] == -2.0 && e >= 0.0 { 0 } else { 1 }
+        \\}
+    ;
+    var table: FileTable = .empty;
+    defer table.deinit(gpa);
+    var names: Interner = .empty;
+    defer names.deinit(gpa);
+    var program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = text }}, .program, .borrow);
+    defer program.deinit(gpa);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("region fixture: {s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    var selected: usize = 0;
+    var requested: usize = 0;
+    var rejected: usize = 0;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        if (!std.mem.eql(u8, name, "transform") and !std.mem.eql(u8, name, "rewritten") and !std.mem.eql(u8, name, "blocked") and !std.mem.eql(u8, name, "observed")) continue;
+        const owner: @import("../mir/mir.zig").FunctionId = .at(@intCast(ordinal));
+        const function = module.functionOf(owner);
+        var flow = try @import("../mir/control_flow.zig").analyze(testing.allocator, function);
+        defer flow.deinit(testing.allocator);
+        const edge = flow.cycle_edge orelse return error.MissingSourceLoop;
+        var report = try @import("../backend/lane_regions.zig").analyze(testing.allocator, &module, owner, &flow, .{ .header = edge.to, .latch = edge.from });
+        defer report.deinit();
+        if (std.mem.eql(u8, name, "blocked") or std.mem.eql(u8, name, "observed")) {
+            try testing.expect(report.outcome == .refused);
+            if (std.mem.eql(u8, name, "blocked")) {
+                try testing.expect(report.outcome.refused.reason == .numerical);
+                try testing.expect(report.functions.?.outcome.refused.reason == .trapping_operation);
+            } else try testing.expect(report.outcome.refused.reason == .unsupported_control);
+            rejected += 1;
+            continue;
+        }
+        if (report.outcome == .refused) {
+            std.debug.print("region {s}: {s} at {d}\n", .{ name, @tagName(report.outcome.refused.reason), report.outcome.refused.instruction.index() });
+            return error.MissingOrdinaryLoopRegion;
+        }
+        const region = report.outcome.accepted;
+        try testing.expectEqual(@as(u64, 0), region.first);
+        try testing.expectEqual(@as(u64, 5), region.count);
+        try testing.expectEqual(@as(usize, 2), region.accesses.len);
+        for (region.accesses) |access| {
+            try testing.expectEqual(@as(i128, 4), access.stride);
+            try testing.expectEqual(@as(u64, 4), access.bytes);
+            try testing.expectEqual(@as(u64, 20), access.extent);
+            try testing.expectEqual(region.accesses[0].storage, access.storage);
+        }
+        try testing.expect(report.functions != null);
+        try testing.expect(report.functions.?.outcome == .accepted);
+        try testing.expectEqual(@as(usize, 2), report.functions.?.recipes.len);
+        if (check == null and selected == 0) {
+            const Probe = struct {
+                fn run(allocator: std.mem.Allocator, current: *const @import("../mir/mir.zig").Module, function_id: @import("../mir/mir.zig").FunctionId, facts: *const @import("../mir/control_flow.zig").Facts, loop: @import("../mir/mir.zig").LoopRequest) !void {
+                    var checked = try @import("../backend/lane_regions.zig").analyze(allocator, current, function_id, facts, loop);
+                    defer checked.deinit();
+                    try testing.expect(checked.outcome == .accepted);
+                    try testing.expectEqual(@as(usize, 2), checked.outcome.accepted.accesses.len);
+                }
+            };
+            try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{ &module, owner, &flow, @import("../mir/mir.zig").LoopRequest{ .header = edge.to, .latch = edge.from } });
+        }
+        if (check) |run| try run(gpa, &module, owner, &report, &table, &sink);
+        requested += @intFromBool(function.loop_requests.len != 0);
+        selected += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), selected);
+    try testing.expectEqual(@as(usize, 2), requested);
+    try testing.expectEqual(@as(usize, 2), rejected);
+}
+
 test "lane vector scopes keep independent region clones and all transitive references distinct" {
     try checkLaneFunctionRecipes(checkLaneVectorScopes);
 }
@@ -21137,4 +21265,201 @@ fn checkLaneVectorScopes(gpa: std.mem.Allocator, module: *const @import("../mir/
         std.debug.print("scoped lane MLIR: {s}\n", .{failure.output});
         return error.InvalidScopedLaneIR;
     }
+}
+test "lane regions emit packed numerical work through the full MLIR emitter" {
+    try checkOrdinaryLaneRegions(checkLaneRegionEmission);
+}
+
+fn checkLaneRegionEmission(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, owner: @import("../mir/mir.zig").FunctionId, report: *const @import("../backend/lane_regions.zig").Report, table: *FileTable, sink: *Sink) !void {
+    const mlir = @import("../backend/mlir.zig");
+    const vector_regions = @import("../backend/lane_region_vector.zig");
+    const selections = [_]vector_regions.Selection{.{ .function = owner, .report = report, .width = 4 }};
+    const names = try gpa.alloc(?[]const u8, module.functions.len);
+    defer gpa.free(names);
+    @memset(names, null);
+    names[owner.index()] = "linea.region.subject";
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try testing.expect(try mlir.emit(gpa, &output.writer, module, table, sink, .{ .display_names = names, .vector_regions = &selections, .sanitize = mlir.Sanitizer.named(@import("runtime_test_options").sanitize) }));
+    const start = std.mem.indexOf(u8, output.written(), "func.func private @linea.region.subject(") orelse return error.MissingSourceRegionFunction;
+    const remaining = output.written()[start..];
+    const end = std.mem.indexOf(u8, remaining, "\n  }\n") orelse return error.MissingSourceRegionEnd;
+    const body = remaining[0..end];
+    try testing.expect(std.mem.indexOf(u8, body, "scf.for") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "vector<4xf32>") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "func.call @linea.lanes.f") != null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source.mlir", .data = output.written() });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "source.mlir", gpa);
+    defer gpa.free(path);
+    if (try @import("toolchain.zig").verifyEmitted(gpa, testing.io, path)) |failure| {
+        defer gpa.free(failure.output);
+        std.debug.print("source loop vector MLIR: {s}\n", .{failure.output});
+        return error.InvalidSourceLoopVectorIR;
+    }
+    const tools = @import("toolchain.zig");
+    const native = @import("native_text.zig");
+    const directory = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(directory);
+    const executable = try std.fs.path.join(gpa, &.{ directory, "source-region" });
+    defer gpa.free(executable);
+    const mid = try tools.Intermediates.of(gpa, executable);
+    defer mid.deinit(gpa);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = mid.ir, .data = output.written() });
+    for ([_][]const u8{ "0", "3" }) |level| {
+        if (try tools.buildWithoutAutomaticVectorizers(gpa, testing.io, .{
+            .mid = mid,
+            .out_path = executable,
+            .runtime_path = @import("runtime_test_options").checked_runtime,
+            .sanitize = @import("runtime_test_options").sanitize,
+            .opt = level,
+        })) |failure| {
+            defer gpa.free(failure.output);
+            std.debug.print("source region O{s}: {s}: {s}\n", .{ level, failure.tool.command(), failure.output });
+            return error.SourceRegionNativeBuildFailed;
+        }
+        // The actual translated artifact precedes Clang optimization and
+        // skipped the separate forced-vectorization preparation pipeline.
+        const llvm = try std.Io.Dir.cwd().readFileAlloc(testing.io, mid.assembly, gpa, .unlimited);
+        defer gpa.free(llvm);
+        const index = try native.parse(gpa, llvm, .llvm);
+        defer index.deinit(gpa);
+        const entity = index.entities[index.find("linea.region.subject") orelse return error.MissingVectorizedSourceBody];
+        const selected = llvm[entity.start..entity.end];
+        try testing.expect(std.mem.indexOf(u8, selected, "load <4 x float>") != null);
+        try testing.expect(std.mem.indexOf(u8, selected, "store <4 x float>") != null);
+        const result = try std.process.run(gpa, testing.io, .{ .argv = &.{executable} });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        switch (result.term) {
+            .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+            else => return error.SourceRegionNativeAbnormalExit,
+        }
+        try testing.expectEqualStrings("", result.stdout);
+        try testing.expectEqualStrings("", result.stderr);
+    }
+}
+
+// Invoke once per source root after its ordinary assertion helpers. The
+// Module was already built outside the fault domain: these failures cover
+// the actual analyzer publication and then the actual Query path, without
+// recompiling source per allocation position.
+test "lane regions refuse frozen preheader counter snapshots as current induction" {
+    try checkLaneRegionRegression(.frozen_counter);
+}
+
+test "lane regions refuse reentered preheaders without an induction reset" {
+    try checkLaneRegionRegression(.reentered_preheader);
+}
+
+test "lane regions emit live header floating constants through verified MLIR" {
+    try checkLaneRegionRegression(.header_constant);
+}
+
+test "lane regions emit live bounded integer comparisons through verified MLIR" {
+    try checkLaneRegionRegression(.live_integer);
+}
+
+fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").Kind) !void {
+    const mir = @import("../mir/mir.zig");
+    const cases = @import("../backend/lane_region_cases.zig");
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const source =
+        \\fn choose(flag: Bool, value: Float32) -> Float32 {
+        \\    if flag { value + 1.0 } else { value - 1.0 }
+        \\}
+        \\fn subject(values: [Float32; 5]) -> [Float32; 5] {
+        \\    var output = copy(values)
+        \\    for inout value in output { value = choose(true, value) }
+        \\    output
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let answer = subject([Float32(0), 1.0, 2.0, 3.0, 4.0])
+        \\    if answer[0] == 1.0 { 0 } else { 1 }
+        \\}
+    ;
+    var table: FileTable = .empty;
+    defer table.deinit(gpa);
+    var names: Interner = .empty;
+    defer names.deinit(gpa);
+    var program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
+    defer program.deinit(gpa);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("region case source: {s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    var owner: mir.FunctionId = .none;
+    var helper: mir.FunctionId = .none;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        if (std.mem.eql(u8, name, "subject")) {
+            try testing.expect(owner == .none);
+            owner = .at(@intCast(ordinal));
+        }
+        if (std.mem.eql(u8, name, "choose")) {
+            try testing.expect(helper == .none);
+            helper = .at(@intCast(ordinal));
+        }
+    }
+    try testing.expect(owner != .none and helper != .none);
+    const original_functions = module.functions;
+    var fixture = try cases.build(gpa, &module, owner, helper, kind);
+    defer fixture.deinit(gpa);
+    try testing.expect(fixture.module.functions.ptr != original_functions.ptr);
+    try testing.expect(module.functions.ptr == original_functions.ptr);
+    // This gate precedes every semantic refusal/emission assertion. A verifier
+    // refusal is a broken fixture, never the intended regression RED.
+    if (!try @import("../mir/verify.zig").verify(gpa, &fixture.module, &sink)) {
+        for (sink.items()) |said| std.debug.print("region {s} MIR: {s}\n", .{ @tagName(kind), said.message });
+        return error.InvalidLaneRegionRegressionMIR;
+    }
+    var flow = try @import("../mir/control_flow.zig").analyze(gpa, fixture.module.functionOf(owner));
+    defer flow.deinit(gpa);
+    var report = try @import("../backend/lane_regions.zig").analyze(gpa, &fixture.module, owner, &flow, fixture.request);
+    defer report.deinit();
+    switch (kind) {
+        .frozen_counter, .reentered_preheader => {
+            if (report.outcome == .accepted) std.debug.print("region {s}: accepted unsafe domain; witness instruction {d}\n", .{ @tagName(kind), fixture.evidence.index() });
+            try testing.expect(report.outcome == .refused);
+            if (kind == .frozen_counter) {
+                try testing.expect(report.outcome.refused.reason == .unsupported_access or report.outcome.refused.reason == .unsupported_induction);
+            } else try testing.expect(report.outcome.refused.reason == .unsupported_induction);
+        },
+        .header_constant, .live_integer, .dominating_reset => {
+            if (report.outcome == .refused) std.debug.print("region {s}: unexpected {s} at {d}\n", .{ @tagName(kind), @tagName(report.outcome.refused.reason), report.outcome.refused.instruction.index() });
+            try testing.expect(report.outcome == .accepted);
+            const selection = [_]@import("../backend/lane_region_vector.zig").Selection{.{ .function = owner, .report = &report, .width = 4 }};
+            var output: std.Io.Writer.Allocating = .init(gpa);
+            defer output.deinit();
+            try testing.expect(try @import("../backend/mlir.zig").emit(gpa, &output.writer, &fixture.module, &table, &sink, .{ .vector_regions = &selection }));
+            try testing.expect(std.mem.indexOf(u8, output.written(), "scf.for") != null);
+            try testing.expect(std.mem.indexOf(u8, output.written(), "vector<4xf32>") != null);
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "region.mlir", .data = output.written() });
+            const path = try tmp.dir.realPathFileAlloc(testing.io, "region.mlir", gpa);
+            defer gpa.free(path);
+            if (try @import("toolchain.zig").verifyEmitted(gpa, testing.io, path)) |failure| {
+                defer gpa.free(failure.output);
+                std.debug.print("region {s} emitted MLIR: {s}\n", .{ @tagName(kind), failure.output });
+                return error.InvalidLaneRegionRegressionMLIR;
+            }
+        },
+    }
+}
+test "lane regions retain one shot dominating resets before separate preheaders" {
+    try checkLaneRegionRegression(.dominating_reset);
 }

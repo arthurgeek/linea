@@ -7,7 +7,8 @@ const lanes = @import("lane_functions.zig");
 const floating = @import("floating.zig");
 const TypeId = @import("../sema/types.zig").TypeId;
 
-pub const Error = std.mem.Allocator.Error || std.Io.Writer.Error || error{
+pub const ComputationError = std.mem.Allocator.Error || std.Io.Writer.Error;
+pub const Error = ComputationError || error{
     InvalidShape,
     RefusedRecipe,
     UnsupportedRecipe,
@@ -128,7 +129,7 @@ pub const Operations = struct {
         const element = if (value.ty == .bool_) "i1" else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else "i64";
         return floating.shapedType(buffer, element, if (value.role == .varying) .{ .vector = width } else .scalar);
     }
-    pub fn promote(self: *Operations, value: Value, role: lanes.Role) Error!Value {
+    pub fn promote(self: *Operations, value: Value, role: lanes.Role) ComputationError!Value {
         if (value.role == role) return value;
         std.debug.assert(value.role == .uniform and role == .varying);
         const result = self.fresh(value.ty, role);
@@ -138,12 +139,12 @@ pub const Operations = struct {
         return result;
     }
 
-    pub fn canonical(self: *Operations, result: Value, raw: Value) Error!void {
+    pub fn canonical(self: *Operations, result: Value, raw: Value) ComputationError!void {
         const unordered = self.fresh(.bool_, result.role);
         const quiet = self.fresh(result.ty, result.role);
         try floating.writeCanonicalNan(self.w, .{ .raw = raw.text()[1..], .result = result.text()[1..], .unordered = unordered.text()[1..], .quiet = quiet.text()[1..] }, result.ty.floatBits().?, .{ .shape = self.shape(result.role), .select_types = .predicate_and_value }, {}, newline);
     }
-    pub fn write(self: *Operations, f: *const mir.Mir, id: mir.InstId, result: Value, operands: [2]?Value) Error!void {
+    pub fn write(self: *Operations, f: *const mir.Mir, id: mir.InstId, result: Value, operands: [2]?Value) ComputationError!void {
         const tag = f.tagOf(id);
         const role = result.role;
         var buffer: [40]u8 = undefined;
@@ -151,7 +152,7 @@ pub const Operations = struct {
         switch (f.tagOf(id)) {
             .constant => {
                 if (result.ty == .bool_) {
-                    try self.w.print("    {s} = arith.constant {s} : i1\n", .{ result.text(), if (f.constantOf(id) == 0) "false" else "true" });
+                    try self.w.print("    {s} = arith.constant {d} : i1\n", .{ result.text(), @intFromBool(f.constantOf(id) != 0) });
                 } else if (result.ty.isFloat()) {
                     try self.w.print("    {s} = arith.constant 0x{X} : {s}\n", .{ result.text(), floating.constantBits(f.floatConstantOf(id), result.ty.floatBits().?), ty });
                 } else {
@@ -188,6 +189,13 @@ pub const Operations = struct {
             .add, .sub, .mul, .div => {
                 const a = try self.promote(operands[0].?, role);
                 const b = try self.promote(operands[1].?, role);
+                if (!result.ty.isFloat()) {
+                    // The region producer proves these UInt64 affine operations stay
+                    // in range. General checked integer helpers are admitted separately.
+                    std.debug.assert(result.ty == .u64 and (tag == .add or tag == .mul));
+                    try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), if (tag == .add) "addi" else "muli", a.text(), b.text(), ty });
+                    return;
+                }
                 const raw = self.fresh(result.ty, role);
                 const operation = switch (tag) {
                     .add => "addf",
