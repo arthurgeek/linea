@@ -190,7 +190,25 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
             for (costs.items, selections.items) |cost, *selection| {
                 const answer = reply.value.ready.get(cost.id).?;
                 if (answer.outcome == .refused) {
-                    try refuse(sink, module, selection.function, selection.report.outcome.accepted.position, "target cannot plan the requested vector operations");
+                    const reason = answer.outcome.refused;
+                    if (reason == .unsupported_operation) {
+                        // The protocol adapter has checked that this ID
+                        // belongs to the exact query sent to the helper.
+                        const operation = cost.operations[@intFromEnum(reason.unsupported_operation)];
+                        try sink.add(.{
+                            .severity = .err,
+                            .message = try std.fmt.allocPrint(sink.arena, "linea-target-plan does not recognize the SIMD operation `{s}`", .{operation.name}),
+                            .notes = &.{"refresh the toolchain with `nix develop -c zig build` from the current checkout"},
+                        });
+                        result.failure = .tool;
+                    } else {
+                        const label: []const u8 = switch (reason) {
+                            .no_fixed_vector_candidate => "the target reports no usable fixed-width vector shape",
+                            .invalid_vector_costs => "the target planner could not estimate the cost of any vector shape",
+                            .unsupported_operation => unreachable,
+                        };
+                        try refuse(sink, module, selection.function, selection.report.outcome.accepted.position, label);
+                    }
                     result.ready = false;
                 } else selection.width = answer.outcome.plan.vf;
             }
