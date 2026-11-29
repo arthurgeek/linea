@@ -2699,7 +2699,7 @@ remainder would be zero.
 type. The left operand determines the type and the right is checked against it;
 a disagreement is diagnosed at the differing operand. Enum tags, `Bool` and
 aggregates other than the numeric arrays and fixed matrices described below are
-not numeric. Unary `-e` requires one of these numeric values.
+not numeric. Unary `-e` requires a numeric scalar, numeric array or numeric matrix.
 
 A fixed array of numeric scalars supports elementwise `+`, `-`, `*`, `/` and,
 for integer elements, `%`. Two array operands have the same element type and
