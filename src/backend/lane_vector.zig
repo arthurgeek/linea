@@ -438,7 +438,9 @@ const Function = struct {
         }
         const result_type: Value = .{ .len = 0, .ty = self.f.return_type, .role = self.recipe.result };
         var buffer: [40]u8 = undefined;
-        try self.w.print(") -> {s} {{\n", .{self.valueType(&buffer, result_type)});
+        // These variants are compiler-owned and every call is in this module.
+        // MLIR private visibility alone becomes external LLVM linkage.
+        try self.w.print(") -> {s} attributes {{llvm.linkage = #llvm.linkage<internal>}} {{\n", .{self.valueType(&buffer, result_type)});
         for (self.plan.blocks) |block| {
             try self.beginBlock(block);
             for (self.f.instsOf(block)) |inst| try self.instruction(inst);
