@@ -3,8 +3,16 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2009 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
-  ok    bench.benchmark calibration bounds the work on a clock that never advances
+  $ awk -v expected=2026 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
+  ok    bench.benchmark automatic defaults and overrides validate finite work
+  ok    bench.benchmark automatic first trial limits keep a valid partial measurement
+  ok    bench.benchmark automatic rebatching keeps only uniformly sized samples
+  ok    bench.benchmark automatic report identifies total work and partial completion
+  ok    bench.benchmark automatic runtime first limit returns the completed invocation
+  ok    bench.benchmark automatic sampling observes a full minimum quiet window
+  ok    bench.benchmark automatic stalled clocks exhaust a finite trial budget
+  ok    bench.benchmark automatic strict minima restart quiet time but ties do not
   ok    bench.benchmark callback failure during calibration stops before any further invocation
   ok    bench.benchmark callbacks accept functions, closures and return the first error
   ok    bench.benchmark measured values retain the actual counts and full batch distribution
@@ -1540,6 +1548,9 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    net.zero workers closes the listener and returns
   ok    num.both float types add from zero and multiply from one
   ok    num.every integer type adds from zero and multiplies from one
+  ok    num.fixed array map accepts the same scalar body with a SIMD request
+  ok    num.fixed array map preserves shape order and source values
+  ok    num.fixed empty array map does not invoke its body
   ok    option.a mutable and_then calls its transform only for some
   ok    option.a mutable fallback runs only for none
   ok    option.a mutable map calls its transform only for some
@@ -1688,6 +1699,11 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    session.values sent in a row arrive in the order they were sent
   ok    simd.SIMD arrays copy and index ordinary independent array storage
   ok    simd.SIMD arrays preserve scalar element types and floating bits
+  ok    simd.lane comparisons return independent ordinary Bool elements
+  ok    simd.partial loads preserve active elements and fill inactive lanes
+  ok    simd.partial stores leave elements outside the active prefix unchanged
+  ok    simd.qualified nonnumeric lane equality preserves custom comparator effects
+  ok    simd.selection preserves chosen bits and empty masks have identities
   ok    task.a cancelled slot runs nothing and gives the body back
   ok    task.a client reaches the state its owner holds
   ok    task.a copied key names the same registration
@@ -1806,6 +1822,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    text.an empty allocator refuses owned text
   ok    text.an empty str has no bytes
   ok    text.as_bytes views the encoded bytes
+  ok    text.ascii folding agrees with the letter pair relation at chunk boundaries
   ok    text.ascii folding ignores case and nothing else
   ok    text.byte append grows text in an arena
   ok    text.clear empties the text and keeps its storage
@@ -2014,4 +2031,4 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   ok    uuid.the version is read from its four bits
   ok    uuid.v7 identifiers made in later milliseconds sort later
   
-  non-GPU: 2001 passed, 0 failed
+  non-GPU: 2018 passed, 0 failed

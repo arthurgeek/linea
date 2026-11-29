@@ -123,7 +123,7 @@ true of a different implementation.
 | [0316](0316-device-aggregate-calls-use-independent-caller-storage.md) | Device aggregate calls use independent caller storage | Accepted |
 | [0317](0317-matrix-layout-follows-measured-access-patterns.md) | Matrix layout follows measured access patterns | Accepted |
 | [0318](0318-benchmark-observation-preserves-typed-storage.md) | Benchmark observation preserves typed storage | Accepted |
-| [0319](0319-named-benchmarks-return-measurements.md) | Named benchmarks return measurements | Accepted |
+| [0319](0319-named-benchmarks-return-measurements.md) | Named benchmarks return measurements | Accepted; extended by 0326; calibration/warmup exclusion for partial limit results superseded by 0326 |
 | [0321](0321-duration-units-are-shared-with-benchmark-reports.md) | Duration units are shared with benchmark reports | Accepted; supersedes the duration display clause of 0174 |
 | [0312](0312-array-swizzles-gather-values-and-scatter-distinct-components.md) | Array swizzles gather values and scatter distinct components | Accepted |
 | [0313](0313-index-brackets-can-hold-a-tuple-key.md) | Index brackets can hold a tuple key | Accepted; extends 0199 and 0200 |
@@ -148,6 +148,7 @@ true of a different implementation.
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |
 | [0325](0325-function-preconditions-are-declaration-local-entry-checks.md) | Function preconditions are declaration-local entry checks | Accepted; extends 0017 and 0107 |
+| [0326](0326-automatic-benchmarks-stop-after-minimum-stability.md) | Automatic benchmarks stop after minimum stability | Accepted; extends 0319; supersedes 0319 (calibration/warmup exclusion only for partial automatic limit results) |
 | [0084](0084-test-is-a-reserved-word-not-a-contextual-one.md) | `test` is a reserved word, not a contextual one | Accepted; function-modifier premise superseded by 0277 |
 | [0247](0247-a-test-in-an-impl-is-a-member-of-nothing.md) | A test in an inherent `impl` is a member of nothing | Accepted; extended by 0269; namespace clause superseded by 0277 |
 | [0269](0269-a-test-in-a-trait-declaration-is-a-member-of-nothing.md) | A test in a trait declaration is a member of nothing | Accepted; extends 0247; namespace clause superseded by 0277 |
