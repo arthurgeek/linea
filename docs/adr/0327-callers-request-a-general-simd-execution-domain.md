@@ -49,6 +49,19 @@ hardware widths are not source specialization parameters or logical TypeIds.
 The target tuple, planner identity and relevant body/proof identity participate
 in native artifact cache identity.
 
+SIMD analysis, lowering and execution planning remain architecture-independent.
+Vector widths, interleaving, register availability, instruction costs and other
+hardware-dependent profitability facts come from MLIR and LLVM for the
+compilation target. The compiler contains no architecture-specific width or
+interleave defaults, register counts, latency tables or scheduling policies;
+the machine running the compiler does not select a cross-compilation plan.
+
+Prefer existing MLIR and LLVM transformations when they preserve the execution
+contract. Automatic-vectorizer independence does not prohibit backend inlining,
+unrolling, scheduling, legalization or register allocation. A generic planner
+consuming LLVM target information is justified only where existing optimization
+infrastructure does not provide the required behavior.
+
 Vector execution preserves scalar rounding, NaN representation obligations,
 checked arithmetic, bounds, operand evaluation, ownership and aliasing behavior.
 Inactive lanes cannot introduce accesses or failures. Checked computations must
@@ -84,5 +97,8 @@ vector construction from backend optimization.
   execution request unverifiable without inspecting generated code.
 - Target widths in the representation-propagation solver: mixes source request
   identity with hardware planning and multiplies source contexts unnecessarily.
+- Hardware-specific scheduling tables or architecture switches in lowering:
+  duplicate backend knowledge and replace the selected target's information
+  with assumptions the language compiler would have to maintain separately.
 - Unconditionally selecting one execution schedule: optimizes one workload's
   instruction dependencies or locality at the expense of others.
