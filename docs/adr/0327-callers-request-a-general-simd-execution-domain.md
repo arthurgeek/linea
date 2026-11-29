@@ -1,0 +1,88 @@
+# 327. Callers request a general SIMD execution domain
+
+Status: Proposed — 2026-11-29. Would replace the scalar-loop limitation in
+0323 and the use of LLVM's vectorizers to construct requested vector execution.
+
+## Context
+
+An ordinary array interface lets a caller select SIMD without requiring a
+library author to expose hardware vector types. Retaining that request through
+specialization is necessary but insufficient: a scalar loop and a vectorization
+hint can still produce scalar execution when the backend declines the request.
+Granting explicit vector lowering only to recognized collection implementations
+would make equivalent user-written loops second-class implementations.
+
+## Decision
+
+`@simd` requests a compiler-driven execution domain for ordinary array values.
+It changes neither logical type identity nor storage, scalar alignment, ABI,
+ownership, copying or settlement. Ordinary functions accept qualified and
+unqualified arrays through the same interfaces.
+
+Requested data-parallel computations must lower to explicit vector operations
+independently of LLVM's loop and SLP vectorizers, including any separate forced
+vectorization preparation. An unsupported requested computation produces a
+source-located compilation diagnostic identifying the blocking operation and
+transitive call path. Failure to lower is not evidence that a loop is sequential.
+
+Scalar bookkeeping, uniform calculations, proved sequential computations,
+remainder handling and semantics-preserving hardware legalization remain
+permitted. Opaque transport across an ordinary ABI does not itself request
+vector execution inside an unavailable body. An opaque or effectful callback
+inside requested numerical work must have a proved vector-compatible
+implementation or be diagnosed.
+
+Admission follows resolved semantics, retained execution requests, dataflow,
+memory provenance and dependencies, control flow, and available function bodies.
+No library name, declaration identity, signature, fixed local/block count or
+predetermined instruction sequence grants admission. Indexed loops, lending
+loops and collection implementations consume the same infrastructure.
+Compiler-internal primitive operations and optimization patterns remain valid;
+an optimization pattern cannot define access to the execution domain.
+
+Request propagation remains separate from legality, uniformity, transitive
+function lifting and target planning. Analyses retain immutable side tables
+keyed by the MIR identities they describe. A vector plan must account for every
+skipped control operation, state change, memory access and possible failure.
+The target selects width and schedule after target-independent admission;
+hardware widths are not source specialization parameters or logical TypeIds.
+The target tuple, planner identity and relevant body/proof identity participate
+in native artifact cache identity.
+
+Vector execution preserves scalar rounding, NaN representation obligations,
+checked arithmetic, bounds, operand evaluation, ownership and aliasing behavior.
+Inactive lanes cannot introduce accesses or failures. Checked computations must
+preserve the first observable failing iteration and operation. Strict reductions
+cannot reassociate; independent output axes may vectorize while maintaining
+each output's ordered contraction. Destination forwarding needs its own proof
+of snapshot, initialization, ownership and failure equivalence.
+
+## Consequences
+
+Library authors write ordinary functions; library consumers choose SIMD. The
+compiler must infer uniform and varying values, lift eligible helper bodies,
+and prove independence without requiring SIMD-specific library APIs. This is
+more compiler work than directive-based vectorization and requires explicit
+diagnostics for unsupported requested regions.
+
+Indexed and lending loops, fresh ordinary destinations, nested helpers and
+captured values require the same legality and lifting rules as collection
+operations. Checked failures and control flow constrain which schedules are
+valid. Target widths and schedules need representative measurements; one
+workload cannot establish a universal execution strategy. Inspecting live
+vector computations before automatic vectorization distinguishes deliberate
+vector construction from backend optimization.
+
+## Alternatives considered
+
+- A distinct public SIMD collection type: prevents unchanged ordinary array APIs
+  from expressing the caller's execution choice.
+- LLVM vectorization hints or forced passes alone: cannot establish explicit
+  vector construction independent of those passes.
+- Privileged collection intrinsics: exclude equivalent user implementations.
+- Silent scalar fallback for unsupported requested numerical work: makes the
+  execution request unverifiable without inspecting generated code.
+- Target widths in the representation-propagation solver: mixes source request
+  identity with hardware planning and multiplies source contexts unnecessarily.
+- Unconditionally selecting one execution schedule: optimizes one workload's
+  instruction dependencies or locality at the expense of others.
