@@ -40343,6 +40343,35 @@ const Checker = struct {
                 const through_alias = if (through) |h| if (s.owner == over) self.aliasParameterAt(h, k) else null else null;
                 const named = self.ast.tokenText(through_alias orelse g.name);
                 const reported_at = self.sink.items().len;
+                if (g.kind == .length) {
+                    _ = try self.report(
+                        .t_infer,
+                        id,
+                        "cannot infer length parameter `{s}` of `{s}`",
+                        .{ named, self.ast.tokenText(self.ast.declName(d)) },
+                        "no argument or expected result type determines this length",
+                    );
+                    if (self.sink.items().len > reported_at) {
+                        var reported = self.sink.items()[reported_at];
+                        const labels = try self.sink.arena.alloc(Label, reported.labels.len + 1);
+                        @memcpy(labels[0..reported.labels.len], reported.labels);
+                        labels[reported.labels.len] = .{
+                            .file = self.ast.fileOf(g.name),
+                            .span = self.ast.tokenSpan(g.name),
+                            .style = .secondary,
+                            .message = "length parameter declared here",
+                        };
+                        reported.labels = labels;
+                        try self.sink.revise(reported_at, reported);
+                        try self.addNote(reported_at, if (s.owner == d)
+                            "supply the required types and lengths in the call's square-bracket arguments"
+                        else
+                            "supply the required types and lengths in the receiver type's square-bracket arguments");
+                        if (self.mentionsParameterAt(try returnType(self, d), s.owner, .stops, @intCast(k)))
+                            try self.addNote(reported_at, "or give this call its own typed binding before passing the result onward");
+                    }
+                    return null;
+                }
                 _ = try self.report(
                     .t_infer,
                     id,

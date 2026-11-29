@@ -1,0 +1,11 @@
+fn marker[let n: UInt64]() -> Bool {
+    n == 0
+}
+
+fn main() -> UInt8 {
+    if marker() {
+        0
+    } else {
+        1
+    }
+}
