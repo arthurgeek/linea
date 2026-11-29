@@ -84,16 +84,26 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
         if (region.entry == null or region.entry.?.index() >= f.blocks.len or region.header.index() >= f.blocks.len or region.roles.len != f.insts.len or region.loads.len != f.insts.len) return .{ .row = row, .reason = .entry };
         const jump = f.terminatorOf(region.entry.?);
         if (f.tagOf(jump) != .jump or f.targetOf(jump) != region.header) return .{ .row = row, .reason = .entry };
+        if (region.state_counter) |state| {
+            if (state.local.index() >= f.locals.len or f.locals[state.local.index()] != state.root_type or state.ty != .u64 or f.slotRoleOf(state.local) != .value or @as(u64, state.offset) + 8 > module.layoutOf(state.root_type).size) return .{ .row = row, .reason = .entry };
+        } else if (region.counter == null) return .{ .row = row, .reason = .entry };
         // A target plan cannot replace nontrivial explicit SIMD with an
         // all-scalar cleanup merely because it chose an over-wide shape.
         if (region.count >= 2 and selection.width > region.count) return .{ .row = row, .reason = .shape };
         for (region.accesses) |access| {
             if (access.instruction.index() >= f.insts.len or access.address.index() >= f.insts.len or access.storage.index() >= f.locals.len) return .{ .row = row, .reason = .access };
+            const storage_type = module.types.get(f.locals[access.storage.index()]);
+            if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
             if (access.stride != access.bytes or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !f.typeOf(access.instruction).isFloat()) return .{ .row = row, .reason = .access };
-            if (module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or module.layoutOf(f.locals[access.storage.index()]).size != access.extent or module.slotAlignmentOf(f, access.storage) < access.bytes) return .{ .row = row, .reason = .access };
+            if (module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or module.layoutOf(f.locals[access.storage.index()]).size != access.extent or module.layoutOf(f.locals[access.storage.index()]).alignment < access.bytes) return .{ .row = row, .reason = .access };
             if (f.tagOf(access.address) != .field_addr) return .{ .row = row, .reason = .access };
             const projection = f.fieldAddrOf(access.address);
-            if (f.tagOf(projection.base) != .addr_of or f.localOf(projection.base) != access.storage) return .{ .row = row, .reason = .access };
+            if (f.tagOf(projection.base) != .addr_of and f.tagOf(projection.base) != .load) return .{ .row = row, .reason = .access };
+            if (f.localOf(projection.base) != access.storage) return .{ .row = row, .reason = .access };
+            switch (access.origin) {
+                .fresh_local => if (f.tagOf(projection.base) != .addr_of or access.storage.index() < f.param_count or f.slotRoleOf(access.storage) != .value) return .{ .row = row, .reason = .access },
+                .readonly_parameter => if (f.tagOf(projection.base) != .load or access.storage.index() >= f.param_count or f.slotRoleOf(access.storage) != .managed_address or access.writes) return .{ .row = row, .reason = .access },
+            }
             if (access.writes) {
                 if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
             } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
@@ -129,6 +139,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     const values = try gpa.alloc(?Value, f.insts.len);
     defer gpa.free(values);
     @memset(values, null);
+    const positions = try gpa.alloc(bool, f.insts.len);
+    defer gpa.free(positions);
+    @memset(positions, false);
+    for (region.payloads) |payload| positions[payload.index()] = true;
     const accesses = try gpa.alloc(?usize, f.insts.len);
     defer gpa.free(accesses);
     @memset(accesses, null);
@@ -165,6 +179,13 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     }
     var temporary: u64 = 0;
     var operations: vector.Operations = .{ .w = writer, .width = width, .temporary = &temporary, .prefix = region.header };
+    const parameter_bases = try gpa.alloc(bool, f.locals.len);
+    defer gpa.free(parameter_bases);
+    @memset(parameter_bases, false);
+    for (region.accesses) |access| if (access.origin == .readonly_parameter and !parameter_bases[access.storage.index()]) {
+        parameter_bases[access.storage.index()] = true;
+        try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
+    };
     try writer.print("    %l{d}_zero = arith.constant 0 : index\n    %l{d}_packets = arith.constant {d} : index\n    %l{d}_one = arith.constant 1 : index\n", .{ n, n, packets, n });
     try writer.print("    %l{d}_width = arith.constant {d} : i64\n    %l{d}_first = arith.constant {d} : i64\n", .{ n, width, n, @as(i64, @bitCast(region.first)) });
     try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one {{\n", .{ n, n, n, n });
@@ -190,7 +211,11 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), access.offset });
                 try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
                 try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
-                try context.writeValue(projection.base);
+                if (access.origin == .readonly_parameter) {
+                    try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
+                } else {
+                    try context.writeValue(projection.base);
+                }
                 try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
                 var type_buffer: [40]u8 = undefined;
                 const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), .varying);
@@ -205,30 +230,29 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 continue;
             }
             if (!live[id.index()]) continue;
+            if (positions[id.index()] or (f.tagOf(id) == .load and f.localOf(id) == region.counter)) {
+                if (index_vector == null) {
+                    const offsets = operations.fresh(.u64, .varying);
+                    var buffer: [40]u8 = undefined;
+                    try writer.print("    {s} = arith.constant dense<[", .{offsets.text()});
+                    for (0..width) |lane| {
+                        if (lane != 0) try writer.writeAll(", ");
+                        try writer.print("{d}", .{lane});
+                    }
+                    try writer.print("]> : {s}\n", .{operations.valueType(&buffer, offsets)});
+                    const scalar = Value.named("%l{d}_index", .{n}, .u64, .uniform);
+                    const broadcast = try operations.promote(scalar, .varying);
+                    const indices = operations.fresh(.u64, .varying);
+                    try writer.print("    {s} = arith.addi {s}, {s} : {s}\n", .{ indices.text(), broadcast.text(), offsets.text(), operations.valueType(&buffer, indices) });
+                    index_vector = indices;
+                }
+                values[id.index()] = index_vector.?;
+                continue;
+            }
             const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), region.roles[id.index()].?);
             switch (f.tagOf(id)) {
                 .check => values[id.index()] = values[f.checkOf(id).value.index()].?,
-                .load => if (region.loads[id.index()]) |definition| {
-                    values[id.index()] = values[definition.index()].?;
-                } else {
-                    std.debug.assert(f.localOf(id) == region.counter);
-                    if (index_vector == null) {
-                        const offsets = operations.fresh(.u64, .varying);
-                        var buffer: [40]u8 = undefined;
-                        try writer.print("    {s} = arith.constant dense<[", .{offsets.text()});
-                        for (0..width) |lane| {
-                            if (lane != 0) try writer.writeAll(", ");
-                            try writer.print("{d}", .{lane});
-                        }
-                        try writer.print("]> : {s}\n", .{operations.valueType(&buffer, offsets)});
-                        const scalar = Value.named("%l{d}_index", .{n}, .u64, .uniform);
-                        const broadcast = try operations.promote(scalar, .varying);
-                        const indices = operations.fresh(.u64, .varying);
-                        try writer.print("    {s} = arith.addi {s}, {s} : {s}\n", .{ indices.text(), broadcast.text(), offsets.text(), operations.valueType(&buffer, indices) });
-                        index_vector = indices;
-                    }
-                    values[id.index()] = index_vector.?;
-                },
+                .load => values[id.index()] = values[region.loads[id.index()].?.index()].?,
                 .call => {
                     const functions = &selection.report.functions.?;
                     const root = roots[id.index()].?;
@@ -274,5 +298,9 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     const cleanup = region.first + packets * width;
     try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });
     const value = Value.named("%l{d}_cleanup", .{n}, .u64, .uniform);
-    try context.storeLoopCounter(region.counter, value.text());
+    if (region.state_counter) |state| {
+        try context.storeLoopState(state, region.header, value.text());
+    } else {
+        try context.storeLoopCounter(region.counter.?, value.text());
+    }
 }

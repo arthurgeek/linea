@@ -2420,6 +2420,13 @@ const FunctionEmitter = struct {
         try self.w.print("    llvm.store {s}, %s{d} : i64, !llvm.ptr\n", .{ value, local.index() });
     }
 
+    pub fn storeLoopState(self: *FunctionEmitter, state: @import("lane_induction.zig").State, header: mir_mod.BlockId, value: []const u8) std.Io.Writer.Error!void {
+        const n = header.index();
+        try self.w.print("    %resume{d}_offset = arith.constant {d} : i64\n", .{ n, state.offset });
+        try self.w.print("    %resume{d}_pointer = llvm.getelementptr %s{d}[%resume{d}_offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, state.local.index(), n });
+        try self.w.print("    llvm.store {s}, %resume{d}_pointer {{alignment = 1 : i64}} : i64, !llvm.ptr\n", .{ value, n });
+    }
+
     pub fn writeValue(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
         if (self.dynamic_plan) |plan| if (id == plan.candidate.walk.callback) return self.w.writeAll("%db_value");
         switch (self.mir.tagOf(id)) {

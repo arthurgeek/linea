@@ -1,0 +1,77 @@
+fn square(value: Float32) -> Float32 {
+    value * value
+}
+
+fn scale(value: Float32, factor: Float32) -> Float32 {
+    value * factor
+}
+
+fn adjust(value: Float32, bias: Float32) -> Float32 {
+    if value < bias {
+        value + bias
+    } else {
+        value - bias
+    }
+}
+
+fn compute(value: Float32, factor: Float32) -> Float32 {
+    let squared = square(value)
+    let scaled = scale(value, factor)
+    let bias = square(factor)
+    adjust(squared + scaled, bias)
+}
+
+fn rewritten(value: Float32, factor: Float32) -> Float32 {
+    var temporary = square(value)
+    temporary += scale(value, factor)
+    let answer = adjust(temporary, square(factor))
+    answer
+}
+
+fn double_precision(value: Float64, factor: Float64) -> Float64 {
+    var result = value * value + value * factor
+    if factor < 0.0 {
+        result = -result
+    } else {
+        result = result + factor
+    }
+    result
+}
+
+fn varying_join(value: Float32, _factor: Float32) -> Float32 {
+    var result = Float32(0)
+    if value < 0.0 {
+        result = 1.0
+    } else {
+        result = 2.0
+    }
+    result
+}
+
+let minus_three: Int64 = -3
+
+let large_unsigned: UInt64 = 18446744073709551615
+
+fn constructors(value: Float32, factor: Float32) -> Float32 {
+    (value + Float32(minus_three)) * factor + Float32(large_unsigned)
+}
+
+fn convert(value: Float64, factor: Float32) -> Float32 {
+    if factor == 0.0 {
+        Float32(value)
+    } else {
+        Float32(value + Float64(factor))
+    }
+}
+
+fn outer(value: Float32, factor: Float32) -> Float32 {
+    compute(value, factor)
+}
+
+fn main() -> UInt8 {
+    if outer(2.0, 3.0) == rewritten(2.0, 3.0) && double_precision(2.0, 3.0) > 0.0 && varying_join(2.0, 3.0) == 2.0 && constructors(2.0, 3.0) > 0.0 && convert(2.0, 0.0) == 2.0 {
+        0
+    } else {
+        1
+    }
+}

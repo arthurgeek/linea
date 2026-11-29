@@ -59,12 +59,14 @@ comptime {
     _ = @import("mir/local_values.zig");
     _ = @import("mir/storage.zig");
     _ = @import("mir/notes.zig");
-    _ = @import("backend/floating.zig");
     _ = @import("backend/mlir.zig");
     _ = @import("backend/structured.zig");
     _ = @import("backend/loops.zig");
     _ = @import("backend/lane_functions.zig");
     _ = @import("backend/lane_vector.zig");
+    _ = @import("backend/floating.zig");
+    _ = @import("backend/state_transfer.zig");
+    _ = @import("backend/lane_induction.zig");
     _ = @import("backend/bulk.zig");
     _ = @import("backend/dynamic.zig");
     _ = @import("backend/text.zig");

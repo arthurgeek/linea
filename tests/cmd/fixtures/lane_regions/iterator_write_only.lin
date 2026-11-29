@@ -1,0 +1,40 @@
+import std.iter
+
+use iter.Iterator
+
+struct Cursor { closed: Bool, stop: UInt64, cursor: UInt64, last: UInt64 }
+
+impl Iterator for Cursor {
+    type Item = UInt64
+
+    fn next(inout self: Self) -> Option[UInt64] where carries() {
+        if self.closed {
+            return .None
+        }
+        if self.cursor < self.stop {
+            let old = self.cursor
+            self.cursor = old + 1
+            self.last = old
+            .Some(old)
+        } else {
+            .None
+        }
+    }
+}
+
+fn probe() -> UInt64 {
+    var total: UInt64 = 0
+    let source = Cursor { closed = false, stop = 5, cursor = 0, last = 99 }
+    for value in source {
+        total += value
+    }
+    total
+}
+
+fn main() -> UInt8 {
+    if probe() == 10 {
+        0
+    } else {
+        1
+    }
+}

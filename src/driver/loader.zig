@@ -20651,47 +20651,7 @@ fn checkLaneFunctionRecipes(check: ?LaneFunctionFixtureCheck) !void {
     defer arena.deinit();
     const gpa = arena.allocator();
     var sink = Sink.init(gpa);
-    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
-        \\fn square(value: Float32) -> Float32 { value * value }
-        \\fn scale(value: Float32, factor: Float32) -> Float32 { value * factor }
-        \\fn adjust(value: Float32, bias: Float32) -> Float32 {
-        \\    if value < bias { value + bias } else { value - bias }
-        \\}
-        \\fn compute(value: Float32, factor: Float32) -> Float32 {
-        \\    let squared = square(value)
-        \\    let scaled = scale(value, factor)
-        \\    let bias = square(factor)
-        \\    adjust(squared + scaled, bias)
-        \\}
-        \\fn rewritten(value: Float32, factor: Float32) -> Float32 {
-        \\    var temporary = square(value)
-        \\    temporary += scale(value, factor)
-        \\    let answer = adjust(temporary, square(factor))
-        \\    answer
-        \\}
-        \\fn double_precision(value: Float64, factor: Float64) -> Float64 {
-        \\    var result = value * value + value * factor
-        \\    if factor < 0.0 { result = -result } else { result = result + factor }
-        \\    result
-        \\}
-        \\fn varying_join(value: Float32, _factor: Float32) -> Float32 {
-        \\    var result = Float32(0)
-        \\    if value < 0.0 { result = 1.0 } else { result = 2.0 }
-        \\    result
-        \\}
-        \\let minus_three: Int64 = -3
-        \\let large_unsigned: UInt64 = 18446744073709551615
-        \\fn constructors(value: Float32, factor: Float32) -> Float32 {
-        \\    (value + Float32(minus_three)) * factor + Float32(large_unsigned)
-        \\}
-        \\fn convert(value: Float64, factor: Float32) -> Float32 {
-        \\    if factor == 0.0 { Float32(value) } else { Float32(value + Float64(factor)) }
-        \\}
-        \\fn outer(value: Float32, factor: Float32) -> Float32 { compute(value, factor) }
-        \\fn main() -> UInt8 {
-        \\    if outer(2.0, 3.0) == rewritten(2.0, 3.0) && double_precision(2.0, 3.0) > 0.0 && varying_join(2.0, 3.0) == 2.0 && constructors(2.0, 3.0) > 0.0 && convert(2.0, 0.0) == 2.0 { 0 } else { 1 }
-        \\}
-    );
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/scalar_helpers.lin"));
     defer semantics.deinit(gpa);
     if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(!sink.hasErrors());
@@ -20826,26 +20786,7 @@ test "lane function refusals retain selected source call paths for opaque effect
     const gpa = arena.allocator();
     var sink = Sink.init(gpa);
     const text =
-        \\extern fn observe(value: Float64) -> Float64
-        \\fn unknown_leaf(value: Float64) -> Float64 { observe(value) }
-        \\fn unknown_outer(value: Float64) -> Float64 { unknown_leaf(value) }
-        \\fn mutate(inout value: Float32) -> Float32 { value += 1.0; value }
-        \\fn effect_leaf(value: Float32) -> Float32 { var local = value; mutate(&local) }
-        \\fn effect_outer(value: Float32) -> Float32 { effect_leaf(value) }
-        \\fn trap_leaf(value: Float64) -> Float64 { Float64(Int64(value)) }
-        \\fn trap_outer(value: Float64) -> Float64 { trap_leaf(value) }
-        \\fn recursive(value: Float32) -> Float32 {
-        \\    if value < 0.0 { value } else { recursive(value - 1.0) }
-        \\}
-        \\fn loop_leaf(value: Float32) -> Float32 {
-        \\    var current = value
-        \\    while current > 0.0 { current = current - 1.0 }
-        \\    current
-        \\}
-        \\fn main() -> UInt8 {
-        \\    if unknown_outer(2.0) > 0.0 && effect_outer(2.0) > 0.0 && recursive(2.0) > 0.0 && loop_leaf(2.0) > 0.0 && trap_outer(2.0) > 0.0 { 0 } else { 1 }
-        \\}
-    ;
+        try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/scalar_refusals.lin");
     var semantics = try checkedWithLibraryInputs(&prefix, gpa, &sink, "lane-refusals", &.{
         .{ .path = "lane-refusals/linea.json", .text = "{ \"extern\": [\".\"] }" },
         .{ .path = "lane-refusals/main.lin", .text = text },
@@ -21002,6 +20943,83 @@ fn checkLaneNativeRecipes(gpa: std.mem.Allocator, module: *const @import("../mir
         try testing.expectEqualStrings("", result.stderr);
     }
 }
+test "state transfer relations retain actual range and renamed iterator header calls" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/iterator_relations.lin"));
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("transfer source: {s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    const mir = @import("../mir/mir.zig");
+    const transfer = @import("../backend/state_transfer.zig");
+    var selected = [_]bool{ false, false };
+    var all_accepted = true;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        for ([_][]const u8{ "standard", "renamed" }, 0..) |expected, kind| {
+            if (!std.mem.eql(u8, name, expected)) continue;
+            try testing.expect(!selected[kind]);
+            selected[kind] = true;
+            const owner: mir.FunctionId = .at(@intCast(ordinal));
+            const function = module.functionOf(owner);
+            var flow = try @import("../mir/control_flow.zig").analyze(gpa, function);
+            defer flow.deinit(gpa);
+            const header = (flow.cycle_edge orelse return error.MissingSourceLoop).to;
+            var call: mir.InstId = .none;
+            for (function.instsOf(header)) |instruction| if (function.tagOf(instruction) == .call) {
+                try testing.expectEqual(mir.InstId.none, call);
+                call = instruction;
+            };
+            try testing.expect(call != .none);
+            const target = function.callOf(call).func;
+            try testing.expectEqual(@as(u32, 2), module.types.variantCount(module.functionOf(target).return_type));
+            var report = try transfer.analyze(gpa, &module, .{ .caller = owner, .call = call });
+            defer report.deinit();
+            try testing.expectEqualDeep(transfer.CallSite{ .site = .{ .function = owner, .instruction = call }, .target = target }, report.root_call.?);
+            if (report.outcome == .refused) {
+                const refusal = report.outcome.refused;
+                std.debug.print("transfer {s}: {s} at {d}:{d}\n", .{ expected, @tagName(refusal.reason), refusal.site.function.index(), refusal.site.instruction.index() });
+                all_accepted = false;
+                continue;
+            }
+
+            const summary = report.summaries[@intFromEnum(report.outcome.accepted)];
+            try testing.expectEqual(target, summary.function);
+            try testing.expect(summary.inputs.len != 0);
+            try testing.expect(summary.returns.len != 0);
+            var state_fields: usize = 0;
+            var result_fields: usize = 0;
+            for (summary.returns) |returned| {
+                state_fields += returned.state_fields.len;
+                result_fields += returned.result_fields.len;
+            }
+            try testing.expect(state_fields != 0 and result_fields != 0);
+            try testing.expect(report.guards.len != 0);
+            var checked_steps: usize = 0;
+            for (report.summaries) |callee| for (callee.obligations) |obligation| {
+                const body = module.functionOf(obligation.site.function);
+                if (body.tagOf(obligation.site.instruction) == .check) checked_steps += 1;
+            };
+            try testing.expect(checked_steps != 0);
+            try expectAscendingTransferEquations(gpa, &module, &report);
+            try expectTransferEmptyAndUnknown(gpa, &module, &report);
+            try expectTransferOwnedAllocationFailures(&module, .{ .caller = owner, .call = call }, &report);
+        }
+    }
+    for (selected) |present| try testing.expect(present);
+    try testing.expect(all_accepted);
+}
 test "lane vector emitter allocation failures preserve caller reports and writer errors" {
     try checkLaneFunctionRecipes(checkLaneVectorAllocations);
 }
@@ -21106,6 +21124,106 @@ fn checkLaneSourceTraces(gpa: std.mem.Allocator, module: *const @import("../mir/
     try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{ &report, traced_recipe.? });
 }
 
+fn expectAscendingTransferEquations(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, report: *const @import("../backend/state_transfer.zig").Report) !void {
+    const transfer = @import("../backend/state_transfer.zig");
+    const summary = report.summaries[@intFromEnum(report.outcome.accepted)];
+    var unconstrained = try transfer.Query.init(gpa, report, &.{});
+    defer unconstrained.deinit();
+    var assumptions: std.ArrayList(transfer.Assumption) = .empty;
+    defer assumptions.deinit(gpa);
+    var ascending: ?transfer.Guard = null;
+    for (report.guards) |guard| {
+        if (guard != .branch or guard.branch.site.function != summary.function) continue;
+        const condition = report.nodes[@intFromEnum(guard.branch.condition)];
+        if (condition.value == .scalar) {
+            const scalar = condition.value.scalar;
+            if (module.functionOf(scalar.site.function).tagOf(scalar.site.instruction) == .cmp_lt and ascending == null)
+                ascending = guard;
+        }
+        const resolved = try unconstrained.resolve(guard.branch.condition);
+        const value = report.nodes[@intFromEnum(resolved.node)];
+        // Both authored constructors initialise their Boolean flag to false.
+        // This asserts a relation under that explicit branch assumption;
+        // deriving constructor state belongs to the surrounding region proof.
+        if (value.ty == .bool_ and value.value == .initial)
+            try assumptions.append(gpa, .{ .site = guard.branch.site, .taking_true = false });
+    }
+    const comparison = (ascending orelse return error.MissingAscendingRelation).branch;
+    try assumptions.append(gpa, .{ .site = comparison.site, .taking_true = true });
+    var query = try transfer.Query.init(gpa, report, assumptions.items);
+    defer query.deinit();
+    const compared = try query.resolve(comparison.condition);
+    const cursor = (try query.operand(compared, 0)) orelse return error.MissingCursor;
+    const bound = (try query.operand(compared, 1)) orelse return error.MissingBound;
+    const cursor_node = report.nodes[@intFromEnum(cursor.node)];
+    const bound_node = report.nodes[@intFromEnum(bound.node)];
+    try testing.expect(cursor_node.value == .initial and bound_node.value == .initial);
+    const cursor_location = cursor_node.value.initial;
+    const bound_location = bound_node.value.initial;
+    const result_ty = module.functionOf(summary.function).return_type;
+    const yielded_variant = module.types.successVariantOf(result_ty) orelse return error.MissingYieldedVariant;
+    var active: usize = 0;
+    for (summary.returns) |returned| {
+        if (try query.guardTruth(returned.guard, .root) != .yes) continue;
+        active += 1;
+        var updated: ?transfer.View = null;
+        var stable_bound = false;
+        var stable_flag = false;
+        for (returned.state_fields) |field| {
+            const value = try query.resolve(field.value);
+            if (field.location == cursor_location) updated = value;
+            if (field.location == bound_location) {
+                try testing.expectEqualDeep(bound, value);
+                stable_bound = true;
+            }
+            const location = report.locations[@intFromEnum(field.location)];
+            if (location.ty == .bool_) {
+                const state_value = report.nodes[@intFromEnum(value.node)];
+                try testing.expect(state_value.value == .initial);
+                try testing.expectEqual(field.location, state_value.value.initial);
+                stable_flag = true;
+            }
+        }
+        try testing.expect(stable_bound and stable_flag);
+        const checked = updated orelse return error.MissingUpdatedCursor;
+        const check = report.nodes[@intFromEnum(checked.node)].value.scalar;
+        const check_body = module.functionOf(check.site.function);
+        try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.check, check_body.tagOf(check.site.instruction));
+        try testing.expectEqual(@import("../mir/mir.zig").TrapKind.overflow, check_body.checkOf(check.site.instruction).kind);
+        const advanced = (try query.operand(checked, 0)) orelse return error.MissingStep;
+        const add = report.nodes[@intFromEnum(advanced.node)].value.scalar;
+        try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.add, module.functionOf(add.site.function).tagOf(add.site.instruction));
+        try testing.expectEqualDeep(cursor, (try query.operand(advanced, 0)).?);
+        const one = (try query.operand(advanced, 1)).?;
+        const constant = report.nodes[@intFromEnum(one.node)].value.scalar;
+        const constant_body = module.functionOf(constant.site.function);
+        try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.constant, constant_body.tagOf(constant.site.instruction));
+        try testing.expectEqual(@as(i128, 1), constant_body.constantOf(constant.site.instruction));
+        var saw_tag = false;
+        var saw_payload = false;
+        for (returned.result_fields) |field| {
+            const location = report.locations[@intFromEnum(field.location)];
+            const value = try query.resolve(field.value);
+            var payload = false;
+            for (location.projections) |projection| if (projection.variant != .none and projection.variant.index() == yielded_variant) {
+                payload = true;
+            };
+            if (payload) {
+                try testing.expectEqualDeep(cursor, value);
+                saw_payload = true;
+            } else if (location.byte_offset == 0 and location.ty == @import("../sema/types.zig").Layout.tag_type) {
+                const tag = report.nodes[@intFromEnum(value.node)].value.scalar;
+                try testing.expectEqual(@as(i128, yielded_variant), module.functionOf(tag.site.function).constantOf(tag.site.instruction));
+                saw_tag = true;
+            }
+        }
+        try testing.expect(saw_tag and saw_payload);
+    }
+    // The ascending branch assumptions select exactly one return relation.
+    try testing.expectEqual(@as(usize, 1), active);
+    try expectIteratorGuardFacts(gpa, module, report, cursor_location, bound_location);
+}
+
 const LaneRegionFixtureCheck = *const fn (std.mem.Allocator, *const @import("../mir/mir.zig").Module, @import("../mir/mir.zig").FunctionId, *const @import("../backend/lane_regions.zig").Report, *FileTable, *Sink) anyerror!void;
 
 test "lane regions bind ordinary lending loop memory and transitive scalar helpers" {
@@ -21120,45 +21238,7 @@ fn checkOrdinaryLaneRegions(check: ?LaneRegionFixtureCheck) !void {
     const gpa = arena.allocator();
     var sink = Sink.init(gpa);
     const text =
-        \\fn square(x: Float32) -> Float32 { x * x }
-        \\fn compute(x: Float32) -> Float32 { square(x) * 0.125 + x * 0.75 }
-        \\fn transform[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
-        \\ var output = copy(values)
-        \\ for inout value in output { value = compute(value) }
-        \\ output
-        \\}
-        \\fn rewritten[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
-        \\ var output = copy(values)
-        \\ for inout value in output {
-        \\     let old = value
-        \\     let next = compute(old)
-        \\     value = next
-        \\ }
-        \\ output
-        \\}
-        \\fn checked(x: Float32) -> Float32 { Float32(Int64(x)) }
-        \\fn blocked(values: [Float32; 5]) -> [Float32; 5] {
-        \\ var output = copy(values)
-        \\ for inout value in output { value = checked(value) }
-        \\ output
-        \\}
-        \\fn observed(values: [Float32; 5]) -> Float32 {
-        \\ var output = copy(values)
-        \\ var last: Float32 = 0.0
-        \\ for inout value in output { last = compute(value); value = last }
-        \\ last
-        \\}
-        \\fn main() -> UInt8 {
-        \\ let input: [Float32; 5] = [-2.0, -1.0, 0.0, 0.5, 2.0]
-        \\ let requested: @simd [Float32; 5] = copy(input)
-        \\ let a = transform(input)
-        \\ let b = transform(requested)
-        \\ let c = rewritten(requested)
-        \\ let d = blocked(input)
-        \\ let e = observed(input)
-        \\ if a == b && b == c && d[0] == -2.0 && e >= 0.0 { 0 } else { 1 }
-        \\}
-    ;
+        try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/lending_loops.lin");
     var table: FileTable = .empty;
     defer table.deinit(gpa);
     var names: Interner = .empty;
@@ -21233,6 +21313,151 @@ fn checkOrdinaryLaneRegions(check: ?LaneRegionFixtureCheck) !void {
     try testing.expectEqual(@as(usize, 3), selected);
     try testing.expectEqual(@as(usize, 2), requested);
     try testing.expectEqual(@as(usize, 2), rejected);
+}
+test "state transfer caller retains a field written only by an unread helper output" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/helper_write.lin"));
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("helper-output source: {s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    const transfer = @import("../backend/state_transfer.zig");
+    const mir = @import("../mir/mir.zig");
+    var selected = false;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none or !std.mem.eql(u8, semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl)), "compute")) continue;
+        try testing.expect(!selected);
+        selected = true;
+        const owner: mir.FunctionId = .at(@intCast(ordinal));
+        const body = module.functionOf(owner);
+        var flow = try @import("../mir/control_flow.zig").analyze(gpa, body);
+        defer flow.deinit(gpa);
+        const header = (flow.cycle_edge orelse return error.MissingSourceLoop).to;
+        var call: mir.InstId = .none;
+        for (body.instsOf(header)) |instruction| if (body.tagOf(instruction) == .call) {
+            try testing.expectEqual(mir.InstId.none, call);
+            call = instruction;
+        };
+        try testing.expect(call != .none);
+        var report = try transfer.analyze(gpa, &module, .{ .caller = owner, .call = call });
+        defer report.deinit();
+        try testing.expect(report.outcome == .accepted);
+        const summary = report.summaries[@intFromEnum(report.outcome.accepted)];
+        var ascending: ?transfer.Assumption = null;
+        for (report.guards) |guard| if (guard == .branch and guard.branch.site.function == summary.function) {
+            const condition = report.nodes[@intFromEnum(guard.branch.condition)];
+            if (condition.value == .scalar and module.functionOf(condition.value.scalar.site.function).tagOf(condition.value.scalar.site.instruction) == .cmp_lt) {
+                ascending = .{ .site = guard.branch.site, .taking_true = true };
+                break;
+            }
+        };
+        var query = try transfer.Query.init(gpa, &report, &.{ascending orelse return error.MissingAscendingRelation});
+        defer query.deinit();
+        var helper_has_write = false;
+        for (report.calls) |nested| {
+            const callee = report.summaries[@intFromEnum(nested.summary)];
+            if (module.functionOf(callee.function).return_type != .unit) continue;
+            try testing.expectEqual(@as(usize, 0), callee.inputs.len);
+            for (callee.returns) |returned| for (returned.state_fields) |field| if (report.locations[@intFromEnum(field.location)].ty == .bool_) {
+                helper_has_write = true;
+            };
+        }
+        try testing.expect(helper_has_write);
+        var caller_retains_write = false;
+        for (summary.returns) |returned| {
+            if (try query.guardTruth(returned.guard, .root) != .yes) continue;
+            for (returned.state_fields) |field| {
+                if (report.locations[@intFromEnum(field.location)].ty != .bool_) continue;
+                const resolved = try query.resolve(field.value);
+                const state_value = report.nodes[@intFromEnum(resolved.node)];
+                try testing.expect(state_value.value == .scalar);
+                const scalar = state_value.value.scalar;
+                const scalar_body = module.functionOf(scalar.site.function);
+                try testing.expectEqual(mir.Inst.Tag.constant, scalar_body.tagOf(scalar.site.instruction));
+                try testing.expectEqual(@as(i128, 1), scalar_body.constantOf(scalar.site.instruction));
+                caller_retains_write = true;
+            }
+        }
+        try testing.expect(caller_retains_write);
+    }
+    try testing.expect(selected);
+}
+test "state transfer caller accounts for a whole helper write instead of retaining prior fields" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/helper_replace.lin"));
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("whole-helper source: {s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    const transfer = @import("../backend/state_transfer.zig");
+    const mir = @import("../mir/mir.zig");
+    var selected = false;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none or !std.mem.eql(u8, semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl)), "compute")) continue;
+        try testing.expect(!selected);
+        selected = true;
+        const owner: mir.FunctionId = .at(@intCast(ordinal));
+        const body = module.functionOf(owner);
+        var flow = try @import("../mir/control_flow.zig").analyze(gpa, body);
+        defer flow.deinit(gpa);
+        const header = (flow.cycle_edge orelse return error.MissingSourceLoop).to;
+        var call: mir.InstId = .none;
+        for (body.instsOf(header)) |instruction| if (body.tagOf(instruction) == .call) {
+            try testing.expectEqual(mir.InstId.none, call);
+            call = instruction;
+        };
+        try testing.expect(call != .none);
+        var report = try transfer.analyze(gpa, &module, .{ .caller = owner, .call = call });
+        defer report.deinit();
+        try testing.expectEqualDeep(transfer.CallSite{ .site = .{ .function = owner, .instruction = call }, .target = body.callOf(call).func }, report.root_call.?);
+        // A copy touching the aggregate must not be interpreted as no write
+        // merely because no scalar field relation crossed the helper seam.
+        if (report.outcome == .refused) {
+            try testing.expectEqual(transfer.Reason.unresolved_alias, report.outcome.refused.reason);
+        } else {
+            const summary = report.summaries[@intFromEnum(report.outcome.accepted)];
+            var query = try transfer.Query.init(gpa, &report, &.{});
+            defer query.deinit();
+            var found_flag_read = false;
+            for (report.nodes, 0..) |relation, index| {
+                if (relation.value != .scalar) continue;
+                const scalar = relation.value.scalar;
+                if (scalar.site.function != summary.function or scalar.operands.len != 2 or
+                    module.functionOf(scalar.site.function).tagOf(scalar.site.instruction) != .cmp_eq or
+                    report.nodes[@intFromEnum(scalar.operands[0])].ty != .bool_) continue;
+                const flag = (try query.operand(.{ .node = @enumFromInt(index) }, 0)) orelse return error.MissingFlagRead;
+                const state_value = report.nodes[@intFromEnum(flag.node)];
+                try testing.expect(state_value.value == .scalar);
+                const written = state_value.value.scalar;
+                const written_body = module.functionOf(written.site.function);
+                try testing.expectEqual(mir.Inst.Tag.constant, written_body.tagOf(written.site.instruction));
+                try testing.expectEqual(@as(i128, 1), written_body.constantOf(written.site.instruction));
+                found_flag_read = true;
+            }
+            try testing.expect(found_flag_read);
+        }
+    }
+    try testing.expect(selected);
 }
 
 test "lane vector scopes keep independent region clones and all transitive references distinct" {
@@ -21341,10 +21566,94 @@ fn checkLaneRegionEmission(gpa: std.mem.Allocator, module: *const @import("../mi
     }
 }
 
+fn expectTransferEmptyAndUnknown(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, report: *const @import("../backend/state_transfer.zig").Report) !void {
+    const transfer = @import("../backend/state_transfer.zig");
+    const summary = report.summaries[@intFromEnum(report.outcome.accepted)];
+    var unknown = try transfer.Query.init(gpa, report, &.{});
+    defer unknown.deinit();
+    var unknown_returns: usize = 0;
+    for (summary.returns) |returned| switch (try unknown.guardTruth(returned.guard, .root)) {
+        .yes => return error.InventedKnownIteratorBranch,
+        .unknown => unknown_returns += 1,
+        .no => {},
+    };
+    try testing.expect(unknown_returns != 0);
+    var empty_assumptions: std.ArrayList(transfer.Assumption) = .empty;
+    defer empty_assumptions.deinit(gpa);
+    for (report.guards) |guard| if (guard == .branch and guard.branch.site.function == summary.function) {
+        try empty_assumptions.append(gpa, .{ .site = guard.branch.site, .taking_true = false });
+    };
+    var empty = try transfer.Query.init(gpa, report, empty_assumptions.items);
+    defer empty.deinit();
+    const result_ty = module.functionOf(summary.function).return_type;
+    const empty_variant = module.types.failureVariantOf(result_ty) orelse return error.MissingEmptyVariant;
+    const yielded_variant = module.types.successVariantOf(result_ty) orelse return error.MissingYieldedVariant;
+    var active: usize = 0;
+    for (summary.returns) |returned| {
+        if (try empty.guardTruth(returned.guard, .root) != .yes) continue;
+        active += 1;
+        for (returned.state_fields) |field| {
+            const resolved = try empty.resolve(field.value);
+            const state_value = report.nodes[@intFromEnum(resolved.node)];
+            try testing.expect(state_value.value == .initial);
+            try testing.expectEqual(field.location, state_value.value.initial);
+        }
+        var saw_tag = false;
+        for (returned.result_fields) |field| {
+            const location = report.locations[@intFromEnum(field.location)];
+            const resolved = try empty.resolve(field.value);
+            const state_value = report.nodes[@intFromEnum(resolved.node)];
+            var inactive_payload = false;
+            for (location.projections) |projection| if (projection.variant != .none and projection.variant.index() == yielded_variant) {
+                inactive_payload = true;
+            };
+            if (inactive_payload) {
+                try testing.expect(state_value.value == .uninitialized);
+            } else if (location.byte_offset == 0 and location.ty == @import("../sema/types.zig").Layout.tag_type) {
+                try testing.expect(state_value.value == .scalar);
+                const scalar = state_value.value.scalar;
+                const body = module.functionOf(scalar.site.function);
+                try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.constant, body.tagOf(scalar.site.instruction));
+                try testing.expectEqual(@as(i128, empty_variant), body.constantOf(scalar.site.instruction));
+                saw_tag = true;
+            }
+        }
+        try testing.expect(saw_tag);
+    }
+    try testing.expectEqual(@as(usize, 1), active);
+}
+
 // Invoke once per source root after its ordinary assertion helpers. The
 // Module was already built outside the fault domain: these failures cover
 // the actual analyzer publication and then the actual Query path, without
 // recompiling source per allocation position.
+fn expectTransferOwnedAllocationFailures(module: *const @import("../mir/mir.zig").Module, request: @import("../backend/state_transfer.zig").Request, report: *const @import("../backend/state_transfer.zig").Report) !void {
+    const transfer = @import("../backend/state_transfer.zig");
+    const Trial = struct {
+        fn publication(gpa: std.mem.Allocator, current: *const @import("../mir/mir.zig").Module, asked: transfer.Request) !void {
+            var retained = try transfer.analyze(gpa, current, asked);
+            defer retained.deinit();
+            try testing.expect(retained.outcome == .accepted);
+            try expectAscendingTransferEquations(testing.allocator, current, &retained);
+            try expectTransferEmptyAndUnknown(testing.allocator, current, &retained);
+        }
+        fn query(gpa: std.mem.Allocator, current: *const @import("../mir/mir.zig").Module, retained: *const transfer.Report) !void {
+            try expectAscendingTransferEquations(gpa, current, retained);
+            try expectTransferEmptyAndUnknown(gpa, current, retained);
+        }
+    };
+    var publication_control = testing.FailingAllocator.init(testing.allocator, .{});
+    try Trial.publication(publication_control.allocator(), module, request);
+    try testing.expectEqual(publication_control.allocations, publication_control.deallocations);
+    try testing.expectEqual(publication_control.allocated_bytes, publication_control.freed_bytes);
+    var query_control = testing.FailingAllocator.init(testing.allocator, .{});
+    try Trial.query(query_control.allocator(), module, report);
+    try testing.expectEqual(query_control.allocations, query_control.deallocations);
+    try testing.expectEqual(query_control.allocated_bytes, query_control.freed_bytes);
+    std.debug.print("transfer owner allocations publication={d} query-and-assumptions={d}\n", .{ publication_control.alloc_index, query_control.alloc_index });
+    try testing.checkAllAllocationFailures(testing.allocator, Trial.publication, .{ module, request });
+    try testing.checkAllAllocationFailures(testing.allocator, Trial.query, .{ module, report });
+}
 test "lane regions refuse frozen preheader counter snapshots as current induction" {
     try checkLaneRegionRegression(.frozen_counter);
 }
@@ -21371,19 +21680,7 @@ fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").K
     const gpa = arena.allocator();
     var sink = Sink.init(gpa);
     const source =
-        \\fn choose(flag: Bool, value: Float32) -> Float32 {
-        \\    if flag { value + 1.0 } else { value - 1.0 }
-        \\}
-        \\fn subject(values: [Float32; 5]) -> [Float32; 5] {
-        \\    var output = copy(values)
-        \\    for inout value in output { value = choose(true, value) }
-        \\    output
-        \\}
-        \\fn main() -> UInt8 {
-        \\    let answer = subject([Float32(0), 1.0, 2.0, 3.0, 4.0])
-        \\    if answer[0] == 1.0 { 0 } else { 1 }
-        \\}
-    ;
+        try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/region_subject.lin");
     var table: FileTable = .empty;
     defer table.deinit(gpa);
     var names: Interner = .empty;
@@ -21440,9 +21737,13 @@ fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").K
                 try testing.expect(report.outcome.refused.reason == .unsupported_operation);
             } else try testing.expect(report.outcome.refused.reason == .unsupported_induction);
         },
-        .header_constant, .live_integer, .dominating_reset, .checked_index => {
+        .header_constant, .live_integer, .dominating_reset, .checked_index, .parameter_input => {
             if (report.outcome == .refused) std.debug.print("region {s}: unexpected {s} at {d}\n", .{ @tagName(kind), @tagName(report.outcome.refused.reason), report.outcome.refused.instruction.index() });
             try testing.expect(report.outcome == .accepted);
+            if (kind == .parameter_input) {
+                try testing.expect(report.outcome.accepted.accesses[0].storage != report.outcome.accepted.accesses[1].storage);
+                try checkLaneRegionEmission(gpa, &fixture.module, owner, &report, &table, &sink);
+            }
             const selection = [_]@import("../backend/lane_region_vector.zig").Selection{.{ .function = owner, .report = &report, .width = 4 }};
             var output: std.Io.Writer.Allocating = .init(gpa);
             defer output.deinit();
@@ -21462,11 +21763,471 @@ fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").K
         },
     }
 }
+test "state transfer demanded result fields follow actual range and generic identity copies" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/generic_preserve.lin"));
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("result-projection source: {s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    const transfer = @import("../backend/state_transfer.zig");
+    const mir = @import("../mir/mir.zig");
+    var selected = false;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none or !std.mem.eql(u8, semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl)), "compute")) continue;
+        try testing.expect(!selected);
+        selected = true;
+        const owner: mir.FunctionId = .at(@intCast(ordinal));
+        const body = module.functionOf(owner);
+        var flow = try @import("../mir/control_flow.zig").analyze(gpa, body);
+        defer flow.deinit(gpa);
+        const header = (flow.cycle_edge orelse return error.MissingSourceLoop).to;
+        var next_call: mir.InstId = .none;
+        for (body.instsOf(header)) |instruction| if (body.tagOf(instruction) == .call) {
+            try testing.expectEqual(mir.InstId.none, next_call);
+            next_call = instruction;
+        };
+        try testing.expect(next_call != .none);
+        var schema = try transfer.analyze(gpa, &module, .{ .caller = owner, .call = next_call });
+        defer schema.deinit();
+        try testing.expect(schema.outcome == .accepted);
+        const state = schema.summaries[@intFromEnum(schema.outcome.accepted)];
+        const state_type = module.functionOf(state.function).locals[0];
+        var demands: std.ArrayList(transfer.ResultProjection) = .empty;
+        defer demands.deinit(gpa);
+        for (state.inputs) |input| {
+            const relation = schema.nodes[@intFromEnum(input)];
+            if (relation.value != .initial) continue;
+            const location = schema.locations[@intFromEnum(relation.value.initial)];
+            if (location.function != state.function or location.root != .parameter or location.root.parameter.index() != 0) continue;
+            try demands.append(gpa, transfer.parameterProjection(&module, &schema, relation.value.initial) orelse return error.MissingCertifiedProjection);
+        }
+        try testing.expectEqual(@as(usize, 3), demands.items.len);
+        var copies: usize = 0;
+        for (flow.reversePostorder()) |block| for (body.instsOf(block)) |instruction| {
+            if (body.tagOf(instruction) != .call) continue;
+            const target = body.callOf(instruction).func;
+            const callee = module.functionOf(target);
+            if (callee.return_type != state_type or callee.param_count != 1 or callee.locals[0] != state_type) continue;
+            copies += 1;
+            var report = try transfer.analyze(gpa, &module, .{ .caller = owner, .call = instruction, .result_projections = demands.items });
+            defer report.deinit();
+            try testing.expect(report.outcome == .accepted);
+            try testing.expectEqualDeep(transfer.CallSite{ .site = .{ .function = owner, .instruction = instruction }, .target = target }, report.root_call.?);
+            const summary = report.summaries[@intFromEnum(report.outcome.accepted)];
+            try testing.expectEqual(@as(usize, 0), summary.writes.len);
+            var query = try transfer.Query.init(gpa, &report, &.{});
+            defer query.deinit();
+            for (summary.returns) |returned| {
+                try testing.expectEqual(@as(usize, 3), returned.result_fields.len);
+                for (returned.result_fields) |field| {
+                    const projected = report.locations[@intFromEnum(field.location)];
+                    try testing.expect(projected.root == .result);
+                    const value = try query.resolve(field.value);
+                    const relation = report.nodes[@intFromEnum(value.node)];
+                    try testing.expect(relation.value == .initial);
+                    const incoming = report.locations[@intFromEnum(relation.value.initial)];
+                    try testing.expect(incoming.root == .parameter and incoming.root.parameter.index() == 0);
+                    try testing.expectEqualDeep(projected.projections, incoming.projections);
+                    try testing.expectEqual(projected.ty, incoming.ty);
+                    try testing.expectEqual(@as(transfer.ContextId, .root), value.context);
+                }
+            }
+        };
+        // Both real aggregate transfers must participate: the generic user
+        // helper and the declared iteration transfer, selected by checked ABI.
+        try testing.expectEqual(@as(usize, 2), copies);
+    }
+    try testing.expect(selected);
+}
 test "lane regions retain one shot dominating resets before separate preheaders" {
     try checkLaneRegionRegression(.dominating_reset);
+}
+test "lane regions lower user indexed loops with ordinary destinations and scalar helpers" {
+    try checkUserIndexedLoop(false);
+}
+
+test "lane induction proves indexed caller state in every ordinary requested and temporary context" {
+    try checkUserIndexedLoop(true);
+}
+
+fn checkUserIndexedLoop(proof_only: bool) !void {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const text =
+        try source_mod.readFileAlloc(testing.io, gpa, "tests/codegen/simd_user_indexed_loop.lin");
+    var table: FileTable = .empty;
+    defer table.deinit(gpa);
+    var names: Interner = .empty;
+    defer names.deinit(gpa);
+    var program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = text }}, .program, .borrow);
+    defer program.deinit(gpa);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("indexed source: {s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    var selected: usize = 0;
+    var requested: usize = 0;
+    var all_proved = true;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        if (!std.mem.eql(u8, name, "transform") and !std.mem.eql(u8, name, "rewritten")) continue;
+        const owner: @import("../mir/mir.zig").FunctionId = .at(@intCast(ordinal));
+        const function = module.functionOf(owner);
+        try testing.expect(function.loop_requests.len <= 1);
+        requested += @intFromBool(function.loop_requests.len != 0);
+        var flow = try @import("../mir/control_flow.zig").analyze(testing.allocator, function);
+        defer flow.deinit(testing.allocator);
+        const edge = flow.cycle_edge orelse return error.MissingIndexedLoop;
+        if (proof_only) {
+            var induction = try @import("../backend/lane_induction.zig").analyze(testing.allocator, &module, owner, &flow, .{ .header = edge.to, .latch = edge.from });
+            defer induction.deinit();
+            if (induction.outcome == .refused) {
+                const refusal = induction.outcome.refused;
+                std.debug.print("indexed induction {s}: {s} at f{d}/i{d}\n", .{ name, @tagName(refusal.reason), refusal.site.function.index(), refusal.site.instruction.index() });
+                all_proved = false;
+                selected += 1;
+                continue;
+            }
+            const certificate = induction.outcome.accepted;
+            try testing.expectEqual(@as(u64, 0), certificate.first);
+            try testing.expectEqual(@as(u64, 5), certificate.limit);
+            try testing.expectEqual(edge.to, certificate.header);
+            try testing.expectEqual(edge.from, certificate.latch);
+            try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.call, function.tagOf(certificate.next));
+            try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.load_indirect, function.tagOf(certificate.payload));
+            try testing.expectEqual(@import("../sema/types.zig").TypeId.u64, certificate.state.ty);
+            try testing.expect(certificate.control.len != 0 and certificate.state.path.len != 0 and certificate.checked.len != 0);
+            selected += 1;
+            continue;
+        }
+        var report = try @import("../backend/lane_regions.zig").analyze(testing.allocator, &module, owner, &flow, .{ .header = edge.to, .latch = edge.from });
+        defer report.deinit();
+        if (report.outcome == .refused) {
+            std.debug.print("indexed region {s}: {s} at {d}\n", .{ name, @tagName(report.outcome.refused.reason), report.outcome.refused.instruction.index() });
+            return error.MissingIndexedLoopRegion;
+        }
+        try testing.expectEqual(@as(u64, 0), report.outcome.accepted.first);
+        try testing.expectEqual(@as(u64, 5), report.outcome.accepted.count);
+        try checkLaneRegionEmission(gpa, &module, owner, &report, &table, &sink);
+        selected += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), selected);
+    try testing.expectEqual(@as(usize, 2), requested);
+    try testing.expect(all_proved);
+}
+
+fn expectIteratorGuardFacts(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, report: *const @import("../backend/state_transfer.zig").Report, cursor: @import("../backend/state_transfer.zig").LocationId, bound: @import("../backend/state_transfer.zig").LocationId) !void {
+    const transfer = @import("../backend/state_transfer.zig");
+    const ranges = @import("../backend/state_intervals.zig");
+    const summary = report.summaries[@intFromEnum(report.outcome.accepted)];
+    for ([_]bool{ true, false }) |active| {
+        var bindings: std.ArrayList(ranges.Binding) = .empty;
+        defer bindings.deinit(gpa);
+        try bindings.append(gpa, .{ .location = cursor, .value = if (active) .{ .min = 0, .max = 4 } else .{ .min = 5, .max = 5 } });
+        try bindings.append(gpa, .{ .location = bound, .value = .{ .min = 5, .max = 5 } });
+        for (summary.inputs) |input| {
+            const input_value = report.nodes[@intFromEnum(input)];
+            if (input_value.value != .initial or input_value.ty != .bool_) continue;
+            try bindings.append(gpa, .{ .location = input_value.value.initial, .value = .{ .min = 0, .max = 0 } });
+        }
+        var evaluation = try ranges.Evaluation.init(gpa, module, report, bindings.items);
+        defer evaluation.deinit();
+        var selected: usize = 0;
+        for (summary.returns) |returned| {
+            const truth = try evaluation.guard(returned.guard, .root);
+            try testing.expect(truth != .unknown);
+            if (truth == .no) continue;
+            selected += 1;
+            for (returned.result_fields) |field| {
+                const location = report.locations[@intFromEnum(field.location)];
+                if (location.ty != @import("../sema/types.zig").Layout.tag_type or location.byte_offset != 0) continue;
+                const value = (try evaluation.value(.{ .node = field.value })) orelse return error.MissingProvenIteratorTag;
+                const yielded = module.types.successVariantOf(module.functionOf(summary.function).return_type).?;
+                const expected: i128 = if (active) yielded else 1 - yielded;
+                try testing.expectEqual(expected, value.min);
+                try testing.expectEqual(expected, value.max);
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), selected);
+        for (summary.obligations) |obligation| {
+            const truth = try evaluation.guard(obligation.guard, .root);
+            try testing.expect(truth != .unknown);
+            if (truth == .yes) try testing.expect((try evaluation.value(.{ .node = obligation.value })) != null);
+        }
+    }
+    // With no caller facts there is no licence to select a branch.
+    var unknown = try ranges.Evaluation.init(gpa, module, report, &.{});
+    defer unknown.deinit();
+    for (summary.returns) |returned| try testing.expect(try unknown.guard(returned.guard, .root) != .yes);
+    _ = transfer;
+}
+test "state transfer prefix resolves indexed state after unrelated filled output" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/prefix_initialization.lin"));
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("prefix source: {s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    const transfer = @import("../backend/state_transfer.zig");
+    const intervals = @import("../backend/state_intervals.zig");
+    const mir = @import("../mir/mir.zig");
+    var selected: usize = 0;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none or !std.mem.eql(u8, semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl)), "transform")) continue;
+        const owner: mir.FunctionId = .at(@intCast(ordinal));
+        const body = module.functionOf(owner);
+        var flow = try @import("../mir/control_flow.zig").analyze(gpa, body);
+        defer flow.deinit(gpa);
+        const header = (flow.cycle_edge orelse return error.MissingIndexedLoop).to;
+        var preheader: ?mir.BlockId = null;
+        var predecessors = flow.predecessors(header);
+        while (predecessors.next()) |candidate| if (!flow.dominates(header, candidate)) {
+            try testing.expect(preheader == null);
+            preheader = candidate;
+        };
+        const entry = preheader orelse return error.MissingPreheader;
+        var next_call: mir.InstId = .none;
+        for (body.instsOf(header)) |instruction| if (body.tagOf(instruction) == .call) {
+            try testing.expectEqual(mir.InstId.none, next_call);
+            next_call = instruction;
+        };
+        try testing.expect(next_call != .none);
+        const state_address = body.callOf(next_call).args[0];
+        var schema = try transfer.analyze(gpa, &module, .{ .caller = owner, .call = next_call });
+        defer schema.deinit();
+        try testing.expect(schema.outcome == .accepted);
+        const summary = schema.summaries[@intFromEnum(schema.outcome.accepted)];
+        var projections: std.ArrayList(transfer.ResultProjection) = .empty;
+        defer projections.deinit(gpa);
+        for (summary.inputs) |input| {
+            const relation = schema.nodes[@intFromEnum(input)];
+            if (relation.value != .initial) continue;
+            const location = schema.locations[@intFromEnum(relation.value.initial)];
+            if (location.function != summary.function or location.root != .parameter) continue;
+            try projections.append(gpa, transfer.parameterProjection(&module, &schema, relation.value.initial) orelse return error.MissingStateProjection);
+        }
+        try testing.expectEqual(@as(usize, 3), projections.items.len);
+        // The actual prefix includes an unrelated cyclic producer. Asking for
+        // the later iterator fields must not eagerly summarise that function.
+        var unrelated_cycle = false;
+        for (body.instsOf(entry)) |instruction| if (body.tagOf(instruction) == .call) {
+            const target = body.callOf(instruction).func;
+            var callee_flow = try @import("../mir/control_flow.zig").analyze(gpa, module.functionOf(target));
+            defer callee_flow.deinit(gpa);
+            if (!callee_flow.acyclic()) unrelated_cycle = true;
+        };
+        try testing.expect(unrelated_cycle);
+        var report = try transfer.analyzePrefixes(gpa, &module, owner, &.{.{ .block = entry, .before = body.terminatorOf(entry), .address = state_address, .projections = projections.items }});
+        defer report.deinit();
+        try testing.expect(report.outcome == .points);
+        try testing.expectEqual(@as(usize, 1), report.points.len);
+        try testing.expectEqual(@as(usize, 3), report.points[0].fields.len);
+        var evaluator = try intervals.Evaluation.init(gpa, &module, &report, &.{});
+        defer evaluator.deinit();
+        var zeroes: usize = 0;
+        var fives: usize = 0;
+        var flags: usize = 0;
+        for (report.points[0].fields) |field| {
+            const value = try evaluator.value(.{ .node = field.value }) orelse return error.MissingPrefixConstant;
+            try testing.expectEqual(value.min, value.max);
+            const location = report.locations[@intFromEnum(field.location)];
+            if (location.ty == .bool_) {
+                try testing.expectEqual(@as(i128, 0), value.min);
+                flags += 1;
+            } else if (value.min == 0) zeroes += 1 else if (value.min == 5) fives += 1 else return error.WrongPrefixEndpoint;
+        }
+        try testing.expectEqual(@as(usize, 1), zeroes);
+        try testing.expectEqual(@as(usize, 1), fives);
+        try testing.expectEqual(@as(usize, 1), flags);
+        selected += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), selected);
 }
 
 test "lane regions prove source checks before packet lowering" {
     try checkLaneRegionRegression(.checked_index);
     try checkLaneRegionRegression(.failing_check);
+}
+
+test "lane regions read array parameters into fresh destinations" {
+    try checkLaneRegionRegression(.parameter_input);
+}
+
+const InductionExpected = union(enum) {
+    accepted: struct { first: u64, limit: u64, transitive_check: bool = false },
+    refused: @import("../backend/lane_induction.zig").Reason,
+};
+const InductionEvidence = enum { none, implicit_cast, write_only, aggregate_write };
+
+test "lane induction certifies renamed iterator helpers from retained scalar relations" {
+    try checkInductionFixture("iterator_relations", &.{"renamed"}, .{ .accepted = .{ .first = 0, .limit = 5, .transitive_check = true } }, .none);
+}
+
+test "lane induction certifies empty iteration without active payload or checks" {
+    try checkInductionFixture("iterator_empty", &.{"probe"}, .{ .accepted = .{ .first = 0, .limit = 0 } }, .none);
+}
+
+test "lane induction guards unreachable transitive implicit conversions" {
+    try checkInductionFixture("iterator_guarded_cast", &.{"probe"}, .{ .accepted = .{ .first = 0, .limit = 5 } }, .implicit_cast);
+}
+
+test "lane induction retains unused reachable transitive conversion obligations" {
+    try checkInductionFixture("iterator_unused_cast", &.{"probe"}, .{ .refused = .unproved_check }, .implicit_cast);
+}
+
+test "lane induction refuses a changed state field not read by next" {
+    try checkInductionFixture("iterator_write_only", &.{"probe"}, .{ .refused = .unknown_transition }, .write_only);
+}
+
+test "lane induction refuses unaccounted whole state writes" {
+    try checkInductionFixture("iterator_whole_state_copy", &.{"probe"}, .{ .refused = .unsupported_state }, .aggregate_write);
+}
+
+fn checkInductionFixture(fixture: []const u8, function_names: []const []const u8, expected: InductionExpected, evidence: InductionEvidence) !void {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const file_name = try std.fmt.allocPrint(gpa, "tests/cmd/fixtures/lane_regions/{s}.lin", .{fixture});
+    const text = try source_mod.readFileAlloc(testing.io, gpa, file_name);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, text);
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("induction {s}: {s}\n", .{ fixture, said.message });
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    const mir = @import("../mir/mir.zig");
+    const transfer = @import("../backend/state_transfer.zig");
+    const induction = @import("../backend/lane_induction.zig");
+    var selected: usize = 0;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        var matches = false;
+        for (function_names) |wanted| if (std.mem.eql(u8, name, wanted)) {
+            matches = true;
+            break;
+        };
+        if (!matches) continue;
+        selected += 1;
+        const owner: mir.FunctionId = .at(@intCast(ordinal));
+        const function = module.functionOf(owner);
+        var cfg = try @import("../mir/control_flow.zig").analyze(gpa, function);
+        defer cfg.deinit(gpa);
+        const edge = cfg.cycle_edge orelse return error.MissingIteratorCycle;
+        var call: mir.InstId = .none;
+        for (function.instsOf(edge.to)) |id| if (function.tagOf(id) == .call) {
+            try testing.expectEqual(mir.InstId.none, call);
+            call = id;
+        };
+        try testing.expect(call != .none);
+        var schema = try transfer.analyze(gpa, &module, .{ .caller = owner, .call = call });
+        defer schema.deinit();
+        try testing.expect(schema.outcome == .accepted);
+        const summary = schema.summaries[@intFromEnum(schema.outcome.accepted)];
+        if (evidence == .implicit_cast) {
+            var actual_cast = false;
+            for (schema.summaries) |callee| {
+                const body = module.functionOf(callee.function);
+                for (0..body.insts.len) |i| if (body.tagOf(mir.InstId.at(@intCast(i))) == .float_to_int and callee.function != summary.function) {
+                    actual_cast = true;
+                    break;
+                };
+            }
+            try testing.expect(actual_cast);
+        }
+        if (evidence == .write_only) {
+            // Incoming values include state preserved on other exits. Check
+            // the actual extra write instead of treating that preservation as
+            // an explicit source read of the field being overwritten.
+            var scalar_writes: usize = 0;
+            for (summary.writes) |written| {
+                const location = schema.locations[@intFromEnum(written)];
+                if (location.root == .parameter and location.ty == .u64) scalar_writes += 1;
+            }
+            try testing.expect(scalar_writes >= 2);
+        }
+        if (evidence == .aggregate_write) {
+            var aggregate_write = false;
+            for (summary.writes) |id| {
+                const location = schema.locations[@intFromEnum(id)];
+                if (location.root == .parameter and module.layoutOf(location.ty).isAggregate()) aggregate_write = true;
+            }
+            try testing.expect(aggregate_write);
+        }
+        var report = try induction.analyze(testing.allocator, &module, owner, &cfg, .{ .header = edge.to, .latch = edge.from });
+        defer report.deinit();
+        switch (expected) {
+            .accepted => |bounds| {
+                if (report.outcome == .refused) std.debug.print("induction {s}/{s}: {s} at f{d}/i{d}\n", .{ fixture, name, @tagName(report.outcome.refused.reason), report.outcome.refused.site.function.index(), report.outcome.refused.site.instruction.index() });
+                try testing.expect(report.outcome == .accepted);
+                const certificate = report.outcome.accepted;
+                try testing.expectEqual(bounds.first, certificate.first);
+                try testing.expectEqual(bounds.limit, certificate.limit);
+                try testing.expectEqual(call, certificate.next);
+                try testing.expectEqual(edge.to, certificate.header);
+                try testing.expectEqual(edge.from, certificate.latch);
+                try testing.expect(certificate.payloads.len != 0 and certificate.control.len != 0 and certificate.state.path.len != 0);
+                if (bounds.transitive_check) {
+                    var transitive = false;
+                    for (certificate.checked) |site| if (site.function != summary.function) {
+                        transitive = true;
+                        break;
+                    };
+                    try testing.expect(transitive);
+                }
+            },
+            .refused => |reason| {
+                try testing.expect(report.outcome == .refused);
+                try testing.expectEqual(reason, report.outcome.refused.reason);
+                if (evidence == .implicit_cast) {
+                    const refusal = report.outcome.refused;
+                    try testing.expectEqual(mir.Inst.Tag.float_to_int, module.functionOf(refusal.site.function).tagOf(refusal.site.instruction));
+                    try testing.expect(refusal.call_chain.len >= 2);
+                    try testing.expectEqual(owner, refusal.call_chain[0].function);
+                    try testing.expectEqual(call, refusal.call_chain[0].instruction);
+                    for (refusal.call_chain) |site| try testing.expectEqual(mir.Inst.Tag.call, module.functionOf(site.function).tagOf(site.instruction));
+                }
+            },
+        }
+    }
+    try testing.expectEqual(function_names.len, selected);
 }
