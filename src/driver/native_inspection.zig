@@ -135,6 +135,29 @@ test "native inspection retains reachable generated support without assigning it
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "define void @omitted()") == null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "source declaration omitted") == null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "source declaration support") == null);
+
+    // Authored benchmark/test bodies can disappear into the generated entry.
+    // Keep that real execution root by default without claiming its source
+    // provenance, and do not manufacture it for a selected missing body.
+    var executable = module;
+    executable.entry = .at(1);
+    const optimized =
+        \\define void @support() {
+        \\  call void @provided()
+        \\  ret void
+        \\}
+        \\define void @provided() {
+        \\  ret void
+        \\}
+    ;
+    out.clearRetainingCapacity();
+    try write(gpa, &out.writer, &expanded, &executable, symbols, optimized, .{}, .llvm);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "define void @support()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "source declaration support") == null);
+    out.clearRetainingCapacity();
+    try write(gpa, &out.writer, &expanded, &executable, symbols, optimized, .{ .function = "chosen" }, .llvm);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "define void @support()") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "no standalone function body") != null);
 }
 
 test "native linkage spelling respects the explicit assembler name marker" {
