@@ -70,7 +70,7 @@ static Object request(const Object &target) {
   ops.push_back(op(3, "add", Array{1, 2})); ops.push_back(op(4, "lt", Array{3}));
   ops.push_back(op(5, "select", Array{4, 3})); ops.push_back(op(6, "store", Array{5}));
   return Object{{"protocol", 1}, {"policy", 1}, {"request_digest", "caller-owned-proof-digest"},
-                {"target", json::Value(Object(target))}, {"regions", Array{Object{{"id", 19}, {"ops", std::move(ops)}}}}};
+                {"target", json::Value(Object(target))}, {"regions", Array{Object{{"id", 19}, {"count", uint64_t(65536)}, {"ops", std::move(ops)}}}}};
 }
 static json::Value invoke(StringRef payload, int expected) {
   auto result = execute({helper}, payload);
@@ -143,14 +143,40 @@ int main(int argc, char **argv) {
   }
   ++cases;
   auto q = request(arm);
-  q.getArray("regions")->push_back(Object{{"id", 20}, {"ops", Array{op(81, "opaque_call")}}});
-  q.getArray("regions")->push_back(Object{{"id", 21}, {"ops", Array{op(91, "mul", {}, "integer", 16)}}});
+  q.getArray("regions")->push_back(Object{{"id", 20}, {"count", uint64_t(65536)}, {"ops", Array{op(81, "opaque_call")}}});
+  q.getArray("regions")->push_back(Object{{"id", 21}, {"count", uint64_t(65536)}, {"ops", Array{op(91, "mul", {}, "integer", 16)}}});
   auto result = invoke(q); auto *o = result.getAsObject(); auto *rs = o ? o->getArray("regions") : nullptr;
   if (check(rs && rs->size() == 3, "batch cardinality")) {
     check(status((*rs)[0], "plan") && status((*rs)[1], "refused") && status((*rs)[2], "plan"), "batch mixed outcomes");
     auto *refused = (*rs)[1].getAsObject();
     check(refused && refused->getInteger("operation_id") == 81 && refused->getString("reason") == "unsupported_operation", "blocking opaque operation");
     check((*rs)[2].getAsObject()->getObject("scalar_cost") != nullptr, "integer cost query");
+  }
+  ++cases;
+  for (const auto *target : {&arm, &x86}) {
+    for (uint64_t count : {uint64_t(0), uint64_t(1), uint64_t(2), uint64_t(3), uint64_t(5), UINT64_MAX}) {
+      auto bounded = request(*target);
+      (*bounded.getArray("regions"))[0].getAsObject()->operator[]("count") = count;
+      auto answer = invoke(bounded);
+      if (!check(status(answer, "ok"), "bounded region request accepted")) continue;
+      auto *rows = answer.getAsObject()->getArray("regions");
+      if (!check(rows && rows->size() == 1, "bounded region cardinality")) continue;
+      const auto *row = (*rows)[0].getAsObject();
+      if (!check(row != nullptr, "bounded region object")) continue;
+      if (count < 2) {
+        check(row->getString("status") == "refused" && row->getString("reason") == "no_fixed_vector_candidate", "no multi-lane candidate for trivial extent");
+      } else {
+        if (!check(row->getString("status") == "plan", "nontrivial extent has a plan")) continue;
+        const auto *vf = row->getObject("vf");
+        check(vf && vf->getInteger("minimum_lanes") >= 2 && uint64_t(*vf->getInteger("minimum_lanes")) <= count, "plan executes at least one full vector packet");
+        const auto *candidates = row->getArray("candidates");
+        if (check(candidates != nullptr, "bounded candidates present"))
+          for (const auto &candidate : *candidates) {
+            const auto lanes = candidate.getAsObject()->getInteger("vf");
+            check(lanes && uint64_t(*lanes) <= count, "every candidate respects extent");
+          }
+      }
+    }
   }
   outs() << "Native protocol cases=" << cases << " failures=" << failed << '\n';
   return failed ? 1 : 0;

@@ -17,7 +17,7 @@ pub const Operation = struct {
     alignment: ?u32 = null,
     dependencies: []const OperationId = &.{},
 };
-pub const Region = struct { id: RegionId, operations: []const Operation };
+pub const Region = struct { id: RegionId, count: u64, operations: []const Operation };
 pub const Request = struct { target: *const TargetInfo, digest: []const u8, regions: []const Region };
 pub const Cost = union(enum) { valid: u63, invalid };
 pub const Candidate = struct { vf: u32, vector_cost: Cost, max_interleave: u32 };
@@ -66,7 +66,7 @@ pub fn writeRequest(gpa: Allocator, writer: *std.Io.Writer, request: Request) !v
     try writer.writeAll(",\"regions\":[");
     for (request.regions, 0..) |region, ordinal| {
         if (ordinal != 0) try writer.writeByte(',');
-        try writer.print("{{\"id\":{d},\"ops\":[", .{@intFromEnum(region.id)});
+        try writer.print("{{\"id\":{d},\"count\":{d},\"ops\":[", .{ @intFromEnum(region.id), region.count });
         for (region.operations, 0..) |operation, index| {
             if (index != 0) try writer.writeByte(',');
             try writer.print("{{\"id\":{d},\"op\":", .{@intFromEnum(operation.id)});
@@ -134,7 +134,7 @@ pub fn parseResponse(gpa: Allocator, request: Request, exit_code: u8, text: []co
         if (seen[ordinal]) return error.InvalidResponse;
         seen[ordinal] = true;
         const input = request.regions[ordinal];
-        const cap = fixed_bits / input.operations[0].bits;
+        const cap = @min(fixed_bits / input.operations[0].bits, input.count);
         const row_status = try string(row, "status");
         if (std.mem.eql(u8, row_status, "refused")) {
             const reason = try string(row, "reason");
@@ -333,7 +333,7 @@ const fixture_operations = [_]Operation{
     .{ .id = @enumFromInt(5), .name = "select", .kind = .float, .bits = 32, .dependencies = &.{ @enumFromInt(4), @enumFromInt(3) } },
     .{ .id = @enumFromInt(6), .name = "store", .kind = .float, .bits = 32, .alignment = 4, .dependencies = &.{@enumFromInt(5)} },
 };
-const fixture_regions = [_]Region{.{ .id = @enumFromInt(19), .operations = &fixture_operations }};
+const fixture_regions = [_]Region{.{ .id = @enumFromInt(19), .count = 65536, .operations = &fixture_operations }};
 const fixture_request: Request = .{ .target = &fixture_target, .digest = "caller-owned-proof-digest", .regions = &fixture_regions };
 // Exact successful native LLVM21 helper response, not a synthesized plan oracle.
 const fixture_response =
@@ -351,11 +351,12 @@ test "target plan adapter writes typed requests without hiding unknown operation
     try std.testing.expectEqual(@as(i64, 1), written.value.object.get("protocol").?.integer);
     const region = written.value.object.get("regions").?.array.items[0].object;
     try std.testing.expectEqual(@as(i64, 19), region.get("id").?.integer);
+    try std.testing.expectEqual(@as(i64, 65536), region.get("count").?.integer);
     try std.testing.expectEqual(@as(usize, 6), region.get("ops").?.array.items.len);
     var unknown = fixture_operations[0];
     unknown.name = "opaque_call";
     unknown.alignment = null;
-    const regions = [_]Region{.{ .id = @enumFromInt(19), .operations = &.{unknown} }};
+    const regions = [_]Region{.{ .id = @enumFromInt(19), .count = 65536, .operations = &.{unknown} }};
     var opaque_output: std.Io.Writer.Allocating = .init(gpa);
     defer opaque_output.deinit();
     try writeRequest(gpa, &opaque_output.writer, .{ .target = &fixture_target, .digest = "quote\"\\\n", .regions = &regions });
@@ -376,6 +377,41 @@ test "target plan adapter parses real native plan and owns all retained data" {
     try std.testing.expectEqual(@as(u32, 4), plan.vf);
     try std.testing.expectEqual(@as(u63, 6), plan.vector_cost);
     try std.testing.expectEqual(@as(usize, 2), plan.candidates.len);
+}
+
+test "target plan adapter bounds every candidate by the retained iteration extent" {
+    const gpa = std.testing.allocator;
+    for ([_]u64{ 0, 1, 2, 3 }) |count| {
+        var region = fixture_regions[0];
+        region.count = count;
+        const request: Request = .{ .target = &fixture_target, .digest = fixture_request.digest, .regions = &.{region} };
+        // A valid plan for a larger body cannot become this body's plan:
+        // even an unselected over-wide candidate violates the cost query.
+        try std.testing.expectError(error.InvalidResponse, parseResponse(gpa, request, 0, fixture_response));
+        if (count < 2) {
+            const text = try changed(gpa, regionBody(), "{\"id\":19,\"status\":\"refused\",\"reason\":\"no_fixed_vector_candidate\",\"candidates\":[]}");
+            defer gpa.free(text);
+            const reply = try parseResponse(gpa, request, 0, text);
+            defer reply.deinit();
+            try std.testing.expect(reply.value.ready.regions[0].outcome.refused == .no_fixed_vector_candidate);
+        } else {
+            const narrowed = try changed(gpa, ",{\"max_interleave\":2,\"vector_cost\":{\"status\":\"valid\",\"value\":6},\"vf\":4}", "");
+            defer gpa.free(narrowed);
+            const text = try std.mem.replaceOwned(u8, gpa, narrowed, "\"minimum_lanes\":4", "\"minimum_lanes\":2");
+            defer gpa.free(text);
+            const reply = try parseResponse(gpa, request, 0, text);
+            defer reply.deinit();
+            const plan = reply.value.ready.regions[0].outcome.plan;
+            try std.testing.expectEqual(@as(u32, 2), plan.vf);
+            try std.testing.expectEqual(@as(usize, 1), plan.candidates.len);
+        }
+    }
+    var region = fixture_regions[0];
+    region.count = std.math.maxInt(u64);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try writeRequest(gpa, &output.writer, .{ .target = &fixture_target, .digest = fixture_request.digest, .regions = &.{region} });
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"count\":18446744073709551615") != null);
 }
 
 fn changed(gpa: Allocator, before: []const u8, after: []const u8) ![]u8 {
@@ -465,12 +501,12 @@ test "target plan adapter validates requests and binds op refusals to their regi
     try std.testing.expectError(error.InvalidRequest, writeRequest(gpa, &output.writer, .{ .target = &fixture_target, .digest = "x", .regions = &duplicate_regions }));
     var operation = fixture_operations[0];
     operation.dependencies = &.{@enumFromInt(999)};
-    const bad = [_]Region{.{ .id = @enumFromInt(19), .operations = &.{operation} }};
+    const bad = [_]Region{.{ .id = @enumFromInt(19), .count = 65536, .operations = &.{operation} }};
     try std.testing.expectError(error.InvalidRequest, writeRequest(gpa, &output.writer, .{ .target = &fixture_target, .digest = "x", .regions = &bad }));
     operation.dependencies = &.{};
     operation.name = "opaque_call";
     operation.alignment = null;
-    const opaque_regions = [_]Region{.{ .id = @enumFromInt(19), .operations = &.{operation} }};
+    const opaque_regions = [_]Region{.{ .id = @enumFromInt(19), .count = 65536, .operations = &.{operation} }};
     const text = try changed(gpa, regionBody(), "{\"id\":19,\"status\":\"refused\",\"reason\":\"unsupported_operation\",\"operation_id\":1}");
     defer gpa.free(text);
     const reply = try parseResponse(gpa, .{ .target = &fixture_target, .digest = fixture_request.digest, .regions = &opaque_regions }, 0, text);
@@ -504,7 +540,7 @@ test "target plan adapter propagates writer failure without classifying it as al
 
 test "target plan adapter matches multiple region IDs independent of response order" {
     const gpa = std.testing.allocator;
-    const inputs = [_]Region{ fixture_regions[0], .{ .id = @enumFromInt(7), .operations = &fixture_operations } };
+    const inputs = [_]Region{ fixture_regions[0], .{ .id = @enumFromInt(7), .count = 65536, .operations = &fixture_operations } };
     const request: Request = .{ .target = &fixture_target, .digest = fixture_request.digest, .regions = &inputs };
     const other = try std.mem.replaceOwned(u8, gpa, regionBody(), "\"id\":19", "\"id\":7");
     defer gpa.free(other);
@@ -525,7 +561,7 @@ test "target plan adapter matches multiple region IDs independent of response or
     // An operation ID from another requested region must not satisfy a
     // refusal in this region, even when all region IDs/cardinalities match.
     const local_op = [_]Operation{.{ .id = @enumFromInt(999), .name = "opaque_call", .kind = .float, .bits = 32 }};
-    const scoped = [_]Region{ fixture_regions[0], .{ .id = @enumFromInt(7), .operations = &local_op } };
+    const scoped = [_]Region{ fixture_regions[0], .{ .id = @enumFromInt(7), .count = 65536, .operations = &local_op } };
     const scoped_rows = "{\"id\":19,\"status\":\"refused\",\"reason\":\"unsupported_operation\",\"operation_id\":999},{\"id\":7,\"status\":\"refused\",\"reason\":\"unsupported_operation\",\"operation_id\":999}";
     const foreign = try changed(gpa, regionBody(), scoped_rows);
     defer gpa.free(foreign);

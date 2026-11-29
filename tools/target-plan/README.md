@@ -51,7 +51,7 @@ truth, effects, arithmetic checks and refusal source paths remain caller duties.
   "policy": 1,
   "request_digest": "opaque-caller-proof-fingerprint",
   "target": {"triple": "...", "layout": "...", "cpu": null, "features": null},
-  "regions": [{"id": 7, "ops": [
+  "regions": [{"id": 7, "count": 65536, "ops": [
     {"id": 1, "op": "load", "kind": "float", "bits": 32, "alignment": 4, "deps": []},
     {"id": 2, "op": "add", "kind": "float", "bits": 32, "deps": [1]}
   ]}]
@@ -68,19 +68,23 @@ operation names produce a region refusal with the first blocking operation ID.
 The caller must not omit unsupported work or reinterpret refusal as permission
 for a requested scalar full-width fallback.
 
-The helper asks the target's fixed register width, then enumerates powers of two
-from the minimum multi-lane VF2 through register-bits/element-bits. These are
-bounded candidates, not a claim of globally optimal widths. Each candidate costs
+Each region supplies its exact unsigned64 iteration count. The helper asks the
+target's fixed register width, then enumerates powers of two from the minimum
+multi-lane VF2 through the smaller of the count and register-bits/element-bits.
+These are bounded candidates, not a claim of globally optimal widths. Each candidate costs
 the entire submitted operation list using TTI reciprocal-throughput queries.
 The selected valid candidate minimizes vector-cost/VF; ties keep the smaller VF.
 The scalar cost is reported but never used to choose scalar execution merely for
 profitability. No candidates, or only invalid vector costs, produce a refusal.
+Counts zero and one have no multi-lane candidates; the caller retains the
+language's empty-work and single-element legalization rules. A nontrivial extent
+cannot receive a plan whose width would make all execution scalar cleanup.
 
 IF is exactly1 in policy1. The target's maximum interleave is reported per
 candidate; it is not an optimum. Scheduled latency and register pressure are
-explicitly `unknown`, so no estimate of latency hiding is fabricated. No loop
-control or trip-count model is claimed. Scalar cleanup is a required consumer
-strategy; its work is not included in the reported body-throughput cost. The
+explicitly `unknown`, so no estimate of latency hiding is fabricated. Extent
+bounds the candidate set; loop-control and tail costs are not modeled. Scalar
+cleanup is a required consumer strategy; its work is not included in the reported body-throughput cost. The
 backend still has to preserve exact tails and use the selected plan explicitly.
 
 A successful batch has `status: ok`, echoes the digest and target tuple, reports

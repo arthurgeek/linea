@@ -14,6 +14,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Target/TargetMachine.h"
+#include <algorithm>
 #include <cstdlib>
 #include <limits>
 #include <set>
@@ -52,7 +53,7 @@ static uint32_t id(const Object &o, StringRef key) {
   return uint32_t(*n);
 }
 struct Op { uint32_t id; std::string name; unsigned alignment = 1; };
-struct Region { uint32_t id; std::string kind; unsigned bits; std::vector<Op> ops; };
+struct Region { uint32_t id; uint64_t count; std::string kind; unsigned bits; std::vector<Op> ops; };
 struct Cost {
   bool valid = true;
   int64_t value = 0;
@@ -129,8 +130,11 @@ int main() {
   std::set<uint32_t> regionIDs;
   for (const auto &item : *rs) {
     const auto *r = item.getAsObject();
-    require(r != nullptr, "invalid_region"); keys(*r, {"id", "ops"});
+    require(r != nullptr, "invalid_region"); keys(*r, {"id", "count", "ops"});
     Region region; region.id = id(*r, "id");
+    const auto *count = r->get("count");
+    require(count && count->getAsUINT64(), "invalid_unsigned_count");
+    region.count = *count->getAsUINT64();
     require(regionIDs.insert(region.id).second, "duplicate_region_id");
     const auto *ops = r->getArray("ops");
     require(ops && !ops->empty(), "empty_or_missing_operations");
@@ -196,7 +200,7 @@ int main() {
       output["status"] = "refused"; output["reason"] = "unsupported_operation"; output["operation_id"] = unsupported->id;
     } else {
       Array candidates; Cost best; unsigned bestVF = 0;
-      const auto cap = registerBits.getKnownMinValue() / r.bits;
+      const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.bits, r.count);
       for (unsigned vf = 2; vf <= cap; vf *= 2) {
         auto c = cost(r, vf, ctx, tti);
         candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()}, {"max_interleave", tti.getMaxInterleaveFactor(ElementCount::getFixed(vf))}});
