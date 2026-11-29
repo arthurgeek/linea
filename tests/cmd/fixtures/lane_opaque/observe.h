@@ -1,0 +1,1 @@
+double observe(double value);

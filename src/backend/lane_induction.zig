@@ -480,7 +480,13 @@ fn produce(b: *Builder) Error!void {
                 for (b.f.callOf(id).args) |argument| if (b.localRoot(argument) == state) return b.fail(.unsupported_state, id);
             },
             .address_bits, .storage_addr, .borrow, .observe => if (b.localRoot(b.f.unaryOf(id)) == state) return b.fail(.unsupported_state, id),
-            .call_indirect, .call_noreturn, .call_indirect_noreturn, .store_raw => return b.fail(.unsupported_state, id),
+            .call_indirect => {
+                // Numerical legality proves the callee separately. Iterator
+                // independence asks whether this call can reach its state,
+                // exactly as for a direct call above.
+                for (b.f.indirectCallOf(id).args) |argument| if (b.localRoot(argument) == state) return b.fail(.unsupported_state, id);
+            },
+            .call_noreturn, .call_indirect_noreturn, .store_raw => return b.fail(.unsupported_state, id),
             else => {},
         }
     }

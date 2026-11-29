@@ -72,7 +72,7 @@ struct Cost {
 static bool supported(StringRef op, StringRef kind) {
   if (op == "load" || op == "store" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
-  return op == "div" && kind == "float";
+  return kind == "float" && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
 }
 static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
   Type *scalar = r.kind == "float" ? (r.bits == 32 ? Type::getFloatTy(ctx) : Type::getDoubleTy(ctx)) : Type::getIntNTy(ctx, r.bits);
@@ -86,14 +86,14 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
       c = tti.getMemoryOpCost(op.name == "load" ? Instruction::Load : Instruction::Store, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput);
     } else if (op.name == "broadcast") {
       c = lanes == 1 ? InstructionCost(0) : tti.getShuffleCost(TargetTransformInfo::SK_Broadcast, cast<VectorType>(ty), cast<VectorType>(ty));
-    } else if (op.name == "eq" || op.name == "lt" || op.name == "select") {
+    } else if (op.name == "eq" || op.name == "ne" || op.name == "lt" || op.name == "le" || op.name == "gt" || op.name == "ge" || op.name == "uno" || op.name == "select") {
       const bool fp = r.kind == "float";
       const unsigned opcode = op.name == "select" ? Instruction::Select : fp ? Instruction::FCmp : Instruction::ICmp;
-      const auto pred = fp ? (op.name == "eq" ? CmpInst::FCMP_OEQ : CmpInst::FCMP_OLT) : (op.name == "eq" ? CmpInst::ICMP_EQ : CmpInst::ICMP_SLT);
+      const auto pred = fp ? (op.name == "eq" ? CmpInst::FCMP_OEQ : op.name == "ne" ? CmpInst::FCMP_UNE : op.name == "le" ? CmpInst::FCMP_OLE : op.name == "gt" ? CmpInst::FCMP_OGT : op.name == "ge" ? CmpInst::FCMP_OGE : op.name == "uno" ? CmpInst::FCMP_UNO : CmpInst::FCMP_OLT) : (op.name == "eq" ? CmpInst::ICMP_EQ : CmpInst::ICMP_SLT);
       c = tti.getCmpSelInstrCost(opcode, ty, predicate, pred, TargetTransformInfo::TCK_RecipThroughput);
     } else {
       unsigned opcode = op.name == "add" ? Instruction::Add : op.name == "sub" ? Instruction::Sub : Instruction::Mul;
-      if (r.kind == "float") opcode = op.name == "add" ? Instruction::FAdd : op.name == "sub" ? Instruction::FSub : op.name == "mul" ? Instruction::FMul : Instruction::FDiv;
+      if (r.kind == "float") opcode = op.name == "add" ? Instruction::FAdd : op.name == "sub" ? Instruction::FSub : op.name == "mul" ? Instruction::FMul : op.name == "neg" ? Instruction::FNeg : Instruction::FDiv;
       c = tti.getArithmeticInstrCost(opcode, ty, TargetTransformInfo::TCK_RecipThroughput);
     }
     result.add(c);

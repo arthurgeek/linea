@@ -82,6 +82,17 @@ specialized call targets that MIR lowering consumes. Representation facts use
 the canonical array type and retain independent component requests for each
 concrete instance.
 
+Callable transport facts over verified MIR connect direct-call arguments,
+parameter slots, local stores, callable returns and function addresses. A
+module-scoped monotone graph retains a unique target only when all incoming
+evidence agrees. Exported or address-exposed entry parameters, exposed callable
+storage and conflicting targets remain unknown. Empty recursive components
+provide no target evidence. Per-function rows are sized by that function's
+locals and instructions; nodes promote at most twice and each promotion visits
+their outgoing edges once. SIMD region admission and transitive helper lifting
+consume these facts without recognizing collection declarations. A known target
+still needs signature, effect and numerical-legality checks before lifting.
+
 The checker retains sparse `Typing.construction_contexts` facts for accepted
 literal construction contexts. A written context records its original `TypeRef`
 and lexical declaration; a nested context records the parent construction's

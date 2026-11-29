@@ -1,0 +1,201 @@
+//! Production orchestration of MIR admission, target costs and vector emission.
+//! Requests and numerical legality remain owned by their MIR analyses.
+const std = @import("std");
+const mir = @import("../mir/mir.zig");
+const regions = @import("../backend/lane_regions.zig");
+const vectors = @import("../backend/lane_region_vector.zig");
+const target = @import("target_plan.zig");
+const tools = @import("toolchain.zig");
+const Sink = @import("../diagnostics/sink.zig").Sink;
+const Allocator = std.mem.Allocator;
+const callables = @import("../mir/callables.zig");
+
+const CallableContext = struct {
+    facts: *const callables.Facts,
+    module: *const mir.Module,
+
+    fn resolve(context: ?*const anyopaque, owner: mir.FunctionId, instruction: mir.InstId) ?mir.FunctionId {
+        const self: *const CallableContext = @ptrCast(@alignCast(context.?));
+        return self.facts.target(self.module, owner, instruction);
+    }
+};
+
+pub const Preparation = struct {
+    reports: std.ArrayList(*regions.Report) = .empty,
+    selections: []const vectors.Selection = &.{},
+    ready: bool = true,
+    failure: enum { source, tool } = .source,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *Preparation, gpa: Allocator) void {
+        for (self.reports.items) |report| report.deinit();
+        self.reports.deinit(gpa);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+fn refuse(sink: *Sink, module: *const mir.Module, owner: mir.FunctionId, instruction: mir.InstId, reason: []const u8) !void {
+    const function = module.functionOf(owner);
+    const at = function.instructionLocation(if (instruction == .none) function.terminatorOf(function.entry) else instruction);
+    try sink.addError(.t_simd_execution, at.file, at.span, "cannot satisfy explicit SIMD execution request", reason);
+}
+
+fn refuseRegion(sink: *Sink, module: *const mir.Module, report: *const regions.Report) !void {
+    if (report.functions) |functions| if (functions.outcome == .refused) {
+        const failure = functions.outcome.refused;
+        const chain = failure.call_chain;
+        var owner = failure.function;
+        var instruction = failure.instruction;
+        if (instruction == .none and chain.len != 0) {
+            owner = chain[chain.len - 1].function;
+            instruction = chain[chain.len - 1].instruction;
+        }
+        if (instruction != .none and owner != .none) {
+            const labels = try sink.arena.alloc(@import("../diagnostics/diagnostic.zig").Label, chain.len + 1);
+            const at = module.functionOf(owner).instructionLocation(instruction);
+            labels[0] = .{ .file = at.file, .span = at.span, .message = @tagName(failure.reason) };
+            for (chain, labels[1..]) |edge, *label| {
+                const call = module.functionOf(edge.function).instructionLocation(edge.instruction);
+                label.* = .{ .file = call.file, .span = call.span, .style = .secondary, .message = "requested SIMD computation calls this function" };
+            }
+            try sink.add(.{ .severity = .err, .code = .t_simd_execution, .message = "cannot satisfy explicit SIMD execution request", .labels = labels, .notes = &.{"provide an available implementation that can execute across lanes, or use an ordinary array for this computation"} });
+            return;
+        }
+    };
+    const failure = report.outcome.refused;
+    try refuse(sink, module, report.function, failure.instruction, @tagName(failure.reason));
+}
+
+const Costs = struct {
+    gpa: Allocator,
+    operations: std.ArrayList(target.Operation) = .empty,
+    bits: u16,
+
+    fn add(self: *Costs, name: []const u8, alignment: ?u32) !void {
+        try self.operations.append(self.gpa, .{ .id = @enumFromInt(self.operations.items.len), .name = name, .kind = .float, .bits = self.bits, .alignment = alignment });
+    }
+
+    fn instruction(self: *Costs, f: *const mir.Mir, id: mir.InstId) !void {
+        const tag = f.tagOf(id);
+        switch (tag) {
+            .add, .sub, .mul, .div => if (f.typeOf(id).isFloat()) {
+                try self.add(@tagName(tag), null);
+                // Each computed floating result is canonicalized by emission.
+                try self.add("uno", null);
+                try self.add("select", null);
+            },
+            .neg => if (f.typeOf(id).isFloat()) try self.add("neg", null),
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                if (f.typeOf(f.binaryOf(id).lhs).isFloat()) try self.add(@tagName(tag)[4..], null);
+            },
+            .int_to_float, .float_extend, .float_truncate => try self.add(@tagName(tag), null),
+            else => {},
+        }
+    }
+};
+
+/// Every requested loop is admitted before target selection. A refused request
+/// cannot become a scalar vectorization hint or disappear during inspection.
+pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, temporary_directory: []const u8, module: *const mir.Module, sink: *Sink) !Preparation {
+    var result: Preparation = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    errdefer result.deinit(gpa);
+    const retained = result.arena.allocator();
+    var costs: std.ArrayList(target.Region) = .empty;
+    var selections: std.ArrayList(vectors.Selection) = .empty;
+    const has_requests = for (module.functions) |function| {
+        if (function.loop_requests.len != 0) break true;
+    } else false;
+    if (!has_requests) return result;
+    var callable_facts = try callables.analyze(gpa, module);
+    defer callable_facts.deinit();
+    const callable_context: CallableContext = .{ .facts = &callable_facts, .module = module };
+    for (module.functions, 0..) |*function, ordinal| {
+        if (function.loop_requests.len == 0 or module.external[ordinal]) continue;
+        const owner: mir.FunctionId = .at(@intCast(ordinal));
+        var cfg = try @import("../mir/control_flow.zig").analyze(gpa, function);
+        defer cfg.deinit(gpa);
+        var headers: std.AutoHashMapUnmanaged(mir.BlockId, void) = .empty;
+        defer headers.deinit(gpa);
+        for (function.loop_requests) |request| {
+            const seen = try headers.getOrPut(gpa, request.header);
+            if (seen.found_existing) continue;
+            const report = try retained.create(regions.Report);
+            report.* = try regions.analyze(gpa, module, owner, &cfg, request, .{ .context = &callable_context, .resolve = CallableContext.resolve });
+            result.reports.append(gpa, report) catch |err| {
+                report.deinit();
+                return err;
+            };
+            if (report.outcome == .refused) {
+                try refuseRegion(sink, module, report);
+                result.ready = false;
+                continue;
+            }
+            const region = report.outcome.accepted;
+            // Empty work and a single scalar lane need no packed execution.
+            if (region.count < 2) continue;
+            if (region.accesses.len == 0) {
+                try refuse(sink, module, owner, function.terminatorOf(request.header), "requested region has no supported numerical memory operation");
+                result.ready = false;
+                continue;
+            }
+            var body: Costs = .{ .gpa = retained, .bits = @intCast(region.accesses[0].bytes * 8) };
+            for (region.accesses) |access| try body.add(if (access.writes) "store" else "load", @intCast(access.bytes));
+            for (region.blocks) |block| for (function.instsOf(block)) |id| try body.instruction(function, id);
+            if (report.functions) |functions| for (functions.recipes) |recipe| {
+                const callee = module.functionOf(recipe.function);
+                for (functions.plans[recipe.plan.index()].blocks) |block| for (callee.instsOf(block)) |id| try body.instruction(callee, id);
+            };
+            try costs.append(retained, .{ .id = @enumFromInt(costs.items.len), .count = region.count, .operations = try body.operations.toOwnedSlice(retained) });
+            try selections.append(retained, .{ .function = owner, .report = report, .width = 0 });
+        }
+    }
+    if (!result.ready or costs.items.len == 0) return result;
+    const prefix = try std.fs.path.join(retained, &.{ temporary_directory, "linea-vector-plan" });
+    const cc = (try tools.Tool.cc.resolve(gpa, io, environ.getPosix("PATH"))) orelse {
+        try sink.add(.{ .severity = .err, .message = "cannot find cc for SIMD target planning" });
+        result.ready = false;
+        result.failure = .tool;
+        return result;
+    };
+    defer gpa.free(cc);
+    const described = try tools.describeTarget(gpa, io, prefix, cc);
+    if (described == .failure) {
+        defer gpa.free(described.failure.output);
+        try sink.add(.{ .severity = .err, .message = try std.fmt.allocPrint(sink.arena, "SIMD target probe failed: {s}", .{described.failure.output}) });
+        result.ready = false;
+        result.failure = .tool;
+        return result;
+    }
+    const facts = described.target;
+    defer facts.deinit(gpa);
+    var discarded: std.Io.Writer.Discarding = .init(&.{});
+    var buffer: [4096]u8 = undefined;
+    var binding = discarded.writer.hashed(std.crypto.hash.sha2.Sha256.init(.{}), &buffer);
+    try @import("../mir/dump.zig").dumpModule(&binding.writer, module);
+    try target.writeRequest(gpa, &binding.writer, .{ .target = &facts, .digest = "body-binding", .regions = costs.items });
+    try binding.writer.flush();
+    var fingerprint: [32]u8 = undefined;
+    binding.hasher.final(&fingerprint);
+    const digest = try retained.dupe(u8, &std.fmt.bytesToHex(fingerprint, .lower));
+    switch (try tools.planVectors(gpa, io, prefix, .{ .target = &facts, .digest = digest, .regions = costs.items })) {
+        .failure => |failure| {
+            defer gpa.free(failure.output);
+            try sink.add(.{ .severity = .err, .message = try std.fmt.allocPrint(sink.arena, "SIMD target planner failed: {s}", .{failure.output}) });
+            result.ready = false;
+            result.failure = .tool;
+        },
+        .reply => |reply| {
+            defer reply.deinit();
+            for (costs.items, selections.items) |cost, *selection| {
+                const answer = reply.value.ready.get(cost.id).?;
+                if (answer.outcome == .refused) {
+                    try refuse(sink, module, selection.function, selection.report.outcome.accepted.position, "target cannot plan the requested vector operations");
+                    result.ready = false;
+                } else selection.width = answer.outcome.plan.vf;
+            }
+        },
+    }
+    result.selections = try selections.toOwnedSlice(retained);
+    return result;
+}

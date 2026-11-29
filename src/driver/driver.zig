@@ -50,7 +50,15 @@ fn scratchDir(environ: std.process.Environ) []const u8 {
 const mir = @import("../mir/mir.zig");
 
 const mlir_backend = @import("../backend/mlir.zig");
-const emitMlir = mlir_backend.emit;
+fn emitMlir(gpa: std.mem.Allocator, io: std.Io, environ: std.process.Environ, writer: *std.Io.Writer, module: *const mir.Module, table: *FileTable, sink: *Sink, options: mlir_backend.Options) !?u8 {
+    if (!try @import("../mir/verify.zig").verify(gpa, module, sink)) return exit_defect;
+    var preparation = try @import("simd.zig").prepare(gpa, io, environ, scratchDir(environ), module, sink);
+    defer preparation.deinit(gpa);
+    if (!preparation.ready) return if (preparation.failure == .source) exit_diagnostics else exit_io;
+    var selected = options;
+    selected.vector_regions = preparation.selections;
+    return if (try mlir_backend.emit(gpa, writer, module, table, sink, selected)) null else exit_defect;
+}
 const toolchain = @import("toolchain.zig");
 const inspection = @import("inspection.zig");
 const native_inspection = @import("native_inspection.zig");
@@ -91,7 +99,7 @@ pub const exit_io: u8 = 74;
 fn refusalStatus(tool: toolchain.Tool) u8 {
     return switch (tool) {
         .mlir_opt, .mlir_translate, .llvm_opt, .spirv_val => exit_defect,
-        .cc => exit_io,
+        .cc, .target_plan => exit_io,
     };
 }
 
@@ -100,6 +108,7 @@ test "a refusal of generated text is a defect, and a link failure is not" {
     try std.testing.expectEqual(exit_defect, refusalStatus(.mlir_translate));
     try std.testing.expectEqual(exit_defect, refusalStatus(.llvm_opt));
     try std.testing.expectEqual(exit_io, refusalStatus(.cc));
+    try std.testing.expectEqual(exit_io, refusalStatus(.target_plan));
 }
 
 /// Whether a level is one a build offers. The value is passed through as
@@ -801,12 +810,12 @@ fn prepareArtifact(
         // A module the backend refuses leaves an empty file rather than half a
         // program: it wrote nothing, and what it wrote nothing about is in the
         // sink for the renderer at the end of the run.
-        if (!try emitMlir(gpa, if (callable_proof) &hashed.writer else writer, req.mir, req.table, req.sink, .{
+        if (try emitMlir(gpa, io, environ, if (callable_proof) &hashed.writer else writer, req.mir, req.table, req.sink, .{
             .gpu_images = gpu_images,
             .sanitize = mlir_backend.Sanitizer.named(sanitize),
             .migratable_task_entries = req.artifact == .executable,
             .foreign_symbols = req.foreign_symbols,
-        })) return .{ .stop = exit_defect };
+        })) |status| return .{ .stop = status };
         if (callable_proof) try hashed.writer.flush();
         try out.flush();
         if (callable_proof) {
@@ -1082,6 +1091,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     // from the sink because it decides a status of its own: everything else in
     // there is a rule this program broke, and this is a rule the compiler did.
     var defect = false;
+    var emission_failure: ?u8 = null;
 
     // `check`, `run`, `build` and `test` resume from the checked standard
     // library the cache holds, where the program allows it. The dumps and
@@ -1359,7 +1369,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             };
                             defer file.close(io);
                             var out: Out = .{};
-                            if (!try emitMlir(gpa, out.open(io, file), &lowered, &table, &sink, .{ .gpu_images = gpu_images, .foreign_symbols = foreign_symbols })) return exit_defect;
+                            if (try emitMlir(gpa, io, process.minimal.environ, out.open(io, file), &lowered, &table, &sink, .{ .gpu_images = gpu_images, .foreign_symbols = foreign_symbols })) |status| {
+                                try report.emit(&table, &sink);
+                                return status;
+                            }
                             try out.flush();
                         }
 
@@ -1445,7 +1458,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             }, .{ .tests = .{ .all = res.tests, .root = file_path, .filter = filter, .benchmarks = cmd.tag == .bench, .deny_skips = deny_skips } });
                             switch (prepared) {
                                 .stop => |status| {
-                                    if (status != exit_defect) return status;
+                                    if (status != exit_defect) {
+                                        try report.emit(&table, &sink);
+                                        return status;
+                                    }
                                     defect = true;
                                 },
                                 .ready => |action| {
@@ -1516,7 +1532,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             }, if (is_run) .{ .program = .{ .args = program_args, .output = run_output } } else .build);
                             switch (prepared) {
                                 .stop => |status| {
-                                    if (status != exit_defect) return status;
+                                    if (status != exit_defect) {
+                                        try report.emit(&table, &sink);
+                                        return status;
+                                    }
                                     defect = true;
                                 },
                                 .ready => |action| {
@@ -1547,7 +1566,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             defer stdout.flush() catch {};
                             if (inspect.target == .host) {
                                 try inspection.writeHeader(stdout_w, &settled.expanded, &lowered, definitions);
-                                if (!try emitMlir(gpa, stdout_w, &lowered, &table, &sink, .{ .definitions = definitions, .foreign_symbols = foreign_symbols, .display_names = display_names, .compact = inspect.detail == .compact, .locations = inspect.locations })) defect = true;
+                                if (try emitMlir(gpa, io, process.minimal.environ, stdout_w, &lowered, &table, &sink, .{ .definitions = definitions, .foreign_symbols = foreign_symbols, .display_names = display_names, .compact = inspect.detail == .compact, .locations = inspect.locations })) |status| emission_failure = status;
                             } else {
                                 if (try dumpGpuInspection(gpa, io, &lowered, &sink, definitions, &settled.expanded, inspect, display_names, scratchDir(process.minimal.environ), stdout_w, stderr_w)) |status| return status;
                             }
@@ -1573,8 +1592,8 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             };
                             defer gpu_driver.deinitImages(gpa, gpu_images);
                             defer gpu_driver.removeInputs(gpa, io, gpu_target, gpu_images);
-                            if (!try emitMlir(gpa, stdout_w, &lowered, &table, &sink, .{ .gpu_images = gpu_images, .foreign_symbols = foreign_symbols })) {
-                                defect = true;
+                            if (try emitMlir(gpa, io, process.minimal.environ, stdout_w, &lowered, &table, &sink, .{ .gpu_images = gpu_images, .foreign_symbols = foreign_symbols })) |status| {
+                                emission_failure = status;
                             }
                         }
                     }
@@ -1585,6 +1604,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
 
     try report.emit(&table, &sink);
 
+    if (emission_failure) |status| return status;
     if (defect) return exit_defect;
     return if (sink.hasErrors()) exit_diagnostics else exit_ok;
 }

@@ -20640,6 +20640,64 @@ test "simd owning and borrowed lending traversals retain only accessed loop inte
 
 const LaneFunctionFixtureCheck = *const fn (std.mem.Allocator, *const @import("../mir/mir.zig").Module, *const @import("../backend/lane_functions.zig").Report, *const Semantics) anyerror!void;
 
+test "callable flow follows returned parameters and refuses conflicting incoming targets" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/callable_targets.lin"));
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    var facts = try @import("../mir/callables.zig").analyze(testing.allocator, &module);
+    defer facts.deinit();
+    var unique_count: usize = 0;
+    var conflict_count: usize = 0;
+    var unique_site: ?struct { owner: @import("../mir/mir.zig").FunctionId, instruction: @import("../mir/mir.zig").InstId } = null;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        const is_unique = std.mem.eql(u8, name, "unique");
+        if (!is_unique and !std.mem.eql(u8, name, "conflict")) continue;
+        const owner: @import("../mir/mir.zig").FunctionId = .at(@intCast(ordinal));
+        const f = module.functionOf(owner);
+        for (0..f.insts.len) |i| {
+            const id: @import("../mir/mir.zig").InstId = .at(@intCast(i));
+            if (f.tagOf(id) != .call_indirect) continue;
+            const target = facts.target(&module, owner, id);
+            if (is_unique) {
+                const answer = target orelse return error.MissingCallableTarget;
+                const target_decl = module.origins[answer.index()].decl;
+                try testing.expectEqualStrings("twice", semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(target_decl)));
+                unique_site = .{ .owner = owner, .instruction = id };
+                unique_count += 1;
+            } else {
+                try testing.expectEqual(null, target);
+                conflict_count += 1;
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), unique_count);
+    try testing.expectEqual(@as(usize, 1), conflict_count);
+    // The same body exposed through a native entry has additional callers:
+    // its observed direct caller cannot establish a unique parameter value.
+    var exposed = module;
+    const exports = try gpa.alloc([]const u8, module.functions.len);
+    @memset(exports, "");
+    exports[unique_site.?.owner.index()] = "external_entry";
+    exposed.exported_as = exports;
+    var open_facts = try @import("../mir/callables.zig").analyze(testing.allocator, &exposed);
+    defer open_facts.deinit();
+    try testing.expectEqual(null, open_facts.target(&exposed, unique_site.?.owner, unique_site.?.instruction));
+}
+
 test "lane function recipes retain general scalar DAGs locals branches and uniform arguments" {
     try checkLaneFunctionRecipes(null);
 }
@@ -21267,7 +21325,7 @@ fn checkOrdinaryLaneRegions(check: ?LaneRegionFixtureCheck) !void {
         var flow = try @import("../mir/control_flow.zig").analyze(testing.allocator, function);
         defer flow.deinit(testing.allocator);
         const edge = flow.cycle_edge orelse return error.MissingSourceLoop;
-        var report = try @import("../backend/lane_regions.zig").analyze(testing.allocator, &module, owner, &flow, .{ .header = edge.to, .latch = edge.from });
+        var report = try @import("../backend/lane_regions.zig").analyze(testing.allocator, &module, owner, &flow, .{ .header = edge.to, .latch = edge.from }, .{});
         defer report.deinit();
         if (std.mem.eql(u8, name, "blocked") or std.mem.eql(u8, name, "observed")) {
             try testing.expect(report.outcome == .refused);
@@ -21298,7 +21356,7 @@ fn checkOrdinaryLaneRegions(check: ?LaneRegionFixtureCheck) !void {
         if (check == null and selected == 0) {
             const Probe = struct {
                 fn run(allocator: std.mem.Allocator, current: *const @import("../mir/mir.zig").Module, function_id: @import("../mir/mir.zig").FunctionId, facts: *const @import("../mir/control_flow.zig").Facts, loop: @import("../mir/mir.zig").LoopRequest) !void {
-                    var checked = try @import("../backend/lane_regions.zig").analyze(allocator, current, function_id, facts, loop);
+                    var checked = try @import("../backend/lane_regions.zig").analyze(allocator, current, function_id, facts, loop, .{});
                     defer checked.deinit();
                     try testing.expect(checked.outcome == .accepted);
                     try testing.expectEqual(@as(usize, 2), checked.outcome.accepted.accesses.len);
@@ -21725,7 +21783,7 @@ fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").K
     }
     var flow = try @import("../mir/control_flow.zig").analyze(gpa, fixture.module.functionOf(owner));
     defer flow.deinit(gpa);
-    var report = try @import("../backend/lane_regions.zig").analyze(gpa, &fixture.module, owner, &flow, fixture.request);
+    var report = try @import("../backend/lane_regions.zig").analyze(gpa, &fixture.module, owner, &flow, fixture.request, .{});
     defer report.deinit();
     switch (kind) {
         .frozen_counter, .reentered_preheader, .failing_check => {
@@ -21922,7 +21980,7 @@ fn checkUserIndexedLoop(proof_only: bool) !void {
             selected += 1;
             continue;
         }
-        var report = try @import("../backend/lane_regions.zig").analyze(testing.allocator, &module, owner, &flow, .{ .header = edge.to, .latch = edge.from });
+        var report = try @import("../backend/lane_regions.zig").analyze(testing.allocator, &module, owner, &flow, .{ .header = edge.to, .latch = edge.from }, .{});
         defer report.deinit();
         if (report.outcome == .refused) {
             std.debug.print("indexed region {s}: {s} at {d}\n", .{ name, @tagName(report.outcome.refused.reason), report.outcome.refused.instruction.index() });

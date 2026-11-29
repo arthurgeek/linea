@@ -170,6 +170,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             .neg, .int_to_float, .float_extend, .float_truncate => try work.append(gpa, f.unaryOf(id)),
             .check => try work.append(gpa, f.checkOf(id).value),
             .call => for (f.callOf(id).args) |argument| try work.append(gpa, argument),
+            .call_indirect => for (f.indirectCallOf(id).args) |argument| try work.append(gpa, argument),
             else => {
                 const pair = f.binaryOf(id);
                 try work.append(gpa, pair.lhs);
@@ -253,11 +254,11 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             switch (f.tagOf(id)) {
                 .check => values[id.index()] = values[f.checkOf(id).value.index()].?,
                 .load => values[id.index()] = values[region.loads[id.index()].?.index()].?,
-                .call => {
+                .call, .call_indirect => {
                     const functions = &selection.report.functions.?;
                     const root = roots[id.index()].?;
                     const callee = functions.recipes[root.index()];
-                    const arguments = f.callOf(id).args;
+                    const arguments = if (f.tagOf(id) == .call) f.callOf(id).args else f.indirectCallOf(id).args;
                     const supplied = try gpa.alloc(Value, arguments.len);
                     defer gpa.free(supplied);
                     for (arguments, supplied, callee.parameters) |argument, *value, role| value.* = try operations.promote(values[argument.index()].?, role);

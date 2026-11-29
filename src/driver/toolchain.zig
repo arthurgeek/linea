@@ -15,6 +15,7 @@ pub const Tool = enum {
     mlir_opt,
     mlir_translate,
     llvm_opt,
+    target_plan,
     spirv_val,
     cc,
 
@@ -33,6 +34,7 @@ pub const Tool = enum {
             .mlir_opt => "mlir-opt",
             .mlir_translate => "mlir-translate",
             .llvm_opt => "opt",
+            .target_plan => "linea-target-plan",
             .spirv_val => "spirv-val",
             .cc => "cc",
         };
@@ -403,7 +405,7 @@ const AutomaticVectorization = enum {
 };
 
 fn buildWithVectorization(gpa: std.mem.Allocator, io: std.Io, opts: Options, vectorization: AutomaticVectorization) !?Failure {
-    if (try lowerToLlvmWithVectorization(gpa, io, opts.mid, opts.opt, vectorization)) |f| return f;
+    if (try lowerToLlvm(gpa, io, opts.mid, opts.opt)) |f| return f;
 
     // Each C source becomes an object beside the IR, compiled by the same `cc`
     // at the same level, and instrumented when the runtime is.
@@ -733,10 +735,6 @@ test "GPU images are serialized and checked against Vulkan" {
 /// emitted module and translated LLVM IR remain text. The front half of a
 /// build and assembly dump share this routine.
 fn lowerToLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, opt: []const u8) !?Failure {
-    return lowerToLlvmWithVectorization(gpa, io, mid, opt, .production);
-}
-
-fn lowerToLlvmWithVectorization(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, opt: []const u8, vectorization: AutomaticVectorization) !?Failure {
     const preparation = readPreparation(io, mid.ir) catch |err| switch (err) {
         error.InvalidPreparationMetadata => return .{ .tool = .mlir_opt, .output = try gpa.dupe(u8, "unsupported emitted CPU pipeline metadata") },
         else => return err,
@@ -762,8 +760,7 @@ fn lowerToLlvmWithVectorization(gpa: std.mem.Allocator, io: std.Io, mid: Interme
     if (try runTool(gpa, io, .mlir_translate, &.{
         Tool.mlir_translate.command(), "--mlir-to-llvmir", "-o", mid.assembly, mid.lowered,
     })) |failure| return failure;
-    if (vectorization == .disabled) return null;
-    return vectorizeRequested(gpa, io, mid, preparation, opt);
+    return null;
 }
 
 /// MLIR's list-valued pass option splits commas even inside quotes. Feed the
@@ -841,6 +838,25 @@ pub fn describeTarget(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, cc
     return .{ .target = target };
 }
 
+pub fn planVectors(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, request: @import("target_plan.zig").Request) !union(enum) { reply: @import("target_plan.zig").Reply, failure: Failure } {
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try @import("target_plan.zig").writeRequest(gpa, &text.writer, request);
+    const input = try ToolInput.init(io, prefix, text.written());
+    defer input.deinit(io);
+    switch (try captureToolInput(gpa, io, .target_plan, &.{Tool.target_plan.command()}, input.file)) {
+        .failure => |failure| return .{ .failure = failure },
+        .output => |output| {
+            defer gpa.free(output);
+            const reply = @import("target_plan.zig").parseResponse(gpa, request, 0, output) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .failure = .{ .tool = .target_plan, .output = try gpa.dupe(u8, "invalid target planner response") } },
+            };
+            return .{ .reply = reply };
+        },
+    }
+}
+
 test "CC target probing preserves unrelated files beside the output" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -868,54 +884,6 @@ test "CC target probing preserves unrelated files beside the output" {
     const retained = try tmp.dir.readFileAlloc(io, "program.ll.target.c", gpa, .unlimited);
     defer gpa.free(retained);
     try testing.expectEqualStrings("unrelated source file\n", retained);
-}
-
-/// An explicit backend stage, independent of the later user-selected -O level.
-/// Only loops carrying the emitter's LLVM request participate; both width and
-/// interleave count are left to LLVM's target cost model. No host detector or
-/// target-sized vector type is introduced by Linea.
-fn vectorizeRequested(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, preparation: Preparation, opt: []const u8) !?Failure {
-    if (!try hasRequestedVectorization(io, mid.assembly) and
-        !(preparation == .source_loops and @import("../backend/loops.zig").optimizeOrdinaryCalls(opt))) return null;
-    const target = switch (try describeTarget(gpa, io, mid.assembly, Tool.cc.command())) {
-        .failure => |failure| return failure,
-        .target => |target| target,
-    };
-    defer target.deinit(gpa);
-    const output = try std.fmt.allocPrint(gpa, "{s}.vectorized", .{mid.assembly});
-    defer gpa.free(output);
-    defer std.Io.Dir.cwd().deleteFile(io, output) catch {};
-    var args: std.ArrayList([]const u8) = .empty;
-    defer args.deinit(gpa);
-    // Reserve before creating owned strings, so their handoff cannot fail.
-    try args.ensureTotalCapacity(gpa, 10);
-    args.appendAssumeCapacity(Tool.llvm_opt.command());
-    defer for (args.items[1..]) |arg| gpa.free(arg);
-    // LLVM 21's textual `instcombine` parser enables an optimizer-test
-    // convergence assertion. Normal production InstCombineOptions instead run
-    // one bounded iteration without requiring a global fixpoint. Keep that
-    // policy; ordinary LLVM IR verification remains enabled.
-    // Keep debug/size compilation from forcing unrelated ordinary callees.
-    // Requested call-site attributes still participate through AlwaysInliner.
-    const source_prefix = "-passes=function(sroa,mem2reg,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),ipsccp<func-spec>,";
-    const source_suffix = "function(sroa,mem2reg,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,jump-threading,correlated-propagation,sroa,mem2reg,instcombine<no-verify-fixpoint>,simplifycfg,loop-simplify,lcssa,loop(loop-rotate),indvars,instcombine<no-verify-fixpoint>,simplifycfg,loop-vectorize<vectorize-forced-only;no-interleave-forced-only>,instcombine<no-verify-fixpoint>,simplifycfg,loop(loop-deletion),instcombine<no-verify-fixpoint>,simplifycfg)";
-    const passes = switch (preparation) {
-        .recipe_only => "-passes=mem2reg,loop-simplify,lcssa,loop-vectorize<vectorize-forced-only;no-interleave-forced-only>,instcombine<no-verify-fixpoint>,simplifycfg,loop(loop-deletion),instcombine<no-verify-fixpoint>,simplifycfg",
-        .source_loops => if (@import("../backend/loops.zig").optimizeOrdinaryCalls(opt))
-            source_prefix ++ "cgscc(inline)," ++ source_suffix
-        else
-            source_prefix ++ "always-inline," ++ source_suffix,
-    };
-    for ([_][]const u8{ "-S", passes }) |arg|
-        args.appendAssumeCapacity(try gpa.dupe(u8, arg));
-    args.appendAssumeCapacity(try std.fmt.allocPrint(gpa, "-mtriple={s}", .{target.triple}));
-    args.appendAssumeCapacity(try std.fmt.allocPrint(gpa, "-data-layout={s}", .{target.layout}));
-    if (target.cpu) |cpu| args.appendAssumeCapacity(try std.fmt.allocPrint(gpa, "-mcpu={s}", .{cpu}));
-    if (target.features) |features| args.appendAssumeCapacity(try std.fmt.allocPrint(gpa, "-mattr={s}", .{features}));
-    for ([_][]const u8{ mid.assembly, "-o", output }) |arg| args.appendAssumeCapacity(try gpa.dupe(u8, arg));
-    if (try runTool(gpa, io, .llvm_opt, args.items)) |failure| return failure;
-    try std.Io.Dir.cwd().rename(output, std.Io.Dir.cwd(), mid.assembly, io);
-    return null;
 }
 
 /// Emission serializes its canonical client fact in the module header. Read it
@@ -951,20 +919,6 @@ fn readPreparation(io: std.Io, path: []const u8) !Preparation {
         }) orelse return .recipe_only;
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (std.mem.startsWith(u8, trimmed, "module ")) return Preparation.fromHeader(trimmed);
-    }
-}
-
-fn hasRequestedVectorization(io: std.Io, path: []const u8) !bool {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var input_buffer: [4096]u8 = undefined;
-    var file_reader = file.reader(io, &input_buffer);
-    var chunk: [8192]u8 = undefined;
-    var scanner: RequestMarker = .{};
-    while (true) {
-        const count = try file_reader.interface.readSliceShort(&chunk);
-        if (count == 0) return false;
-        if (scanner.feed(chunk[0..count])) return true;
     }
 }
 
@@ -1421,7 +1375,7 @@ test "simd mask exact guard tails preserve Bool bytes and selected NaN bits" {
     }
 }
 
-test "width-free requested loops vectorize before O0 while ordinary loops stay scalar" {
+test "loop metadata alone cannot construct vectors before O0" {
     if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return error.UnsupportedNativeQualificationTarget;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1466,55 +1420,7 @@ test "width-free requested loops vectorize before O0 while ordinary loops stay s
     try testing.expect(ordinary < requested);
     try testing.expect(std.mem.indexOf(u8, llvm[ordinary..requested], "fadd <") == null);
     const end = std.mem.indexOf(u8, llvm[requested..], "\n}") orelse return error.UnboundedRequestedBody;
-    try testing.expect(std.mem.indexOf(u8, llvm[requested..][0 .. end + 2], "fadd <") != null);
-}
-
-const RequestMarker = struct {
-    line_start: bool = true,
-    metadata: bool = false,
-    matched: usize = 0,
-    found: bool = false,
-    const marker = " = !{!\"llvm.loop.vectorize.enable\", i1 true}";
-
-    fn feed(self: *@This(), chunk: []const u8) bool {
-        if (self.found) return true;
-        var at: usize = 0;
-        while (at < chunk.len) {
-            if (self.line_start) {
-                self.metadata = chunk[at] == '!';
-                self.line_start = false;
-            }
-            const end = std.mem.indexOfScalarPos(u8, chunk, at, '\n') orelse chunk.len;
-            if (self.metadata) for (chunk[at..end]) |byte| {
-                if (byte == marker[self.matched]) {
-                    self.matched += 1;
-                    if (self.matched == marker.len) {
-                        self.found = true;
-                        return true;
-                    }
-                } else self.matched = if (byte == marker[0]) 1 else 0;
-            };
-            if (end == chunk.len) break;
-            self.line_start = true;
-            self.metadata = false;
-            self.matched = 0;
-            at = end + 1;
-        }
-        return false;
-    }
-};
-
-test "width-free request scanner retains metadata identity across every chunk boundary" {
-    const text = "; comment\n!7 = !{!\"llvm.loop.vectorize.enable\", i1 true}\n";
-    for (0..text.len + 1) |split| {
-        var scanner: RequestMarker = .{};
-        const a = scanner.feed(text[0..split]);
-        const b = scanner.feed(text[split..]);
-        try testing.expect(a or b);
-    }
-    var nonmetadata: RequestMarker = .{};
-    try testing.expect(!nonmetadata.feed("; !7 = !{!\"llvm.loop.vectorize.enable\", i1 true}\n"));
-    try testing.expect(!nonmetadata.feed("!7 = !{!\"llvm.loop.vectorize.enable\", i1 false}\n"));
+    try testing.expect(std.mem.indexOf(u8, llvm[requested..][0 .. end + 2], "fadd <") == null);
 }
 
 test "source loop preparation follows serialized artifact provenance" {
@@ -1875,7 +1781,7 @@ test "slow: simd standalone arithmetic preserves guard tails snapshots and publi
         }
     }
 }
-test "explicit vector qualification disables earlier requested loop preparation" {
+test "explicit vector qualification excludes both automatic vectorizers" {
     if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return error.UnsupportedNativeQualificationTarget;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1922,9 +1828,9 @@ test "explicit vector qualification disables earlier requested loop preparation"
             return error.NoVectorizerControlBuildFailed;
         }
         const llvm = try std.Io.Dir.cwd().readFileAlloc(io, mid.assembly, gpa, .unlimited);
-        // A live force marker makes this a test of the earlier preparation
-        // boundary, not an accidental success because no loop requested it.
-        try testing.expect(try hasRequestedVectorization(io, mid.assembly));
+        // The marked scalar control confirms that vector construction does
+        // not come from consuming loop metadata during dialect conversion.
+        try testing.expect(std.mem.indexOf(u8, llvm, "llvm.loop.vectorize.enable") != null);
         const packet_at = std.mem.indexOf(u8, llvm, "@explicit_packet(") orelse return error.MissingExplicitPacket;
         const packet_end = std.mem.indexOf(u8, llvm[packet_at..], "\n}") orelse return error.UnboundedExplicitPacket;
         try testing.expect(std.mem.indexOf(u8, llvm[packet_at..][0..packet_end], "fadd <4 x float>") != null);
@@ -1942,5 +1848,5 @@ test "explicit vector qualification disables earlier requested loop preparation"
     const llvm = try std.Io.Dir.cwd().readFileAlloc(io, mid.assembly, gpa, .unlimited);
     const at = std.mem.indexOf(u8, llvm, "@marked_scalar(") orelse return error.MissingScalarControl;
     const end = std.mem.indexOf(u8, llvm[at..], "\n}") orelse return error.UnboundedScalarControl;
-    try testing.expect(std.mem.indexOf(u8, llvm[at..][0..end], "fadd <") != null);
+    try testing.expect(std.mem.indexOf(u8, llvm[at..][0..end], "fadd <") == null);
 }

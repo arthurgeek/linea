@@ -417,6 +417,7 @@ pub const Code = enum {
     /// the clause does not admit -- one rule, because each is a way of
     /// writing a value the contract excludes.
     t_refine,
+    t_simd_execution,
 
     /// How the rule is spelled in a diagnostic and in the semantics.
     pub fn ruleName(self: Code) []const u8 {
@@ -577,6 +578,7 @@ pub const Code = enum {
             .t_projection => "T-Projection",
             .t_range_place => "T-RangePlace",
             .t_refine => "T-Refine",
+            .t_simd_execution => "T-SimdExecution",
         };
     }
 

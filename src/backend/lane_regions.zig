@@ -175,7 +175,7 @@ fn refused(report: *Report, reason: Reason, instruction: mir.InstId) Report {
 /// output. Natural-loop predecessor closure is O(blocks+edges); instruction
 /// indexing/validation is O(instructions). Dependence checks are O(accesses²),
 /// and lane-function analysis owns its separate selected-call graph work.
-pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId, cfg: *const flow.Facts, request: mir.LoopRequest) Allocator.Error!Report {
+pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId, cfg: *const flow.Facts, request: mir.LoopRequest, known: lanes.KnownCalls) Allocator.Error!Report {
     var report: Report = .{ .function = owner, .arena = std.heap.ArenaAllocator.init(gpa), .outcome = .{ .refused = .{ .reason = .unsupported_induction, .instruction = .none } } };
     errdefer report.deinit();
     const retained = report.arena.allocator();
@@ -330,6 +330,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 .constant => roles[id.index()] = .uniform,
                 .load => {
                     const local = f.localOf(id);
+                    if (module.types.get(f.locals[local.index()]) == .callable and !exposed[local.index()]) {
+                        roles[id.index()] = .uniform;
+                        continue;
+                    }
                     if (local.index() < f.param_count and f.slotRoleOf(local) == .managed_address and module.types.get(f.locals[local.index()]) == .array) {
                         roles[id.index()] = .uniform;
                         continue;
@@ -383,11 +387,18 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     try accesses.append(retained, .{ .instruction = id, .address = address, .storage = storage, .origin = origin, .offset = expression.offset, .stride = expression.stride, .bytes = bytes, .extent = extent, .writes = writes });
                     if (!writes) roles[id.index()] = .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
                 },
-                .call => {
-                    const call = f.callOf(id);
-                    const parameters = try temporary.alloc(lanes.Role, call.args.len);
-                    for (call.args, parameters) |argument, *role| role.* = roles[argument.index()] orelse return refused(&report, .unsupported_operation, argument);
-                    try requests.append(temporary, .{ .function = call.func, .parameters = parameters });
+                .call, .call_indirect => {
+                    const target = if (f.tagOf(id) == .call) f.callOf(id).func else blk: {
+                        const query = known.resolve orelse return refused(&report, .unsupported_operation, id);
+                        const callee = query(known.context, owner, id) orelse return refused(&report, .unsupported_operation, id);
+                        if (callee == .none or callee.index() >= module.functions.len) return refused(&report, .unsupported_operation, id);
+                        if (f.typeOf(f.indirectCallOf(id).callee) != module.functionOf(callee).signature) return refused(&report, .unsupported_operation, id);
+                        break :blk callee;
+                    };
+                    const arguments = if (f.tagOf(id) == .call) f.callOf(id).args else f.indirectCallOf(id).args;
+                    const parameters = try temporary.alloc(lanes.Role, arguments.len);
+                    for (arguments, parameters) |argument, *role| role.* = roles[argument.index()] orelse return refused(&report, .unsupported_operation, argument);
+                    try requests.append(temporary, .{ .function = target, .parameters = parameters });
                     try calls.append(retained, id);
                     // Conservatively varying remains correct for a uniform
                     // callback result. The callback's actual proof follows.
@@ -428,7 +439,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         if (dependency != .independent) return refused(&report, .dependency, b.instruction);
     };
     if (requests.items.len != 0) {
-        report.functions = try lanes.analyzeMany(gpa, module, requests.items, .{});
+        report.functions = try lanes.analyzeMany(gpa, module, requests.items, known);
         if (report.functions.?.outcome == .refused) return refused(&report, .numerical, calls.items[report.functions.?.failed_request.?.index()]);
     }
     report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .header = header, .latch = latch, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .initialize = initialize, .step = step, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };

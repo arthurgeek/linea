@@ -1716,21 +1716,9 @@ fn emitFunctionBody(
     defer if (structured) |*plan| plan.deinit(gpa);
     const runtime_callbacks = try runtimeCallbacks(gpa, module, mir);
     defer gpa.free(runtime_callbacks);
-    // Exact source-recorded latch identities only. Verification already checks
-    // the edge and dominance; this is an optimization request, not a promise
-    // about independence, bounds, aliasing, or the chosen target width.
-    var requested_latches: std.AutoHashMapUnmanaged(InstId, void) = .empty;
-    defer requested_latches.deinit(gpa);
-    for (mir.loop_requests) |request| {
-        if (options.region_index) |index| if (index.handles(id, request.header)) continue;
-        try requested_latches.put(gpa, mir.terminatorOf(request.latch), {});
-    }
-    var requested_headers: std.AutoHashMapUnmanaged(mir_mod.BlockId, void) = .empty;
-    defer requested_headers.deinit(gpa);
-    for (mir.loop_requests) |request| try requested_headers.put(gpa, request.header, {});
     var requested_calls: std.AutoHashMapUnmanaged(InstId, @import("loops.zig").CallInlining) = .empty;
     defer requested_calls.deinit(gpa);
-    for (mir.loop_calls) |member| try requested_calls.put(gpa, member.call, if (requested_headers.contains(member.header)) .requested else .optimized);
+    for (mir.loop_calls) |member| try requested_calls.put(gpa, member.call, .optimized);
     var e: FunctionEmitter = .{
         .w = w,
         .mir = mir,
@@ -1742,7 +1730,6 @@ fn emitFunctionBody(
         .indirect = indirect,
         .link_symbols = link_symbols,
         .runtime_callbacks = runtime_callbacks,
-        .requested_latches = requested_latches,
         .requested_calls = requested_calls,
         .options = options,
         .dynamic_plan = if (options.region_index != null and options.region_index.?.first.contains(id)) null else if (options.bulk_plans) |plans| plans.getDynamic(id) else null,
@@ -2161,7 +2148,6 @@ const FunctionEmitter = struct {
     /// receives, from `runtimeCallbacks`.
     runtime_callbacks: []const bool = &.{},
     /// Borrowed function-local index, allocated only for retained source hints.
-    requested_latches: std.AutoHashMapUnmanaged(InstId, void) = .empty,
     /// Exact producer-selected unary value calls; never a callee attribute.
     requested_calls: std.AutoHashMapUnmanaged(InstId, @import("loops.zig").CallInlining) = .empty,
     options: Options = .{},
@@ -2530,7 +2516,6 @@ const FunctionEmitter = struct {
 
             .jump => {
                 try self.w.print("    cf.br ^b{d}", .{mir.targetOf(id).index()});
-                if (self.requested_latches.contains(id)) try @import("loops.zig").writeVectorizationRequest(self.w);
                 try self.here(span);
             },
 

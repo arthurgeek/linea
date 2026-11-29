@@ -2751,6 +2751,13 @@ and length have the same logical identity, storage layout and scalar alignment.
 Construction uses ordinary array literals, copies and generic functions. There
 is no separate vector wrapper, constructor, conversion or compatibility API.
 
+**[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
+operations independently of automatic vectorization. If its operations cannot
+be lowered while preserving their scalar semantics, compilation diagnoses the
+blocking operation. Ordinary scalar bookkeeping, genuinely
+sequential computation, remainder handling and target legalization remain
+permitted; failure to lower is not evidence of a sequential dependency.
+
 The qualifier does not change typing, inference, constant folding, indexing,
 swizzles, ownership, trait selection or settlement. The existing array rules
 above determine which operations are valid, including empty arrays, nonnumeric
@@ -2773,10 +2780,11 @@ operations round separately, canonicalize computed NaNs and preserve subnormal
 values. Negation and copying preserve the scalar bit rules. No reassociation or
 contraction is permitted.
 
-CPU lowering retains the exact logical extent in scalar semantic loops and
-requests vectorization without choosing a hardware width or interleave count.
-The target toolchain chooses legal packed instructions and scalar tails. It
-never rounds a three-element object's access up to four elements. Checked
+CPU lowering proves requested execution over the exact logical extent, then
+selects vector widths from the compilation target separately from source
+qualification. Admitted computations become vector operations before automatic
+vectorization; the target backend legalizes those operations and exact tails.
+It never rounds a three-element object's access up to four elements. Checked
 integer intermediates use twice the scalar width; the target may legalize these
 operations into multiple instructions. Physical vector register alignment does
 not change the array's public storage alignment.

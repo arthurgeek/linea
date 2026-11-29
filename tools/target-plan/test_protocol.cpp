@@ -178,6 +178,20 @@ int main(int argc, char **argv) {
       }
     }
   }
+  ++cases;
+  for (const auto *target : {&arm, &x86}) {
+    for (unsigned bits : {32, 64}) {
+      auto strict = request(*target);
+      Array operations;
+      unsigned next = 1;
+      for (StringRef name : {"load", "neg", "ne", "le", "gt", "ge", "uno", "select", "store"})
+        operations.push_back(op(next++, name, {}, "float", bits));
+      (*strict.getArray("regions"))[0].getAsObject()->operator[]("ops") = std::move(operations);
+      auto answer = invoke(strict);
+      auto *rows = answer.getAsObject() ? answer.getAsObject()->getArray("regions") : nullptr;
+      check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "strict floating primitives have target cost plans");
+    }
+  }
   outs() << "Native protocol cases=" << cases << " failures=" << failed << '\n';
   return failed ? 1 : 0;
 }
