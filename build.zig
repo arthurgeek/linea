@@ -2553,6 +2553,9 @@ pub fn build(b: *std.Build) void {
     };
     const exe = heavy.compiler();
     b.installArtifact(exe);
+    const target_planner = b.graph.environ_map.get("LINEA_TARGET_PLAN") orelse
+        @panic("LINEA_TARGET_PLAN is not set: build inside `nix develop`");
+    b.getInstallStep().dependOn(&b.addInstallFile(.{ .cwd_relative = target_planner }, "bin/linea-target-plan").step);
     const gpu_tests = b.step("test-gpu", "Verify production GPU shaders, runtime and Linea tensor programs");
     if (gpu_checks) |checks| {
         gpu_tests.dependOn(@import("build/gpu_language.zig").add(b, exe.getEmittedBin(), checked_runtime_archive));

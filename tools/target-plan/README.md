@@ -1,11 +1,11 @@
-# Target cost-query helper proposal
+# Target cost-query helper
 
-This standalone LLVM21.1.8 component is an implementation proposal for the
-agreed general SIMD execution-domain design, whose planning specification is
-not yet shipped as a public tool contract.
-It is not yet integrated into Linea's build, distribution, driver or emission.
-It neither proves semantic legality nor constructs vector code. Current scalar
-loop annotations do not satisfy the explicit-vector execution contract.
+This LLVM21.1.8 component provides target cost queries for admitted numerical
+regions. It neither proves semantic legality nor constructs vector code.
+The Nix development shell builds it against the matching LLVM library, and
+`zig build` installs `linea-target-plan` beside `linea`. Its private protocol
+binds the queried target, iteration extent and operation descriptions to the
+returned cost candidates.
 
 ## Build and focused checks
 
@@ -119,4 +119,4 @@ Distribution must install the helper and matching LLVM runtime closure. Add its
 resolved executable and LLVM/build/protocol/policy identities to tool/cache
 stamps, alongside the complete production target tuple and relevant verified
 body/proof digest. Checked-library semantic caching remains target-independent.
-No production dependency or accepted ADR is changed by this standalone component.
+Cost estimates remain separate from semantic admission and vector construction.
