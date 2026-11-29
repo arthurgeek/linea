@@ -294,11 +294,15 @@ const debug_commands = [_]cli.Command{
     .{ .tag = .dump_ast, .debug = true, .name = "dump-ast", .operand = "<file>", .help = "print the syntax tree" },
 };
 
+const inspection_entry_options = [_]cli.Option{
+    .{ .name = "--tests", .arity = .flag, .help = "inspect the test executable, even when main is declared" },
+    .{ .name = "--benchmarks", .arity = .flag, .help = "inspect the benchmark executable, even when main is declared" },
+};
 const source_inspection_options = [_]cli.Option{
     .{ .name = "--scope", .arity = .value, .metavar = "user|all", .help = "source definitions to show (default: user)" },
     .{ .name = "--function", .arity = .value, .metavar = "<qualified-source-function>", .help = "show this declaration's concrete instances" },
     .{ .name = "--detail", .arity = .value, .metavar = "compact|full", .help = "presentation detail (default: compact)" },
-};
+} ++ inspection_entry_options;
 const native_inspection_options = source_inspection_options ++ [_]cli.Option{optLevelOption(toolchain.build_level)};
 const inspection_commands = [_]cli.Command{
     .{ .tag = .dump_expanded, .inspection = true, .name = "dump-expanded", .operand = "<path>", .help = "print generated derive files" },
@@ -311,14 +315,11 @@ const inspection_commands = [_]cli.Command{
         .name = "dump-mlir",
         .operand = "<path>",
         .help = "inspect source-focused MLIR (not a standalone executable)",
-        .options = &.{
-            .{ .name = "--scope", .arity = .value, .metavar = "user|all", .help = "definitions to show (default: user; all primary project modules)" },
+        .options = &(source_inspection_options ++ [_]cli.Option{
             .{ .name = "--target", .arity = .value, .metavar = "host|gpu", .help = "backend to inspect (default: host)" },
             .{ .name = "--stage", .arity = .value, .metavar = "lowered|spirv", .help = "stop at this stage (default: lowered; spirv requires gpu)" },
-            .{ .name = "--function", .arity = .value, .metavar = "<qualified-source-function>", .help = "show this source function's concrete instances" },
-            .{ .name = "--detail", .arity = .value, .metavar = "compact|full", .help = "presentation detail (default: compact)" },
             .{ .name = "--locations", .arity = .flag, .help = "include inline source locations (default: off)" },
-        },
+        }),
     },
     .{
         .tag = .dump_llvm,
@@ -406,9 +407,7 @@ pub const spec: cli.Spec = .{
             .name = "emit-mlir",
             .operand = "<path>",
             .help = "write MLIR to standard output",
-            .options = &.{
-                .{ .name = "--tests", .arity = .flag, .help = "build what the tests reach, with the entry point that runs one" },
-            },
+            .options = &inspection_entry_options,
         },
         .{
             .tag = .build,
@@ -955,9 +954,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     var filter: []const u8 = "";
     var deny_skips = false;
     var storage: toolchain.Storage = if (cmd.tag == .@"test") .checked else .unchecked;
-    // `emit-mlir` explicitly chooses a test executable. Readable inspection
-    // selects the existing case purpose after loading a root with no main.
+    // Inspection uses the authored entry or a case-only root's production
+    // harness, unless an explicit case flag selects its execution purpose.
     var purpose: Purpose = if (cmd.tag == .@"test") .tests else if (cmd.tag == .bench) .benchmarks else .program;
+    var explicit_purpose: ?Purpose = null;
     var path: ?[]const u8 = null;
     var inspect: inspection.Request = .{};
 
@@ -1013,8 +1013,14 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                 filter = o.value;
             } else if (std.mem.eql(u8, o.name, "--check-storage")) {
                 storage = .checked;
-            } else if (std.mem.eql(u8, o.name, "--tests")) {
-                purpose = .tests;
+            } else if (std.mem.eql(u8, o.name, "--tests") or std.mem.eql(u8, o.name, "--benchmarks")) {
+                const requested: Purpose = if (std.mem.eql(u8, o.name, "--tests")) .tests else .benchmarks;
+                if (explicit_purpose != null and explicit_purpose.? != requested) {
+                    try stderr_w.writeAll("error: choose either --tests or --benchmarks\n");
+                    return exit_usage;
+                }
+                explicit_purpose = requested;
+                purpose = requested;
             } else if (std.mem.eql(u8, o.name, "--color")) {
                 color = parseColor(o.value) orelse {
                     try stderr_w.writeAll("error: invalid --color value\n");
@@ -1223,7 +1229,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
         }
         return if (named_std) exit_usage else exit_io;
     };
-    if (inspection_roots) purpose = inspection.defaultPurpose(&program);
+    if (inspection_roots) purpose = explicit_purpose orelse inspection.defaultPurpose(&program);
     const ast = program.ast;
 
     // A library has nothing to run: it declares no entry point, and [M-Entry]

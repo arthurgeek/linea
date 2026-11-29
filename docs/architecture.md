@@ -3023,6 +3023,13 @@ and conformance diagnostics. Supporting type/static declarations remain; only
 already materialized function bodies are selected. Case-only roots use the
 existing production benchmark/test purpose in these views too.
 
+`--benchmarks` and `--tests` explicitly select the production benchmark or test
+entry for MIR, monomorphized, MLIR and native inspection, including roots that
+also declare `main`. They are mutually exclusive. Without either, an authored
+entry takes precedence; case-only roots retain automatic purpose selection.
+Entry selection chooses which executable to compile. Scope, function and detail
+options then project that executable without changing its optimization inputs.
+
 ### Native inspection
 
 `dump-asm` and `dump-llvm` compile the complete production module before source
