@@ -1,0 +1,445 @@
+//! Explicit vector SSA for admitted scalar lane functions. This consumes lane
+//! recipes, not source names, collection identities or LLVM vectorizer hints.
+//! Memory-region legality and target shape selection belong to its callers.
+const std = @import("std");
+const mir = @import("../mir/mir.zig");
+const lanes = @import("lane_functions.zig");
+const floating = @import("floating.zig");
+const TypeId = @import("../sema/types.zig").TypeId;
+
+pub const Error = std.mem.Allocator.Error || std.Io.Writer.Error || error{
+    InvalidShape,
+    RefusedRecipe,
+    UnsupportedRecipe,
+};
+
+pub const CapabilityRefusal = struct {
+    recipe: lanes.RecipeId,
+    source: lanes.Refusal,
+};
+
+/// Multiple requested regions can own different role graphs in one module.
+/// This identifies the source region, not an alternative admission rule.
+pub const Namespace = struct { function: mir.FunctionId, header: mir.BlockId };
+
+pub fn emitScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32, namespace: Namespace) Error!void {
+    return emitIn(gpa, w, module, report, width, namespace);
+}
+
+/// Internal clone identity is the admitted role context and selected shape.
+/// Source display names and ordinary linkage never participate in admission.
+pub fn writeSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32) std.Io.Writer.Error!void {
+    try writeScopedSymbol(w, recipe, width, null);
+}
+
+pub fn writeScopedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, namespace: ?Namespace) std.Io.Writer.Error!void {
+    try w.writeAll("@linea.lanes.");
+    if (namespace) |scope| try w.print("f{d}.b{d}.", .{ scope.function.index(), scope.header.index() });
+    try w.print("r{d}.w{d}", .{ recipe.index(), width });
+}
+
+/// Writes private lane variants only; it does not change the ordinary array
+/// ABI or replace a surrounding loop without an independent region proof.
+/// `width` is supplied by target planning, never chosen by this emitter.
+pub fn emit(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32) Error!void {
+    return emitIn(gpa, w, module, report, width, null);
+}
+
+fn emitIn(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32, namespace: ?Namespace) Error!void {
+    if (width < 2 or !std.math.isPowerOfTwo(width)) return error.InvalidShape;
+    if (report.outcome != .accepted) return error.RefusedRecipe;
+    if (unsupported(module, report) != null) return error.UnsupportedRecipe;
+    for (report.recipes, 0..) |*recipe, ordinal| {
+        var function = try Function.init(gpa, w, module, report, recipe, width, namespace);
+        defer function.deinit();
+        try function.run(.at(ordinal));
+    }
+}
+
+/// Located capability refusal, distinct from the lane analysis and from cost.
+/// No unsupported operation can leave a partially emitted graph of clones.
+pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?CapabilityRefusal {
+    for (report.recipes, 0..) |recipe, ordinal| {
+        const f = module.functionOf(recipe.function);
+        for (f.locals[0..f.param_count]) |ty| if (!numeric(ty)) return .{ .recipe = .at(ordinal), .source = .{ .reason = .unsupported_abi, .function = recipe.function, .instruction = .none } };
+        for (report.plans[recipe.plan.index()].blocks) |block| for (f.instsOf(block)) |id| {
+            const supported = switch (f.tagOf(id)) {
+                .load => numeric(f.typeOf(id)),
+                .constant => numeric(f.typeOf(id)) or f.typeOf(id) == .unit,
+                .store, .call, .call_indirect => true,
+                .add, .sub, .mul, .div, .neg => f.typeOf(id).isFloat(),
+                .int_to_float, .float_extend, .float_truncate => true,
+                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => numeric(f.typeOf(f.binaryOf(id).lhs)),
+                else => false,
+            };
+            if (!supported) return .{ .recipe = .at(ordinal), .source = .{ .reason = .unsupported_operation, .function = recipe.function, .instruction = id } };
+        };
+    }
+    return null;
+}
+
+fn numeric(ty: TypeId) bool {
+    return ty.isFloat() or ty == .bool_ or ty.integerInfo() != null;
+}
+
+/// Names alias already computed snapshots; a MIR local never implies a stack
+/// slot here. Only the normalizing producer decides which definition a load sees.
+pub const Value = struct {
+    bytes: [40]u8 = undefined,
+    len: u8,
+    ty: TypeId,
+    role: lanes.Role,
+
+    pub fn named(comptime format: []const u8, args: anytype, ty: TypeId, role: lanes.Role) Value {
+        var result: Value = .{ .len = 0, .ty = ty, .role = role };
+        const rendered = std.fmt.bufPrint(&result.bytes, format, args) catch @panic("bounded lane SSA name exceeded its buffer");
+        result.len = @intCast(rendered.len);
+        return result;
+    }
+    pub fn text(self: *const Value) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// Shared primitive vector/scalar text for lifted functions and loop bodies.
+/// Semantic admission, SSA operands and target shape are supplied by consumers.
+pub const Operations = struct {
+    w: *std.Io.Writer,
+    width: u32,
+    temporary: *u64,
+    prefix: ?mir.BlockId = null,
+
+    pub fn fresh(self: *Operations, ty: TypeId, role: lanes.Role) Value {
+        const result = if (self.prefix) |header|
+            Value.named("%l{d}_t{d}", .{ header.index(), self.temporary.* }, ty, role)
+        else
+            Value.named("%t{d}", .{self.temporary.*}, ty, role);
+        self.temporary.* += 1;
+        return result;
+    }
+    pub fn shape(self: *const Operations, role: lanes.Role) floating.Shape {
+        return if (role == .varying) .{ .vector = self.width } else .scalar;
+    }
+
+    pub fn valueType(self: *const Operations, buffer: *[40]u8, value: Value) []const u8 {
+        return typeName(buffer, value, self.width);
+    }
+    pub fn typeName(buffer: *[40]u8, value: Value, width: u32) []const u8 {
+        const element = if (value.ty == .bool_) "i1" else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else "i64";
+        return floating.shapedType(buffer, element, if (value.role == .varying) .{ .vector = width } else .scalar);
+    }
+    pub fn promote(self: *Operations, value: Value, role: lanes.Role) Error!Value {
+        if (value.role == role) return value;
+        std.debug.assert(value.role == .uniform and role == .varying);
+        const result = self.fresh(value.ty, role);
+        var from: [40]u8 = undefined;
+        var to: [40]u8 = undefined;
+        try self.w.print("    {s} = vector.broadcast {s} : {s} to {s}\n", .{ result.text(), value.text(), self.valueType(&from, value), self.valueType(&to, result) });
+        return result;
+    }
+
+    pub fn canonical(self: *Operations, result: Value, raw: Value) Error!void {
+        const unordered = self.fresh(.bool_, result.role);
+        const quiet = self.fresh(result.ty, result.role);
+        try floating.writeCanonicalNan(self.w, .{ .raw = raw.text()[1..], .result = result.text()[1..], .unordered = unordered.text()[1..], .quiet = quiet.text()[1..] }, result.ty.floatBits().?, .{ .shape = self.shape(result.role), .select_types = .predicate_and_value }, {}, newline);
+    }
+    pub fn write(self: *Operations, f: *const mir.Mir, id: mir.InstId, result: Value, operands: [2]?Value) Error!void {
+        const tag = f.tagOf(id);
+        const role = result.role;
+        var buffer: [40]u8 = undefined;
+        const ty = self.valueType(&buffer, result);
+        switch (f.tagOf(id)) {
+            .constant => {
+                if (result.ty == .bool_) {
+                    try self.w.print("    {s} = arith.constant {s} : i1\n", .{ result.text(), if (f.constantOf(id) == 0) "false" else "true" });
+                } else if (result.ty.isFloat()) {
+                    try self.w.print("    {s} = arith.constant 0x{X} : {s}\n", .{ result.text(), floating.constantBits(f.floatConstantOf(id), result.ty.floatBits().?), ty });
+                } else {
+                    // Scalar MIR holds checked integers in widened words;
+                    // preserve that reading until a conversion boundary.
+                    const word: i64 = @truncate(f.constantOf(id));
+                    try self.w.print("    {s} = arith.constant {d} : {s}\n", .{ result.text(), word, ty });
+                }
+            },
+            .int_to_float => {
+                const value = operands[0].?;
+                const integer = value.ty.integerInfo().?;
+                var from_buffer: [40]u8 = undefined;
+                const from = self.valueType(&from_buffer, value);
+                var narrowed: [40]u8 = undefined;
+                var element_buffer: [8]u8 = undefined;
+                var element_writer = std.Io.Writer.fixed(&element_buffer);
+                try element_writer.print("i{d}", .{integer.bits});
+                const storage_type = floating.shapedType(&narrowed, element_writer.buffered(), self.shape(value.role));
+                const operand = if (integer.bits < 64) make: {
+                    const temporary = self.fresh(value.ty, value.role);
+                    try self.w.print("    {s} = arith.trunci {s} : {s} to {s}\n", .{ temporary.text(), value.text(), from, storage_type });
+                    break :make temporary;
+                } else value;
+                try self.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ result.text(), if (integer.signed) "sitofp" else "uitofp", operand.text(), storage_type, ty });
+            },
+            .float_extend, .float_truncate => {
+                const value = operands[0].?;
+                const raw = self.fresh(result.ty, role);
+                var from_buffer: [40]u8 = undefined;
+                try self.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ raw.text(), if (tag == .float_extend) "extf" else "truncf", value.text(), self.valueType(&from_buffer, value), ty });
+                try self.canonical(result, raw);
+            },
+            .add, .sub, .mul, .div => {
+                const a = try self.promote(operands[0].?, role);
+                const b = try self.promote(operands[1].?, role);
+                const raw = self.fresh(result.ty, role);
+                const operation = switch (tag) {
+                    .add => "addf",
+                    .sub => "subf",
+                    .mul => "mulf",
+                    .div => "divf",
+                    else => unreachable,
+                };
+                try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ raw.text(), operation, a.text(), b.text(), ty });
+                try self.canonical(result, raw);
+            },
+            .neg => try self.w.print("    {s} = arith.negf {s} : {s}\n", .{ result.text(), operands[0].?.text(), ty }),
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                const a = try self.promote(operands[0].?, role);
+                const b = try self.promote(operands[1].?, role);
+                const signed = if (a.ty.integerInfo()) |integer| integer.signed else false;
+                const predicate = if (a.ty.isFloat()) switch (tag) {
+                    .cmp_eq => "oeq",
+                    .cmp_ne => "une",
+                    .cmp_lt => "olt",
+                    .cmp_le => "ole",
+                    .cmp_gt => "ogt",
+                    .cmp_ge => "oge",
+                    else => unreachable,
+                } else switch (tag) {
+                    .cmp_eq => "eq",
+                    .cmp_ne => "ne",
+                    .cmp_lt => if (signed) "slt" else "ult",
+                    .cmp_le => if (signed) "sle" else "ule",
+                    .cmp_gt => if (signed) "sgt" else "ugt",
+                    .cmp_ge => if (signed) "sge" else "uge",
+                    else => unreachable,
+                };
+                var operand_buffer: [40]u8 = undefined;
+                try self.w.print("    {s} = arith.cmp{s} {s}, {s}, {s} : {s}\n", .{ result.text(), if (a.ty.isFloat()) "f" else "i", predicate, a.text(), b.text(), self.valueType(&operand_buffer, a) });
+            },
+            else => unreachable, // Admission supplies a primitive numerical instruction.
+        }
+    }
+};
+
+const Function = struct {
+    gpa: std.mem.Allocator,
+    w: *std.Io.Writer,
+    module: *const mir.Module,
+    report: *const lanes.Report,
+    recipe: *const lanes.Recipe,
+    plan: *const lanes.FunctionPlan,
+    f: *const mir.Mir,
+    width: u32,
+    namespace: ?Namespace,
+    values: []?Value,
+    joins: []?Value,
+    masks: []?Value,
+    true_edges: []?Value,
+    false_edges: []?Value,
+    temporary: u64 = 0,
+    result: ?Value = null,
+
+    fn init(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, recipe: *const lanes.Recipe, width: u32, namespace: ?Namespace) !Function {
+        const f = module.functionOf(recipe.function);
+        const plan = &report.plans[recipe.plan.index()];
+        var result: Function = .{ .gpa = gpa, .w = w, .module = module, .report = report, .recipe = recipe, .plan = plan, .f = f, .width = width, .namespace = namespace, .values = &.{}, .joins = &.{}, .masks = &.{}, .true_edges = &.{}, .false_edges = &.{} };
+        errdefer result.deinit();
+        result.values = try gpa.alloc(?Value, f.insts.len);
+        @memset(result.values, null);
+        result.joins = try gpa.alloc(?Value, plan.joins.len);
+        @memset(result.joins, null);
+        inline for (.{ "masks", "true_edges", "false_edges" }) |field| {
+            @field(result, field) = try gpa.alloc(?Value, f.blockCount());
+            @memset(@field(result, field), null);
+        }
+        return result;
+    }
+    fn deinit(self: *Function) void {
+        inline for (.{ "values", "joins", "masks", "true_edges", "false_edges" }) |field| self.gpa.free(@field(self, field));
+    }
+    fn primitiveEmitter(self: *Function) Operations {
+        return .{ .w = self.w, .width = self.width, .temporary = &self.temporary };
+    }
+    fn fresh(self: *Function, ty: TypeId, role: lanes.Role) Value {
+        var operations = self.primitiveEmitter();
+        return operations.fresh(ty, role);
+    }
+    fn valueType(self: *const Function, buffer: *[40]u8, value: Value) []const u8 {
+        return Operations.typeName(buffer, value, self.width);
+    }
+    fn parameter(self: *const Function, id: mir.LocalId) Value {
+        return Value.named("%a{d}", .{id.index()}, self.f.locals[id.index()], self.recipe.parameters[id.index()]);
+    }
+    fn source(self: *const Function, value: lanes.SourceValue) Value {
+        return switch (value) {
+            .parameter => |id| self.parameter(id),
+            .instruction => |id| self.values[id.index()].?,
+            .join => |id| self.joins[id.index()].?,
+        };
+    }
+    fn promote(self: *Function, value: Value, role: lanes.Role) Error!Value {
+        var operations = self.primitiveEmitter();
+        return operations.promote(value, role);
+    }
+    fn boolean(self: *Function, operation: []const u8, a: Value, b: Value) Error!Value {
+        const result = self.fresh(.bool_, a.role);
+        var buffer: [40]u8 = undefined;
+        try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), operation, a.text(), b.text(), self.valueType(&buffer, result) });
+        return result;
+    }
+    fn scalarMask(self: *Function, mask: Value, role: lanes.Role) Error!Value {
+        if (role == .varying) return mask;
+        const result = self.fresh(.bool_, .uniform);
+        var buffer: [40]u8 = undefined;
+        try self.w.print("    {s} = vector.extract {s}[0] : i1 from {s}\n", .{ result.text(), mask.text(), self.valueType(&buffer, mask) });
+        return result;
+    }
+    fn select(self: *Function, mask: Value, yes: Value, no: Value, role: lanes.Role) Error!Value {
+        const predicate = try self.scalarMask(mask, role);
+        const a = try self.promote(yes, role);
+        const b = try self.promote(no, role);
+        const result = self.fresh(a.ty, role);
+        var predicate_buffer: [40]u8 = undefined;
+        var buffer: [40]u8 = undefined;
+        try self.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ result.text(), predicate.text(), a.text(), b.text(), self.valueType(&predicate_buffer, predicate), self.valueType(&buffer, result) });
+        return result;
+    }
+    fn edge(self: *const Function, from: mir.BlockId, to: mir.BlockId) Value {
+        const terminal = self.f.terminatorOf(from);
+        if (self.f.tagOf(terminal) != .branch) return self.masks[from.index()].?;
+        const branch = self.f.branchOf(terminal);
+        // Parallel edges to the same block jointly carry the entire mask.
+        if (branch.then_block == branch.else_block) return self.masks[from.index()].?;
+        return if (branch.then_block == to) self.true_edges[from.index()].? else self.false_edges[from.index()].?;
+    }
+    fn beginBlock(self: *Function, block: mir.BlockId) Error!void {
+        if (block == self.f.entry) {
+            const mask = self.fresh(.bool_, .varying);
+            var buffer: [40]u8 = undefined;
+            try self.w.print("    {s} = arith.constant dense<true> : {s}\n", .{ mask.text(), self.valueType(&buffer, mask) });
+            self.masks[block.index()] = mask;
+        } else {
+            var predecessors = self.plan.flow.predecessors(block);
+            var mask: ?Value = null;
+            while (predecessors.next()) |predecessor| {
+                const incoming = self.edge(predecessor, block);
+                mask = if (mask) |prior| try self.boolean("ori", prior, incoming) else incoming;
+            }
+            self.masks[block.index()] = mask.?;
+        }
+        for (self.plan.block_joins[self.plan.join_offsets[block.index()]..self.plan.join_offsets[block.index() + 1]]) |id| {
+            const join = self.plan.joins[id.index()];
+            const inputs = self.plan.incoming[join.start..join.end];
+            const role = self.recipe.join_roles[id.index()];
+            var value = try self.promote(self.source(inputs[0].value), role);
+            for (inputs[1..]) |input| value = try self.select(self.edge(input.predecessor, block), self.source(input.value), value, role);
+            self.joins[id.index()] = value;
+        }
+    }
+    fn endBlock(self: *Function, block: mir.BlockId) Error!void {
+        const terminal = self.f.terminatorOf(block);
+        switch (self.f.tagOf(terminal)) {
+            .jump => {},
+            .branch => {
+                const condition = try self.promote(self.values[self.f.branchOf(terminal).cond.index()].?, .varying);
+                const mask = self.masks[block.index()].?;
+                self.true_edges[block.index()] = try self.boolean("andi", mask, condition);
+                const ones = self.fresh(.bool_, .varying);
+                var buffer: [40]u8 = undefined;
+                try self.w.print("    {s} = arith.constant dense<true> : {s}\n", .{ ones.text(), self.valueType(&buffer, ones) });
+                const inverse = try self.boolean("xori", condition, ones);
+                self.false_edges[block.index()] = try self.boolean("andi", mask, inverse);
+            },
+            .ret => {
+                const value = try self.promote(self.values[self.f.unaryOf(terminal).index()].?, self.recipe.result);
+                self.result = if (self.result) |prior| try self.select(self.masks[block.index()].?, value, prior, self.recipe.result) else value;
+            },
+            else => unreachable, // The immutable lane proof excludes these.
+        }
+    }
+    fn instruction(self: *Function, id: mir.InstId) Error!void {
+        const tag = self.f.tagOf(id);
+        // Statement bookkeeping can leave a Unit constant after a scalar
+        // assignment. The lane proof forbids Unit loads, arguments and returns;
+        // these constants carry no numerical snapshot or executable operation.
+        if (tag == .constant and self.f.typeOf(id) == .unit) return;
+        const role = self.recipe.instructions[id.index()];
+        const result = Value.named("%v{d}", .{id.index()}, self.f.typeOf(id), role);
+        var buffer: [40]u8 = undefined;
+        const ty = if (tag == .store) "" else self.valueType(&buffer, result);
+        switch (tag) {
+            .load => {
+                self.values[id.index()] = self.source(self.plan.loads[id.index()].?);
+                return;
+            },
+            .store => return,
+            .call, .call_indirect => {
+                const call = self.report.calls[self.recipe.call_ids[id.index()].?.index()];
+                const callee = &self.report.recipes[call.callee.index()];
+                const arguments = if (tag == .call) self.f.callOf(id).args else self.f.indirectCallOf(id).args;
+                const values = try self.gpa.alloc(Value, arguments.len);
+                defer self.gpa.free(values);
+                for (arguments, values, callee.parameters) |arg, *value, desired| value.* = try self.promote(self.values[arg.index()].?, desired);
+                try self.w.print("    {s} = func.call ", .{result.text()});
+                try writeScopedSymbol(self.w, call.callee, self.width, self.namespace);
+                try self.w.writeByte('(');
+                for (values, 0..) |value, i| {
+                    if (i != 0) try self.w.writeAll(", ");
+                    try self.w.writeAll(value.text());
+                }
+                try self.w.writeAll(") : (");
+                for (values, 0..) |value, i| {
+                    if (i != 0) try self.w.writeAll(", ");
+                    var argument_buffer: [40]u8 = undefined;
+                    try self.w.writeAll(self.valueType(&argument_buffer, value));
+                }
+                try self.w.print(") -> {s}\n", .{ty});
+            },
+            else => {
+                const operands: [2]?Value = switch (tag) {
+                    .constant => .{ null, null },
+                    .neg, .int_to_float, .float_extend, .float_truncate => .{ self.values[self.f.unaryOf(id).index()].?, null },
+                    else => blk: {
+                        const pair = self.f.binaryOf(id);
+                        break :blk .{ self.values[pair.lhs.index()].?, self.values[pair.rhs.index()].? };
+                    },
+                };
+                var operations = self.primitiveEmitter();
+                try operations.write(self.f, id, result, operands);
+            },
+        }
+        self.values[id.index()] = result;
+    }
+    fn run(self: *Function, id: lanes.RecipeId) Error!void {
+        try self.w.writeAll("  func.func private ");
+        try writeScopedSymbol(self.w, id, self.width, self.namespace);
+        try self.w.writeByte('(');
+        for (0..self.f.param_count) |i| {
+            if (i != 0) try self.w.writeAll(", ");
+            const value = self.parameter(.at(@intCast(i)));
+            var buffer: [40]u8 = undefined;
+            try self.w.print("{s}: {s}", .{ value.text(), self.valueType(&buffer, value) });
+        }
+        const result_type: Value = .{ .len = 0, .ty = self.f.return_type, .role = self.recipe.result };
+        var buffer: [40]u8 = undefined;
+        try self.w.print(") -> {s} {{\n", .{self.valueType(&buffer, result_type)});
+        for (self.plan.blocks) |block| {
+            try self.beginBlock(block);
+            for (self.f.instsOf(block)) |inst| try self.instruction(inst);
+            try self.endBlock(block);
+        }
+        try self.w.print("    func.return {s} : {s}\n  }}\n", .{ self.result.?.text(), self.valueType(&buffer, result_type) });
+    }
+};
+
+fn newline(w: *std.Io.Writer, _: void) std.Io.Writer.Error!void {
+    try w.writeByte('\n');
+}

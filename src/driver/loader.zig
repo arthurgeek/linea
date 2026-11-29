@@ -20637,3 +20637,504 @@ test "simd owning and borrowed lending traversals retain only accessed loop inte
     for (counts) |count| try testing.expectEqualDeep([_]usize{ 1, 1 }, count);
     try testing.expectEqual(@as(usize, 2), unused_count);
 }
+
+const LaneFunctionFixtureCheck = *const fn (std.mem.Allocator, *const @import("../mir/mir.zig").Module, *const @import("../backend/lane_functions.zig").Report, *const Semantics) anyerror!void;
+
+test "lane function recipes retain general scalar DAGs locals branches and uniform arguments" {
+    try checkLaneFunctionRecipes(null);
+}
+
+fn checkLaneFunctionRecipes(check: ?LaneFunctionFixtureCheck) !void {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn square(value: Float32) -> Float32 { value * value }
+        \\fn scale(value: Float32, factor: Float32) -> Float32 { value * factor }
+        \\fn adjust(value: Float32, bias: Float32) -> Float32 {
+        \\    if value < bias { value + bias } else { value - bias }
+        \\}
+        \\fn compute(value: Float32, factor: Float32) -> Float32 {
+        \\    let squared = square(value)
+        \\    let scaled = scale(value, factor)
+        \\    let bias = square(factor)
+        \\    adjust(squared + scaled, bias)
+        \\}
+        \\fn rewritten(value: Float32, factor: Float32) -> Float32 {
+        \\    var temporary = square(value)
+        \\    temporary += scale(value, factor)
+        \\    let answer = adjust(temporary, square(factor))
+        \\    answer
+        \\}
+        \\fn double_precision(value: Float64, factor: Float64) -> Float64 {
+        \\    var result = value * value + value * factor
+        \\    if factor < 0.0 { result = -result } else { result = result + factor }
+        \\    result
+        \\}
+        \\fn varying_join(value: Float32, _factor: Float32) -> Float32 {
+        \\    var result = Float32(0)
+        \\    if value < 0.0 { result = 1.0 } else { result = 2.0 }
+        \\    result
+        \\}
+        \\let minus_three: Int64 = -3
+        \\let large_unsigned: UInt64 = 18446744073709551615
+        \\fn constructors(value: Float32, factor: Float32) -> Float32 {
+        \\    (value + Float32(minus_three)) * factor + Float32(large_unsigned)
+        \\}
+        \\fn convert(value: Float64, factor: Float32) -> Float32 {
+        \\    if factor == 0.0 { Float32(value) } else { Float32(value + Float64(factor)) }
+        \\}
+        \\fn outer(value: Float32, factor: Float32) -> Float32 { compute(value, factor) }
+        \\fn main() -> UInt8 {
+        \\    if outer(2.0, 3.0) == rewritten(2.0, 3.0) && double_precision(2.0, 3.0) > 0.0 && varying_join(2.0, 3.0) == 2.0 && constructors(2.0, 3.0) > 0.0 && convert(2.0, 0.0) == 2.0 { 0 } else { 1 }
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    const lanes = @import("../backend/lane_functions.zig");
+    var requests: std.ArrayList(lanes.Request) = .empty;
+    defer requests.deinit(gpa);
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        if (!std.mem.eql(u8, name, "compute") and !std.mem.eql(u8, name, "rewritten") and !std.mem.eql(u8, name, "double_precision") and !std.mem.eql(u8, name, "varying_join")) continue;
+        try requests.append(gpa, .{ .function = .at(@intCast(ordinal)), .parameters = &.{ .varying, .uniform } });
+    }
+    try testing.expectEqual(@as(usize, 4), requests.items.len);
+    try requests.append(gpa, requests.items[0]);
+    var report = try lanes.analyzeMany(gpa, &module, requests.items, .{});
+    defer report.deinit();
+    if (report.outcome == .refused) {
+        const failed = report.outcome.refused;
+        std.debug.print("lane request {d} refused {s} at {d}:{d}\n", .{ report.failed_request.?.index(), @tagName(failed.reason), failed.function.index(), failed.instruction.index() });
+    }
+    try testing.expect(report.outcome == .accepted);
+    try testing.expectEqual(@as(usize, 5), report.roots.len);
+    try testing.expectEqual(report.roots[0], report.roots[4]);
+    try testing.expectEqual(@as(usize, 7), report.stats.functions);
+    try testing.expectEqual(@as(usize, 8), report.stats.contexts);
+    try testing.expectEqual(@as(usize, 8), report.calls.len);
+    var uniform_square: usize = 0;
+    var varying_square: usize = 0;
+    for (report.recipes) |recipe| {
+        const origin = module.origins[recipe.function.index()];
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        if (std.mem.eql(u8, name, "square")) {
+            if (recipe.parameters[0] == .uniform) {
+                try testing.expectEqual(lanes.Role.uniform, recipe.result);
+                uniform_square += 1;
+            } else varying_square += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), uniform_square);
+    try testing.expectEqual(@as(usize, 1), varying_square);
+    for (report.roots) |root| {
+        const recipe = report.recipes[root.index()];
+        try testing.expectEqualSlices(lanes.Role, &.{ .varying, .uniform }, recipe.parameters);
+        try testing.expectEqual(lanes.Role.varying, recipe.result);
+        var actual_calls: usize = 0;
+        for (recipe.call_ids, 0..) |maybe, ordinal| if (maybe) |id| {
+            const call = report.calls[id.index()];
+            try testing.expectEqual(root, call.caller);
+            try testing.expectEqual(@as(u32, @intCast(ordinal)), call.instruction.index());
+            actual_calls += 1;
+        };
+        const origin = module.origins[recipe.function.index()];
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        if (std.mem.eql(u8, name, "compute") or std.mem.eql(u8, name, "rewritten"))
+            try testing.expectEqual(@as(usize, 4), actual_calls);
+    }
+    for (report.plans) |plan| {
+        const function = module.functionOf(plan.function);
+        for (plan.loads, 0..) |maybe, ordinal| if (maybe) |source| {
+            const id: @import("../mir/mir.zig").InstId = .at(@intCast(ordinal));
+            try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.load, function.tagOf(id));
+            const ty = switch (source) {
+                .parameter => |parameter| function.locals[parameter.index()],
+                .instruction => |instruction| function.typeOf(instruction),
+                .join => |join| function.locals[plan.joins[join.index()].local.index()],
+            };
+            try testing.expectEqual(function.typeOf(id), ty);
+        };
+        for (plan.joins) |join| {
+            try testing.expect(plan.flow.reachable(join.block));
+            try testing.expect(join.end > join.start);
+            var predecessors = plan.flow.predecessors(join.block);
+            var ordinal = join.start;
+            while (predecessors.next()) |predecessor| {
+                try testing.expectEqual(predecessor, plan.incoming[ordinal].predecessor);
+                ordinal += 1;
+            }
+            try testing.expectEqual(join.end, ordinal);
+        }
+    }
+    if (check) |run| try run(gpa, &module, &report, &semantics);
+}
+
+test "lane function vector emitter materializes every general DAG and branch recipe" {
+    try checkLaneFunctionRecipes(checkLaneVectorRecipes);
+}
+
+fn checkLaneVectorRecipes(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, report: *const @import("../backend/lane_functions.zig").Report, _: *const Semantics) anyerror!void {
+    const emitter = @import("../backend/lane_vector.zig");
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try output.writer.writeAll("module {\n");
+    if (emitter.unsupported(module, report)) |capability| {
+        const failed = capability.source;
+        const body = module.functionOf(failed.function);
+        const tag = if (failed.instruction == .none) "ABI" else @tagName(body.tagOf(failed.instruction));
+        const ty = if (failed.instruction == .none) body.signature else body.typeOf(failed.instruction);
+        std.debug.print("lane vector preflight {s}: function {d} `{s}`, instruction {d}, tag {s}, type {d}\n", .{ @tagName(failed.reason), failed.function.index(), module.names[failed.function.index()], failed.instruction.index(), tag, ty.index() });
+    }
+    try emitter.emit(gpa, &output.writer, module, report, 4);
+    try output.writer.writeAll("}\n");
+    // Materialization is checked by a real MLIR parser/verifier; these
+    // symbol checks only ensure every proven context participates.
+    for (report.recipes, 0..) |_, ordinal| {
+        var symbol: std.Io.Writer.Allocating = .init(gpa);
+        defer symbol.deinit();
+        try emitter.writeSymbol(&symbol.writer, .at(ordinal), 4);
+        try testing.expect(std.mem.indexOf(u8, output.written(), symbol.written()) != null);
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lane.mlir", .data = output.written() });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "lane.mlir", gpa);
+    if (try @import("toolchain.zig").verifyEmitted(gpa, testing.io, path)) |failure| {
+        std.debug.print("lane vector MLIR verifier: {s}\n", .{failure.output});
+        return error.InvalidLaneVectorIR;
+    }
+}
+
+test "lane function refusals retain selected source call paths for opaque effects traps and recursion" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const text =
+        \\extern fn observe(value: Float64) -> Float64
+        \\fn unknown_leaf(value: Float64) -> Float64 { observe(value) }
+        \\fn unknown_outer(value: Float64) -> Float64 { unknown_leaf(value) }
+        \\fn mutate(inout value: Float32) -> Float32 { value += 1.0; value }
+        \\fn effect_leaf(value: Float32) -> Float32 { var local = value; mutate(&local) }
+        \\fn effect_outer(value: Float32) -> Float32 { effect_leaf(value) }
+        \\fn trap_leaf(value: Float64) -> Float64 { Float64(Int64(value)) }
+        \\fn trap_outer(value: Float64) -> Float64 { trap_leaf(value) }
+        \\fn recursive(value: Float32) -> Float32 {
+        \\    if value < 0.0 { value } else { recursive(value - 1.0) }
+        \\}
+        \\fn loop_leaf(value: Float32) -> Float32 {
+        \\    var current = value
+        \\    while current > 0.0 { current = current - 1.0 }
+        \\    current
+        \\}
+        \\fn main() -> UInt8 {
+        \\    if unknown_outer(2.0) > 0.0 && effect_outer(2.0) > 0.0 && recursive(2.0) > 0.0 && loop_leaf(2.0) > 0.0 && trap_outer(2.0) > 0.0 { 0 } else { 1 }
+        \\}
+    ;
+    var semantics = try checkedWithLibraryInputs(&prefix, gpa, &sink, "lane-refusals", &.{
+        .{ .path = "lane-refusals/linea.json", .text = "{ \"extern\": [\".\"] }" },
+        .{ .path = "lane-refusals/main.lin", .text = text },
+    });
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    const lanes = @import("../backend/lane_functions.zig");
+    var observed: usize = 0;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        const expected: lanes.Reason = if (std.mem.eql(u8, name, "unknown_outer")) .opaque_call else if (std.mem.eql(u8, name, "effect_outer")) .unsupported_memory else if (std.mem.eql(u8, name, "trap_outer")) .trapping_operation else if (std.mem.eql(u8, name, "recursive")) .recursive_call else if (std.mem.eql(u8, name, "loop_leaf")) .cyclic_control_flow else continue;
+        var report = try lanes.analyze(gpa, &module, .at(@intCast(ordinal)), &.{.varying}, .{});
+        defer report.deinit();
+        try testing.expect(report.outcome == .refused);
+        const failed = report.outcome.refused;
+        try testing.expectEqual(expected, failed.reason);
+        try testing.expect(failed.function != .none);
+        try testing.expect(failed.instruction != .none);
+        const failed_function = module.functionOf(failed.function);
+        try testing.expect(failed.instruction.index() < failed_function.insts.len);
+        if (std.mem.eql(u8, name, "unknown_outer")) try testing.expectEqual(@as(usize, 2), failed.call_chain.len);
+        if (std.mem.eql(u8, name, "effect_outer") or std.mem.eql(u8, name, "trap_outer")) try testing.expectEqual(@as(usize, 1), failed.call_chain.len);
+        for (failed.call_chain) |edge| {
+            const caller = module.functionOf(edge.function);
+            try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.call, caller.tagOf(edge.instruction));
+            try testing.expectEqual(edge.target, caller.callOf(edge.instruction).func);
+        }
+        observed += 1;
+    }
+    try testing.expectEqual(@as(usize, 5), observed);
+}
+test "lane function native vectors preserve independent raw bit reference at O0 and O3" {
+    try checkLaneFunctionRecipes(checkLaneNativeRecipes);
+}
+
+fn checkLaneNativeRecipes(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, base: *const @import("../backend/lane_functions.zig").Report, semantics: *const Semantics) anyerror!void {
+    const lanes = @import("../backend/lane_functions.zig");
+    const emitter = @import("../backend/lane_vector.zig");
+    const tools = @import("toolchain.zig");
+    const names = [_][]const u8{ "compute", "rewritten", "double_precision", "varying_join", "constructors", "convert" };
+    var requests: [names.len]lanes.Request = undefined;
+    var found = [_]bool{false} ** names.len;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        for (names, 0..) |expected, kind| if (std.mem.eql(u8, name, expected)) {
+            try testing.expect(!found[kind]);
+            found[kind] = true;
+            requests[kind] = .{ .function = .at(@intCast(ordinal)), .parameters = &.{ .varying, .uniform } };
+        };
+    }
+    for (found) |present| try testing.expect(present);
+    // The existing four-root analysis fixture remains unchanged. This separate
+    // native union also exercises signed/unsigned construction and conversion.
+    try testing.expectEqual(@as(usize, 5), base.roots.len);
+    var report = try lanes.analyzeMany(gpa, module, &requests, .{});
+    defer report.deinit();
+    if (report.outcome == .refused) {
+        const failed = report.outcome.refused;
+        std.debug.print("native lane analysis request {d}: {s} at {d}:{d}\n", .{ report.failed_request.?.index(), @tagName(failed.reason), failed.function.index(), failed.instruction.index() });
+    }
+    try testing.expect(report.outcome == .accepted);
+    try testing.expectEqual(names.len, report.roots.len);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try output.writer.writeAll("module {\n");
+    if (emitter.unsupported(module, &report)) |capability| {
+        const failed = capability.source;
+        const function = module.functionOf(failed.function);
+        const tag = if (failed.instruction == .none) "ABI" else @tagName(function.tagOf(failed.instruction));
+        std.debug.print("native lane preflight {s}: {s}, function {d}, instruction {d}\n", .{ @tagName(failed.reason), tag, failed.function.index(), failed.instruction.index() });
+    }
+    for ([_]u32{ 2, 4, 8 }) |width| {
+        try emitter.emit(gpa, &output.writer, module, &report, width);
+        for (report.roots, 0..) |id, kind| {
+            const recipe = report.recipes[id.index()];
+            const function = module.functionOf(recipe.function);
+            try testing.expectEqual(@as(u32, 2), function.param_count);
+            try testing.expectEqualSlices(lanes.Role, &.{ .varying, .uniform }, recipe.parameters);
+            try testing.expectEqual(lanes.Role.varying, recipe.result);
+            const input_bits = function.locals[0].floatBits().?;
+            const factor_bits = function.locals[1].floatBits().?;
+            const result_bits = function.return_type.floatBits().?;
+            // Only test bridges expose pointers. The actual lane functions
+            // retain explicit vector/scalar SSA parameters, not a forged owner
+            // or a public vector ABI. Loads/stores keep scalar alignment.
+            try output.writer.print("  func.func @lane_native_k{d}_w{d}(%input: !llvm.ptr, %factor_bits: i{d}, %output: !llvm.ptr) {{\n", .{ kind, width, factor_bits });
+            try output.writer.print("    %values = llvm.load %input {{alignment = {d} : i64}} : !llvm.ptr -> vector<{d}xf{d}>\n", .{ input_bits / 8, width, input_bits });
+            try output.writer.print("    %factor = arith.bitcast %factor_bits : i{d} to f{d}\n    %result = func.call ", .{ factor_bits, factor_bits });
+            try emitter.writeSymbol(&output.writer, id, width);
+            try output.writer.print("(%values, %factor) : (vector<{d}xf{d}>, f{d}) -> vector<{d}xf{d}>\n", .{ width, input_bits, factor_bits, width, result_bits });
+            try output.writer.print("    llvm.store %result, %output {{alignment = {d} : i64}} : vector<{d}xf{d}>, !llvm.ptr\n    func.return\n  }}\n", .{ result_bits / 8, width, result_bits });
+        }
+    }
+    try output.writer.writeAll("}\n");
+    // These are live cloned bodies called by the bridges below, not a marker
+    // or an unrelated vector constant accepted as proof of numerical work.
+    for ([_]u32{ 2, 4, 8 }) |width| {
+        var saw32 = false;
+        var saw64 = false;
+        const shape32 = try std.fmt.allocPrint(gpa, "vector<{d}xf32>", .{width});
+        const shape64 = try std.fmt.allocPrint(gpa, "vector<{d}xf64>", .{width});
+        var lines = std.mem.splitScalar(u8, output.written(), '\n');
+        while (lines.next()) |line| if (std.mem.indexOf(u8, line, "arith.mulf") != null) {
+            if (std.mem.indexOf(u8, line, shape32) != null) saw32 = true;
+            if (std.mem.indexOf(u8, line, shape64) != null) saw64 = true;
+        };
+        try testing.expect(saw32 and saw64);
+    }
+    try testing.expect(std.mem.indexOf(u8, output.written(), "fastmath") == null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    const executable = try std.fs.path.join(gpa, &.{ directory, "lane-native" });
+    const mid = try tools.Intermediates.of(gpa, executable);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = mid.ir, .data = output.written() });
+    if (try tools.verifyEmitted(gpa, testing.io, mid.ir)) |failure| {
+        std.debug.print("native lane MLIR: {s}\n", .{failure.output});
+        return error.InvalidLaneVectorIR;
+    }
+    const reference = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, "tests/cmd/fixtures/lane_functions/native.c", gpa);
+    for ([_][]const u8{ "0", "3" }) |level| {
+        if (try tools.buildWithoutAutomaticVectorizers(gpa, testing.io, .{
+            .mid = mid,
+            .out_path = executable,
+            .runtime_path = @import("runtime_test_options").checked_runtime,
+            .opt = level,
+            .sanitize = @import("runtime_test_options").sanitize,
+            .native = &.{reference},
+            .link = &.{"m"},
+        })) |failure| {
+            std.debug.print("native lane O{s}: {s}: {s}\n", .{ level, failure.tool.command(), failure.output });
+            return error.LaneNativeBuildFailed;
+        }
+        const result = try std.process.run(gpa, testing.io, .{ .argv = &.{executable} });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        switch (result.term) {
+            .exited => |code| {
+                if (code != 0) std.debug.print("native lane O{s}: exit{d}: {s}\n", .{ level, code, result.stderr });
+                try testing.expectEqual(@as(u8, 0), code);
+            },
+            else => return error.LaneNativeAbnormalExit,
+        }
+        try testing.expectEqualStrings("", result.stdout);
+        try testing.expectEqualStrings("", result.stderr);
+    }
+}
+
+test "lane vector emitter allocation failures preserve caller reports and writer errors" {
+    try checkLaneFunctionRecipes(checkLaneVectorAllocations);
+}
+
+fn checkLaneVectorAllocations(_: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, report: *const @import("../backend/lane_functions.zig").Report, _: *const Semantics) anyerror!void {
+    const emitter = @import("../backend/lane_vector.zig");
+    const Probe = struct {
+        fn run(gpa: std.mem.Allocator, current: *const @import("../mir/mir.zig").Module, recipes: *const @import("../backend/lane_functions.zig").Report) !void {
+            // Fixed caller-owned output is outside the injected allocator.
+            // Every producer allocation can fail without changing its owner
+            // into the writer's independent WriteFailed contract.
+            var bytes: [256 * 1024]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&bytes);
+            try @import("../backend/lane_vector.zig").emit(gpa, &writer, current, recipes, 4);
+            try testing.expect(writer.buffered().len > 0);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{ module, report });
+    var bytes: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&bytes);
+    for ([_]u32{ 0, 1, 3 }) |invalid| {
+        try testing.expectError(error.InvalidShape, emitter.emit(testing.allocator, &writer, module, report, invalid));
+        try testing.expectEqual(@as(usize, 0), writer.buffered().len);
+    }
+    var refused = report.*;
+    refused.outcome = .{ .refused = .{ .reason = .unsupported_operation, .function = report.recipes[0].function, .instruction = .none, .call_chain = &.{} } };
+    try testing.expectError(error.RefusedRecipe, emitter.emit(testing.allocator, &writer, module, &refused, 4));
+    try testing.expectEqual(@as(usize, 0), writer.buffered().len);
+    var no_bytes: [0]u8 = .{};
+    var empty: std.Io.Writer = .fixed(&no_bytes);
+    try testing.expectError(error.WriteFailed, emitter.emit(testing.allocator, &empty, module, report, 4));
+}
+
+test "lane recipe refusal traces retain actual nested call edges and role context roots" {
+    try checkLaneFunctionRecipes(checkLaneSourceTraces);
+}
+
+fn checkLaneSourceTraces(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, _: *const @import("../backend/lane_functions.zig").Report, semantics: *const Semantics) anyerror!void {
+    const mir = @import("../mir/mir.zig");
+    const lanes = @import("../backend/lane_functions.zig");
+    var outer: mir.FunctionId = .none;
+    var square: mir.FunctionId = .none;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        if (std.mem.eql(u8, name, "outer")) outer = .at(@intCast(ordinal));
+        if (std.mem.eql(u8, name, "square")) square = .at(@intCast(ordinal));
+    }
+    try testing.expect(outer != .none and square != .none);
+    var report = try lanes.analyzeMany(gpa, module, &.{
+        .{ .function = outer, .parameters = &.{ .varying, .uniform } },
+        .{ .function = outer, .parameters = &.{ .uniform, .uniform } },
+        .{ .function = outer, .parameters = &.{ .varying, .uniform } },
+    }, .{});
+    defer report.deinit();
+    try testing.expect(report.outcome == .accepted);
+    try testing.expectEqual(report.roots[0], report.roots[2]);
+    var square_contexts: usize = 0;
+    var traced_recipe: ?lanes.RecipeId = null;
+    for (report.recipes, 0..) |recipe, ordinal| {
+        if (recipe.function != square) continue;
+        square_contexts += 1;
+        const rejected: lanes.RecipeId = .at(ordinal);
+        traced_recipe = rejected;
+        var trace = (try report.sourceTrace(gpa, rejected)) orelse return error.MissingSelectedSourceTrace;
+        defer trace.deinit(gpa);
+        try testing.expectEqual(rejected, trace.rejected);
+        try testing.expectEqual(report.roots[trace.request.index()], trace.root);
+        try testing.expect(trace.edges.len >= 2);
+        var current = trace.root;
+        for (trace.edges) |edge_id| {
+            const edge = report.calls[edge_id.index()];
+            try testing.expectEqual(current, edge.caller);
+            const site = report.callSite(edge_id).?;
+            try testing.expectEqual(report.recipes[current.index()].function, site.function);
+            try testing.expectEqual(report.recipes[edge.callee.index()].function, site.target);
+            const caller = module.functionOf(site.function);
+            try testing.expectEqual(mir.Inst.Tag.call, caller.tagOf(site.instruction));
+            try testing.expectEqual(site.target, caller.callOf(site.instruction).func);
+            current = edge.callee;
+        }
+        try testing.expectEqual(rejected, current);
+    }
+    try testing.expectEqual(@as(usize, 2), square_contexts);
+    var root_trace = (try report.sourceTrace(gpa, report.roots[0])) orelse return error.MissingRootSourceTrace;
+    defer root_trace.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), root_trace.edges.len);
+    try testing.expect((try report.sourceTrace(gpa, .at(report.recipes.len))) == null);
+    try testing.expect(report.callSite(.at(report.calls.len)) == null);
+    const Probe = struct {
+        fn run(allocator: std.mem.Allocator, current: *const lanes.Report, rejected: lanes.RecipeId) !void {
+            var trace = (try current.sourceTrace(allocator, rejected)) orelse return error.MissingSelectedSourceTrace;
+            defer trace.deinit(allocator);
+            try testing.expectEqual(rejected, trace.rejected);
+            try testing.expect(trace.edges.len >= 2);
+        }
+    };
+    var traced = testing.FailingAllocator.init(testing.allocator, .{});
+    try Probe.run(traced.allocator(), &report, traced_recipe.?);
+    try testing.expectEqual(traced.allocated_bytes, traced.freed_bytes);
+    std.debug.print("source trace allocation positions={d}\n", .{traced.alloc_index});
+    try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{ &report, traced_recipe.? });
+}
+
+test "lane vector scopes keep independent region clones and all transitive references distinct" {
+    try checkLaneFunctionRecipes(checkLaneVectorScopes);
+}
+
+fn checkLaneVectorScopes(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, report: *const @import("../backend/lane_functions.zig").Report, _: *const Semantics) !void {
+    const vectors = @import("../backend/lane_vector.zig");
+    const first = report.recipes[report.roots[0].index()].function;
+    const second = report.recipes[report.roots[1].index()].function;
+    try testing.expect(first != second);
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try output.writer.writeAll("module {\n");
+    for ([_]@import("../mir/mir.zig").FunctionId{ first, second }) |owner| {
+        try vectors.emitScoped(gpa, &output.writer, module, report, 4, .{ .function = owner, .header = module.functionOf(owner).entry });
+        const prefix = try std.fmt.allocPrint(gpa, "@linea.lanes.f{d}.b{d}.", .{ owner.index(), module.functionOf(owner).entry.index() });
+        defer gpa.free(prefix);
+        try testing.expect(std.mem.indexOf(u8, output.written(), prefix) != null);
+    }
+    try output.writer.writeAll("}\n");
+    try testing.expect(std.mem.indexOf(u8, output.written(), "@linea.lanes.r") == null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "scopes.mlir", .data = output.written() });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "scopes.mlir", gpa);
+    defer gpa.free(path);
+    if (try @import("toolchain.zig").verifyEmitted(gpa, testing.io, path)) |failure| {
+        defer gpa.free(failure.output);
+        std.debug.print("scoped lane MLIR: {s}\n", .{failure.output});
+        return error.InvalidScopedLaneIR;
+    }
+}

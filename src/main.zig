@@ -63,6 +63,8 @@ comptime {
     _ = @import("backend/mlir.zig");
     _ = @import("backend/structured.zig");
     _ = @import("backend/loops.zig");
+    _ = @import("backend/lane_functions.zig");
+    _ = @import("backend/lane_vector.zig");
     _ = @import("backend/bulk.zig");
     _ = @import("backend/dynamic.zig");
     _ = @import("backend/text.zig");
