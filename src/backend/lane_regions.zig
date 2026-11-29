@@ -60,6 +60,7 @@ const Prepared = struct {
     limit: u64,
     expressions: []?Linear,
     visited: []bool,
+    aliases: []const ?mir.InstId,
 
     fn constant(self: Prepared, id: mir.InstId) ?u64 {
         if (self.f.tagOf(id) != .constant or self.f.typeOf(id) != .u64) return null;
@@ -78,7 +79,8 @@ const Prepared = struct {
         const f = self.f;
         return switch (f.tagOf(id)) {
             .constant => if (self.constant(id)) |c| .{ .offset = c, .stride = 0 } else null,
-            .load => if (f.localOf(id) == self.counter and self.inside[self.block_of[id.index()].index()]) .{ .offset = 0, .stride = 1 } else null,
+            .load => if (f.localOf(id) == self.counter and self.inside[self.block_of[id.index()].index()]) .{ .offset = 0, .stride = 1 } else if (self.aliases[id.index()]) |definition| self.linear(definition) else null,
+            .check => if (self.safeCheck(id)) self.linear(f.checkOf(id).value) else null,
             .add, .mul => blk: {
                 if (f.typeOf(id) != .u64) break :blk null;
                 const pair = f.binaryOf(id);
@@ -107,6 +109,28 @@ const Prepared = struct {
         const low = @addWithOverflow(@min(a[0], b[0]), expression.offset);
         const high = @addWithOverflow(@max(a[0], b[0]), expression.offset);
         return low[1] == 0 and high[1] == 0 and low[0] >= 0 and high[0] <= maximum;
+    }
+    /// A check may disappear only after its original predicate or range has
+    /// been established for every source iteration, independent of packet width.
+    fn safeCheck(self: *Prepared, id: mir.InstId) bool {
+        const check = self.f.checkOf(id);
+        return switch (check.kind) {
+            .overflow, .conversion_out_of_range => self.f.typeOf(id) == .u64 and self.bounded(self.linear(check.value) orelse return false, std.math.maxInt(u64)),
+            .index_out_of_bounds => self.f.typeOf(id) == .bool_ and self.truePredicate(check.value),
+            else => false,
+        };
+    }
+    fn truePredicate(self: *Prepared, id: mir.InstId) bool {
+        const f = self.f;
+        if (f.tagOf(id) == .constant) return f.typeOf(id) == .bool_ and f.constantOf(id) == 1;
+        if (self.first >= self.limit) return true;
+        const tag = f.tagOf(id);
+        if (tag != .cmp_lt and tag != .cmp_le) return false;
+        const pair = f.binaryOf(id);
+        const bound = self.constant(pair.rhs) orelse return false;
+        if (tag == .cmp_lt and bound == 0) return false;
+        const expression = self.linear(pair.lhs) orelse return false;
+        return self.bounded(expression, if (tag == .cmp_lt) bound - 1 else bound);
     }
 };
 /// Dominance proves the first initialization. Every later visit to the
@@ -232,7 +256,6 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     @memset(expressions, null);
     const visited = try temporary.alloc(bool, f.insts.len);
     @memset(visited, false);
-    var prepared: Prepared = .{ .f = f, .cfg = cfg, .inside = inside, .block_of = block_of, .counter = counter, .first = first, .limit = limit, .expressions = expressions, .visited = visited };
     var accesses: std.ArrayList(Access) = .empty;
     var calls: std.ArrayList(mir.InstId) = .empty;
     var requests: std.ArrayList(lanes.Request) = .empty;
@@ -240,6 +263,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     @memset(roles, null);
     const loads = try retained.alloc(?mir.InstId, f.insts.len);
     @memset(loads, null);
+    var prepared: Prepared = .{ .f = f, .cfg = cfg, .inside = inside, .block_of = block_of, .counter = counter, .first = first, .limit = limit, .expressions = expressions, .visited = visited, .aliases = loads };
     const written_locals = try temporary.alloc(bool, f.locals.len);
     @memset(written_locals, false);
     var definitions = try local_values.BlockDefinitions.init(temporary, f.locals.len);
@@ -279,6 +303,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     if (store.local != counter and (exposed[store.local.index()] or roles[store.value.index()] == null)) return refused(&report, .unsupported_operation, id);
                     definitions.put(block, store.local, store.value);
                     written_locals[store.local.index()] = true;
+                },
+                .check => {
+                    if (!prepared.safeCheck(id)) return refused(&report, .unsupported_operation, id);
+                    roles[id.index()] = roles[f.checkOf(id).value.index()] orelse return refused(&report, .unsupported_operation, id);
                 },
                 .field_addr => {},
                 .load_indirect, .store_indirect => {

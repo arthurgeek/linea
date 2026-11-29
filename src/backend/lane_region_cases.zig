@@ -6,7 +6,7 @@ const mir = @import("../mir/mir.zig");
 const Span = @import("../support/span.zig").Span;
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { frozen_counter, reentered_preheader, dominating_reset, header_constant, live_integer };
+pub const Kind = enum { frozen_counter, reentered_preheader, dominating_reset, header_constant, live_integer, checked_index, failing_check };
 pub const Fixture = struct {
     module: mir.Module,
     owner: mir.FunctionId,
@@ -94,12 +94,14 @@ pub fn build(gpa: Allocator, source: *const mir.Module, owner: mir.FunctionId, h
     try i.branch(header, more, body, loop_exit);
     const stride = try i.word(body, 4);
     const offset = if (frozen_offset) |value| value else try i.pair(body, .mul, .u64, position, stride);
-    const address = try b.addInst(body, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .f32, .span = span, .data = .{ .field = .{ .base = base, .offset = offset } } });
+    const bounded_offset = if (kind == .checked_index or kind == .failing_check) try i.scalar(body, .check, .u64, .{ .check = .{ .value = offset, .kind = .overflow } }) else offset;
+    const address = try b.addInst(body, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .f32, .span = span, .data = .{ .field = .{ .base = base, .offset = bounded_offset } } });
     const old = try i.scalar(body, .load_indirect, .f32, .{ .unary = address });
+    const checked_condition = if (kind == .failing_check) try i.pair(body, .cmp_lt, .bool_, position, try i.word(body, 2)) else more;
     const flag = if (kind == .live_integer) flag: {
         const eight = try i.word(body, 8);
         break :flag try i.pair(body, .cmp_lt, .bool_, offset, eight);
-    } else try i.scalar(body, .constant, .bool_, .{ .constant = 1 });
+    } else if (kind == .checked_index or kind == .failing_check) try i.scalar(body, .check, .bool_, .{ .check = .{ .value = checked_condition, .kind = .index_out_of_bounds } }) else try i.scalar(body, .constant, .bool_, .{ .constant = 1 });
     const answer = try b.addCall(body, .value, .f32, span, helper, &.{ flag, header_value orelse old });
     _ = try i.pair(body, .store_indirect, .f32, address, answer);
     try i.jump(body, latch);
@@ -128,6 +130,7 @@ pub fn build(gpa: Allocator, source: *const mir.Module, owner: mir.FunctionId, h
         .frozen_counter => frozen.?,
         .reentered_preheader, .dominating_reset => position,
         .header_constant => header_value.?,
-        .live_integer => offset,
+        .live_integer, .checked_index => offset,
+        .failing_check => flag,
     } };
 }

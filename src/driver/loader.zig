@@ -21431,14 +21431,16 @@ fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").K
     var report = try @import("../backend/lane_regions.zig").analyze(gpa, &fixture.module, owner, &flow, fixture.request);
     defer report.deinit();
     switch (kind) {
-        .frozen_counter, .reentered_preheader => {
+        .frozen_counter, .reentered_preheader, .failing_check => {
             if (report.outcome == .accepted) std.debug.print("region {s}: accepted unsafe domain; witness instruction {d}\n", .{ @tagName(kind), fixture.evidence.index() });
             try testing.expect(report.outcome == .refused);
             if (kind == .frozen_counter) {
                 try testing.expect(report.outcome.refused.reason == .unsupported_access or report.outcome.refused.reason == .unsupported_induction);
+            } else if (kind == .failing_check) {
+                try testing.expect(report.outcome.refused.reason == .unsupported_operation);
             } else try testing.expect(report.outcome.refused.reason == .unsupported_induction);
         },
-        .header_constant, .live_integer, .dominating_reset => {
+        .header_constant, .live_integer, .dominating_reset, .checked_index => {
             if (report.outcome == .refused) std.debug.print("region {s}: unexpected {s} at {d}\n", .{ @tagName(kind), @tagName(report.outcome.refused.reason), report.outcome.refused.instruction.index() });
             try testing.expect(report.outcome == .accepted);
             const selection = [_]@import("../backend/lane_region_vector.zig").Selection{.{ .function = owner, .report = &report, .width = 4 }};
@@ -21462,4 +21464,9 @@ fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").K
 }
 test "lane regions retain one shot dominating resets before separate preheaders" {
     try checkLaneRegionRegression(.dominating_reset);
+}
+
+test "lane regions prove source checks before packet lowering" {
+    try checkLaneRegionRegression(.checked_index);
+    try checkLaneRegionRegression(.failing_check);
 }

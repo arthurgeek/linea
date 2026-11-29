@@ -154,6 +154,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             .constant, .load_indirect => {},
             .load => if (region.loads[id.index()]) |definition| try work.append(gpa, definition),
             .neg, .int_to_float, .float_extend, .float_truncate => try work.append(gpa, f.unaryOf(id)),
+            .check => try work.append(gpa, f.checkOf(id).value),
             .call => for (f.callOf(id).args) |argument| try work.append(gpa, argument),
             else => {
                 const pair = f.binaryOf(id);
@@ -206,6 +207,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             if (!live[id.index()]) continue;
             const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), region.roles[id.index()].?);
             switch (f.tagOf(id)) {
+                .check => values[id.index()] = values[f.checkOf(id).value.index()].?,
                 .load => if (region.loads[id.index()]) |definition| {
                     values[id.index()] = values[definition.index()].?;
                 } else {
