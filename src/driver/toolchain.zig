@@ -390,7 +390,20 @@ pub fn build(
     io: std.Io,
     opts: Options,
 ) !?Failure {
-    if (try lowerToLlvm(gpa, io, opts.mid, opts.opt)) |f| return f;
+    return buildWithVectorization(gpa, io, opts, .production);
+}
+
+const AutomaticVectorization = enum {
+    production,
+    disabled,
+
+    fn appendCc(self: AutomaticVectorization, gpa: std.mem.Allocator, argv: *std.ArrayList([]const u8)) !void {
+        if (self == .disabled) try argv.appendSlice(gpa, &.{ "-fno-vectorize", "-fno-slp-vectorize" });
+    }
+};
+
+fn buildWithVectorization(gpa: std.mem.Allocator, io: std.Io, opts: Options, vectorization: AutomaticVectorization) !?Failure {
+    if (try lowerToLlvmWithVectorization(gpa, io, opts.mid, opts.opt, vectorization)) |f| return f;
 
     // Each C source becomes an object beside the IR, compiled by the same `cc`
     // at the same level, and instrumented when the runtime is.
@@ -413,6 +426,7 @@ pub fn build(
             objects[i],
             source,
         });
+        try vectorization.appendCc(gpa, &compile);
         try appendSanitizeLink(gpa, &compile, opts.sanitize);
         if (try runTool(gpa, io, .cc, compile.items)) |f| return f;
     }
@@ -436,6 +450,7 @@ pub fn build(
         try std.fmt.allocPrint(gpa, "-O{s}", .{opts.opt}),
         "-Wno-override-module",
     });
+    try vectorization.appendCc(gpa, &argv);
 
     // `-c` stops after the object, which is the whole of the difference. The
     // runtime is not named either: it is what a program starts through, and
@@ -480,6 +495,13 @@ pub fn build(
     try join.appendSlice(gpa, &.{ Tool.cc.command(), "-r", "-o", opts.out_path, module_object });
     try join.appendSlice(gpa, objects);
     return runTool(gpa, io, .cc, join.items);
+}
+
+/// Internal qualification control: explicit vector lowering must work without
+/// either automatic vectorizer, including the requested-loop preparation pass.
+/// This does not add a public compilation mode or alter production defaults.
+pub fn buildWithoutAutomaticVectorizers(gpa: std.mem.Allocator, io: std.Io, opts: Options) !?Failure {
+    return buildWithVectorization(gpa, io, opts, .disabled);
 }
 
 /// Links a C driver against a module already compiled to an object.
@@ -711,6 +733,10 @@ test "GPU images are serialized and checked against Vulkan" {
 /// emitted module and translated LLVM IR remain text. The front half of a
 /// build and assembly dump share this routine.
 fn lowerToLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, opt: []const u8) !?Failure {
+    return lowerToLlvmWithVectorization(gpa, io, mid, opt, .production);
+}
+
+fn lowerToLlvmWithVectorization(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, opt: []const u8, vectorization: AutomaticVectorization) !?Failure {
     const preparation = readPreparation(io, mid.ir) catch |err| switch (err) {
         error.InvalidPreparationMetadata => return .{ .tool = .mlir_opt, .output = try gpa.dupe(u8, "unsupported emitted CPU pipeline metadata") },
         else => return err,
@@ -736,6 +762,7 @@ fn lowerToLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, opt: []co
     if (try runTool(gpa, io, .mlir_translate, &.{
         Tool.mlir_translate.command(), "--mlir-to-llvmir", "-o", mid.assembly, mid.lowered,
     })) |failure| return failure;
+    if (vectorization == .disabled) return null;
     return vectorizeRequested(gpa, io, mid, preparation, opt);
 }
 
@@ -1847,4 +1874,73 @@ test "slow: simd standalone arithmetic preserves guard tails snapshots and publi
             }
         }
     }
+}
+test "explicit vector qualification disables earlier requested loop preparation" {
+    if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return error.UnsupportedNativeQualificationTarget;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const output = try std.fs.path.join(gpa, &.{ directory, "no-vectorizers.o" });
+    const mid = try Intermediates.of(gpa, output);
+    const text =
+        \\module {
+        \\  func.func @explicit_packet(%out: !llvm.ptr, %input: !llvm.ptr) {
+        \\    %value = llvm.load %input {alignment = 4 : i64} : !llvm.ptr -> vector<4xf32>
+        \\    %answer = arith.addf %value, %value : vector<4xf32>
+        \\    llvm.store %answer, %out {alignment = 4 : i64} : vector<4xf32>, !llvm.ptr
+        \\    func.return
+        \\  }
+        \\  func.func @marked_scalar(%out: !llvm.ptr, %input: !llvm.ptr) {
+        \\    %zero = arith.constant 0 : index
+        \\    %limit = arith.constant 64 : index
+        \\    %one = arith.constant 1 : index
+        \\    scf.for %i = %zero to %limit step %one {
+        \\      %index = arith.index_cast %i : index to i64
+        \\      %src = llvm.getelementptr %input[%index] : (!llvm.ptr, i64) -> !llvm.ptr, f32
+        \\      %value = llvm.load %src {alignment = 4 : i64} : !llvm.ptr -> f32
+        \\      %answer = arith.addf %value, %value : f32
+        \\      %dst = llvm.getelementptr %out[%index] : (!llvm.ptr, i64) -> !llvm.ptr, f32
+        \\      llvm.store %answer, %dst {alignment = 4 : i64} : f32, !llvm.ptr
+        \\      scf.yield
+        \\    } {loop_annotation = #llvm.loop_annotation<vectorize = <disable = false>>}
+        \\    func.return
+        \\  }
+        \\}
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = text });
+    if (try verifyEmitted(gpa, io, mid.ir)) |failure| {
+        std.debug.print("no-vectorizers control MLIR: {s}\n", .{failure.output});
+        return error.InvalidQualificationControl;
+    }
+    for ([_][]const u8{ "0", "3" }) |opt| {
+        if (try buildWithoutAutomaticVectorizers(gpa, io, .{ .mid = mid, .out_path = output, .artifact = .object, .runtime_path = null, .opt = opt })) |failure| {
+            std.debug.print("no-vectorizers O{s}: {s}\n", .{ opt, failure.output });
+            return error.NoVectorizerControlBuildFailed;
+        }
+        const llvm = try std.Io.Dir.cwd().readFileAlloc(io, mid.assembly, gpa, .unlimited);
+        // A live force marker makes this a test of the earlier preparation
+        // boundary, not an accidental success because no loop requested it.
+        try testing.expect(try hasRequestedVectorization(io, mid.assembly));
+        const packet_at = std.mem.indexOf(u8, llvm, "@explicit_packet(") orelse return error.MissingExplicitPacket;
+        const packet_end = std.mem.indexOf(u8, llvm[packet_at..], "\n}") orelse return error.UnboundedExplicitPacket;
+        try testing.expect(std.mem.indexOf(u8, llvm[packet_at..][0..packet_end], "fadd <4 x float>") != null);
+        const scalar_at = std.mem.indexOf(u8, llvm, "@marked_scalar(") orelse return error.MissingScalarControl;
+        const scalar_end = std.mem.indexOf(u8, llvm[scalar_at..], "\n}") orelse return error.UnboundedScalarControl;
+        try testing.expect(std.mem.indexOf(u8, llvm[scalar_at..][0..scalar_end], "fadd float") != null);
+        try testing.expect(std.mem.indexOf(u8, llvm[scalar_at..][0..scalar_end], "fadd <") == null);
+    }
+    // Positive control: the unchanged production path still consumes that
+    // same request before -O0. Disabling it for qualification must be local.
+    if (try build(gpa, io, .{ .mid = mid, .out_path = output, .artifact = .object, .runtime_path = null, .opt = "0" })) |failure| {
+        std.debug.print("production request control: {s}\n", .{failure.output});
+        return error.ProductionVectorizerControlBuildFailed;
+    }
+    const llvm = try std.Io.Dir.cwd().readFileAlloc(io, mid.assembly, gpa, .unlimited);
+    const at = std.mem.indexOf(u8, llvm, "@marked_scalar(") orelse return error.MissingScalarControl;
+    const end = std.mem.indexOf(u8, llvm[at..], "\n}") orelse return error.UnboundedScalarControl;
+    try testing.expect(std.mem.indexOf(u8, llvm[at..][0..end], "fadd <") != null);
 }
