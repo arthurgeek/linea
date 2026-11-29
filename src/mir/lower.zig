@@ -2333,25 +2333,14 @@ const Lowerer = struct {
         return info.element;
     }
 
-    fn requestLoopForWrite(self: *Lowerer, place: ExprId, operand: ExprId) !void {
+    /// Retain intent at the indexed access, before dependence or vector
+    /// eligibility is decided. Reads may flow through locals and scalar calls
+    /// into an ordinary destination; neither destination type nor RHS syntax
+    /// is evidence that the source request disappeared.
+    fn requestLoopForElement(self: *Lowerer, expression: ExprId) !void {
         if (self.loops.items.len == 0 or !self.hasRepresentationFacts()) return;
-        if (try self.requestedNumericElement(place) != null) {
+        if (try self.requestedNumericElement(expression) != null)
             self.loops.items[self.loops.items.len - 1].requested = true;
-            return;
-        }
-        // A View keeps ordinary storage and checked accesses. A requested
-        // source element can nevertheless request target-selected arithmetic
-        // for this write loop, without inventing a distinct View type.
-        const target = self.ast.withoutGroups(place);
-        if (self.ast.exprTag(target) != .index) return;
-        const element = try self.requestedNumericElement(operand) orelse return;
-        const receiver = self.ast.binary(target).lhs;
-        const typing = self.types();
-        const held = typing.observedReceiver(try self.typeAt(receiver)).receiver;
-        if (self.typing.raw_accesses.view == .none or typing.declOfType(held) != self.typing.raw_accesses.view) return;
-        const stored = typing.argsOf(typing.instanceOf(held).?)[0];
-        if (stored != element) return;
-        self.loops.items[self.loops.items.len - 1].requested = true;
     }
 
     fn retainLoopRequest(self: *Lowerer, frame: *const LoopFrame) !void {
@@ -2495,7 +2484,12 @@ const Lowerer = struct {
     /// treat as an address.
     fn readThrough(self: *Lowerer, at: InstId, ty: TypeId, span: Span) !InstId {
         if (try self.uninhabitedRead(ty, span)) |unreachable_value| return unreachable_value;
+        self.requestLoopForAddress(at);
         return readStoredValue(self.b, self.block, self.types(), at, ty, span);
+    }
+
+    fn requestLoopForAddress(self: *Lowerer, at: InstId) void {
+        if (self.requested_lends.get(at)) |owner| self.loops.items[owner].requested = true;
     }
 
     /// Writes a part through the address of the bytes it occupies.
@@ -2515,7 +2509,7 @@ const Lowerer = struct {
     /// to check anyway.
     fn writeThrough(self: *Lowerer, at: InstId, ty: TypeId, value: InstId, span: Span) !void {
         if (!self.carriesBytes(ty)) return;
-        if (self.requested_lends.get(at)) |owner| self.loops.items[owner].requested = true;
+        self.requestLoopForAddress(at);
         const tag: Inst.Tag = if (self.isAggregate(ty)) .move_value else .store_indirect;
         _ = try self.emit(tag, ty, span, .{ .binary = .{ .lhs = at, .rhs = value } });
     }
@@ -5075,7 +5069,6 @@ const Lowerer = struct {
         // The operand first, as an assignment evaluates its value first.
         const operand = try self.expr(a.rhs);
         if (try self.typeAt(a.rhs) == .never) return operand;
-        try self.requestLoopForWrite(lhs, a.rhs);
 
         if (self.typing.swizzleOf(lhs)) |swizzle| if (swizzle.count > 1) {
             const right = try self.snapshotSwizzleOperand(operand, try self.typeAt(a.rhs), span);
@@ -5132,7 +5125,6 @@ const Lowerer = struct {
             const ty = try self.typeAt(lhs);
             const value = try self.expr(a.rhs);
             if (try self.typeAt(a.rhs) == .never) return value;
-            try self.requestLoopForWrite(lhs, a.rhs);
             if (self.typing.swizzleOf(lhs)) |swizzle| if (swizzle.count > 1) {
                 const snapshot = try self.snapshotSwizzleOperand(value, ty, span);
                 const base = try self.swizzleBase(swizzle, span);
@@ -5422,6 +5414,11 @@ const Lowerer = struct {
                 try self.expr(b.lhs);
             return self.expr(b.rhs);
         }
+
+        // Value reads, writes and borrowed arguments share this access path.
+        // Retain source intent here, before a caller chooses how to use the
+        // address, rather than depending on the surrounding expression shape.
+        try self.requestLoopForElement(id);
 
         // A bracket the checker routed through an implementation is that
         // implementation's path. Operand divergence is handled first because

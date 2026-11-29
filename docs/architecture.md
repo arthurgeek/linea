@@ -2422,11 +2422,14 @@ inspection callers seed every discovered case. Filtering therefore reduces the
 compiled graph rather than only choosing child processes after compilation.
 
 Source-loop lowering retains `Mir.loop_requests` as exact `(header, latch)`
-block pairs when an indexed write to a numeric array has an explicit request
-in discovery's sealed representation facts, or when a numeric array element
-with that request is written to a canonical checked `View` of the same element
-type. Grouping and copying the indexed source preserve that request. Reading a
-requested array alone does not request a loop. Each source loop owns its pending `continue` edges;
+block pairs when an indexed numeric array read or write has an explicit request
+in discovery's sealed representation facts. Grouping and copying the indexed
+source preserve that request. Recording reads at their lowering site preserves
+intent through local bindings and scalar helper arguments, including borrowed
+indexed arguments and writes to ordinary output arrays or checked views. All
+indexed access paths retain intent when forming their checked address. This records intent even when subsequent
+dependence analysis must retain sequential execution; it does not prove that the
+loop is independent. Each source loop owns its pending `continue` edges;
 nested loops keep separate requests. Retained rows are sized by actual requested
 backedges, and the temporary lists by the active loops' explicit continues.
 The metadata supplies no hardware width, aliasing assumption, dependence proof
@@ -2438,8 +2441,9 @@ legality and instruction selection.
 
 For builtin numeric array lending walks, lowering indexes each active qualified
 element's exact managed address to its owning loop frame. The shared indirect
-write path marks a request only when that place is actually written. Reading a
-qualified array, or writing an unrelated scalar, adds no request. A write from
+read and write paths mark a request when the qualified place is accessed.
+Merely creating an unused lending walk, or writing an unrelated scalar, adds no
+request. A write from
 a nested body marks the owning array walk, not the nested loop. This temporary
 index is bounded by active qualified lends, uses expected constant-time hash lookups per
 write, and is removed on normal and error exits; it supplies no dependence or

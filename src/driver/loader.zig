@@ -12555,7 +12555,7 @@ test "slow: simd fixed schema suffix work is indexed across independent owners" 
     try testing.expect(observed[2] - observed[1] <= 3 * (observed[1] - observed[0]));
 }
 
-test "simd source loop requests follow qualified numeric writes" {
+test "simd source loop requests retain reads independently of recurrence legality" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -12609,6 +12609,10 @@ test "simd source loop requests follow qualified numeric writes" {
                     }
                     requested += 1;
                 }
+            } else if (std.mem.eql(u8, name, "observed")) {
+                // The read retains intent; the accumulator's sequential
+                // dependence is a separate region-analysis obligation.
+                try testing.expectEqual(@as(usize, 1), function.loop_requests.len);
             } else try testing.expectEqual(@as(usize, 0), function.loop_requests.len);
         }
         try testing.expectEqual(@as(usize, 1), plain);
@@ -12789,7 +12793,7 @@ test "requested array element copies request canonical numeric View write loops"
         };
     }
     try testing.expectEqualSlices(usize, &.{ 1, 1, 1, 1, 1 }, &seen);
-    try testing.expectEqualSlices(usize, &.{ 0, 1, 1, 1, 0 }, &counts);
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 1, 1, 1 }, &counts);
 }
 
 test "ordinary loop calls retain read sink and fixed array map without request facts" {
@@ -13004,7 +13008,73 @@ test "slow: ordinary loop calls geometric allocation and retained work stay body
     }
 }
 
-test "simd source lending loops request only actual qualified element writes" {
+test "simd authored loops retain qualified reads through helpers into ordinary output" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn step(value: Float32) -> Float32 { value * 0.75 + value * value * 0.125 }
+        \\fn compute(value: Float32) -> Float32 { step(step(value)) }
+        \\fn transform(values: [Float32; 5]) -> [Float32; 5] {
+        \\    var output: [Float32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        \\    for i in UInt64(0)..5 {
+        \\        let value = values[i]
+        \\        output[i] = compute(value)
+        \\    }
+        \\    output
+        \\}
+        \\fn direct(values: [Float32; 5]) -> [Float32; 5] {
+        \\    var output: [Float32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        \\    for i in UInt64(0)..5 { output[i] = values[i] }
+        \\    output
+        \\}
+        \\fn snapshot(value: borrow Float32) -> Float32 where carries() { *value }
+        \\fn borrowed(values: [Float32; 5]) -> [Float32; 5] {
+        \\    var output: [Float32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        \\    for i in UInt64(0)..5 { output[i] = snapshot(borrow values[i]) }
+        \\    output
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let values: [Float32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
+        \\    let qualified: @simd [Float32; 5] = copy(values)
+        \\    let ordinary = transform(values)
+        \\    let requested = transform(qualified)
+        \\    let ordinary_copy = direct(values)
+        \\    let requested_copy = direct(qualified)
+        \\    let ordinary_borrow = borrowed(values)
+        \\    let requested_borrow = borrowed(qualified)
+        \\    if ordinary_borrow[4] != requested_borrow[4] { return 1 }
+        \\    if ordinary[4].to_bits() == requested[4].to_bits() && ordinary_copy[4] == requested_copy[4] { 0 } else { 1 }
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    var ordinary: [3]usize = .{ 0, 0, 0 };
+    var requested: [3]usize = .{ 0, 0, 0 };
+    for (module.functions, module.origins) |function, origin| {
+        const name = if (origin.decl == .none) "" else semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        const index: usize = if (std.mem.eql(u8, name, "transform")) 0 else if (std.mem.eql(u8, name, "direct")) 1 else if (std.mem.eql(u8, name, "borrowed")) 2 else continue;
+        if (function.loop_requests.len == 0) {
+            ordinary[index] += 1;
+        } else {
+            try testing.expectEqual(@as(usize, 1), function.loop_requests.len);
+            requested[index] += 1;
+        }
+    }
+    try testing.expectEqual([3]usize{ 1, 1, 1 }, ordinary);
+    try testing.expectEqual([3]usize{ 1, 1, 1 }, requested);
+}
+
+test "simd source lending loops retain actual qualified element accesses" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -13067,7 +13137,7 @@ test "simd source lending loops request only actual qualified element writes" {
             try testing.expectEqual(@as(i128, 4), function.constantOf(header[1]));
             nested += 1;
         } else if (std.mem.eql(u8, name, "read_only")) {
-            try testing.expectEqual(@as(usize, 0), function.loop_requests.len);
+            try testing.expectEqual(@as(usize, 1), function.loop_requests.len);
             observed += 1;
         } else try testing.expectEqual(@as(usize, 0), function.loop_requests.len);
     }
