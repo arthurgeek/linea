@@ -2427,9 +2427,12 @@ in discovery's sealed representation facts. Grouping and copying the indexed
 source preserve that request. Recording reads at their lowering site preserves
 intent through local bindings and scalar helper arguments, including borrowed
 indexed arguments and writes to ordinary output arrays or checked views. All
-indexed access paths retain intent when forming their checked address. This records intent even when subsequent
-dependence analysis must retain sequential execution; it does not prove that the
-loop is independent. Each source loop owns its pending `continue` edges;
+indexed access paths retain intent when forming their checked address. Owning
+array walks attribute element extraction to their own loop frame; lending walks
+retain an access when the element is read, written or its address is passed on.
+An unused lend records none, and nested uses retain the owning frame's identity.
+This records intent even when subsequent dependence analysis must retain
+sequential execution; it does not prove that the loop is independent. Each source loop owns its pending `continue` edges;
 nested loops keep separate requests. Retained rows are sized by actual requested
 backedges, and the temporary lists by the active loops' explicit continues.
 The metadata supplies no hardware width, aliasing assumption, dependence proof

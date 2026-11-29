@@ -2875,7 +2875,12 @@ const Lowerer = struct {
         span: Span,
     ) std.mem.Allocator.Error!?InstId {
         if (target != BindingId.none) {
-            if (self.lent.get(target)) |at| return at;
+            if (self.lent.get(target)) |at| {
+                // Passing a lent element's address on is an access too: it
+                // need not pass through readThrough in the current body.
+                self.requestLoopForAddress(at);
+                return at;
+            }
         }
         const local = self.local_of_binding[target.index()];
         if (!self.isIndirect(local)) return null;
@@ -4505,6 +4510,10 @@ const Lowerer = struct {
             .exit = exit,
             .slot = slot,
             .wraps = if (yields) ty else TypeId.poison,
+            // This owning walk already extracted its scalar element before
+            // the frame was installed. Attribute that access to this frame,
+            // rather than an enclosing loop or a later use of the binder.
+            .requested = self.types().numericArrayInfo(try self.typeAt(f.callee)) != null and self.representationMode(f.callee),
         });
         _ = try self.expr(f.args[1]);
         var frame = self.loops.pop().?;

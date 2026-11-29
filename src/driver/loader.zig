@@ -20555,3 +20555,85 @@ test "request shape shared formal projection work grows with actual call edges" 
     // marginal unit for setup/edge ordering, not the quadratic factor of four.
     try testing.expect(second_growth <= first_growth * 3);
 }
+
+test "simd owning and borrowed lending traversals retain only accessed loop intent" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+        \\fn snapshot(value: borrow Float32) -> Float32 where carries() { *value }
+        \\fn owning(sink values: [Float32; 4]) -> Float32 {
+        \\    var total = Float32(0)
+        \\    for value in values { total += value }
+        \\    total
+        \\}
+        \\fn lent_borrow(values: [Float32; 4]) -> Float32 {
+        \\    var total = Float32(0)
+        \\    for read cell in values { total += snapshot(borrow cell) }
+        \\    total
+        \\}
+        \\fn nested_owning(sink values: [Float32; 4]) -> Float32 {
+        \\    var total = Float32(0)
+        \\    for value in values {
+        \\        for _ in UInt8(0)..2 { total += value }
+        \\    }
+        \\    total
+        \\}
+        \\fn nested_lent(values: [Float32; 4]) -> Float32 {
+        \\    var total = Float32(0)
+        \\    for read cell in values {
+        \\        for value in [Float32(1), 2.0] { total += snapshot(borrow cell) + value }
+        \\    }
+        \\    total
+        \\}
+        \\fn unused(values: [Float32; 4]) -> UInt8 {
+        \\    var total = UInt8(0)
+        \\    for read _cell in values { total += 1 }
+        \\    total
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+        \\    let requested: @simd [Float32; 4] = copy(plain)
+        \\    let owned_plain = owning(copy(plain))
+        \\    let owned_requested = owning(copy(requested))
+        \\    let nested_plain = nested_owning(copy(plain))
+        \\    let nested_requested = nested_owning(copy(requested))
+        \\    if owned_plain == owned_requested && nested_plain == nested_requested && lent_borrow(plain) == lent_borrow(requested) && nested_lent(plain) == nested_lent(requested) && unused(plain) == unused(requested) { 0 } else { 1 }
+        \\}
+    );
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    var counts = [_][2]usize{.{ 0, 0 }} ** 4;
+    var unused_count: usize = 0;
+    for (module.functions, module.origins) |function, origin| {
+        const name = if (origin.decl == .none) "" else semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        for ([_][]const u8{ "owning", "lent_borrow", "nested_owning", "nested_lent" }, 0..) |expected, i| {
+            if (!std.mem.eql(u8, name, expected)) continue;
+            std.debug.print("traversal {s}: {d} requests\n", .{ name, function.loop_requests.len });
+            try testing.expect(function.loop_requests.len <= 1);
+            counts[i][function.loop_requests.len] += 1;
+            if (function.loop_requests.len == 1) {
+                // Only the requested four-element frame owns the intent;
+                // neither the enclosing range nor the inner plain array does.
+                const header = function.instsOf(function.loop_requests[0].header);
+                try testing.expectEqual(@as(usize, 3), header.len);
+                try testing.expectEqual(@as(i128, 4), function.constantOf(header[1]));
+            }
+        }
+        if (std.mem.eql(u8, name, "unused")) {
+            try testing.expectEqual(@as(usize, 0), function.loop_requests.len);
+            unused_count += 1;
+        }
+    }
+    for (counts) |count| try testing.expectEqualDeep([_]usize{ 1, 1 }, count);
+    try testing.expectEqual(@as(usize, 2), unused_count);
+}
