@@ -34,13 +34,13 @@ current == "lin.;main" && /func.call @"lin[.]array_kernel;multiply/ {
     if ($0 !~ /: \(!llvm[.]ptr, !llvm[.]ptr, !llvm[.]ptr\) -> \(\)/)
         fail("source call does not use the ordinary array ABI")
 }
-current in functions && /^[ 	]*%[[:alnum:]_.]+ = arith[.]mulf / {
-    if ($0 ~ /: vector<4xf32>( loc[(]|$)/) vector[current]++
-    else if ($0 ~ /: f32( loc[(]|$)/) scalar[current]++
-    else fail("multiply has an unexpected floating-point shape")
-}
 /^  }$/ { current = "" }
 END {
+    for (f in functions) {
+        vector[f] = wf_count(f,"mulf","f32",1)
+        scalar[f] = wf_count(f,"mulf","f32",0)
+        wf_require(f,"mulf","f32",4,1)
+    }
     if (definitions != 2) fail("expected two source multiply bodies, found " definitions)
     if (calls != 2) fail("expected two direct source calls, found " calls)
     if (calls == 2) {
@@ -50,9 +50,9 @@ END {
         if (functions[plain] != 1 || scalar[plain] < 1 || vector[plain] != 0)
             fail("ordinary source call must select scalar multiplication")
         if (functions[qualified] != 1 || vector[qualified] != 1 || scalar[qualified] != 0)
-            fail("qualified source call must select vector<4xf32> multiplication")
+            fail("qualified source call must select width-free logical-four multiplication")
     }
     if (failed) exit 1
     print "ordinary source call selects scalar multiplication"
-    print "qualified source call selects vector<4xf32> multiplication"
+    print "qualified source call selects width-free logical-four multiplication"
 }

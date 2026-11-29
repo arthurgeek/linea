@@ -48,22 +48,16 @@ current == "lin.;main" && /"llvm.intr.memcpy"/ {
     if (source in loaded) loaded[destination] = loaded[source]
 }
 /func.call @"/ { if (store(symbol($0))) store_calls++ }
-consumer(current) && /^[ \t]*%[^ ]+ = arith[.]mulf / {
-    if ($0 ~ /: f32( loc[(]|$)/) scalar[current]++
-    else if ($0 ~ /: vector<3xf32>( loc[(]|$)/) v3[current]++
-    else if ($0 ~ /: vector<4xf32>( loc[(]|$)/) v4[current]++
-    else if ($0 ~ /: vector<1xf32>( loc[(]|$)/) v1[current]++
-    else fail("consumer multiplication has wrong vector shape")
-}
 /^  }$/ { current = "" }
 END {
+ for(f in definitions) {scalar[f]=wf_count(f,"mulf","f32",0);logical[f]=wf_count(f,"mulf","f32",1);wf_require(f,"mulf","f32",width(f),1)}
     if (load_calls != 4 || load_bodies != 2) fail("public load source calls/bodies missing")
     if (store_calls != 4 || store_bodies != 2) fail("ordinary/requested public stores missing")
     for (n = 3; n <= 5; n += 2) {
         plain = "lin.array_kernel;twice[" n "]"; requested = plain "$21simd[1]"
         if (definitions[plain] != 1 || definitions[requested] != 1) fail("expected ordinary/requested consumer bodies at width " n)
-        if (scalar[plain] < 1 || v3[plain] + v4[plain] + v1[plain] != 0) fail("ordinary control was promoted at width " n)
-        if (scalar[requested] != 0 || (n == 3 ? v3[requested] != 1 || v4[requested] + v1[requested] != 0 : v4[requested] != 1 || v1[requested] != 1 || v3[requested] != 0)) fail("requested consumer lacks exact vector chunks/tail")
+        if (scalar[plain] < 1 || logical[plain] != 0) fail("ordinary control was promoted at width " n)
+        if (scalar[requested] != 0 || logical[requested]!=1) fail("requested consumer lacks exact logical loop extent")
         if (calls[n] != 5) fail("expected five source consumer calls at width " n)
         for (i = 1; i <= 5; i++) {
             expected = i == 1 || i == 5 ? plain : requested
@@ -72,6 +66,6 @@ END {
         }
     }
     if (failed) exit 1
-    print "public partial loads feed exact width3/width5 vector consumers"
+    print "public partial loads feed exact logical width3/width5 requested consumers"
     print "ordinary controls and plain/requested partial-store ABI retained"
 }

@@ -73,7 +73,7 @@ true of a different implementation.
 | [0208](0208-defer-let-binds-and-schedules-its-release.md) | `defer let` binds a value and schedules its release | Accepted; extends 0063 and narrows 0104's no-scheduling sentence to "never without a written `defer`" |
 | [0203](0203-zip-and-skip-require-discardable-items-and-zip-is-left-biased.md) | `zip` and `skip` require the items they dispose of to be Discardable, and `zip` is left-biased | Accepted; extends 0192; extended by 0245 |
 | [0245](0245-iterator-adapters-are-lazy.md) | Iterator adapters are lazy, reversal needs a double-ended source, and only a terminal allocates | Accepted; extends 0192 and 0203 |
-| [0017](0017-failure-is-a-trap-or-a-value.md) | Failure is either a trap or a value, never both | Accepted; refined by 0106; extended by 0305 |
+| [0017](0017-failure-is-a-trap-or-a-value.md) | Failure is either a trap or a value, never both | Accepted; refined by 0106; extended by 0305 and 0325 |
 | [0018](0018-the-integer-model.md) | Fixed-width integers, literals typed by context, conversions explicit | Accepted; extended by 0092, 0152, 0207 and 0226 |
 | [0019](0019-entry-point-is-main-returning-u8.md) | A program is `fn main() -> u8` | Superseded by 0024 |
 | [0020](0020-a-constant-expression-is-defined.md) | A constant expression is defined by the language, not discovered by a pass | Accepted; extended by 0059, 0078, 0083, 0127, 0140, 0146, 0157 and 0311 |
@@ -147,6 +147,7 @@ true of a different implementation.
 | [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310 |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |
+| [0325](0325-function-preconditions-are-declaration-local-entry-checks.md) | Function preconditions are declaration-local entry checks | Accepted; extends 0017 and 0107 |
 | [0084](0084-test-is-a-reserved-word-not-a-contextual-one.md) | `test` is a reserved word, not a contextual one | Accepted; function-modifier premise superseded by 0277 |
 | [0247](0247-a-test-in-an-impl-is-a-member-of-nothing.md) | A test in an inherent `impl` is a member of nothing | Accepted; extended by 0269; namespace clause superseded by 0277 |
 | [0269](0269-a-test-in-a-trait-declaration-is-a-member-of-nothing.md) | A test in a trait declaration is a member of nothing | Accepted; extends 0247; namespace clause superseded by 0277 |
@@ -168,7 +169,7 @@ true of a different implementation.
 | [0101](0101-a-library-publishes-what-it-exports.md) | A library publishes what it exports, under the name its source spells | Accepted; extends 0096; extended by 0228 |
 | [0106](0106-a-non-completing-expression-has-type-never.md) | A non-completing expression has type `Never` | Accepted; refines 0072, preserves 0017; extended by 0305 |
 | [0305](0305-a-call-site-is-a-parameter-default-the-compiler-fills.md) | A call site is a parameter default the compiler fills: `at: Location = caller`, and `panic(message, at)` | Accepted; extends 0017 and 0106 |
-| [0107](0107-a-trailing-where-predicate-constrains-any-open-type-expression.md) | A trailing `where` predicate constrains any open type expression | Accepted; extended by 0306 |
+| [0107](0107-a-trailing-where-predicate-constrains-any-open-type-expression.md) | A trailing `where` predicate constrains any open type expression | Accepted; extended by 0306 and 0325 |
 | [0306](0306-a-where-clause-may-equate-two-types.md) | A `where` clause may equate two types | Accepted; extends 0107 and 0192 |
 | [0108](0108-an-internal-name-stops-at-its-root.md) | An internal name stops at its loaded root | Accepted; extended by 0229 |
 | [0229](0229-an-application-depends-on-a-library-by-path.md) | An application depends on a library by path | Accepted; extends 0096, 0108, 0111 and 0171; extended by 0228 and 0280 |

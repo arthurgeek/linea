@@ -208,9 +208,8 @@ Start with [numerical values](docs/learn/16-numerical-values.md) and
 [shared tensor pipeline](examples/tensor_pipeline.lin) runs one algorithm on both
 storage types; [numerical GPU work](examples/numerical_gpu.lin) uses local
 vectors and matrices inside an ordinary mapped function. The
-[Execution benchmark](examples/benchmark_execution/main.lin) checks matching output
-bits and compares ordinary and SIMD array work sequentially, on threads and on
-fibers, alongside resident GPU work and upload-compute-download.
+[Execution benchmark](examples/benchmark_execution/main.lin) runs one computation
+on ordinary CPU arrays, SIMD-requested CPU arrays, CPU workers and the GPU.
 [Measuring a workload](docs/learn/17-benchmarks.md) explains the timing
 boundaries and how to compare results on your hardware.
 
@@ -257,7 +256,7 @@ The lower-level `emit-mlir` command retains its exact complete output contract.
 - [notes](examples/notes/main.lin): CLI note-taking app with subcommands, tabular rendering, and atomic JSON persistence.
 - [guest-book](examples/guest-book/main.lin): full-stack web application combining SQLite, C FFI, concurrent HTTP routing, cookies, and HTML templating.
 - [delivery routes](examples/delivery_routes.lin): bounded task mapping, streaming results, and fibers on a shared loop.
-- [Execution benchmark](examples/benchmark_execution/main.lin): ordinary and SIMD arrays, sequential and parallel CPU policies, GPU execution, and explicit compute and transfer costs.
+- [Execution benchmark](examples/benchmark_execution/main.lin): a simple comparison of one scalar computation on ordinary CPU arrays, SIMD-requested arrays, CPU workers and the GPU.
 - [All examples](examples/README.md): complete programs from introductory scripts to network services.
 
 ## Learn

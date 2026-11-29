@@ -1,0 +1,54 @@
+import std.mem
+import std.env
+import std.io
+import std.bench
+
+// Same ordinary container algorithm, exercised with a runtime-selected body.
+fn map_owned[T, R, F: fn(sink item: T) -> R](sink input: mem.Vec[T], body: F) -> mem.Vec[R] where carries(input, body) {
+    var output: mem.Vec[R] = mem.Vec.new()
+    &output.reserve(input.length()).unwrap()
+    var cursor = input.drain()
+    for item in &cursor {
+        &output.push(body(item)).unwrap()
+    }
+    cursor.finish().unwrap()
+    output
+}
+
+fn leaf(value: Float32) -> Float32 {
+    let half = value * 0.5
+    let shifted = half + 1.0
+    shifted * 0.75
+}
+
+fn pure(sink value: Float32) -> Float32 {
+    leaf(leaf(value))
+}
+
+fn effectful(sink value: Float32) -> Float32 {
+    io.println("effect {value}").unwrap()
+    pure(value)
+}
+
+fn main() -> UInt8 {
+    let count = bench.black_box(UInt64(17))
+    let first = mem.Vec.from_fn(count, |index| Float32(index + 1)).unwrap()
+    defer let known = bench.black_box(map_owned(first, pure))
+    let second = mem.Vec.from_fn(count, |index| Float32(index + 1)).unwrap()
+    let chosen: fn(sink item: Float32) -> Float32 = if env.args().count() == 1 {
+        pure
+    } else {
+        effectful
+    }
+    defer let selected = bench.black_box(map_owned(second, chosen))
+    if known.length() != count || selected.length() != count {
+        return 1
+    }
+    let words: [UInt32; 17] = [1066795008, 1067974656, 1069154304, 1070333952, 1071513600, 1072693248, 1073807360, 1074397184, 1074987008, 1075576832, 1076166656, 1076756480, 1077346304, 1077936128, 1078525952, 1079115776, 1079705600]
+    for index in UInt64(0)..count {
+        if known[index].to_bits() != words[index] || selected[index].to_bits() != words[index] {
+            return 2
+        }
+    }
+    0
+}

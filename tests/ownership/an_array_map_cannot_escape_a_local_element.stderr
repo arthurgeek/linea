@@ -1,0 +1,7 @@
+error[O-Escapes]: this boundary carries an observation from an owner its signature does not permit
+  --> tests/ownership/an_array_map_cannot_escape_a_local_element.lin:15:5
+   |
+15 |     items.map(same)
+   |     ^^^^^^^^^^^^^^^ escape observations only from the signature's declared sources
+   |
+   = help: `owner` belongs to `escape` and ends when it returns, so nothing returned may observe it

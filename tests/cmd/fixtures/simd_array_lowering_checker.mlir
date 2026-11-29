@@ -13,10 +13,28 @@ module {
     func.return
   }
   func.func private @"lin.array_kernel;multiply$21simd[10]"(%out: !llvm.ptr, %left: !llvm.ptr, %right: !llvm.ptr) {
-    %a = llvm.load %left : !llvm.ptr -> vector<4xf32>
-    %b = llvm.load %right : !llvm.ptr -> vector<4xf32>
-    %vector_product = arith.mulf %a, %b : vector<4xf32>
-    llvm.store %vector_product, %out : vector<4xf32>, !llvm.ptr
+    %bytes = arith.constant 16 : i64
+    %temporary = llvm.alloca %bytes x i8 {alignment = 4 : i64} : (i64) -> !llvm.ptr
+    %zero = arith.constant 0 : index
+    %limit = arith.constant 4 : index
+    %step = arith.constant 1 : index
+    %stride = arith.constant 4 : i64
+    scf.for %index = %zero to %limit step %step {
+      %i = arith.index_cast %index : index to i64
+      %offset = arith.muli %i, %stride : i64
+      %left_lane = llvm.getelementptr %left[%offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+      %right_lane = llvm.getelementptr %right[%offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+      %out_lane = llvm.getelementptr %temporary[%offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+      %a = llvm.load %left_lane {alignment = 4 : i64} : !llvm.ptr -> f32
+      %b = llvm.load %right_lane {alignment = 4 : i64} : !llvm.ptr -> f32
+      %vector_product = arith.mulf %a, %b : f32
+      %nan = arith.cmpf uno, %vector_product, %vector_product : f32
+      %quiet = arith.constant 0x7FC00000 : f32
+      %canonical = arith.select %nan, %quiet, %vector_product : i1, f32
+      llvm.store %canonical, %out_lane {alignment = 4 : i64} : f32, !llvm.ptr
+      scf.yield
+    } {loop_annotation = #llvm.loop_annotation<vectorize = <disable = false>>}
+    "llvm.intr.memcpy"(%out, %temporary, %bytes) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
     func.return
   }
   func.func private @"lin.unrelated;vector"(%left: vector<4xf32>, %right: vector<4xf32>) -> vector<4xf32> {

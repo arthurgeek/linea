@@ -11,7 +11,6 @@ function helper(name, text, fields, arity) {
     qualified = name ~ /[$]21simd\[[01]+\]$/
     return 1
 }
-function width(line, text) { text = line; sub(/^.*vector</, "", text); sub(/x.*$/, "", text); return text + 0 }
 FNR == NR {
     if ($0 ~ /^#/ || NF == 0) next
     if (NF != 7) { fail("malformed expectation row"); next }
@@ -34,35 +33,6 @@ FNR == NR {
     if (current == "lin.;main") root_calls[target]++
     if (root_caller(current) && helper(target)) { caller[++edges] = current; called[edges] = target }
 }
-current in body_key && /^[ \t]*%[[:alnum:]_.]+ = / && /vector</ {
-    k = body_key[current]
-    if (!requested[current]) { fail("plain helper contains vector instructions: " current); next }
-    w = width($0)
-    native = 128 / bits[k]
-    expected = count[k] < native ? count[k] : native
-    tail = count[k] > native ? count[k] % native : 0
-    if (w != expected && (tail == 0 || w != tail)) { fail("wrong chunk width in " current); next }
-    if (op[k] == "select") {
-        if ($0 ~ / = arith[.]select /) {
-            type = ": vector<" w "xi1>, vector<" w "x" element[k] ">( loc[(]|$)"
-            if ($0 !~ type) fail("wrong selection shape in " current)
-            selected[current, w]++
-        }
-        if ($0 ~ / = arith[.]cmpi ne,/ && $0 ~ (": vector<" w "xi8>( loc[(]|$)")) mask[current, w]++
-    } else if ($0 ~ / = arith[.]cmp[fi] /) {
-        type = ": vector<" w "x" element[k] ">( loc[(]|$)"
-        if ($0 !~ (" = arith[.]cmp[fi] " predicate[k] ",") || $0 !~ type) fail("wrong comparison predicate/type in " current)
-        compared[current, w]++
-    } else if ($0 ~ / = arith[.]extui / && $0 ~ (": vector<" w "xi1> to vector<" w "xi8>( loc[(]|$)")) bytes[current, w]++
-}
-current in body_key && /^[ \t]*llvm[.]store / && /vector</ {
-    k = body_key[current]
-    w = width($0)
-    storage_element = op[k] == "select" ? element[k] : "i8"
-    alignment = op[k] == "select" ? bits[k] / 8 : 1
-    if (!requested[current] || $0 !~ (": vector<" w "x" storage_element ">, !llvm[.]ptr") || $0 !~ ("alignment = " alignment " : i64")) fail("wrong vector output storage/alignment in " current)
-    stores[current, w]++
-}
 /^  }$/ { current = "" }
 END {
     for (i = 1; i <= edges; i++) if (root_calls[caller[i]] > 0) referenced[called[i]]++
@@ -74,15 +44,17 @@ END {
         if (bodies[name] != 1) { fail("helper body is duplicated: " name); continue }
         if (!requested[name]) { plain[k]++; continue }
         vector[k]++
-        native = 128 / bits[k]; first = count[k] < native ? count[k] : native
-        tail = count[k] > native ? count[k] % native : 0
-        for (part = 0; part < (tail == 0 ? 1 : 2); part++) {
-            w = part == 0 ? first : tail
-            if (op[k] == "select") {
-                if (selected[name, w] != 1 || mask[name, w] != 1) fail("missing vector selection/Bool-byte condition in " name)
-            } else if (compared[name, w] != 1 || bytes[name, w] != 1) fail("missing exact comparison/Bool-byte output in " name)
-            if (stores[name, w] != 1) fail("missing exact vector output store in " name)
+        element_type=element[k]
+        if(op[k]=="select") {
+            if(wf_count(name,"select",element_type,1)!=1 || wf_count(name,"cmpi:ne","i8",1)!=1 || wf_count(name,"load","i8",1)!=(element_type=="i8"?3:1)) fail("missing logical selection/Bool-byte condition in " name)
+            wf_require(name,"select",element_type,count[k],1);wf_require(name,"cmpi","i8",count[k],1)
+        } else {
+            compare_op=element_type ~ /^f/ ? "cmpf" : "cmpi"
+            if(wf_count(name,compare_op ":" predicate[k],element_type,1)!=1 || wf_count(name,"extui","i1 to i8",1)!=1) fail("missing exact comparison/Bool-byte output in " name)
+            wf_require(name,compare_op,element_type,count[k],1)
         }
+        if(wf_count(name,"store",op[k]=="select"?element_type:"i8",1)!=1) fail("missing exact logical output store in " name)
+
     }
     for (k in wanted) {
         if (vector[k] < 1) fail("no qualified source helper for " k)
@@ -92,5 +64,5 @@ END {
     if (rows < 1) fail("no operation/type/count expectations")
     if (failed) exit 1
     print "numeric mask helper operation/type/count rows checked: " rows
-    print "plain source controls and exact native/tail vector predicates retained"
+    print "plain source controls and exact width-free logical predicates retained"
 }

@@ -52,6 +52,47 @@ the next position; `.x` and `.y` select its coordinates before the board's bound
 are checked. Keeping both offsets together avoids parallel tables whose indexes
 must stay aligned.
 
+## Mapping a scalar function
+
+Import `std.num` and bring `num.Mappable` into scope to map a scalar function
+over a fixed array. The result has the same element type and length; mapping
+observes the source and produces an independent array. The element type must
+be `Copyable`. Calls visit elements in increasing index order, and an empty
+array never invokes the body.
+
+The result keeps the observations carried by its elements and callback. Their
+owners must remain alive, as with other containers; mapping does not extend an
+owner's lifetime. See [Borrowing](06-borrowing.md) for observation contracts and
+the difference between observing a captured binding and moving its value into
+a closure.
+
+```linea
+import std.io
+import std.num
+
+use num.Mappable
+
+fn double(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let values: [Float32; 3] = [1.0, 2.0, 3.0]
+    let doubled = values.map(double)
+    io.println("[{doubled[0]}, {doubled[1]}, {doubled[2]}]")?
+    .Ok(0)
+}
+```
+
+```text
+[2.0, 4.0, 6.0]
+```
+
+Array mapping performs no heap allocation. A tensor's `map` uses its storage
+backend and can fail, so tensor calls return a `Result`. Both accept an
+ordinary scalar numerical function; the [execution benchmark](17-benchmarks.md)
+shows that function running on CPU arrays and a GPU tensor.
+
 ## Explicit SIMD through ordinary array functions
 
 Qualify an array type with `@simd` to request SIMD arithmetic. Its element
@@ -270,3 +311,11 @@ particular, the library implementations of `num.dot` and `num.hadamard` use
 ordinary iterators and currently return `UnsupportedFunction` when selected for
 device execution. They remain ordinary CPU operations; an unsupported function
 never acquires different arithmetic or an implicit CPU fallback.
+
+
+`std.simd.load_partial` and `store_partial` declare the ordinary function
+requirement `where requires(active <= lanes)`. A direct call with a known false
+count relation is a compiler error; a dynamic count is checked at function entry.
+Source and destination span bounds remain separate checks before element access.
+These requirements also work on ordinary user functions; they are independent
+of the array's `@simd` lowering request. See [Requiring valid inputs](01-linea-in-an-hour.md#requiring-valid-inputs).

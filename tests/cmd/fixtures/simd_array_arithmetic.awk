@@ -2,14 +2,13 @@
 # Calls are plain/Q pairs in source order, including repeated floating edge cases.
 function symbol(line) { sub(/^.*@"/, "", line); sub(/".*$/, "", line); return line }
 function base(name) { sub(/[$]21simd\[[01]+\]$/, "", name); return name }
-function vec(lanes, element) { return "vector<" lanes "x" element ">" }
 function fail(message) { print "SIMD source arithmetic: " message > "/dev/stderr"; failed = 1 }
 NR == FNR {
     if ($0 ~ /^#/ || NF == 0) next
     if (NF != 11 || $1 in opcode) { fail("invalid or duplicate expectation row"); next }
     order[++rows] = $1
     opcode[$1] = "arith." $2; compute[$1] = $3; storage[$1] = $4
-    count[$1] = $5; chunk[$1] = $6; canonical[$1] = $7
+    count[$1] = $5; canonical[$1] = $7
     guards[$1] = $8; arity[$1] = $9; signedness[$1] = $10; scalar_opcode[$1] = "arith." $11
     next
 }
@@ -30,44 +29,22 @@ current == "lin.;main" && /func.call @"lin[.]arithmetic;/ {
     targets[called, n] = target
 }
 current in functions {
-    if ($0 ~ /^[ \t]*%[[:alnum:]_.]+ = "llvm[.]intr[.][su]mul[.]with[.]overflow"/ && opcode[row] == "arith.muli") scalar[current]++
-    if ($0 ~ /tensor</) fail(row " used tensor rather than vector lowering")
-    if ($0 ~ /^[ \t]*%[[:alnum:]_.]+ = arith[.]/) {
-        operation = $3
-        if ($0 ~ /fastmath|reassoc|contract|arith[.]fma/) fail(row " relaxed strict arithmetic")
-        if (operation == opcode[row]) {
-            if (index($0, ": " vec(chunk[row], compute[row]))) full[current]++
-            else if (index($0, ": " vec(count[row] % chunk[row], compute[row]))) tail[current]++
-            else if ($0 !~ /vector</ && operation == scalar_opcode[row]) scalar[current]++
-            else if ($0 ~ /vector</) fail(row " used wrong computed vector shape")
+    if($0 ~ /tensor<|vector<|fastmath|reassoc|contract|arith[.]fma/) fail(row " changed strict width-free lowering")
+    if(current ~ /[$]21simd/) {
+        if($0 ~ /scf.for /) phase[current]++
+        if($0 ~ /func.call @linea_trap/) {if(phase[current]!=1)fail(row " trap after validation phase");trapped[current]++}
+        if($0 ~ /^[ \t]*llvm[.]store / && $0 !~ /: !llvm[.]ptr,/ && guards[row]!="none" && (phase[current]!=2 || !trapped[current])) fail(row " publishes before complete validation")
+        if(phase[current]==1 && guards[row]=="overflow" && $3==opcode[row] && !wf_index[current,$1] && wf_type($0)!=compute[row]) fail(row " wrong widened validation arithmetic")
+        if($3=="arith.andi") ands[current]++
+        if($0 ~ /iter_args[(]/) carried[current]++
+        if($3=="arith.minui") reduced[current]++
+        if($0 ~ /scf.yield.*: i1/) reduced[current]++
+        if($0 ~ /"llvm[.]intr[.]memcpy"[(]%sret,/) {
+            text=$0;sub(/^.*"llvm[.]intr[.]memcpy"[(]/,"",text);sub(/[)].*$/,"",text);split(text,args,",");gsub(/^[ \t]+|[ \t]+$/,"",args[3])
+            if(wf_constant[current,args[3]]!=count[row]*substr(storage[row],2)/8)fail(row " changes complete result extent")
+            if(guards[row]!="none" && (phase[current]!=2 || !trapped[current]))fail(row " copies before guards")
+            copies[current]++
         }
-        if (operation != opcode[row] && operation == scalar_opcode[row] && $0 !~ /vector</) scalar[current]++
-        if (operation == "arith.cmpf" && $4 == "uno,") nan[current]++
-        if (operation == "arith.select") selected[current]++
-        if (operation == "arith.cmpi") compared[current]++
-        if (operation == "arith.andi" && $0 ~ /: vector</) ands[current]++
-        if (operation == "arith.extsi" || operation == "arith.extui") {
-            expected = signedness[row] == "s" ? "arith.extsi" : "arith.extui"
-            if (operation != expected) fail(row " used wrong integer extension")
-            extended[current]++
-        }
-        if (operation == "arith.trunci") truncated[current]++
-    }
-    if ($0 ~ /vector[.]reduction <(or|minui)>/) reduced[current]++
-    if ($0 ~ /func.call @linea_trap/) trapped[current]++
-    if ($0 ~ /^[ \t]*%[[:alnum:]_.]+ = llvm[.]load/ && index($0, "-> vector<")) {
-        if (index($0, "-> " vec(chunk[row], storage[row]))) loaded[current, "full"]++
-        else if (index($0, "-> " vec(count[row] % chunk[row], storage[row]))) loaded[current, "tail"]++
-        else fail(row " loaded wrong storage vector shape")
-        alignment = substr(storage[row], 2) / 8
-        if (!index($0, "{alignment = " alignment " : i64}")) fail(row " overstates scalar alignment")
-    }
-    if ($0 ~ /^[ \t]*llvm[.]store/ && index($0, ": vector<")) {
-        if (index($0, ": " vec(chunk[row], storage[row]) ",")) stored[current, "full"]++
-        else if (index($0, ": " vec(count[row] % chunk[row], storage[row]) ",")) stored[current, "tail"]++
-        else fail(row " stored wrong storage vector shape")
-        alignment = substr(storage[row], 2) / 8
-        if (!index($0, "{alignment = " alignment " : i64}")) fail(row " overstates scalar alignment")
     }
 }
 /^  }$/ { current = ""; row = "" }
@@ -80,18 +57,24 @@ END {
         if (p == q || functions[p] != 1 || functions[q] != 1) fail(r " shares source call targets")
         for (j = 1; j <= calls[r]; ++j)
             if (targets[r, j] != (j % 2 ? p : q)) fail(r " source call cohort changed")
-        if (scalar[p] < 1 || full[p] || tail[p]) fail(r " plain body is not scalar")
-        parts = count[r] % chunk[r] ? 2 : 1
-        if (full[q] != 1 || tail[q] != parts - 1 || scalar[q]) fail(r " lacks exact computed native/tail vectors")
-        if (loaded[q, "full"] != arity[r] - 1 || loaded[q, "tail"] != (parts - 1) * (arity[r] - 1) || stored[q, "full"] != 1 || stored[q, "tail"] != parts - 1) fail(r " has incorrect exact-width storage accesses")
-        if (canonical[r] && (nan[q] != parts || selected[q] != parts)) fail(r " lacks per-chunk canonical NaN selection")
-        if (guards[r] != "none") {
-            if (extended[q] != parts * (arity[r] - 1) || truncated[q] != parts) fail(r " lacks checked widening/narrowing")
-            if (!compared[q] || !reduced[q] || !trapped[q]) fail(r " lacks scalar-equivalent integer guards")
-            if (guards[r] == "division" && signedness[r] == "s" && !ands[q]) fail(r " lacks combined min/-1 guard")
+        operation=opcode[r];sub(/^arith[.]/,"",operation)
+        plain_operation=scalar_opcode[r];sub(/^arith[.]/,"",plain_operation)
+        # Ordinary integer lowering may use overflow intrinsics; its actual
+        # selected body must retain ordinary scalar arithmetic or checks.
+        if(wf_count(p,plain_operation,storage[r] ~ /^f/ ? storage[r] : "*",0)<1)fail(r " plain body lacks scalar operation")
+        if(phase[q]!=(guards[r]=="none"?1:2) || copies[q]!=1)fail(r " lacks exact scalar logical phases/final snapshot")
+        if(wf_count(q,operation,storage[r],1)!=1)fail(r " lacks exact narrow logical operation")
+        wf_require(q,operation,storage[r],count[r],1)
+        expected_reads=(arity[r]-1)*(guards[r]=="none"?1:2)
+        if(wf_count(q,"load",storage[r],1)!=expected_reads || wf_count(q,"store",storage[r],1)!=1)fail(r " changes logical storage accesses")
+        if(guards[r]!="none") {
+            if(!carried[q] || !reduced[q] || !trapped[q] || wf_guards[q]!=trapped[q])fail(r " lacks complete validation reduction/guards")
+            if(guards[r]=="division" && signedness[r]=="s" && !ands[q])fail(r " loses combined signed overflow guard")
+            if(guards[r]=="division" && reduced[q]!=(signedness[r]=="s"?2:1))fail(r " loses first-invalid-lane ordering")
         }
+
     }
     if (failed) exit 1
-    print "116 source arithmetic shapes select scalar/plain and checked vector/qualified bodies"
-    print "native chunks, exact tails, scalar alignment, strict NaNs and integer guard IR verified"
+    print "116 source arithmetic shapes select ordinary/plain and width-free requested bodies"
+    print "logical extents, scalar alignment, strict NaNs and ordered integer guard IR verified"
 }

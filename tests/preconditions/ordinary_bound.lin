@@ -1,0 +1,12 @@
+fn bounded(active: UInt64, lanes: UInt64) -> UInt64
+where requires(active <= lanes) {
+    active
+}
+
+fn main() -> UInt8 {
+    if bounded(lanes: 3, active: 2) == 2 {
+        0
+    } else {
+        1
+    }
+}

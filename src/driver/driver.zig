@@ -90,7 +90,7 @@ pub const exit_io: u8 = 74;
 /// classified before this is asked.
 fn refusalStatus(tool: toolchain.Tool) u8 {
     return switch (tool) {
-        .mlir_opt, .mlir_translate, .spirv_val => exit_defect,
+        .mlir_opt, .mlir_translate, .llvm_opt, .spirv_val => exit_defect,
         .cc => exit_io,
     };
 }
@@ -98,6 +98,7 @@ fn refusalStatus(tool: toolchain.Tool) u8 {
 test "a refusal of generated text is a defect, and a link failure is not" {
     try std.testing.expectEqual(exit_defect, refusalStatus(.mlir_opt));
     try std.testing.expectEqual(exit_defect, refusalStatus(.mlir_translate));
+    try std.testing.expectEqual(exit_defect, refusalStatus(.llvm_opt));
     try std.testing.expectEqual(exit_io, refusalStatus(.cc));
 }
 
@@ -1405,7 +1406,9 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
 
                 if (is_test) {
                     if (!sink.hasErrors()) {
-                        if (try lower(gpa, &settled.expanded, res, typing, disposals, &sink, purpose)) |lowered| {
+                        const case_roots = try runner.selectCases(gpa, res.tests, filter);
+                        defer gpa.free(case_roots);
+                        if (try @import("../mir/lower.zig").lowerProgramCases(gpa, &settled.expanded, res, typing, disposals, &sink, purpose, case_roots)) |lowered| {
                             // Beside nothing the user wrote. `run` builds next
                             // to the source so an interrupted one leaves
                             // something recognisable, and that is wrong here

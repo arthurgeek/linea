@@ -183,13 +183,21 @@ pub fn verify(
     defer z_fns.end();
     var enum_parts: Members.EnumParts = .{ .gpa = gpa };
     defer enum_parts.deinit();
+    // Body-local verifier data must not accumulate in an arena-backed caller.
+    // The enum index above owns its persistent parts through its own allocator;
+    // diagnostics own their text and labels in sink.arena.
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
     // Every function's own description first, all of them before any body is
     // walked: a call reads its callee's signature, slots and roles, and a
     // callee later in the list, or one already refused, would otherwise be
     // read before anything established them.
     for (module.functions, 0..) |*f, i| {
+        // Failed retention only loses preheating; reset still releases all
+        // temporary values, including on a refused body or allocation failure.
+        defer _ = scratch.reset(.retain_capacity);
         var v: Function = .{
-            .gpa = gpa,
+            .gpa = scratch.allocator(),
             .module = module,
             .sink = sink,
             .mir = f,
@@ -200,8 +208,11 @@ pub fn verify(
     }
     if (!ok) return false;
     for (module.functions, 0..) |*f, i| {
+        // Failed retention only loses preheating; reset still releases all
+        // temporary values, including on a refused body or allocation failure.
+        defer _ = scratch.reset(.retain_capacity);
         var v: Function = .{
-            .gpa = gpa,
+            .gpa = scratch.allocator(),
             .module = module,
             .sink = sink,
             .mir = f,
@@ -836,12 +847,42 @@ const Function = struct {
     /// What other functions read of this one: the types it names, its slot
     /// tables and its signature. Asked of every function before any body is
     /// walked, since a call reads its callee's.
+    fn instructionSources(self: *Function) std.mem.Allocator.Error!bool {
+        const extent = self.module.source_file_count orelse {
+            if (self.mir.instruction_sources.len == 0) return true;
+            try self.reportFunction("instruction source files have no retained FileId extent", .{});
+            return false;
+        };
+        if (self.mir.file.index() >= extent) {
+            try self.reportFunction("function source file {d} is outside the retained FileId extent {d}", .{ self.mir.file.index(), extent });
+            return false;
+        }
+        var previous: ?InstId = null;
+        for (self.mir.instruction_sources) |source| {
+            if (source.instruction.index() >= self.mir.insts.len) {
+                try self.reportFunction("instruction source names %{d} outside {d} instructions", .{ source.instruction.index(), self.mir.insts.len });
+                return false;
+            }
+            if (previous) |before| if (before.index() >= source.instruction.index()) {
+                try self.reportFunction("instruction source rows are not strictly ordered", .{});
+                return false;
+            };
+            if (source.file.index() >= extent) {
+                try self.reportFunction("instruction source file {d} is outside the retained FileId extent {d}", .{ source.file.index(), extent });
+                return false;
+            }
+            previous = source.instruction;
+        }
+        return true;
+    }
+
     fn describes(self: *Function) std.mem.Allocator.Error!bool {
         // In this order, and each one gates the next. Type coverage is safe to
         // enumerate without following an operand, and it must precede the
         // representation comparisons made after it. Nothing below may index a
         // table with a handle no earlier phase established: a verifier that
         // reads past an array is a defect in the pass that reports defects.
+        if (!try self.instructionSources()) return false;
         if (!try self.cover()) return false;
         if (!try self.slots()) return false;
         return self.verifySignature();
@@ -849,6 +890,7 @@ const Function = struct {
 
     fn verify(self: *Function) std.mem.Allocator.Error!bool {
         if (!try self.references()) return false;
+        if (!try self.loopRequests()) return false;
         if (!try self.foreignEntriesReachOnlyC()) return false;
 
         const locations = try @import("index_loops.zig").indexInstructions(self.gpa, self.mir);
@@ -893,6 +935,52 @@ const Function = struct {
         return self.ok;
     }
 
+    fn loopRequests(self: *Function) !bool {
+        var calls: std.AutoHashMapUnmanaged(InstId, void) = .empty;
+        defer calls.deinit(self.gpa);
+        var latches: std.AutoHashMapUnmanaged(BlockId, void) = .empty;
+        defer latches.deinit(self.gpa);
+        for (self.mir.loop_requests) |request| {
+            if (request.header.index() >= self.mir.blocks.len or request.latch.index() >= self.mir.blocks.len) {
+                try self.report(Span.empty, "loop request names a missing header or latch", .{});
+                return false;
+            }
+            const term = self.mir.blocks[request.latch.index()].terminator;
+            if (self.mir.tagOf(term) != .jump or self.mir.targetOf(term) != request.header) {
+                try self.reportInstruction(term, "loop request latch does not jump to its header", .{});
+                return false;
+            }
+            if ((try latches.getOrPut(self.gpa, request.latch)).found_existing) {
+                try self.reportInstruction(term, "loop request repeats a latch", .{});
+                return false;
+            }
+        }
+        for (self.mir.loop_calls) |member| {
+            if (member.header.index() >= self.mir.blocks.len or member.latch.index() >= self.mir.blocks.len or member.call.index() >= self.mir.insts.len) {
+                try self.report(Span.empty, "loop call names a missing header, latch or invocation", .{});
+                return false;
+            }
+            const term = self.mir.blocks[member.latch.index()].terminator;
+            if (self.mir.tagOf(term) != .jump or self.mir.targetOf(term) != member.header) {
+                try self.reportInstruction(term, "loop call latch does not jump to its header", .{});
+                return false;
+            }
+            const tag = self.mir.tagOf(member.call);
+            const ty = self.mir.typeOf(member.call);
+            if ((tag != .call and tag != .call_indirect) or self.mir.resultRoleOf(member.call) != .value or
+                (ty.integerInfo() == null and !ty.isFloat()))
+            {
+                try self.reportInstruction(member.call, "loop call does not name a numeric value invocation", .{});
+                return false;
+            }
+            if ((try calls.getOrPut(self.gpa, member.call)).found_existing) {
+                try self.reportInstruction(member.call, "loop call repeats an invocation", .{});
+                return false;
+            }
+        }
+        return true;
+    }
+
     fn name(self: *const Function) []const u8 {
         return self.module.nameOf(self.id);
     }
@@ -904,17 +992,19 @@ const Function = struct {
     /// program can provoke what is reported here. What identifies the failure
     /// is the function and the instruction, and what a reader needs is to be
     /// told plainly whose fault it is.
-    fn report(
-        self: *Function,
-        span: Span,
-        comptime fmt: []const u8,
-        args: anytype,
-    ) std.mem.Allocator.Error!void {
-        const arena = self.sink.arena;
-        const labels = try arena.alloc(Label, 1);
+    fn report(self: *Function, span: Span, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!void {
+        try self.reportAt(.{ .file = self.mir.file, .span = span }, fmt, args);
+    }
+
+    fn reportInstruction(self: *Function, instruction: InstId, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!void {
+        try self.reportAt(self.mir.instructionLocation(instruction), fmt, args);
+    }
+
+    fn reportAt(self: *Function, at: @import("../support/span.zig").Loc, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!void {
+        const labels = try self.sink.arena.alloc(Label, 1);
         labels[0] = .{
-            .file = self.mir.file,
-            .span = span,
+            .file = at.file,
+            .span = at.span,
             .message = "the code generated from here would not be what this says",
             .style = .primary,
         };
@@ -1043,7 +1133,6 @@ const Function = struct {
 
     fn operands(self: *Function, id: InstId) std.mem.Allocator.Error!bool {
         const mir = self.mir;
-        const span = mir.spanOf(id);
 
         switch (mir.tagOf(id).payload()) {
             .simd => if (!try self.simdArithmetic(id)) return false,
@@ -1057,7 +1146,7 @@ const Function = struct {
             // A part of a position is a number, or the address of a path,
             // which travels as an integer like every other address.
             .site => if (self.module.representationOf(mir.typeOf(id)).computation != .integer) {
-                try self.report(span, "%{d} source_site produces no integer", .{id.index()});
+                try self.reportInstruction(id, "%{d} source_site produces no integer", .{id.index()});
                 return false;
             },
             .bytes => if (!try self.bytesInRange(id, mir.bytesOf(id))) return false,
@@ -1074,13 +1163,13 @@ const Function = struct {
                 switch (mir.tagOf(id)) {
                     .benchmark_barrier => {
                         if (mir.typeOf(id) != .unit or mir.resultRoleOf(operand) != .managed_address) {
-                            try self.report(span, "%{d} benchmark barrier requires a managed storage address and Unit", .{id.index()});
+                            try self.reportInstruction(id, "%{d} benchmark barrier requires a managed storage address and Unit", .{id.index()});
                             return false;
                         }
                     },
                     .address_bits => {
                         if (mir.typeOf(id) != .u64 or mir.resultRoleOf(id) != .value or mir.resultRoleOf(operand) != .managed_address) {
-                            try self.report(span, "%{d} requires a managed storage address and a UInt64 result", .{id.index()});
+                            try self.reportInstruction(id, "%{d} requires a managed storage address and a UInt64 result", .{id.index()});
                             return false;
                         }
                     },
@@ -1093,7 +1182,7 @@ const Function = struct {
                         if (pointer_ty != .borrow or self.module.types.erased(pointer_ty.borrow.referent) != mir.typeOf(address) or
                             mir.resultRoleOf(pointer) != .value or mir.resultRoleOf(address) != .managed_address)
                         {
-                            try self.report(span, "%{d} has an invalid observation projection", .{id.index()});
+                            try self.reportInstruction(id, "%{d} has an invalid observation projection", .{id.index()});
                             return false;
                         }
                     },
@@ -1102,7 +1191,7 @@ const Function = struct {
                         if (!isFloat(self.module.resultRepresentationOf(mir, id)) or
                             !isInteger(self.module.resultRepresentationOf(mir, operand)))
                         {
-                            try self.report(span, "%{d} converts something other than an integer to a float", .{id.index()});
+                            try self.reportInstruction(id, "%{d} converts something other than an integer to a float", .{id.index()});
                             return false;
                         }
                     },
@@ -1110,7 +1199,7 @@ const Function = struct {
                         if (!isInteger(self.module.resultRepresentationOf(mir, id)) or
                             !isFloat(self.module.resultRepresentationOf(mir, operand)))
                         {
-                            try self.report(span, "%{d} converts something other than a float to an integer", .{id.index()});
+                            try self.reportInstruction(id, "%{d} converts something other than a float to an integer", .{id.index()});
                             return false;
                         }
                     },
@@ -1118,7 +1207,7 @@ const Function = struct {
                         if (floatBits(self.module.resultRepresentationOf(mir, id)) != 64 or
                             floatBits(self.module.resultRepresentationOf(mir, operand)) != 32)
                         {
-                            try self.report(span, "%{d} widens something other than a Float32 to a Float64", .{id.index()});
+                            try self.reportInstruction(id, "%{d} widens something other than a Float32 to a Float64", .{id.index()});
                             return false;
                         }
                     },
@@ -1132,7 +1221,7 @@ const Function = struct {
                         else
                             false;
                         if (!ok) {
-                            try self.report(span, "%{d} reinterprets something other than a float and the unsigned integer of its width", .{id.index()});
+                            try self.reportInstruction(id, "%{d} reinterprets something other than a float and the unsigned integer of its width", .{id.index()});
                             return false;
                         }
                     },
@@ -1140,7 +1229,7 @@ const Function = struct {
                         if (floatBits(self.module.resultRepresentationOf(mir, id)) != 32 or
                             floatBits(self.module.resultRepresentationOf(mir, operand)) != 64)
                         {
-                            try self.report(span, "%{d} narrows something other than a Float64 to a Float32", .{id.index()});
+                            try self.reportInstruction(id, "%{d} narrows something other than a Float64 to a Float32", .{id.index()});
                             return false;
                         }
                     },
@@ -1153,18 +1242,18 @@ const Function = struct {
                 if (mir.typeOf(id) != .f64 or mir.typeOf(math.lhs) != .f64 or
                     mir.resultRoleOf(id) != .value or mir.resultRoleOf(math.lhs) != .value)
                 {
-                    try self.report(span, "%{d} requires Float64 math operands and result values", .{id.index()});
+                    try self.reportInstruction(id, "%{d} requires Float64 math operands and result values", .{id.index()});
                     return false;
                 }
                 if (math.operation.arity() == 1) {
                     if (math.rhs != .none) {
-                        try self.report(span, "%{d} gives a unary math operation a second operand", .{id.index()});
+                        try self.reportInstruction(id, "%{d} gives a unary math operation a second operand", .{id.index()});
                         return false;
                     }
                 } else {
                     if (!try self.operandInRange(id, math.rhs)) return false;
                     if (mir.typeOf(math.rhs) != .f64 or mir.resultRoleOf(math.rhs) != .value) {
-                        try self.report(span, "%{d} requires a Float64 exponent value", .{id.index()});
+                        try self.reportInstruction(id, "%{d} requires a Float64 exponent value", .{id.index()});
                         return false;
                     }
                 }
@@ -1184,7 +1273,7 @@ const Function = struct {
                         if (!sameResultType(self.module.resultRepresentationOf(mir, p.lhs), want) or
                             !sameResultType(self.module.resultRepresentationOf(mir, p.rhs), want))
                         {
-                            try self.report(span, "%{d} mixes computation representations", .{id.index()});
+                            try self.reportInstruction(id, "%{d} mixes computation representations", .{id.index()});
                             return false;
                         }
                     },
@@ -1193,11 +1282,11 @@ const Function = struct {
                             self.module.resultRepresentationOf(mir, p.lhs),
                             self.module.resultRepresentationOf(mir, p.rhs),
                         )) {
-                            try self.report(span, "%{d} compares across computation representations", .{id.index()});
+                            try self.reportInstruction(id, "%{d} compares across computation representations", .{id.index()});
                             return false;
                         }
                         if (!isBoolean(self.module.resultRepresentationOf(mir, id))) {
-                            try self.report(span, "%{d} comparison does not produce Boolean computation", .{id.index()});
+                            try self.reportInstruction(id, "%{d} comparison does not produce Boolean computation", .{id.index()});
                             return false;
                         }
                     },
@@ -1206,7 +1295,7 @@ const Function = struct {
             },
             .raw_access => {
                 if (!mir.rawAccessDataInRange(id)) {
-                    try self.report(span, "%{d} raw access metadata is out of range", .{id.index()});
+                    try self.reportInstruction(id, "%{d} raw access metadata is out of range", .{id.index()});
                     return false;
                 }
                 const raw = mir.rawAccessOf(id);
@@ -1224,11 +1313,11 @@ const Function = struct {
                 const operand = self.module.resultRepresentationOf(mir, c.value);
                 const allowed = switch (c.kind) {
                     .division_by_zero, .overflow, .conversion_out_of_range => isInteger(computation) and isInteger(operand),
-                    .index_out_of_bounds, .misaligned_access => isBoolean(computation) and isBoolean(operand),
+                    .index_out_of_bounds, .misaligned_access, .precondition_failed => isBoolean(computation) and isBoolean(operand),
                     .unreachable_reached, .assertion_failed, .panic, .not_a_number => false,
                 };
                 if (!allowed) {
-                    try self.report(span, "%{d} checks a non-integer value for {s}", .{ id.index(), @tagName(c.kind) });
+                    try self.reportInstruction(id, "%{d} checks a non-integer value for {s}", .{ id.index(), @tagName(c.kind) });
                     return false;
                 }
             },
@@ -1236,20 +1325,20 @@ const Function = struct {
                 const c = mir.insts.items(.data)[id.index()].call;
                 const at = c.args.index();
                 if (at >= mir.extra.len) {
-                    try self.report(span, "%{d} keeps its arguments at {d} of {d}", .{
+                    try self.reportInstruction(id, "%{d} keeps its arguments at {d} of {d}", .{
                         id.index(), at, mir.extra.len,
                     });
                     return false;
                 }
                 const n = mir.extra[at].index();
                 if (at + 1 + n > mir.extra.len) {
-                    try self.report(span, "%{d} passes {d} argument(s), and {d} follow", .{
+                    try self.reportInstruction(id, "%{d} passes {d} argument(s), and {d} follow", .{
                         id.index(), n, mir.extra.len - at - 1,
                     });
                     return false;
                 }
                 if (c.func.index() >= self.module.functions.len) {
-                    try self.report(span, "%{d} calls function {d}, and the module has {d}", .{
+                    try self.reportInstruction(id, "%{d} calls function {d}, and the module has {d}", .{
                         id.index(), c.func.index(), self.module.functions.len,
                     });
                     return false;
@@ -1261,30 +1350,30 @@ const Function = struct {
             .function => {
                 const function = mir.functionOf(id);
                 if (function.index() >= self.module.functions.len) {
-                    try self.report(span, "%{d} names function {d}, and the module has {d}", .{
+                    try self.reportInstruction(id, "%{d} names function {d}, and the module has {d}", .{
                         id.index(), function.index(), self.module.functions.len,
                     });
                     return false;
                 }
                 if (self.module.representationOf(mir.typeOf(id)).computation != .code_pointer) {
-                    try self.report(span, "%{d} does not produce a code pointer", .{id.index()});
+                    try self.reportInstruction(id, "%{d} does not produce a code pointer", .{id.index()});
                     return false;
                 }
                 if (mir.tagOf(id) == .function_addr and self.module.isExternal(function)) {
-                    try self.report(span, "%{d} ordinary callable names an external function {d}", .{ id.index(), function.index() });
+                    try self.reportInstruction(id, "%{d} ordinary callable names an external function {d}", .{ id.index(), function.index() });
                     return false;
                 }
                 const target = self.module.functionOf(function).signature;
                 const fits = self.module.types.callableConverts(target, mir.typeOf(id)) or
                     (mir.tagOf(id) == .foreign_function_addr and sameForeignEntry(&self.module.types, target, mir.typeOf(id)));
                 if (!fits) {
-                    try self.report(span, "%{d} signature differs from function {d}", .{ id.index(), function.index() });
+                    try self.reportInstruction(id, "%{d} signature differs from function {d}", .{ id.index(), function.index() });
                     return false;
                 }
             },
             .indirect_call => {
                 if (!mir.indirectCallDataInRange(id)) {
-                    try self.report(span, "%{d} indirect call metadata is out of range", .{id.index()});
+                    try self.reportInstruction(id, "%{d} indirect call metadata is out of range", .{id.index()});
                     return false;
                 }
                 const call = mir.indirectCallOf(id);
@@ -1293,13 +1382,13 @@ const Function = struct {
                     self.module.resultRepresentationOf(mir, call.callee),
                     mir_mod.ResultRepresentation{ .computation = .code_pointer },
                 )) {
-                    try self.report(span, "%{d} callee is not a code pointer", .{id.index()});
+                    try self.reportInstruction(id, "%{d} callee is not a code pointer", .{id.index()});
                     return false;
                 }
                 const signature = switch (self.module.types.get(mir.typeOf(call.callee))) {
                     .callable => |signature| signature,
                     else => {
-                        try self.report(span, "%{d} callee type is not a structural callable", .{id.index()});
+                        try self.reportInstruction(id, "%{d} callee type is not a structural callable", .{id.index()});
                         return false;
                     },
                 };
@@ -1332,17 +1421,17 @@ const Function = struct {
         );
         switch (tag) {
             .constant, .bytes_addr, .source_site => if (produces_pointer) {
-                try self.report(mir.spanOf(id), "%{d} {s} cannot produce a code pointer", .{ id.index(), @tagName(tag) });
+                try self.reportInstruction(id, "%{d} {s} cannot produce a code pointer", .{ id.index(), @tagName(tag) });
                 return false;
             },
             .add, .sub, .mul, .div, .rem, .neg => if (produces_pointer) {
-                try self.report(mir.spanOf(id), "%{d} cannot apply arithmetic to a code pointer", .{id.index()});
+                try self.reportInstruction(id, "%{d} cannot apply arithmetic to a code pointer", .{id.index()});
                 return false;
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                 const pair = mir.binaryOf(id);
                 if (self.isCodePointerValue(pair.lhs) or self.isCodePointerValue(pair.rhs)) {
-                    try self.report(mir.spanOf(id), "%{d} cannot compare code pointers", .{id.index()});
+                    try self.reportInstruction(id, "%{d} cannot compare code pointers", .{id.index()});
                     return false;
                 }
             },
@@ -1350,21 +1439,21 @@ const Function = struct {
                 const result = self.module.functionOf(mir.callOf(id).func).return_type;
                 if (mir.typeOf(id) != result) {
                     if (self.module.representationOf(result).computation == .code_pointer) {
-                        try self.report(mir.spanOf(id), "%{d} call cannot change its code pointer signature", .{id.index()});
+                        try self.reportInstruction(id, "%{d} call cannot change its code pointer signature", .{id.index()});
                     } else {
-                        try self.report(mir.spanOf(id), "%{d} call cannot produce a code pointer from its result", .{id.index()});
+                        try self.reportInstruction(id, "%{d} call cannot produce a code pointer from its result", .{id.index()});
                     }
                     return false;
                 }
             },
             .addr_of => if (pointer_type and mir.typeOf(id) != mir.locals[mir.localOf(id).index()]) {
-                try self.report(mir.spanOf(id), "%{d} takes a code pointer address of a different slot type", .{id.index()});
+                try self.reportInstruction(id, "%{d} takes a code pointer address of a different slot type", .{id.index()});
                 return false;
             },
             .field_addr => if (pointer_type) {
                 const pair = mir.binaryOf(id);
                 if (mir.resultRoleOf(pair.lhs) != .managed_address) {
-                    try self.report(mir.spanOf(id), "%{d} takes a code pointer field address through a non-address value", .{id.index()});
+                    try self.reportInstruction(id, "%{d} takes a code pointer field address through a non-address value", .{id.index()});
                     return false;
                 }
                 const offset = if (mir.tagOf(pair.rhs) == .constant)
@@ -1376,40 +1465,40 @@ const Function = struct {
                 else
                     offset <= std.math.maxInt(u32) and self.members().hasMemberOfType(mir.typeOf(pair.lhs), @intCast(offset), mir.typeOf(id));
                 if (!reaches) {
-                    try self.report(mir.spanOf(id), "%{d} takes a code pointer address of a different field type", .{id.index()});
+                    try self.reportInstruction(id, "%{d} takes a code pointer address of a different field type", .{id.index()});
                     return false;
                 }
             },
             .load_indirect => if (produces_pointer) {
                 const address = mir.unaryOf(id);
                 if (mir.resultRoleOf(address) == .managed_address and mir.typeOf(address) != mir.typeOf(id)) {
-                    try self.report(mir.spanOf(id), "%{d} loads a code pointer through an address of a different type", .{id.index()});
+                    try self.reportInstruction(id, "%{d} loads a code pointer through an address of a different type", .{id.index()});
                     return false;
                 }
             },
             .store_indirect => if (pointer_type) {
                 const address = mir.binaryOf(id).lhs;
                 if (mir.resultRoleOf(address) == .managed_address and mir.typeOf(address) != mir.typeOf(id)) {
-                    try self.report(mir.spanOf(id), "%{d} stores a code pointer through an address of a different type", .{id.index()});
+                    try self.reportInstruction(id, "%{d} stores a code pointer through an address of a different type", .{id.index()});
                     return false;
                 }
             },
             .copy_value, .move_value => if (pointer_type) {
                 const pair = mir.binaryOf(id);
                 if (mir.resultRoleOf(pair.rhs) != .managed_address) {
-                    try self.report(mir.spanOf(id), "%{d} copies a code pointer from a non-address value", .{id.index()});
+                    try self.reportInstruction(id, "%{d} copies a code pointer from a non-address value", .{id.index()});
                     return false;
                 }
                 if (mir.resultRoleOf(pair.lhs) != .managed_address) {
-                    try self.report(mir.spanOf(id), "%{d} copies a code pointer into a non-address value", .{id.index()});
+                    try self.reportInstruction(id, "%{d} copies a code pointer into a non-address value", .{id.index()});
                     return false;
                 }
                 if (mir.typeOf(pair.rhs) != mir.typeOf(id)) {
-                    try self.report(mir.spanOf(id), "%{d} copies a code pointer from an address of a different type", .{id.index()});
+                    try self.reportInstruction(id, "%{d} copies a code pointer from an address of a different type", .{id.index()});
                     return false;
                 }
                 if (mir.typeOf(pair.lhs) != mir.typeOf(id)) {
-                    try self.report(mir.spanOf(id), "%{d} copies a code pointer into an address of a different type", .{id.index()});
+                    try self.reportInstruction(id, "%{d} copies a code pointer into an address of a different type", .{id.index()});
                     return false;
                 }
             },
@@ -1452,11 +1541,11 @@ const Function = struct {
     fn simdArithmetic(self: *Function, id: InstId) std.mem.Allocator.Error!bool {
         const mir = self.mir;
         if (!mir.simdDataInRange(id)) {
-            try self.report(mir.spanOf(id), "%{d} SIMD arithmetic metadata is out of range", .{id.index()});
+            try self.reportInstruction(id, "%{d} SIMD arithmetic metadata is out of range", .{id.index()});
             return false;
         }
         const shape = self.module.types.numericArrayInfo(mir.typeOf(id)) orelse {
-            try self.report(mir.spanOf(id), "%{d} SIMD arithmetic requires a concrete builtin numeric array", .{id.index()});
+            try self.reportInstruction(id, "%{d} SIMD arithmetic requires a concrete builtin numeric array", .{id.index()});
             return false;
         };
         const operation = mir.simdOf(id);
@@ -1467,7 +1556,7 @@ const Function = struct {
             (operation.operation == .neg and operation.rhs != .none) or
             (operation.operation != .neg and operation.rhs == .none))
         {
-            try self.report(mir.spanOf(id), "%{d} SIMD arithmetic has inconsistent operation metadata", .{id.index()});
+            try self.reportInstruction(id, "%{d} SIMD arithmetic has inconsistent operation metadata", .{id.index()});
             return false;
         }
         if (!try self.simdDestination(id, operation.destination) or !try self.operandInRange(id, operation.lhs)) return false;
@@ -1479,7 +1568,7 @@ const Function = struct {
             const expected_type = if (scalar) shape.element else mir.typeOf(id);
             const expected_role: mir_mod.ResultRole = if (scalar) .value else .managed_address;
             if (mir.typeOf(operand) != expected_type or mir.resultRoleOf(operand) != expected_role) {
-                try self.report(mir.spanOf(id), "%{d} SIMD arithmetic operand has incompatible lane storage", .{id.index()});
+                try self.reportInstruction(id, "%{d} SIMD arithmetic operand has incompatible lane storage", .{id.index()});
                 return false;
             }
         }
@@ -1502,7 +1591,7 @@ const Function = struct {
             mir.tagOf(destination) != .addr_of or mir.localOf(destination).index() < mir.param_count or
             mir.slotRoleOf(mir.localOf(destination)) != .value or mir.locals[mir.localOf(destination).index()] != mir.typeOf(id))
         {
-            try self.report(mir.spanOf(id), "%{d} SIMD destination is not its complete independent storage", .{id.index()});
+            try self.reportInstruction(id, "%{d} SIMD destination is not its complete independent storage", .{id.index()});
             return false;
         }
         return true;
@@ -1511,7 +1600,7 @@ const Function = struct {
     fn simdMask(self: *Function, id: InstId) !bool {
         const mir = self.mir;
         if (!mir.maskDataInRange(id)) {
-            try self.report(mir.spanOf(id), "%{d} SIMD mask metadata is out of range", .{id.index()});
+            try self.reportInstruction(id, "%{d} SIMD mask metadata is out of range", .{id.index()});
             return false;
         }
         const operation = mir.maskOf(id);
@@ -1519,7 +1608,7 @@ const Function = struct {
         for ([_]InstId{ operation.lhs, operation.rhs }) |operand| if (!try self.operandInRange(id, operand)) return false;
         const numeric = mir.typeOf(operation.lhs);
         const shape = self.module.types.numericArrayInfo(numeric) orelse {
-            try self.report(mir.spanOf(id), "%{d} SIMD mask requires concrete builtin numeric array lanes", .{id.index()});
+            try self.reportInstruction(id, "%{d} SIMD mask requires concrete builtin numeric array lanes", .{id.index()});
             return false;
         };
         const select = operation.operation == .select;
@@ -1529,13 +1618,13 @@ const Function = struct {
             (if (select) mir.typeOf(id) != numeric else !self.maskStorage(mir.typeOf(id), shape.lanes)) or
             (select != (operation.mask != .none)))
         {
-            try self.report(mir.spanOf(id), "%{d} SIMD mask has inconsistent shapes or operand roles", .{id.index()});
+            try self.reportInstruction(id, "%{d} SIMD mask has inconsistent shapes or operand roles", .{id.index()});
             return false;
         }
         if (select) {
             if (!try self.operandInRange(id, operation.mask)) return false;
             if (mir.resultRoleOf(operation.mask) != .managed_address or !self.maskStorage(mir.typeOf(operation.mask), shape.lanes)) {
-                try self.report(mir.spanOf(id), "%{d} SIMD selection requires complete Bool-byte mask storage", .{id.index()});
+                try self.reportInstruction(id, "%{d} SIMD selection requires complete Bool-byte mask storage", .{id.index()});
                 return false;
             }
         }
@@ -1629,7 +1718,7 @@ const Function = struct {
     fn refuseForeignEntry(self: *Function, user: InstId, operand: InstId) std.mem.Allocator.Error!bool {
         if (operand == .none or operand.index() >= self.mir.insts.len) return false;
         if (self.mir.tagOf(operand) != .foreign_function_addr) return false;
-        try self.report(self.mir.spanOf(user), "%{d} uses C-callable entry %{d} as something other than an argument of an extern call", .{ user.index(), operand.index() });
+        try self.reportInstruction(user, "%{d} uses C-callable entry %{d} as something other than an argument of an extern call", .{ user.index(), operand.index() });
         return true;
     }
 
@@ -1642,13 +1731,13 @@ const Function = struct {
         if (is_pointer and mir.resultRoleOf(id) == .value) switch (tag) {
             .borrow, .load, .load_indirect, .load_raw, .call, .call_indirect => {},
             else => {
-                try self.report(mir.spanOf(id), "%{d} cannot manufacture an observation pointer", .{id.index()});
+                try self.reportInstruction(id, "%{d} cannot manufacture an observation pointer", .{id.index()});
                 return false;
             },
         };
         switch (tag) {
             .load_indirect => if (is_pointer and mir.typeOf(mir.unaryOf(id)) != mir.typeOf(id)) {
-                try self.report(mir.spanOf(id), "%{d} loads an observation through a different type", .{id.index()});
+                try self.reportInstruction(id, "%{d} loads an observation through a different type", .{id.index()});
                 return false;
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
@@ -1656,7 +1745,7 @@ const Function = struct {
                 if (self.module.representationOf(mir.typeOf(pair.lhs)).computation == .data_pointer or
                     self.module.representationOf(mir.typeOf(pair.rhs)).computation == .data_pointer)
                 {
-                    try self.report(mir.spanOf(id), "%{d} cannot compare observation addresses", .{id.index()});
+                    try self.reportInstruction(id, "%{d} cannot compare observation addresses", .{id.index()});
                     return false;
                 }
             },
@@ -1700,17 +1789,17 @@ const Function = struct {
     ) std.mem.Allocator.Error!bool {
         const params_len = self.module.types.callable_params.len;
         if (signature.first_param > params_len or signature.param_count > params_len - signature.first_param) {
-            try self.report(self.mir.spanOf(id), "%{d} indirect call signature metadata is out of range", .{id.index()});
+            try self.reportInstruction(id, "%{d} indirect call signature metadata is out of range", .{id.index()});
             return false;
         }
         if (!self.covers(signature.result)) {
-            try self.report(self.mir.spanOf(id), "%{d} indirect call signature result is out of range", .{id.index()});
+            try self.reportInstruction(id, "%{d} indirect call signature result is out of range", .{id.index()});
             return false;
         }
         if (self.mir.indirectCallOf(id).args.len != signature.param_count) return true;
         for (self.module.types.callableParams(signature)) |param| {
             if (self.covers(param.ty)) continue;
-            try self.report(self.mir.spanOf(id), "%{d} indirect call signature parameter type is out of range", .{id.index()});
+            try self.reportInstruction(id, "%{d} indirect call signature parameter type is out of range", .{id.index()});
             return false;
         }
         return true;
@@ -1737,13 +1826,13 @@ const Function = struct {
             mir.constantOf(f.offset) == types.variantFieldOffset(of, k, @intFromEnum(f.part)) and
             types.erased(mir.typeOf(id)) == types.erased(types.variantFieldType(of, k, @intFromEnum(f.part)));
         if (named) return true;
-        try self.report(mir.spanOf(id), "%{d} names a variant payload the enum at its base does not hold there", .{id.index()});
+        try self.reportInstruction(id, "%{d} names a variant payload the enum at its base does not hold there", .{id.index()});
         return false;
     }
 
     fn operandInRange(self: *Function, id: InstId, operand: InstId) std.mem.Allocator.Error!bool {
         if (self.instInRange(operand)) return true;
-        try self.report(self.mir.spanOf(id), "%{d} reads %{d}, and the function has {d} instruction(s)", .{
+        try self.reportInstruction(id, "%{d} reads %{d}, and the function has {d} instruction(s)", .{
             id.index(), operand.index(), self.mir.insts.len,
         });
         return false;
@@ -1751,7 +1840,7 @@ const Function = struct {
 
     fn localInRange(self: *Function, id: InstId, local: LocalId) std.mem.Allocator.Error!bool {
         if (local.index() < self.mir.locals.len) return true;
-        try self.report(self.mir.spanOf(id), "%{d} names slot ${d}, and the function has {d}", .{
+        try self.reportInstruction(id, "%{d} names slot ${d}, and the function has {d}", .{
             id.index(), local.index(), self.mir.locals.len,
         });
         return false;
@@ -1770,7 +1859,7 @@ const Function = struct {
             self.module.resultRepresentationOf(self.mir, id),
             self.module.resultRepresentationOf(self.mir, operand),
         )) return true;
-        try self.report(self.mir.spanOf(id), "%{d} changes computation representation without a conversion", .{id.index()});
+        try self.reportInstruction(id, "%{d} changes computation representation without a conversion", .{id.index()});
         return false;
     }
 
@@ -1785,14 +1874,14 @@ const Function = struct {
         const got = self.module.resultRepresentationOf(mir, address);
         if (checked_raw) {
             if (mir.resultRoleOf(address) == .value and mir.typeOf(address) == .u64) return true;
-            try self.report(mir.spanOf(id), "%{d} {s} through a raw address that is not UInt64", .{ id.index(), how });
+            try self.reportInstruction(id, "%{d} {s} through a raw address that is not UInt64", .{ id.index(), how });
             return false;
         }
         if (got == .managed_address) return true;
         if (mir.resultRoleOf(address) == .value and mir.typeOf(address) == .u64) {
-            try self.report(mir.spanOf(id), "%{d} {s} through an unchecked raw address", .{ id.index(), how });
+            try self.reportInstruction(id, "%{d} {s} through an unchecked raw address", .{ id.index(), how });
         } else {
-            try self.report(mir.spanOf(id), "%{d} {s} through a non-address value", .{ id.index(), how });
+            try self.reportInstruction(id, "%{d} {s} through a non-address value", .{ id.index(), how });
         }
         return false;
     }
@@ -1875,7 +1964,7 @@ const Function = struct {
     }
 
     fn badRawAccess(self: *Function, id: InstId) std.mem.Allocator.Error!bool {
-        try self.report(self.mir.spanOf(id), "%{d} raw access does not carry its checks", .{id.index()});
+        try self.reportInstruction(id, "%{d} raw access does not carry its checks", .{id.index()});
         return false;
     }
 
@@ -1926,7 +2015,7 @@ const Function = struct {
     /// backend has already written a module it had said was well formed.
     fn bytesInRange(self: *Function, id: InstId, at: u32) std.mem.Allocator.Error!bool {
         if (at < self.module.bytes.len) return true;
-        try self.report(self.mir.spanOf(id), "%{d} names blob {d}, and the module has {d}", .{
+        try self.reportInstruction(id, "%{d} names blob {d}, and the module has {d}", .{
             id.index(), at, self.module.bytes.len,
         });
         return false;
@@ -1937,13 +2026,13 @@ const Function = struct {
     /// its bytes as a type they were not laid out for.
     fn staticNamed(self: *Function, id: InstId, at: u32) std.mem.Allocator.Error!bool {
         if (at >= self.module.statics.len) {
-            try self.report(self.mir.spanOf(id), "%{d} names static {d}, and the module has {d}", .{
+            try self.reportInstruction(id, "%{d} names static {d}, and the module has {d}", .{
                 id.index(), at, self.module.statics.len,
             });
             return false;
         }
         if (self.module.statics[at].ty != self.mir.typeOf(id)) {
-            try self.report(self.mir.spanOf(id), "%{d} addresses static {d} as `{s}`, and it holds `{s}`", .{
+            try self.reportInstruction(id, "%{d} addresses static {d} as `{s}`, and it holds `{s}`", .{
                 id.index(), at, self.module.types.nameOf(self.mir.typeOf(id)), self.module.types.nameOf(self.module.statics[at].ty),
             });
             return false;
@@ -1953,7 +2042,7 @@ const Function = struct {
 
     fn blockInRange(self: *Function, id: InstId, b: BlockId) std.mem.Allocator.Error!bool {
         if (b.index() < self.mir.blocks.len) return true;
-        try self.report(self.mir.spanOf(id), "%{d} jumps to block {d}, and the function has {d}", .{
+        try self.reportInstruction(id, "%{d} jumps to block {d}, and the function has {d}", .{
             id.index(), b.index(), self.mir.blocks.len,
         });
         return false;
@@ -2018,8 +2107,8 @@ const Function = struct {
 
     fn describedInst(self: *Function, t: TypeId, id: InstId) std.mem.Allocator.Error!bool {
         if (self.covers(t)) return true;
-        try self.report(
-            self.mir.spanOf(id),
+        try self.reportInstruction(
+            id,
             "%{d} produces type {d}, and the module describes {d}",
             .{ id.index(), @intFromEnum(t), self.module.layouts.len },
         );
@@ -2163,40 +2252,40 @@ const Function = struct {
                 if ((tag == .copy_value or tag == .move_value) and self.module.layoutOf(mir.typeOf(id)).isAggregate()) {
                     const pair = mir.binaryOf(id);
                     if (mir.resultRoleOf(pair.lhs) != .managed_address or mir.resultRoleOf(pair.rhs) != .managed_address) {
-                        try self.report(mir.spanOf(id), "%{d} copies an aggregate through a non-address value", .{id.index()});
+                        try self.reportInstruction(id, "%{d} copies an aggregate through a non-address value", .{id.index()});
                         return false;
                     }
                 }
                 if (tag == .trap and !try self.trapMessage(id)) return false;
                 if ((tag == .load_raw or tag == .store_raw or tag == .storage_addr) and !try self.checkedRawAccess(id)) return false;
                 if (got != .none and self.module.representationOf(mir.typeOf(id)).computation == .no_value) {
-                    try self.report(mir.spanOf(id), "%{d} produces a value of type Never", .{id.index()});
+                    try self.reportInstruction(id, "%{d} produces a value of type Never", .{id.index()});
                 }
                 if (got == .value and self.module.representationOf(mir.typeOf(id)).computation == .indirect) {
-                    try self.report(mir.spanOf(id), "%{d} has an indirect computation representation", .{id.index()});
+                    try self.reportInstruction(id, "%{d} has an indirect computation representation", .{id.index()});
                     return false;
                 }
                 continue;
             }
 
             if (tag == .call_noreturn or tag == .call_indirect_noreturn) {
-                try self.report(mir.spanOf(id), "%{d} noreturn call produces none but is marked as {s}", .{
+                try self.reportInstruction(id, "%{d} noreturn call produces none but is marked as {s}", .{
                     id.index(), @tagName(got),
                 });
             } else if (tag == .call or tag == .call_indirect) {
                 if (tag == .call_indirect) {
-                    try self.report(mir.spanOf(id), "%{d} indirect call result does not follow its signature", .{id.index()});
+                    try self.reportInstruction(id, "%{d} indirect call result does not follow its signature", .{id.index()});
                 } else {
-                    try self.report(mir.spanOf(id), "%{d} call result does not follow its return convention", .{id.index()});
+                    try self.reportInstruction(id, "%{d} call result does not follow its return convention", .{id.index()});
                 }
             } else if (want == .managed_address) {
-                try self.report(mir.spanOf(id), "%{d} produces an address but is marked as a {s}", .{
+                try self.reportInstruction(id, "%{d} produces an address but is marked as a {s}", .{
                     id.index(), @tagName(got),
                 });
             } else if (got == .managed_address) {
-                try self.report(mir.spanOf(id), "%{d} produces a value but is marked as an address", .{id.index()});
+                try self.reportInstruction(id, "%{d} produces a value but is marked as an address", .{id.index()});
             } else {
-                try self.report(mir.spanOf(id), "%{d} produces {s} but is marked as {s}", .{
+                try self.reportInstruction(id, "%{d} produces {s} but is marked as {s}", .{
                     id.index(), @tagName(want), @tagName(got),
                 });
             }
@@ -2209,32 +2298,32 @@ const Function = struct {
         const trap = self.mir.trapOf(id);
         if (trap.kind != .panic) {
             if (trap.message == .none and trap.location == .none) return true;
-            try self.report(self.mir.spanOf(id), "%{d} non-panic trap carries a message or a location", .{id.index()});
+            try self.reportInstruction(id, "%{d} non-panic trap carries a message or a location", .{id.index()});
             return false;
         }
         if (trap.message == .none) {
-            try self.report(self.mir.spanOf(id), "%{d} panic trap carries no message", .{id.index()});
+            try self.reportInstruction(id, "%{d} panic trap carries no message", .{id.index()});
             return false;
         }
         if (!self.precedes(trap.message, id)) {
-            try self.report(self.mir.spanOf(id), "%{d} panic message does not dominate its trap", .{id.index()});
+            try self.reportInstruction(id, "%{d} panic message does not dominate its trap", .{id.index()});
             return false;
         }
         if (self.mir.typeOf(trap.message) != self.module.panic_message_type or
             self.mir.resultRoleOf(trap.message) == .none)
         {
-            try self.report(self.mir.spanOf(id), "%{d} panic message is not the module's canonical Str value", .{id.index()});
+            try self.reportInstruction(id, "%{d} panic message is not the module's canonical Str value", .{id.index()});
             return false;
         }
         if (trap.location == .none) return true;
         if (!self.precedes(trap.location, id)) {
-            try self.report(self.mir.spanOf(id), "%{d} panic location does not dominate its trap", .{id.index()});
+            try self.reportInstruction(id, "%{d} panic location does not dominate its trap", .{id.index()});
             return false;
         }
         if (self.mir.typeOf(trap.location) != self.module.panic_location_type or
             self.mir.resultRoleOf(trap.location) != .managed_address)
         {
-            try self.report(self.mir.spanOf(id), "%{d} panic location is not the module's canonical Location value", .{id.index()});
+            try self.reportInstruction(id, "%{d} panic location is not the module's canonical Location value", .{id.index()});
             return false;
         }
         return true;
@@ -2254,7 +2343,7 @@ const Function = struct {
             place.* = a.place();
             if (a.malformed) {
                 const id = InstId.at(@intCast(i));
-                try self.report(self.mir.spanOf(id), "%{d} reaches a part at offset {d}", .{
+                try self.reportInstruction(id, "%{d} reaches a part at offset {d}", .{
                     id.index(), self.mir.constantOf(self.mir.binaryOf(id).rhs),
                 });
             }
@@ -2300,36 +2389,35 @@ const Function = struct {
 
         for (0..mir.insts.len) |i| {
             const id = InstId.at(@intCast(i));
-            const span = mir.spanOf(id);
 
             switch (mir.tagOf(id)) {
                 // Scalar and address slots are accessed through their recorded
                 // storage representation. Aggregate bytes have no scalar named
                 // access; lowering reaches them through managed addresses.
                 .load => {
-                    try self.namedSlot(id, mir.localOf(id), "read", span);
+                    try self.namedSlot(id, mir.localOf(id), "read");
                 },
                 .store => {
-                    try self.namedSlot(id, mir.storeOf(id).local, "written", span);
+                    try self.namedSlot(id, mir.storeOf(id).local, "written");
                 },
 
                 .borrow, .address_bits, .benchmark_barrier => {
                     const address = mir.unaryOf(id);
-                    try self.through(id, places[address.index()], mir.typeOf(address), "observes", span);
+                    try self.through(id, places[address.index()], mir.typeOf(address), "observes");
                 },
                 .load_indirect => {
-                    try self.moves(id, mir.typeOf(id), "reads", span);
+                    try self.moves(id, mir.typeOf(id), "reads");
                     const address = mir.unaryOf(id);
-                    try self.through(id, places[address.index()], mir.typeOf(id), "reads", span);
+                    try self.through(id, places[address.index()], mir.typeOf(id), "reads");
                 },
                 .store_indirect => {
                     const p = mir.binaryOf(id);
-                    try self.moves(id, mir.typeOf(id), "writes", span);
-                    try self.writable(id, places[p.lhs.index()], "writes", span);
-                    try self.through(id, places[p.lhs.index()], mir.typeOf(id), "writes", span);
+                    try self.moves(id, mir.typeOf(id), "writes");
+                    try self.writable(id, places[p.lhs.index()], "writes");
+                    try self.through(id, places[p.lhs.index()], mir.typeOf(id), "writes");
                 },
-                .load_raw => try self.moves(id, mir.typeOf(id), "reads", span),
-                .store_raw => try self.moves(id, mir.typeOf(id), "writes", span),
+                .load_raw => try self.moves(id, mir.typeOf(id), "reads"),
+                .store_raw => try self.moves(id, mir.typeOf(id), "writes"),
                 .simd_mask => {
                     const operation = mir.maskOf(id);
                     const destination = places[operation.destination.index()];
@@ -2337,12 +2425,12 @@ const Function = struct {
                         if (operand == .none) continue;
                         const source = places[operand.index()];
                         if (destination == .slot and source == .slot and destination.slot.local == source.slot.local) {
-                            try self.report(span, "%{d} SIMD mask overwrites an input instead of independent storage", .{id.index()});
+                            try self.reportInstruction(id, "%{d} SIMD mask overwrites an input instead of independent storage", .{id.index()});
                         }
-                        try self.through(id, source, mir.typeOf(operand), "reads SIMD mask storage", span);
+                        try self.through(id, source, mir.typeOf(operand), "reads SIMD mask storage");
                     }
-                    try self.writable(id, destination, "initializes SIMD mask storage", span);
-                    try self.through(id, destination, mir.typeOf(id), "initializes SIMD mask storage", span);
+                    try self.writable(id, destination, "initializes SIMD mask storage");
+                    try self.through(id, destination, mir.typeOf(id), "initializes SIMD mask storage");
                 },
                 .simd_arithmetic => {
                     const operation = mir.simdOf(id);
@@ -2351,29 +2439,29 @@ const Function = struct {
                         if (operand == .none) continue;
                         const source = places[operand.index()];
                         if (destination == .slot and source == .slot and destination.slot.local == source.slot.local) {
-                            try self.report(span, "%{d} SIMD arithmetic overwrites an input instead of independent storage", .{id.index()});
+                            try self.reportInstruction(id, "%{d} SIMD arithmetic overwrites an input instead of independent storage", .{id.index()});
                             continue;
                         }
                     }
-                    try self.writable(id, destination, "initializes SIMD storage", span);
-                    try self.through(id, places[operation.destination.index()], mir.typeOf(id), "initializes SIMD storage", span);
-                    if (!operation.lhs_scalar) try self.through(id, places[operation.lhs.index()], mir.typeOf(id), "reads SIMD storage", span);
-                    if (operation.rhs != .none and !operation.rhs_scalar) try self.through(id, places[operation.rhs.index()], mir.typeOf(id), "reads SIMD storage", span);
+                    try self.writable(id, destination, "initializes SIMD storage");
+                    try self.through(id, places[operation.destination.index()], mir.typeOf(id), "initializes SIMD storage");
+                    if (!operation.lhs_scalar) try self.through(id, places[operation.lhs.index()], mir.typeOf(id), "reads SIMD storage");
+                    if (operation.rhs != .none and !operation.rhs_scalar) try self.through(id, places[operation.rhs.index()], mir.typeOf(id), "reads SIMD storage");
                 },
                 .copy_value, .move_value => {
                     const p = mir.binaryOf(id);
-                    try self.writable(id, places[p.lhs.index()], "copies into", span);
-                    try self.through(id, places[p.lhs.index()], mir.typeOf(id), "copies into", span);
-                    try self.through(id, places[p.rhs.index()], mir.typeOf(id), "copies from", span);
+                    try self.writable(id, places[p.lhs.index()], "copies into");
+                    try self.through(id, places[p.lhs.index()], mir.typeOf(id), "copies into");
+                    try self.through(id, places[p.rhs.index()], mir.typeOf(id), "copies from");
                 },
 
                 // Every argument reaching an indirect parameter must name at
                 // least as many bytes as the callee will reach through it.
                 // Decidable because the module carries every callee.
-                .call => try self.arguments(id, places, span),
-                .call_indirect => try self.indirectArguments(id, places, span),
-                .call_noreturn => try self.arguments(id, places, span),
-                .call_indirect_noreturn => try self.indirectArguments(id, places, span),
+                .call => try self.arguments(id, places),
+                .call_indirect => try self.indirectArguments(id, places),
+                .call_noreturn => try self.arguments(id, places),
+                .call_indirect_noreturn => try self.indirectArguments(id, places),
 
                 else => {},
             }
@@ -2388,7 +2476,7 @@ const Function = struct {
                 const t = mir.locals[mir.localOf(id).index()];
                 const l = self.layoutOf(t);
                 if (l.isAggregate() and l.alignment > 16) {
-                    try self.report(span, "%{d} names a slot wanting {d}-byte alignment", .{
+                    try self.reportInstruction(id, "%{d} names a slot wanting {d}-byte alignment", .{
                         id.index(), l.alignment,
                     });
                 }
@@ -2401,16 +2489,15 @@ const Function = struct {
         id: InstId,
         local: LocalId,
         how: []const u8,
-        span: Span,
     ) std.mem.Allocator.Error!void {
         switch (self.module.slotRepresentationOf(self.mir, local)) {
             .managed_address => return,
             .storage => |storage| switch (storage) {
                 .integer, .boolean, .float, .enum_tag, .unit, .code_pointer, .data_pointer => return,
-                .bytes => try self.report(span, "%{d} has aggregate slot ${d} {s} through a named access, and it holds {d} byte(s)", .{
+                .bytes => try self.reportInstruction(id, "%{d} has aggregate slot ${d} {s} through a named access, and it holds {d} byte(s)", .{
                     id.index(), local.index(), how, self.module.slotExtentOf(self.mir, local),
                 }),
-                .no_value => try self.report(span, "%{d} has Never slot ${d} {s} through a named access", .{
+                .no_value => try self.reportInstruction(id, "%{d} has Never slot ${d} {s} through a named access", .{
                     id.index(), local.index(), how,
                 }),
                 // `slotExtentOf` reports this compiler defect before this
@@ -2423,7 +2510,7 @@ const Function = struct {
     fn loadedValue(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         const local = self.mir.localOf(id);
         if (self.mir.typeOf(id) == self.mir.locals[local.index()]) return;
-        try self.report(self.mir.spanOf(id), "%{d} loads a value of a different type from slot ${d}", .{
+        try self.reportInstruction(id, "%{d} loads a value of a different type from slot ${d}", .{
             id.index(), local.index(),
         });
     }
@@ -2446,10 +2533,9 @@ const Function = struct {
         id: InstId,
         ty: TypeId,
         how: []const u8,
-        span: Span,
     ) std.mem.Allocator.Error!void {
         if (self.layoutOf(ty).size != 0) return;
-        try self.report(span, "%{d} {s} a value of `{s}`, which occupies no storage", .{
+        try self.reportInstruction(id, "%{d} {s} a value of `{s}`, which occupies no storage", .{
             id.index(), how, self.module.types.nameOf(ty),
         });
     }
@@ -2457,9 +2543,9 @@ const Function = struct {
     /// Refuses a write into read-only data. The backend emits a static as a
     /// constant global, so a write there faults at run time rather than
     /// changing a value no rule lets a program change.
-    fn writable(self: *Function, id: InstId, place: Place, how: []const u8, span: Span) std.mem.Allocator.Error!void {
+    fn writable(self: *Function, id: InstId, place: Place, how: []const u8) std.mem.Allocator.Error!void {
         if (!place.isStatic()) return;
-        try self.report(span, "%{d} {s} {s}", .{ id.index(), how, place.describe() });
+        try self.reportInstruction(id, "%{d} {s} {s}", .{ id.index(), how, place.describe() });
     }
 
     fn through(
@@ -2468,7 +2554,6 @@ const Function = struct {
         place: Place,
         ty: TypeId,
         how: []const u8,
-        span: Span,
     ) std.mem.Allocator.Error!void {
         // An address this pass cannot attribute is not checked and not
         // reported: what is unknown is where it came from, not that it is
@@ -2484,7 +2569,7 @@ const Function = struct {
         const off = place.offset();
 
         if (@as(u64, off) + width > object.extent) {
-            try self.report(span, "%{d} {s} {d} byte(s) at offset {d} of {s}, which has {d}", .{
+            try self.reportInstruction(id, "%{d} {s} {d} byte(s) at offset {d} of {s}, which has {d}", .{
                 id.index(), how, width, off, place.describe(), object.extent,
             });
             return;
@@ -2501,7 +2586,7 @@ const Function = struct {
         // aligned one, and a second test of it would be this pass asking the
         // table a question it just answered.
         if (!try self.members().isMember(object.ty, off, width)) {
-            try self.report(span, "%{d} {s} {d} byte(s) at offset {d}, which is no part of `{s}`", .{
+            try self.reportInstruction(id, "%{d} {s} {d} byte(s) at offset {d}, which is no part of `{s}`", .{
                 id.index(), how, width, off, self.module.types.nameOf(object.ty),
             });
         }
@@ -2529,13 +2614,12 @@ const Function = struct {
         self: *Function,
         id: InstId,
         places: []const Place,
-        span: Span,
     ) std.mem.Allocator.Error!void {
         const c = self.mir.callOf(id);
         const callee = self.module.functionOf(c.func);
 
         if (c.args.len != callee.param_count) {
-            try self.report(span, "%{d} passes {d} argument(s) to a function taking {d}", .{
+            try self.reportInstruction(id, "%{d} passes {d} argument(s) to a function taking {d}", .{
                 id.index(), c.args.len, callee.param_count,
             });
             return;
@@ -2548,7 +2632,7 @@ const Function = struct {
         for (c.args, 0..) |a, i| {
             if (signature) |known| {
                 const params = self.module.types.callableParams(known);
-                if (i < params.len and params[i].convention == .inout) try self.writable(id, places[a.index()], "lends for writing", span);
+                if (i < params.len and params[i].convention == .inout) try self.writable(id, places[a.index()], "lends for writing");
             }
             if (!self.module.arrivesByAddress(callee, i)) continue;
 
@@ -2561,7 +2645,7 @@ const Function = struct {
             const off = place.offset();
             if (@as(u64, off) + needed <= object.extent) continue;
 
-            try self.report(span, "%{d} lends {d} byte(s) at offset {d} of {s}, which has {d}", .{
+            try self.reportInstruction(id, "%{d} lends {d} byte(s) at offset {d} of {s}, which has {d}", .{
                 id.index(), needed, off, place.describe(), object.extent,
             });
         }
@@ -2571,13 +2655,12 @@ const Function = struct {
         self: *Function,
         id: InstId,
         places: []const Place,
-        span: Span,
     ) std.mem.Allocator.Error!void {
         const call = self.mir.indirectCallOf(id);
         const params = self.module.types.callableParams(self.module.indirectSignatureOf(self.mir, id));
         if (call.args.len != params.len) return;
         for (call.args, params) |arg, param| {
-            if (param.convention == .inout) try self.writable(id, places[arg.index()], "lends for writing", span);
+            if (param.convention == .inout) try self.writable(id, places[arg.index()], "lends for writing");
             const arrives_by_address = self.module.parameterByAddress(param);
             if (!arrives_by_address) continue;
             const needed = self.layoutOf(param.ty).size;
@@ -2585,7 +2668,7 @@ const Function = struct {
             const object = self.objectOf(place) orelse continue;
             const off = place.offset();
             if (@as(u64, off) + needed <= object.extent) continue;
-            try self.report(span, "%{d} lends {d} byte(s) at offset {d} of {s}, which has {d}", .{
+            try self.reportInstruction(id, "%{d} lends {d} byte(s) at offset {d} of {s}, which has {d}", .{
                 id.index(), needed, off, place.describe(), object.extent,
             });
         }
@@ -2620,8 +2703,8 @@ const Function = struct {
                 .ret => {
                     if (returns_indirectly) continue;
                     if (!places[mir.unaryOf(id).index()].isSlot()) continue;
-                    try self.report(
-                        mir.spanOf(id),
+                    try self.reportInstruction(
+                        id,
                         "%{d} returns the address of a slot in this frame, and the function returns `{s}`, which is held in a register",
                         .{ id.index(), self.module.types.nameOf(mir.return_type) },
                     );
@@ -2629,8 +2712,8 @@ const Function = struct {
                 .store_indirect, .store_raw => {
                     const value = if (mir.tagOf(id) == .store_raw) mir.rawAccessOf(id).value else mir.binaryOf(id).rhs;
                     if (!places[value.index()].isSlot()) continue;
-                    try self.report(
-                        mir.spanOf(id),
+                    try self.reportInstruction(
+                        id,
                         "%{d} writes the address of a slot in this frame through a pointer",
                         .{id.index()},
                     );
@@ -2688,7 +2771,7 @@ const Function = struct {
                 if (mir.resultRoleOf(id) == .value and
                     self.module.representationOf(mir.typeOf(id)).computation == .invalid)
                 {
-                    try self.report(mir.spanOf(id), "%{d} has an invalid computation representation", .{id.index()});
+                    try self.reportInstruction(id, "%{d} has an invalid computation representation", .{id.index()});
                 }
                 switch (mir.tagOf(id)) {
                     .call => try self.typedArguments(id),
@@ -2722,13 +2805,13 @@ const Function = struct {
     fn storedValue(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         const s = self.mir.storeOf(id);
         if (self.mir.slotRoleOf(s.local) != .value) {
-            try self.report(self.mir.spanOf(id), "%{d} stores a value into managed address slot ${d}", .{
+            try self.reportInstruction(id, "%{d} stores a value into managed address slot ${d}", .{
                 id.index(), s.local.index(),
             });
         } else if (self.mir.resultRoleOf(s.value) != .value or
             self.mir.typeOf(s.value) != self.mir.locals[s.local.index()])
         {
-            try self.report(self.mir.spanOf(id), "%{d} stores a value of a different type into slot ${d}", .{
+            try self.reportInstruction(id, "%{d} stores a value of a different type into slot ${d}", .{
                 id.index(), s.local.index(),
             });
         }
@@ -2737,26 +2820,26 @@ const Function = struct {
     fn indirectStoredValue(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         const value = if (self.mir.tagOf(id) == .store_raw) self.mir.rawAccessOf(id).value else self.mir.binaryOf(id).rhs;
         if (self.mir.resultRoleOf(value) == .value and self.mir.typeOf(value) == self.mir.typeOf(id)) return;
-        try self.report(self.mir.spanOf(id), "%{d} stores a value of a different type through an address", .{id.index()});
+        try self.reportInstruction(id, "%{d} stores a value of a different type through an address", .{id.index()});
     }
 
     fn branchCondition(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         if (!self.isValueFor(self.mir.branchOf(id).cond, .bool_)) {
-            try self.report(self.mir.spanOf(id), "%{d} branches on a non-Boolean value", .{id.index()});
+            try self.reportInstruction(id, "%{d} branches on a non-Boolean value", .{id.index()});
         }
     }
 
     fn returnValue(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         if (self.mir.return_type == .never) {
-            try self.report(self.mir.spanOf(id), "%{d} Never-returning function returns normally", .{id.index()});
+            try self.reportInstruction(id, "%{d} Never-returning function returns normally", .{id.index()});
             return;
         }
         const value = self.mir.unaryOf(id);
         if (self.module.returnsIndirectly(self.id)) {
             if (self.mir.resultRoleOf(value) != .managed_address) {
-                try self.report(self.mir.spanOf(id), "%{d} returns a value through an indirect return", .{id.index()});
+                try self.reportInstruction(id, "%{d} returns a value through an indirect return", .{id.index()});
             } else if (self.mir.typeOf(value) != self.mir.return_type) {
-                try self.report(self.mir.spanOf(id), "%{d} returns an address of the wrong type", .{id.index()});
+                try self.reportInstruction(id, "%{d} returns an address of the wrong type", .{id.index()});
             }
             return;
         }
@@ -2765,11 +2848,11 @@ const Function = struct {
             self.mir.resultRoleOf(value) == .value and
             self.mir.typeOf(value) == .unit) return;
         if (self.pointerTransportLoss(self.mir.return_type, self.mir.typeOf(value))) |loss| {
-            try self.report(self.mir.spanOf(id), "%{d} returns {s} with a different {s}", .{ id.index(), loss.a_pointer, loss.identity });
+            try self.reportInstruction(id, "%{d} returns {s} with a different {s}", .{ id.index(), loss.a_pointer, loss.identity });
             return;
         }
         if (!self.isValueFor(value, self.mir.return_type)) {
-            try self.report(self.mir.spanOf(id), "%{d} returns a value with the wrong computation representation", .{id.index()});
+            try self.reportInstruction(id, "%{d} returns a value with the wrong computation representation", .{id.index()});
         }
     }
 
@@ -2790,13 +2873,13 @@ const Function = struct {
         const result_type = self.directResultType(c.func);
         const is_noreturn = self.mir.tagOf(id) == .call_noreturn;
         if (is_noreturn and result_type != .never) {
-            try self.report(self.mir.spanOf(id), "%{d} noreturn call targets a function returning {s}", .{
+            try self.reportInstruction(id, "%{d} noreturn call targets a function returning {s}", .{
                 id.index(), self.module.types.nameOf(result_type),
             });
         } else if (!is_noreturn and result_type == .never) {
-            try self.report(self.mir.spanOf(id), "%{d} ordinary call targets a Never-returning function", .{id.index()});
+            try self.reportInstruction(id, "%{d} ordinary call targets a Never-returning function", .{id.index()});
         } else if (!is_noreturn and self.mir.typeOf(id) != result_type) {
-            try self.report(self.mir.spanOf(id), "%{d} call result type differs from its target", .{id.index()});
+            try self.reportInstruction(id, "%{d} call result type differs from its target", .{id.index()});
         }
         // A call passing the wrong number of them is `arguments`' to report,
         // and nothing here would add to it.
@@ -2808,24 +2891,24 @@ const Function = struct {
             const wants_address = self.module.arrivesByAddress(callee, i);
             const got = self.mir.resultRoleOf(a);
             if (got == .managed_address and !wants_address) {
-                try self.report(
-                    self.mir.spanOf(id),
+                try self.reportInstruction(
+                    id,
                     "%{d} passes a managed address to value argument {d}",
                     .{ id.index(), i },
                 );
                 continue;
             }
             if (got != .managed_address and wants_address) {
-                try self.report(
-                    self.mir.spanOf(id),
+                try self.reportInstruction(
+                    id,
                     "%{d} passes a value to managed address argument {d}",
                     .{ id.index(), i },
                 );
                 continue;
             }
             if (wants_address and self.mir.typeOf(a) != wants) {
-                try self.report(
-                    self.mir.spanOf(id),
+                try self.reportInstruction(
+                    id,
                     "%{d} passes managed address argument {d} with the wrong type",
                     .{ id.index(), i },
                 );
@@ -2833,16 +2916,16 @@ const Function = struct {
             }
             const loss = if (wants_address) null else self.pointerTransportLoss(wants, self.mir.typeOf(a));
             if (loss) |lost| {
-                try self.report(
-                    self.mir.spanOf(id),
+                try self.reportInstruction(
+                    id,
                     "%{d} passes {s} argument {d} with a different {s}",
                     .{ id.index(), lost.pointer, i, lost.identity },
                 );
                 continue;
             }
             if (!wants_address and !self.isValueFor(a, wants)) {
-                try self.report(
-                    self.mir.spanOf(id),
+                try self.reportInstruction(
+                    id,
                     "%{d} passes argument {d} with the wrong computation representation",
                     .{ id.index(), i },
                 );
@@ -2856,7 +2939,7 @@ const Function = struct {
         const signature = self.module.indirectSignatureOf(self.mir, id);
         const params = self.module.types.callableParams(signature);
         if (call.args.len != params.len) {
-            try self.report(self.mir.spanOf(id), "%{d} passes {d} argument(s) through a pointer taking {d}", .{
+            try self.reportInstruction(id, "%{d} passes {d} argument(s) through a pointer taking {d}", .{
                 id.index(), call.args.len, params.len,
             });
             return;
@@ -2866,21 +2949,21 @@ const Function = struct {
             const got_address = self.mir.resultRoleOf(arg) == .managed_address;
             if (wants_address != got_address) {
                 if (param.convention == .inout) {
-                    try self.report(self.mir.spanOf(id), "%{d} passes a value to inout argument {d}", .{ id.index(), i });
+                    try self.reportInstruction(id, "%{d} passes a value to inout argument {d}", .{ id.index(), i });
                 } else {
-                    try self.report(self.mir.spanOf(id), "%{d} passes an address to value argument {d}", .{ id.index(), i });
+                    try self.reportInstruction(id, "%{d} passes an address to value argument {d}", .{ id.index(), i });
                 }
                 continue;
             }
             const loss = if (wants_address) null else self.pointerTransportLoss(param.ty, self.mir.typeOf(arg));
             if (wants_address and self.mir.typeOf(arg) != self.module.types.erased(param.ty)) {
-                try self.report(self.mir.spanOf(id), "%{d} managed argument {d} has the wrong type", .{ id.index(), i });
+                try self.reportInstruction(id, "%{d} managed argument {d} has the wrong type", .{ id.index(), i });
             } else if (loss) |lost| {
-                try self.report(self.mir.spanOf(id), "%{d} passes {s} argument {d} with a different {s}", .{
+                try self.reportInstruction(id, "%{d} passes {s} argument {d} with a different {s}", .{
                     id.index(), lost.pointer, i, lost.identity,
                 });
             } else if (!wants_address and !self.isValueFor(arg, param.ty)) {
-                try self.report(self.mir.spanOf(id), "%{d} argument {d} has the wrong computation representation", .{
+                try self.reportInstruction(id, "%{d} argument {d} has the wrong computation representation", .{
                     id.index(), i,
                 });
             }
@@ -2889,17 +2972,17 @@ const Function = struct {
         const result_type = self.module.types.erased(signature.result);
         const is_noreturn = self.mir.tagOf(id) == .call_indirect_noreturn;
         if (is_noreturn and result_type != .never) {
-            try self.report(self.mir.spanOf(id), "%{d} indirect noreturn call targets a signature returning {s}", .{
+            try self.reportInstruction(id, "%{d} indirect noreturn call targets a signature returning {s}", .{
                 id.index(), self.module.types.nameOf(result_type),
             });
         } else if (!is_noreturn and result_type == .never) {
-            try self.report(self.mir.spanOf(id), "%{d} ordinary indirect call targets a Never-returning signature", .{id.index()});
+            try self.reportInstruction(id, "%{d} ordinary indirect call targets a Never-returning signature", .{id.index()});
         } else if (!is_noreturn) {
             const wants_role: mir_mod.ResultRole = if (self.module.returnsByAddress(signature.result)) .managed_address else .value;
             if (self.mir.resultRoleOf(id) != wants_role) {
-                try self.report(self.mir.spanOf(id), "%{d} indirect call result does not follow its signature", .{id.index()});
+                try self.reportInstruction(id, "%{d} indirect call result does not follow its signature", .{id.index()});
             } else if (self.mir.typeOf(id) != result_type) {
-                try self.report(self.mir.spanOf(id), "%{d} indirect call result has the wrong representation", .{id.index()});
+                try self.reportInstruction(id, "%{d} indirect call result has the wrong representation", .{id.index()});
             }
         }
     }
@@ -5296,7 +5379,9 @@ test "a managed address cannot fill a value argument" {
     const slot = try caller.addLocal(.u64, .value);
     const eb = try caller.addBlock();
     const address = try caller.addInst(eb, .{ .tag = .addr_of, .result_role = .managed_address, .ty = .u64, .span = Span.empty, .data = .{ .local = slot } });
-    _ = try caller.addCall(eb, .value, .u64, Span.empty, FunctionId.at(1), &.{address});
+    caller.source_file_override = .from(1);
+    _ = try caller.addCall(eb, .value, .u64, .{ .start = 3, .end = 9 }, FunctionId.at(1), &.{address});
+    caller.source_file_override = null;
     const zero = try caller.addInst(eb, .{ .tag = .constant, .ty = .u8, .span = Span.empty, .data = .{ .constant = 0 } });
     _ = try caller.setTerminator(eb, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = zero } });
 
@@ -5306,9 +5391,18 @@ test "a managed address cannot fill a value argument" {
     var h = try Harness.init(gpa, functions);
     defer h.deinit();
 
+    h.module.source_file_count = 2;
     const got = try h.run();
     try testing.expect(!got.ok);
     try expectSaid(got.said, "passes a managed address to value argument 0");
+    var located = false;
+    for (got.said) |report| {
+        if (std.mem.indexOf(u8, report.message, "passes a managed address to value argument 0") == null) continue;
+        try testing.expectEqual(@import("../support/source.zig").FileId.from(1), report.labels[0].file);
+        try testing.expectEqualDeep(Span{ .start = 3, .end = 9 }, report.labels[0].span);
+        located = true;
+    }
+    try testing.expect(located);
 }
 
 test "a raw integer cannot fill a managed address argument" {
@@ -6717,4 +6811,279 @@ test "simd mask native oracle program verifies its complete initialized storage"
     const accepted = try verify(gpa, &module, &sink);
     if (!accepted) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
     try testing.expect(accepted);
+}
+
+test "simd source loop request metadata rejects malformed backedges" {
+    const gpa = testing.allocator;
+    const Case = enum { valid, missing_header, missing_latch, returned, wrong_target, preheader, duplicate };
+    for (std.enums.values(Case)) |case| {
+        var b = Builder.init(gpa);
+        defer b.deinit();
+        b.return_type = .u8;
+        const entry = try b.addBlock();
+        const header = try b.addBlock();
+        const body = try b.addBlock();
+        const exit = try b.addBlock();
+        _ = try b.setTerminator(entry, .{ .tag = .jump, .ty = .unit, .span = Span.empty, .data = .{ .target = header } });
+        const condition = try b.addInst(header, .{ .tag = .constant, .ty = .bool_, .span = Span.empty, .data = .{ .constant = 0 } });
+        _ = try b.setTerminator(header, .{ .tag = .branch, .ty = .unit, .span = Span.empty, .data = .{ .branch = .{ .cond = condition, .then_block = body, .else_block = exit } } });
+        _ = try b.setTerminator(body, .{ .tag = .jump, .ty = .unit, .span = Span.empty, .data = .{ .target = header } });
+        const zero = try b.addInst(exit, .{ .tag = .constant, .ty = .u8, .span = Span.empty, .data = .{ .constant = 0 } });
+        _ = try b.setTerminator(exit, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = zero } });
+        try b.loop_requests.append(gpa, .{
+            .header = switch (case) {
+                .missing_header => .at(100),
+                .wrong_target => exit,
+                else => header,
+            },
+            .latch = switch (case) {
+                .missing_latch => .at(100),
+                .returned => exit,
+                .preheader => entry,
+                else => body,
+            },
+        });
+        if (case == .duplicate) try b.loop_requests.append(gpa, .{ .header = header, .latch = body });
+        var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+        defer h.deinit();
+        const result = try h.run();
+        try testing.expectEqual(case == .valid, result.ok);
+        if (case != .valid) try expectSaid(result.said, "loop request");
+    }
+}
+
+test "ordinary loop calls validate backedges roles and invocation membership" {
+    const gpa = testing.allocator;
+    const Case = enum { valid, missing_header, missing_latch, wrong_target, entry_latch, missing_call, non_call, non_numeric, managed_result, unrequested, preheader, duplicate };
+    for (std.enums.values(Case)) |case| {
+        var b = Builder.init(gpa);
+        defer b.deinit();
+        b.return_type = .u8;
+        const entry = try b.addBlock();
+        const header = try b.addBlock();
+        const body = try b.addBlock();
+        const exit = try b.addBlock();
+        _ = try b.setTerminator(entry, .{ .tag = .jump, .ty = .unit, .span = Span.empty, .data = .{ .target = header } });
+        const condition = try b.addInst(header, .{ .tag = .constant, .ty = .bool_, .span = Span.empty, .data = .{ .constant = 0 } });
+        _ = try b.setTerminator(header, .{ .tag = .branch, .ty = .unit, .span = Span.empty, .data = .{ .branch = .{ .cond = condition, .then_block = body, .else_block = exit } } });
+        _ = try b.setTerminator(body, .{ .tag = .jump, .ty = .unit, .span = Span.empty, .data = .{ .target = header } });
+        const zero = try b.addInst(exit, .{ .tag = .constant, .ty = .u8, .span = Span.empty, .data = .{ .constant = 0 } });
+        _ = try b.setTerminator(exit, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = zero } });
+        const call = try b.addCall(if (case == .preheader) entry else body, if (case == .managed_result) .managed_address else .value, if (case == .non_numeric) .bool_ else .u8, Span.empty, .at(0), &.{});
+        if (case != .unrequested) try b.loop_requests.append(gpa, .{ .header = header, .latch = body });
+        const member: mir_mod.LoopCall = .{
+            .header = if (case == .missing_header) .at(100) else header,
+            .latch = switch (case) {
+                .missing_latch => .at(100),
+                .wrong_target => exit,
+                .entry_latch => entry,
+                else => body,
+            },
+            .call = switch (case) {
+                .missing_call => .at(1000),
+                .non_call => condition,
+                else => call,
+            },
+        };
+        try b.loop_calls.append(gpa, member);
+        if (case == .duplicate) try b.loop_calls.append(gpa, member);
+        var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+        defer h.deinit();
+        const result = try h.run();
+        try testing.expectEqual(case == .valid or case == .unrequested, result.ok);
+        if (case != .valid and case != .unrequested) try expectSaid(result.said, "loop call");
+    }
+}
+
+test "instruction source metadata validates references order and retained domain" {
+    const cases = [_]struct { rows: []const Mir.InstructionSource, extent: ?u32 = 2, accepted: bool = false }{
+        .{ .rows = &.{.{ .instruction = .at(0), .file = .from(1) }}, .accepted = true },
+        .{ .rows = &.{.{ .instruction = .at(999), .file = .from(1) }} },
+        .{ .rows = &.{.{ .instruction = .at(0), .file = .from(2) }} },
+        .{ .rows = &.{ .{ .instruction = .at(0), .file = .from(1) }, .{ .instruction = .at(0), .file = .from(1) } } },
+        .{ .rows = &.{ .{ .instruction = .at(1), .file = .from(1) }, .{ .instruction = .at(0), .file = .from(1) } } },
+        .{ .rows = &.{.{ .instruction = .at(0), .file = .from(1) }}, .extent = null },
+        .{ .rows = &.{}, .extent = 0 },
+    };
+    for (cases) |case| {
+        const gpa = testing.allocator;
+        var function = try simpleFunction(gpa);
+        function.instruction_sources = try gpa.dupe(Mir.InstructionSource, case.rows);
+        var harness = try Harness.init(gpa, try oneFunction(gpa, function));
+        defer harness.deinit();
+        harness.module.source_file_count = case.extent;
+        const checked = try harness.run();
+        try testing.expectEqual(case.accepted, checked.ok);
+    }
+}
+
+test "instruction source diagnostics retain the offending instruction identity" {
+    const gpa = testing.allocator;
+    var builder = Builder.init(gpa);
+    defer builder.deinit();
+    builder.return_type = .u8;
+    const block = try builder.addBlock();
+    const value = try builder.addInst(block, .{ .tag = .constant, .ty = .u8, .span = Span.empty, .data = .{ .constant = 0 } });
+    builder.source_file_override = .from(1);
+    _ = try builder.addInst(block, .{ .tag = .check, .ty = .bool_, .span = .{ .start = 3, .end = 4 }, .data = .{ .check = .{ .value = value, .kind = .index_out_of_bounds } } });
+    builder.source_file_override = null;
+    _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = value } });
+    var harness = try Harness.init(gpa, try oneFunction(gpa, try builder.finish(block, .from(0))));
+    defer harness.deinit();
+    harness.module.source_file_count = 2;
+    const checked = try harness.run();
+    try testing.expect(!checked.ok);
+    try testing.expectEqual(@import("../support/source.zig").FileId.from(1), checked.said[0].labels[0].file);
+    try testing.expectEqualDeep(Span{ .start = 3, .end = 4 }, checked.said[0].labels[0].span);
+}
+
+// Keep the module-sized signature/name tables identical in each comparison.
+// The first body is the largest in both; subsequent bodies must reuse its
+// temporary capacity instead of retaining another body's storage matrices.
+fn verifierRetainedCapacity(function_count: usize, all_large: bool) !usize {
+    const gpa = testing.allocator;
+    const functions = try gpa.alloc(Mir, function_count);
+    var made: usize = 0;
+    var owns_functions = true;
+    errdefer if (owns_functions) {
+        for (functions[0..made]) |*function| function.deinit(gpa);
+        gpa.free(functions);
+    };
+    for (functions, 0..) |*function, i| {
+        var builder = Builder.init(gpa);
+        defer builder.deinit();
+        builder.signature = Harness.nullary_callable;
+        builder.return_type = .u8;
+        const entry = try builder.addBlock();
+        const count: usize = if (i == 0 or all_large) 128 else 1;
+        var result: InstId = .none;
+        for (0..count) |_| {
+            const slot = try builder.addLocal(.u8, .value);
+            const value = try builder.addInst(entry, .{ .tag = .constant, .ty = .u8, .span = Span.empty, .data = .{ .constant = 3 } });
+            _ = try builder.addInst(entry, .{ .tag = .store, .ty = .u8, .span = Span.empty, .data = .{ .store = .{ .local = slot, .value = value } } });
+            result = try builder.addInst(entry, .{ .tag = .load, .ty = .u8, .span = Span.empty, .data = .{ .local = slot } });
+        }
+        _ = try builder.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = result } });
+        function.* = try builder.finish(entry, .from(0));
+        made += 1;
+    }
+    var harness = try Harness.init(gpa, functions);
+    owns_functions = false;
+    defer harness.deinit();
+    var caller = std.heap.ArenaAllocator.init(gpa);
+    defer caller.deinit();
+    harness.sink = Sink.init(harness.arena.allocator());
+    try testing.expect(try verify(caller.allocator(), &harness.module, &harness.sink));
+    try testing.expectEqual(@as(usize, 0), harness.sink.items().len);
+    return caller.queryCapacity();
+}
+
+test "verifier arena scratch capacity follows the largest body" {
+    for ([_]usize{ 8, 16, 32 }) |count| {
+        const one_large = try verifierRetainedCapacity(count, false);
+        const all_large = try verifierRetainedCapacity(count, true);
+        std.debug.print("verifier retained {d} bodies: one large {d}, all large {d} bytes\n", .{ count, one_large, all_large });
+        try testing.expectEqual(one_large, all_large);
+    }
+}
+
+fn verifierScratchDiagnosticBody(gpa: std.mem.Allocator) !Mir {
+    var builder = Builder.init(gpa);
+    defer builder.deinit();
+    builder.signature = Harness.nullary_callable;
+    builder.return_type = .u8;
+    const slot = try builder.addLocal(.u8, .value);
+    const entry = try builder.addBlock();
+    _ = try builder.addInst(entry, .{ .tag = .load, .ty = .u16, .span = Span.empty, .data = .{ .local = slot } });
+    const value = try builder.addInst(entry, .{ .tag = .constant, .ty = .u8, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try builder.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = value } });
+    return builder.finish(entry, .from(0));
+}
+
+// An untagged numeric access into an enum exercises the shared parts index.
+// Nothing reads the partially initialized enum, so this is valid MIR.
+fn verifierScratchEnumBody(gpa: std.mem.Allocator) !Mir {
+    var builder = Builder.init(gpa);
+    defer builder.deinit();
+    builder.signature = Harness.nullary_callable;
+    builder.return_type = .u8;
+    const slot = try builder.addLocal(Harness.callback_enum, .value);
+    const entry = try builder.addBlock();
+    const base = try builder.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = Harness.callback_enum, .span = Span.empty, .data = .{ .local = slot } });
+    const offset = try builder.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
+    const address = try builder.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.callback_enum, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = offset } } });
+    const value = try builder.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 3 } });
+    _ = try builder.addInst(entry, .{ .tag = .store_indirect, .ty = .u64, .span = Span.empty, .data = .{ .binary = .{ .lhs = address, .rhs = value } } });
+    const result = try builder.addInst(entry, .{ .tag = .constant, .ty = .u8, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try builder.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = result } });
+    return builder.finish(entry, .from(0));
+}
+
+test "verifier arena scratch diagnostics outlive body reuse and caller teardown" {
+    const gpa = testing.allocator;
+    const functions = try gpa.dupe(Mir, &.{
+        try verifierScratchDiagnosticBody(gpa),
+        try verifierScratchEnumBody(gpa),
+        try verifierScratchEnumBody(gpa),
+    });
+    var harness = try Harness.init(gpa, functions);
+    defer harness.deinit();
+    harness.sink = Sink.init(harness.arena.allocator());
+    {
+        var caller = std.heap.ArenaAllocator.init(gpa);
+        defer caller.deinit();
+        try testing.expect(!try verify(caller.allocator(), &harness.module, &harness.sink));
+    }
+    // The first body's strings/labels must not borrow the reset body arena,
+    // the subsequent enum index, or the now-destroyed caller arena.
+    const said = harness.sink.items();
+    try testing.expectEqual(@as(usize, 1), said.len);
+    try testing.expectEqualStrings("compiler defect: in `f0`, %0 loads a value of a different type from slot $0", said[0].message);
+    try testing.expectEqual(@as(usize, 1), said[0].labels.len);
+    try testing.expectEqualStrings("the code generated from here would not be what this says", said[0].labels[0].message);
+    try testing.expectEqualStrings(defect_note, said[0].notes[0]);
+}
+
+fn verifierScratchAllocationAttempt(gpa: std.mem.Allocator, module: *const Module, arena_backed: bool, expected: bool) !void {
+    var caller = std.heap.ArenaAllocator.init(gpa);
+    defer caller.deinit();
+    var diagnostics = std.heap.ArenaAllocator.init(gpa);
+    defer diagnostics.deinit();
+    var sink = Sink.init(diagnostics.allocator());
+    try testing.expectEqual(expected, try verify(if (arena_backed) caller.allocator() else gpa, module, &sink));
+    try testing.expectEqual(@as(usize, if (expected) 0 else 1), sink.items().len);
+    if (!expected) try testing.expect(std.mem.indexOf(u8, sink.items()[0].message, "loads a value of a different type from slot $0") != null);
+}
+
+test "verifier arena scratch allocation failures release temporary cache and diagnostics" {
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |expected| {
+        const functions = try gpa.dupe(Mir, &.{
+            if (expected) try verifierScratchEnumBody(gpa) else try verifierScratchDiagnosticBody(gpa),
+            try verifierScratchEnumBody(gpa),
+        });
+        var harness = try Harness.init(gpa, functions);
+        defer harness.deinit();
+        // First establish the unchanged full-MIR result outside fault injection.
+        try verifierScratchAllocationAttempt(gpa, &harness.module, false, expected);
+        for ([_]bool{ false, true }) |arena_backed| {
+            var failure: usize = 0;
+            var recovered: usize = 0;
+            while (true) : (failure += 1) {
+                var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = failure });
+                verifierScratchAllocationAttempt(failing.allocator(), &harness.module, arena_backed, expected) catch |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                    try testing.expect(failing.has_induced_failure);
+                    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                    continue;
+                };
+                try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                if (!failing.has_induced_failure) break;
+                // Arena preheating may fail while reset remains semantically
+                // successful. That recovery must preserve the complete result.
+                recovered += 1;
+            }
+            std.debug.print("verifier fault positions: accepted={any}, arena={any}, positions={d}, recovered={d}\n", .{ expected, arena_backed, failure, recovered });
+        }
+    }
 }

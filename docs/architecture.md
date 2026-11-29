@@ -82,6 +82,70 @@ specialized call targets that MIR lowering consumes. Representation facts use
 the canonical array type and retain independent component requests for each
 concrete instance.
 
+The checker retains sparse `Typing.construction_contexts` facts for accepted
+literal construction contexts. A written context records its original `TypeRef`
+and lexical declaration; a nested context records the parent construction's
+`ExprId` and checked field ordinal or homogeneous element selection. These
+references share existing syntax rather than expanding component paths or
+recovering source templates from logical TypeIds. The source recipe travels
+with the existing expectation and is recorded alongside `construction_types`.
+Defaults retain the written parameter type and its lexical owner at the
+existing default-value check, including defaults inside written callable
+types. A lambda parameter without a written type supplies no written recipe.
+An argument context records the call's `ExprId` and the exact argument root;
+the accepted `CallIndex` row owns its chosen target and parameter order. A
+speculative check therefore records no competing declaration or parameter slot
+in the construction's source recipe.
+Contextual variant constructors retain the enclosing source recipe and checked
+variant/payload ordinals. Their source-context rows do not create a literal
+storage type for the enum value.
+Contextual lambdas retain their accepted callable source and project its result
+for an unwritten return annotation. A written lambda return type remains the
+source of its body expectation.
+Prefix continuation clones the table independently, and retained-typing
+relocation maps its syntax IDs through the same canonical relocation query.
+
+Callable-bound normalization also retains `Typing.callable_bound_sources`, keyed
+by the canonical parameter, associated declaration or projected-constraint
+owner. Each row records the accepted signature, written bound, lexical owner
+and, for an inherited bound, its exact admission environment. Capture happens
+before logical signature deduplication: equal callable types may have different
+source representation requests. Contextual rereads do not replace a parameter's
+complete bound sources. The table owns its row slices, prefix continuation
+clones them independently, and relocation moves syntax references while keeping
+semantic admission identities. Consumers read all matching sources rather than
+reconstructing a bound from its logical type or selecting its first spelling.
+`ContextualConstraints.on` reads a subject's accepted rows from the declaration
+first, then its enclosing scope. Existing trait, integer and callable demand queries use
+the same allocation-free iterator. It preserves every matching row and its
+source identity, including a missing source; consumers do not normalize the
+predicate again or infer a source ordinal from the syntax.
+
+Synthetic signature and template `Self` references retain their lexical
+parameter identity in `Typing.written_parameter_sources`, keyed by token and
+checking declaration. The checker records the owner and ordinal at the same
+lookup that decides the reference's type. This source identity survives a
+contextual concrete substitution without retaining that substitution in the
+canonical written-type table. Ordinary named parameters still use resolver
+identities; applied implementation heads still use their checked type
+application recipes. Prefix continuation owns an independent map, and relocation
+moves both the token and declaration identities. Representation discovery reads
+these records rather than resolving `Self` again or treating a logical type as
+a representation request.
+
+The checker also records `Typing.representation_source_owners`: an optional
+set of declarations whose accepted type-reading paths encounter a representation
+request. Unknown availability stays distinct from a known empty set, including
+through prefix continuation and relocation. Discovery may skip building request
+topology only when that index and the already materialized logical instances
+prove no request can reach them. Unselected free function bodies may be ignored.
+Observed requests owned by members or non-body declarations, supplied
+representation inputs and unknown source routes keep the full solver. Known
+generated wrappers retain their logical targets without requiring request
+topology. The ordinary route retains logical call and release targets
+and seals empty request facts. It does not infer absence from the absence of
+promotions, re-scan source text, or change logical type identity.
+
 Discovery also records source-view request equations during that same checked
 execution walk. Authored expression and reaching-definition facts identify the
 equations; constructor fields use their checked ordinals. A borrowed value keeps
@@ -93,15 +157,51 @@ Complete source-view queries read the current instance's input signature and
 the canonical written type-use schema. Taking a function address supplies type
 arguments but no runtime actuals. Unsupported transfers and unresolved cycles
 remain unknown and use the existing support summary; they do not become an
-ordinary result. General recursive call-profile substitution remains a separate
-closure obligation from these complete local queries.
+ordinary result.
+
+`RequestSummaries` closes the demanded input ports of each logical body before
+materializing concrete contexts. Shape equations connect actual and formal
+values in both directions, but never carry request modes across the call
+boundary, including through projected type arguments or callable results.
+An immutable `Supports.Substitution` maps the callee's input origins to that
+call's actual support values. Local filtered metadata transport is distinct:
+a construction's type-argument recipe can carry descendant requests without
+requesting its root. The two relations use explicit edge properties rather
+than inferring mode transport from a projection filter.
+
+`RequestProfileBuilder` retains regular source-value profiles for materialized
+call contexts. Their shared transitions describe component, constructor and
+callable-result inputs without putting representation information in logical
+TypeIds. Independent value origins and input positions retain separate request
+environments even when their logical types match. `RequestSchemaInputs` gives
+demanded schema ports typed identities and records the actual bindings at the
+call that selected them. Profiles, schema inputs and support summaries read the
+accepted typing and source-view records; none performs a second source lookup.
+All requested concrete contexts settle before codegen behavior is quotiented
+and published. Finite retained profiles do not by themselves prove a linear
+bound on every query or on the number of materialized contexts.
+
+The kept-body transport witness connects only the certified typed store,
+typed take and matching callback creation of the existing task protocol. Its
+extra body input belongs to analysis; it does not add a runtime callback
+parameter or reinterpret opaque address bits as an ordinary function value.
+Unknown callback transfers keep the existing conservative boundary.
+
+Certified typed-storage put/take operations retain an out-of-line element
+request summary for each reaching owner value, separately from its physical
+header and nominal type arguments. A put weakly joins the previous element
+summary with the inserted value; a take projects the retained summary to its
+result. A dynamic offset or removal does not prove that every other slot was
+replaced, so this transport makes no per-offset strong-update claim. Ordinary
+container code consumes these facts through the same existing call summaries.
 
 Before publication, discovery may share closed codegen contexts with the same
 logical body, concrete types, ABI, root input requests and compile-time type
 requests. It compares every source operation's mode and exact deferred site,
 plus demanded return and writeback components. Ordinary and placed calls,
-address-taken references and cleanup calls supply the successor edges. A plain
-body that later calls a requested body therefore differs from a plain body that
+address-taken references, cleanup calls, generated erased targets and selected
+protocol calls supply the successor edges. A plain body that later calls a
+requested body therefore differs from a plain body that
 only calls itself. Incoming component requests that change none of these
 observations do not require another emitted body.
 
@@ -124,9 +224,13 @@ A checked SIMD MIR memory operation records the operator, shape, input roles and
 independent destination in the function's side array, preserving the ordinary
 instruction payload size. The verifier rechecks shape and typed read/write
 extents; storage analysis initializes the complete independent result. The host
-backend emits strict vector operations over bounded 128-bit memory chunks and
-exact smaller tails, with widening integer arithmetic and division guards before
-unsafe operations. Public array storage keeps its scalar alignment.
+backend emits exact scalar semantic loops in SCF with width-unspecified
+vectorization requests. The production target toolchain selects vector widths
+and interleaving; emission fixes neither. Checked integer operations validate
+lanes before computing results, retaining the first invalid lane's failure kind
+and guarding unsafe division. Counted loops carry validation reductions in SSA,
+without operation-local counter allocations. Public array storage keeps its
+scalar alignment, and every access remains within the logical extent.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns
@@ -1660,6 +1764,38 @@ arguments; a noncapturing body retains its environment-free ABI. Structural
 function pointers cannot erase a capturing environment. No AST declaration is
 synthesized and no closure-conversion pass is introduced.
 
+Declaration-local preconditions retain their ordered expressions in the AST.
+Normal resolution and typing check the restricted scalar domain. The checker
+records the accepted supplying signature when an implementation omits its
+requirements; this map is independent of ownership-clause adoption and belongs
+to retained Typing, including prefix copies. Explicit clauses compare checked
+constant fragments and canonical parameter positions, not logical implication.
+
+`sema/preconditions.zig` adapts accepted NormalizedCall rows to the shared
+constant evaluator. The authored predicate's lexical scope reads the selected
+CallImpl trait/argument/Self record, or the implementation's existing body
+parameters for an implementation-owned clause. Discovery composes those same
+arguments through its actual caller Instantiation. Neither pass rematches a
+receiver or bound. Only declared targets receive constant-false diagnostics;
+indirect structural callables keep their ABI and actual body entry checks.
+The scalar proof supplies checked primitive operation facts and unavailable
+runtime inputs; it does not expand the ordinary constant-declaration domain.
+Per-call maps and memos are sparse over actual predicate/argument nodes and
+released together. Distinct actuals are folded once within that caller context.
+Count receiver validation and scalar proof share one typed descendant
+collector. Direct array places use canonical stored-field/constant selections;
+a literal may contain only scalar leaves and fresh nested literals, avoiding
+aggregate ownership operations. Proof uses the accepted receiver adjustment
+and waits for checked literal evaluation before publishing its count. Unknown
+or failed receiver evaluation cannot become a false-predicate proof.
+Calls whose declarations have no requirements allocate no proof state.
+
+Lowering reads the same authored requirement source and emits checks from its
+existing parameter slots before the function body. Arguments remain evaluated
+once in declaration order. An inherited entry remaps signature parameter IDs to
+those slots under the accepted implementation/trait substitution. The MIR
+instruction source query preserves imported predicate and arithmetic sites.
+
 ### Ownership — `src/ownership/`
 
 Owns: checking that each linear value is consumed exactly once and that no
@@ -2111,6 +2247,20 @@ backend answers from the same line map and file global a trap's own location
 uses (ADR 0305). Lowering holds no source text, so the position is left to the
 pass that does.
 
+MIR keeps the function's source file as its default. Sparse, sorted
+`InstructionSource` rows retain the authored file of instructions imported into
+another entry, including inherited preconditions. `instructionLocation` is the
+single effective file/span query for verifier and storage diagnostics, runtime
+sites, inspection references and backend debug locations. Generated requirement
+expressions retain the existing derive-site collapse; written imported trait
+predicates preserve their own spans even in generated implementations. The
+module records the extent of the original source `FileId` domain, excluding
+expanded virtual files. Verification checks row order, instruction references
+and file-domain membership; the backend checks referenced files and spans
+against its actual source table and includes those files in full and selected
+emission dependencies. Empty override tables use the existing constant-time
+function-file path; retained rows are bounded by the function's instructions.
+
 ### Verifier — `src/mir/verify.zig`
 
 Owns: checking that MIR satisfies the emitter's preconditions. Verification
@@ -2118,6 +2268,12 @@ runs **inside** `emit` (ADR 0049), before code is written. A failure means the
 compiler produced invalid MIR for accepted source, so it returns exit 70.
 Source diagnostics use a different status to let callers distinguish invalid
 programs from compiler defects.
+
+Function-local verification uses one reusable scratch arena, reset after each
+function description and body. Its retained capacity follows the largest body
+checked, even when the caller supplies an arena. The shared enum-parts index
+uses the caller allocator and survives those resets; diagnostic text and labels
+use the diagnostic sink allocator and survive scratch teardown.
 
 Every layout check it makes is relative to `module.layouts`, and every physical
 value check reads the representation and role accessors owned by MIR. It proves
@@ -2254,6 +2410,60 @@ first), or in this phase (a refusal of a program ownership accepts; fix the rule
 with a hand-built MIR test that fails first, and enumerate the difference if it
 is new). Never a suppression list, a flag, or a read of ownership's tables.
 
+For `test` and `bench`, the driver uses the runner's shared name selection
+before instance discovery. Whole-source resolution, typing and ownership stay
+unchanged. Discovery seeds only selected cases and their concrete dependencies,
+and retains their typed declaration identities in a case-root set. Dispatcher
+lowering reads the corresponding names and flags from resolution; it retains
+no pointers into resolution in discovery's result. The runner still receives
+all resolved case metadata for the original root and the original filter, preserving
+empty-selection wording, skip handling and qualification counts. Default and
+inspection callers seed every discovered case. Filtering therefore reduces the
+compiled graph rather than only choosing child processes after compilation.
+
+Source-loop lowering retains `Mir.loop_requests` as exact `(header, latch)`
+block pairs when an indexed write to a numeric array has an explicit request
+in discovery's sealed representation facts, or when a numeric array element
+with that request is written to a canonical checked `View` of the same element
+type. Grouping and copying the indexed source preserve that request. Reading a
+requested array alone does not request a loop. Each source loop owns its pending `continue` edges;
+nested loops keep separate requests. Retained rows are sized by actual requested
+backedges, and the temporary lists by the active loops' explicit continues.
+The metadata supplies no hardware width, aliasing assumption, dependence proof
+or bounds witness. It cannot erase a check or widen GPU admission. Verification
+checks block references, jump destinations and unique latches; the storage
+verifier reuses its existing dominator index to distinguish reachable backedges
+from entry edges. The target backend remains responsible for vectorization
+legality and instruction selection.
+
+For builtin numeric array lending walks, lowering indexes each active qualified
+element's exact managed address to its owning loop frame. The shared indirect
+write path marks a request only when that place is actually written. Reading a
+qualified array, or writing an unrelated scalar, adds no request. A write from
+a nested body marks the owning array walk, not the nested loop. This temporary
+index is bounded by active qualified lends, uses expected constant-time hash lookups per
+write, and is removed on normal and error exits; it supplies no dependence or
+bounds proof.
+
+The same active source-loop frame collects numeric unary source invocations
+as `Mir.loop_calls` triples `(header, latch, call)`, independently of explicit
+vectorization requests. The normalized logical signature supplies a numeric
+read or sink value argument and numeric result; borrowed, stable-address and
+`inout` arguments are excluded. A closure's hidden environment does not become
+a logical argument. Each row names a representative reachable backedge of its
+own frame, including a direct-header `continue`; synthetic unreachable tails
+and break-only loops supply none. Direct, selected, indirect and erased source
+calls share this producer rule. A backend may request inlining at those exact
+callsites to expose ordinary scalar callbacks to the target vectorizer; it
+must preserve its ordinary recursive-inlining and legality controls. This is
+not a purity or independence certificate and cannot add `noalias`, erase
+checks or force unsafe vectorization. Verification checks typed references,
+backedge targets, call identities, numeric value results and uniqueness, and
+reuses the storage phase's dominator facts to reject reachable entry edges
+and calls preceding their headers. Pending lists and retained rows are sized
+by actual candidate calls in active source-loop frames; the representative
+latch adds constant state per frame. Explicit loop requests remain separate.
+
 ### Backend — `src/backend/mlir.zig`
 
 Owns: the MLIR text. Reads `module.layouts` for every size, alignment, and
@@ -2265,6 +2475,31 @@ It renders the recorded direct call, function address, or indirect call. It
 does not reconstruct callable signatures, select generated bodies, add a
 runtime environment, or renormalise arguments.
 
+`backend/bulk.zig` proves a bounded scalar-composition scheduling case from
+verified MIR. A module-owned call index and iterative memo summarize unary
+Float32/Float64 value functions with no captures, address parameters, effects
+or potentially trapping operations. A composition must pass each result to
+the next invocation of one common scalar leaf; divergent uses and cycles fail
+the proof. Fixed-array mapping additionally requires the complete private
+snapshot, exact same-index read/write walk and returned storage pattern.
+No source declaration spelling participates in recognition.
+
+For a unique known callback, emission guards its actual function address and
+retains the original MIR implementation as fallback for other callbacks. The
+fast helper takes a full private input snapshot, applies source-counted stages
+to same-index elements, then copies the completed result outward. This preserves
+arbitrary caller input/output overlap. Ordinary and explicitly requested arrays
+share the proof and schedule; only vectorization and callsite inlining intent
+differ. SCF carries source stage/lane bounds, with no chosen hardware width.
+Before accepting a leaf family, a module-owned work table counts its source
+instructions, locals and blocks and the copies requested by all eligible maps.
+All maps in that family qualify together only when added leaf-copy work is
+bounded by existing source work. Overflow refuses the optimization. This keeps
+incremental forced inlining linear and independent of discovery order, with no
+hardware width or arbitrary instruction budget. The helper uses the shared
+stack-probe and sanitizer attributes. Neither loop
+metadata nor linear ownership alone supplies the purity or overlap proof.
+
 An internal aggregate call in final return position can write directly into the
 caller's fresh return destination when its exact type agrees. The emitter
 recognizes either a direct return or a final copy into an owned result slot
@@ -2273,10 +2508,12 @@ call. This removes a temporary and copy without changing MIR. Emission computes
 reachability over this resulting graph, whose terminal calls can bypass joins
 that remain reachable in the verifier's MIR graph.
 
-`storage_addr` becomes an integer-to-pointer conversion and performs no load.
-The backend reads its managed-address role and renders ordinary indirect
-accesses and aggregate copies; it knows neither Vec's layout nor its live-slot
-invariant.
+`storage_addr` shares the raw-access address renderer: the verified integer
+base becomes a pointer, and a non-inbounds byte GEP applies the verified offset.
+This retains pointer provenance without promising non-overlap or no-wrap and
+performs no load. The backend reads its managed-address role and renders
+ordinary indirect accesses and aggregate copies; it knows neither Vec's layout
+nor its live-slot invariant.
 
 For the recorded zeroed allocator, emission preserves the ordinary nullable
 call and exposes zero facts for at most eight complete eight-byte words
@@ -2433,6 +2670,27 @@ SPIR-V is this backend's lowering rather than a new language representation.
 Runs `mlir-opt` and `mlir-translate` to produce LLVM IR and `cc` to compile
 and link it with the runtime. Device image preparation also runs `spirv-val`;
 the shared Tool enumeration owns command spelling and outcome-cache stamps.
+For width-independent numerical recipes, host emission retains scalar SCF loops
+with an explicit vectorization request. It chooses neither a hardware width nor
+an interleave count. After LLVM translation, a forced-loop preparation pipeline
+uses stock LLVM `opt`; the later `cc` optimization level remains independent.
+Source-loop preparation also exposes recorded callback calls. Requested calls
+carry call-site inlining intent at every level; ordinary calls receive it only
+at `-O2` and `-O3`, through a stock MLIR Transform schedule. These are exact
+producer-selected call sites, not blanket function attributes or purity proofs.
+The module header serializes the preparation choice so driver and conformance
+execution use the same artifact contract. Prefix aliases/comments are skipped
+as a stream; only the bounded module header is retained.
+
+`target_info.zig` reads the target triple, data layout and optional CPU/features
+from a fixed C probe compiled by the same production `cc`. LLVM receives those
+facts rather than a Linea host-architecture guess. The outcome cache stamps the
+optimizer, preparation code and canonical target facts; an unsuccessful target
+probe disables both reuse and publication. Probe and Transform inputs use
+exclusively created temporary files passed as regular stdin, preserving tool
+selection through the caller's PATH and working directory without overwriting
+unrelated output siblings.
+
 Linea emits textual MLIR. `mlir-opt` writes its
 converted intermediate with `--emit-bytecode`, and `mlir-translate` reads that
 file directly and produces textual LLVM IR (ADR 0116). The intermediate remains
@@ -2641,8 +2899,9 @@ source mapping add.
 
 ### No optimiser
 
-LLVM optimises the generated code. `mlir-opt` runs conversion passes only, then
-`cc` compiles the translated IR at the selected optimisation level: `-O2` for
+LLVM optimises the generated code. `mlir-opt` runs dialect conversions and the
+selected call-site Transform policy; stock LLVM preparation establishes
+explicit SIMD before `cc` compiles at the selected optimisation level: `-O2` for
 `linea build` and `-O0` for `linea run` and `linea test` when the CLI's `-O`
 names none (ADR 0256). The emitted IR carries no no-wrap
 flags, aliasing metadata or fast-math flags, so it grants none of the
@@ -2751,8 +3010,11 @@ The driver combines those bindings with the same retained source selection as
 MLIR inspection. Extern bindings use the same checked C-symbol resolver as
 emission, and generated providers remain support rather than source definitions. Its native-text index records spans and symbol references,
 not another semantic representation. Every selected body is printed verbatim;
-inlined library instructions remain. Referenced constants, aliases and native
-support are retained transitively, including referenced GPU image payloads. A missing standalone symbol body is reported
+inlined library instructions remain. Without a function selector, a generated
+MIR execution entry is also selected: authored test or benchmark work may have
+inlined into that dispatcher. It is not assigned source declaration ownership.
+An explicit function selector does not add that execution root. Referenced
+constants, aliases and native support are retained transitively, including referenced GPU image payloads. A missing standalone symbol body is reported
 without guessing the optimizer's reason. Unsupported function boundaries fail
 explicitly; `--scope=all --detail=full` without a function filter preserves the
 exact raw artifact. A projected view need not assemble or link alone. Native

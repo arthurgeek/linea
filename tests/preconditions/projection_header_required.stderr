@@ -1,0 +1,10 @@
+error[T-Precondition]: a place projection cannot declare an entry precondition
+ --> tests/preconditions/projection_header_required.lin:2:60
+  |
+2 |     proj at(self: Self, i: UInt64) -> UInt8 where requires(true)
+  |                                                            ^^^^ requirements belong to function declarations, whose entry performs the check
+error[T-Precondition]: a place projection cannot declare an entry precondition
+ --> tests/preconditions/projection_header_required.lin:8:61
+  |
+8 |     proj at(self: Shelf, i: UInt64) -> UInt8 where requires(true) {
+  |                                                             ^^^^ requirements belong to function declarations, whose entry performs the check

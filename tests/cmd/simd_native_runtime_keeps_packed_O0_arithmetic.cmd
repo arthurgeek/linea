@@ -29,7 +29,7 @@ Mutations keep unrelated instructions elsewhere in the module so a global
 instruction search cannot substitute for the selected source operation.
 
   $ reject_llvm() { if awk -v mode=llvm -f "$checker" "$1" > actual 2>&1; then cat actual; echo "checker accepted $2"; return 1; fi; echo "$2 rejected"; }
-  $ sed '/^define.*array_kernel;step[$]21simd\[10\]/,/^}/s/fmul <4 x float>/fadd <4 x float>/' native-O0.ll > wrong-vector-op.ll
+  $ sed '/^define.*array_kernel;step[$]21simd\[10\]/,/^}/s/fmul \(<[0-9][0-9]* x float>\)/fadd \1/' native-O0.ll > wrong-vector-op.ll
   $ reject_llvm wrong-vector-op.ll missing-selected-vector-multiply
   missing-selected-vector-multiply rejected
   $ sed '/^define.*array_kernel;step[$]21simd\[10\]/s/array_kernel;step/array_kernel;unrelated/' native-O0.ll > unrelated-vector-body.ll

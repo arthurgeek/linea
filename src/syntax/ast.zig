@@ -110,6 +110,7 @@ pub const Ast = struct {
     type_params: []const node.TypeParam,
     bounds: []const node.TraitBound,
     where_predicates: []const node.WherePredicate,
+    preconditions: []const node.Precondition = &.{},
     contracts: []const node.Contract,
     contract_steps: []const node.ContractStep,
     derive_traits: []const node.DeriveTrait,
@@ -159,6 +160,7 @@ pub const Ast = struct {
         gpa.free(self.type_params);
         gpa.free(self.bounds);
         gpa.free(self.where_predicates);
+        gpa.free(self.preconditions);
         gpa.free(self.contracts);
         gpa.free(self.contract_steps);
         gpa.free(self.derive_traits);
@@ -295,6 +297,11 @@ pub const Ast = struct {
     /// Ordered field and dereference steps, normalized once during parsing.
     pub fn contractSteps(self: *const Ast, path: node.ContractPath) []const node.ContractStep {
         return self.contract_steps[path.steps.start..path.steps.end];
+    }
+
+    pub fn declPreconditions(self: *const Ast, id: DeclId) []const node.Precondition {
+        const range = self.decls.items(.preconditions)[id.index()];
+        return self.preconditions[range.start..range.end];
     }
 
     /// Written dependency contracts for this declaration.
@@ -1998,6 +2005,7 @@ pub const Ast = struct {
         type_params: std.ArrayList(node.TypeParam) = .empty,
         bounds: std.ArrayList(node.TraitBound) = .empty,
         where_predicates: std.ArrayList(node.WherePredicate) = .empty,
+        preconditions: std.ArrayList(node.Precondition) = .empty,
         contracts: std.ArrayList(node.Contract) = .empty,
         contract_steps: std.ArrayList(node.ContractStep) = .empty,
         derive_traits: std.ArrayList(node.DeriveTrait) = .empty,
@@ -2035,6 +2043,7 @@ pub const Ast = struct {
             try out.type_params.appendSlice(gpa, source.type_params);
             try out.bounds.appendSlice(gpa, source.bounds);
             try out.where_predicates.appendSlice(gpa, source.where_predicates);
+            try out.preconditions.appendSlice(gpa, source.preconditions);
             try out.contracts.appendSlice(gpa, source.contracts);
             try out.contract_steps.appendSlice(gpa, source.contract_steps);
             try out.derive_traits.appendSlice(gpa, source.derive_traits);
@@ -2066,6 +2075,7 @@ pub const Ast = struct {
             self.type_params.deinit(self.gpa);
             self.bounds.deinit(self.gpa);
             self.where_predicates.deinit(self.gpa);
+            self.preconditions.deinit(self.gpa);
             self.contracts.deinit(self.gpa);
             self.contract_steps.deinit(self.gpa);
             self.derive_traits.deinit(self.gpa);
@@ -2741,6 +2751,8 @@ pub const Ast = struct {
             errdefer self.gpa.free(finished_contract_steps);
             const finished_contracts = try self.contracts.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(finished_contracts);
+            const finished_preconditions = try self.preconditions.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(finished_preconditions);
             const finished_where_predicates = try self.where_predicates.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(finished_where_predicates);
             const finished_derive_traits = try self.derive_traits.toOwnedSlice(self.gpa);
@@ -2781,6 +2793,7 @@ pub const Ast = struct {
                 .type_params = finished_type_params,
                 .bounds = finished_bounds,
                 .where_predicates = finished_where_predicates,
+                .preconditions = finished_preconditions,
                 .contracts = finished_contracts,
                 .contract_steps = finished_contract_steps,
                 .derive_traits = finished_derive_traits,

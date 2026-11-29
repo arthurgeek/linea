@@ -1,0 +1,84 @@
+import std.mem
+import std.env
+import std.io
+import std.bench
+
+// Same ordinary container algorithm, exercised with a runtime-selected body.
+fn map_owned[T, R, F: fn(sink item: T) -> R](sink input: mem.Vec[T], body: F) -> mem.Vec[R] where carries(input, body) {
+    var output: mem.Vec[R] = mem.Vec.new()
+    &output.reserve(input.length()).unwrap()
+    var cursor = input.drain()
+    for item in &cursor {
+        &output.push(body(item)).unwrap()
+    }
+    cursor.finish().unwrap()
+    output
+}
+
+fn leaf(value: Float32) -> Float32 {
+    value * 0.75 + (value * value) * 0.125
+}
+
+fn pure(sink value: Float32) -> Float32 {
+    let stage_01 = leaf(value)
+    let stage_02 = leaf(stage_01)
+    let stage_03 = leaf(stage_02)
+    let stage_04 = leaf(stage_03)
+    let stage_05 = leaf(stage_04)
+    let stage_06 = leaf(stage_05)
+    let stage_07 = leaf(stage_06)
+    let stage_08 = leaf(stage_07)
+    let stage_09 = leaf(stage_08)
+    let stage_10 = leaf(stage_09)
+    let stage_11 = leaf(stage_10)
+    let stage_12 = leaf(stage_11)
+    let stage_13 = leaf(stage_12)
+    let stage_14 = leaf(stage_13)
+    let stage_15 = leaf(stage_14)
+    let stage_16 = leaf(stage_15)
+    let stage_17 = leaf(stage_16)
+    let stage_18 = leaf(stage_17)
+    let stage_19 = leaf(stage_18)
+    let stage_20 = leaf(stage_19)
+    let stage_21 = leaf(stage_20)
+    let stage_22 = leaf(stage_21)
+    let stage_23 = leaf(stage_22)
+    let stage_24 = leaf(stage_23)
+    let stage_25 = leaf(stage_24)
+    let stage_26 = leaf(stage_25)
+    let stage_27 = leaf(stage_26)
+    let stage_28 = leaf(stage_27)
+    let stage_29 = leaf(stage_28)
+    let stage_30 = leaf(stage_29)
+    let stage_31 = leaf(stage_30)
+    leaf(stage_31)
+}
+
+fn effectful(sink value: Float32) -> Float32 {
+    let ordinal = value * 32.0
+    io.println("effect {ordinal}").unwrap()
+    pure(value)
+}
+
+fn main() -> UInt8 {
+    let count = bench.black_box(UInt64(17))
+    let first = mem.Vec.from_fn(count, |index| Float32(index + 1) / 32.0).unwrap()
+    defer let known = bench.black_box(map_owned(first, pure))
+    let second = mem.Vec.from_fn(count, |index| Float32(index + 1) / 32.0).unwrap()
+    let chosen: fn(sink item: Float32) -> Float32 = if env.args().count() == 1 {
+        pure
+    } else {
+        effectful
+    }
+    defer let selected = bench.black_box(map_owned(second, chosen))
+    if known.length() != count || selected.length() != count {
+        return 1
+    }
+    let words: [UInt32; 17] = [911679959, 920372203, 925396465, 929402944, 932362169, 934550145, 936838864, 939234492, 940633889, 941948874, 943328140, 944775920, 946296802, 947895793, 948745511, 949631515, 950565506]
+    for index in UInt64(0)..count {
+        if known[index].to_bits() != words[index] || selected[index].to_bits() != words[index] {
+            return 2
+        }
+    }
+    0
+}

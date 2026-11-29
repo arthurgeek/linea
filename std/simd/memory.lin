@@ -1,12 +1,9 @@
 import std.mem
 import std.testing
 
-// Read the first active elements and fill the remaining lanes. Both bounds
-// are checked before reading any element; an empty active range reads none.
-pub fn load_partial[T: Copyable, let lanes: UInt64](values: mem.Slice[T], active: UInt64, fill: T) -> @simd [T; lanes] where carries(values, fill) {
-    if active > lanes {
-        panic("SIMD partial load: active count exceeds lane count")
-    }
+// Read the active prefix and fill the remaining lanes. The declaration's
+// lane-count requirement and the source bound precede every element read.
+pub fn load_partial[T: Copyable, let lanes: UInt64](values: mem.Slice[T], active: UInt64, fill: T) -> @simd [T; lanes] where carries(values, fill), requires(active <= lanes) {
     if active > values.length() {
         panic("SIMD partial load: active count exceeds source length")
     }
@@ -19,10 +16,8 @@ pub fn load_partial[T: Copyable, let lanes: UInt64](values: mem.Slice[T], active
 
 // Write only the first active lanes. Both bounds are checked before writing
 // any element, so an invalid count cannot partially modify the destination.
-pub fn store_partial[T: Owned + Copyable, let lanes: UInt64](inout destination: mem.View[T], values: @simd [T; lanes], active: UInt64) {
-    if active > lanes {
-        panic("SIMD partial store: active count exceeds lane count")
-    }
+pub fn store_partial[T: Owned + Copyable, let lanes: UInt64](inout destination: mem.View[T], values: @simd [T; lanes], active: UInt64)
+where requires(active <= lanes) {
     if active > destination.length() {
         panic("SIMD partial store: active count exceeds destination length")
     }

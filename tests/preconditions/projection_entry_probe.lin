@@ -1,0 +1,16 @@
+struct Shelf {
+    slots: [UInt8; 2],
+}
+
+impl Index[UInt64] for Shelf {
+    type Elem = UInt8
+
+    proj at(self: Shelf, i: UInt64) -> UInt8 where requires(i < 1) {
+        self.slots[i]
+    }
+}
+
+fn main() -> UInt8 {
+    let shelf: Shelf = .{ slots = [1, 2] }
+    shelf[1] - 2
+}

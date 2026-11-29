@@ -31,11 +31,6 @@ pub fn holdsStorageChecks(archive: []const u8) bool {
     return std.mem.indexOf(u8, archive, storage_checked) != null;
 }
 
-test "an archive holds the checking allocator where it names its marker" {
-    try testing.expect(holdsStorageChecks("!<arch>\n..._linea_storage_checked..."));
-    try testing.expect(!holdsStorageChecks("!<arch>\n..._linea_alloc..._linea_free..."));
-}
-
 /// Every symbol the runtime and the C startup path own.
 ///
 /// A symbol this language defines carries a prefix, and that prefix is what
@@ -78,17 +73,6 @@ pub fn holds(name: []const u8) bool {
     return false;
 }
 
-test "a runtime symbol is refused and an ordinary name is not" {
-    try testing.expect(holds("linea_trap"));
-    try testing.expect(holds("linea_panic"));
-    try testing.expect(holds("main"));
-    try testing.expect(!holds("square"));
-    // A name that merely begins the same way is a different symbol: a linker
-    // compares the whole of one.
-    try testing.expect(!holds("linea_trap_of_mine"));
-    try testing.expect(!holds(""));
-}
-
 /// Whether the runtime calls a symbol it does not define, on any target it is
 /// built for: a C library function such as `free`, or one of the runtime's own
 /// files calls in another. A C host linking a library beside the runtime links
@@ -111,18 +95,6 @@ fn listingImports(listing: []const u8, name: []const u8) bool {
     return false;
 }
 
-test "the runtime calls the C library's allocator and nothing a program names" {
-    try testing.expect(imports("free"));
-    try testing.expect(imports("calloc"));
-    // Both platforms' imports, whichever the compiler runs on.
-    try testing.expect(imports("kqueue"));
-    try testing.expect(imports("epoll_create1"));
-    try testing.expect(!imports("square"));
-    try testing.expect(!imports(""));
-    try testing.expect(listingImports("free\nread\n", "read"));
-    try testing.expect(!listingImports("free\nread\n", "fre"));
-}
-
 /// A scalar a runtime function's signature names, as C and Linea agree on it.
 /// `ptr` is an address the compiler passes as a pointer: no Linea declaration
 /// spells it, so only the symbols the compiler owns use it. `callback` is the
@@ -141,7 +113,14 @@ pub const Passing = enum { read, inout };
 /// call that took the callback was given; the function a program passes may
 /// declare that parameter as a `mem.address.Address`, which crosses as its
 /// `UInt64`.
-pub const Callback = struct { parameters: []const Scalar, result: Scalar, address: ?u8 = null };
+pub const Callback = struct {
+    parameters: []const Scalar,
+    result: Scalar,
+    address: ?u8 = null,
+    /// The outer runtime-call argument whose typed bytes are handed back in
+    /// `address`. This is a compiler contract, independent of the C ABI shape.
+    address_argument: ?u8 = null,
+};
 
 /// A parameter's scalar, how it is passed, and for a `callback` the shape of
 /// the function C calls through it, which [T-ExternRuntime] holds the Linea
@@ -172,16 +151,6 @@ pub fn sameParameter(a: Parameter, b: Parameter) bool {
     const left = a.callback orelse return b.callback == null;
     const right = b.callback orelse return false;
     return left.result == right.result and std.mem.eql(Scalar, left.parameters, right.parameters);
-}
-
-test "parameters are compared by the callback shape they hold" {
-    const three: Callback = .{ .parameters = &.{ .u64, .u64, .u64 }, .result = .unit };
-    const also: Callback = .{ .parameters = &.{ .u64, .u64, .u64 }, .result = .unit };
-    const two: Callback = .{ .parameters = &.{ .u64, .u64 }, .result = .unit };
-    try testing.expect(sameParameter(.{ .scalar = .callback, .callback = &three }, .{ .scalar = .callback, .callback = &also }));
-    try testing.expect(!sameParameter(.{ .scalar = .callback, .callback = &three }, .{ .scalar = .callback, .callback = &two }));
-    try testing.expect(!sameParameter(.{ .scalar = .callback, .callback = &three }, .{ .scalar = .callback }));
-    try testing.expect(sameParameter(.{ .scalar = .u64 }, .{ .scalar = .u64 }));
 }
 
 /// Where a symbol's definition comes from.
@@ -272,6 +241,11 @@ const typed_bytes: Parameter = .{ .scalar = .u64, .address = true };
 /// call was given for it.
 fn cb(comptime parameters: []const Scalar, comptime result: Scalar, comptime address: ?u8) Parameter {
     const shape = comptime Callback{ .parameters = parameters, .result = result, .address = address };
+    return .{ .scalar = .callback, .callback = &shape };
+}
+
+fn cbFrom(comptime parameters: []const Scalar, comptime result: Scalar, comptime address: u8, comptime argument: u8) Parameter {
+    const shape = comptime Callback{ .parameters = parameters, .result = result, .address = address, .address_argument = argument };
     return .{ .scalar = .callback, .callback = &shape };
 }
 
@@ -393,7 +367,7 @@ pub const math_functions = math: {
 /// Both start paths publish the same body, release callback and typed storage.
 pub const task_start_signature: Signature = .{
     .symbol = "linea_task_start",
-    .parameters = &.{ p(.u64), cb(&.{ .u64, .u64, .u64 }, .unit, 1), cb(&.{ .u64, .u64 }, .unit, 0), typed_bytes, p(.u64), typed_bytes },
+    .parameters = &.{ p(.u64), cbFrom(&.{ .u64, .u64, .u64 }, .unit, 1, 3), cbFrom(&.{ .u64, .u64 }, .unit, 0, 5), typed_bytes, p(.u64), typed_bytes },
     .result = .u64,
     .starts_task = true,
     // The callbacks run in the child or on its later join. Starting publishes
@@ -508,10 +482,6 @@ pub const owned_functions = [_]Signature{
     thread_begin_signature,
     thread_end_signature,
 } ++ math_functions ++ internal_functions;
-
-test "every function the compiler owns is a name the runtime refuses" {
-    for (owned_functions) |signature| try testing.expect(holds(signature.symbol));
-}
 
 fn heldBy(comptime module: []const u8, comptime reached_through: []const u8) DeclaredBy {
     return .{ .library = .{ .module = module, .reached_through = reached_through } };
@@ -820,6 +790,48 @@ pub fn migrationContractOf(name: []const u8) MigrationContract {
     return .unknown;
 }
 
+test "an archive holds the checking allocator where it names its marker" {
+    try testing.expect(holdsStorageChecks("!<arch>\n..._linea_storage_checked..."));
+    try testing.expect(!holdsStorageChecks("!<arch>\n..._linea_alloc..._linea_free..."));
+}
+
+test "a runtime symbol is refused and an ordinary name is not" {
+    try testing.expect(holds("linea_trap"));
+    try testing.expect(holds("linea_panic"));
+    try testing.expect(holds("main"));
+    try testing.expect(!holds("square"));
+    // A name that merely begins the same way is a different symbol: a linker
+    // compares the whole of one.
+    try testing.expect(!holds("linea_trap_of_mine"));
+    try testing.expect(!holds(""));
+}
+
+test "the runtime calls the C library's allocator and nothing a program names" {
+    try testing.expect(imports("free"));
+    try testing.expect(imports("calloc"));
+    // Both platforms' imports, whichever the compiler runs on.
+    try testing.expect(imports("kqueue"));
+    try testing.expect(imports("epoll_create1"));
+    try testing.expect(!imports("square"));
+    try testing.expect(!imports(""));
+    try testing.expect(listingImports("free\nread\n", "read"));
+    try testing.expect(!listingImports("free\nread\n", "fre"));
+}
+
+test "parameters are compared by the callback shape they hold" {
+    const three: Callback = .{ .parameters = &.{ .u64, .u64, .u64 }, .result = .unit };
+    const also: Callback = .{ .parameters = &.{ .u64, .u64, .u64 }, .result = .unit };
+    const two: Callback = .{ .parameters = &.{ .u64, .u64 }, .result = .unit };
+    try testing.expect(sameParameter(.{ .scalar = .callback, .callback = &three }, .{ .scalar = .callback, .callback = &also }));
+    try testing.expect(!sameParameter(.{ .scalar = .callback, .callback = &three }, .{ .scalar = .callback, .callback = &two }));
+    try testing.expect(!sameParameter(.{ .scalar = .callback, .callback = &three }, .{ .scalar = .callback }));
+    try testing.expect(sameParameter(.{ .scalar = .u64 }, .{ .scalar = .u64 }));
+}
+
+test "every function the compiler owns is a name the runtime refuses" {
+    for (owned_functions) |signature| try testing.expect(holds(signature.symbol));
+}
+
 test "migration contracts include audited compiler entries without exposing extern declarations" {
     try testing.expect(signatureOf(task_start_migratable_signature.symbol) == null);
     try testing.expectEqual(MigrationContract.neutral, migrationContractOf(task_start_migratable_signature.symbol));
@@ -886,4 +898,31 @@ test "unclassified native boundaries have unknown migration behavior" {
         } else try testing.expectEqual(MigrationContract.unknown, signature.migration_contract);
     }
     try testing.expect(signatureOf("unclassified_user_ffi") == null);
+}
+
+test "task callback typed environments name their exact outer arguments" {
+    for ([_]Signature{ task_start_signature, task_start_migratable_signature }) |signature| {
+        const entry_callback = signature.parameters[1].callback.?;
+        const release = signature.parameters[2].callback.?;
+        try testing.expectEqual(@as(?u8, 1), entry_callback.address);
+        try testing.expectEqual(@as(?u8, 3), entry_callback.address_argument);
+        try testing.expectEqual(@as(?u8, 0), release.address);
+        try testing.expectEqual(@as(?u8, 5), release.address_argument);
+        try testing.expect(signature.parameters[entry_callback.address_argument.?].address);
+        try testing.expect(signature.parameters[release.address_argument.?].address);
+        try testing.expect(entry_callback.address_argument != release.address_argument);
+    }
+
+    const left: Callback = .{
+        .parameters = &.{ .u64, .u64, .u64 },
+        .result = .unit,
+        .address = 1,
+        .address_argument = 3,
+    };
+    var right = left;
+    right.address_argument = 5;
+    try testing.expect(sameParameter(
+        .{ .scalar = .callback, .callback = &left },
+        .{ .scalar = .callback, .callback = &right },
+    ));
 }

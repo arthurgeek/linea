@@ -285,6 +285,7 @@ pub const Modules = struct {
             .type_params = self.builder.type_params.items,
             .bounds = self.builder.bounds.items,
             .where_predicates = self.builder.where_predicates.items,
+            .preconditions = self.builder.preconditions.items,
             .contracts = self.builder.contracts.items,
             .contract_steps = self.builder.contract_steps.items,
             .derive_traits = self.builder.derive_traits.items,
@@ -3917,6 +3918,7 @@ const Parser = struct {
             .where_at = where_at,
             .returns = returns,
             .contracts = contracts,
+            .preconditions = where_clause.preconditions,
             .body = body,
             .variants = .{ .start = 0, .end = 0 },
         });
@@ -3985,6 +3987,7 @@ const Parser = struct {
             .where_at = where_clause.at,
             .returns = returns,
             .contracts = where_clause.contracts,
+            .preconditions = where_clause.preconditions,
             .body = body,
             .variants = .{ .start = 0, .end = 0 },
         });
@@ -4244,6 +4247,7 @@ const Parser = struct {
         at: TokenId = .none,
         contracts: node.ContractRange = .{},
         predicates: node.WherePredicateRange = .empty,
+        preconditions: node.PreconditionRange = .empty,
     };
 
     fn parseFunctionWhere(self: *Parser) !FunctionWhere {
@@ -4251,9 +4255,13 @@ const Parser = struct {
         var contracts: std.ArrayList(node.Contract) = .empty;
         defer contracts.deinit(self.gpa);
         const predicate_start = self.builder.wherePredicateMark();
+        var preconditions: std.ArrayList(node.Precondition) = .empty;
+        defer preconditions.deinit(self.gpa);
         var count: usize = 0;
         while (!self.cursor.atEnd() and !self.cursor.at(.l_brace) and !self.cursor.at(.r_brace)) {
-            if (self.atContract()) {
+            if (self.cursor.at(.identifier) and std.mem.eql(u8, self.cursor.textOf(self.cursor.current()), token.contextual_words.function_precondition)) {
+                try preconditions.append(self.gpa, try self.parsePrecondition());
+            } else if (self.atContract()) {
                 try self.parseContract(&contracts);
             } else {
                 try self.parseWherePredicate();
@@ -4265,11 +4273,32 @@ const Parser = struct {
         if (count == 0) try self.reportAt(.s_type, self.cursor.current(), "expected a where item", "a `where` clause contains a contract or type predicate");
         const contract_start: u32 = @intCast(self.builder.contracts.items.len);
         try self.builder.contracts.appendSlice(self.gpa, contracts.items);
+        const precondition_start: u32 = @intCast(self.builder.preconditions.items.len);
+        try self.builder.preconditions.appendSlice(self.gpa, preconditions.items);
         return .{
             .at = at,
             .contracts = .{ .start = contract_start, .end = @intCast(self.builder.contracts.items.len) },
             .predicates = .{ .start = predicate_start, .end = self.builder.wherePredicateMark() },
+            .preconditions = .{ .start = precondition_start, .end = @intCast(self.builder.preconditions.items.len) },
         };
+    }
+
+    fn parsePrecondition(self: *Parser) !node.Precondition {
+        const at = self.cursor.advance();
+        if (self.cursor.eat(.l_paren) == null) {
+            try self.reportAt(.s_bracket, self.cursor.current(), "expected `(`", "a precondition encloses its predicate in parentheses");
+            return .{ .at = at, .condition = try self.builder.addExpr(.{ .tag = .err, .main_token = at, .token_range = self.rangeFrom(at), .data = .{ .none = {} } }), .close = .none };
+        }
+        const condition = if (self.cursor.at(.r_paren)) missing: {
+            const token_at = self.cursor.current();
+            try self.reportAt(.s_expr, token_at, "expected a precondition predicate", "write a Boolean expression inside `requires(...)`");
+            break :missing try self.builder.addExpr(.{ .tag = .err, .main_token = token_at, .token_range = .{ .start = token_at, .end = TokenId.at(token_at.index() + 1) }, .data = .{ .none = {} } });
+        } else try self.parseExpr(0);
+        const close = self.cursor.eat(.r_paren) orelse missing: {
+            try self.reportAt(.s_bracket, self.cursor.current(), "expected `)`", "a precondition predicate ends here");
+            break :missing TokenId.none;
+        };
+        return .{ .at = at, .condition = condition, .close = close };
     }
 
     fn parseWherePredicate(self: *Parser) !void {
@@ -12890,4 +12919,83 @@ test "simd generic arguments use the ordinary written type reader" {
         if (codes.len != 0) std.debug.print("\ngeneric type argument: {s}\ncodes: {any}\n", .{ text, codes });
         try testing.expectEqual(@as(usize, 0), codes.len);
     }
+}
+
+test "function requires clauses parse ordinary ordered predicates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try parseProgramText(arena.allocator(),
+        \\fn bounded[let lanes: UInt64](active: UInt64) -> UInt64
+        \\where requires(active <= lanes), requires(active == 0 || active + 1 > active) { active }
+        \\fn main() -> UInt8 { bounded[3](2) }
+    );
+    try testing.expectEqual(@as(u32, 0), parsed.errors);
+}
+
+test "function requires clauses own ordered syntax and survive prefix copying" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: Source = .{ .path = "requires.lin", .text = "fn bounded(active: UInt64, lanes: UInt64) -> UInt64 where requires(active <= lanes), requires(active == 0 || active + 1 > active) { active }" };
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+    const ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    try testing.expectEqual(@as(u32, 0), sink.error_count);
+    const clauses = ast.declPreconditions(.at(0));
+    try testing.expectEqual(@as(usize, 2), clauses.len);
+    try testing.expectEqualStrings("requires", ast.tokenText(clauses[0].at));
+    try testing.expectEqual(Tag.r_paren, ast.tokenTag(clauses[0].close));
+    try testing.expectEqual(node.Expr.Tag.le, ast.exprTag(clauses[0].condition));
+    try testing.expectEqual(node.Expr.Tag.logical_or, ast.exprTag(clauses[1].condition));
+    const Attempt = struct {
+        fn run(allocator: std.mem.Allocator, diagnostics: *Sink, names: *Interner, original: *const Ast) !void {
+            var module = try Modules.initPrefix(allocator, diagnostics, names, original);
+            defer module.deinit();
+            var copy = try module.finish();
+            defer copy.deinit(allocator);
+            try testing.expectEqualDeep(original.preconditions, copy.preconditions);
+            try testing.expect(original.preconditions.ptr != copy.preconditions.ptr);
+            try testing.expectEqual(@as(usize, 2), copy.declPreconditions(.at(0)).len);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Attempt.run, .{ &sink, &interner, &ast });
+    const moved: @import("../syntax/relocation.zig").Relocation = .{ .source = .{ .tokens = 10, .exprs = 2, .preconditions = 1 }, .destination = .{ .tokens = 20, .exprs = 7, .preconditions = 5 } };
+    const row = moved.value(node.Precondition{ .at = .at(10), .condition = .at(2), .close = .at(14) });
+    try testing.expectEqual(TokenId.at(20), row.at);
+    try testing.expectEqual(ExprId.at(7), row.condition);
+    try testing.expectEqual(TokenId.at(24), row.close);
+    const range = moved.value(node.PreconditionRange{ .start = 1, .end = 3 });
+    try testing.expectEqual(node.PreconditionRange{ .start = 5, .end = 7 }, range);
+}
+
+test "function requires clauses recover empty and unclosed predicates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "fn bad() where requires() {}\nfn following() {}",
+        "fn bad(n: UInt64) where requires(n < 3 {}\nfn following() {}",
+    }) |source| {
+        const parsed = try parseProgramText(arena.allocator(), source);
+        try testing.expect(parsed.errors != 0);
+        try testing.expect(std.mem.indexOf(u8, parsed.dump, "following") != null);
+    }
+}
+
+test "requires stays on declarations rather than lambda and callable type headers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const controls = [_][]const u8{
+        "fn requires(active: Bool) -> Bool { active }\nfn main() -> UInt8 { if requires(true) { 0 } else { 1 } }",
+        "fn take(callback: fn(value: Bool) -> Bool) { let _answer = callback(true) }",
+        "fn main() { let callback = |active: Bool| -> Bool { active }; let _answer = callback(true) }",
+        "fn target(active: Bool) -> Bool { active }\nfn make(flag: Bool) -> fn(active: Bool) -> Bool where requires(flag) { target }",
+    };
+    for (controls) |source| try testing.expectEqual(@as(u32, 0), (try parseProgramText(gpa, source)).errors);
+    const refused = [_][]const u8{
+        "fn take(active: Bool, callback: fn(value: Bool) -> Bool where requires(active)) {}",
+        "fn main() { let callback = |active: Bool| -> Bool where requires(active) { active }; let _answer = callback(true) }",
+    };
+    for (refused) |source| try testing.expect((try parseProgramText(gpa, source)).errors != 0);
 }

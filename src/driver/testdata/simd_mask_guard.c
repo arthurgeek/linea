@@ -80,7 +80,37 @@ int main(void) {
         memcpy(&got_right, right.data + lane * sizeof(Word), sizeof(Word));
         if (got_left != a[lane % 3] || got_right != b[lane % 3]) return 4;
     }
-    Region regions[] = {left,right,mask,compared,selected};
+    /* The returned aggregate is independent until every input has been read.
+     * Pointer-only test wrappers permit exact and shifted output overlap. */
+    Region overlap = guarded((LANES + 1) * sizeof(Word));
+    for (size_t direction = 0; direction < 3; ++direction) {
+        size_t read_start = direction == 2 ? 1 : 0;
+        size_t write_start = direction == 1 ? 1 : 0;
+        for (size_t lane = 0; lane < LANES; ++lane) {
+            memcpy(overlap.data + (read_start + lane) * sizeof(Word), &a[lane % 3], sizeof(Word));
+            mask.data[lane] = lane % 2 ? true_bytes[lane % 3] : 0;
+        }
+        test_select(overlap.data + write_start * sizeof(Word),
+                    overlap.data + read_start * sizeof(Word), right.data, mask.data);
+        for (size_t lane = 0; lane < LANES; ++lane) {
+            Word got;
+            memcpy(&got, overlap.data + (write_start + lane) * sizeof(Word), sizeof(Word));
+            Word expected = mask.data[lane] ? a[lane % 3] : b[lane % 3];
+            if (got != expected) return 6;
+        }
+    }
+    /* Overwriting the mask bytes early can change later selections too. */
+    Region mask_alias = guarded(LANES * sizeof(Word));
+    for (size_t lane = 0; lane < LANES; ++lane)
+        mask_alias.data[lane] = lane % 2 ? true_bytes[lane % 3] : 0;
+    test_select(mask_alias.data, left.data, right.data, mask_alias.data);
+    for (size_t lane = 0; lane < LANES; ++lane) {
+        Word got;
+        memcpy(&got, mask_alias.data + lane * sizeof(Word), sizeof(Word));
+        Word expected = lane % 2 ? a[lane % 3] : b[lane % 3];
+        if (got != expected) return 7;
+    }
+    Region regions[] = {left,right,mask,compared,selected,overlap,mask_alias};
     for (size_t i = 0; i < sizeof(regions) / sizeof(regions[0]); ++i)
         if (munmap(regions[i].mapping, regions[i].page * 2)) return 5;
     return 0;

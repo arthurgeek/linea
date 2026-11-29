@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const Span = @import("../support/span.zig").Span;
+const Loc = @import("../support/span.zig").Loc;
 const FileId = @import("../support/source.zig").FileId;
 const Table = @import("../support/table.zig").Table;
 const types_mod = @import("../sema/types.zig");
@@ -94,6 +95,8 @@ pub const TrapKind = enum(u8) {
     /// something that never applied. Appended, because the numbering is a
     /// runtime interface.
     not_a_number,
+    /// A declaration-local required predicate was false at function entry.
+    precondition_failed,
 
     pub fn describe(self: TrapKind) []const u8 {
         return switch (self) {
@@ -106,6 +109,7 @@ pub const TrapKind = enum(u8) {
             .index_out_of_bounds => "index out of bounds",
             .misaligned_access => "misaligned access",
             .not_a_number => "not a number",
+            .precondition_failed => "precondition failed",
         };
     }
 };
@@ -128,7 +132,7 @@ pub const Inst = struct {
         /// literals spelling the same text name one blob.
         bytes_addr,
         /// One part of the source position of this instruction's span, in the
-        /// file of the function holding it: the address or length of the
+        /// effective source file from `instructionLocation`: the address or length of the
         /// file's path, or the line or column. Kept as a span until the
         /// backend, which is the pass that holds the source text and the path
         /// a trap names, so a location built here and a trap's own agree.
@@ -750,6 +754,10 @@ pub const StaticPart = struct {
 };
 
 pub const Module = struct {
+    /// Extent of the producing compilation's retained FileId domain. This
+    /// validates references, not source bytes/spans. Required for overrides;
+    /// modules without overrides may leave the extent unavailable.
+    source_file_count: ?u32 = null,
     functions: []Mir,
     /// Whether each function is defined elsewhere, one flag per function.
     ///
@@ -1185,7 +1193,22 @@ pub const IndexLoop = struct {
     exit: BlockId,
 };
 
+/// A source loop backedge carrying an explicit array code-generation request.
+/// This is a vectorization hint, not a bound, independence or aliasing proof.
+pub const LoopRequest = struct { header: BlockId, latch: BlockId };
+
+/// A logical unary numeric source invocation inside a source cycle. The
+/// representative latch is independent of an explicit vectorization request.
+/// Hidden closure arguments do not change the logical signature. Membership
+/// permits a callsite inlining request, not purity, aliasing or check erasure.
+pub const LoopCall = struct { header: BlockId, latch: BlockId, call: InstId };
+
 pub const Mir = struct {
+    /// Authored instruction files differing from an entry's normal source
+    /// context, in strictly increasing instruction order.
+    instruction_sources: []const InstructionSource = &.{},
+    loop_requests: []const LoopRequest = &.{},
+    loop_calls: []const LoopCall = &.{},
     index_loops: []const IndexLoop = &.{},
     block_index_loops: []const IndexLoopId = &.{},
     insts: InstList.Slice,
@@ -1206,10 +1229,9 @@ pub const Mir = struct {
     slot_roles: []const SlotRole,
     /// The file the function was written in.
     ///
-    /// A function's body cannot span files, so this is a property of the
-    /// function rather than of each instruction -- which is what keeps a span
-    /// four bytes and still lets a trap in one file of a module name that file
-    /// rather than the module's first.
+    /// The default source file keeps ordinary instruction spans compact.
+    /// Sparse `instruction_sources` rows retain authored instructions imported
+    /// into an entry or generated body; consumers use `instructionLocation`.
     file: FileId,
     /// What the function yields.
     ///
@@ -1225,9 +1247,29 @@ pub const Mir = struct {
     /// holds.
     call_sites: []const CallSite,
 
+    pub const InstructionSource = struct { instruction: InstId, file: FileId };
+
+    /// One source query for diagnostics, runtime sites and debug emission.
+    pub fn instructionLocation(self: *const Mir, instruction: InstId) Loc {
+        var low: usize = 0;
+        var high = self.instruction_sources.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.instruction_sources[middle].instruction.index() < instruction.index()) low = middle + 1 else high = middle;
+        }
+        const file = if (low < self.instruction_sources.len and self.instruction_sources[low].instruction == instruction)
+            self.instruction_sources[low].file
+        else
+            self.file;
+        return .{ .file = file, .span = self.spanOf(instruction) };
+    }
+
     pub const CallSite = struct { expr: node.ExprId, call: InstId };
 
     pub fn deinit(self: *Mir, gpa: std.mem.Allocator) void {
+        gpa.free(self.instruction_sources);
+        gpa.free(self.loop_requests);
+        gpa.free(self.loop_calls);
         gpa.free(self.index_loops);
         gpa.free(self.block_index_loops);
         gpa.free(self.call_sites);
@@ -1555,6 +1597,8 @@ pub const Mir = struct {
     pub const Builder = struct {
         gpa: std.mem.Allocator,
         insts: InstList = .empty,
+        loop_requests: std.ArrayList(LoopRequest) = .empty,
+        loop_calls: std.ArrayList(LoopCall) = .empty,
         index_loops: std.ArrayList(IndexLoop) = .empty,
         block_index_loops: std.ArrayList(IndexLoopId) = .empty,
         current_index_loop: IndexLoopId = .none,
@@ -1581,12 +1625,19 @@ pub const Mir = struct {
         /// from another declaration may come from another file, and a function
         /// holds one file, so its instructions carry the site that spliced it.
         located_at: ?Span = null,
+        /// Authored file for newly emitted instructions; span relocation keeps
+        /// its existing independent behavior. No row is allocated by default.
+        source_file_override: ?FileId = null,
+        instruction_sources: std.ArrayList(InstructionSource) = .empty,
 
         pub fn init(gpa: std.mem.Allocator) Builder {
             return .{ .gpa = gpa };
         }
 
         pub fn deinit(self: *Builder) void {
+            self.instruction_sources.deinit(self.gpa);
+            self.loop_requests.deinit(self.gpa);
+            self.loop_calls.deinit(self.gpa);
             self.index_loops.deinit(self.gpa);
             self.block_index_loops.deinit(self.gpa);
             self.insts.deinit(self.gpa);
@@ -1832,7 +1883,10 @@ pub const Mir = struct {
             if (self.located_at) |span| located.span = span;
             try self.insts.append(self.gpa, located);
             try self.block_of.append(self.gpa, block);
-            return InstId.at(i);
+            const instruction = InstId.at(i);
+            if (self.source_file_override) |file|
+                try self.instruction_sources.append(self.gpa, .{ .instruction = instruction, .file = file });
+            return instruction;
         }
 
         /// A block left without a terminator, which is a defect in whatever
@@ -1909,8 +1963,19 @@ pub const Mir = struct {
             errdefer self.gpa.free(index_loops);
             const block_index_loops = try self.block_index_loops.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(block_index_loops);
+            const loop_requests = try self.loop_requests.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(loop_requests);
+
+            const loop_calls = try self.loop_calls.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(loop_calls);
+
+            const instruction_sources = try self.instruction_sources.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(instruction_sources);
 
             const done: Mir = .{
+                .instruction_sources = instruction_sources,
+                .loop_requests = loop_requests,
+                .loop_calls = loop_calls,
                 .index_loops = index_loops,
                 .block_index_loops = block_index_loops,
                 .file = file,
@@ -2188,4 +2253,79 @@ test "a module frees what it owns, and a hand-built one owns the same things" {
 
 comptime {
     _ = Mir;
+}
+
+test "ordinary loop calls and requested edges survive builder allocation failures" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            for ([_]bool{ false, true }) |requested| {
+                var b = Mir.Builder.init(gpa);
+                defer b.deinit();
+                const entry = try b.addBlock();
+                const header = try b.addBlock();
+                _ = try b.setTerminator(entry, .{ .tag = .jump, .ty = .unit, .span = Span.empty, .data = .{ .target = header } });
+                _ = try b.setTerminator(header, .{ .tag = .jump, .ty = .unit, .span = Span.empty, .data = .{ .target = header } });
+                if (requested) try b.loop_requests.append(gpa, .{ .header = header, .latch = header });
+                const call = try b.addCall(header, .value, .u8, Span.empty, .at(0), &.{});
+                try b.loop_calls.append(gpa, .{ .header = header, .latch = header, .call = call });
+                var function = try b.finish(entry, .from(0));
+                defer function.deinit(gpa);
+                try testing.expectEqual(@as(usize, @intFromBool(requested)), function.loop_requests.len);
+                if (requested) {
+                    try testing.expectEqual(header, function.loop_requests[0].header);
+                    try testing.expectEqual(header, function.loop_requests[0].latch);
+                }
+                try testing.expectEqual(@as(usize, 1), function.loop_calls.len);
+                try testing.expectEqual(header, function.loop_calls[0].header);
+                try testing.expectEqual(header, function.loop_calls[0].latch);
+                try testing.expectEqual(call, function.loop_calls[0].call);
+            }
+        }
+    };
+    var counted = testing.FailingAllocator.init(testing.allocator, .{});
+    try Case.run(counted.allocator());
+    try testing.expect(counted.alloc_index > 10);
+    try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    std.debug.print("ordinary loop calls builder failing-allocation positions={d}\n", .{counted.alloc_index});
+    try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{});
+}
+
+test "instruction source locations retain the authored file" {
+    const gpa = testing.allocator;
+    var builder = Mir.Builder.init(gpa);
+    defer builder.deinit();
+    const block = try builder.addBlock();
+    const value = try builder.addInst(block, .{ .tag = .constant, .ty = .u8, .span = .{ .start = 2, .end = 3 }, .data = .{ .constant = 0 } });
+    const exit = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = .{ .start = 4, .end = 5 }, .data = .{ .unary = value } });
+    var function = try builder.finish(block, .from(0));
+    defer function.deinit(gpa);
+    function.instruction_sources = try gpa.dupe(Mir.InstructionSource, &.{.{ .instruction = value, .file = .from(1) }});
+    try testing.expectEqualDeep(Loc{ .file = .from(1), .span = .{ .start = 2, .end = 3 } }, function.instructionLocation(value));
+    try testing.expectEqualDeep(Loc{ .file = .from(0), .span = .{ .start = 4, .end = 5 } }, function.instructionLocation(exit));
+}
+
+test "instruction source builder owns sparse rows through every allocation failure" {
+    const Case = struct {
+        fn run(underlying: std.mem.Allocator) !void {
+            // Exercise toOwnedSlice's allocating shrink path as well.
+            var no_resize = testing.FailingAllocator.init(underlying, .{ .resize_fail_index = 0 });
+            const gpa = no_resize.allocator();
+            var builder = Mir.Builder.init(gpa);
+            defer builder.deinit();
+            const block = try builder.addBlock();
+            const first = try builder.addInst(block, .{ .tag = .constant, .ty = .u8, .span = .{ .start = 1, .end = 2 }, .data = .{ .constant = 0 } });
+            builder.source_file_override = .from(1);
+            builder.located_at = .{ .start = 3, .end = 4 };
+            const authored = try builder.addInst(block, .{ .tag = .constant, .ty = .u8, .span = .{ .start = 8, .end = 9 }, .data = .{ .constant = 1 } });
+            builder.source_file_override = null;
+            builder.located_at = null;
+            _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = first } });
+            var function = try builder.finish(block, .from(0));
+            defer function.deinit(gpa);
+            try testing.expectEqual(@as(usize, 1), function.instruction_sources.len);
+            try testing.expectEqualDeep(Loc{ .file = .from(1), .span = .{ .start = 3, .end = 4 } }, function.instructionLocation(authored));
+            try testing.expectEqualDeep(Loc{ .file = .from(0), .span = .{ .start = 1, .end = 2 } }, function.instructionLocation(first));
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{});
 }

@@ -1,0 +1,17 @@
+import std.bench
+import requirements
+
+use requirements.Allowed
+
+struct Gate {}
+
+impl requirements.Allowed for Gate {
+    fn bounded(active: UInt64, _divisor: UInt64) -> UInt64 {
+        active
+    }
+}
+
+fn main() -> UInt8 {
+    let active = bench.black_box(UInt64(2))
+    UInt8(Gate.bounded(active, bench.black_box(UInt64(0))))
+}

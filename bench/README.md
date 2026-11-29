@@ -146,3 +146,23 @@ and its 2026-11-27 raw files describe the earlier benchmark revision.
 order statistics. The label preceding each group specifies nanoseconds per
 batch, item, or session round trip. Each task benchmark uses the caller's
 execution context.
+
+## Execution policies
+
+Start with `examples/benchmark_execution` for one computation on ordinary CPU
+arrays, SIMD-requested arrays and the GPU. `bench/execution_policies` retains
+the deeper comparison formerly shown in that example: matching 1,024-element
+work batches under sequential, OS-thread and fiber policies, direct array
+loads, tensor mapping and resident/transfer GPU costs. Batches expose task
+granularity for this experiment; callers do not need a custom batch type to
+use fibers or `@simd`.
+
+```sh
+linea bench -O3 bench/execution_policies
+linea test -O3 --filter CPU bench/execution_policies
+linea test -O3 --deny-skips --filter GPU bench/execution_policies
+```
+
+The first command needs a supported GPU for its GPU cases. Keep comparisons
+between matching policies and data-handling boundaries; changing granularity
+also changes scheduling and copy overhead.

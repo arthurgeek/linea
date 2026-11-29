@@ -1,0 +1,15 @@
+import std.bench
+
+fn bounded(active: UInt64, lanes: UInt64) -> UInt64
+where requires(active <= lanes) {
+    active
+}
+
+fn main() -> UInt8 {
+    let active = bench.black_box(UInt64(4))
+    if bounded(active, 3) == 4 {
+        0
+    } else {
+        1
+    }
+}

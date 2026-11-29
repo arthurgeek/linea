@@ -6,6 +6,15 @@ const testing = std.testing;
 const ExprId = @import("../syntax/node.zig").ExprId;
 pub const InstanceId = @import("ids.zig").InstanceId;
 
+/// A demanded, per-input-position schema-summary port. Its descriptor is
+/// owned by discovery and never identifies storage or a logical type mode.
+pub const SchemaInputId = enum(u32) {
+    _,
+    pub fn index(self: @This()) usize {
+        return @intFromEnum(self);
+    }
+};
+
 pub const FactId = enum(u32) {
     _,
     pub fn index(self: FactId) u32 {
@@ -231,6 +240,15 @@ pub const Supports = struct {
         return result;
     }
 
+    pub const Parts = union(enum) { empty, origin: OriginId, branch: struct { zero: SupportId, one: SupportId } };
+    pub fn parts(self: *const Supports, root: SupportId) Parts {
+        if (root == .empty) return .empty;
+        return switch (self.node(root).key) {
+            .input => |origin| .{ .origin = origin },
+            .branch => |branch| .{ .branch = .{ .zero = branch.zero, .one = branch.one } },
+        };
+    }
+
     pub fn contains(self: *const Supports, root: SupportId, origin: OriginId) bool {
         var at = root;
         while (at != .empty) {
@@ -241,6 +259,23 @@ pub const Supports = struct {
             }
         }
         return false;
+    }
+
+    /// One indexed leaf transformation shared by call substitution and
+    /// request-profile annotation projection. A caller owns a memo for one
+    /// immutable input mapping; no support leaves are flattened per output.
+    /// Its allocations belong to memo_gpa, independently of this store.
+    pub fn map(self: *Supports, root: SupportId, memo_gpa: std.mem.Allocator, memo: *std.AutoHashMapUnmanaged(SupportId, SupportId), context: anytype, visits: *usize) std.mem.Allocator.Error!SupportId {
+        if (root == .empty) return .empty;
+        if (memo.get(root)) |known| return known;
+        visits.* += 1;
+        const value = self.node(root);
+        const result = switch (value.key) {
+            .input => |origin| try context.resolve(origin),
+            .branch => |branch| try self.join(try self.map(branch.zero, memo_gpa, memo, context, visits), try self.map(branch.one, memo_gpa, memo, context, visits)),
+        };
+        try memo.put(memo_gpa, root, result);
+        return result;
     }
 
     /// One immutable call substitution. Its index is sized by the callee's
@@ -270,18 +305,13 @@ pub const Supports = struct {
             self.memo.deinit(self.gpa);
         }
 
+        pub fn resolve(self: *Substitution, origin: OriginId) std.mem.Allocator.Error!SupportId {
+            return if (origin == .constant) self.store.input(.constant) else self.inputs.get(origin) orelse
+                @panic("compiler defect: request summary input has no call substitution");
+        }
+
         pub fn apply(self: *Substitution, root: SupportId) std.mem.Allocator.Error!SupportId {
-            if (root == .empty) return .empty;
-            if (self.memo.get(root)) |known| return known;
-            self.visits += 1;
-            const value = self.store.node(root);
-            const result = switch (value.key) {
-                .input => |origin| if (origin == .constant) root else self.inputs.get(origin) orelse
-                    @panic("compiler defect: request summary input has no call substitution"),
-                .branch => |branch| try self.store.join(try self.apply(branch.zero), try self.apply(branch.one)),
-            };
-            try self.memo.put(self.gpa, root, result);
-            return result;
+            return self.store.map(root, self.gpa, &self.memo, self, &self.visits);
         }
     };
 };
@@ -291,7 +321,12 @@ pub const State = enum { building, sealed };
 pub const ParameterComponent = struct { parameter: u32, component: ComponentId };
 /// Compile-time source requests for a resolved generic parameter. These are
 /// distinct from value/capture inputs and never become runtime ABI arguments.
-pub const TypeParameterKey = struct { owner: @import("../syntax/node.zig").DeclId, ordinal: u32 };
+pub const TypeParameterKey = struct {
+    pub const Kind = enum { written, construction };
+    owner: @import("../syntax/node.zig").DeclId,
+    ordinal: u32,
+    kind: @This().Kind = .written,
+};
 
 /// Sparse retained facts for one demanded instance. The owning compilation's
 /// graph owns nodes; these maps contain typed references and are sized by the
@@ -302,14 +337,48 @@ pub const Site = struct {
     placement: @import("../ownership/cfg.zig").Placement,
 };
 
+pub const ProtocolRole = enum { iterate, next };
+pub const ProtocolSite = struct {
+    expression: ExprId,
+    role: ProtocolRole,
+    placement: ?@import("../ownership/cfg.zig").Placement = null,
+};
+pub const ProtocolTarget = struct {
+    callee: InstanceId,
+    trait: @import("../syntax/node.zig").DeclId,
+    receiver: @import("types.zig").TypeId,
+    answers: @import("types.zig").TypeId,
+};
+
+/// A compile-time port for a certified kept-body byte role. Exact incoming
+/// value bindings may remain unknown. Its ordinal is analysis-only, never ABI.
+pub const KeptBodyInput = struct {
+    fact: FactId,
+    parameter: u32,
+    logical_type: @import("types.zig").TypeId,
+};
+
 pub const Facts = struct {
     state: State = .building,
     expressions: std.AutoHashMapUnmanaged(ExprId, FactId) = .empty,
     calls: std.AutoHashMapUnmanaged(ExprId, InstanceId) = .empty,
     placed_expressions: std.AutoHashMapUnmanaged(Site, FactId) = .empty,
     placed_calls: std.AutoHashMapUnmanaged(Site, InstanceId) = .empty,
+    /// Exact sealed call target of a compiler-generated erased entry.
+    erased_callable: ?InstanceId = null,
+    protocol_calls: std.AutoHashMapUnmanaged(ProtocolSite, ProtocolTarget) = .empty,
+    /// Source inputs/captures followed, when present, by the explicitly
+    /// tagged kept-body analysis port. This list does not define an ABI.
     parameters: std.ArrayList(FactId) = .empty,
     type_parameters: std.AutoHashMapUnmanaged(TypeParameterKey, FactId) = .empty,
+    creator_result: ?FactId = null,
+    /// Published only by the closed kept-body protocol witness. The store is
+    /// the actual slot_put value, and the load the actual slot_take result.
+    /// Neither is inferred from the symbolic F parameter or address bits.
+    kept_body_store: ?FactId = null,
+    kept_body_load: ?FactId = null,
+    kept_body_input: ?KeptBodyInput = null,
+    schema_inputs: std.AutoHashMapUnmanaged(SchemaInputId, FactId) = .empty,
     results: std.ArrayList(FactId) = .empty,
     /// Includes the joined exit definition of known inout/captured places.
     /// A Unit result therefore does not discard the callee's write-back mode.
@@ -320,14 +389,32 @@ pub const Facts = struct {
         self.calls.deinit(gpa);
         self.placed_expressions.deinit(gpa);
         self.placed_calls.deinit(gpa);
+        self.protocol_calls.deinit(gpa);
         self.parameters.deinit(gpa);
         self.type_parameters.deinit(gpa);
+        self.schema_inputs.deinit(gpa);
         self.results.deinit(gpa);
         self.writebacks.deinit(gpa);
     }
 
-    pub fn seal(self: *Facts, graph: *const Graph) void {
-        std.debug.assert(graph.sealed and self.state == .building);
+    /// Whether this row contains call identities without graph-owned facts.
+    /// Local IDs in call tables remain meaningful without a request graph.
+    pub fn canSealWithoutGraph(self: *const Facts) bool {
+        return self.expressions.count() == 0 and self.placed_expressions.count() == 0 and
+            self.parameters.items.len == 0 and self.type_parameters.count() == 0 and
+            self.results.items.len == 0 and self.writebacks.count() == 0 and
+            self.creator_result == null and self.kept_body_store == null and self.kept_body_load == null and
+            self.kept_body_input == null and self.schema_inputs.count() == 0;
+    }
+
+    pub fn seal(self: *Facts, graph: ?*const Graph) void {
+        std.debug.assert(self.state == .building);
+        if (graph) |present| {
+            std.debug.assert(present.sealed);
+        } else {
+            // Checked ordinary publication retains call identities only.
+            std.debug.assert(self.canSealWithoutGraph());
+        }
         self.state = .sealed;
     }
 
@@ -350,49 +437,6 @@ pub fn insert(gpa: std.mem.Allocator, index: *std.AutoHashMapUnmanaged(InstanceI
     return facts;
 }
 
-test "simd facts cycles converge independent of edge insertion order" {
-    for ([_]bool{ false, true }) |reverse| {
-        var graph = Graph.init(testing.allocator);
-        defer graph.deinit();
-        const seed = try graph.add(true);
-        const ordinary = try graph.add(false);
-        const first = try graph.add(false);
-        const second = try graph.add(false);
-        const edges = [_][2]FactId{ .{ seed, first }, .{ first, second }, .{ second, first } };
-        for (0..edges.len) |i| {
-            const edge = edges[if (reverse) edges.len - i - 1 else i];
-            try graph.connect(edge[0], edge[1]);
-        }
-        graph.solve();
-        try testing.expect(graph.lowerBound(seed));
-        try testing.expect(!graph.lowerBound(ordinary));
-        try testing.expect(graph.lowerBound(first));
-        try testing.expect(graph.lowerBound(second));
-        try testing.expectEqual(@as(usize, 3), graph.promotions);
-        try testing.expectEqual(@as(usize, 3), graph.edge_visits);
-    }
-}
-
-test "simd facts whole overwrite uses distinct definitions" {
-    var graph = Graph.init(testing.allocator);
-    defer graph.deinit();
-    const qualified = try graph.add(true);
-    const ordinary = try graph.add(false);
-    const before = try graph.add(false);
-    const after = try graph.add(false);
-    try graph.connect(qualified, before);
-    try graph.connect(ordinary, after);
-    graph.solve();
-    try testing.expect(graph.lowerBound(before));
-    try testing.expect(!graph.lowerBound(after));
-    const loop_join = try graph.add(false);
-    try graph.connect(after, loop_join);
-    try graph.connect(before, loop_join);
-    graph.solve();
-    try testing.expect(graph.lowerBound(loop_join));
-    try testing.expect(!graph.lowerBound(after));
-}
-
 fn exerciseGraphAllocationFailure(gpa: std.mem.Allocator) !void {
     var graph = Graph.init(gpa);
     defer graph.deinit();
@@ -406,94 +450,6 @@ fn exerciseGraphAllocationFailure(gpa: std.mem.Allocator) !void {
     graph.solve();
     try testing.expect(graph.lowerBound(late));
     try testing.expectEqual(@as(usize, 2), graph.edge_visits);
-}
-
-test "simd facts allocation failure retains one graph owner" {
-    try testing.checkAllAllocationFailures(testing.allocator, exerciseGraphAllocationFailure, .{});
-}
-
-test "simd facts retain per-expression modes and Unit writeback independently" {
-    var graph = Graph.init(testing.allocator);
-    defer graph.deinit();
-    var facts: Facts = .{};
-    defer facts.deinit(testing.allocator);
-    const plain = try graph.add(false);
-    const qualified = try graph.add(true);
-    try facts.expressions.put(testing.allocator, .at(1), qualified);
-    try facts.expressions.put(testing.allocator, .at(2), plain);
-    try facts.writebacks.put(testing.allocator, .{ .parameter = 0, .component = .root }, qualified);
-    try testing.expectEqual(State.building, facts.state);
-    graph.solve();
-    graph.seal();
-    facts.seal(&graph);
-    try testing.expect(facts.expressionMode(&graph, .at(1)));
-    try testing.expect(!facts.expressionMode(&graph, .at(2)));
-    try testing.expectEqual(@as(usize, 0), facts.results.items.len);
-    try testing.expect(graph.qualified(facts.writebacks.get(.{ .parameter = 0, .component = .root }).?));
-}
-
-test "simd facts owned insertion survives a post-insert allocation failure" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
-        fn run(gpa: std.mem.Allocator) !void {
-            var index: std.AutoHashMapUnmanaged(InstanceId, *Facts) = .empty;
-            defer {
-                var rows = index.valueIterator();
-                while (rows.next()) |row| {
-                    row.*.deinit(gpa);
-                    gpa.destroy(row.*);
-                }
-                index.deinit(gpa);
-            }
-            const facts = try insert(gpa, &index, .at(0));
-            try facts.expressions.put(gpa, .at(1), @enumFromInt(0));
-        }
-    }.run, .{});
-}
-
-test "simd shared support DAG keeps dense fanout and substitutions compact" {
-    const width = 256;
-    var store = Supports.init(testing.allocator);
-    defer store.deinit();
-    var common: SupportId = .empty;
-    var mapping: [width]Supports.Binding = undefined;
-    for (0..width) |i| {
-        const origin: OriginId = @enumFromInt(@as(u32, @intCast(i + 1)));
-        common = try store.join(common, try store.input(origin));
-        mapping[i] = .{ .origin = origin, .value = try store.input(@enumFromInt(@as(u32, @intCast(i + width + 1)))) };
-    }
-    // All output ports name this shared formula; substitution must traverse it
-    // once for the call, rather than expanding every output × input pair.
-    var substitution = try Supports.Substitution.init(testing.allocator, &store, &mapping);
-    defer substitution.deinit();
-    var selected: SupportId = .empty;
-    for (0..width) |_| {
-        const result = try substitution.apply(common);
-        if (selected == .empty) selected = result else try testing.expectEqual(selected, result);
-    }
-    try testing.expectEqual(@as(usize, 2 * width - 1), substitution.visits);
-    try testing.expect(store.nodes.items.len < 16 * width);
-    try testing.expect(store.union_visits < 16 * width);
-    // A literal request is independent of the function's formal inputs.
-    const forced = try store.join(common, try store.input(.constant));
-    const mapped = try substitution.apply(forced);
-    try testing.expect(store.contains(mapped, .constant));
-    try testing.expect(!store.contains(selected, .constant));
-    var no_inputs = try Supports.Substitution.init(testing.allocator, &store, &.{});
-    defer no_inputs.deinit();
-    try testing.expectEqual(try store.input(.constant), try no_inputs.apply(try store.input(.constant)));
-}
-
-test "simd shared support DAG is canonical under union and source order" {
-    var store = Supports.init(testing.allocator);
-    defer store.deinit();
-    const first = try store.input(@enumFromInt(1));
-    const second = try store.input(@enumFromInt(17));
-    const third = try store.input(@enumFromInt(256));
-    const forward = try store.join(try store.join(first, second), third);
-    const reverse = try store.join(third, try store.join(second, first));
-    try testing.expectEqual(forward, reverse);
-    try testing.expectEqual(forward, try store.join(forward, first));
-    try testing.expectEqual(forward, try store.join(.empty, forward));
 }
 
 fn exerciseSupportAllocationFailure(gpa: std.mem.Allocator) !void {
@@ -517,9 +473,6 @@ fn exerciseSupportAllocationFailure(gpa: std.mem.Allocator) !void {
     try testing.expectEqual(mapped, try substitution.apply(forced));
 }
 
-test "simd shared support DAG allocation failures preserve one owner" {
-    try testing.checkAllAllocationFailures(testing.allocator, exerciseSupportAllocationFailure, .{});
-}
 /// Persistent local binding definitions for a single-predecessor region.
 /// Writes path-copy at most32 Patricia key branches; unchanged block states
 /// share their root. No block clones all function bindings or follows a source
@@ -601,40 +554,6 @@ pub fn VersionMap(comptime Key: type, comptime Value: type) type {
     };
 }
 
-test "simd reaching definitions share unchanged roots and bound chain work" {
-    var definitions = Definitions.init(testing.allocator);
-    defer definitions.deinit();
-    var root: Definitions.Root = .empty;
-    var earlier: Definitions.Root = .empty;
-    const count = 512;
-    for (0..count) |ordinal| {
-        const binding: @import("resolve.zig").BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
-        root = try definitions.put(root, binding, @enumFromInt(@as(u32, @intCast(ordinal))));
-        if (ordinal == count / 2 - 1) earlier = root;
-    }
-    for (0..count) |ordinal| {
-        const binding: @import("resolve.zig").BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
-        try testing.expectEqual(@as(?FactId, @enumFromInt(@as(u32, @intCast(ordinal)))), definitions.get(root, binding));
-        if (ordinal < count / 2)
-            try testing.expectEqual(definitions.get(root, binding), definitions.get(earlier, binding))
-        else
-            try testing.expectEqual(@as(?FactId, null), definitions.get(earlier, binding));
-    }
-    const target: @import("resolve.zig").BindingId = @enumFromInt(7919);
-    const changed = try definitions.put(root, target, @enumFromInt(9999));
-    try testing.expectEqual(@as(?FactId, @enumFromInt(1)), definitions.get(root, target));
-    try testing.expectEqual(@as(?FactId, @enumFromInt(9999)), definitions.get(changed, target));
-    try testing.expectEqual(root, try definitions.put(root, target, @enumFromInt(1)));
-    // Snapshots for unmodified blocks are one root, with no per-binding work.
-    const before = definitions.visits;
-    for (0..count) |_| {
-        const inherited = changed;
-        try testing.expectEqual(@as(?FactId, @enumFromInt(9999)), definitions.get(inherited, target));
-    }
-    try testing.expect(definitions.visits - before <= count * 33);
-    try testing.expect(definitions.nodes.items.len <= (count + 1) * 33);
-}
-
 fn definitionAllocationFailure(gpa: std.mem.Allocator) !void {
     var definitions = Definitions.init(gpa);
     defer definitions.deinit();
@@ -643,31 +562,6 @@ fn definitionAllocationFailure(gpa: std.mem.Allocator) !void {
     const replaced = try definitions.put(second, @enumFromInt(1), @enumFromInt(12));
     try testing.expectEqual(@as(?FactId, @enumFromInt(10)), definitions.get(first, @enumFromInt(1)));
     try testing.expectEqual(@as(?FactId, @enumFromInt(12)), definitions.get(replaced, @enumFromInt(1)));
-}
-
-test "simd reaching definition allocation failures preserve prior snapshots" {
-    try testing.checkAllAllocationFailures(testing.allocator, definitionAllocationFailure, .{});
-}
-
-test "type request ports remain separate from value and other lexical parameter positions" {
-    const gpa = testing.allocator;
-    var graph = Graph.init(gpa);
-    defer graph.deinit();
-    var facts: Facts = .{};
-    defer facts.deinit(gpa);
-    const ordinary = try graph.add(false);
-    const requested = try graph.add(true);
-    try facts.parameters.append(gpa, ordinary);
-    try facts.type_parameters.put(gpa, .{ .owner = .at(2), .ordinal = 0 }, requested);
-    try facts.type_parameters.put(gpa, .{ .owner = .at(2), .ordinal = 1 }, ordinary);
-    try facts.type_parameters.put(gpa, .{ .owner = .at(3), .ordinal = 0 }, ordinary);
-    graph.solve();
-    graph.seal();
-    facts.seal(&graph);
-    try testing.expect(!graph.qualified(facts.parameters.items[0]));
-    try testing.expect(graph.qualified(facts.type_parameters.get(.{ .owner = .at(2), .ordinal = 0 }).?));
-    try testing.expect(!graph.qualified(facts.type_parameters.get(.{ .owner = .at(2), .ordinal = 1 }).?));
-    try testing.expect(!graph.qualified(facts.type_parameters.get(.{ .owner = .at(3), .ordinal = 0 }).?));
 }
 
 /// Quotients closed codegen behaviors, never runtime storage origins. Initial
@@ -845,6 +739,214 @@ pub const BehaviorPartition = struct {
     }
 };
 
+fn behaviorPartitionAllocationFailure(gpa: std.mem.Allocator) !void {
+    const labels = [_]BehaviorPartition.ClassId{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(1) };
+    const edges = [_]BehaviorPartition.Edge{
+        .{ .source = .at(0), .target = .at(1), .slot = @enumFromInt(0) },
+        .{ .source = .at(1), .target = .at(2), .slot = @enumFromInt(0) },
+        .{ .source = .at(2), .target = .at(2), .slot = @enumFromInt(0) },
+    };
+    const result = try BehaviorPartition.solve(gpa, &labels, &edges);
+    defer gpa.free(result);
+    try testing.expectEqual(InstanceId.at(0), result[0]);
+    try testing.expectEqual(InstanceId.at(1), result[1]);
+    try testing.expectEqual(InstanceId.at(2), result[2]);
+}
+
+test "simd facts cycles converge independent of edge insertion order" {
+    for ([_]bool{ false, true }) |reverse| {
+        var graph = Graph.init(testing.allocator);
+        defer graph.deinit();
+        const seed = try graph.add(true);
+        const ordinary = try graph.add(false);
+        const first = try graph.add(false);
+        const second = try graph.add(false);
+        const edges = [_][2]FactId{ .{ seed, first }, .{ first, second }, .{ second, first } };
+        for (0..edges.len) |i| {
+            const edge = edges[if (reverse) edges.len - i - 1 else i];
+            try graph.connect(edge[0], edge[1]);
+        }
+        graph.solve();
+        try testing.expect(graph.lowerBound(seed));
+        try testing.expect(!graph.lowerBound(ordinary));
+        try testing.expect(graph.lowerBound(first));
+        try testing.expect(graph.lowerBound(second));
+        try testing.expectEqual(@as(usize, 3), graph.promotions);
+        try testing.expectEqual(@as(usize, 3), graph.edge_visits);
+    }
+}
+
+test "simd facts whole overwrite uses distinct definitions" {
+    var graph = Graph.init(testing.allocator);
+    defer graph.deinit();
+    const qualified = try graph.add(true);
+    const ordinary = try graph.add(false);
+    const before = try graph.add(false);
+    const after = try graph.add(false);
+    try graph.connect(qualified, before);
+    try graph.connect(ordinary, after);
+    graph.solve();
+    try testing.expect(graph.lowerBound(before));
+    try testing.expect(!graph.lowerBound(after));
+    const loop_join = try graph.add(false);
+    try graph.connect(after, loop_join);
+    try graph.connect(before, loop_join);
+    graph.solve();
+    try testing.expect(graph.lowerBound(loop_join));
+    try testing.expect(!graph.lowerBound(after));
+}
+
+test "simd facts allocation failure retains one graph owner" {
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseGraphAllocationFailure, .{});
+}
+
+test "simd facts retain per-expression modes and Unit writeback independently" {
+    var graph = Graph.init(testing.allocator);
+    defer graph.deinit();
+    var facts: Facts = .{};
+    defer facts.deinit(testing.allocator);
+    const plain = try graph.add(false);
+    const qualified = try graph.add(true);
+    try facts.expressions.put(testing.allocator, .at(1), qualified);
+    try facts.expressions.put(testing.allocator, .at(2), plain);
+    try facts.writebacks.put(testing.allocator, .{ .parameter = 0, .component = .root }, qualified);
+    try testing.expectEqual(State.building, facts.state);
+    graph.solve();
+    graph.seal();
+    facts.seal(&graph);
+    try testing.expect(facts.expressionMode(&graph, .at(1)));
+    try testing.expect(!facts.expressionMode(&graph, .at(2)));
+    try testing.expectEqual(@as(usize, 0), facts.results.items.len);
+    try testing.expect(graph.qualified(facts.writebacks.get(.{ .parameter = 0, .component = .root }).?));
+}
+
+test "simd facts owned insertion survives a post-insert allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var index: std.AutoHashMapUnmanaged(InstanceId, *Facts) = .empty;
+            defer {
+                var rows = index.valueIterator();
+                while (rows.next()) |row| {
+                    row.*.deinit(gpa);
+                    gpa.destroy(row.*);
+                }
+                index.deinit(gpa);
+            }
+            const facts = try insert(gpa, &index, .at(0));
+            try facts.expressions.put(gpa, .at(1), @enumFromInt(0));
+        }
+    }.run, .{});
+}
+
+test "simd shared support DAG keeps dense fanout and substitutions compact" {
+    const width = 256;
+    var store = Supports.init(testing.allocator);
+    defer store.deinit();
+    var common: SupportId = .empty;
+    var mapping: [width]Supports.Binding = undefined;
+    for (0..width) |i| {
+        const origin: OriginId = @enumFromInt(@as(u32, @intCast(i + 1)));
+        common = try store.join(common, try store.input(origin));
+        mapping[i] = .{ .origin = origin, .value = try store.input(@enumFromInt(@as(u32, @intCast(i + width + 1)))) };
+    }
+    // All output ports name this shared formula; substitution must traverse it
+    // once for the call, rather than expanding every output × input pair.
+    var substitution = try Supports.Substitution.init(testing.allocator, &store, &mapping);
+    defer substitution.deinit();
+    var selected: SupportId = .empty;
+    for (0..width) |_| {
+        const result = try substitution.apply(common);
+        if (selected == .empty) selected = result else try testing.expectEqual(selected, result);
+    }
+    try testing.expectEqual(@as(usize, 2 * width - 1), substitution.visits);
+    try testing.expect(store.nodes.items.len < 16 * width);
+    try testing.expect(store.union_visits < 16 * width);
+    // A literal request is independent of the function's formal inputs.
+    const forced = try store.join(common, try store.input(.constant));
+    const mapped = try substitution.apply(forced);
+    try testing.expect(store.contains(mapped, .constant));
+    try testing.expect(!store.contains(selected, .constant));
+    var no_inputs = try Supports.Substitution.init(testing.allocator, &store, &.{});
+    defer no_inputs.deinit();
+    try testing.expectEqual(try store.input(.constant), try no_inputs.apply(try store.input(.constant)));
+}
+
+test "simd shared support DAG is canonical under union and source order" {
+    var store = Supports.init(testing.allocator);
+    defer store.deinit();
+    const first = try store.input(@enumFromInt(1));
+    const second = try store.input(@enumFromInt(17));
+    const third = try store.input(@enumFromInt(256));
+    const forward = try store.join(try store.join(first, second), third);
+    const reverse = try store.join(third, try store.join(second, first));
+    try testing.expectEqual(forward, reverse);
+    try testing.expectEqual(forward, try store.join(forward, first));
+    try testing.expectEqual(forward, try store.join(.empty, forward));
+}
+
+test "simd shared support DAG allocation failures preserve one owner" {
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseSupportAllocationFailure, .{});
+}
+
+test "simd reaching definitions share unchanged roots and bound chain work" {
+    var definitions = Definitions.init(testing.allocator);
+    defer definitions.deinit();
+    var root: Definitions.Root = .empty;
+    var earlier: Definitions.Root = .empty;
+    const count = 512;
+    for (0..count) |ordinal| {
+        const binding: @import("resolve.zig").BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
+        root = try definitions.put(root, binding, @enumFromInt(@as(u32, @intCast(ordinal))));
+        if (ordinal == count / 2 - 1) earlier = root;
+    }
+    for (0..count) |ordinal| {
+        const binding: @import("resolve.zig").BindingId = @enumFromInt(@as(u32, @intCast(ordinal * 7919)));
+        try testing.expectEqual(@as(?FactId, @enumFromInt(@as(u32, @intCast(ordinal)))), definitions.get(root, binding));
+        if (ordinal < count / 2)
+            try testing.expectEqual(definitions.get(root, binding), definitions.get(earlier, binding))
+        else
+            try testing.expectEqual(@as(?FactId, null), definitions.get(earlier, binding));
+    }
+    const target: @import("resolve.zig").BindingId = @enumFromInt(7919);
+    const changed = try definitions.put(root, target, @enumFromInt(9999));
+    try testing.expectEqual(@as(?FactId, @enumFromInt(1)), definitions.get(root, target));
+    try testing.expectEqual(@as(?FactId, @enumFromInt(9999)), definitions.get(changed, target));
+    try testing.expectEqual(root, try definitions.put(root, target, @enumFromInt(1)));
+    // Snapshots for unmodified blocks are one root, with no per-binding work.
+    const before = definitions.visits;
+    for (0..count) |_| {
+        const inherited = changed;
+        try testing.expectEqual(@as(?FactId, @enumFromInt(9999)), definitions.get(inherited, target));
+    }
+    try testing.expect(definitions.visits - before <= count * 33);
+    try testing.expect(definitions.nodes.items.len <= (count + 1) * 33);
+}
+
+test "simd reaching definition allocation failures preserve prior snapshots" {
+    try testing.checkAllAllocationFailures(testing.allocator, definitionAllocationFailure, .{});
+}
+
+test "type request ports remain separate from value and other lexical parameter positions" {
+    const gpa = testing.allocator;
+    var graph = Graph.init(gpa);
+    defer graph.deinit();
+    var facts: Facts = .{};
+    defer facts.deinit(gpa);
+    const ordinary = try graph.add(false);
+    const requested = try graph.add(true);
+    try facts.parameters.append(gpa, ordinary);
+    try facts.type_parameters.put(gpa, .{ .owner = .at(2), .ordinal = 0 }, requested);
+    try facts.type_parameters.put(gpa, .{ .owner = .at(2), .ordinal = 1 }, ordinary);
+    try facts.type_parameters.put(gpa, .{ .owner = .at(3), .ordinal = 0 }, ordinary);
+    graph.solve();
+    graph.seal();
+    facts.seal(&graph);
+    try testing.expect(!graph.qualified(facts.parameters.items[0]));
+    try testing.expect(graph.qualified(facts.type_parameters.get(.{ .owner = .at(2), .ordinal = 0 }).?));
+    try testing.expect(!graph.qualified(facts.type_parameters.get(.{ .owner = .at(2), .ordinal = 1 }).?));
+    try testing.expect(!graph.qualified(facts.type_parameters.get(.{ .owner = .at(3), .ordinal = 0 }).?));
+}
+
 test "simd closed behaviors distinguish successor requests and merge irrelevant suffixes" {
     const labels = [_]BehaviorPartition.ClassId{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(1), @enumFromInt(0), @enumFromInt(0), @enumFromInt(1) };
     const targets = [_]u32{ 0, 1, 1, 2, 0, 0 };
@@ -882,20 +984,136 @@ test "simd closed behavior refinement indexes long chains and dense shared targe
     try testing.expect(work.incoming + work.members + work.moved <= count);
 }
 
-fn behaviorPartitionAllocationFailure(gpa: std.mem.Allocator) !void {
-    const labels = [_]BehaviorPartition.ClassId{ @enumFromInt(0), @enumFromInt(0), @enumFromInt(1) };
-    const edges = [_]BehaviorPartition.Edge{
-        .{ .source = .at(0), .target = .at(1), .slot = @enumFromInt(0) },
-        .{ .source = .at(1), .target = .at(2), .slot = @enumFromInt(0) },
-        .{ .source = .at(2), .target = .at(2), .slot = @enumFromInt(0) },
-    };
-    const result = try BehaviorPartition.solve(gpa, &labels, &edges);
-    defer gpa.free(result);
-    try testing.expectEqual(InstanceId.at(0), result[0]);
-    try testing.expectEqual(InstanceId.at(1), result[1]);
-    try testing.expectEqual(InstanceId.at(2), result[2]);
-}
-
 test "simd closed behavior allocation failures retain input ownership" {
     try testing.checkAllAllocationFailures(testing.allocator, behaviorPartitionAllocationFailure, .{});
+}
+
+/// Two allocator owners share a safe backing allocator, but own separate
+/// pointer ledgers. A foreign free is recorded and intercepted; teardown
+/// releases every outstanding allocation through its actual owner.
+const SupportMemoOwner = struct {
+    backing: std.mem.Allocator,
+    // This tiny fixed test DAG needs fewer than sixteen concurrent backing
+    // allocations. Inline bookkeeping cannot itself fail or alter ownership.
+    live: [32]?Allocation = @splat(null),
+    foreign_frees: usize = 0,
+    const Allocation = struct { pointer: [*]u8, length: usize, alignment: std.mem.Alignment };
+
+    fn allocator(self: *SupportMemoOwner) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn count(self: *const SupportMemoOwner) usize {
+        var result: usize = 0;
+        for (self.live) |entry| result += @intFromBool(entry != null);
+        return result;
+    }
+    fn deinit(self: *SupportMemoOwner) void {
+        for (&self.live) |*entry| if (entry.*) |held| {
+            self.backing.rawFree(held.pointer[0..held.length], held.alignment, @returnAddress());
+            entry.* = null;
+        };
+    }
+    fn alloc(context: *anyopaque, length: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
+        const self: *SupportMemoOwner = @ptrCast(@alignCast(context));
+        for (&self.live) |*entry| if (entry.* == null) {
+            const pointer = self.backing.rawAlloc(length, alignment, address) orelse return null;
+            entry.* = .{ .pointer = pointer, .length = length, .alignment = alignment };
+            return pointer;
+        };
+        @panic("test support DAG exceeded its inline allocation ledger");
+    }
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, address: usize) void {
+        const self: *SupportMemoOwner = @ptrCast(@alignCast(context));
+        for (&self.live) |*entry| if (entry.*) |held| {
+            if (held.pointer != memory.ptr) continue;
+            std.debug.assert(held.length == memory.len and held.alignment == alignment);
+            entry.* = null;
+            self.backing.rawFree(memory, alignment, address);
+            return;
+        };
+        self.foreign_frees += 1;
+    }
+};
+
+fn applySupportMemoOwners(store_owner: *SupportMemoOwner, memo_owner: *SupportMemoOwner) !void {
+    var store = Supports.init(store_owner.allocator());
+    defer store.deinit();
+    const first: OriginId = @enumFromInt(1);
+    const second: OriginId = @enumFromInt(2);
+    const written = try store.join(try store.input(first), try store.input(.constant));
+    const replacement = try store.input(second);
+    var substitution = try Supports.Substitution.init(memo_owner.allocator(), &store, &.{.{ .origin = first, .value = replacement }});
+    defer substitution.deinit();
+    const selected = try substitution.apply(written);
+    try testing.expect(store.contains(selected, second));
+    try testing.expect(store.contains(selected, .constant));
+    try testing.expect(!store.contains(selected, first));
+    const visits = substitution.visits;
+    try testing.expectEqual(selected, try substitution.apply(written));
+    try testing.expectEqual(visits, substitution.visits);
+}
+
+fn exerciseSupportMemoOwners(gpa: std.mem.Allocator) !void {
+    var store_owner: SupportMemoOwner = .{ .backing = gpa };
+    defer store_owner.deinit();
+    var memo_owner: SupportMemoOwner = .{ .backing = gpa };
+    defer memo_owner.deinit();
+    const outcome = applySupportMemoOwners(&store_owner, &memo_owner);
+    try testing.expectEqual(@as(usize, 0), store_owner.foreign_frees);
+    try testing.expectEqual(@as(usize, 0), memo_owner.foreign_frees);
+    try testing.expectEqual(@as(usize, 0), store_owner.count());
+    try testing.expectEqual(@as(usize, 0), memo_owner.count());
+    try outcome;
+}
+
+test "simd support substitutions keep memo allocations with their separate owner" {
+    try exerciseSupportMemoOwners(testing.allocator);
+}
+
+test "simd support substitutions preserve separate owners through every allocation failure" {
+    var measured = testing.FailingAllocator.init(testing.allocator, .{});
+    try exerciseSupportMemoOwners(measured.allocator());
+    try testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+    try testing.expect(measured.allocations != 0);
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseSupportMemoOwners, .{});
+    std.debug.print("support memo separate-owner allocation positions: {d}\n", .{measured.allocations});
+}
+
+test "simd facts graphless publication refuses every new graph owned request channel" {
+    const Channel = enum { creator_result, kept_body_store, kept_body_load, kept_body_input, schema_inputs };
+    const fact: FactId = @enumFromInt(0);
+    for (std.enums.values(Channel)) |channel| {
+        var row: Facts = .{};
+        defer row.deinit(testing.allocator);
+        switch (channel) {
+            .creator_result => row.creator_result = fact,
+            .kept_body_store => row.kept_body_store = fact,
+            .kept_body_load => row.kept_body_load = fact,
+            .kept_body_input => row.kept_body_input = .{ .fact = fact, .parameter = 0, .logical_type = .u64 },
+            .schema_inputs => try row.schema_inputs.put(testing.allocator, @enumFromInt(0), fact),
+        }
+        errdefer std.debug.print("graphless request channel: {s}\n", .{@tagName(channel)});
+        try testing.expect(!row.canSealWithoutGraph());
+    }
+}
+
+test "simd facts graphless publication retains ordinary call identities" {
+    var row: Facts = .{};
+    defer row.deinit(testing.allocator);
+    try testing.expect(row.canSealWithoutGraph());
+    try row.calls.put(testing.allocator, .at(1), .at(2));
+    row.erased_callable = .at(2);
+    try row.protocol_calls.put(testing.allocator, .{ .expression = .at(3), .role = .iterate }, .{ .callee = .at(2), .trait = .at(4), .receiver = .u64, .answers = .u64 });
+    try testing.expect(row.canSealWithoutGraph());
+    row.seal(null);
+    try testing.expectEqual(State.sealed, row.state);
+    try testing.expectEqual(InstanceId.at(2), row.calls.get(.at(1)).?);
+    try testing.expectEqual(InstanceId.at(2), row.erased_callable.?);
+    try testing.expectEqual(@as(usize, 1), row.protocol_calls.count());
 }

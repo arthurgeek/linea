@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const runtime_symbols = @import("../support/runtime_symbols.zig");
+const slow_tests = @import("../support/slow_tests.zig");
 
 /// The programs a build runs, in the order it runs them.
 ///
@@ -13,6 +14,7 @@ const runtime_symbols = @import("../support/runtime_symbols.zig");
 pub const Tool = enum {
     mlir_opt,
     mlir_translate,
+    llvm_opt,
     spirv_val,
     cc,
 
@@ -30,6 +32,7 @@ pub const Tool = enum {
         return switch (self) {
             .mlir_opt => "mlir-opt",
             .mlir_translate => "mlir-translate",
+            .llvm_opt => "opt",
             .spirv_val => "spirv-val",
             .cc => "cc",
         };
@@ -329,6 +332,8 @@ test "each default optimisation level is one of the levels a build offers" {
     }
 }
 
+const Preparation = @import("../backend/loops.zig").Preparation;
+
 pub const Options = struct {
     /// The between-stages files, `mid.ir` already written with the emitted
     /// module. Composed by `Intermediates.of`, so the caller that deletes
@@ -385,7 +390,7 @@ pub fn build(
     io: std.Io,
     opts: Options,
 ) !?Failure {
-    if (try lowerToLlvm(gpa, io, opts.mid)) |f| return f;
+    if (try lowerToLlvm(gpa, io, opts.mid, opts.opt)) |f| return f;
 
     // Each C source becomes an object beside the IR, compiled by the same `cc`
     // at the same level, and instrumented when the runtime is.
@@ -705,24 +710,235 @@ test "GPU images are serialized and checked against Vulkan" {
 /// translation. The converted module uses MLIR's bytecode transport; the
 /// emitted module and translated LLVM IR remain text. The front half of a
 /// build and assembly dump share this routine.
-fn lowerToLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates) !?Failure {
-    if (try runTool(gpa, io, .mlir_opt, &.{
-        Tool.mlir_opt.command(),
-        "--convert-scf-to-cf",
-        "--convert-vector-to-llvm",
-        "--convert-arith-to-llvm",
-        "--convert-cf-to-llvm",
-        "--convert-func-to-llvm",
-        "--reconcile-unrealized-casts",
-        "--emit-bytecode",
-        "-o",
-        mid.lowered,
-        mid.ir,
-    })) |f| return f;
+fn lowerToLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, opt: []const u8) !?Failure {
+    const preparation = readPreparation(io, mid.ir) catch |err| switch (err) {
+        error.InvalidPreparationMetadata => return .{ .tool = .mlir_opt, .output = try gpa.dupe(u8, "unsupported emitted CPU pipeline metadata") },
+        else => return err,
+    };
+    if (preparation == .source_loops and @import("../backend/loops.zig").optimizeOrdinaryCalls(opt)) {
+        if (try lowerWithOrdinaryCallPolicy(gpa, io, mid)) |failure| return failure;
+    } else {
+        if (try runTool(gpa, io, .mlir_opt, &.{
+            Tool.mlir_opt.command(),
+            "--convert-scf-to-cf",
+            "--convert-vector-to-llvm",
+            "--convert-arith-to-llvm",
+            "--convert-cf-to-llvm",
+            "--convert-func-to-llvm",
+            "--reconcile-unrealized-casts",
+            "--emit-bytecode",
+            "-o",
+            mid.lowered,
+            mid.ir,
+        })) |f| return f;
+    }
 
-    return runTool(gpa, io, .mlir_translate, &.{
+    if (try runTool(gpa, io, .mlir_translate, &.{
         Tool.mlir_translate.command(), "--mlir-to-llvmir", "-o", mid.assembly, mid.lowered,
+    })) |failure| return failure;
+    return vectorizeRequested(gpa, io, mid, preparation, opt);
+}
+
+/// MLIR's list-valued pass option splits commas even inside quotes. Feed the
+/// library through an already-open regular stdin file: no user path enters
+/// that grammar, and the child keeps the caller's PATH/cwd tool identity.
+fn lowerWithOrdinaryCallPolicy(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates) !?Failure {
+    const input = try ToolInput.init(io, mid.ir, @import("../backend/loops.zig").ordinary_call_policy);
+    defer input.deinit(io);
+    switch (try captureToolInput(gpa, io, .mlir_opt, &.{
+        Tool.mlir_opt.command(), "--transform-preload-library=transform-library-paths=/dev/stdin", "--transform-interpreter",
+        "--convert-scf-to-cf",   "--convert-vector-to-llvm",                                       "--convert-arith-to-llvm",
+        "--convert-cf-to-llvm",  "--convert-func-to-llvm",                                         "--reconcile-unrealized-casts",
+        "--emit-bytecode",       "-o",                                                             mid.lowered,
+        mid.ir,
+    }, input.file)) {
+        .failure => |failure| return failure,
+        .output => |text| {
+            gpa.free(text);
+            return null;
+        },
+    }
+}
+
+/// An exclusively created input file borrowed by one child as regular stdin.
+/// Only the owned random name is removed; unrelated output siblings are never
+/// reserved implicitly. Positional writes leave its cursor at the initial zero.
+const ToolInput = struct {
+    directory: std.Io.Dir,
+    file: std.Io.File,
+    name: [64]u8,
+    name_len: u8,
+
+    fn init(io: std.Io, prefix: []const u8, text: []const u8) !ToolInput {
+        var directory = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(prefix) orelse ".", .{});
+        errdefer directory.close(io);
+        var random: u64 = undefined;
+        io.random(@ptrCast(&random));
+        var name_buffer: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "linea-tool-input-{s}", .{std.fmt.hex(random)});
+        const file = try directory.createFile(io, name, .{ .read = true, .exclusive = true });
+        errdefer directory.deleteFile(io, name) catch {};
+        errdefer file.close(io);
+        try file.writePositionalAll(io, text, 0);
+        return .{ .directory = directory, .file = file, .name = name_buffer, .name_len = @intCast(name.len) };
+    }
+
+    fn deinit(self: ToolInput, io: std.Io) void {
+        self.file.close(io);
+        self.directory.deleteFile(io, self.name[0..self.name_len]) catch {};
+        self.directory.close(io);
+    }
+};
+
+pub const DescribedTarget = union(enum) {
+    target: @import("target_info.zig").TargetInfo,
+    failure: Failure,
+};
+
+/// Read the same fixed CC probe for execution and outcome-cache identity.
+/// The resolved command is supplied by the caller's existing PATH selection.
+pub fn describeTarget(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, cc: []const u8) !DescribedTarget {
+    const input = try ToolInput.init(io, prefix, "void __linea_target_probe(void) {}\n");
+    defer input.deinit(io);
+    const captured = try captureToolInput(gpa, io, .cc, &.{ cc, "-O0", "-S", "-emit-llvm", "-x", "c", "-o", "-", "-" }, input.file);
+    const text = switch (captured) {
+        .failure => |failure| return .{ .failure = failure },
+        .output => |output| output,
+    };
+    defer gpa.free(text);
+    const TargetInfo = @import("target_info.zig").TargetInfo;
+    const target = TargetInfo.parse(gpa, text) catch |err| switch (err) {
+        error.InvalidTargetProbe => return .{ .failure = .{ .tool = .cc, .output = try gpa.dupe(u8, "cc target probe did not describe its known function and target") } },
+        else => return err,
+    };
+    return .{ .target = target };
+}
+
+test "CC target probing preserves unrelated files beside the output" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const prefix = try std.fs.path.join(gpa, &.{ root, "program.ll" });
+    defer gpa.free(prefix);
+    const cc = try std.fs.path.join(gpa, &.{ root, "cc" });
+    defer gpa.free(cc);
+    try tmp.dir.writeFile(io, .{ .sub_path = "cc", .flags = .{ .permissions = .executable_file }, .data =
+        \\#!/bin/sh
+        \\printf '%s\n' 'target datalayout = "e"' 'target triple = "aarch64-unknown-linux-gnu"' 'define void @__linea_target_probe() { ret void }'
+        \\
     });
+    try tmp.dir.writeFile(io, .{ .sub_path = "program.ll.target.c", .data = "unrelated source file\n" });
+    switch (try describeTarget(gpa, io, prefix, cc)) {
+        .target => |target| target.deinit(gpa),
+        .failure => |failure| {
+            defer gpa.free(failure.output);
+            return error.TargetProbeFailed;
+        },
+    }
+    const retained = try tmp.dir.readFileAlloc(io, "program.ll.target.c", gpa, .unlimited);
+    defer gpa.free(retained);
+    try testing.expectEqualStrings("unrelated source file\n", retained);
+}
+
+/// An explicit backend stage, independent of the later user-selected -O level.
+/// Only loops carrying the emitter's LLVM request participate; both width and
+/// interleave count are left to LLVM's target cost model. No host detector or
+/// target-sized vector type is introduced by Linea.
+fn vectorizeRequested(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, preparation: Preparation, opt: []const u8) !?Failure {
+    if (!try hasRequestedVectorization(io, mid.assembly) and
+        !(preparation == .source_loops and @import("../backend/loops.zig").optimizeOrdinaryCalls(opt))) return null;
+    const target = switch (try describeTarget(gpa, io, mid.assembly, Tool.cc.command())) {
+        .failure => |failure| return failure,
+        .target => |target| target,
+    };
+    defer target.deinit(gpa);
+    const output = try std.fmt.allocPrint(gpa, "{s}.vectorized", .{mid.assembly});
+    defer gpa.free(output);
+    defer std.Io.Dir.cwd().deleteFile(io, output) catch {};
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(gpa);
+    // Reserve before creating owned strings, so their handoff cannot fail.
+    try args.ensureTotalCapacity(gpa, 10);
+    args.appendAssumeCapacity(Tool.llvm_opt.command());
+    defer for (args.items[1..]) |arg| gpa.free(arg);
+    // LLVM 21's textual `instcombine` parser enables an optimizer-test
+    // convergence assertion. Normal production InstCombineOptions instead run
+    // one bounded iteration without requiring a global fixpoint. Keep that
+    // policy; ordinary LLVM IR verification remains enabled.
+    // Keep debug/size compilation from forcing unrelated ordinary callees.
+    // Requested call-site attributes still participate through AlwaysInliner.
+    const source_prefix = "-passes=function(sroa,mem2reg,early-cse,instcombine<no-verify-fixpoint>,simplifycfg),ipsccp<func-spec>,";
+    const source_suffix = "function(sroa,mem2reg,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,jump-threading,correlated-propagation,sroa,mem2reg,instcombine<no-verify-fixpoint>,simplifycfg,loop-simplify,lcssa,loop(loop-rotate),indvars,instcombine<no-verify-fixpoint>,simplifycfg,loop-vectorize<vectorize-forced-only;no-interleave-forced-only>,instcombine<no-verify-fixpoint>,simplifycfg,loop(loop-deletion),instcombine<no-verify-fixpoint>,simplifycfg)";
+    const passes = switch (preparation) {
+        .recipe_only => "-passes=mem2reg,loop-simplify,lcssa,loop-vectorize<vectorize-forced-only;no-interleave-forced-only>,instcombine<no-verify-fixpoint>,simplifycfg,loop(loop-deletion),instcombine<no-verify-fixpoint>,simplifycfg",
+        .source_loops => if (@import("../backend/loops.zig").optimizeOrdinaryCalls(opt))
+            source_prefix ++ "cgscc(inline)," ++ source_suffix
+        else
+            source_prefix ++ "always-inline," ++ source_suffix,
+    };
+    for ([_][]const u8{ "-S", passes }) |arg|
+        args.appendAssumeCapacity(try gpa.dupe(u8, arg));
+    args.appendAssumeCapacity(try std.fmt.allocPrint(gpa, "-mtriple={s}", .{target.triple}));
+    args.appendAssumeCapacity(try std.fmt.allocPrint(gpa, "-data-layout={s}", .{target.layout}));
+    if (target.cpu) |cpu| args.appendAssumeCapacity(try std.fmt.allocPrint(gpa, "-mcpu={s}", .{cpu}));
+    if (target.features) |features| args.appendAssumeCapacity(try std.fmt.allocPrint(gpa, "-mattr={s}", .{features}));
+    for ([_][]const u8{ mid.assembly, "-o", output }) |arg| args.appendAssumeCapacity(try gpa.dupe(u8, arg));
+    if (try runTool(gpa, io, .llvm_opt, args.items)) |failure| return failure;
+    try std.Io.Dir.cwd().rename(output, std.Io.Dir.cwd(), mid.assembly, io);
+    return null;
+}
+
+/// Emission serializes its canonical client fact in the module header. Read it
+/// before dialect conversion drops unknown attributes; no source-name matcher
+/// or driver-only state is involved. Prefix aliases and comments are allowed.
+fn readPreparation(io: std.Io, path: []const u8) !Preparation {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    while (true) {
+        const first = reader.interface.peekByte() catch |err| switch (err) {
+            error.EndOfStream => return .recipe_only,
+            else => return err,
+        };
+        if (std.ascii.isWhitespace(first)) {
+            reader.interface.toss(1);
+            continue;
+        }
+        // Emitted aliases and comments can be much longer than this buffer.
+        // Only a module header needs retained text; discard prefix lines as a
+        // stream rather than sizing scratch by an unrelated static aggregate.
+        if (first != 'm') {
+            _ = reader.interface.discardDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => return .recipe_only,
+                else => return err,
+            };
+            continue;
+        }
+        const line = (reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+            error.StreamTooLong => return error.InvalidPreparationMetadata,
+            else => return err,
+        }) orelse return .recipe_only;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "module ")) return Preparation.fromHeader(trimmed);
+    }
+}
+
+fn hasRequestedVectorization(io: std.Io, path: []const u8) !bool {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var input_buffer: [4096]u8 = undefined;
+    var file_reader = file.reader(io, &input_buffer);
+    var chunk: [8192]u8 = undefined;
+    var scanner: RequestMarker = .{};
+    while (true) {
+        const count = try file_reader.interface.readSliceShort(&chunk);
+        if (count == 0) return false;
+        if (scanner.feed(chunk[0..count])) return true;
+    }
 }
 
 /// The production lowering and Clang optimizer, stopped at native assembly.
@@ -737,7 +953,7 @@ pub fn optimizedLlvm(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, out
 }
 
 fn nativeText(gpa: std.mem.Allocator, io: std.Io, mid: Intermediates, output: []const u8, opt: []const u8, llvm: bool) !?Failure {
-    if (try lowerToLlvm(gpa, io, mid)) |failure| return failure;
+    if (try lowerToLlvm(gpa, io, mid, opt)) |failure| return failure;
     const level = try std.fmt.allocPrint(gpa, "-O{s}", .{opt});
     defer gpa.free(level);
     var args: std.ArrayList([]const u8) = .empty;
@@ -833,7 +1049,11 @@ pub fn lowerC(gpa: std.mem.Allocator, io: std.Io, include_dir: []const u8, path:
 const CapturedTool = union(enum) { output: []const u8, failure: Failure };
 
 fn captureTool(gpa: std.mem.Allocator, io: std.Io, tool: Tool, argv: []const []const u8) !CapturedTool {
-    const result = std.process.run(gpa, io, .{ .argv = argv }) catch |err| switch (err) {
+    return captureToolInput(gpa, io, tool, argv, null);
+}
+
+fn captureToolInput(gpa: std.mem.Allocator, io: std.Io, tool: Tool, argv: []const []const u8, input: ?std.Io.File) !CapturedTool {
+    const result = (if (input) |file| runWithInput(gpa, io, argv, file) else std.process.run(gpa, io, .{ .argv = argv })) catch |err| switch (err) {
         error.FileNotFound => return .{ .failure = .{ .tool = tool, .output = "", .missing = true } },
         else => return err,
     };
@@ -850,6 +1070,28 @@ fn captureTool(gpa: std.mem.Allocator, io: std.Io, tool: Tool, argv: []const []c
     }
     gpa.free(result.stderr);
     return .{ .failure = .{ .tool = tool, .output = result.stdout } };
+}
+
+/// std.process.run fixes stdin to .ignore. This is the same streaming output
+/// collection with an explicit borrowed input file; tool selection and exit
+/// interpretation remain shared with every other command.
+fn runWithInput(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, input: std.Io.File) !std.process.RunResult {
+    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .{ .file = input }, .stdout = .pipe, .stderr = .pipe });
+    defer child.kill(io);
+    var buffers: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var reader: std.Io.File.MultiReader = undefined;
+    reader.init(gpa, io, buffers.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer reader.deinit();
+    while (reader.fill(64, .none)) |_| {} else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return err,
+    }
+    try reader.checkAnyError();
+    const term = try child.wait(io);
+    const stdout = try reader.toOwnedSlice(0);
+    errdefer gpa.free(stdout);
+    const stderr = try reader.toOwnedSlice(1);
+    return .{ .term = term, .stdout = stdout, .stderr = stderr };
 }
 
 fn runTool(gpa: std.mem.Allocator, io: std.Io, tool: Tool, argv: []const []const u8) !?Failure {
@@ -1144,6 +1386,461 @@ test "simd mask exact guard tails preserve Bool bytes and selected NaN bits" {
                         std.debug.print("mask guard {s}x{d} O{s}: {any}: {s}\n", .{ @tagName(element), lanes, opt, result.term, result.stderr });
                         return error.MaskGuardExecutionFailed;
                     },
+                }
+                try testing.expectEqual(@as(usize, 0), result.stdout.len);
+                try testing.expectEqual(@as(usize, 0), result.stderr.len);
+            }
+        }
+    }
+}
+
+test "width-free requested loops vectorize before O0 while ordinary loops stay scalar" {
+    if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return error.UnsupportedNativeQualificationTarget;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const output = try std.fs.path.join(gpa, &.{ directory, "width-free" });
+    const mid = try Intermediates.of(gpa, output);
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    try text.writer.writeAll("module {\n");
+    for ([_][]const u8{ "ordinary", "requested" }) |name| {
+        try text.writer.print("func.func @{s}(%out: !llvm.ptr, %left: !llvm.ptr) {{\n", .{name});
+        try text.writer.writeAll(
+            \\  %zero = arith.constant 0 : index
+            \\  %limit = arith.constant 64 : index
+            \\  %one = arith.constant 1 : index
+            \\  scf.for %i = %zero to %limit step %one {
+            \\    %at = arith.index_cast %i : index to i64
+            \\    %p = llvm.getelementptr %left[%at] : (!llvm.ptr, i64) -> !llvm.ptr, f32
+            \\    %v = llvm.load %p {alignment = 4 : i64} : !llvm.ptr -> f32
+            \\    %answer = arith.addf %v, %v : f32
+            \\    %q = llvm.getelementptr %out[%at] : (!llvm.ptr, i64) -> !llvm.ptr, f32
+            \\    llvm.store %answer, %q {alignment = 4 : i64} : f32, !llvm.ptr
+            \\    scf.yield
+            \\  }
+        );
+        if (std.mem.eql(u8, name, "requested")) try text.writer.writeAll(" {loop_annotation = #llvm.loop_annotation<vectorize = <disable = false>>}");
+        try text.writer.writeAll("\n  return\n}\n");
+    }
+    try text.writer.writeAll("}\n");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = text.written() });
+    const native = try std.fmt.allocPrint(gpa, "{s}.optimized.ll", .{output});
+    if (try optimizedLlvm(gpa, io, mid, native, "0")) |failure| {
+        std.debug.print("selective vectorization: {s}: {s}\n", .{ failure.tool.command(), failure.output });
+        return error.TargetVectorizationFailed;
+    }
+    const llvm = try std.Io.Dir.cwd().readFileAlloc(io, native, gpa, .unlimited);
+    const ordinary = std.mem.indexOf(u8, llvm, "@ordinary(") orelse return error.MissingOrdinaryControl;
+    const requested = std.mem.indexOf(u8, llvm, "@requested(") orelse return error.MissingRequestedControl;
+    try testing.expect(ordinary < requested);
+    try testing.expect(std.mem.indexOf(u8, llvm[ordinary..requested], "fadd <") == null);
+    const end = std.mem.indexOf(u8, llvm[requested..], "\n}") orelse return error.UnboundedRequestedBody;
+    try testing.expect(std.mem.indexOf(u8, llvm[requested..][0 .. end + 2], "fadd <") != null);
+}
+
+const RequestMarker = struct {
+    line_start: bool = true,
+    metadata: bool = false,
+    matched: usize = 0,
+    found: bool = false,
+    const marker = " = !{!\"llvm.loop.vectorize.enable\", i1 true}";
+
+    fn feed(self: *@This(), chunk: []const u8) bool {
+        if (self.found) return true;
+        var at: usize = 0;
+        while (at < chunk.len) {
+            if (self.line_start) {
+                self.metadata = chunk[at] == '!';
+                self.line_start = false;
+            }
+            const end = std.mem.indexOfScalarPos(u8, chunk, at, '\n') orelse chunk.len;
+            if (self.metadata) for (chunk[at..end]) |byte| {
+                if (byte == marker[self.matched]) {
+                    self.matched += 1;
+                    if (self.matched == marker.len) {
+                        self.found = true;
+                        return true;
+                    }
+                } else self.matched = if (byte == marker[0]) 1 else 0;
+            };
+            if (end == chunk.len) break;
+            self.line_start = true;
+            self.metadata = false;
+            self.matched = 0;
+            at = end + 1;
+        }
+        return false;
+    }
+};
+
+test "width-free request scanner retains metadata identity across every chunk boundary" {
+    const text = "; comment\n!7 = !{!\"llvm.loop.vectorize.enable\", i1 true}\n";
+    for (0..text.len + 1) |split| {
+        var scanner: RequestMarker = .{};
+        const a = scanner.feed(text[0..split]);
+        const b = scanner.feed(text[split..]);
+        try testing.expect(a or b);
+    }
+    var nonmetadata: RequestMarker = .{};
+    try testing.expect(!nonmetadata.feed("; !7 = !{!\"llvm.loop.vectorize.enable\", i1 true}\n"));
+    try testing.expect(!nonmetadata.feed("!7 = !{!\"llvm.loop.vectorize.enable\", i1 false}\n"));
+}
+
+test "source loop preparation follows serialized artifact provenance" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(path);
+    const file = try std.fs.path.join(gpa, &.{ path, "module.mlir" });
+    defer gpa.free(file);
+    const cases = [_]struct { text: []const u8, expected: ?Preparation }{
+        .{ .text = Preparation.source_header ++ "\n}\n", .expected = .source_loops },
+        .{ .text = Preparation.source_header, .expected = .source_loops },
+        .{ .text = "// no module\n", .expected = .recipe_only },
+        .{ .text = "// source prefix\n!alias = !llvm.struct<(i64)>\n" ++ Preparation.source_header ++ "\n}\n", .expected = .source_loops },
+        .{ .text = "// " ++ Preparation.source_header ++ "\nmodule {\n}\n", .expected = .recipe_only },
+        .{ .text = "module attributes {linea.cpu_pipeline = \"future-unsupported\"} {\n}\n", .expected = null },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "module.mlir", .data = case.text });
+        if (case.expected) |expected| {
+            try testing.expectEqual(expected, try readPreparation(io, file));
+        } else try testing.expectError(error.InvalidPreparationMetadata, readPreparation(io, file));
+    }
+}
+
+test "source loop preparation streams long alias and comment lines before the module" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const path = try std.fs.path.join(gpa, &.{ root, "long-prefix.mlir" });
+    defer gpa.free(path);
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try text.writer.writeAll("!linea_static0 = !llvm.struct<packed(");
+    for (0..8192) |i| try text.writer.writeAll(if (i == 0) "i8" else ",i8");
+    try text.writer.writeAll(")>\n// ");
+    for (0..8192) |_| try text.writer.writeAll("comment ");
+    try text.writer.writeAll("\n");
+    const prefix_length = text.written().len;
+    for ([_]Preparation{ .recipe_only, .source_loops }) |expected| {
+        text.writer.end = prefix_length;
+        try expected.writeHeader(&text.writer);
+        try text.writer.writeAll("}\n");
+        try tmp.dir.writeFile(io, .{ .sub_path = "long-prefix.mlir", .data = text.written() });
+        try testing.expectEqual(expected, try readPreparation(io, path));
+    }
+}
+
+test "ordinary callsite policy follows artifact facts and speed optimization only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A user directory must not enter comma-separated pass-option grammar.
+    try tmp.dir.createDir(io, "ordinary, calls", .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, "ordinary, calls", gpa);
+    const output = try std.fs.path.join(gpa, &.{ root, "policy" });
+    const mid = try Intermediates.of(gpa, output);
+    const program = Preparation.source_header ++ "\n" ++
+        \\  func.func private @external_scalar(f32) -> f32
+        \\  func.func @entry(%x: f32) -> f32 {
+        \\    %first = func.call @external_scalar(%x) {linea.inline_optimized} : (f32) -> f32
+        \\    %second = func.call @external_scalar(%first) : (f32) -> f32
+        \\    return %second : f32
+        \\  }
+        \\}
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = program });
+    for ([_][]const u8{ "0", "1", "2", "3", "s", "z" }) |level| {
+        const native = try std.fmt.allocPrint(gpa, "{s}.{s}.ll", .{ output, level });
+        if (try optimizedLlvm(gpa, io, mid, native, level)) |failure| {
+            std.debug.print("ordinary call policy: {s}: {s}\n", .{ failure.tool.command(), failure.output });
+            return error.OrdinaryCallPolicyFailed;
+        }
+        const llvm = try std.Io.Dir.cwd().readFileAlloc(io, native, gpa, .unlimited);
+        // The external body cannot inline; inspect exact callsite policy.
+        const forced = std.mem.indexOf(u8, llvm, "alwaysinline") != null;
+        try testing.expectEqual(std.mem.eql(u8, level, "2") or std.mem.eql(u8, level, "3"), forced);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, llvm, "call float @external_scalar("));
+        if (forced) {
+            const call = "call float @external_scalar(";
+            const first = std.mem.indexOf(u8, llvm, call).?;
+            const first_end = first + std.mem.indexOfScalar(u8, llvm[first..], '\n').?;
+            const first_line = llvm[first..first_end];
+            const attribute_at = std.mem.lastIndexOfScalar(u8, first_line, '#') orelse return error.MissingCallsiteAttributes;
+            const group = std.mem.trim(u8, first_line[attribute_at..], " \r");
+            const definition = try std.fmt.allocPrint(gpa, "attributes {s} = {{", .{group});
+            const definition_at = std.mem.indexOf(u8, llvm, definition).?;
+            const definition_end = definition_at + std.mem.indexOfScalar(u8, llvm[definition_at..], '\n').?;
+            try testing.expect(std.mem.indexOf(u8, llvm[definition_at..definition_end], "alwaysinline") != null);
+            const second = first_end + std.mem.indexOf(u8, llvm[first_end..], call).?;
+            const second_end = second + std.mem.indexOfScalar(u8, llvm[second..], '\n').?;
+            try testing.expect(std.mem.indexOf(u8, llvm[second..second_end], group) == null);
+        }
+    }
+}
+
+test "ordinary call policy preserves relative PATH tool identity" {
+    if (std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(cwd);
+    const relative = try std.fs.path.relative(gpa, cwd, null, cwd, root);
+    defer gpa.free(relative);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "mlir-opt", .flags = .{ .permissions = .executable_file }, .data = "#!/bin/sh\nprintf 'expected-parent-tool' >&2\nexit 23\n" });
+    const path = try std.fmt.allocPrintSentinel(gpa, "PATH={s}", .{relative}, 0);
+    defer gpa.free(path);
+    const environment = [_:null]?[*:0]const u8{path};
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = .{ .block = .{ .slice = &environment } } });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const output = try std.fs.path.join(gpa, &.{ root, "artifact" });
+    defer gpa.free(output);
+    const mid = try Intermediates.of(gpa, output);
+    defer {
+        gpa.free(mid.ir);
+        gpa.free(mid.lowered);
+        gpa.free(mid.assembly);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = std.fs.path.basename(mid.ir), .data = "module {}\n" });
+    const failure = (try lowerWithOrdinaryCallPolicy(gpa, io, mid)).?;
+    defer gpa.free(failure.output);
+    try testing.expect(!failure.missing);
+    try testing.expectEqualStrings("expected-parent-tool", failure.output);
+}
+
+test "simd mask target packs full active loops before O0 and retains protected tails" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    const module = try @import("../mir/mask_test.zig").guardProgram(gpa, .f32, 129);
+    var table: @import("../support/source.zig").FileTable = .{};
+    _ = try table.add(gpa, .{ .path = "mask-packed.lin", .text = "mask packed proof" });
+    var sink = @import("../diagnostics/sink.zig").Sink.init(gpa);
+    var emitted: std.Io.Writer.Allocating = .init(gpa);
+    try testing.expect(try @import("../backend/mlir.zig").emit(gpa, &emitted.writer, &module, &table, &sink, .{ .locations = false }));
+    try testing.expect(std.mem.indexOf(u8, emitted.written(), "vector<") == null);
+    emitted.writer.end -= 2;
+    for ([_][]const u8{ "eq", "lt", "le", "select" }) |operation| {
+        try emitted.writer.print("  func.func @test_{s}(%dst: !llvm.ptr, %a: !llvm.ptr, %b: !llvm.ptr, %mask: !llvm.ptr) {{\n    func.call @\"lin.guard_{s}\"(%dst, %a, %b, %mask) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }}\n", .{ operation, operation });
+    }
+    try emitted.writer.writeAll("}\n");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const output = try std.fs.path.join(gpa, &.{ directory, "mask-packed" });
+    const mid = try Intermediates.of(gpa, output);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = emitted.written() });
+    const optimized = try std.fmt.allocPrint(gpa, "{s}.optimized.ll", .{output});
+    if (try optimizedLlvm(gpa, io, mid, optimized, "0")) |failure| {
+        std.debug.print("mask target LLVM: {s}: {s}\n", .{ failure.tool.command(), failure.output });
+        return error.MaskTargetVectorizationFailed;
+    }
+    const native = @import("native_text.zig");
+    const llvm = try std.Io.Dir.cwd().readFileAlloc(io, optimized, gpa, .unlimited);
+    const llvm_index = try native.parse(gpa, llvm, .llvm);
+    const eq = llvm_index.entities[llvm_index.find("lin.guard_eq") orelse return error.MissingPackedComparison];
+    const select = llvm_index.entities[llvm_index.find("lin.guard_select") orelse return error.MissingPackedSelection];
+    try testing.expect(eq.body and select.body);
+    try testing.expect(std.mem.indexOf(u8, llvm[eq.start..eq.end], "fcmp oeq <") != null);
+    try testing.expect(std.mem.indexOf(u8, llvm[select.start..select.end], "select <") != null);
+    const assembly = try std.fmt.allocPrint(gpa, "{s}.s", .{output});
+    if (try assemble(gpa, io, mid, assembly, "0")) |failure| {
+        std.debug.print("mask target ASM: {s}: {s}\n", .{ failure.tool.command(), failure.output });
+        return error.MaskTargetAssemblyFailed;
+    }
+    const asm_text = try std.Io.Dir.cwd().readFileAlloc(io, assembly, gpa, .unlimited);
+    const asm_index = try native.parse(gpa, asm_text, .assembly);
+    const eq_symbol = if (asm_index.darwin) "_lin.guard_eq" else "lin.guard_eq";
+    const selected_eq = asm_index.entities[asm_index.find(eq_symbol) orelse return error.MissingNativePackedComparison];
+    const body = asm_text[selected_eq.start..selected_eq.end];
+    const target = switch (try describeTarget(gpa, io, mid.assembly, Tool.cc.command())) {
+        .failure => return error.MissingMaskTargetDescription,
+        .target => |target| target,
+    };
+    if (std.mem.startsWith(u8, target.triple, "aarch64") or std.mem.startsWith(u8, target.triple, "arm64")) {
+        var has_packed = false;
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |line| {
+            var words = std.mem.tokenizeAny(u8, line, " \t,");
+            const opcode = words.next() orelse continue;
+            const destination = words.next() orelse continue;
+            if (std.mem.startsWith(u8, opcode, "fcmeq") and destination.len > 1 and
+                (destination[0] == 'v' or destination[0] == 'p') and std.ascii.isDigit(destination[1])) has_packed = true;
+        }
+        try testing.expect(has_packed);
+    } else if (std.mem.startsWith(u8, target.triple, "x86_64")) {
+        try testing.expect(std.mem.indexOf(u8, body, "cmpeqps") != null);
+    } else return error.UnsupportedMaskPackedQualificationTarget;
+    const select_symbol = if (asm_index.darwin) "_lin.guard_select" else "lin.guard_select";
+    const selected_select = asm_index.entities[asm_index.find(select_symbol) orelse return error.MissingNativePackedSelection];
+    const select_body = asm_text[selected_select.start..selected_select.end];
+    if (std.mem.startsWith(u8, target.triple, "aarch64") or std.mem.startsWith(u8, target.triple, "arm64")) {
+        var has_selection = false;
+        var lines = std.mem.splitScalar(u8, select_body, '\n');
+        while (lines.next()) |line| {
+            var words = std.mem.tokenizeAny(u8, line, " \t,");
+            const opcode = words.next() orelse continue;
+            const destination = words.next() orelse continue;
+            const selection = for ([_][]const u8{ "bsl", "bit", "bif", "sel" }) |name| {
+                if (std.mem.startsWith(u8, opcode, name) and (opcode.len == name.len or opcode[name.len] == '.')) break true;
+            } else false;
+            if (selection and destination.len > 1 and (destination[0] == 'v' or destination[0] == 'z') and std.ascii.isDigit(destination[1])) has_selection = true;
+        }
+        try testing.expect(has_selection);
+    } else {
+        try testing.expect(std.mem.indexOf(u8, select_body, "blendvps") != null or std.mem.indexOf(u8, select_body, "blendmps") != null or std.mem.indexOf(u8, select_body, "pblend") != null or std.mem.indexOf(u8, select_body, "andnps") != null or std.mem.indexOf(u8, select_body, "pandn") != null);
+    }
+    const c_path = try std.fmt.allocPrint(gpa, "{s}.c", .{output});
+    const c = try std.fmt.allocPrint(gpa, "#define LANES 129\n#define WORD_BITS 32\n{s}", .{@embedFile("testdata/simd_mask_guard.c")});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = c_path, .data = c });
+    for ([_][]const u8{ "0", "3" }) |opt| {
+        if (try build(gpa, io, .{ .mid = mid, .out_path = output, .runtime_path = @import("runtime_test_options").checked_runtime, .opt = opt, .native = &.{c_path} })) |failure| {
+            std.debug.print("mask packed O{s}: {s}: {s}\n", .{ opt, failure.tool.command(), failure.output });
+            return error.MaskPackedBuildFailed;
+        }
+        const result = try std.process.run(gpa, io, .{ .argv = &.{output} });
+        switch (result.term) {
+            .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+            else => return error.MaskPackedNativeFailed,
+        }
+        try testing.expectEqual(@as(usize, 0), result.stdout.len);
+        try testing.expectEqual(@as(usize, 0), result.stderr.len);
+    }
+}
+
+test "slow: simd standalone arithmetic preserves guard tails snapshots and publication" {
+    try slow_tests.skipUnlessRun();
+    const io = testing.io;
+    for ([_]@import("../sema/types.zig").TypeId{ .i8, .u8, .i16, .u16, .i32, .u32, .i64, .u64, .f32, .f64 }) |element| {
+        for ([_]u32{ 1, 129 }) |lanes| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const mir = @import("../mir/mir.zig");
+            const operations: []const mir.Inst.Simd.Operation = if (element.isFloat()) &.{ .add, .sub, .mul, .div } else &.{ .add, .sub, .mul, .div, .rem };
+            var module: mir.Module = undefined;
+            const functions = try a.alloc(mir.Mir, operations.len);
+            const names = try a.alloc([]const u8, operations.len);
+            for (operations, 0..) |op, index| {
+                const fixture = try @import("../mir/mask_test.zig").make(a, .select, element, lanes);
+                if (index == 0) module = fixture.module;
+                const f = &fixture.module.functions[0];
+                const start = f.insts.items(.data)[fixture.operation.index()].simd_mask;
+                const operation: mir.Inst.Simd = .{ .operation = op, .destination = fixture.destination, .lhs = fixture.left, .rhs = fixture.right, .element = element, .lanes = lanes };
+                @memcpy(@constCast(f.extra[start.index()..][0..mir.Inst.Simd.extra_len]), &operation.encode());
+                f.insts.items(.tag)[fixture.operation.index()] = .simd_arithmetic;
+                f.insts.items(.data)[fixture.operation.index()] = .{ .simd = start };
+                functions[index] = f.*;
+                names[index] = try std.fmt.allocPrint(a, "guard_{s}", .{@tagName(op)});
+            }
+            module.functions = functions;
+            module.names = names;
+            const external = try a.alloc(bool, operations.len);
+            @memset(external, false);
+            module.external = external;
+            var table: @import("../support/source.zig").FileTable = .{};
+            _ = try table.add(a, .{ .path = "integer-guard.lin", .text = "integer guard proof" });
+            var sink = @import("../diagnostics/sink.zig").Sink.init(a);
+            var emitted: std.Io.Writer.Allocating = .init(a);
+            try testing.expect(try @import("../backend/mlir.zig").emit(a, &emitted.writer, &module, &table, &sink, .{ .locations = false }));
+            try testing.expect(std.mem.endsWith(u8, emitted.written(), "}\n"));
+            emitted.writer.end -= 2;
+            for (operations) |op| {
+                try emitted.writer.print("  func.func @test_{0s}(%dst: !llvm.ptr, %a: !llvm.ptr, %b: !llvm.ptr, %unused: !llvm.ptr) {{\n    func.call @\"lin.guard_{0s}\"(%dst, %a, %b, %unused) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }}\n", .{@tagName(op)});
+            }
+            try emitted.writer.writeAll("}\n");
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+            const output = try std.fs.path.join(a, &.{ directory, "integer-guard" });
+            const native = try std.fs.path.join(a, &.{ directory, "guard.c" });
+            const mid = try Intermediates.of(a, output);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = emitted.written() });
+            const bits = element.floatBits() orelse element.integerInfo().?.bits;
+            const signed = if (element.integerInfo()) |info| info.signed else false;
+            const c = try std.fmt.allocPrint(a, "#define LANES {d}\n#define WORD_BITS {d}\n#define SIGNED_WORD {d}\n#define FLOAT_WORD {d}\n{s}", .{ lanes, bits, @intFromBool(signed), @intFromBool(element.isFloat()), @embedFile("testdata/simd_arithmetic_guard.c") });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = native, .data = c });
+            if (element == .i32 and lanes == 129) {
+                const optimized = try std.fmt.allocPrint(a, "{s}.optimized.ll", .{output});
+                if (try optimizedLlvm(a, io, mid, optimized, "0")) |_| return error.IntegerPackedLlvmFailed;
+                const native_text = @import("native_text.zig");
+                const llvm = try std.Io.Dir.cwd().readFileAlloc(io, optimized, a, .unlimited);
+                const llvm_index = try native_text.parse(a, llvm, .llvm);
+                const assembly = try std.fmt.allocPrint(a, "{s}.s", .{output});
+                if (try assemble(a, io, mid, assembly, "0")) |_| return error.IntegerPackedAssemblyFailed;
+                const asm_text = try std.Io.Dir.cwd().readFileAlloc(io, assembly, a, .unlimited);
+                const asm_index = try native_text.parse(a, asm_text, .assembly);
+                const target = switch (try describeTarget(a, io, mid.assembly, Tool.cc.command())) {
+                    .failure => return error.MissingIntegerTargetDescription,
+                    .target => |target| target,
+                };
+                for ([_][]const u8{ "add", "sub", "mul" }) |op| {
+                    const symbol = try std.fmt.allocPrint(a, "lin.guard_{s}", .{op});
+                    const function = llvm_index.entities[llvm_index.find(symbol) orelse return error.MissingPackedIntegerFunction];
+                    try testing.expect(function.body);
+                    const needle = try std.fmt.allocPrint(a, " = {s} <", .{op});
+                    var has_narrow_packed = false;
+                    var llvm_lines = std.mem.splitScalar(u8, llvm[function.start..function.end], '\n');
+                    while (llvm_lines.next()) |line| {
+                        const at = std.mem.indexOf(u8, line, needle) orelse continue;
+                        const shape = line[at + needle.len ..];
+                        const count_end = std.mem.indexOfScalar(u8, shape, ' ') orelse continue;
+                        const width = try std.fmt.parseInt(u32, shape[0..count_end], 10);
+                        if (width > 1 and std.mem.startsWith(u8, shape[count_end..], " x i32>")) has_narrow_packed = true;
+                    }
+                    try testing.expect(has_narrow_packed);
+                    const asm_symbol = if (asm_index.darwin) try std.fmt.allocPrint(a, "_{s}", .{symbol}) else symbol;
+                    const actual = asm_index.entities[asm_index.find(asm_symbol) orelse return error.MissingNativePackedIntegerFunction];
+                    const body = asm_text[actual.start..actual.end];
+                    if (std.mem.startsWith(u8, target.triple, "aarch64") or std.mem.startsWith(u8, target.triple, "arm64")) {
+                        var has_packed = false;
+                        var lines = std.mem.splitScalar(u8, body, '\n');
+                        while (lines.next()) |line| {
+                            var words = std.mem.tokenizeAny(u8, line, " \t,");
+                            const opcode = words.next() orelse continue;
+                            const destination = words.next() orelse continue;
+                            if (std.mem.startsWith(u8, opcode, op) and destination.len > 1 and
+                                (destination[0] == 'v' or destination[0] == 'z') and std.ascii.isDigit(destination[1]) and
+                                ((std.mem.indexOfScalar(u8, opcode, '.') != null and std.mem.endsWith(u8, opcode, "s")) or
+                                    std.mem.endsWith(u8, destination, "s"))) has_packed = true;
+                        }
+                        try testing.expect(has_packed);
+                    } else if (std.mem.startsWith(u8, target.triple, "x86_64")) {
+                        const opcode = if (std.mem.eql(u8, op, "add")) "paddd" else if (std.mem.eql(u8, op, "sub")) "psubd" else "pmul";
+                        try testing.expect(std.mem.indexOf(u8, body, opcode) != null);
+                    } else return error.UnsupportedIntegerPackedQualificationTarget;
+                }
+            }
+            for ([_][]const u8{ "0", "3" }) |opt| {
+                if (try build(a, io, .{ .mid = mid, .out_path = output, .runtime_path = @import("runtime_test_options").checked_runtime, .opt = opt, .native = &.{native} })) |failure| {
+                    std.debug.print("integer guard {s}x{d} O{s}: {s}: {s}\n", .{ @tagName(element), lanes, opt, failure.tool.command(), failure.output });
+                    return error.IntegerGuardBuildFailed;
+                }
+                const result = try std.process.run(a, io, .{ .argv = &.{output} });
+                switch (result.term) {
+                    .exited => |code| {
+                        if (code != 0) std.debug.print("integer guard {s}x{d} O{s}: status{d}: {s}\n", .{ @tagName(element), lanes, opt, code, result.stderr });
+                        try testing.expectEqual(@as(u8, 0), code);
+                    },
+                    else => return error.IntegerGuardExecutionFailed,
                 }
                 try testing.expectEqual(@as(usize, 0), result.stdout.len);
                 try testing.expectEqual(@as(usize, 0), result.stderr.len);

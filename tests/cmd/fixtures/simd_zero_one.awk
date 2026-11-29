@@ -25,16 +25,6 @@ current=="lin.;main" && /func.call @"/ {
     target=symbol($0); f=family(target); w=width(target)
     if(f) targets[f,w,++calls[f,w]]=target
 }
-kind && n==1 {
-    if($0 ~ /vector</ && $0 !~ /vector<1x(f32|i1|i8)>/) fail("one-lane body exceeds its extent")
-    if($0 ~ /llvm.load/ && $0 ~ /-> vector<1xf32>/) { floats[current]++; if($0 !~ /alignment = 4 : i64/) fail("overstated float alignment") }
-    if($0 ~ /llvm.load/ && $0 ~ /-> vector<1xi8>/) { bools[current]++; if($0 !~ /alignment = 1 : i64/) fail("overstated Bool alignment") }
-    if($0 ~ /arith.addf.*: vector<1xf32>/) add[current]++
-    if($0 ~ /arith.cmpf oeq.*: vector<1xf32>/) equal[current]++
-    if($0 ~ /arith.extui.*vector<1xi1> to vector<1xi8>/) byte[current]++
-    if($0 ~ /arith.select.*vector<1xf32>/) select[current]++
-    if($0 ~ /arith.cmpi ne.*: vector<1xi8>/) decoded[current]++
-}
 /vector<0x|tensor</ { fail("invalid zero/one vector representation") }
 /^  }$/ { current=""; kind="" }
 {
@@ -53,6 +43,13 @@ kind && n==1 {
     }
 }
 END {
+ for(f in definitions) if(width(f)==1) {
+  add[f]=wf_count(f,"addf","f32",1);equal[f]=wf_count(f,"cmpf:oeq","f32",1);select[f]=wf_count(f,"select","f32",1)
+  byte[f]=wf_count(f,"extui","i1 to i8",1);decoded[f]=wf_count(f,"cmpi:ne","i8",1)
+  floats[f]=wf_count(f,"load","f32",1);bools[f]=wf_count(f,"load","i8",1)
+  wf_require(f,"addf","f32",1,1);wf_require(f,"cmpf","f32",1,1);wf_require(f,"select","f32",1,1)
+ }
+
     for(i=1;i<=3;i++) { f=i==1 ? "twice" : i==2 ? "equal" : "select"; if(calls[f,0]!=2) fail("missing paired zero " f " source calls"); for(j=1;j<=2;j++) if(definitions[targets[f,0,j]]!=1) fail("missing selected zero body") }
     a=targets["twice",1,3]; e=targets["equal",1,3]; s=targets["select",1,4]
     if(calls["twice",1]!=3 || calls["equal",1]!=3 || calls["select",1]!=4) fail("missing one-lane source calls")

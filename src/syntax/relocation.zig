@@ -20,6 +20,7 @@ pub const Mark = struct {
     type_params: u32 = 0,
     bounds: u32 = 0,
     where_predicates: u32 = 0,
+    preconditions: u32 = 0,
     contracts: u32 = 0,
     contract_steps: u32 = 0,
     derive_traits: u32 = 0,
@@ -47,7 +48,7 @@ pub const Mark = struct {
         return result;
     }
 };
-pub const Domain = enum { parts, tokens, exprs, stmts, blocks, block_stmts, decls, decl_attribute_groups, params, captures, type_params, bounds, where_predicates, contracts, contract_steps, derive_traits, attribute_items, attribute_groups, template_requirements, type_refs, callable_types, lambda_headers, variants, fields, extra, call_names, interpolation_formats, struct_literal_heads, bracket_types, files };
+pub const Domain = enum { parts, tokens, exprs, stmts, blocks, block_stmts, decls, decl_attribute_groups, params, captures, type_params, bounds, where_predicates, preconditions, contracts, contract_steps, derive_traits, attribute_items, attribute_groups, template_requirements, type_refs, callable_types, lambda_headers, variants, fields, extra, call_names, interpolation_formats, struct_literal_heads, bracket_types, files };
 
 /// Source IDs remain fixed; generated IDs move after the destination source.
 /// String IDs remain fixed because the destination interner contains the full
@@ -141,6 +142,11 @@ pub const Relocation = struct {
             const mapped = self.range(.where_predicates, input.start, input.end);
             return .{ .start = mapped.start, .end = mapped.end };
         }
+        if (T == node.PreconditionRange) {
+            if (input.end == 0) return input;
+            const mapped = self.range(.preconditions, input.start, input.end);
+            return .{ .start = mapped.start, .end = mapped.end };
+        }
         if (T == node.ContractRange) {
             if (input.end == 0) return input;
             const mapped = self.range(.contracts, input.start, input.end);
@@ -224,7 +230,10 @@ pub const Relocation = struct {
                     if (input.tag == .trait_ or input.tag == .associated_type) result.bounds = self.positioned(.bounds, input.bounds);
                     if (input.where_at != .none) {
                         result.where_predicates = self.positioned(.where_predicates, input.where_predicates);
-                        if (input.tag == .function or input.tag == .projection) result.contracts = self.positioned(.contracts, input.contracts);
+                        if (input.tag == .function or input.tag == .projection) {
+                            result.contracts = self.positioned(.contracts, input.contracts);
+                            result.preconditions = self.positioned(.preconditions, input.preconditions);
+                        }
                         if (input.tag == .template_impl) result.template_requirements = self.positioned(.template_requirements, input.template_requirements);
                     }
                     if (input.tag == .enum_) result.variants = self.positioned(.variants, input.variants);

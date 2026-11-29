@@ -219,7 +219,7 @@ until it is green.
   --error-format=json` writes them under `fixes`, and the language server
   offers each as a quick fix. A help whose edit is fully determined but cannot
   be written says why in its text instead of carrying a fix: a `where` beside
-  type predicates or around a comment, the owner in place where another exit
+  type predicates or entry requirements, or around a comment, the owner in place where another exit
   returns something else, a result `main` cannot answer (only `UInt8` or a
   `Result[UInt8, E]` whose `E` implements `Display`), a closure
   whose result its callable type fixes, a type whose qualifier the module

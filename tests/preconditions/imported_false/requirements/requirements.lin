@@ -1,0 +1,4 @@
+pub trait Allowed {
+    fn bounded(active: UInt64) -> UInt64
+    where requires(active < 3)
+}

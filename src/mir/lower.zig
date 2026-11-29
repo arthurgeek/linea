@@ -1,5 +1,6 @@
 const array_initialization = @import("array_initialization.zig");
 const std = @import("std");
+const slow_tests = @import("../support/slow_tests.zig");
 const tracy = @import("../support/tracy.zig");
 const testing = std.testing;
 
@@ -21,6 +22,7 @@ const InstanceId = instantiate_mod.InstanceId;
 const DeclId = syntax_node.DeclId;
 const StmtId = syntax_node.StmtId;
 const resolve_mod = @import("../sema/resolve.zig");
+const preconditions = @import("../sema/preconditions.zig");
 const resolveTree = resolve_mod.resolveTree;
 const Resolution = resolve_mod.Resolution;
 const BindingId = resolve_mod.BindingId;
@@ -90,8 +92,23 @@ pub fn lowerProgram(
     sink: *Sink,
     purpose: Purpose,
 ) !?Module {
+    return lowerProgramCases(gpa, program, resolution, typing, disposals, sink, purpose, resolution.tests);
+}
+
+/// Compile selected case roots after ordinary whole-source checking.
+/// Case rows are borrowed while discovery records their typed identities.
+pub fn lowerProgramCases(
+    gpa: std.mem.Allocator,
+    program: *const ExpandedProgram,
+    resolution: *const Resolution,
+    typing: *const Typing,
+    disposals: *const DisposalPlan,
+    sink: *Sink,
+    purpose: Purpose,
+    cases: []const Resolution.Test,
+) !?Module {
     if (sink.hasErrors()) return null;
-    var instances = try instantiate(gpa, program, resolution, typing, disposals, sink, purpose);
+    var instances = try instantiate_mod.instantiateCases(gpa, program, resolution, typing, disposals, sink, purpose, cases);
     defer instances.deinit();
     try program.collapseGeneratedDiagnostics(sink);
     if (sink.hasErrors()) return null;
@@ -204,6 +221,7 @@ pub fn lower(
         &touched,
         &mono,
         library,
+        &discovery.case_roots,
     );
     errdefer if (dispatcher) |*d| d.deinit(gpa);
 
@@ -434,9 +452,15 @@ pub fn lower(
         gpa.free(statics);
     }
     const functions = try lowered.toOwnedSlice(gpa);
+    // The backend retains source text only. Expanded virtual files collapse
+    // through declaration origins before crossing the MIR boundary.
+    var source_file_count: u32 = 0;
+    for (program.source.ast.parts) |part|
+        source_file_count = @max(source_file_count, @as(u32, @intCast(part.file.index() + 1)));
 
     return .{
         .functions = functions,
+        .source_file_count = source_file_count,
         .gpu_function = functionIfReached(instances, library.raw.gpu_function),
         .gpu_reduce_function = functionIfReached(instances, library.raw.gpu_reduce_function),
         .gpu_matmul_function = functionIfReached(instances, library.raw.gpu_matmul_function),
@@ -692,7 +716,7 @@ fn lowerBuiltInBody(
         .answers = b.return_type,
     };
     defer l.selected_callables.deinit(gpa);
-    defer l.loops.deinit(gpa);
+    defer l.deinitLoops();
     defer l.unreached.deinit(gpa);
 
     var args: std.ArrayList(InstId) = .empty;
@@ -737,6 +761,7 @@ fn lowerErasedBody(
     local_of_binding: []LocalId,
     touched: *std.ArrayList(u32),
     instance: mir_mod.Origin,
+    instance_id: InstanceId,
     mono: *Mono,
     library: LibraryDecls,
 ) !Mir {
@@ -786,11 +811,12 @@ fn lowerErasedBody(
         .mono = mono,
         .calls = calls,
         .instance = .{ .decl = DeclId.none },
+        .instance_id = instance_id,
         .library = library,
         .answers = b.return_type,
     };
     defer l.selected_callables.deinit(gpa);
-    defer l.loops.deinit(gpa);
+    defer l.deinitLoops();
     defer l.unreached.deinit(gpa);
 
     // The stored callable's address: checked against the length it was given,
@@ -823,7 +849,10 @@ fn lowerErasedBody(
         const result = switch (mono.pool.get(callable)) {
             .closure => |closure| blk: {
                 if (closure.environment != .unit) try args.append(gpa, try l.fieldAddr(stored, closure.environment, 0, .none, span));
-                const callee = mono.idForClosure(closure);
+                const callee = if (mono.instances.erasedClosureTarget(instance_id)) |selected|
+                    FunctionId.at(selected.index())
+                else
+                    mono.idForClosure(closure);
                 break :blk try l.directCall(result_ty, span, callee, args.items);
             },
             .callable => blk: {
@@ -923,6 +952,7 @@ fn buildDispatcher(
     touched: *std.ArrayList(u32),
     mono: *Mono,
     library: LibraryDecls,
+    cases: *const std.AutoHashMapUnmanaged(DeclId, void),
 ) !Mir {
     const ast = &program.ast;
     const reporters = instantiate_mod.CaseReporters.init(program);
@@ -953,7 +983,7 @@ fn buildDispatcher(
         .answers = .u8,
     };
     defer l.selected_callables.deinit(gpa);
-    defer l.loops.deinit(gpa);
+    defer l.deinitLoops();
     defer l.unreached.deinit(gpa);
 
     // Every span here names the library declaration the generated call reaches.
@@ -978,6 +1008,7 @@ fn buildDispatcher(
     };
 
     for (resolution.tests) |t| {
+        if (!cases.contains(t.decl)) continue;
         // What this test answers, and what its failure carries, settled before
         // anything is emitted for it. A test whose answer is not a `Result` was
         // refused by [S-Test] and the program never reached lowering, so this
@@ -1060,7 +1091,7 @@ fn lowerFunction(
 ) !Mir {
     if (instance.body == .closure_release) return lowerClosureRelease(gpa, ast, typing, mono, instance.body.closure_release);
     if (instance.body == .erased_entry or instance.body == .erased_settle)
-        return lowerErasedBody(gpa, ast, resolution, typing, disposals, calls, local_of_binding, touched, instance, mono, library);
+        return lowerErasedBody(gpa, ast, resolution, typing, disposals, calls, local_of_binding, touched, instance, instance_id, mono, library);
     if (instance.body == .built_in)
         return lowerBuiltInBody(gpa, ast, resolution, typing, disposals, calls, local_of_binding, touched, instance, instance_id, mono, library);
     const d = instance.decl;
@@ -1236,7 +1267,7 @@ fn lowerFunction(
         }
     }
     defer l.selected_callables.deinit(gpa);
-    defer l.loops.deinit(gpa);
+    defer l.deinitLoops();
     defer l.unreached.deinit(gpa);
     defer l.splices.deinit(gpa);
     defer l.lent.deinit(gpa);
@@ -1273,6 +1304,8 @@ fn lowerFunction(
         const m = if (lending) try l.matchedPlaceOf(param.argument, of, pattern_span) else l.matchedValueOf(of, try l.expr(param.argument));
         try l.bindPattern(param.pattern, m, lending, pattern_span);
     }
+
+    if (instance.body == .declaration) try l.entryPreconditions(instance.body.declaration, source.bindings, program);
 
     const body = source.body;
     const span = if (instance.body == .constructor) ast.exprSpan(instance.body.constructor.expr) else if (body == ExprId.none) ast.tokenSpan(ast.declName(d)) else ast.exprSpan(body);
@@ -1320,7 +1353,18 @@ fn lowerFunction(
         entry_block,
         if (origin != null) program.primaryFileOfDecl(d) else source.file,
     );
-    if (origin != null) @memset(finished.insts.items(.span), program.primarySpanOfDecl(d));
+    if (origin != null) {
+        // Explicit authored instructions (for example an inherited entry
+        // requirement) retain their own span even inside a generated body.
+        var source_index: usize = 0;
+        for (finished.insts.items(.span), 0..) |*instruction_span, index| {
+            if (source_index < finished.instruction_sources.len and
+                finished.instruction_sources[source_index].instruction.index() == index)
+            {
+                source_index += 1;
+            } else instruction_span.* = program.primarySpanOfDecl(d);
+        }
+    }
     return finished;
 }
 
@@ -1440,6 +1484,10 @@ const Lowerer = struct {
     /// the expression being lowered, plus one per `let read` binder and capture
     /// of the function, and nothing per program.
     lent: std.AutoHashMapUnmanaged(BindingId, InstId) = .empty,
+    /// Exact numeric element places lent by active requested array walks.
+    /// An actual write marks its owning loop, including from a nested body.
+    /// Scratch is sized by active qualified lends, never program bindings.
+    requested_lends: std.AutoHashMapUnmanaged(InstId, usize) = .empty,
     /// Immutable local selections keep the predicate value produced when the
     /// binding was initialized. Calls branch on that value after evaluating
     /// their arguments once. Storage follows eligible locals in this function.
@@ -1509,8 +1557,12 @@ const Lowerer = struct {
         return self.instance.through(&self.mono.pool, t);
     }
 
+    fn hasRepresentationFacts(self: *const Lowerer) bool {
+        return self.instance_id != .none and self.mono.instances.representation_graph != null;
+    }
+
     fn representationMode(self: *const Lowerer, id: ExprId) bool {
-        if (self.instance_id == .none or self.mono.instances.representation_graph == null) return false;
+        if (!self.hasRepresentationFacts()) return false;
         return self.mono.instances.modeAt(self.instance_id, id, self.placement);
     }
 
@@ -2238,6 +2290,12 @@ const Lowerer = struct {
     /// which is a `while`'s header and a `loop`'s body; `break` leaves for the
     /// exit, storing to the slot first where the loop yields a value.
     const LoopFrame = struct {
+        header: BlockId,
+        requested: bool = false,
+        continues: std.ArrayList(BlockId) = .empty,
+        // Ordinary calls need only one direct-header continue as a witness.
+        representative_latch: ?BlockId = null,
+        calls: std.ArrayList(InstId) = .empty,
         continue_to: BlockId,
         exit: BlockId,
         slot: ?LocalId,
@@ -2251,6 +2309,84 @@ const Lowerer = struct {
         /// would be a second answer to what the checker already settled.
         wraps: TypeId = TypeId.poison,
     };
+
+    fn deinitLoops(self: *Lowerer) void {
+        for (self.loops.items) |*frame| {
+            frame.continues.deinit(self.gpa);
+            frame.calls.deinit(self.gpa);
+        }
+        self.loops.deinit(self.gpa);
+        self.requested_lends.deinit(self.gpa);
+    }
+
+    /// Read the sealed request for an indexed numeric array operand. Copy
+    /// and grouping preserve the same value's request; no callee or spelling
+    /// is interpreted here.
+    fn requestedNumericElement(self: *Lowerer, expression: ExprId) !?TypeId {
+        var place = self.ast.withoutGroups(expression);
+        while (self.ast.exprTag(place) == .copy_)
+            place = self.ast.withoutGroups(self.ast.unaryOperand(place));
+        if (self.ast.exprTag(place) != .index) return null;
+        const receiver = self.ast.withoutGroups(self.ast.binary(place).lhs);
+        if (!self.representationMode(receiver)) return null;
+        const info = self.types().numericArrayInfo(try self.typeAt(receiver)) orelse return null;
+        return info.element;
+    }
+
+    fn requestLoopForWrite(self: *Lowerer, place: ExprId, operand: ExprId) !void {
+        if (self.loops.items.len == 0 or !self.hasRepresentationFacts()) return;
+        if (try self.requestedNumericElement(place) != null) {
+            self.loops.items[self.loops.items.len - 1].requested = true;
+            return;
+        }
+        // A View keeps ordinary storage and checked accesses. A requested
+        // source element can nevertheless request target-selected arithmetic
+        // for this write loop, without inventing a distinct View type.
+        const target = self.ast.withoutGroups(place);
+        if (self.ast.exprTag(target) != .index) return;
+        const element = try self.requestedNumericElement(operand) orelse return;
+        const receiver = self.ast.binary(target).lhs;
+        const typing = self.types();
+        const held = typing.observedReceiver(try self.typeAt(receiver)).receiver;
+        if (self.typing.raw_accesses.view == .none or typing.declOfType(held) != self.typing.raw_accesses.view) return;
+        const stored = typing.argsOf(typing.instanceOf(held).?)[0];
+        if (stored != element) return;
+        self.loops.items[self.loops.items.len - 1].requested = true;
+    }
+
+    fn retainLoopRequest(self: *Lowerer, frame: *const LoopFrame) !void {
+        var representative = frame.representative_latch;
+        const term = self.b.terminators.items[self.block.index()];
+        const final_backedge = !self.unreached.contains(self.block) and term != .none and self.b.insts.items(.tag)[term.index()] == .jump and
+            self.b.insts.items(.data)[term.index()].target == frame.header;
+        if (final_backedge) representative = self.block;
+        if (frame.requested) {
+            for (frame.continues.items) |latch|
+                try self.b.loop_requests.append(self.gpa, .{ .header = frame.header, .latch = latch });
+            if (final_backedge)
+                try self.b.loop_requests.append(self.gpa, .{ .header = frame.header, .latch = self.block });
+        }
+        if (representative) |latch| for (frame.calls.items) |call|
+            try self.b.loop_calls.append(self.gpa, .{ .header = frame.header, .latch = latch, .call = call });
+    }
+
+    fn retainLoopCall(self: *Lowerer, normal: types_mod.NormalizedCall, call: InstId, result: TypeId, logical_argument: InstId) !void {
+        if (self.loops.items.len == 0) return;
+        if (result.integerInfo() == null and !result.isFloat()) return;
+        if (normal.args.len != 1 or normal.args[0] == .none) return;
+        const params = self.typing.callableParams(self.typing.get(normal.signature).callable);
+        if (params.len != 1 or (params[0].convention != .read and params[0].convention != .sink) or params[0].stable_address) return;
+        if (self.typing.get(params[0].ty) == .borrow) return;
+        // Invocation builders retain normalized source arguments in parameter
+        // order, before appending any hidden closure environment. Check that
+        // lowered logical argument too: a scalar pointee is not a value.
+        if (logical_argument == .none or self.b.insts.items(.result_role)[logical_argument.index()] != .value) return;
+        const lowered = self.b.insts.items(.ty)[logical_argument.index()];
+        if (lowered.integerInfo() == null and !lowered.isFloat()) return;
+        const argument = try self.typeAt(normal.args[0]);
+        if (argument.integerInfo() == null and !argument.isFloat()) return;
+        try self.loops.items[self.loops.items.len - 1].calls.append(self.gpa, call);
+    }
 
     /// `loop { … }` becomes a body that jumps back to itself and an exit that
     /// only a `break` reaches.
@@ -2272,10 +2408,12 @@ const Lowerer = struct {
             .data = .{ .target = body },
         });
 
-        try self.loops.append(self.gpa, .{ .continue_to = body, .exit = exit, .slot = slot });
+        try self.loops.append(self.gpa, .{ .header = body, .continue_to = body, .exit = exit, .slot = slot });
         self.block = body;
         _ = try self.expr(self.ast.unaryOperand(id));
-        _ = self.loops.pop();
+        var frame = self.loops.pop().?;
+        defer frame.continues.deinit(self.gpa);
+        defer frame.calls.deinit(self.gpa);
 
         // A body that ran to its end starts again. A `break` already left, and
         // setting a terminator on a block that has one is refused, so this is
@@ -2288,6 +2426,8 @@ const Lowerer = struct {
                 .data = .{ .target = body },
             });
         }
+
+        try self.retainLoopRequest(&frame);
 
         self.block = exit;
         if (slot) |s| return self.loadLocal(s, ty, span);
@@ -2375,6 +2515,7 @@ const Lowerer = struct {
     /// to check anyway.
     fn writeThrough(self: *Lowerer, at: InstId, ty: TypeId, value: InstId, span: Span) !void {
         if (!self.carriesBytes(ty)) return;
+        if (self.requested_lends.get(at)) |owner| self.loops.items[owner].requested = true;
         const tag: Inst.Tag = if (self.isAggregate(ty)) .move_value else .store_indirect;
         _ = try self.emit(tag, ty, span, .{ .binary = .{ .lhs = at, .rhs = value } });
     }
@@ -3781,6 +3922,11 @@ const Lowerer = struct {
             .span = span,
             .data = .{ .target = if (kind == .break_) frame.exit else frame.continue_to },
         });
+        if (kind == .continue_ and frame.continue_to == frame.header and !self.unreached.contains(self.block)) {
+            const active = &self.loops.items[self.loops.items.len - 1];
+            if (active.representative_latch == null) active.representative_latch = self.block;
+            if (self.hasRepresentationFacts()) try active.continues.append(self.gpa, self.block);
+        }
 
         // Whatever follows in the source is unreachable, and lowering is total:
         // it goes into a block nothing jumps to rather than being dropped.
@@ -3836,6 +3982,13 @@ const Lowerer = struct {
     /// Calls what `implementedMember` found. The members reached this way --
     /// a `for`'s `iterate` and `next`, and the `from` a converting `?`
     /// calls -- declare no type parameters of their own.
+    fn callProtocolImplemented(self: *Lowerer, head: ExprId, role: instantiate_mod.ProtocolRole, found: Implemented, answers: TypeId, span: Span, args: []const InstId) std.mem.Allocator.Error!InstId {
+        if (self.instance_id != .none) if (self.mono.instances.protocolAt(self.instance_id, head, self.placement, role)) |target| {
+            return self.directCall(answers, span, FunctionId.at(target.index()), args);
+        };
+        return self.callImplemented(found, answers, span, args);
+    }
+
     fn callImplemented(
         self: *Lowerer,
         found: Implemented,
@@ -4017,13 +4170,22 @@ const Lowerer = struct {
         defer self.unlendWalked(f.args[0]);
 
         try self.loops.append(self.gpa, .{
+            .header = header,
             .continue_to = step,
             .exit = exit,
             .slot = slot,
             .wraps = if (yields) ty else TypeId.poison,
         });
+        const requested_lend = counted != null and self.types().numericArrayInfo(walked) != null and self.representationMode(f.callee);
+        if (requested_lend) try self.requested_lends.put(self.gpa, place, self.loops.items.len - 1);
+        defer if (requested_lend) {
+            const removed = self.requested_lends.remove(place);
+            std.debug.assert(removed);
+        };
         _ = try self.expr(f.args[1]);
-        _ = self.loops.pop();
+        var frame = self.loops.pop().?;
+        defer frame.continues.deinit(self.gpa);
+        defer frame.calls.deinit(self.gpa);
 
         // A body that ran to its end asks for the next position. A `break`
         // already left, and setting a terminator on a block that has one is
@@ -4053,6 +4215,8 @@ const Lowerer = struct {
             .span = span,
             .data = .{ .target = header },
         });
+
+        try self.retainLoopRequest(&frame);
 
         self.block = exit;
         if (slot) |s| return self.loadLocal(s, ty, span);
@@ -4342,13 +4506,16 @@ const Lowerer = struct {
         try self.takeWalked(f.args[0], item, try self.readThrough(place, item, span), span);
 
         try self.loops.append(self.gpa, .{
+            .header = header,
             .continue_to = step,
             .exit = exit,
             .slot = slot,
             .wraps = if (yields) ty else TypeId.poison,
         });
         _ = try self.expr(f.args[1]);
-        _ = self.loops.pop();
+        var frame = self.loops.pop().?;
+        defer frame.continues.deinit(self.gpa);
+        defer frame.calls.deinit(self.gpa);
 
         // A body that ran to its end asks for the next position. A `break`
         // already left, and setting a terminator on a block that has one is
@@ -4376,6 +4543,8 @@ const Lowerer = struct {
             .span = span,
             .data = .{ .target = header },
         });
+
+        try self.retainLoopRequest(&frame);
 
         self.block = exit;
         if (slot) |s| return self.loadLocal(s, ty, span);
@@ -4420,7 +4589,7 @@ const Lowerer = struct {
                 return self.poison(span)), begins.impl_args) orelse return self.poison(span);
 
             const from = try self.expr(f.callee);
-            const walking = try self.callImplemented(begins, iter_ty, span, &.{from});
+            const walking = try self.callProtocolImplemented(f.callee, .iterate, begins, iter_ty, span, &.{from});
 
             holds = try self.b.addLocal(iter_ty, .value);
             try self.storeLocal(holds.?, iter_ty, span, walking);
@@ -4445,7 +4614,7 @@ const Lowerer = struct {
 
         self.block = header;
         const at = if (holds) |h| try self.emit(.addr_of, iter_ty, span, .{ .local = h }) else lent_at;
-        const asked = try self.callImplemented(steps, answer, span, &.{at});
+        const asked = try self.callProtocolImplemented(f.callee, .next, steps, answer, span, &.{at});
 
         const view = self.types();
         const ok = view.successVariantOf(answer) orelse return self.poison(span);
@@ -4476,13 +4645,16 @@ const Lowerer = struct {
         try self.takeWalked(f.args[0], item, try self.carriedAt(answer, asked, ok, 0, item, span), span);
 
         try self.loops.append(self.gpa, .{
+            .header = header,
             .continue_to = header,
             .exit = exit,
             .slot = slot,
             .wraps = if (yields) ty else TypeId.poison,
         });
         _ = try self.expr(f.args[1]);
-        _ = self.loops.pop();
+        var frame = self.loops.pop().?;
+        defer frame.continues.deinit(self.gpa);
+        defer frame.calls.deinit(self.gpa);
 
         // A body that ran to its end asks for the next element. A `break`
         // already left, and setting a terminator on a block that has one is
@@ -4495,6 +4667,8 @@ const Lowerer = struct {
                 .data = .{ .target = header },
             });
         }
+
+        try self.retainLoopRequest(&frame);
 
         self.block = exit;
         if (slot) |s| return self.loadLocal(s, ty, span);
@@ -4541,10 +4715,12 @@ const Lowerer = struct {
         // A `while` is a loop a `break` can leave, so it pushes a frame like
         // any other. It never yields a value, so there is no slot to carry
         // one, and `continue` returns to the header to test again.
-        try self.loops.append(self.gpa, .{ .continue_to = header, .exit = exit, .slot = null });
+        try self.loops.append(self.gpa, .{ .header = header, .continue_to = header, .exit = exit, .slot = null });
         self.block = body;
         _ = try self.expr(w.rhs);
-        _ = self.loops.pop();
+        var frame = self.loops.pop().?;
+        defer frame.continues.deinit(self.gpa);
+        defer frame.calls.deinit(self.gpa);
 
         if (!self.b.hasTerminator(self.block)) {
             _ = try self.b.setTerminator(self.block, .{
@@ -4554,6 +4730,8 @@ const Lowerer = struct {
                 .data = .{ .target = header },
             });
         }
+
+        try self.retainLoopRequest(&frame);
 
         self.block = exit;
         return self.nothing(.unit, span);
@@ -4897,6 +5075,7 @@ const Lowerer = struct {
         // The operand first, as an assignment evaluates its value first.
         const operand = try self.expr(a.rhs);
         if (try self.typeAt(a.rhs) == .never) return operand;
+        try self.requestLoopForWrite(lhs, a.rhs);
 
         if (self.typing.swizzleOf(lhs)) |swizzle| if (swizzle.count > 1) {
             const right = try self.snapshotSwizzleOperand(operand, try self.typeAt(a.rhs), span);
@@ -4953,6 +5132,7 @@ const Lowerer = struct {
             const ty = try self.typeAt(lhs);
             const value = try self.expr(a.rhs);
             if (try self.typeAt(a.rhs) == .never) return value;
+            try self.requestLoopForWrite(lhs, a.rhs);
             if (self.typing.swizzleOf(lhs)) |swizzle| if (swizzle.count > 1) {
                 const snapshot = try self.snapshotSwizzleOperand(value, ty, span);
                 const base = try self.swizzleBase(swizzle, span);
@@ -5518,7 +5698,10 @@ const Lowerer = struct {
         const selected = if (self.instance_id == .none) null else self.mono.instances.callAt(self.instance_id, written, self.placement);
         const target = if (selected) |instance| FunctionId.at(instance.index()) else callee.resolve(self.mono);
         const call = try self.directCall(ty, span, target, args);
-        if (ty != .never) try self.b.recordCallSite(written, call);
+        if (ty != .never) {
+            try self.b.recordCallSite(written, call);
+            if (self.calls.callOf(self.typing, written)) |normal| try self.retainLoopCall(normal, call, ty, if (args.len != 0) args[0] else .none);
+        }
         return call;
     }
 
@@ -5787,7 +5970,8 @@ const Lowerer = struct {
             return self.fieldValue(view, self.b.insts.items(.ty)[view.index()], "at", span);
         }
         if (self.library.raw.erasedBody(d, settled)) |body| {
-            const generated = self.mono.instances.lookupBody(body, &.{}, .poison, &.{}) orelse
+            const generated = self.mono.instances.callAt(self.instance_id, id, self.placement) orelse
+                self.mono.instances.lookupBody(body, &.{}, .poison, &.{}) orelse
                 @panic("compiler defect: an erased closure's generated body was never discovered");
             return self.b.addFunctionAddr(self.block, ty, span, FunctionId.at(generated.index()));
         }
@@ -6013,17 +6197,22 @@ const Lowerer = struct {
             args: []const InstId,
             ty: TypeId,
             span: Span,
+            normal: types_mod.NormalizedCall,
 
             fn whenTrue(arms: @This(), l: *Lowerer) std.mem.Allocator.Error!InstId {
-                return l.directCall(arms.ty, arms.span, arms.targets[0], arms.args);
+                const call = try l.directCall(arms.ty, arms.span, arms.targets[0], arms.args);
+                try l.retainLoopCall(arms.normal, call, arms.ty, if (arms.args.len != 0) arms.args[0] else .none);
+                return call;
             }
 
             fn whenFalse(arms: @This(), l: *Lowerer) std.mem.Allocator.Error!InstId {
-                return l.directCall(arms.ty, arms.span, arms.targets[1], arms.args);
+                const call = try l.directCall(arms.ty, arms.span, arms.targets[1], arms.args);
+                try l.retainLoopCall(arms.normal, call, arms.ty, if (arms.args.len != 0) arms.args[0] else .none);
+                return call;
             }
-        }{ .targets = choice.targets, .args = args.items, .ty = ty, .span = span });
+        }{ .targets = choice.targets, .args = args.items, .ty = ty, .span = span, .normal = normal });
         if (ty != .never) {
-            return self.b.addIndirectCall(
+            const call = try self.b.addIndirectCall(
                 self.block,
                 self.mono.callResultRole(ty),
                 ty,
@@ -6031,6 +6220,8 @@ const Lowerer = struct {
                 callee,
                 args.items,
             );
+            try self.retainLoopCall(normal, call, ty, if (args.items.len != 0) args.items[0] else .none);
+            return call;
         }
         _ = try self.b.setIndirectCallNoreturn(self.block, span, callee, args.items);
         return self.afterNoreturn(span);
@@ -6063,7 +6254,11 @@ const Lowerer = struct {
         }
         try args.append(self.gpa, at);
         try args.append(self.gpa, len);
-        if (ty != .never) return self.b.addIndirectCall(self.block, self.mono.callResultRole(ty), ty, span, entry, args.items);
+        if (ty != .never) {
+            const call = try self.b.addIndirectCall(self.block, self.mono.callResultRole(ty), ty, span, entry, args.items);
+            try self.retainLoopCall(normal, call, ty, if (args.items.len != 0) args.items[0] else .none);
+            return call;
+        }
         _ = try self.b.setIndirectCallNoreturn(self.block, span, entry, args.items);
         return self.afterNoreturn(span);
     }
@@ -6079,9 +6274,9 @@ const Lowerer = struct {
     }
 
     fn functionTarget(self: *Lowerer, value: types_mod.FunctionValue) std.mem.Allocator.Error!FunctionId {
-        if (value.target == .declared and self.instance_id != .none and self.mono.instances.representation_graph != null) {
+        if ((value.target == .declared or value.target == .closure) and self.instance_id != .none and self.mono.instances.representation_graph != null) {
             const selected = self.mono.instances.callAt(self.instance_id, value.at, self.placement) orelse
-                @panic("compiler defect: declared function value has no sealed target");
+                @panic("compiler defect: known function value has no sealed target");
             return FunctionId.at(selected.index());
         }
         return switch (value.target) {
@@ -6762,6 +6957,40 @@ const Lowerer = struct {
         return out;
     }
 
+    /// Inherited guards execute in the implementation entry, while their
+    /// checked expressions retain the signature's lexical parameter owners.
+    fn entryPreconditions(self: *Lowerer, entry: DeclId, entry_bindings: []const BindingId, program: *const ExpandedProgram) !void {
+        var scope = (try preconditions.EntryScope.init(self.gpa, self.ast, self.res, self.typing, &self.mono.pool, self.instance)) orelse return;
+        defer scope.deinit(self.gpa);
+        const owner = scope.owner;
+        const requirements = self.ast.declPreconditions(owner);
+        const saved = self.instance;
+        self.instance = scope.instance;
+        defer self.instance = saved;
+        if (owner != entry) {
+            for (self.res.parametersOf(owner), entry_bindings) |binding, actual| {
+                self.local_of_binding[binding.index()] = self.local_of_binding[actual.index()];
+                try self.touched.append(self.gpa, @intCast(binding.index()));
+            }
+        }
+        const saved_source = self.b.source_file_override;
+        const saved_location = self.b.located_at;
+        defer self.b.source_file_override = saved_source;
+        defer self.b.located_at = saved_location;
+        const default_file = program.primaryFileOfDecl(entry);
+        const generated = program.originOf(entry) != null;
+        const written_requirement = program.originOf(owner) == null;
+        for (requirements) |requirement| {
+            const authored_file = if (written_requirement) self.ast.fileOfExpr(requirement.condition) else program.primaryFileOfDecl(owner);
+            // Generated requirements keep the established derive-site collapse;
+            // imported written predicates retain their exact operator spans.
+            if (!written_requirement) self.b.located_at = program.primarySpanOfDecl(owner);
+            self.b.source_file_override = if (generated or authored_file != default_file) authored_file else null;
+            const value = try self.expr(requirement.condition);
+            _ = try self.check(value, .bool_, self.ast.exprSpan(requirement.condition), .precondition_failed);
+        }
+    }
+
     fn check(self: *Lowerer, value: InstId, ty: TypeId, span: Span, kind: TrapKind) !InstId {
         return self.emit(.check, ty, span, .{ .check = .{ .value = value, .kind = kind } });
     }
@@ -6902,6 +7131,7 @@ fn lowerSourceAs(gpa: std.mem.Allocator, text: []const u8, prelude: enum { no_pr
     var typing = try typecheckTree(gpa, &resolved, &sink);
     var disposals = try checkOwnershipTree(gpa, &resolved, &typing, &sink);
     defer disposals.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{any}: {s}\n", .{ diagnostic.code, diagnostic.message });
     return (try lowerTree(gpa, &resolved, &typing, &disposals, &sink, .program)) orelse error.SourceRejected;
 }
 
@@ -7197,6 +7427,51 @@ fn lowerOnly(gpa: std.mem.Allocator, ctx: struct {
 }) !void {
     var m = (try lowerTree(gpa, ctx.resolved, ctx.typing, ctx.disposals, ctx.sink, .program)) orelse return error.SourceRejected;
     m.deinit(gpa);
+}
+
+test "slow: qualified lending provenance releases partial lowering allocations" {
+    try slow_tests.skipUnlessRun();
+    const gpa = testing.allocator;
+    const source: Source = .{ .path = "lending.lin", .text =
+        \\fn rewrite(inout values: @simd [Float32; 2]) {
+        \\    for inout cell in values { cell = cell + 1.0 }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    var values: @simd [Float32; 2] = [1.0, 2.0]
+        \\    rewrite(&values)
+        \\    0
+        \\}
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var sink = Sink.init(arena.allocator());
+    var interner: Interner = .empty;
+    defer interner.deinit(gpa);
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    defer ast.deinit(gpa);
+    var resolved = try resolveTree(gpa, &ast, &sink);
+    defer resolved.deinit(gpa);
+    var typing = try typecheckTree(gpa, &resolved, &sink);
+    defer typing.deinit(gpa);
+    var disposals = try checkOwnershipTree(gpa, &resolved, &typing, &sink);
+    defer disposals.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator, res: *const resolve_mod.ResolvedTree, types: *const Typing, plan: *const DisposalPlan, diagnostics: *Sink) !void {
+            var module = (try lowerTree(allocator, res, types, plan, diagnostics, .program)) orelse return error.SourceRejected;
+            defer module.deinit(allocator);
+            var requests: usize = 0;
+            for (module.functions) |function| requests += function.loop_requests.len;
+            try testing.expectEqual(@as(usize, 1), requests);
+        }
+    };
+    var counted = testing.FailingAllocator.init(gpa, .{});
+    try Case.run(counted.allocator(), &resolved, &typing, &disposals, &sink);
+    try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    std.debug.print("qualified lending lowering allocation-failure positions={d}\n", .{counted.alloc_index});
+    try testing.checkAllAllocationFailures(gpa, Case.run, .{ &resolved, &typing, &disposals, &sink });
 }
 
 test "the composed instance and lowering path gives back partial work" {
@@ -8668,4 +8943,261 @@ test "float math lowers every trusted operation with its checked arity" {
         }
         try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
     }
+}
+
+test "precondition entry checks use existing parameter slots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSource(gpa,
+        \\fn bounded(active: Bool) -> Bool where requires(active) { active }
+        \\fn relay(active: Bool) -> Bool { bounded(active) }
+        \\fn main() -> UInt8 { if relay(false) { 0 } else { 1 } }
+    );
+    defer module.deinit(gpa);
+    var requirements: usize = 0;
+    for (module.functions) |*function| {
+        for (0..function.insts.len) |index| {
+            const instruction = InstId.at(@intCast(index));
+            if (function.tagOf(instruction) != .check) continue;
+            if (function.checkOf(instruction).kind != .precondition_failed) continue;
+            requirements += 1;
+            const value = function.checkOf(instruction).value;
+            try testing.expectEqual(Inst.Tag.load, function.tagOf(value));
+            try testing.expectEqual(@as(usize, 1), function.param_count);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), requirements);
+}
+
+test "precondition trait entries enforce omitted requirements" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSource(gpa,
+        \\trait Allowed { fn bounded(active: Bool) -> Bool where requires(active) }
+        \\struct Gate {}
+        \\impl Allowed for Gate { fn bounded(active: Bool) -> Bool { active } }
+        \\fn relay(active: Bool) -> Bool { Gate.bounded(active) }
+        \\fn main() -> UInt8 { if relay(false) { 0 } else { 1 } }
+    );
+    defer module.deinit(gpa);
+    var requirements: usize = 0;
+    for (module.functions) |*function| {
+        for (0..function.insts.len) |index| {
+            const instruction = InstId.at(@intCast(index));
+            if (function.tagOf(instruction) == .check and function.checkOf(instruction).kind == .precondition_failed) requirements += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), requirements);
+}
+
+test "precondition inherited entries substitute method counts and trait types" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const sources = [_][]const u8{
+        \\trait Allowed {
+        \\    fn bounded[let lanes: UInt64](active: UInt64, _values: [UInt8; lanes]) -> UInt64 where requires(active <= lanes)
+        \\}
+        \\struct Gate {}
+        \\impl Allowed for Gate {
+        \\    fn bounded[let count: UInt64](active: UInt64, _values: [UInt8; count]) -> UInt64 { active }
+        \\}
+        \\fn relay(active: UInt64) -> UInt64 { Gate.bounded[3](active, [1, 2, 3]) }
+        \\fn main() -> UInt8 { UInt8(relay(2)) }
+        ,
+        \\trait Allowed[T: Integer] {
+        \\    fn bounded(active: T) -> T where requires(active < T.max)
+        \\}
+        \\struct Gate {}
+        \\impl Allowed[UInt64] for Gate {
+        \\    fn bounded(active: UInt64) -> UInt64 { active }
+        \\}
+        \\fn relay(active: UInt64) -> UInt64 { Gate.bounded(active) }
+        \\fn main() -> UInt8 { UInt8(relay(2)) }
+    };
+    for (sources) |source| {
+        var module = try lowerSource(gpa, source);
+        defer module.deinit(gpa);
+        var requirements: usize = 0;
+        for (module.functions) |*function| {
+            for (0..function.insts.len) |index| {
+                const instruction = InstId.at(@intCast(index));
+                if (function.tagOf(instruction) == .check and function.checkOf(instruction).kind == .precondition_failed) requirements += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), requirements);
+    }
+}
+
+test "instruction source inherited preconditions retain authored file domain" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var interner: Interner = .empty;
+    const parser = @import("../parser/parser.zig");
+    var parser_modules = parser.Modules.init(gpa, &sink, &interner);
+    defer parser_modules.deinit();
+    const files = [_]parser.ParsedFile{
+        .{ .file = .from(0), .source = .{ .path = "allowed.lin", .text =
+        \\trait Allowed { fn bounded(active: UInt64) -> UInt64 where requires(active / 2 < 3) }
+        } },
+        .{ .file = .from(1), .source = .{ .path = "main.lin", .text =
+        \\struct Gate {}
+        \\impl Allowed for Gate { fn bounded(active: UInt64) -> UInt64 { active } }
+        \\fn relay(active: UInt64) -> UInt64 { Gate.bounded(active) }
+        \\fn main() -> UInt8 { UInt8(relay(2)) }
+        } },
+    };
+    _ = try parser_modules.add(&files);
+    var ast = try parser_modules.finish();
+    var resolved = try resolveTree(gpa, &ast, &sink);
+    defer resolved.deinit(gpa);
+    var typing = try typecheckTree(gpa, &resolved, &sink);
+    var disposals = try checkOwnershipTree(gpa, &resolved, &typing, &sink);
+    defer disposals.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var module = (try lowerTree(gpa, &resolved, &typing, &disposals, &sink, .program)).?;
+    defer module.deinit(gpa);
+    var guard_count: usize = 0;
+    var arithmetic_count: usize = 0;
+    for (module.functions) |*function| {
+        for (0..function.insts.len) |index| {
+            const instruction = InstId.at(@intCast(index));
+            if (function.tagOf(instruction) != .check) continue;
+            const kind = function.checkOf(instruction).kind;
+            if (kind != .precondition_failed and kind != .division_by_zero) continue;
+            try testing.expectEqual(FileId.from(0), function.instructionLocation(instruction).file);
+            if (kind == .precondition_failed) {
+                try testing.expectEqual(FileId.from(1), function.file);
+                guard_count += 1;
+            } else arithmetic_count += 1;
+        }
+    }
+    try testing.expectEqual(@as(?u32, 2), module.source_file_count);
+    try testing.expectEqual(@as(usize, 1), guard_count);
+    try testing.expect(arithmetic_count > 0);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
+}
+
+test "instruction source generated entries preserve written predicate spans without virtual files" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source =
+        \\trait Allowed { fn bounded(active: UInt64) -> UInt64 where requires(active < 3) }
+        \\template impl Allowed { fn bounded(active: UInt64) -> UInt64 { active } }
+        \\@derive(Allowed)
+        \\struct Gate {}
+        \\fn relay(active: UInt64) -> UInt64 { Gate.bounded(active) }
+        \\fn main() -> UInt8 { UInt8(relay(2)) }
+    ;
+    var module = try lowerSource(gpa, source);
+    defer module.deinit(gpa);
+    try testing.expectEqual(@as(?u32, 1), module.source_file_count);
+    const predicate_start = std.mem.indexOf(u8, source, "active < 3").?;
+    var guards: usize = 0;
+    for (module.functions) |*function| {
+        try testing.expectEqual(FileId.from(0), function.file);
+        for (function.instruction_sources) |row| try testing.expectEqual(FileId.from(0), row.file);
+        for (0..function.insts.len) |index| {
+            const instruction = InstId.at(@intCast(index));
+            if (function.tagOf(instruction) != .check or function.checkOf(instruction).kind != .precondition_failed) continue;
+            const location = function.instructionLocation(instruction);
+            try testing.expectEqual(FileId.from(0), location.file);
+            try testing.expectEqual(@as(u32, @intCast(predicate_start)), location.span.start);
+            try testing.expectEqual(@as(u32, @intCast(predicate_start + "active < 3".len)), location.span.end);
+            guards += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), guards);
+}
+
+test "precondition concrete instance counts diagnose false generic calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var names: Interner = .empty;
+    const source: Source = .{ .path = "counts.lin", .text =
+        \\fn limited[let lanes: UInt64](_values: [UInt8; lanes]) -> UInt64
+        \\where requires(lanes <= 3) { lanes }
+        \\fn relay[let count: UInt64](values: [UInt8; count]) -> UInt64 {
+        \\    limited[count](values)
+        \\}
+        \\fn main() -> UInt8 { UInt8(relay[4]([1, 2, 3, 4])) }
+    };
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &names);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    var resolved = try resolveTree(gpa, &ast, &sink);
+    defer resolved.deinit(gpa);
+    var typing = try typecheckTree(gpa, &resolved, &sink);
+    try testing.expect(!sink.hasErrors());
+    var disposals = try checkOwnershipTree(gpa, &resolved, &typing, &sink);
+    defer disposals.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    const module = try lowerTree(gpa, &resolved, &typing, &disposals, &sink, .program);
+    try testing.expect(module == null);
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectEqual(@import("../diagnostics/diagnostic.zig").Code.t_precondition, sink.items()[0].code);
+}
+
+test "precondition inherited entry scope releases partial discovery and lowering allocations" {
+    const gpa = testing.allocator;
+    var kept = std.heap.ArenaAllocator.init(gpa);
+    defer kept.deinit();
+    const arena = kept.allocator();
+    const source: Source = .{ .path = "entry-scope.lin", .text =
+        \\trait Allowed[T: Integer] {
+        \\    fn bounded(active: T) -> T where requires(active < T.max)
+        \\}
+        \\struct Gate {}
+        \\impl Allowed[UInt64] for Gate {
+        \\    fn bounded(active: UInt64) -> UInt64 { active }
+        \\}
+        \\fn relay(active: UInt64) -> UInt64 { Gate.bounded(active) }
+        \\fn main() -> UInt8 { UInt8(relay(2)) }
+    };
+    var sink = Sink.init(arena);
+    var names: Interner = .empty;
+    const tokens = try tokenize(arena, &source, .from(0), &sink, &names);
+    var ast = try parse(arena, &source, .from(0), tokens, &sink);
+    var resolved = try resolveTree(arena, &ast, &sink);
+    var typing = try typecheckTree(arena, &resolved, &sink);
+    var disposals = try checkOwnershipTree(arena, &resolved, &typing, &sink);
+    try testing.expect(!sink.hasErrors());
+    try testing.checkAllAllocationFailures(gpa, lowerOnly, .{.{
+        .disposals = &disposals,
+        .resolved = &resolved,
+        .typing = &typing,
+        .sink = &sink,
+    }});
+}
+
+test "precondition scalar pattern binders retain their existing entry slots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAsPrelude(gpa,
+        \\@copyable
+        \\pub struct Tuple2[A, B] { _0: A, _1: B }
+        \\fn bounded(pair (active, lanes): (UInt64, UInt64)) -> Bool
+        \\where requires(active <= lanes) { active <= lanes }
+        \\fn main() -> UInt8 { if bounded(pair: (2, 3)) { 0 } else { 1 } }
+    );
+    defer module.deinit(gpa);
+    var requirements: usize = 0;
+    for (module.functions) |*function| {
+        for (0..function.insts.len) |index| {
+            const instruction = InstId.at(@intCast(index));
+            if (function.tagOf(instruction) != .check or function.checkOf(instruction).kind != .precondition_failed) continue;
+            requirements += 1;
+            try testing.expectEqual(@as(usize, 1), function.param_count);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), requirements);
+    var sink = Sink.init(gpa);
+    try testing.expect(try @import("verify.zig").verify(gpa, &module, &sink));
 }

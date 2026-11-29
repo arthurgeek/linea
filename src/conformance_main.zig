@@ -16831,7 +16831,7 @@ test "layout oracle deduplication reports every rejected original case" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const scratch = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
-    const cache: OutcomeCache = .{ .dir = scratch, .salt = 0 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = scratch, .salt = 0 };
     var libraries: Libraries = .{ .backing = testing.allocator, .io = testing.io, .environ = .empty, .prelude = test_library.get() };
     defer libraries.deinit();
     const settings: Settings = .{
@@ -18995,6 +18995,9 @@ const OutcomeStats = struct {
 /// it.
 const OutcomeCache = struct {
     dir: []const u8,
+    /// Absent canonical target facts disable both reuse and publication.
+    /// A later successful build cannot certify this runner's earlier salt.
+    target: ?u64 = null,
     /// Owned by one runner invocation and shared by its workers. Counts cover
     /// outcomeOf; command fixtures launch the compiler independently.
     stats: ?*OutcomeStats = null,
@@ -19032,6 +19035,7 @@ const OutcomeCache = struct {
         /// two would agree only until someone edited one of them.
         commands: []const u8,
         tools: []const ToolStamp,
+        target: ?u64 = null,
     };
 
     /// The key every outcome is filed under, beside the program's own IR.
@@ -19049,6 +19053,11 @@ const OutcomeCache = struct {
         if (in.runtime) |bytes| salt ^= std.hash.Wyhash.hash(0, bytes);
         if (in.sanitize) |name| salt ^= std.hash.Wyhash.hash(1, name);
         salt ^= std.hash.Wyhash.hash(2, in.commands);
+        var target_hash: std.hash.Wyhash = .init(5);
+        const described: u8 = @intFromBool(in.target != null);
+        target_hash.update(std.mem.asBytes(&described));
+        if (in.target) |target| target_hash.update(std.mem.asBytes(&target));
+        salt ^= target_hash.final();
 
         for (in.tools) |t| {
             var h: std.hash.Wyhash = .init(3);
@@ -19098,11 +19107,33 @@ const OutcomeCache = struct {
             try stamps.append(gpa, try stampOf(gpa, io, search_path, tool));
         }
 
+        var target_key: ?u64 = null;
+        for (stamps.items) |stamp| {
+            if (!std.mem.eql(u8, stamp.name, toolchain.Tool.cc.command())) continue;
+            const cc = stamp.path orelse break;
+            try std.Io.Dir.cwd().createDirPath(io, scratch);
+            const prefix = try std.fs.path.join(gpa, &.{ scratch, "target-probe" });
+            defer gpa.free(prefix);
+            const described_target = toolchain.describeTarget(gpa, io, prefix, cc) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => break,
+            };
+            switch (described_target) {
+                .target => |target| {
+                    defer target.deinit(gpa);
+                    target_key = target.cacheKey();
+                },
+                .failure => |failure| gpa.free(failure.output),
+            }
+            break;
+        }
+
         const salt = saltOf(.{
             .runtime = runtime_bytes,
             .sanitize = sanitize,
-            .commands = @embedFile("driver/toolchain.zig"),
+            .commands = @embedFile("driver/toolchain.zig") ++ @embedFile("driver/target_info.zig") ++ @embedFile("backend/loops.zig"),
             .tools = stamps.items,
+            .target = target_key,
         });
 
         std.debug.print("conformance: outcome cache [{s}]: salt {x}\n", .{ scratch, salt });
@@ -19118,11 +19149,12 @@ const OutcomeCache = struct {
         }
 
         const dir = try std.fs.path.join(gpa, &.{ scratch, "outcomes" });
-        std.Io.Dir.cwd().createDirPath(io, dir) catch |err| {
+        if (target_key != null) std.Io.Dir.cwd().createDirPath(io, dir) catch |err| {
             std.debug.print("conformance: cannot create '{s}': {s}\n", .{ dir, @errorName(err) });
             return err;
         };
-        return .{ .dir = dir, .salt = salt };
+        if (target_key == null) std.debug.print("conformance: canonical CC target unavailable; native outcomes are uncached\n", .{});
+        return .{ .dir = dir, .salt = salt, .target = target_key };
     }
 
     /// Finds the program a build runs for `tool`, through the resolution the
@@ -19199,6 +19231,7 @@ const OutcomeCache = struct {
     }
 
     fn get(self: *const OutcomeCache, gpa: std.mem.Allocator, io: std.Io, key: OutcomeKey) !?[]u8 {
+        if (self.target == null) return null;
         const path = try self.pathFor(gpa, key);
         defer gpa.free(path);
         return readIfExists(io, gpa, path);
@@ -19228,6 +19261,7 @@ const OutcomeCache = struct {
         text: []const u8,
         diagnostics: ?*std.Io.Writer,
     ) !void {
+        if (self.target == null) return;
         const path = try self.pathFor(gpa, key);
         defer gpa.free(path);
 
@@ -19466,7 +19500,7 @@ test "outcome telemetry distinguishes valid hits from absent and malformed recor
     defer tmp.cleanup();
     const root = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     var stats: OutcomeStats = .{};
-    const cache: OutcomeCache = .{ .dir = root, .salt = 0, .stats = &stats };
+    const cache: OutcomeCache = .{ .target = 0, .dir = root, .salt = 0, .stats = &stats };
     try testing.expect(try cache.lookup(gpa, testing.io, .{ .ir = "absent" }) == null);
     try cache.put(gpa, testing.io, .{ .ir = "malformed" }, "not an outcome", null);
     try testing.expect(try cache.lookup(gpa, testing.io, .{ .ir = "malformed" }) == null);
@@ -19477,7 +19511,7 @@ test "outcome telemetry distinguishes valid hits from absent and malformed recor
     try testing.expectEqual(@as(u64, 2), stats.misses.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), stats.native_nanoseconds.load(.monotonic));
     var separate: OutcomeStats = .{};
-    const other: OutcomeCache = .{ .dir = root, .salt = 0, .stats = &separate };
+    const other: OutcomeCache = .{ .target = 0, .dir = root, .salt = 0, .stats = &separate };
     _ = try other.lookup(gpa, testing.io, .{ .ir = "valid" });
     try testing.expectEqual(@as(u64, 1), stats.hits.load(.monotonic));
     try testing.expectEqual(@as(u64, 1), separate.hits.load(.monotonic));
@@ -19490,7 +19524,7 @@ test "outcome cache write diagnostics can be retained" {
     defer testing.allocator.free(root);
     const missing = try std.fs.path.join(testing.allocator, &.{ root, "missing", "outcomes" });
     defer testing.allocator.free(missing);
-    const cache: OutcomeCache = .{ .dir = missing, .salt = 0 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = missing, .salt = 0 };
     var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diagnostics.deinit();
 
@@ -21527,12 +21561,12 @@ test "a program is filed under the bytes it embeds" {
         ir.* = written.written();
         try testing.expect(std.mem.indexOf(u8, ir.*, motd) != null);
     }
-    const cache: OutcomeCache = .{ .dir = "outcomes", .salt = 7 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = "outcomes", .salt = 7 };
     try testing.expect(!std.mem.eql(u8, try cache.pathFor(a, .{ .ir = irs[0] }), try cache.pathFor(a, .{ .ir = irs[1] })));
 }
 
 test "one module built at two levels is filed as two outcomes" {
-    const cache: OutcomeCache = .{ .dir = "outcomes", .salt = 7 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = "outcomes", .salt = 7 };
     const at_default = try cache.pathFor(testing.allocator, .{ .ir = "module" });
     defer testing.allocator.free(at_default);
     const at_zero = try cache.pathFor(testing.allocator, .{ .ir = "module", .opt = "0" });
@@ -21544,7 +21578,7 @@ test "two builds that differ only in where one name ends are filed as two outcom
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cache: OutcomeCache = .{ .dir = "outcomes", .salt = 7 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = "outcomes", .salt = 7 };
     const files = [_]InMemoryFile{
         .{ .path = "app/a.c", .text = "one" },
         .{ .path = "app/b.c", .text = "" },
@@ -21729,7 +21763,7 @@ test "native outcome: builds sharing a scratch name each record their own progra
     const runtime = try std.fs.path.join(testing.allocator, &.{ root, "runtime.c" });
     defer testing.allocator.free(runtime);
     try writeFile(testing.io, runtime, "int native_outcome_runtime;\n");
-    const cache: OutcomeCache = .{ .dir = root, .salt = 0 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = root, .salt = 0 };
 
     const Build = struct {
         status: u8,
@@ -22929,7 +22963,7 @@ test "recorded MLIR verification accepts native cache proof but retains invalid 
     var directory = testing.tmpDir(.{});
     defer directory.cleanup();
     const root = try directory.dir.realPathFileAlloc(testing.io, ".", gpa);
-    const cache: OutcomeCache = .{ .dir = root, .salt = 0 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = root, .salt = 0 };
     const valid = "module {}\n";
     try cache.put(gpa, testing.io, .{ .ir = valid }, "said 0\nprinted 0\nexit 0\n", null);
     const cached = try outcomeOf(gpa, testing.io, &cache, .{
@@ -24528,4 +24562,65 @@ test "settled reference source alias defaults retain lexical parameter bindings"
         try testing.expect(actual != null);
         try testing.expectEqualStrings(want, actual.?);
     }
+}
+
+test "outcome salts distinguish canonical CC target facts with identical tools and commands" {
+    const command = "unchanged selective pipeline";
+    const a = OutcomeCache.saltOf(.{ .runtime = null, .sanitize = null, .commands = command, .tools = &.{}, .target = 11 });
+    const b = OutcomeCache.saltOf(.{ .runtime = null, .sanitize = null, .commands = command, .tools = &.{}, .target = 12 });
+    const missing = OutcomeCache.saltOf(.{ .runtime = null, .sanitize = null, .commands = command, .tools = &.{} });
+    try testing.expect(a != b);
+    try testing.expect(a != missing);
+}
+
+test "outcome cache stays disabled when the initial target probe fails" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var bin = testing.tmpDir(.{});
+    defer bin.cleanup();
+    const directory = try bin.dir.realPathFileAlloc(io, ".", gpa);
+    const cc = try std.fs.path.join(gpa, &.{ directory, "cc" });
+    try bin.dir.writeFile(io, .{ .sub_path = "cc", .flags = .{ .permissions = .executable_file }, .data =
+        \\#!/bin/sh
+        \\if test ! -f "${0}.ready"; then
+        \\  : > "${0}.ready"
+        \\  exit 1
+        \\fi
+        \\printf '%s\n' 'target datalayout = "e"' 'target triple = "aarch64-unknown-linux-gnu"' 'define void @__linea_target_probe() { ret void }'
+        \\
+    });
+    const scratch = try std.fs.path.join(gpa, &.{ directory, "scratch" });
+    const unknown = try OutcomeCache.init(gpa, io, directory, scratch, null, null);
+    // The same unchanged CC now succeeds, as a later real build may. This
+    // cannot retroactively certify the earlier cache's missing target key.
+    const prefix = try std.fs.path.join(gpa, &.{ directory, "later-build" });
+    switch (try toolchain.describeTarget(gpa, io, prefix, cc)) {
+        .target => |target| target.deinit(gpa),
+        .failure => return error.TargetDidNotRecover,
+    }
+    const key: OutcomeKey = .{ .ir = "same emitted program", .opt = "0" };
+    const record = "said 0\nprinted 0\nexit 0\n";
+    try unknown.put(gpa, io, key, record, null);
+    const path = try unknown.pathFor(gpa, key);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    // Refuse pre-existing records filed under an unknown target too.
+    try std.Io.Dir.cwd().createDirPath(io, unknown.dir);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = record });
+    try testing.expect(try unknown.lookup(gpa, io, key) == null);
+    const known = try OutcomeCache.init(gpa, io, directory, scratch, null, null);
+    try known.put(gpa, io, key, record, null);
+    const hit = (try known.lookup(gpa, io, key)).?;
+    try testing.expectEqualStrings("exit 0\n", hit.text);
+}
+
+test "source loop preparation is part of the native outcome identity" {
+    const gpa = testing.allocator;
+    const cache: OutcomeCache = .{ .target = 0, .dir = "outcomes", .salt = 7 };
+    const ordinary = try cache.pathFor(gpa, .{ .ir = "module {\n}\n", .opt = "0" });
+    defer gpa.free(ordinary);
+    const requested = try cache.pathFor(gpa, .{ .ir = @import("backend/loops.zig").Preparation.source_header ++ "\n}\n", .opt = "0" });
+    defer gpa.free(requested);
+    try testing.expect(!std.mem.eql(u8, ordinary, requested));
 }

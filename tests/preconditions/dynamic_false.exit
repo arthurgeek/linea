@@ -1,0 +1,2 @@
+trap
+linea: precondition failed at tests/preconditions/dynamic_false.lin:4:16

@@ -34,13 +34,12 @@ current == "lin.;main" && /func.call @"lin[.]flow_kernel;/ {
     owner = family(target)
     if (owner != "") targets[owner, ++calls[owner]] = target
 }
-family(current) != "" && /^[ \t]*%[[:alnum:]_.]+ = arith[.]mulf / {
-    if ($0 ~ /: vector<4xf32>( loc[(]|$)/) vectors[current]++
-    else if ($0 ~ /: f32( loc[(]|$)/) scalars[current]++
-    else fail("unexpected multiplication shape in " current)
-}
 /^  }$/ { current = "" }
 END {
+    for (f in definitions) {
+        vectors[f]=wf_count(f,"mulf","f32",1); scalars[f]=wf_count(f,"mulf","f32",0)
+        wf_require(f,"mulf","f32",4,1)
+    }
     for (owner in expected) {
         if (calls[owner] != 2) {
             fail(owner ": expected two source calls, found " calls[owner])

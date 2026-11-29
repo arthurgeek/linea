@@ -570,8 +570,12 @@ pub const contextual_words = struct {
     /// a parameter, so a program may still bind `caller` as a value.
     pub const caller_location = "caller";
 
+    /// `requires(predicate)` inside a function declaration's `where` clause.
+    /// It remains a name outside that declaration position.
+    pub const function_precondition = "requires";
+
     /// Every one of them, for a gate that must cover each.
-    pub const all = [_][]const u8{ declared_type, projection, traversal, refinement_value, delegation, default_implementation, template_implementation, type_alias, caller_location };
+    pub const all = [_][]const u8{ declared_type, projection, traversal, refinement_value, delegation, default_implementation, template_implementation, type_alias, caller_location, function_precondition };
 };
 
 /// What every tag naming a reserved word is named with.
@@ -810,4 +814,13 @@ test "the written grammar spells no statement terminator" {
         std.debug.print("a production spells a statement terminator: {s}\n", .{line});
         return error.GrammarSpellsATerminator;
     }
+}
+
+test "precondition spelling stays contextual rather than reserved" {
+    try testing.expect(reserved_words.get("requires") == null);
+    var found = false;
+    for (contextual_words.all) |word| {
+        if (std.mem.eql(u8, word, "requires")) found = true;
+    }
+    try testing.expect(found);
 }

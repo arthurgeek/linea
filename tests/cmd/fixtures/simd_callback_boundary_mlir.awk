@@ -46,25 +46,12 @@ current ~ /^lin[.]lambda[$]/ && /func.call @/ && known_leaf(symbol($0)) {
     lambda_calls[current]++
     lambda_leaves[current] = symbol($0)
 }
-known_leaf(current) && /arith[.]addf / {
-    if ($0 ~ /: vector<4xf32>( loc[(]|$)/) known_vector[current]++
-    else if ($0 ~ /: f32( loc[(]|$)/) known_scalar[current]++
-    else fail("unexpected known callback arithmetic shape")
-}
-known_leaf(current) && /arith[.]cmpf uno,.*: vector<4xf32>/ { known_nan[current]++ }
-known_leaf(current) && /arith[.]constant dense<0x7FC00000>.*: vector<4xf32>/ { known_quiet[current]++ }
-known_leaf(current) && /arith[.]select .*: vector<4xi1>, vector<4xf32>/ { known_select[current]++ }
 current == "lin.;main" && /func.constant @"lcb[.];double_and_identify"/ { callback_addresses++ }
 current == "lin.;main" && /func.constant @"lin[.];double_and_identify"/ { ordinary_addresses++ }
 current == "lin.;main" && /func.call @boundary_dispatch/ {
     foreign_calls++
     if ($0 !~ /: \(!llvm[.]ptr, !llvm[.]ptr\) -> i32 /)
         fail("foreign call changed the paired-context ABI")
-}
-family(current) && /arith[.]addf / {
-    if ($0 ~ /: vector<4xf32>( loc[(]|$)/) vector[current]++
-    else if ($0 ~ /: f32( loc[(]|$)/) scalar[current]++
-    else fail("unexpected arithmetic shape")
 }
 opaque(current) && /llvm.store %a[01], / {
     arg = $2
@@ -90,6 +77,11 @@ current == "lcb.;double_and_identify" && /func.call @"lin[.];double_and_identify
 }
 /^  }$/ { current = "" }
 END {
+ for(f in headers) {
+  if(family(f)) {vector[f]=wf_count(f,"addf","f32",1);scalar[f]=wf_count(f,"addf","f32",0);wf_require(f,"addf","f32",4)}
+  if(known_leaf(f)) {known_vector[f]=wf_count(f,"addf","f32",1);known_scalar[f]=wf_count(f,"addf","f32",0);known_nan[f]=wf_count(f,"cmpf:uno","f32",1);known_quiet[f]=known_nan[f];known_select[f]=wf_count(f,"select","f32",1);wf_require(f,"addf","f32",4,1)}
+ }
+
     if (definitions != 2 || direct != 2) fail("expected ordinary/requested source bodies and their two direct calls")
     if (direct == 2) {
         if (targets[1] == targets[2]) fail("known ordinary and requested calls select the same body")

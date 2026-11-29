@@ -1,0 +1,12 @@
+fn bounded[let lanes: UInt64](active: UInt64) -> UInt64
+where requires(active <= lanes) {
+    active
+}
+
+fn main() -> UInt8 {
+    if bounded[3](2) == 2 {
+        0
+    } else {
+        1
+    }
+}

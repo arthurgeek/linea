@@ -112,7 +112,8 @@ external     ::= "extern" signature
 projsig      ::= "proj" name generics? "(" parameters? ")" "->" result function_where?
 result       ::= type_name
 function_where ::= "where" function_where_item ("," function_where_item)* ","?
-function_where_item ::= predicate | source_contract
+function_where_item ::= predicate | source_contract | precondition
+precondition ::= "requires" "(" expression ")"
 source_where ::= "where" source_contract ("," source_contract)* ","?
 lambda_result ::= "->" (result source_where? | source_where)
 source_contract ::= "carries" "(" ")"
@@ -2772,11 +2773,13 @@ operations round separately, canonicalize computed NaNs and preserve subnormal
 values. Negation and copying preserve the scalar bit rules. No reassociation or
 contraction is permitted.
 
-CPU lowering uses bounded loops over 128-bit memory chunks and exact smaller
-tails. It never rounds a three-element object's access up to four elements.
-Checked integer intermediates use twice the scalar width; the target may
-legalize these operations into multiple instructions. Physical vector register
-alignment does not change the array's public storage alignment.
+CPU lowering retains the exact logical extent in scalar semantic loops and
+requests vectorization without choosing a hardware width or interleave count.
+The target toolchain chooses legal packed instructions and scalar tails. It
+never rounds a three-element object's access up to four elements. Checked
+integer intermediates use twice the scalar width; the target may legalize these
+operations into multiple instructions. Physical vector register alignment does
+not change the array's public storage alignment.
 
 A numeric array selects components with one to four letters from `xyzw` or
 `rgba`; the two naming families cannot mix in one selection. The letters
@@ -5120,6 +5123,45 @@ holds for `Self` in a trait signature, where it is a parameter bounded by that
 trait ([T-Bound]). A trait operation declares defaults only on its signature
 ([T-Impl]); every call uses that declaration.
 
+**[T-Precondition]** A function declaration, including a trait function method,
+may write `where requires(predicate)`. A place projection has no function entry
+and cannot declare a requirement. Test, benchmark, lambda and written
+callable-type headers do not admit requirements. A
+predicate must be a `Bool` expression over scalar integer or Boolean parameters,
+integer counts, constants and integer properties, checked integer arithmetic,
+comparisons, and short-circuit Boolean logic. Primitive integer conversions and
+a fixed array's length are admitted; arbitrary calls, mutation, effects and
+record scalar-field predicates are not. A fixed-array length can read a pure
+parameter or field path without admitting other operations on that aggregate.
+An array literal used as a count receiver may contain admitted scalar leaves
+and recursively grouped or nested fresh array literals. Placing an existing
+aggregate value in that literal would introduce an ownership operation and is
+outside this initial domain.
+
+A direct call with an accepted declared target is rejected when its scalar
+inputs make a required predicate provably false. This includes generic counts
+made concrete by the caller's accepted instantiation. Borrowing an array does
+not make its fixed extent dynamic. A count still evaluates its receiver; an
+unknown or failing literal computation does not prove a predicate false.
+Otherwise predicates run
+at function entry, after arguments have been evaluated once in declaration
+parameter order. A false predicate raises the normal located `precondition
+failed` trap. Arithmetic and short circuit retain their ordinary behavior. An
+inherited predicate and its arithmetic operators retain their authored source
+locations.
+
+This restricted value proof does not enlarge the general constant-expression
+domain ([§4.1](#41-constant-expressions)). An actual argument that is not
+provably known remains a runtime input; its effects and normal language rules
+are unchanged. An indirect structural-callable invocation has no declared
+target requirement in its callable type and retains the actual body's entry
+checks, even when its arguments are literals.
+
+Requirements belong to declarations, not callable type identity. Trait
+implementations inherit omitted requirements. Explicit requirements must match
+the signature's normalized parameter-position template; different formulas
+are not compared by implication. Extern requirements are not admitted.
+
 **[T-Caller]** A parameter declared `at: Location = caller` defaults to the
 location of the call: every call that leaves the argument out receives a
 `Location` naming the file, line and column of the name of what it calls, the
@@ -7032,7 +7074,9 @@ the function, so no clause lets anything observe its place past the return, and
 names them. A clause whose source, destination or target is refused is likewise the only
 error: the body is not checked against what remains of the clause. A trait
 implementation's member cannot promise more than its signature. Bodies must obey
-these signature contracts.
+these signature contracts. A clause help cannot replace a `where` clause that
+also holds type predicates or entry requirements, or contains a comment; it
+explains why the reader must place the clause beside those existing parts.
 
 **[O-Borrow]** A place observed by a live read-only borrow cannot be mutated,
 reassigned, moved, disposed, or relocated before that observation's last use. A

@@ -44,14 +44,9 @@ current == "lin.;main" && /func.call @"lin[.]transport;/ {
             fail(owner " call changed its ordinary array ABI")
     }
 }
-family(current) != "" && /^[ \t]*%[[:alnum:]_.]+ = arith[.](addf|subf|mulf|divf) / {
-    if ($0 !~ / = arith[.]addf /) fail("wrong downstream arithmetic operation")
-    if ($0 ~ /: vector<4xf32>( loc[(]|$)/) vectors[current]++
-    else if ($0 ~ /: f32( loc[(]|$)/) scalars[current]++
-    else fail("unexpected downstream arithmetic shape")
-}
 /^  }$/ { current = "" }
 END {
+ for(f in definitions){ vectors[f]=wf_count(f,"addf","f32",1);scalars[f]=wf_count(f,"addf","f32",0);wf_require(f,"addf","f32",4,1) }
     for (owner in counts) {
         if (calls[owner] != counts[owner]) fail(owner " missing source calls")
         for (i = 1; i <= counts[owner]; i++) {

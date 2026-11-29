@@ -2844,6 +2844,55 @@ pub const Phase = struct {
             break;
         };
         try self.controlFlow();
+        // Reuse this phase's dominator index: a source-request latch must be
+        // a backedge, not an entry edge to a loop. Dead code carries no
+        // execution claim and needs only the structural check above.
+        for (mir.loop_requests) |request| {
+            if (self.rpo_index[request.latch.index()] == none) continue;
+            if (!self.dominates(request.header.index(), request.latch.index())) {
+                self.ok = false;
+                try self.sink.add(.{
+                    .severity = .err,
+                    .message = try std.fmt.allocPrint(self.sink.arena, "compiler defect: in `{s}`, a loop request marks an entry edge instead of a backedge", .{self.module.nameOf(self.id)}),
+                    .labels = &.{},
+                    .notes = &.{defect_note},
+                });
+                return;
+            }
+        }
+
+        // Index only retained call memberships, then use the existing block
+        // walk and dominator facts. No per-call CFG search or second solver.
+        if (mir.loop_calls.len != 0) {
+            var members: std.AutoHashMapUnmanaged(InstId, BlockId) = .empty;
+            defer members.deinit(self.gpa);
+            for (mir.loop_calls) |member| {
+                if (self.rpo_index[member.latch.index()] != none and !self.dominates(member.header.index(), member.latch.index())) {
+                    self.ok = false;
+                    try self.sink.add(.{
+                        .severity = .err,
+                        .message = try std.fmt.allocPrint(self.sink.arena, "compiler defect: in `{s}`, a loop call marks an entry edge instead of a backedge", .{self.module.nameOf(self.id)}),
+                        .labels = &.{},
+                        .notes = &.{defect_note},
+                    });
+                    return;
+                }
+                try members.put(self.gpa, member.call, member.header);
+            }
+            for (self.order) |block| for (mir.instsOf(block)) |inst| {
+                const header = members.get(inst) orelse continue;
+                if (!self.dominates(header.index(), block.index())) {
+                    self.ok = false;
+                    try self.sink.add(.{
+                        .severity = .err,
+                        .message = try std.fmt.allocPrint(self.sink.arena, "compiler defect: in `{s}`, a loop call is outside its header's dominated region", .{self.module.nameOf(self.id)}),
+                        .labels = &.{},
+                        .notes = &.{defect_note},
+                    });
+                    return;
+                }
+            };
+        }
 
         const cells = @as(usize, self.order.len) * self.entity_count;
         const work = @as(usize, mir.insts.len) * self.entity_count;
@@ -3209,16 +3258,18 @@ pub const Phase = struct {
                     r.at.index(), name, r.cause.index(),
                 }),
             };
+            const at = self.mir.instructionLocation(r.at);
+            const cause = self.mir.instructionLocation(r.cause);
             const labels = try arena.alloc(Label, 2);
             labels[0] = .{
-                .file = self.mir.file,
-                .span = self.mir.spanOf(r.at),
+                .file = at.file,
+                .span = at.span,
                 .message = "the code generated from here would not be what this says",
                 .style = .primary,
             };
             labels[1] = .{
-                .file = self.mir.file,
-                .span = self.mir.spanOf(r.cause),
+                .file = cause.file,
+                .span = cause.span,
                 .message = switch (r.kind) {
                     .stale => "the storage changed here",
                     .moved, .lent_and_moved => "the value moved out here",

@@ -34,13 +34,12 @@ exits(current) && /^[ \t]*func.call @"lin[.];observe/ {
     if ($0 !~ /: \(!llvm[.]ptr, !llvm[.]ptr\) -> \(\)/)
         fail("deferred call changed the ordinary array ABI")
 }
-current in functions && /^[ \t]*%[[:alnum:]_.]+ = arith[.]addf / {
-    if ($0 ~ /: vector<4xf32>( loc[(]|$)/) vector[current]++
-    else if ($0 ~ /: f32( loc[(]|$)/) scalar[current]++
-    else fail("observer has an unexpected arithmetic shape")
-}
 /^  }$/ { current = "" }
 END {
+    for (f in functions) {
+        vector[f]=wf_count(f,"addf","f32",1); scalar[f]=wf_count(f,"addf","f32",0)
+        wf_require(f,"addf","f32",4,1)
+    }
     if (definitions != 2) fail("expected ordinary and requested observer bodies")
     if (calls != 2) fail("expected two executions of the deferred source call")
     for (i = 1; i <= calls; i++) {

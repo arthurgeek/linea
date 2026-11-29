@@ -464,6 +464,22 @@ fn addCompilerAssets(
     m.addImport("lsp", lsp_kit.module("lsp"));
 }
 
+/// Original corpus sources used by compiler unit regressions. Named assets
+/// keep these paths inside the build graph without widening the source package
+/// or copying a second version of a fixture into compiler source.
+fn addUnitFixtureAssets(b: *std.Build, m: *std.Build.Module) void {
+    for ([_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "fixture_deferred_provided", .path = "tests/codegen/a_deferred_provided_function_value_keeps_its_target.lin" },
+        .{ .name = "fixture_owned_capture_release", .path = "tests/closure_captures/owned_release_reverses_fields.lin" },
+        .{ .name = "fixture_erased_function_value", .path = "tests/erased_closures/a_function_and_a_function_value_become_closures.lin" },
+        .{ .name = "fixture_erased_method_constructor", .path = "tests/erased_closures/a_method_and_a_constructor_become_closures.lin" },
+        .{ .name = "fixture_erased_capture_release", .path = "tests/erased_closures/releasing_a_closure_releases_its_captures.lin" },
+        .{ .name = "fixture_session_number", .path = "tests/tasks/a_session_carries_a_number_each_way.lin" },
+    }) |fixture| {
+        m.addAnonymousImport(fixture.name, .{ .root_source_file = b.path(fixture.path) });
+    }
+}
+
 /// The generated and hand-written editor descriptions conformance tests read.
 fn addConformanceAssets(b: *std.Build, m: *std.Build.Module) void {
     m.addAnonymousImport("grammar_json", .{
@@ -3191,6 +3207,7 @@ pub fn build(b: *std.Build) void {
         });
         addCompilerAssets(module, runtime_source, runtime_imports, semantics, library, corpus, lsp_kit, tracy_options);
         addConformanceAssets(b, module);
+        addUnitFixtureAssets(b, module);
         module.addOptions("test_options", test_options);
         module.addOptions("runtime_test_options", runtime_test_options);
         linkTracyClient(b, module, profiling);
@@ -3207,6 +3224,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     addCompilerAssets(fuzz_module, runtime_source, runtime_imports, semantics, library, corpus, lsp_kit, tracy_options);
+    addUnitFixtureAssets(b, fuzz_module);
     fuzz_module.addOptions("test_options", test_options);
     fuzz_module.addOptions("runtime_test_options", runtime_test_options);
     linkTracyClient(b, fuzz_module, profiling);

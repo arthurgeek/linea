@@ -52,31 +52,20 @@ row != "" && /^[ \t]*%[[:alnum:]_.]+ = llvm[.]load .* -> f32/ {
     split($0, words, /[ \t]+/)
     scalar_value[current, words[2]] = scalar_slot[current, words[5]]
 }
-row != "" && /^[ \t]*%[[:alnum:]_.]+ = vector[.]broadcast / {
-    split($0, words, /[ \t]+/)
-    broadcast[current, words[2]] = scalar_value[current, words[5]]
-    if (!broadcast[current, words[2]]) fail(row " broadcast lost its scalar parameter")
-}
 row != "" && /^[ \t]*%[[:alnum:]_.]+ = arith[.](divf|subf) / {
     expected = row == "divide" ? "arith.divf" : "arith.subf"
     if (index($0, " = " expected " ") == 0) fail(row " has wrong arithmetic operation")
-    if ($0 ~ /: f32( loc[(]|$)/) scalar[current]++
+    if(current !~ /[$]21simd/) scalar[current]++
     else {
-        operands = $0
-        sub(/^.* = arith[.][a-z]+ /, "", operands)
-        sub(/ : .*$/, "", operands)
-        split(operands, args, /, /)
-        left = broadcast[current, args[1]]
-        right = broadcast[current, args[2]]
-        if (row == "divide" && (!left || right)) fail("divide must broadcast only its left operand")
-        if (row == "subtract" && (left || !right)) fail("subtract must broadcast only its right operand")
-        if ($0 ~ /: vector<4xf32>( loc[(]|$)/) full[current]++
-        else if ($0 ~ /: vector<1xf32>( loc[(]|$)/) tail[current]++
-        else fail(row " has unexpected arithmetic shape")
+        operands=$0;sub(/^.* = arith[.][a-z]+ /,"",operands);sub(/ : .*$/,"",operands);split(operands,args,/, /)
+        left=scalar_value[current,args[1]];right=scalar_value[current,args[2]]
+        if(row=="divide" && (!left || right))fail("divide must use its scalar parameter only on the left")
+        if(row=="subtract" && (left || !right))fail("subtract must use its scalar parameter only on the right")
     }
 }
 /^  }$/ { current = ""; row = "" }
 END {
+ for(f in bodies) {op=family(f)=="divide"?"divf":"subf";full[f]=wf_count(f,op,"f32",1);wf_require(f,op,"f32",5,1)}
     names[1] = "divide"; names[2] = "subtract"
     for (i = 1; i <= 2; i++) {
         name = names[i]
@@ -84,7 +73,7 @@ END {
         plain = targets[name, 1]; qualified = targets[name, 2]
         if (plain == qualified || bodies[plain] != 1 || bodies[qualified] != 1) fail(name " selected incorrect source bodies")
         if (scalar[plain] == 0 || full[plain] || tail[plain]) fail(name " ordinary body must remain scalar")
-        if (scalar[qualified] || full[qualified] != 1 || tail[qualified] != 1) fail(name " needs one four-lane chunk and one exact tail")
+        if (scalar[qualified] || full[qualified] != 1 || tail[qualified] != 0) fail(name " needs one exact logical-five loop")
     }
     if (failed) exit 1
     print "scalar/array division broadcasts the left operand with an exact tail"

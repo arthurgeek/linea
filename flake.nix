@@ -129,6 +129,8 @@
             # takes LLVM IR as an input language -- so no assembler of our own
             # appears here.
             pkgs.llvmPackages.mlir
+            # Target-selected forced-loop vectorization, including -O0.
+            pkgs.llvmPackages.llvm
             pkgs.vulkan-headers
             pkgs.vulkan-loader
             pkgs.spirv-tools

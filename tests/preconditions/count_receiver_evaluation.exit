@@ -1,0 +1,2 @@
+trap
+linea: division by zero at tests/preconditions/count_receiver_evaluation.lin:4:29

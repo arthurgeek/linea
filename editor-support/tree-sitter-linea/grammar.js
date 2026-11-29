@@ -46,6 +46,7 @@ module.exports = grammar({
     // `f[()]` holds a type argument or an index, as the compiler reads it both
     // ways until resolution says what `f` names.
     [$.unit_type, $.unit_expression],
+    [$.self_type, $.literal_type],
     // A label's tuple pattern ends at a comma or its `)`, which the list it
     // sits in also reads; the compiler's own parser reads the pattern first.
     [$.tuple_pattern],
@@ -60,6 +61,8 @@ module.exports = grammar({
     [$.call_type_arguments, $.call_generic_arguments],
     [$._result_type, $._call_listed_type],
     [$._expression, $._call_type],
+    [$._expression, $._call_listed_type],
+    [$._result_type, $._expression, $._call_listed_type],
     [$._expression, $.call_type_arguments],
     [$._expression, $._call_type, $.literal_type],
     [$._result_type, $._expression, $._call_type, $.literal_type],
@@ -581,7 +584,9 @@ module.exports = grammar({
       field('body', $.block),
     ),
 
-    where_clause: $ => prec.right(seq('where', commaSep(choice($.where_predicate, $.source_contract)))),
+    where_clause: $ => prec.right(seq('where', commaSep(choice($.where_predicate, $.source_contract, $.precondition)))),
+
+    precondition: $ => seq('requires', '(', field('condition', $._expression), ')'),
 
     contract_clause: $ => seq('where', commaSep1($.source_contract)),
 
@@ -614,7 +619,7 @@ module.exports = grammar({
     // `-> ()`, so it derives nothing here. `()` inside a result (`Result[(),
     // E]`, `((), ())`) is an ordinary argument or element. A projection's
     // result is never omitted and keeps `_type`.
-    _result_type: $ => choice($.grouped_type, $.tuple_type, $.borrow_type, $.settled_ref_type, $.self_type, $.generic_type, $.array_type, $.callable_type, alias($.identifier, $.type_identifier)),
+    _result_type: $ => choice($.simd_type, $.grouped_type, $.tuple_type, $.borrow_type, $.settled_ref_type, $.self_type, $.generic_type, $.array_type, $.callable_type, alias($.identifier, $.type_identifier)),
 
     // A selection follows its complete type base, including type arguments.
     // Right-associative so a qualified name takes the type arguments that
@@ -647,6 +652,10 @@ module.exports = grammar({
 
     // Concrete counts are expressions; `_` requests a local literal's count.
     array_type: $ => seq('[', field('element', $._type), ';', field('length', choice('_', $._expression)), ']'),
+
+    // A representation request prefixes a type; `simd` stays an ordinary
+    // identifier wherever it is not introduced by `@` in a type position.
+    simd_type: $ => prec.right(seq('@', 'simd', field('type', $._type))),
 
     grouped_type: $ => seq('(', $._type, ')'),
 
@@ -805,6 +814,7 @@ module.exports = grammar({
       // and `Key.Forged(id)` builds a variant where the type is written out --
       // and both are this one token.
       $.identifier,
+      $.self_type,
       $.float_literal,
       $.integer_literal,
       $.string_literal,
@@ -914,7 +924,7 @@ module.exports = grammar({
       optional(alias($.call_generic_arguments, $.type_arguments)),
     )),
     _call_type: $ => choice(alias($.call_generic_type, $.generic_type), alias($.identifier, $.type_identifier), $._type_only),
-    _type_only: $ => choice($.array_type, $.callable_type, $.unit_type, alias($.call_only_generic_type, $.generic_type)),
+    _type_only: $ => choice($.simd_type, $.array_type, $.callable_type, $.unit_type, alias($.call_only_generic_type, $.generic_type)),
     call_only_generic_type: $ => seq(field('name', alias($.identifier, $.type_identifier)), alias($.call_type_arguments, $.type_arguments)),
     call_generic_type: $ => seq(field('name', alias($.identifier, $.type_identifier)), alias($.call_generic_arguments, $.type_arguments)),
     call_generic_arguments: $ => seq(choice('[', postfixBracket()), commaSep1(choice($._call_listed_type, $.integer_literal, $.binary_expression)), ']'),
@@ -1185,11 +1195,11 @@ module.exports = grammar({
     // A named head starts with a nominal path; nested arguments use the full
     // type grammar. Keeping that entry separate lets `self.value` finish as a
     // field expression when no construction brace follows.
-    literal_type: $ => seq(
+    literal_type: $ => choice(seq(alias('Self', $.type_identifier), optional($.type_arguments)), seq(
       alias($.identifier, $.type_identifier),
       repeat(seq('.', alias($.identifier, $.type_identifier))),
       optional($.type_arguments),
-    ),
+    )),
 
     // The contextual form keeps the leading dot and receives its type inward.
     // `.{` is one token so that a statement can begin with one: a newline has

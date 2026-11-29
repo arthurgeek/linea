@@ -504,6 +504,41 @@ A caller can name an argument, as in `tiles_needed(kitchen, tile: 1)`.
 Positional arguments come first; named ones follow in any order. A parameter
 with a default, like `tile: UInt64 = 4`, may be left out.
 
+### Requiring valid inputs
+
+A function can state a relation between its inputs with `where requires(...)`:
+
+```linea
+import std.io
+
+fn active_lanes(active: UInt64, lanes: UInt64) -> UInt64
+where requires(active <= lanes) {
+    active
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println("Using {active_lanes(2, 3)} lanes.")?
+    .Ok(0)
+}
+```
+
+```
+Using 2 lanes.
+```
+
+A direct call with known inputs that make this condition false is a compiler error.
+For dynamic inputs the condition runs at function entry, after each argument
+has been evaluated once in parameter declaration order. A false condition
+traps at the requirement's source location. Arithmetic in a condition keeps its
+usual overflow and division checks, and `&&` and `||` still short circuit.
+
+Requirements can use scalar integer and Boolean parameters, constants, integer
+properties, arithmetic, comparisons, primitive integer conversions and fixed-array
+lengths. Direct record-field predicates are outside this initial domain. They cannot call an
+arbitrary function, mutate a value or perform effects. A function value still
+runs its declaration's entry check; its callable type gains no requirement. Trait implementations inherit omitted
+requirements; an explicit requirement must match the trait's template.
+
 ### A name's case says what it names
 
 A name's first letter says what kind of thing it names. Types, traits, enum

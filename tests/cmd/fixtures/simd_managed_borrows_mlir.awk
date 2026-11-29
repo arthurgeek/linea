@@ -24,11 +24,6 @@ current == "lin.;main" && /func.call @"lin[.];double_and_observe/ {
     if ($0 !~ /: \(!llvm[.]ptr\) -> !llvm[.]ptr /)
         fail("source call changed the ordinary pointer ABI")
 }
-family(current) && /arith[.]addf / {
-    if ($0 ~ /: vector<4xf32>( loc[(]|$)/) vector[current]++
-    else if ($0 ~ /: f32( loc[(]|$)/) scalar[current]++
-    else fail("unexpected addition shape")
-}
 # Follow the ABI pointer's local spill, not an unrelated arithmetic temporary.
 family(current) && /llvm.store %a0, / {
     slot = $3
@@ -44,6 +39,10 @@ family(current) && /func.return / {
 }
 /^  }$/ { current = "" }
 END {
+    for (f in functions) {
+        vector[f]=wf_count(f,"addf","f32",1); scalar[f]=wf_count(f,"addf","f32",0)
+        wf_require(f,"addf","f32",4)
+    }
     if (definitions != 2) fail("expected separate ordinary/requested bodies, found " definitions)
     if (calls != 2) fail("expected both managed source calls, found " calls)
     if (calls == 2) {

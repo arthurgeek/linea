@@ -3,6 +3,7 @@ const testing = std.testing;
 
 const Chain = @import("../support/chain.zig").Chain;
 const types_mod = @import("types.zig");
+const preconditions = @import("preconditions.zig");
 const Typing = types_mod.Typing;
 const TypeId = types_mod.TypeId;
 const CallIndex = types_mod.CallIndex;
@@ -167,115 +168,6 @@ fn appendRoute(typing: *const Typing, gpa: std.mem.Allocator, out: *std.ArrayLis
         try out.appendSlice(gpa, path);
     }
     try out.append(gpa, route_end);
-}
-
-test "a symbol's route is the prefix its alphabet allows, and the separator follows it" {
-    // The shapes that met under dots alone read apart at the first step: the
-    // prefix in the route alphabet, and what follows it.
-    const pairs = [_][2][]const u8{
-        .{ ";_1.helper", "_1;helper" },
-        .{ "A;;_1[W].size", "A;_1;W.size" },
-        .{ "_1;_2.helper", "_1._2;helper" },
-        .{ ";Cell._1[_2]", "Cell;;_1._2" },
-    };
-    for (pairs) |pair| {
-        const left = std.mem.indexOfNone(u8, pair[0], route_alphabet).?;
-        const right = std.mem.indexOfNone(u8, pair[1], route_alphabet).?;
-        const same_prefix = std.mem.eql(u8, pair[0][0..left], pair[1][0..right]);
-        const rest_left = pair[0][left + 1 ..];
-        const rest_right = pair[1][right + 1 ..];
-        const second_left = std.mem.indexOfNone(u8, rest_left, route_alphabet);
-        const second_right = std.mem.indexOfNone(u8, rest_right, route_alphabet);
-        try testing.expect(!same_prefix or !std.meta.eql(second_left, second_right) or
-            !std.mem.eql(u8, rest_left, rest_right));
-    }
-}
-
-test "no generated body's symbol reads as a declaration's" {
-    for (std.enums.values(Kind)) |kind| {
-        const name = @tagName(kind);
-        // The kind is spelled in the route alphabet, so the first byte of the
-        // symbol outside it is the `@` after the kind; a declaration's route
-        // is ended by `;` there instead.
-        try testing.expect(std.mem.indexOfNone(u8, name, route_alphabet) == null);
-        // The one type spelling that puts `@` after a name, a closure type,
-        // which may head a declaration's symbol, is named by no kind.
-        try testing.expect(!std.mem.eql(u8, name, types_mod.closure_type_mark[0 .. types_mod.closure_type_mark.len - 1]));
-    }
-
-    var builder = try Typing.Builder.init(testing.allocator);
-    defer builder.deinit();
-    for (std.enums.values(Kind)) |kind| {
-        const identity: Identity = if (kind == .closure_release or kind == .closure_entry or kind == .closure_settle) .{ .type = .u8 } else .{ .closure = .at(0) };
-        var spelled: std.ArrayList(u8) = .empty;
-        defer spelled.deinit(testing.allocator);
-        try spellGenerated(testing.allocator, &spelled, kind, identity, &.{}, .poison, &.{}, &builder);
-        const name = spelled.items;
-        const at = std.mem.indexOfNone(u8, name, route_alphabet).?;
-        try testing.expectEqualStrings(@tagName(kind), name[0..at]);
-        try testing.expectEqual(@as(u8, '@'), name[at]);
-    }
-}
-
-test "a default's text in a type spelling does not end the list it sits in" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const gpa = arena.allocator();
-    // Two functions whose aggregate defaults are spelled with a `;` after
-    // every part, each instantiated as the argument of one generic. A default
-    // string's text, which may hold `[` and `]` as well, is in the corpus case
-    // that loads the library. Counting separators by character misreads both
-    // symbols; the type grammar does not.
-    const source: @import("../support/source.zig").Source = .{ .path = "defaults.lin", .text =
-        \\@copyable
-        \\struct P { a: UInt8, b: UInt8 }
-        \\fn greet(p: P = P { a = 1, b = 2 }) -> UInt8 { p.a + p.b }
-        \\fn hail(p: P = P { a = 2, b = 1 }) -> UInt8 { p.a + p.b }
-        \\fn id[T](sink t: T) -> T { t }
-        \\fn main() -> UInt8 {
-        \\    let f = id(greet)
-        \\    let g = id(hail)
-        \\    f() + g() - 6
-        \\}
-    };
-    var interner: @import("../support/interner.zig").Interner = .empty;
-    var sink = Sink.init(gpa);
-    const tokens = try @import("../lexer/lexer.zig").tokenize(gpa, &source, .from(0), &sink, &interner);
-    var ast = try @import("../parser/parser.zig").parse(gpa, &source, .from(0), tokens, &sink);
-    var resolved = try @import("resolve.zig").resolveTree(gpa, &ast, &sink);
-    var typing = try typecheck.typecheckTree(gpa, &resolved, &sink);
-    var disposals = try @import("../ownership/check.zig").checkTree(gpa, &resolved, &typing, &sink);
-    defer disposals.deinit(gpa);
-    var instances = try instantiate(gpa, &resolved.expanded, &resolved.resolution, &typing, &disposals, &sink, .program);
-    defer instances.deinit();
-    try testing.expectEqual(@as(u32, 0), sink.error_count);
-
-    var ids: std.ArrayList([]const u8) = .empty;
-    const table = instances.table();
-    for (0..table.count()) |i| {
-        const name = table.get(.at(@intCast(i))).name;
-        if (std.mem.startsWith(u8, name, ";id[")) try ids.append(gpa, name);
-    }
-    try testing.expectEqual(@as(usize, 2), ids.items.len);
-    try testing.expect(!std.mem.eql(u8, ids.items[0], ids.items[1]));
-    for (ids.items) |name| {
-        // The type spelling the argument list holds carries the default's
-        // encoding, so it holds `;` outside any bracket of its own: a
-        // separator is not what ends a part of a symbol.
-        const argument = name[";id[".len .. name.len - 1];
-        var depth: isize = 0;
-        var outside: usize = 0;
-        for (argument) |c| switch (c) {
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            ';' => if (depth <= 0) {
-                outside += 1;
-            },
-            else => {},
-        };
-        try testing.expect(outside > 1);
-        try testing.expect(symbol_names.holds(name));
-    }
 }
 
 /// The bodies the compiler generates rather than a declaration, each spelled
@@ -663,6 +555,83 @@ fn closureKey(pool: *const Typing.Builder, closure: types_mod.ClosureType) Insta
     return .{ .body = .{ .closure = closure.closure }, .args = pool.closureArgs(closure), .self_ty = closure.self_ty, .impl_args = pool.closureImplArgs(closure) };
 }
 
+/// Closure lexical request slots use the exact existing substitution order:
+/// own arguments, selected Self, then enclosing implementation arguments.
+/// The slot describes a source variable, never the current truth of a mode.
+const ClosedClosureArguments = struct {
+    const Argument = struct { parameter: RepresentationFacts.TypeParameterKey, ty: TypeId };
+
+    fn hasSelf(pool: *const Typing, closure: types_mod.ClosureType) bool {
+        const descriptor = pool.closureOf(closure.closure);
+        return closure.self_ty != .poison and descriptor.parameters.owner != .none;
+    }
+
+    fn scopeCount(pool: *const Typing, closure: types_mod.ClosureType) usize {
+        return @as(usize, closure.arg_count) + @intFromBool(hasSelf(pool, closure)) + closure.impl_arg_count;
+    }
+
+    fn count(pool: *const Typing, closure: types_mod.ClosureType) usize {
+        return 2 * scopeCount(pool, closure);
+    }
+
+    fn at(pool: *const Typing, closure: types_mod.ClosureType, ordinal: usize) ?Argument {
+        const width = scopeCount(pool, closure);
+        if (ordinal >= 2 * width) return null;
+        var answer = scopeAt(pool, closure, ordinal % width) orelse return null;
+        if (ordinal >= width) answer.parameter.kind = .construction;
+        return answer;
+    }
+
+    fn scopeAt(pool: *const Typing, closure: types_mod.ClosureType, ordinal: usize) ?Argument {
+        const descriptor = pool.closureOf(closure.closure);
+        if (ordinal < closure.arg_count) return .{ .parameter = .{ .owner = descriptor.enclosing, .ordinal = @intCast(ordinal) }, .ty = pool.closureArgs(closure)[ordinal] };
+        var offset = ordinal - closure.arg_count;
+        if (hasSelf(pool, closure)) {
+            if (offset == 0) return .{
+                .parameter = .{ .owner = if (descriptor.parameters.provided) descriptor.enclosing else descriptor.parameters.owner, .ordinal = if (descriptor.parameters.provided) closure.arg_count else closure.impl_arg_count },
+                .ty = closure.self_ty,
+            };
+            offset -= 1;
+        }
+        if (offset >= closure.impl_arg_count) return null;
+        return .{ .parameter = .{ .owner = descriptor.parameters.owner, .ordinal = @intCast(offset) }, .ty = pool.closureImplArgs(closure)[offset] };
+    }
+
+    fn indexOf(pool: *const Typing, closure: types_mod.ClosureType, parameter: RepresentationFacts.TypeParameterKey) ?u32 {
+        const base = scopeIndexOf(pool, closure, parameter) orelse return null;
+        return std.math.cast(u32, @as(usize, base) + if (parameter.kind == .construction) scopeCount(pool, closure) else 0);
+    }
+
+    fn scopeIndexOf(pool: *const Typing, closure: types_mod.ClosureType, parameter: RepresentationFacts.TypeParameterKey) ?u32 {
+        const descriptor = pool.closureOf(closure.closure);
+        if (parameter.owner == descriptor.enclosing and parameter.ordinal < closure.arg_count) return parameter.ordinal;
+        if (hasSelf(pool, closure)) {
+            const self_owner = if (descriptor.parameters.provided) descriptor.enclosing else descriptor.parameters.owner;
+            const self_ordinal = if (descriptor.parameters.provided) closure.arg_count else closure.impl_arg_count;
+            if (parameter.owner == self_owner and parameter.ordinal == self_ordinal) return closure.arg_count;
+        }
+        if (parameter.owner != descriptor.parameters.owner or parameter.ordinal >= closure.impl_arg_count) return null;
+        return std.math.cast(u32, @as(usize, closure.arg_count) + @intFromBool(hasSelf(pool, closure)) + parameter.ordinal);
+    }
+};
+
+fn requestTypeArgument(pool: *const Typing, ty: TypeId, ordinal: u32) ?TypeId {
+    if (pool.get(ty) == .closure) return if (ClosedClosureArguments.at(pool, pool.get(ty).closure, ordinal)) |argument| argument.ty else null;
+    const instance = pool.instanceOf(ty) orelse return null;
+    const arguments = pool.argsOf(instance);
+    return if (ordinal < arguments.len) arguments[ordinal] else null;
+}
+
+fn appendRequestPath(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const ComponentProjection) !void {
+    for (path) |step| switch (step) {
+        .field => |ordinal| try out.print(gpa, ".f{d}", .{ordinal.index()}),
+        .element => try out.appendSlice(gpa, ".e"),
+        .creator_result => try out.appendSlice(gpa, ".expected_result"),
+        .type_argument => |ordinal| try out.print(gpa, ".t{d}", .{ordinal}),
+        .payload => |part| try out.print(gpa, ".v{d}p{d}", .{ @intFromEnum(part.variant), part.index }),
+    };
+}
+
 /// A sparse, statically demanded component path. Element denotes a summary,
 /// never an individual runtime lane. These keys do not participate in TypeIds.
 fn appendComponentRequests(gpa: std.mem.Allocator, out: *std.ArrayList(u8), requests: []const ComponentRequest) !void {
@@ -670,11 +639,7 @@ fn appendComponentRequests(gpa: std.mem.Allocator, out: *std.ArrayList(u8), requ
     try out.appendSlice(gpa, "!components[");
     for (requests) |request| {
         try out.print(gpa, "{d}", .{request.parameter});
-        for (request.path) |step| switch (step) {
-            .field => |ordinal| try out.print(gpa, ".f{d}", .{ordinal.index()}),
-            .element => try out.appendSlice(gpa, ".e"),
-            .type_argument => |ordinal| try out.print(gpa, ".t{d}", .{ordinal}),
-        };
+        try appendRequestPath(gpa, out, request.path);
         try out.append(gpa, ';');
     }
     try out.append(gpa, ']');
@@ -685,8 +650,63 @@ pub const ComponentProjection = union(enum) {
     element,
     /// Compile-time application port. It names no stored/runtime field.
     type_argument: u32,
+    /// Compile-time creation expectation, never a stored callable field.
+    creator_result,
+    payload: struct { variant: types_mod.VariantOrdinal, index: u32 },
 };
 const ComponentRequest = struct { parameter: u32, path: []const ComponentProjection };
+/// Creation-context result requests are neither runtime parameters nor generic
+/// type parameters. Only demanded positive result paths enter codegen identity.
+const CreatorResultRequest = struct { path: []const ComponentProjection };
+const SchemaRequest = struct { input: RepresentationFacts.SchemaInputId, path: []const ComponentProjection };
+
+fn schemaRequestLess(_: void, a: SchemaRequest, b: SchemaRequest) bool {
+    if (a.input != b.input) return @intFromEnum(a.input) < @intFromEnum(b.input);
+    return componentRequestLess({}, .{ .parameter = 0, .path = a.path }, .{ .parameter = 0, .path = b.path });
+}
+
+fn schemaRequestsEqual(a: []const SchemaRequest, b: []const SchemaRequest) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (left.input != right.input or left.path.len != right.path.len) return false;
+        for (left.path, right.path) |x, y| if (!std.meta.eql(x, y)) return false;
+    }
+    return true;
+}
+
+fn appendSchemaRequests(gpa: std.mem.Allocator, out: *std.ArrayList(u8), requests: []const SchemaRequest) !void {
+    if (requests.len == 0) return;
+    try out.appendSlice(gpa, "!schemas[");
+    for (requests) |request| {
+        try out.print(gpa, "{d}", .{@intFromEnum(request.input)});
+        try appendRequestPath(gpa, out, request.path);
+        try out.append(gpa, ';');
+    }
+    try out.append(gpa, ']');
+}
+
+fn creatorResultLess(_: void, a: CreatorResultRequest, b: CreatorResultRequest) bool {
+    return componentRequestLess({}, .{ .parameter = 0, .path = a.path }, .{ .parameter = 0, .path = b.path });
+}
+
+fn creatorResultsEqual(a: []const CreatorResultRequest, b: []const CreatorResultRequest) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x.path.len != y.path.len) return false;
+        for (x.path, y.path) |left, right| if (!std.meta.eql(left, right)) return false;
+    }
+    return true;
+}
+
+fn appendCreatorResults(gpa: std.mem.Allocator, out: *std.ArrayList(u8), requests: []const CreatorResultRequest) !void {
+    if (requests.len == 0) return;
+    try out.appendSlice(gpa, "!expected_result[");
+    for (requests) |request| {
+        try appendRequestPath(gpa, out, request.path);
+        try out.append(gpa, ';');
+    }
+    try out.append(gpa, ']');
+}
 /// Positive compile-time type requests, separate from value/capture modes.
 /// Paths denote demanded components, never runtime lanes or ABI arguments.
 pub const TypeRequest = struct { parameter: RepresentationFacts.TypeParameterKey, path: []const ComponentProjection };
@@ -725,6 +745,15 @@ fn copyTypeRequests(gpa: std.mem.Allocator, requests: []const TypeRequest) ![]Ty
     return copyRequestPaths(TypeRequest, gpa, requests);
 }
 
+fn hashTypeRequests(h: *std.hash.Wyhash, requests: []const TypeRequest) void {
+    h.update(std.mem.asBytes(&requests.len));
+    for (requests) |request| {
+        std.hash.autoHash(h, request.parameter);
+        h.update(std.mem.asBytes(&request.path.len));
+        for (request.path) |step| hashProjection(h, step);
+    }
+}
+
 fn typeRequestsEqual(a: []const TypeRequest, b: []const TypeRequest) bool {
     if (a.len != b.len) return false;
     for (a, b) |left, right| {
@@ -737,6 +766,7 @@ fn typeRequestsEqual(a: []const TypeRequest, b: []const TypeRequest) bool {
 fn typeRequestLess(_: void, a: TypeRequest, b: TypeRequest) bool {
     if (a.parameter.owner != b.parameter.owner) return a.parameter.owner.index() < b.parameter.owner.index();
     if (a.parameter.ordinal != b.parameter.ordinal) return a.parameter.ordinal < b.parameter.ordinal;
+    if (a.parameter.kind != b.parameter.kind) return a.parameter.kind == .written;
     return componentRequestLess({}, .{ .parameter = 0, .path = a.path }, .{ .parameter = 0, .path = b.path });
 }
 
@@ -810,6 +840,7 @@ fn appendTypeRequests(gpa: std.mem.Allocator, out: *std.ArrayList(u8), requests:
         fn less(_: void, a: Named, b: Named) bool {
             const order = std.mem.order(u8, a.owner, b.owner);
             if (order != .eq) return order == .lt;
+            if (a.request.parameter.kind != b.request.parameter.kind) return @intFromEnum(a.request.parameter.kind) < @intFromEnum(b.request.parameter.kind);
             if (a.request.parameter.ordinal != b.request.parameter.ordinal) return a.request.parameter.ordinal < b.request.parameter.ordinal;
             return componentRequestLess({}, .{ .parameter = 0, .path = a.request.path }, .{ .parameter = 0, .path = b.request.path });
         }
@@ -817,12 +848,9 @@ fn appendTypeRequests(gpa: std.mem.Allocator, out: *std.ArrayList(u8), requests:
     try out.appendSlice(gpa, "!types[");
     for (named) |row| {
         const request = row.request;
+        if (request.parameter.kind == .construction) try out.append(gpa, 'h');
         try out.print(gpa, "{d}:{s}:{d}", .{ row.owner.len, row.owner, request.parameter.ordinal });
-        for (request.path) |step| switch (step) {
-            .field => |ordinal| try out.print(gpa, ".f{d}", .{ordinal.index()}),
-            .element => try out.appendSlice(gpa, ".e"),
-            .type_argument => |ordinal| try out.print(gpa, ".t{d}", .{ordinal}),
-        };
+        try appendRequestPath(gpa, out, request.path);
         try out.append(gpa, ';');
     }
     try out.append(gpa, ']');
@@ -832,9 +860,13 @@ fn hashProjection(hash: *std.hash.Wyhash, projection: ComponentProjection) void 
     const tag_byte: u8 = @intFromEnum(std.meta.activeTag(projection));
     hash.update(&.{tag_byte});
     switch (projection) {
-        .element => {},
+        .element, .creator_result => {},
         .field => |ordinal| hash.update(std.mem.asBytes(&@as(u32, ordinal.index()))),
         .type_argument => |ordinal| hash.update(std.mem.asBytes(&ordinal)),
+        .payload => |part| {
+            std.hash.autoHash(hash, part.variant);
+            std.hash.autoHash(hash, part.index);
+        },
     }
 }
 
@@ -850,20 +882,60 @@ fn componentRequestsEqual(a: []const ComponentRequest, b: []const ComponentReque
 fn componentRequestLess(_: void, a: ComponentRequest, b: ComponentRequest) bool {
     if (a.parameter != b.parameter) return a.parameter < b.parameter;
     for (a.path[0..@min(a.path.len, b.path.len)], b.path[0..@min(a.path.len, b.path.len)]) |left, right| {
-        const x: u64 = switch (left) {
+        const x: u128 = switch (left) {
             .element => 0,
+            .creator_result => @as(u128, 2) << 64,
             .field => |ordinal| @as(u64, ordinal.index()) * 2 + 1,
             .type_argument => |ordinal| @as(u64, ordinal) * 2 + 2,
+            .payload => |part| (@as(u128, 1) << 64) | (@as(u128, @intFromEnum(part.variant)) << 32) | part.index,
         };
-        const y: u64 = switch (right) {
+        const y: u128 = switch (right) {
             .element => 0,
+            .creator_result => @as(u128, 2) << 64,
             .field => |ordinal| @as(u64, ordinal.index()) * 2 + 1,
             .type_argument => |ordinal| @as(u64, ordinal) * 2 + 2,
+            .payload => |part| (@as(u128, 1) << 64) | (@as(u128, @intFromEnum(part.variant)) << 32) | part.index,
         };
         if (x != y) return x < y;
     }
     return a.path.len < b.path.len;
 }
+
+/// Closed codegen request profiles have their own identity. They describe
+/// request behavior only; they never identify owners, storage, or alias sets.
+pub const RequestProfileId = enum(u32) {
+    none = 0,
+    ordinary = 1,
+    _,
+
+    fn index(self: @This()) usize {
+        std.debug.assert(self != .none);
+        return @intFromEnum(self) - 1;
+    }
+};
+
+const RequestProfiles = struct {
+    const Mode = enum { ordinary, requested, unknown };
+    const Node = struct {
+        logical_type: TypeId,
+        mode: Mode,
+        fields: std.AutoHashMapUnmanaged(ComponentProjection, RequestProfileId) = .empty,
+    };
+    nodes: std.MultiArrayList(Node) = .empty,
+
+    fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
+        for (self.nodes.items(.fields)) |*fields| fields.deinit(gpa);
+        self.nodes.deinit(gpa);
+    }
+
+    fn add(self: *@This(), gpa: std.mem.Allocator, ty: TypeId, mode: Mode) !RequestProfileId {
+        const id: RequestProfileId = @enumFromInt(std.math.cast(u32, self.nodes.len + 1) orelse return error.OutOfMemory);
+        try self.nodes.append(gpa, .{ .logical_type = ty, .mode = mode });
+        return id;
+    }
+};
+
+pub const ProtocolRole = RepresentationFacts.ProtocolRole;
 
 pub const InstanceKey = struct {
     /// Canonical parameter/component order for this concrete logical body.
@@ -871,10 +943,32 @@ pub const InstanceKey = struct {
     representations: []const bool = &.{},
     component_requests: []const ComponentRequest = &.{},
     type_requests: []const TypeRequest = &.{},
+    input_profiles: []const RequestProfileId = &.{},
+    creator_results: []const CreatorResultRequest = &.{},
+    schema_requests: []const SchemaRequest = &.{},
     body: BodyOrigin,
     args: []const TypeId,
     self_ty: TypeId,
     impl_args: []const TypeId = &.{},
+
+    /// Every field outside canonical logical body/substitution identity is
+    /// supplied representation input. New slice channels participate without
+    /// a second hand-maintained list; an unknown shape conservatively keeps
+    /// request settlement until its meaning is explicitly classified here.
+    pub fn hasSuppliedRepresentationInputs(self: InstanceKey) bool {
+        inline for (@typeInfo(InstanceKey).@"struct".fields) |field| {
+            if (comptime std.mem.eql(u8, field.name, "body") or std.mem.eql(u8, field.name, "args") or std.mem.eql(u8, field.name, "self_ty") or std.mem.eql(u8, field.name, "impl_args")) continue;
+            switch (@typeInfo(field.type)) {
+                .pointer => |pointer| {
+                    if (comptime pointer.size == .slice) {
+                        if (@field(self, field.name).len != 0) return true;
+                    } else return true;
+                },
+                else => return true,
+            }
+        }
+        return false;
+    }
 
     /// What the index files a key under, as one number. Hashed and then
     /// verified, because only the comparison decides that two keys are one.
@@ -912,12 +1006,20 @@ pub const InstanceKey = struct {
             h.update(std.mem.asBytes(&request.path.len));
             for (request.path) |step| hashProjection(&h, step);
         }
-        h.update(std.mem.asBytes(&self.type_requests.len));
-        for (self.type_requests) |request| {
-            std.hash.autoHash(&h, request.parameter);
+        hashTypeRequests(&h, self.type_requests);
+        h.update(std.mem.asBytes(&self.creator_results.len));
+        for (self.creator_results) |request| {
             h.update(std.mem.asBytes(&request.path.len));
             for (request.path) |step| hashProjection(&h, step);
         }
+        h.update(std.mem.asBytes(&self.schema_requests.len));
+        for (self.schema_requests) |request| {
+            std.hash.autoHash(&h, request.input);
+            h.update(std.mem.asBytes(&request.path.len));
+            for (request.path) |step| hashProjection(&h, step);
+        }
+        h.update(std.mem.asBytes(&self.input_profiles.len));
+        h.update(std.mem.sliceAsBytes(self.input_profiles));
         return h.final();
     }
 
@@ -928,7 +1030,8 @@ pub const InstanceKey = struct {
             std.mem.eql(TypeId, self.impl_args, other.impl_args) and
             std.mem.eql(bool, self.representations, other.representations) and
             componentRequestsEqual(self.component_requests, other.component_requests) and
-            typeRequestsEqual(self.type_requests, other.type_requests);
+            typeRequestsEqual(self.type_requests, other.type_requests) and
+            std.mem.eql(RequestProfileId, self.input_profiles, other.input_profiles) and creatorResultsEqual(self.creator_results, other.creator_results) and schemaRequestsEqual(self.schema_requests, other.schema_requests);
     }
 };
 
@@ -965,6 +1068,110 @@ pub const InstanceId = @import("ids.zig").InstanceId;
 /// a consumer holding it can ask which instances exist and cannot cause one
 /// to. Lowering resolves keys through this view rather than the instance
 /// builder; missing required keys are compiler defects.
+/// Stable ownership for per-input schema question identities. The contexts
+/// contain only logical body identity, copied once per distinct context; they
+/// do not contain value origins, modes, or borrowed normalizer data.
+const RequestSchemaInputs = struct {
+    const ContextId = enum(u32) {
+        _,
+        fn index(self: @This()) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const QuestionId = enum(u32) {
+        _,
+        fn index(self: @This()) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const InputId = RepresentationFacts.SchemaInputId;
+    const ContextHash = struct {
+        pub fn hash(_: @This(), key: InstanceKey) u64 {
+            return key.hash();
+        }
+        pub fn eql(_: @This(), first: InstanceKey, second: InstanceKey) bool {
+            return first.eql(second);
+        }
+    };
+    const QuestionKey = struct {
+        owner: ContextId,
+        input: u32,
+        formal: ContextId,
+        formal_input: u32,
+        schema: bool,
+    };
+    const Question = struct { key: QuestionKey, ports: std.ArrayList(InputId) = .empty };
+    const PortKey = struct { question: QuestionId, parameter: RepresentationFacts.TypeParameterKey };
+    const Port = struct { key: PortKey, ty: TypeId, arguments_only: bool };
+    contexts: std.ArrayList(InstanceKey) = .empty,
+    context_index: std.HashMapUnmanaged(InstanceKey, ContextId, ContextHash, std.hash_map.default_max_load_percentage) = .empty,
+    questions: std.ArrayList(Question) = .empty,
+    question_index: std.AutoHashMapUnmanaged(QuestionKey, QuestionId) = .empty,
+    ports: std.ArrayList(Port) = .empty,
+    port_index: std.AutoHashMapUnmanaged(PortKey, InputId) = .empty,
+
+    fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
+        for (self.contexts.items) |key| {
+            gpa.free(key.args);
+            gpa.free(key.impl_args);
+        }
+        self.contexts.deinit(gpa);
+        self.context_index.deinit(gpa);
+        for (self.questions.items) |*question| question.ports.deinit(gpa);
+        self.questions.deinit(gpa);
+        self.question_index.deinit(gpa);
+        self.ports.deinit(gpa);
+        self.port_index.deinit(gpa);
+    }
+
+    fn internContext(self: *@This(), gpa: std.mem.Allocator, source: InstanceKey) !ContextId {
+        // Reuse the instance key's single identity implementation with its
+        // representation channels absent. This is a logical namespace only.
+        const key: InstanceKey = .{ .body = source.body, .args = source.args, .self_ty = source.self_ty, .impl_args = source.impl_args };
+        const entry = try self.context_index.getOrPut(gpa, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.context_index.remove(key);
+        const args = try gpa.dupe(TypeId, key.args);
+        errdefer gpa.free(args);
+        const impl_args = try gpa.dupe(TypeId, key.impl_args);
+        errdefer gpa.free(impl_args);
+        const id: ContextId = @enumFromInt(std.math.cast(u32, self.contexts.items.len) orelse return error.OutOfMemory);
+        const owned: InstanceKey = .{ .body = key.body, .args = args, .self_ty = key.self_ty, .impl_args = impl_args };
+        try self.contexts.append(gpa, owned);
+        entry.key_ptr.* = owned;
+        entry.value_ptr.* = id;
+        return id;
+    }
+
+    fn internQuestion(self: *@This(), gpa: std.mem.Allocator, key: QuestionKey) !QuestionId {
+        const entry = try self.question_index.getOrPut(gpa, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.question_index.remove(key);
+        const id: QuestionId = @enumFromInt(std.math.cast(u32, self.questions.items.len) orelse return error.OutOfMemory);
+        try self.questions.append(gpa, .{ .key = key });
+        entry.value_ptr.* = id;
+        return id;
+    }
+
+    fn internPort(self: *@This(), gpa: std.mem.Allocator, question: QuestionId, parameter: RepresentationFacts.TypeParameterKey, ty: TypeId, arguments_only: bool) !InputId {
+        const key: PortKey = .{ .question = question, .parameter = parameter };
+        const entry = try self.port_index.getOrPut(gpa, key);
+        if (entry.found_existing) {
+            const before = self.ports.items[entry.value_ptr.index()];
+            std.debug.assert(before.ty == ty and before.arguments_only == arguments_only);
+            return entry.value_ptr.*;
+        }
+        errdefer _ = self.port_index.remove(key);
+        const id: InputId = @enumFromInt(std.math.cast(u32, self.ports.items.len) orelse return error.OutOfMemory);
+        const output = &self.questions.items[question.index()].ports;
+        try output.ensureUnusedCapacity(gpa, 1);
+        try self.ports.append(gpa, .{ .key = key, .ty = ty, .arguments_only = arguments_only });
+        output.appendAssumeCapacity(id);
+        entry.value_ptr.* = id;
+        return id;
+    }
+};
+
 pub const InstanceTable = struct {
     representation_facts: *const RepresentationMap = &no_representation_facts,
     representation_graph: ?*const RepresentationFacts.Graph = null,
@@ -997,8 +1204,9 @@ pub const InstanceTable = struct {
     pub fn modeAt(self: *const InstanceTable, instance: InstanceId, expression: ExprId, placement: ?@import("../ownership/cfg.zig").Placement) bool {
         const facts = self.factsFor(instance) orelse
             @panic("compiler defect: representation instance was not discovered");
-        const graph = self.representation_graph orelse
-            @panic("compiler defect: representation graph was not retained");
+        std.debug.assert(facts.state == .sealed);
+        // An absent published graph is the checked ordinary source route.
+        const graph = self.representation_graph orelse return false;
         if (placement) |site| {
             const fact = facts.placed_expressions.get(.{ .expression = expression, .placement = site }) orelse
                 @panic("compiler defect: placed SIMD expression fact was not discovered");
@@ -1006,6 +1214,19 @@ pub const InstanceTable = struct {
             return graph.qualified(fact);
         }
         return facts.expressionMode(graph, expression);
+    }
+
+    pub fn erasedClosureTarget(self: *const InstanceTable, instance: InstanceId) ?InstanceId {
+        const facts = self.factsFor(instance) orelse return null;
+        std.debug.assert(facts.state == .sealed);
+        return facts.erased_callable;
+    }
+
+    pub fn protocolAt(self: *const InstanceTable, instance: InstanceId, head: ExprId, placement: ?@import("../ownership/cfg.zig").Placement, role: ProtocolRole) ?InstanceId {
+        const facts = self.factsFor(instance) orelse return null;
+        std.debug.assert(facts.state == .sealed);
+        const selected = facts.protocol_calls.get(.{ .expression = head, .placement = placement, .role = role }) orelse return null;
+        return selected.callee;
     }
 
     pub fn callAt(self: *const InstanceTable, instance: InstanceId, expression: ExprId, placement: ?@import("../ownership/cfg.zig").Placement) ?InstanceId {
@@ -1160,6 +1381,14 @@ const RequestWork = if (@import("builtin").is_test) struct {
     view_queries: usize = 0,
     view_edges: usize = 0,
     view_seed_steps: usize = 0,
+    schema_paths: usize = 0,
+    schema_sources: usize = 0,
+    schema_steps: usize = 0,
+    projection_events: usize = 0,
+    unique_projections: usize = 0,
+    incident_visits: usize = 0,
+    max_degree: usize = 0,
+    transport_edges: usize = 0,
 } else void;
 
 pub const TableBuilder = struct {
@@ -1176,7 +1405,9 @@ pub const TableBuilder = struct {
     reference_targets: std.ArrayList(InstanceId) = .empty,
     reference_ranges: std.ArrayList(InstanceReferences) = .empty,
     representation_facts: RepresentationMap = .empty,
-    representation_graph: RepresentationFacts.Graph,
+    representation_graph: ?RepresentationFacts.Graph = null,
+    request_profiles: RequestProfiles = .{},
+    schema_inputs: RequestSchemaInputs = .{},
 
     /// Which entries carry each key, so interning is a walk of one chain
     /// rather than of everything discovered so far.
@@ -1195,7 +1426,7 @@ pub const TableBuilder = struct {
     layouts: ?LayoutDecls = null,
 
     pub fn init(gpa: std.mem.Allocator) TableBuilder {
-        return .{ .gpa = gpa, .representation_graph = RepresentationFacts.Graph.init(gpa) };
+        return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *TableBuilder) void {
@@ -1206,6 +1437,9 @@ pub const TableBuilder = struct {
             self.gpa.free(i.key.args);
             self.gpa.free(i.key.impl_args);
             self.gpa.free(i.key.representations);
+            self.gpa.free(i.key.input_profiles);
+            freeRequestPaths(self.gpa, i.key.creator_results);
+            freeRequestPaths(self.gpa, i.key.schema_requests);
             freeComponentRequests(self.gpa, i.key.component_requests);
             freeTypeRequests(self.gpa, i.key.type_requests);
             self.gpa.free(i.name);
@@ -1219,7 +1453,9 @@ pub const TableBuilder = struct {
             self.gpa.destroy(row.*);
         }
         self.representation_facts.deinit(self.gpa);
-        self.representation_graph.deinit();
+        if (self.representation_graph) |*graph| graph.deinit();
+        self.request_profiles.deinit(self.gpa);
+        self.schema_inputs.deinit(self.gpa);
         self.instances.deinit(self.gpa);
         self.keyed.deinit(self.gpa);
     }
@@ -1243,6 +1479,9 @@ pub const TableBuilder = struct {
             key.representations = &.{};
             key.component_requests = &.{};
             key.type_requests = &.{};
+            key.input_profiles = &.{};
+            key.creator_results = &.{};
+            key.schema_requests = &.{};
         }
         const filed = key.hash();
         var run = self.keyed.walk(filed);
@@ -1260,6 +1499,12 @@ pub const TableBuilder = struct {
         errdefer self.gpa.free(owned_impl);
         const owned_modes = try self.gpa.dupe(bool, key.representations);
         errdefer self.gpa.free(owned_modes);
+        const owned_schema_requests = try copyRequestPaths(SchemaRequest, self.gpa, key.schema_requests);
+        errdefer freeRequestPaths(self.gpa, owned_schema_requests);
+        const owned_creator_results = try copyRequestPaths(CreatorResultRequest, self.gpa, key.creator_results);
+        errdefer freeRequestPaths(self.gpa, owned_creator_results);
+        const owned_profiles = try self.gpa.dupe(RequestProfileId, key.input_profiles);
+        errdefer self.gpa.free(owned_profiles);
         const owned_components = try copyComponentRequests(self.gpa, key.component_requests);
         errdefer freeComponentRequests(self.gpa, owned_components);
         const owned_type_requests = try copyTypeRequests(self.gpa, key.type_requests);
@@ -1268,7 +1513,7 @@ pub const TableBuilder = struct {
             const names = self.request_owner_names orelse @panic("compiler defect: type requests outside source instance discovery");
             break :scope names.scope(key.body, pool);
         };
-        const name = switch (key.body) {
+        var name = switch (key.body) {
             .declaration => |decl| try symbolFor(self.gpa, &program.ast, program, decl, owned, pool, key.self_ty, owned_impl, owned_modes, owned_components, owned_type_requests, request_scope),
             .closure => |closure| try symbolForGenerated(self.gpa, .lambda, .{ .closure = closure }, owned, key.self_ty, owned_impl, pool, owned_modes, owned_components, owned_type_requests, request_scope),
             .closure_release => |closure| try symbolForGenerated(self.gpa, .closure_release, .{ .type = closure }, owned, key.self_ty, owned_impl, pool, owned_modes, owned_components, owned_type_requests, request_scope),
@@ -1278,9 +1523,30 @@ pub const TableBuilder = struct {
             .built_in => |built_in| try symbolForGenerated(self.gpa, .built_in, .{ .member = .{ .program = program, .trait = built_in.trait, .member = built_in.member } }, &.{built_in.receiver}, key.self_ty, owned_impl, pool, owned_modes, owned_components, owned_type_requests, request_scope),
         };
         errdefer self.gpa.free(name);
+        if (owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
+            var profile_name: std.ArrayList(u8) = .empty;
+            defer profile_name.deinit(self.gpa);
+            try profile_name.appendSlice(self.gpa, name);
+            if (owned_profiles.len != 0) {
+                try profile_name.appendSlice(self.gpa, "!profiles[");
+                for (owned_profiles, 0..) |profile, ordinal| {
+                    if (ordinal != 0) try profile_name.append(self.gpa, ',');
+                    try profile_name.print(self.gpa, "{d}", .{@intFromEnum(profile)});
+                }
+                try profile_name.append(self.gpa, ']');
+            }
+            try appendCreatorResults(self.gpa, &profile_name, owned_creator_results);
+            try appendSchemaRequests(self.gpa, &profile_name, owned_schema_requests);
+            var bounded: std.ArrayList(u8) = .empty;
+            errdefer bounded.deinit(self.gpa);
+            try symbol_names.appendBounded(self.gpa, &bounded, profile_name.items);
+            const complete = try bounded.toOwnedSlice(self.gpa);
+            self.gpa.free(name);
+            name = complete;
+        }
         const claimed: u32 = @intCast(self.instances.items.len);
         try self.instances.append(self.gpa, .{
-            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .component_requests = owned_components, .type_requests = owned_type_requests },
+            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .component_requests = owned_components, .type_requests = owned_type_requests, .input_profiles = owned_profiles, .creator_results = owned_creator_results, .schema_requests = owned_schema_requests },
             .name = name,
         });
         errdefer _ = self.instances.pop();
@@ -1291,7 +1557,7 @@ pub const TableBuilder = struct {
     /// The finished view. The builder still owns the memory; nothing about the
     /// view can grow it.
     pub fn table(self: *const TableBuilder) InstanceTable {
-        return .{ .representation_facts = &self.representation_facts, .representation_graph = &self.representation_graph, .instances = self.instances.items, .keyed = &self.keyed, .release_plans = &self.release_plans, .implementation_rows = self.implementation_rows, .zeroed_allocator = self.zeroed_allocator, .extern_symbols = self.extern_symbols };
+        return .{ .representation_facts = &self.representation_facts, .representation_graph = if (self.representation_graph) |*graph| graph else null, .instances = self.instances.items, .keyed = &self.keyed, .release_plans = &self.release_plans, .implementation_rows = self.implementation_rows, .zeroed_allocator = self.zeroed_allocator, .extern_symbols = self.extern_symbols };
     }
 };
 
@@ -1303,8 +1569,11 @@ pub const TableBuilder = struct {
 pub const Instantiation = struct {
     builder: TableBuilder,
     pool: Typing.Builder,
+    /// Selected case identities only; no retained pointers into resolution.
+    case_roots: std.AutoHashMapUnmanaged(DeclId, void) = .empty,
 
     pub fn deinit(self: *Instantiation) void {
+        self.case_roots.deinit(self.builder.gpa);
         self.builder.deinit();
         self.pool.deinit();
     }
@@ -1331,11 +1600,27 @@ pub fn instantiate(
     sink: *Sink,
     purpose: Purpose,
 ) !Instantiation {
+    return instantiateCases(gpa, program, resolution, typing, disposals, sink, purpose, resolution.tests);
+}
+
+/// Select only these validated test/benchmark roots. Ordinary program roots
+/// remain defined by purpose; no source checking or resolution is repeated.
+pub fn instantiateCases(
+    gpa: std.mem.Allocator,
+    program: *const ExpandedProgram,
+    resolution: *const Resolution,
+    typing: *const Typing,
+    disposals: *const DisposalPlan,
+    sink: *Sink,
+    purpose: Purpose,
+    cases: []const Resolution.Test,
+) !Instantiation {
     var out: Instantiation = .{
         .builder = TableBuilder.init(gpa),
         .pool = try Typing.Builder.reopen(gpa, typing),
     };
     errdefer out.deinit();
+    if (purpose != .program) for (cases) |case| try out.case_roots.put(gpa, case.decl, {});
     var request_names: TypeRequestOwnerNames = .{ .program = program, .resolution = resolution };
     defer request_names.deinit(gpa);
     out.builder.request_owner_names = &request_names;
@@ -1361,7 +1646,7 @@ pub fn instantiate(
                 }
             }
         },
-        .tests, .benchmarks => try seedDispatcher(&out, program, resolution, typing),
+        .tests, .benchmarks => try seedDispatcher(&out, program, typing, cases),
     }
 
     var at: u32 = 0;
@@ -1598,12 +1883,12 @@ pub const CaseReporters = struct {
 fn seedDispatcher(
     self: *Instantiation,
     program: *const ExpandedProgram,
-    resolution: *const Resolution,
     typing: *const Typing,
+    cases: []const Resolution.Test,
 ) !void {
     const selected = generatedCall(program, "selected");
     const reporters = CaseReporters.init(program);
-    for (resolution.tests) |test_case| {
+    for (cases) |test_case| {
         if (selected != DeclId.none) _ = try internRoot(self, program, selected, &.{});
         _ = try internRoot(self, program, test_case.decl, &.{});
 
@@ -1807,6 +2092,16 @@ fn discoverReporting(
         _ = try walk.through(typing.bindingType(parameter));
     }
 
+    // Entry guards contribute exactly the same concrete dependencies as
+    // ordinary expressions, under their accepted authored lexical scope.
+    if (try preconditions.EntryScope.init(gpa, ast, resolution, typing, pool, instance)) |entry_scope| {
+        var scope = entry_scope;
+        defer scope.deinit(gpa);
+        const saved = walk.instance;
+        walk.instance = scope.instance;
+        defer walk.instance = saved;
+        for (ast.declPreconditions(scope.owner)) |requirement| try walk.expr(requirement.condition);
+    }
     if (source.body != ExprId.none) try walk.expr(source.body);
 }
 
@@ -1889,7 +2184,7 @@ const Discovery = struct {
                 .constructor => |constructor| {
                     _ = try self.reference(.{ .body = .{ .constructor = constructor }, .args = self.instance.args, .self_ty = self.instance.self_ty, .impl_args = self.instance.impl_args });
                 },
-                .closure => try self.closureReached(value.closure_type, null),
+                .closure => try self.closureReached(value.closure_type, id),
                 .declared => |decl| {
                     const args = try self.gpa.alloc(TypeId, value.type_args.len);
                     defer self.gpa.free(args);
@@ -2168,6 +2463,7 @@ const Discovery = struct {
             .indirect, .erased => return,
         };
         if (try self.renderedInterpolation(id, named)) return;
+        try self.checkConstantPreconditions(normal, named);
 
         var decl = named;
         var held = TypeId.poison;
@@ -2209,7 +2505,10 @@ const Discovery = struct {
             defer self.gpa.free(settled);
             for (recorded_args, 0..) |arg, i| settled[i] = try self.through(arg);
             const body = self.raw_accesses.erasedBody(decl, settled).?;
-            _ = try self.reference(.{ .body = body, .args = &.{}, .self_ty = .poison });
+            if (decl == self.raw_accesses.closure_entry)
+                try self.internCalled(id, .{ .body = body, .args = &.{}, .self_ty = .poison })
+            else
+                _ = try self.reference(.{ .body = body, .args = &.{}, .self_ty = .poison });
             return;
         }
         if (self.typing.lowers(decl) and !self.raw_accesses.selectsGpu(decl)) return;
@@ -2219,6 +2518,31 @@ const Discovery = struct {
         defer self.gpa.free(args);
         for (recorded, 0..) |arg, i| args[i] = try self.through(arg);
         try self.internCalled(id, .{ .body = .{ .declaration = decl }, .args = args, .self_ty = held, .impl_args = impl_args });
+    }
+
+    /// No predicate work exists for ordinary calls. Accepted generic arguments
+    /// are composed through the caller before the shared scalar evaluation.
+    fn checkConstantPreconditions(self: *Discovery, call_row: types_mod.NormalizedCall, declaration: DeclId) !void {
+        var scope = (try preconditions.CallScope.init(self.gpa, self.ast, self.resolution, self.typing, self.pool, call_row, self.instance, typecheck.bodyParametersOf(self.ast, self.resolution, self.typing, declaration))) orelse return;
+        defer scope.deinit(self.gpa);
+        var evaluation: preconditions.Evaluation = .{
+            .gpa = self.gpa,
+            .ast = self.ast,
+            .resolution = self.resolution,
+            .typing = self.typing,
+            .calls = self.calls,
+            .pool = self.pool,
+            .caller = self.instance,
+            .call = call_row,
+            .callee = scope.instance,
+        };
+        defer evaluation.deinit();
+        for (self.ast.declPreconditions(scope.instance.decl)) |requirement| {
+            const value = try evaluation.value(requirement.condition);
+            if (value != .truth or value.truth) continue;
+            try self.sink.addError(.t_precondition, self.ast.fileOfExpr(call_row.at), self.ast.exprSpan(call_row.at), "constant arguments do not satisfy the function's precondition", "this call makes a required predicate false");
+            break;
+        }
     }
 
     /// The body a call or a function value naming `named` reaches through
@@ -2433,8 +2757,12 @@ const Discovery = struct {
         // `for x in &it` advances the iterator itself, so only its `next` is
         // reached.
         if (tag == .for_ and self.ast.exprTag(head) == .marked) {
-            if (try self.implemented(iterator, next, &.{}, walked, id)) |steps|
-                try self.internImplemented(steps);
+            if (try self.implemented(iterator, next, &.{}, walked, id)) |steps| {
+                const target = try self.table.intern(.{ .body = .{ .declaration = steps.member }, .args = &.{}, .self_ty = steps.held, .impl_args = steps.impl_args }, self.program, self.pool);
+                const facts = self.table.representation_facts.get(self.owner).?;
+                const answers = try self.pool.settledBy(steps.row, next.?, steps.impl_args) orelse return;
+                try facts.protocol_calls.put(self.gpa, .{ .expression = head, .role = .next }, .{ .callee = target.id, .trait = iterator.?, .receiver = walked, .answers = answers });
+            }
             return;
         }
         if (tag == .for_) {
@@ -2481,6 +2809,7781 @@ const Discovery = struct {
         }
     }
 };
+
+/// Producer-owned request topology and logical call sites. Shared summaries
+/// settle before root-reachable concrete contexts are materialized.
+const RequestFlow = struct {
+    const FactId = RepresentationFacts.FactId;
+    const Writeback = struct { parameter: u32, destination: FactId };
+    const KeptReceipt = struct { caller: InstanceId, callback: FactId, address: FactId, address_parameter: u8 };
+    /// A dependency on one accepted call's argument substitution. Unlike a
+    /// lexical parameter, equal logical types at other calls do not share it.
+    const CallTypeInputKey = struct {
+        caller: InstanceId,
+        logical: InstanceId,
+        expression: ExprId,
+        placement: ?@import("../ownership/cfg.zig").Placement,
+        parameter: RepresentationFacts.TypeParameterKey,
+    };
+    const Call = struct {
+        caller: InstanceId,
+        site: union(enum) { source: ExprId, address: ExprId, generated: enum { erased_closure } },
+        placement: ?@import("../ownership/cfg.zig").Placement = null,
+        logical: InstanceId,
+        /// Source value bindings and an optional tagged analysis-only body
+        /// environment. Lowering reads accepted syntax operands, never this.
+        arguments: []FactId,
+        result: ?FactId,
+        closed_environment: ?FactId = null,
+        creator_result: ?FactId = null,
+        kept_output: ?FactId = null,
+        kept_input: bool = false,
+        kept_bound: bool = false,
+        writebacks: []Writeback,
+        type_arguments: std.AutoHashMapUnmanaged(RepresentationFacts.TypeParameterKey, FactId) = .empty,
+        schema_arguments: std.AutoHashMapUnmanaged(RepresentationFacts.SchemaInputId, FactId) = .empty,
+        protocol: ?struct { role: ProtocolRole, trait: DeclId, receiver: TypeId, answers: TypeId } = null,
+        fn sourceExpression(self: @This()) ?ExprId {
+            return switch (self.site) {
+                .source, .address => |expression| expression,
+                .generated => null,
+            };
+        }
+    };
+
+    gpa: std.mem.Allocator,
+    program: *const ExpandedProgram,
+    resolution: *const Resolution,
+    typing: *const Typing,
+    disposals: *const DisposalPlan,
+    sink: *Sink,
+    out: *Instantiation,
+    logical_origins: std.AutoHashMapUnmanaged(InstanceId, InstanceId) = .empty,
+    values: RequestValues = .{},
+    views: RequestViewGraph = .{},
+    view_owner: InstanceId = .none,
+    view_bodies: std.AutoHashMapUnmanaged(InstanceId, void) = .empty,
+    view_site: ?struct { expression: ExprId, site: @import("../ownership/cfg.zig").ValueFlow.ValueSite } = null,
+    type_uses: RequestTypeUses = .{},
+    type_demands: std.ArrayList(TypeDemand) = .empty,
+    call_type_inputs: std.AutoHashMapUnmanaged(CallTypeInputKey, RequestValues.ValueId) = .empty,
+    calls: std.ArrayList(Call) = .empty,
+    kept_receipts: std.ArrayList(KeptReceipt) = .empty,
+    schema_steps: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    schema_source_edges: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+    schema_paths: std.ArrayList(SchemaPath) = .empty,
+    schema_path_index: std.AutoHashMapUnmanaged(SchemaPath, SchemaPathId) = .empty,
+    schema_sources: std.AutoHashMapUnmanaged(SchemaKey, std.ArrayList(SchemaSource)) = .empty,
+    schema_formals: std.AutoHashMapUnmanaged(InstanceId, std.ArrayList(SchemaFormal)) = .empty,
+    legacy_schema_indexed: std.AutoHashMapUnmanaged(InstanceId, void) = .empty,
+    runtime_incoming: ?[]usize = null,
+    runtime_incoming_calls: usize = 0,
+    schema_answers: std.AutoHashMapUnmanaged(SchemaQuery, SchemaAnswer) = .empty,
+    schema_nodes: std.ArrayList(SchemaNode) = .empty,
+    schema_outputs: std.AutoHashMapUnmanaged(SchemaNodeId, SchemaOutputs) = .empty,
+    schema_false: ?SchemaNodeId = null,
+    schema_formal_index: std.AutoHashMapUnmanaged(SchemaFormalKey, SchemaFormal) = .empty,
+    schema_input_questions: std.AutoHashMapUnmanaged(RequestSchemaInputs.QuestionId, SchemaInputQuestion) = .empty,
+    schema_input_pending: std.ArrayList(RequestSchemaInputs.QuestionId) = .empty,
+    schema_input_cursor: usize = 0,
+    const SchemaFormalKey = struct { owner: InstanceId, input: u32 };
+    const SchemaInputQuestion = struct { source: SchemaSourceQuery, node: SchemaNodeId };
+    const TypeDemand = struct { owner: InstanceId, parameter: RepresentationFacts.TypeParameterKey };
+    const SchemaPathId = enum(u32) { root = 0, _ };
+    const SchemaPath = struct { parent: SchemaPathId, step: ComponentProjection };
+    const SchemaSource = struct { input: u32, path: SchemaPathId, arguments_only: bool };
+    const SchemaKey = struct { owner: InstanceId, parameter: RepresentationFacts.TypeParameterKey };
+
+    const SchemaFormal = struct { input: u32, root: RequestValues.ValueId, pattern: RequestPatterns.Id };
+    const SchemaSourceQuery = struct { view: RequestViewGraph.Id, pattern: RequestPatterns.Id, formal: SchemaFormalKey, schema: bool = false };
+    const SchemaSeedQuery = struct { formal: RequestPatterns.Id, ty: TypeId, supplied: RequestValues.Seed, schema: bool = false };
+    const SchemaQuery = union(enum) { source: SchemaSourceQuery, seed: SchemaSeedQuery };
+    const SchemaNodeId = enum(u32) { _ };
+    const SchemaLeaf = struct { parameter: RepresentationFacts.TypeParameterKey, value: RequestValues.ValueId, arguments_only: bool };
+    const SchemaNode = struct { leaf: ?SchemaLeaf = null, children: []const SchemaNodeId = &.{} };
+    const SchemaOutputs = std.AutoHashMapUnmanaged(RepresentationFacts.TypeParameterKey, RequestValues.ValueId);
+    const SchemaAnswer = union(enum) { pending, unsupported, known: SchemaNodeId };
+    const SchemaResult = union(enum) { unsupported, absent, known: RequestValues.ValueId };
+    const SchemaFrame = struct {
+        query: SchemaQuery,
+        entered: bool = false,
+        direct: ?SchemaAnswer = null,
+        dependencies: std.ArrayList(SchemaQuery) = .empty,
+        answers: std.ArrayList(SchemaNodeId) = .empty,
+        cursor: usize = 0,
+        fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
+            self.dependencies.deinit(gpa);
+            self.answers.deinit(gpa);
+        }
+    };
+
+    fn addSchemaNode(self: *RequestFlow, node_: SchemaNode) !SchemaNodeId {
+        const id: SchemaNodeId = @enumFromInt(std.math.cast(u32, self.schema_nodes.items.len) orelse return error.OutOfMemory);
+        try self.schema_nodes.append(self.gpa, node_);
+        return id;
+    }
+
+    fn schemaFalse(self: *RequestFlow) !SchemaNodeId {
+        if (self.schema_false) |known| return known;
+        const result = try self.addSchemaNode(.{});
+        self.schema_false = result;
+        return result;
+    }
+
+    fn noteSchemaFormal(self: *RequestFlow, owner: InstanceId, formal: SchemaFormal) !void {
+        const indexed = try self.schema_formal_index.getOrPut(self.gpa, .{ .owner = owner, .input = formal.input });
+        if (indexed.found_existing) {
+            std.debug.assert(std.meta.eql(indexed.value_ptr.*, formal));
+            return;
+        }
+        indexed.value_ptr.* = formal;
+        const slot = try self.schema_formals.getOrPut(self.gpa, owner);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(self.gpa, formal);
+    }
+
+    fn ensureLegacySchema(self: *RequestFlow, owner: InstanceId) !void {
+        if (self.legacy_schema_indexed.contains(owner)) return;
+        if (self.schema_formals.get(owner)) |roots| for (roots.items) |root|
+            try self.values.legacyIndexFormalSchema(self, root.root, root.pattern, owner, root.input);
+        try self.legacy_schema_indexed.put(self.gpa, owner, {});
+    }
+
+    /// A narrow, exact schema equation over immutable accepted TypeUse seeds.
+    /// Unsupported origins retain the existing route; they are never ordinary.
+    fn prepareSchema(self: *RequestFlow, frame: *SchemaFrame) !void {
+        switch (frame.query) {
+            .source => |query| {
+                if (query.pattern == .ordinary) {
+                    frame.direct = .{ .known = try self.schemaFalse() };
+                    return;
+                }
+                const view = self.views.nodes.get(query.view.index());
+                switch (view.kind) {
+                    .unknown, .unsupported, .selected => {
+                        frame.direct = .unsupported;
+                        return;
+                    },
+                    .input => if (self.runtime_incoming == null or view.owner.index() >= self.runtime_incoming.?.len or self.runtime_incoming.?[view.owner.index()] != 0) {
+                        const question = try self.schemaInputNode(query);
+                        if (question != .known) {
+                            frame.direct = .unsupported;
+                            return;
+                        }
+                        // The input relation and its written declaration seed
+                        // are distinct. Explicit written requests still apply.
+                        try frame.answers.append(self.gpa, question.known);
+                    },
+                    .product => if (view.seeds.items.len == 0) {
+                        frame.direct = .unsupported;
+                        return;
+                    },
+                    .forward, .borrowed => if (view.seeds.items.len == 0 and view.sources.items.len == 0 and view.parent == null) {
+                        frame.direct = .unsupported;
+                        return;
+                    },
+                    .ordinary => {},
+                }
+                for (view.seeds.items) |seed| try frame.dependencies.append(self.gpa, .{ .seed = .{
+                    .formal = query.pattern,
+                    .ty = RequestValues.ordinaryType(self, view.ty),
+                    .supplied = seed,
+                    .schema = query.schema,
+                } });
+                if (view.kind == .forward or view.kind == .borrowed) {
+                    for (view.sources.items) |source| try frame.dependencies.append(self.gpa, .{ .source = .{
+                        .view = source,
+                        .formal = query.formal,
+                        .pattern = query.pattern,
+                        .schema = query.schema,
+                    } });
+                    if (view.kind == .borrowed) if (view.parent) |parent| try frame.dependencies.append(self.gpa, .{ .source = .{
+                        .view = parent,
+                        .formal = query.formal,
+                        .pattern = query.pattern,
+                        .schema = query.schema,
+                    } });
+                }
+            },
+            .seed => |query| {
+                if (query.formal == .ordinary or query.supplied.pattern == .ordinary) {
+                    frame.direct = .{ .known = try self.schemaFalse() };
+                    return;
+                }
+                const patterns = &self.type_uses.patterns;
+                const ordinal = @intFromEnum(query.formal) - 1;
+                switch (patterns.nodes.items(.kind)[ordinal]) {
+                    .parameter => {
+                        const parameter = patterns.nodes.items(.parameter_key)[ordinal];
+                        const ty = self.out.pool.get(query.ty);
+                        const array = ty == .array;
+                        const nominal = ty == .struct_ or ty == .enum_;
+                        const closure = ty == .closure;
+                        // Exactly the existing formal-schema eligibility:
+                        // ordinary runtime array-root requests do not become
+                        // lexical type requests. Nominal/closure arguments
+                        // remain distinct from runtime fields and captures.
+                        if ((!query.schema or !array) and !nominal and !closure) {
+                            frame.direct = .{ .known = try self.schemaFalse() };
+                            return;
+                        }
+                        const value = try self.values.add(self, query.ty, false);
+                        try self.values.seedAt(self, value, query.supplied.pattern, query.supplied.context, query.supplied.kind);
+                        frame.direct = .{ .known = try self.addSchemaNode(.{ .leaf = .{ .parameter = parameter, .value = value, .arguments_only = !(query.schema and array) } }) };
+                    },
+                    .joined => {
+                        const arguments = patterns.nodes.items(.arguments)[ordinal];
+                        for (arguments) |argument| try frame.dependencies.append(self.gpa, .{ .seed = .{
+                            .formal = argument,
+                            .ty = query.ty,
+                            .supplied = query.supplied,
+                            .schema = query.schema,
+                        } });
+                    },
+                    .nominal => {
+                        const arguments = patterns.nodes.items(.arguments)[ordinal];
+                        for (arguments, 0..) |argument, index| {
+                            if (argument == .ordinary) continue;
+                            const step: ComponentProjection = .{ .type_argument = @intCast(index) };
+                            const child_ty = RequestProfileSeeds.childType(self, query.ty, step) orelse {
+                                frame.direct = .unsupported;
+                                return;
+                            };
+                            const child = try RequestValues.childPattern(self, query.ty, query.supplied, step) orelse {
+                                frame.direct = .unsupported;
+                                return;
+                            };
+                            try frame.dependencies.append(self.gpa, .{ .seed = .{
+                                .formal = argument,
+                                .ty = RequestValues.ordinaryType(self, child_ty),
+                                .supplied = .{ .pattern = child, .context = query.supplied.context, .kind = query.supplied.kind },
+                                .schema = true,
+                            } });
+                        }
+                    },
+                    .callable, .call_input, .creator_result => frame.direct = .unsupported,
+                    // Same eligibility as the retained formal-schema route.
+                    .array, .projection, .admission => frame.direct = .{ .known = try self.schemaFalse() },
+                }
+            },
+        }
+    }
+
+    /// A symbolic per-input equation. Gathering labels traverses accepted
+    /// pattern/type DAG states; it never enumerates selector paths or answers
+    /// qualification from an erased type. Incoming calls bind its ports later.
+    fn schemaInputNode(self: *RequestFlow, query: SchemaSourceQuery) !SchemaAnswer {
+        const view = self.views.nodes.get(query.view.index());
+        std.debug.assert(view.kind == .input);
+        const formal = self.schema_formal_index.get(query.formal) orelse
+            @panic("compiler defect: schema input has no accepted formal anchor");
+        std.debug.assert(formal.pattern == query.pattern);
+        const State = struct { pattern: RequestPatterns.Id, ty: TypeId, schema: bool };
+        const Leaf = struct { parameter: RepresentationFacts.TypeParameterKey, ty: TypeId, arguments_only: bool };
+        var pending: std.ArrayList(State) = .empty;
+        defer pending.deinit(self.gpa);
+        var seen: std.AutoHashMapUnmanaged(State, void) = .empty;
+        defer seen.deinit(self.gpa);
+        var leaves: std.AutoHashMapUnmanaged(RepresentationFacts.TypeParameterKey, Leaf) = .empty;
+        defer leaves.deinit(self.gpa);
+        try pending.append(self.gpa, .{ .pattern = query.pattern, .ty = RequestValues.ordinaryType(self, view.ty), .schema = query.schema });
+        while (pending.pop()) |state| {
+            if (state.pattern == .ordinary) continue;
+            if ((try seen.getOrPut(self.gpa, state)).found_existing) continue;
+            if (@import("builtin").is_test) self.schema_steps += 1;
+            const patterns = &self.type_uses.patterns;
+            const ordinal = @intFromEnum(state.pattern) - 1;
+            switch (patterns.nodes.items(.kind)[ordinal]) {
+                .parameter => {
+                    const tag = self.out.pool.get(state.ty);
+                    const array = tag == .array;
+                    const nominal = tag == .struct_ or tag == .enum_;
+                    const closure = tag == .closure;
+                    if ((!state.schema or !array) and !nominal and !closure) continue;
+                    const parameter = patterns.nodes.items(.parameter_key)[ordinal];
+                    const leaf: Leaf = .{ .parameter = parameter, .ty = state.ty, .arguments_only = !(state.schema and array) };
+                    const entry = try leaves.getOrPut(self.gpa, parameter);
+                    if (entry.found_existing) std.debug.assert(std.meta.eql(entry.value_ptr.*, leaf)) else entry.value_ptr.* = leaf;
+                },
+                .nominal, .joined => {
+                    const nominal = patterns.nodes.items(.kind)[ordinal] == .nominal;
+                    const arguments = patterns.nodes.items(.arguments)[ordinal];
+                    if (@import("builtin").is_test) self.schema_steps += arguments.len;
+                    for (arguments, 0..) |argument, index| {
+                        if (argument == .ordinary) continue;
+                        const child = if (nominal) RequestProfileSeeds.childType(self, state.ty, .{ .type_argument = @intCast(index) }) orelse return .unsupported else state.ty;
+                        try pending.append(self.gpa, .{ .pattern = argument, .ty = RequestValues.ordinaryType(self, child), .schema = state.schema or nominal });
+                    }
+                },
+                .callable, .call_input, .creator_result => return .unsupported,
+                // Exactly the existing accepted formal-schema eligibility.
+                .array, .projection, .admission => {},
+            }
+        }
+        if (leaves.count() == 0) return .{ .known = try self.schemaFalse() };
+        const registry = &self.out.builder.schema_inputs;
+        const owner = try registry.internContext(self.gpa, self.out.builder.instances.items[view.owner.index()].key);
+        const formal_context = try registry.internContext(self.gpa, self.out.builder.instances.items[query.formal.owner.index()].key);
+        const id = try registry.internQuestion(self.gpa, .{ .owner = owner, .input = view.parameter, .formal = formal_context, .formal_input = query.formal.input, .schema = query.schema });
+        if (self.schema_input_questions.get(id)) |known| return .{ .known = known.node };
+        const node_id = try self.addSchemaNode(.{});
+        try self.schema_input_questions.put(self.gpa, id, .{ .source = query, .node = node_id });
+        // The cell exists before incoming-call exploration, including a
+        // recursive call that asks for this exact input equation again.
+        try self.schema_input_pending.append(self.gpa, id);
+        const ordered = try self.gpa.alloc(Leaf, leaves.count());
+        defer self.gpa.free(ordered);
+        var rows = leaves.valueIterator();
+        var count: usize = 0;
+        while (rows.next()) |leaf| : (count += 1) ordered[count] = leaf.*;
+        std.mem.sort(Leaf, ordered, {}, struct {
+            fn less(_: void, left: Leaf, right: Leaf) bool {
+                return typeRequestLess({}, .{ .parameter = left.parameter, .path = &.{} }, .{ .parameter = right.parameter, .path = &.{} });
+            }
+        }.less);
+        const children = try self.gpa.alloc(SchemaNodeId, ordered.len);
+        errdefer self.gpa.free(children);
+        for (ordered, children) |leaf, *child| {
+            const port = try registry.internPort(self.gpa, id, leaf.parameter, leaf.ty, leaf.arguments_only);
+            const value = try self.values.add(self, leaf.ty, false);
+            try self.out.builder.representation_facts.get(view.owner).?.schema_inputs.put(self.gpa, port, self.values.rootFact(value));
+            child.* = try self.addSchemaNode(.{ .leaf = .{ .parameter = leaf.parameter, .value = value, .arguments_only = leaf.arguments_only } });
+        }
+        self.schema_nodes.items[@intFromEnum(node_id)].children = children;
+        return .{ .known = node_id };
+    }
+
+    fn legacySchemaInput(self: *RequestFlow, question: SchemaInputQuestion, actual: RequestValues.ValueId, parameter: RepresentationFacts.TypeParameterKey, destination: RequestValues.ValueId) !void {
+        try self.ensureLegacySchema(question.source.formal.owner);
+        const sources = self.schema_sources.get(.{ .owner = question.source.formal.owner, .parameter = parameter }) orelse return;
+        var path: std.ArrayList(ComponentProjection) = .empty;
+        defer path.deinit(self.gpa);
+        for (sources.items) |source| {
+            if (source.input != question.source.formal.input) continue;
+            if (@import("builtin").is_test) self.schema_steps += 1;
+            path.clearRetainingCapacity();
+            var selector = source.path;
+            while (selector != .root) {
+                if (@import("builtin").is_test) self.schema_steps += 1;
+                const part = self.schema_paths.items[@intFromEnum(selector) - 1];
+                try path.append(self.gpa, part.step);
+                selector = part.parent;
+            }
+            var value = actual;
+            var left = path.items.len;
+            while (left != 0) {
+                left -= 1;
+                value = try self.values.project(self, value, path.items[left]);
+            }
+            if (source.arguments_only)
+                try self.values.linkKind(self, value, destination, false, null, .type_arguments)
+            else
+                try self.values.transport(self, value, destination);
+        }
+    }
+
+    fn closeSchemaInput(self: *RequestFlow, id: RequestSchemaInputs.QuestionId, incoming: []const std.ArrayList(usize)) !void {
+        const question = self.schema_input_questions.get(id).?;
+        const view = self.views.nodes.get(question.source.view.index());
+        // schemaInputNode registers the cell, fills its ports without any
+        // recursive schemaQuery, then returns before this pending work runs.
+        // Existing cells return their cached node before the port producer.
+        // A query here may append NEW questions and relocate Question structs,
+        // but cannot append to this separately owned, completed ports buffer.
+        const ports = self.out.builder.schema_inputs.questions.items[id.index()].ports.items;
+        for (incoming[view.owner.index()].items) |call_index| {
+            const call = &self.calls.items[call_index];
+            std.debug.assert(view.parameter < call.arguments.len);
+            const actual_fact = call.arguments[view.parameter];
+            const actual = self.values.by_fact.get(actual_fact).?;
+            for (ports) |port_id| {
+                // Reacquire each record: the source query can intern another
+                // input equation and grow the global descriptor buffers.
+                const port = self.out.builder.schema_inputs.ports.items[port_id.index()];
+                if (@import("builtin").is_test) self.schema_steps += 1;
+                const value = try self.values.add(self, port.ty, false);
+                const answer = if (self.views.by_fact.get(actual_fact)) |source|
+                    try self.schemaQuery(.{ .source = .{ .view = source, .pattern = question.source.pattern, .formal = question.source.formal, .schema = question.source.schema } }, port.key.parameter)
+                else
+                    SchemaResult.unsupported;
+                switch (answer) {
+                    .known => |known| try self.values.transport(self, known, value),
+                    .absent => {},
+                    .unsupported => try self.legacySchemaInput(question, actual, port.key.parameter, value),
+                }
+                try call.schema_arguments.put(self.gpa, port_id, self.values.rootFact(value));
+                const formal_fact = self.out.builder.representation_facts.get(view.owner).?.schema_inputs.get(port_id).?;
+                const formal = self.values.by_fact.get(formal_fact).?;
+                try self.values.linkShape(self, value, formal, if (port.arguments_only) .type_arguments else .all);
+            }
+        }
+    }
+
+    fn schemaEquation(self: *RequestFlow, root: SchemaQuery) !SchemaAnswer {
+        std.debug.assert(self.views.sealed);
+        if (self.schema_answers.get(root)) |known| return if (known == .pending) .unsupported else known;
+        var frames: std.ArrayList(SchemaFrame) = .empty;
+        defer {
+            for (frames.items) |*frame| frame.deinit(self.gpa);
+            frames.deinit(self.gpa);
+        }
+        try frames.append(self.gpa, .{ .query = root });
+        while (frames.items.len != 0) {
+            const top = frames.items.len - 1;
+            if (!frames.items[top].entered) {
+                frames.items[top].entered = true;
+                if (self.schema_answers.get(frames.items[top].query)) |answer|
+                    frames.items[top].direct = if (answer == .pending) .unsupported else answer
+                else {
+                    try self.schema_answers.put(self.gpa, frames.items[top].query, .pending);
+                    if (@import("builtin").is_test) self.schema_steps += 1;
+                    try self.prepareSchema(&frames.items[top]);
+                    if (@import("builtin").is_test) self.schema_steps += frames.items[top].dependencies.items.len;
+                }
+            }
+            if (frames.items[top].direct == null and frames.items[top].cursor < frames.items[top].dependencies.items.len) {
+                const dependency = frames.items[top].dependencies.items[frames.items[top].cursor];
+                if (self.schema_answers.get(dependency)) |answer| {
+                    if (answer == .known) try frames.items[top].answers.append(self.gpa, answer.known) else frames.items[top].direct = .unsupported;
+                    frames.items[top].cursor += 1;
+                } else try frames.append(self.gpa, .{ .query = dependency });
+                continue;
+            }
+            const answer = frames.items[top].direct orelse combine: {
+                const children = try frames.items[top].answers.toOwnedSlice(self.gpa);
+                errdefer self.gpa.free(children);
+                break :combine SchemaAnswer{ .known = try self.addSchemaNode(.{ .children = children }) };
+            };
+            // Entry ownership was established before following dependencies.
+            // Publishing the answer cannot allocate or grow this map.
+            self.schema_answers.getPtr(frames.items[top].query).?.* = answer;
+            var finished = frames.pop().?;
+            finished.deinit(self.gpa);
+        }
+        return self.schema_answers.get(root).?;
+    }
+
+    /// Equation identity does not contain the demanded destination. One root
+    /// closure indexes its shared reachable leaves once; repeated output
+    /// queries then read the index. This is not a flattened path map at each
+    /// equation node. Its cost is the reached nodes/edges and leaf rows per
+    /// distinct queried root, in addition to the shared equation construction.
+    fn schemaQuery(self: *RequestFlow, query: SchemaQuery, target: RepresentationFacts.TypeParameterKey) !SchemaResult {
+        const equation = try self.schemaEquation(query);
+        if (equation != .known) return .unsupported;
+        const root = equation.known;
+        if (!self.schema_outputs.contains(root)) {
+            var outputs: SchemaOutputs = .empty;
+            errdefer outputs.deinit(self.gpa);
+            var visited: std.AutoHashMapUnmanaged(SchemaNodeId, void) = .empty;
+            defer visited.deinit(self.gpa);
+            var pending: std.ArrayList(SchemaNodeId) = .empty;
+            defer pending.deinit(self.gpa);
+            try pending.append(self.gpa, root);
+            while (pending.pop()) |at| {
+                const found = try visited.getOrPut(self.gpa, at);
+                if (found.found_existing) continue;
+                if (@import("builtin").is_test) self.schema_steps += 1;
+                const item = self.schema_nodes.items[@intFromEnum(at)];
+                if (item.leaf) |leaf| {
+                    const entry = try outputs.getOrPut(self.gpa, leaf.parameter);
+                    if (!entry.found_existing) entry.value_ptr.* = try self.values.add(self, self.values.typeOf(leaf.value), false);
+                    // Accepted generic inference already established this
+                    // parameter's logical type. Only request metadata joins.
+                    std.debug.assert(self.values.typeOf(entry.value_ptr.*) == self.values.typeOf(leaf.value));
+                    if (leaf.arguments_only)
+                        try self.values.linkKind(self, leaf.value, entry.value_ptr.*, false, null, .type_arguments)
+                    else
+                        try self.values.transport(self, leaf.value, entry.value_ptr.*);
+                }
+                if (@import("builtin").is_test) self.schema_steps += item.children.len;
+                try pending.appendSlice(self.gpa, item.children);
+            }
+            try self.schema_outputs.put(self.gpa, root, outputs);
+        }
+        // Absence is closed only after every reachable equation completed.
+        const output = self.schema_outputs.get(root).?.get(target) orelse return .absent;
+        return .{ .known = output };
+    }
+
+    fn seedKnownConstructionSchema(self: *RequestFlow, call: Call, parameter: RepresentationFacts.TypeParameterKey, actual: RequestValues.ValueId) !bool {
+        switch (self.out.pool.get(self.values.typeOf(actual))) {
+            .array, .struct_, .enum_, .closure => {},
+            else => return false,
+        }
+        const roots = self.schema_formals.get(call.logical) orelse return true;
+        var answers: std.ArrayList(RequestValues.ValueId) = .empty;
+        defer answers.deinit(self.gpa);
+        for (roots.items) |root| {
+            if (root.input >= call.arguments.len) continue;
+            const source = self.views.by_fact.get(call.arguments[root.input]) orelse return false;
+            const answer = try self.schemaQuery(.{ .source = .{ .view = source, .pattern = root.pattern, .formal = .{ .owner = call.logical, .input = root.input } } }, parameter);
+            switch (answer) {
+                .unsupported => return false,
+                .absent => {},
+                .known => |value| try answers.append(self.gpa, value),
+            }
+        }
+        // Preserve the complete subtree, including independent element and
+        // nominal type-argument requests. A scalar root bit is insufficient.
+        for (answers.items) |answer| try self.values.transport(self, answer, actual);
+        return true;
+    }
+
+    fn schemaStep(self: *RequestFlow, parent: SchemaPathId, step: ComponentProjection) !SchemaPathId {
+        const key: SchemaPath = .{ .parent = parent, .step = step };
+        const entry = try self.schema_path_index.getOrPut(self.gpa, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.schema_path_index.remove(key);
+        const id: SchemaPathId = @enumFromInt(std.math.cast(u32, self.schema_paths.items.len + 1) orelse return error.OutOfMemory);
+        try self.schema_paths.append(self.gpa, key);
+        entry.value_ptr.* = id;
+        return id;
+    }
+
+    fn noteSchemaSource(self: *RequestFlow, owner: InstanceId, parameter: RepresentationFacts.TypeParameterKey, source: SchemaSource) !void {
+        const entry = try self.schema_sources.getOrPut(self.gpa, .{ .owner = owner, .parameter = parameter });
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(self.gpa, source);
+        if (@import("builtin").is_test) self.schema_source_edges += 1;
+    }
+
+    /// Read only the pre-indexed accepted formal paths for this demanded
+    /// lexical slot. No type matching or runtime array-root inference occurs.
+    fn seedInferredConstruction(self: *RequestFlow, call: Call, parameter: RepresentationFacts.TypeParameterKey, actual: RequestValues.ValueId) !void {
+        if (parameter.kind != .construction) return;
+        var lexical = parameter;
+        lexical.kind = .written;
+        if (try self.seedKnownConstructionSchema(call, lexical, actual)) return;
+        try self.ensureLegacySchema(call.logical);
+        const sources = self.schema_sources.get(.{ .owner = call.logical, .parameter = lexical }) orelse return;
+        var reversed: std.ArrayList(ComponentProjection) = .empty;
+        defer reversed.deinit(self.gpa);
+        for (sources.items) |source| {
+            if (@import("builtin").is_test) self.schema_steps += 1;
+            if (source.input >= call.arguments.len) continue;
+            reversed.clearRetainingCapacity();
+            var path = source.path;
+            while (path != .root) {
+                if (@import("builtin").is_test) self.schema_steps += 1;
+                const part = self.schema_paths.items[@intFromEnum(path) - 1];
+                try reversed.append(self.gpa, part.step);
+                path = part.parent;
+            }
+            var value = self.values.by_fact.get(call.arguments[source.input]).?;
+            var remaining = reversed.items.len;
+            while (remaining != 0) {
+                remaining -= 1;
+                value = try self.values.project(self, value, reversed.items[remaining]);
+            }
+            if (source.arguments_only)
+                try self.values.linkKind(self, value, actual, false, null, .type_arguments)
+            else
+                try self.values.transport(self, value, actual);
+        }
+    }
+
+    fn typeInput(self: *RequestFlow, owner: InstanceId, parameter: RepresentationFacts.TypeParameterKey, ty: TypeId) !RequestValues.ValueId {
+        const facts = self.out.builder.representation_facts.get(owner).?;
+        if (facts.type_parameters.get(parameter)) |known| return self.values.by_fact.get(known).?;
+        const value = try self.values.add(self, ty, false);
+        try facts.type_parameters.put(self.gpa, parameter, self.values.rootFact(value));
+        try self.type_demands.append(self.gpa, .{ .owner = owner, .parameter = parameter });
+        return value;
+    }
+
+    fn creatorResultInput(self: *RequestFlow, owner: InstanceId, ty: TypeId) !RequestValues.ValueId {
+        const facts = self.out.builder.representation_facts.get(owner).?;
+        if (facts.creator_result) |known| return self.values.by_fact.get(known).?;
+        const value = try self.values.add(self, ty, false);
+        facts.creator_result = self.values.rootFact(value);
+        return value;
+    }
+
+    fn callTypeInput(self: *RequestFlow, key: CallTypeInputKey, ty: TypeId) !RequestValues.ValueId {
+        if (self.call_type_inputs.get(key)) |known| return known;
+        _ = try self.typeInput(key.logical, key.parameter, ty);
+        const value = try self.values.add(self, ty, false);
+        try self.call_type_inputs.put(self.gpa, key, value);
+        return value;
+    }
+
+    fn bindCallTypeInput(self: *RequestFlow, call: Call, parameter: RepresentationFacts.TypeParameterKey, actual: RequestValues.ValueId, formal: RequestValues.ValueId) !void {
+        try self.values.link(self, actual, formal, false);
+        const expression = call.sourceExpression() orelse return;
+        if (self.call_type_inputs.get(.{ .caller = call.caller, .logical = call.logical, .expression = expression, .placement = call.placement, .parameter = parameter })) |pending|
+            try self.values.transport(self, actual, pending);
+    }
+
+    fn constructionInput(self: *RequestFlow, owner: InstanceId, parameter: RepresentationFacts.TypeParameterKey, ty: TypeId) !RequestValues.ValueId {
+        var key = parameter;
+        key.kind = .construction;
+        return self.typeInput(owner, key, ty);
+    }
+
+    fn seedWritten(self: *RequestFlow, fact: FactId, written: node.TypeRef, within: DeclId, context: InstanceId) !void {
+        const pattern = try self.type_uses.read(self, written, within, .ordinary, context);
+        try self.values.seed(self, self.values.by_fact.get(fact).?, pattern, context);
+    }
+
+    /// Publishes only the final reachable contexts. Discovery's fixed references
+    /// retain address-taken, generated and cleanup dependencies; source calls
+    /// follow their sealed selected targets instead of provisional defaults.
+    /// Work is O(instances + reached call/reference edges), plus rebuilding the
+    /// retained key index. The only instance-sized arrays belong to this pass.
+    fn publish(self: *RequestFlow, canonical: []const InstanceId) !void {
+        const builder = &self.out.builder;
+        const count = builder.instances.items.len;
+        std.debug.assert(canonical.len == count);
+        const kept = try self.gpa.alloc(bool, count);
+        defer self.gpa.free(kept);
+        @memset(kept, false);
+        const remap = try self.gpa.alloc(InstanceId, count);
+        defer self.gpa.free(remap);
+        @memset(remap, .none);
+        var reached: std.ArrayList(InstanceId) = .empty;
+        defer reached.deinit(self.gpa);
+        try reached.ensureTotalCapacity(self.gpa, count);
+        var roots = builder.roots.keyIterator();
+        while (roots.next()) |root| {
+            const selected = canonical[root.index()];
+            if (remap[selected.index()] != .none) continue;
+            remap[selected.index()] = selected;
+            reached.appendAssumeCapacity(selected);
+        }
+        var cursor: usize = 0;
+        while (cursor < reached.items.len) : (cursor += 1) {
+            const owner = reached.items[cursor];
+            const facts = builder.representation_facts.get(owner).?;
+            if (facts.erased_callable) |callee| {
+                const selected = canonical[callee.index()];
+                if (remap[selected.index()] == .none) {
+                    remap[selected.index()] = selected;
+                    reached.appendAssumeCapacity(selected);
+                }
+            }
+            var calls = facts.calls.valueIterator();
+            while (calls.next()) |callee| {
+                const selected = canonical[callee.index()];
+                if (remap[selected.index()] != .none) continue;
+                remap[selected.index()] = selected;
+                reached.appendAssumeCapacity(selected);
+            }
+            var placed_calls = facts.placed_calls.valueIterator();
+            while (placed_calls.next()) |callee| {
+                const selected = canonical[callee.index()];
+                if (remap[selected.index()] != .none) continue;
+                remap[selected.index()] = selected;
+                reached.appendAssumeCapacity(selected);
+            }
+            var protocols = facts.protocol_calls.valueIterator();
+            while (protocols.next()) |protocol| {
+                const selected = canonical[protocol.callee.index()];
+                if (remap[selected.index()] != .none) continue;
+                remap[selected.index()] = selected;
+                reached.appendAssumeCapacity(selected);
+            }
+            const logical = self.logical_origins.get(owner) orelse owner;
+            const refs = builder.reference_ranges.items[logical.index()];
+            for (builder.reference_targets.items[refs.start..refs.end]) |callee| {
+                const selected = canonical[callee.index()];
+                if (remap[selected.index()] != .none) continue;
+                remap[selected.index()] = selected;
+                reached.appendAssumeCapacity(selected);
+            }
+            if (builder.release_plans.get(owner)) |plan| for (plan.calls) |call| {
+                const selected = canonical[call.callee.index()];
+                if (remap[selected.index()] != .none) continue;
+                remap[selected.index()] = selected;
+                reached.appendAssumeCapacity(selected);
+            };
+        }
+        // Stable original order keeps identity numbering deterministic. Allocate
+        // every replacement before transferring ownership or mutating facts.
+        var instances: std.ArrayList(Instance) = .empty;
+        errdefer instances.deinit(self.gpa);
+        try instances.ensureTotalCapacity(self.gpa, reached.items.len);
+        var keyed: Chain(.newest_first) = .empty;
+        errdefer keyed.deinit(self.gpa);
+        try keyed.reserve(self.gpa, @intCast(reached.items.len), reached.items.len);
+        for (builder.instances.items, 0..) |instance, old| {
+            if (remap[old] == .none) continue;
+            std.debug.assert(canonical[old].index() == old);
+            kept[old] = true;
+            const id = InstanceId.at(@intCast(instances.items.len));
+            remap[old] = id;
+            try keyed.note(self.gpa, instance.key.hash(), @intCast(id.index()));
+            instances.appendAssumeCapacity(instance);
+        }
+        // Alias remaps are needed by calls/references, but aliases do not
+        // transfer ownership of another retained instance's key or fact row.
+        for (0..count) |old| if (!kept[old]) {
+            remap[old] = remap[canonical[old].index()];
+        };
+        var published_facts: RepresentationMap = .empty;
+        errdefer published_facts.deinit(self.gpa);
+        try published_facts.ensureTotalCapacity(self.gpa, @intCast(reached.items.len));
+        var published_roots: std.AutoHashMapUnmanaged(InstanceId, void) = .empty;
+        errdefer published_roots.deinit(self.gpa);
+        try published_roots.ensureTotalCapacity(self.gpa, builder.roots.count());
+        roots = builder.roots.keyIterator();
+        while (roots.next()) |root| published_roots.putAssumeCapacity(remap[root.index()], {});
+        var published_plans: std.AutoHashMapUnmanaged(InstanceId, ClosureReleasePlan) = .empty;
+        errdefer {
+            var plans = published_plans.valueIterator();
+            while (plans.next()) |plan| self.gpa.free(plan.calls);
+            published_plans.deinit(self.gpa);
+        }
+        try published_plans.ensureTotalCapacity(self.gpa, builder.release_plans.count());
+        var old_plans = builder.release_plans.iterator();
+        while (old_plans.next()) |entry| {
+            if (!kept[entry.key_ptr.index()]) continue;
+            const id = remap[entry.key_ptr.index()];
+            if (id == .none) continue;
+            const calls = try self.gpa.dupe(ClosureReleaseCall, entry.value_ptr.calls);
+            for (calls) |*call| {
+                call.callee = remap[call.callee.index()];
+                std.debug.assert(call.callee != .none);
+            }
+            published_plans.putAssumeCapacity(id, .{ .signature = entry.value_ptr.signature, .calls = calls });
+        }
+        var old_facts = builder.representation_facts.iterator();
+        while (old_facts.next()) |entry| {
+            const id = remap[entry.key_ptr.index()];
+            if (kept[entry.key_ptr.index()]) published_facts.putAssumeCapacity(id, entry.value_ptr.*);
+        }
+        // No fallible work below this ownership-transfer boundary.
+        var facts = published_facts.valueIterator();
+        while (facts.next()) |row| {
+            if (row.*.erased_callable) |callee| {
+                row.*.erased_callable = remap[callee.index()];
+                std.debug.assert(row.*.erased_callable.? != .none);
+            }
+            var calls = row.*.calls.valueIterator();
+            while (calls.next()) |callee| {
+                callee.* = remap[callee.index()];
+                std.debug.assert(callee.* != .none);
+            }
+        }
+        facts = published_facts.valueIterator();
+        while (facts.next()) |row| {
+            var calls = row.*.placed_calls.valueIterator();
+            while (calls.next()) |callee| {
+                callee.* = remap[callee.index()];
+                std.debug.assert(callee.* != .none);
+            }
+        }
+        facts = published_facts.valueIterator();
+        while (facts.next()) |row| {
+            var protocols = row.*.protocol_calls.valueIterator();
+            while (protocols.next()) |protocol| {
+                protocol.callee = remap[protocol.callee.index()];
+                std.debug.assert(protocol.callee != .none);
+            }
+        }
+        for (builder.instances.items, 0..) |instance, old| if (!kept[old]) {
+            self.gpa.free(instance.key.args);
+            self.gpa.free(instance.key.impl_args);
+            self.gpa.free(instance.key.representations);
+            self.gpa.free(instance.key.input_profiles);
+            freeRequestPaths(self.gpa, instance.key.creator_results);
+            freeRequestPaths(self.gpa, instance.key.schema_requests);
+            freeComponentRequests(self.gpa, instance.key.component_requests);
+            freeTypeRequests(self.gpa, instance.key.type_requests);
+            self.gpa.free(instance.name);
+        };
+        old_facts = builder.representation_facts.iterator();
+        while (old_facts.next()) |entry| if (!kept[entry.key_ptr.index()]) {
+            entry.value_ptr.*.deinit(self.gpa);
+            self.gpa.destroy(entry.value_ptr.*);
+        };
+        var plans = builder.release_plans.valueIterator();
+        while (plans.next()) |plan| self.gpa.free(plan.calls);
+        builder.instances.deinit(self.gpa);
+        builder.keyed.deinit(self.gpa);
+        builder.representation_facts.deinit(self.gpa);
+        builder.release_plans.deinit(self.gpa);
+        builder.roots.deinit(self.gpa);
+        builder.instances = instances;
+        builder.keyed = keyed;
+        builder.representation_facts = published_facts;
+        builder.release_plans = published_plans;
+        builder.roots = published_roots;
+        builder.reference_targets.clearAndFree(self.gpa);
+        builder.reference_ranges.clearAndFree(self.gpa);
+    }
+
+    fn deinit(self: *RequestFlow) void {
+        var schema_sources = self.schema_sources.valueIterator();
+        while (schema_sources.next()) |sources| sources.deinit(self.gpa);
+        self.schema_sources.deinit(self.gpa);
+        var schema_formals = self.schema_formals.valueIterator();
+        while (schema_formals.next()) |roots| roots.deinit(self.gpa);
+        self.schema_formals.deinit(self.gpa);
+        self.legacy_schema_indexed.deinit(self.gpa);
+        self.schema_answers.deinit(self.gpa);
+        for (self.schema_nodes.items) |item| self.gpa.free(item.children);
+        self.schema_nodes.deinit(self.gpa);
+        var schema_outputs = self.schema_outputs.valueIterator();
+        while (schema_outputs.next()) |outputs| outputs.deinit(self.gpa);
+        self.schema_outputs.deinit(self.gpa);
+        self.schema_formal_index.deinit(self.gpa);
+        self.schema_input_questions.deinit(self.gpa);
+        self.schema_input_pending.deinit(self.gpa);
+        if (self.runtime_incoming) |counts| self.gpa.free(counts);
+        self.schema_path_index.deinit(self.gpa);
+        self.schema_paths.deinit(self.gpa);
+        self.type_demands.deinit(self.gpa);
+        self.call_type_inputs.deinit(self.gpa);
+        self.type_uses.deinit(self.gpa);
+        self.values.deinit(self.gpa);
+        self.views.deinit(self.gpa);
+        self.view_bodies.deinit(self.gpa);
+        self.logical_origins.deinit(self.gpa);
+        for (self.calls.items) |*call| {
+            self.gpa.free(call.arguments);
+            self.gpa.free(call.writebacks);
+            call.type_arguments.deinit(self.gpa);
+            call.schema_arguments.deinit(self.gpa);
+        }
+        self.calls.deinit(self.gpa);
+        self.kept_receipts.deinit(self.gpa);
+    }
+
+    fn graph(self: *RequestFlow) *RepresentationFacts.Graph {
+        return &self.out.builder.representation_graph.?;
+    }
+
+    fn createValue(self: *RequestFlow, ty: TypeId, request: bool) !FactId {
+        const value_id = try self.values.add(self, ty, request);
+        const fact = self.values.rootFact(value_id);
+        if (self.view_owner != .none) _ = try self.views.register(self.gpa, fact, self.view_owner, ty);
+        return fact;
+    }
+
+    fn summaryValue(self: *RequestFlow, owner: InstanceId, ty: TypeId) !FactId {
+        const value = try self.values.add(self, ty, false);
+        const fact = self.values.rootFact(value);
+        _ = try self.views.register(self.gpa, fact, owner, ty);
+        return fact;
+    }
+
+    fn transport(self: *RequestFlow, source: FactId, destination: FactId) !void {
+        try self.graph().connect(source, destination);
+        try self.views.forward(self.gpa, source, destination);
+        const source_value = self.values.by_fact.get(source);
+        const destination_value = self.values.by_fact.get(destination);
+        if (source_value == null and destination_value == null) return;
+        const a = source_value orelse try self.values.attach(self, source, self.values.typeOf(destination_value.?));
+        const b = destination_value orelse try self.values.attach(self, destination, self.values.typeOf(a));
+        try self.values.transport(self, a, b);
+    }
+
+    fn erasedArguments(self: *RequestFlow, closure: types_mod.ClosureType) ![]FactId {
+        const signature = self.out.pool.get(closure.body_signature).callable;
+        const params = try self.gpa.dupe(types_mod.CallableParam, self.out.pool.callableParams(signature));
+        defer self.gpa.free(params);
+        const arguments = try self.gpa.alloc(FactId, params.len);
+        errdefer self.gpa.free(arguments);
+        for (params, arguments) |param, *argument| {
+            const value = try self.values.add(self, param.ty, false);
+            argument.* = self.values.rootFact(value);
+        }
+        return arguments;
+    }
+
+    fn noteCall(self: *RequestFlow, call: Call) !void {
+        self.calls.append(self.gpa, call) catch |err| {
+            self.gpa.free(call.arguments);
+            self.gpa.free(call.writebacks);
+            return err;
+        };
+        // Ownership transfers on append. The flow tears down all later errors.
+    }
+
+    /// Each newly demanded lexical type input visits only its indexed incoming
+    /// call sites. Seeding a symbolic actual may demand another caller input;
+    /// the append-only queue closes those dependencies before support roots
+    /// are allocated. No body or parameter matcher is rerun.
+    fn callTypeSource(self: *const RequestFlow, expression: ExprId, owner: DeclId, ordinal: u32, caller: DeclId) ?types_mod.TypeApplication.Argument {
+        const ast = &self.program.ast;
+        if (self.typing.call_index.functionValueOf(self.typing, expression)) |value| {
+            if (value.target == .declared and value.target.declared == owner) if (ast.bracketTypes(expression)) |brackets| {
+                const refs = ast.typeArgs(brackets);
+                if (ordinal < refs.len) return .{ .reference = refs[ordinal], .within = caller, .origin = .supplied };
+            };
+            return null;
+        }
+        if (self.typing.callTypeDefault(expression, owner, ordinal)) |source| return .{
+            .reference = ast.declTypeParams(source.declaration)[source.ordinal].default,
+            .within = source.declaration,
+            .origin = .defaulted,
+        };
+        const accepted = self.typing.call_index.callOf(self.typing, expression) orelse return null;
+        if (accepted.written_type_arguments and accepted.target == .declared and accepted.target.declared == owner) {
+            const refs = ast.typeArgs(ast.bracketTypes(ast.call(expression).callee).?);
+            if (ordinal < refs.len) return .{ .reference = refs[ordinal], .within = caller, .origin = .supplied };
+        }
+        return null;
+    }
+
+    /// Logical call discovery has finished. Both query closure and later
+    /// materialization consume this one immutable receipt of runtime entries.
+    fn runtimeIncoming(self: *RequestFlow, logical_count: usize) ![]const usize {
+        if (self.runtime_incoming) |known| {
+            std.debug.assert(known.len == logical_count and self.runtime_incoming_calls == self.calls.items.len);
+            return known;
+        }
+        const counts = try self.gpa.alloc(usize, logical_count);
+        @memset(counts, 0);
+        for (self.calls.items) |call| {
+            if (call.site == .address) continue;
+            if (call.kept_bound or call.site == .generated or self.typing.call_index.functionValueOf(self.typing, call.sourceExpression().?) == null)
+                counts[call.logical.index()] += 1;
+        }
+        self.runtime_incoming_calls = self.calls.items.len;
+        self.runtime_incoming = counts;
+        return counts;
+    }
+
+    fn closeTypeInputs(self: *RequestFlow, logical_count: usize) !void {
+        const incoming = try self.gpa.alloc(std.ArrayList(usize), logical_count);
+        defer {
+            for (incoming) |*sites| sites.deinit(self.gpa);
+            self.gpa.free(incoming);
+        }
+        @memset(incoming, .empty);
+        for (self.calls.items, 0..) |call, ordinal| try incoming[call.logical.index()].append(self.gpa, ordinal);
+        _ = try self.runtimeIncoming(logical_count);
+        var cursor: usize = 0;
+        while (true) {
+            try self.values.drain(self);
+            if (self.type_uses.admission_cursor < self.type_uses.pending_admissions.items.len) {
+                try self.type_uses.closeAdmission(self);
+                continue;
+            }
+            if (self.schema_input_cursor < self.schema_input_pending.items.len) {
+                const question = self.schema_input_pending.items[self.schema_input_cursor];
+                self.schema_input_cursor += 1;
+                try self.closeSchemaInput(question, incoming);
+                continue;
+            }
+            if (cursor == self.type_demands.items.len) break;
+            const demand = self.type_demands.items[cursor];
+            cursor += 1;
+            const formal_fact = self.out.builder.representation_facts.get(demand.owner).?.type_parameters.get(demand.parameter).?;
+            const formal = self.values.by_fact.get(formal_fact).?;
+            for (incoming[demand.owner.index()].items) |ordinal| {
+                const call = &self.calls.items[ordinal];
+                const actual = try self.values.add(self, self.values.typeOf(formal), false);
+                try call.type_arguments.put(self.gpa, demand.parameter, self.values.rootFact(actual));
+                if (call.protocol != null) {
+                    try self.seedInferredConstruction(call.*, demand.parameter, actual);
+                    try self.type_uses.seedImplementationArgument(self, call.*, demand.parameter, actual);
+                    try self.bindCallTypeInput(call.*, demand.parameter, actual, formal);
+                    continue;
+                }
+                if (call.closed_environment) |environment| {
+                    const root = self.values.by_fact.get(environment).?;
+                    const ty = RequestValues.ordinaryType(self, self.values.typeOf(root));
+                    if (self.out.pool.get(ty) == .closure) {
+                        const view = self.out.pool.view();
+                        if (ClosedClosureArguments.indexOf(&view, self.out.pool.get(ty).closure, demand.parameter)) |slot| {
+                            const closed = try self.values.project(self, root, .{ .type_argument = slot });
+                            try self.values.transport(self, closed, actual);
+                            try self.bindCallTypeInput(call.*, demand.parameter, actual, formal);
+                            continue;
+                        }
+                    }
+                }
+                if (call.site != .source)
+                    @panic("compiler defect: a generated callable's lexical input was not bound");
+                const function_value = self.typing.call_index.functionValueOf(self.typing, call.sourceExpression().?);
+                const normal = if (function_value == null) self.typing.call_index.callOf(self.typing, call.sourceExpression().?).? else null;
+                const authored_decl: ?DeclId = if (function_value) |value|
+                    if (value.target == .declared) value.target.declared else null
+                else if (normal.?.target == .declared) normal.?.target.declared else null;
+                const target_key = self.out.builder.instances.items[call.logical.index()].key;
+                const target = sourceBody(&self.program.ast, self.resolution, self.typing, target_key).?;
+                // Discovery already selected the implementation body and
+                // copied NormalizedCall.selection.own_args in parameter
+                // order. Its own ports therefore read the authored member's
+                // accepted provenance at the same ordinal. Enclosing impl
+                // ports retain their independent declared owner.
+                const authored_owner = if (authored_decl != null and demand.parameter.owner == target.decl)
+                    authored_decl.?
+                else
+                    demand.parameter.owner;
+                const caller_key = self.out.builder.instances.items[call.caller.index()].key;
+                const caller = sourceBody(&self.program.ast, self.resolution, self.typing, caller_key).?;
+                const written = self.callTypeSource(call.sourceExpression().?, authored_owner, demand.parameter.ordinal, caller.decl);
+                if (written) |argument| {
+                    const pattern = try self.type_uses.read(self, argument.reference, argument.within, .ordinary, call.caller);
+                    try self.values.seedAt(self, actual, pattern, call.caller, if (demand.parameter.kind == .construction) .construction else .written);
+                } else {
+                    try self.seedInferredConstruction(call.*, demand.parameter, actual);
+                    // This is the checker’s accepted inferred type argument,
+                    // before caller substitution. A symbolic lexical leaf
+                    // names an existing caller request port; concrete erased
+                    // types supply no qualification and no matching runs here.
+                    if (normal) |accepted| if (demand.parameter.owner == target.decl and demand.parameter.ordinal < accepted.selection.own_args.len) {
+                        const inferred = self.typing.get(accepted.selection.own_args[demand.parameter.ordinal]);
+                        if (inferred == .parameter and !inferred.parameter.length) {
+                            // A symbolic logical argument carries the caller's written
+                            // qualification. Its inferred construction hints are
+                            // per actual input and already arrive through the
+                            // accepted schema equations above.
+                            const pattern = try self.type_uses.patterns.parameter(self.gpa, .{ .owner = DeclId.at(inferred.parameter.owner), .ordinal = inferred.parameter.index, .kind = .written });
+                            try self.values.seed(self, actual, pattern, call.caller);
+                        }
+                    };
+                    try self.type_uses.seedImplementationArgument(self, call.*, demand.parameter, actual);
+                }
+                try self.bindCallTypeInput(call.*, demand.parameter, actual, formal);
+            }
+        }
+    }
+};
+
+fn carriesArray(typing: anytype, ty: TypeId) bool {
+    var at = ty;
+    while (true) switch (typing.get(at)) {
+        .array => return true,
+        .borrow => |borrow| at = borrow.referent,
+        else => return false,
+    };
+}
+
+fn requestCreatorResult(pool: anytype, parent: TypeId) ?TypeId {
+    return switch (pool.get(parent)) {
+        .callable => |signature| signature.result,
+        .closure => |closure| if (closure.body_signature == .poison) null else pool.get(closure.body_signature).callable.result,
+        else => null,
+    };
+}
+
+fn componentReceivesRootRequest(typing: *const Typing, step: ComponentProjection, child: TypeId) bool {
+    return step == .element and carriesArray(typing, child);
+}
+
+/// Orders a newly enqueued batch only; already pending parents keep their place.
+fn sortPendingInstances(instances: []const Instance, pending: []InstanceId) void {
+    std.mem.sort(InstanceId, pending, instances, struct {
+        fn less(rows: []const Instance, a: InstanceId, b: InstanceId) bool {
+            const order = std.mem.order(u8, rows[a.index()].name, rows[b.index()].name);
+            return if (order == .eq) a.index() < b.index() else order == .lt;
+        }
+    }.less);
+}
+
+/// Closed logical-body request equations. Concrete instance keys are created
+/// only after this pass-wide symbolic closure settles; no pending lower bound
+/// is ever interned as a specialization.
+const RequestSummaries = struct {
+    const Supports = RepresentationFacts.Supports;
+    const SupportId = RepresentationFacts.SupportId;
+    const OriginId = RepresentationFacts.OriginId;
+    const FactId = RepresentationFacts.FactId;
+    const Input = union(enum) { value: u32, type_parameter: RepresentationFacts.TypeParameterKey, creator_result, schema: RepresentationFacts.SchemaInputId };
+    const Port = struct { input: Input, path: []const ComponentProjection, fact: FactId, origin: OriginId };
+    const Range = struct { start: usize, end: usize };
+    const Output = struct { source: FactId, destination: FactId };
+    const Call = struct { inputs: []const FactId = &.{}, outputs: std.ArrayList(Output) = .empty };
+
+    gpa: std.mem.Allocator,
+    flow: *RequestFlow,
+    supports: Supports,
+    roots: []SupportId = &.{},
+    ports: std.ArrayList(Port) = .empty,
+    by_body: []Range = &.{},
+    calls: []Call = &.{},
+    body_calls: []std.ArrayList(usize) = &.{},
+    users: std.AutoHashMapUnmanaged(FactId, std.ArrayList(usize)) = .empty,
+    nodes: std.ArrayList(FactId) = .empty,
+    node_queued: []bool = &.{},
+    node_cursor: usize = 0,
+    pending: std.ArrayList(usize) = .empty,
+    call_queued: []bool = &.{},
+    call_cursor: usize = 0,
+    updates: usize = 0,
+    edge_visits: usize = 0,
+    behavior_labels: std.AutoHashMapUnmanaged(InstanceId, []u8) = .empty,
+    view_incoming: []const usize = &.{},
+    view_evaluator: ?*RequestViewEvaluator = null,
+    view_context: InstanceId = .none,
+    profile_builder: ?*RequestProfileBuilder = null,
+    view_work: RequestViewEvaluator.Work = if (@import("builtin").is_test) .{} else {},
+
+    fn init(flow: *RequestFlow) RequestSummaries {
+        return .{ .gpa = flow.gpa, .flow = flow, .supports = Supports.init(flow.gpa) };
+    }
+
+    fn deinit(self: *RequestSummaries) void {
+        var behavior_labels = self.behavior_labels.valueIterator();
+        while (behavior_labels.next()) |label| self.gpa.free(label.*);
+        self.behavior_labels.deinit(self.gpa);
+
+        self.supports.deinit();
+        self.gpa.free(self.roots);
+        for (self.ports.items) |port| self.gpa.free(port.path);
+        self.ports.deinit(self.gpa);
+        self.gpa.free(self.by_body);
+        for (self.calls) |*call| {
+            self.gpa.free(call.inputs);
+            call.outputs.deinit(self.gpa);
+        }
+        self.gpa.free(self.calls);
+        for (self.body_calls) |*calls| calls.deinit(self.gpa);
+        self.gpa.free(self.body_calls);
+        var users = self.users.valueIterator();
+        while (users.next()) |list| list.deinit(self.gpa);
+        self.users.deinit(self.gpa);
+        self.nodes.deinit(self.gpa);
+        self.gpa.free(self.node_queued);
+        self.pending.deinit(self.gpa);
+        self.gpa.free(self.call_queued);
+    }
+
+    fn watch(self: *RequestSummaries, fact: FactId, call: usize) !void {
+        const slot = try self.users.getOrPut(self.gpa, fact);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(self.gpa, call);
+    }
+
+    fn request(self: *RequestSummaries, call: usize) !void {
+        if (self.call_queued[call]) return;
+        try self.pending.append(self.gpa, call);
+        self.call_queued[call] = true;
+    }
+
+    fn merge(self: *RequestSummaries, fact: FactId, source: SupportId) !void {
+        const now = try self.supports.join(self.roots[fact.index()], source);
+        if (now == self.roots[fact.index()]) return;
+        self.roots[fact.index()] = now;
+        self.updates += 1;
+        if (!self.node_queued[fact.index()]) {
+            try self.nodes.append(self.gpa, fact);
+            self.node_queued[fact.index()] = true;
+        }
+    }
+
+    fn portLess(_: void, a: Port, b: Port) bool {
+        if (std.meta.activeTag(a.input) != std.meta.activeTag(b.input)) return @intFromEnum(std.meta.activeTag(a.input)) < @intFromEnum(std.meta.activeTag(b.input));
+        return switch (a.input) {
+            .value => |parameter| componentRequestLess({}, .{ .parameter = parameter, .path = a.path }, .{ .parameter = b.input.value, .path = b.path }),
+            .type_parameter => |parameter| typeRequestLess({}, .{ .parameter = parameter, .path = a.path }, .{ .parameter = b.input.type_parameter, .path = b.path }),
+            .creator_result => creatorResultLess({}, .{ .path = a.path }, .{ .path = b.path }),
+            .schema => |input| schemaRequestLess({}, .{ .input = input, .path = a.path }, .{ .input = b.input.schema, .path = b.path }),
+        };
+    }
+
+    fn collectPorts(self: *RequestSummaries, input: Input, root: RequestValues.ValueId) !void {
+        const values = &self.flow.values;
+        const view = self.flow.out.pool.view();
+        if (carriesArray(&view, values.typeOf(root))) try self.addPort(input, &.{}, values.rootFact(root));
+        var walk = try RequestValues.Walk.init(self.gpa, values, root);
+        defer walk.deinit();
+        while (try walk.next()) |entry| {
+            if (input == .schema and self.flow.out.builder.schema_inputs.ports.items[input.schema.index()].arguments_only and (entry.path.len == 0 or entry.path[0] != .type_argument)) continue;
+            if (carriesArray(&view, values.typeOf(entry.value))) try self.addPort(input, entry.path, values.rootFact(entry.value));
+        }
+    }
+
+    fn addPort(self: *RequestSummaries, input: Input, path: []const ComponentProjection, fact: FactId) !void {
+        const owned = try self.gpa.dupe(ComponentProjection, path);
+        errdefer self.gpa.free(owned);
+        try self.ports.append(self.gpa, .{ .input = input, .path = owned, .fact = fact, .origin = @enumFromInt(@as(u32, @intCast(self.ports.items.len + 1))) });
+    }
+
+    fn actualFact(self: *const RequestSummaries, call: RequestFlow.Call, port: Port) FactId {
+        const actual = switch (port.input) {
+            .value => |parameter| call.arguments[parameter],
+            .type_parameter => |parameter| call.type_arguments.get(parameter).?,
+            .creator_result => call.creator_result.?,
+            .schema => |input| call.schema_arguments.get(input).?,
+        };
+        const root = self.flow.values.by_fact.get(actual).?;
+        var value = root;
+        for (port.path) |step| value = self.flow.values.nodes.items(.children)[value.index()].get(step) orelse {
+            const ast = &self.flow.program.ast;
+            const key = self.flow.out.builder.instances.items[call.logical.index()].key;
+            std.debug.print("SCHEMA-MISSING caller={d} logical={d} callee={s} port={any} path={any} value={d} type={d} step={any}\n", .{ @intFromEnum(call.caller), @intFromEnum(call.logical), if (key.body == .declaration) ast.tokenText(ast.declName(key.body.declaration)) else "closure", port.input, port.path, @intFromEnum(value), @intFromEnum(self.flow.values.typeOf(value)), step });
+            @panic("compiler defect: closed call topology omitted a requested component");
+        };
+        return self.flow.values.rootFact(value);
+    }
+
+    fn outputs(self: *RequestSummaries, target: *Call, source: FactId, destination: FactId) !void {
+        const ValuePair = struct { source: RequestValues.ValueId, destination: RequestValues.ValueId };
+        var pending: std.ArrayList(ValuePair) = .empty;
+        defer pending.deinit(self.gpa);
+        var seen: std.AutoHashMapUnmanaged(ValuePair, void) = .empty;
+        defer seen.deinit(self.gpa);
+        const values = &self.flow.values;
+        const a = values.by_fact.get(source) orelse return;
+        const b = values.by_fact.get(destination) orelse return;
+        try pending.append(self.gpa, .{ .source = a, .destination = b });
+        var cursor: usize = 0;
+        while (cursor < pending.items.len) : (cursor += 1) {
+            const pair = pending.items[cursor];
+            const slot = try seen.getOrPut(self.gpa, pair);
+            if (slot.found_existing) continue;
+            try target.outputs.append(self.gpa, .{ .source = values.rootFact(pair.source), .destination = values.rootFact(pair.destination) });
+            var children = values.nodes.items(.children)[pair.source.index()].iterator();
+            while (children.next()) |entry| {
+                const child = values.nodes.items(.children)[pair.destination.index()].get(entry.key_ptr.*) orelse
+                    @panic("compiler defect: closed return topology omitted a component");
+                try pending.append(self.gpa, .{ .source = entry.value_ptr.*, .destination = child });
+            }
+        }
+    }
+
+    fn prepare(self: *RequestSummaries, logical_count: usize) !void {
+        const flow = self.flow;
+        const builder = &flow.out.builder;
+        // Borrowed from the producing flow; the summaries finish before it.
+        self.view_incoming = try flow.runtimeIncoming(logical_count);
+        // Shape demand is bidirectional, while request modes stay local to
+        // each logical body. Call substitution, below, composes those modes.
+        for (flow.calls.items) |*call| {
+            const facts = builder.representation_facts.get(call.logical).?;
+            if (facts.creator_result) |formal_fact| {
+                const formal = flow.values.by_fact.get(formal_fact).?;
+                const actual_fact = call.creator_result orelse ordinary: {
+                    const actual = try flow.values.add(flow, flow.values.typeOf(formal), false);
+                    call.creator_result = flow.values.rootFact(actual);
+                    break :ordinary flow.values.rootFact(actual);
+                };
+                try flow.values.link(flow, flow.values.by_fact.get(actual_fact).?, formal, false);
+            }
+            for (facts.parameters.items, call.arguments) |formal_fact, actual_fact| {
+                const formal = flow.values.by_fact.get(formal_fact).?;
+                const actual = flow.values.by_fact.get(actual_fact) orelse try flow.values.attach(flow, actual_fact, flow.values.typeOf(formal));
+                try flow.values.link(flow, actual, formal, false);
+            }
+            if (call.result) |result| if (facts.results.items.len != 0) {
+                const formal = flow.values.by_fact.get(facts.results.items[0]).?;
+                const actual = flow.values.by_fact.get(result).?;
+                try flow.values.link(flow, formal, actual, false);
+            };
+            if (call.kept_output) |result| if (facts.kept_body_store) |stored| {
+                const formal = flow.values.by_fact.get(stored).?;
+                const actual = flow.values.by_fact.get(result).?;
+                try flow.values.link(flow, formal, actual, false);
+            };
+            for (call.writebacks) |writeback| {
+                const source = facts.writebacks.get(.{ .parameter = writeback.parameter, .component = .root }) orelse continue;
+                const formal = flow.values.by_fact.get(source) orelse try flow.values.attach(flow, source, flow.values.typeOf(flow.values.by_fact.get(facts.parameters.items[writeback.parameter]).?));
+                const actual = flow.values.by_fact.get(writeback.destination).?;
+                try flow.values.link(flow, formal, actual, false);
+            }
+        }
+        try flow.values.drain(flow);
+        try flow.closeTypeInputs(logical_count);
+        self.by_body = try self.gpa.alloc(Range, logical_count);
+        self.body_calls = try self.gpa.alloc(std.ArrayList(usize), logical_count);
+        @memset(self.body_calls, .empty);
+        for (0..logical_count) |ordinal| {
+            const start = self.ports.items.len;
+            const facts = builder.representation_facts.get(.at(@intCast(ordinal))).?;
+            for (facts.parameters.items, 0..) |fact, parameter| try self.collectPorts(.{ .value = @intCast(parameter) }, flow.values.by_fact.get(fact).?);
+            var type_parameters = facts.type_parameters.iterator();
+            while (type_parameters.next()) |entry| try self.collectPorts(.{ .type_parameter = entry.key_ptr.* }, flow.values.by_fact.get(entry.value_ptr.*).?);
+            if (facts.creator_result) |fact| try self.collectPorts(.creator_result, flow.values.by_fact.get(fact).?);
+            var schema_inputs = facts.schema_inputs.iterator();
+            while (schema_inputs.next()) |entry| try self.collectPorts(.{ .schema = entry.key_ptr.* }, flow.values.by_fact.get(entry.value_ptr.*).?);
+            std.mem.sort(Port, self.ports.items[start..], {}, portLess);
+            self.by_body[ordinal] = .{ .start = start, .end = self.ports.items.len };
+        }
+        flow.graph().solve();
+        self.roots = try self.gpa.alloc(SupportId, flow.graph().nodes.items.len);
+        @memset(self.roots, .empty);
+        self.node_queued = try self.gpa.alloc(bool, self.roots.len);
+        @memset(self.node_queued, false);
+        self.call_queued = try self.gpa.alloc(bool, flow.calls.items.len);
+        @memset(self.call_queued, false);
+        self.calls = try self.gpa.alloc(Call, flow.calls.items.len);
+        for (self.calls) |*call| call.* = .{};
+        const forced = try self.supports.input(.constant);
+        for (0..self.roots.len) |ordinal| {
+            const fact: FactId = @enumFromInt(@as(u32, @intCast(ordinal)));
+            if (flow.graph().lowerBound(fact)) try self.merge(fact, forced);
+        }
+        for (self.ports.items) |port| try self.merge(port.fact, try self.supports.input(port.origin));
+        for (flow.calls.items, self.calls, 0..) |call, *summary, ordinal| {
+            try self.body_calls[call.caller.index()].append(self.gpa, ordinal);
+            const range = self.by_body[call.logical.index()];
+            const ports = self.ports.items[range.start..range.end];
+            const inputs = try self.gpa.alloc(FactId, ports.len);
+            summary.inputs = inputs;
+            for (ports, inputs) |port, *actual| {
+                actual.* = self.actualFact(call, port);
+                try self.watch(actual.*, ordinal);
+            }
+            const target = builder.representation_facts.get(call.logical).?;
+            if (call.result) |result| if (target.results.items.len != 0) try self.outputs(summary, target.results.items[0], result);
+            if (call.kept_output) |result| if (target.kept_body_store) |stored| try self.outputs(summary, stored, result);
+            for (call.writebacks) |writeback| {
+                const source = target.writebacks.get(.{ .parameter = writeback.parameter, .component = .root }) orelse continue;
+                try self.outputs(summary, source, writeback.destination);
+            }
+            for (summary.outputs.items) |output| try self.watch(output.source, ordinal);
+            try self.request(ordinal);
+        }
+    }
+
+    fn solve(self: *RequestSummaries) !void {
+        while (true) {
+            while (self.node_cursor < self.nodes.items.len) : (self.node_cursor += 1) {
+                const fact = self.nodes.items[self.node_cursor];
+                self.node_queued[fact.index()] = false;
+                const root = self.roots[fact.index()];
+                var edges = self.flow.graph().targets(fact);
+                while (edges.next()) |destination| {
+                    self.edge_visits += 1;
+                    try self.merge(destination, root);
+                }
+                if (self.users.get(fact)) |users| for (users.items) |call| try self.request(call);
+            }
+            if (self.call_cursor == self.pending.items.len) break;
+            const ordinal = self.pending.items[self.call_cursor];
+            self.call_cursor += 1;
+            self.call_queued[ordinal] = false;
+            const call = self.flow.calls.items[ordinal];
+            const range = self.by_body[call.logical.index()];
+            const ports = self.ports.items[range.start..range.end];
+            const bindings = try self.gpa.alloc(Supports.Binding, ports.len);
+            defer self.gpa.free(bindings);
+            for (ports, self.calls[ordinal].inputs, bindings) |port, actual, *binding| binding.* = .{ .origin = port.origin, .value = self.roots[actual.index()] };
+            var substitution = try Supports.Substitution.init(self.gpa, &self.supports, bindings);
+            defer substitution.deinit();
+            for (self.calls[ordinal].outputs.items) |output| try self.merge(output.destination, try substitution.apply(self.roots[output.source.index()]));
+        }
+    }
+    fn samePath(first: []const ComponentProjection, second: []const ComponentProjection) bool {
+        if (first.len != second.len) return false;
+        for (first, second) |a, b| if (!std.meta.eql(a, b)) return false;
+        return true;
+    }
+
+    fn mode(self: *RequestSummaries, substitution: *Supports.Substitution, fact: FactId) !bool {
+        if (self.view_evaluator) |evaluator| {
+            const answer = try evaluator.mode(fact, RequestViewContext{ .summaries = self });
+            if (answer) |known| return known;
+        }
+        return self.supports.contains(try substitution.apply(self.roots[fact.index()]), .constant);
+    }
+
+    fn concreteFact(self: *RequestSummaries, substitution: *Supports.Substitution, graph: *RepresentationFacts.Graph, ids: *std.AutoHashMapUnmanaged(FactId, FactId), fact: FactId) !FactId {
+        if (ids.get(fact)) |known| return known;
+        const result = try graph.add(try self.mode(substitution, fact));
+        try ids.put(self.gpa, fact, result);
+        return result;
+    }
+
+    fn collectSignature(self: *RequestSummaries, comptime Request: type, substitution: *Supports.Substitution, parameter: anytype, root: RequestValues.ValueId, components: *std.ArrayList(Request)) !void {
+        const values = &self.flow.values;
+        if (Request == TypeRequest and carriesArray(&self.flow.out.pool, values.typeOf(root)) and try self.mode(substitution, values.rootFact(root))) {
+            const owned = try self.gpa.alloc(ComponentProjection, 0);
+            errdefer self.gpa.free(owned);
+            try components.append(self.gpa, .{ .parameter = parameter, .path = owned });
+        }
+        var walk = try RequestValues.Walk.init(self.gpa, values, root);
+        defer walk.deinit();
+        while (try walk.next()) |entry| {
+            if (!carriesArray(&self.flow.out.pool, values.typeOf(entry.value))) continue;
+            const requested = complete: {
+                if (self.view_evaluator) |evaluator| {
+                    if (try evaluator.componentMode(values.rootFact(root), entry.path, RequestViewContext{ .summaries = self })) |known| break :complete known;
+                }
+                break :complete try self.mode(substitution, values.rootFact(entry.value));
+            };
+            if (requested) {
+                const owned = try self.gpa.dupe(ComponentProjection, entry.path);
+                errdefer self.gpa.free(owned);
+                try components.append(self.gpa, .{ .parameter = parameter, .path = owned });
+            }
+        }
+    }
+
+    fn instanceSubstitution(self: *RequestSummaries, logical: InstanceId, key: InstanceKey) !Supports.Substitution {
+        const range = self.by_body[logical.index()];
+        const ports = self.ports.items[range.start..range.end];
+        const bindings = try self.gpa.alloc(Supports.Binding, ports.len);
+        defer self.gpa.free(bindings);
+        var component_cursor: usize = 0;
+        var type_cursor: usize = 0;
+        var creator_cursor: usize = 0;
+        var schema_cursor: usize = 0;
+        for (ports, bindings) |port, *binding| {
+            const requested = switch (port.input) {
+                .value => |parameter| if (port.path.len == 0)
+                    key.representations.len != 0 and key.representations[parameter]
+                else selected: {
+                    while (component_cursor < key.component_requests.len and componentRequestLess({}, key.component_requests[component_cursor], .{ .parameter = parameter, .path = port.path })) : (component_cursor += 1) {}
+                    break :selected component_cursor < key.component_requests.len and key.component_requests[component_cursor].parameter == parameter and samePath(key.component_requests[component_cursor].path, port.path);
+                },
+                .type_parameter => |parameter| selected: {
+                    while (type_cursor < key.type_requests.len and typeRequestLess({}, key.type_requests[type_cursor], .{ .parameter = parameter, .path = port.path })) : (type_cursor += 1) {}
+                    break :selected type_cursor < key.type_requests.len and std.meta.eql(key.type_requests[type_cursor].parameter, parameter) and samePath(key.type_requests[type_cursor].path, port.path);
+                },
+                .creator_result => selected: {
+                    while (creator_cursor < key.creator_results.len and creatorResultLess({}, key.creator_results[creator_cursor], .{ .path = port.path })) : (creator_cursor += 1) {}
+                    break :selected creator_cursor < key.creator_results.len and samePath(key.creator_results[creator_cursor].path, port.path);
+                },
+                .schema => |input| selected: {
+                    while (schema_cursor < key.schema_requests.len and schemaRequestLess({}, key.schema_requests[schema_cursor], .{ .input = input, .path = port.path })) : (schema_cursor += 1) {}
+                    break :selected schema_cursor < key.schema_requests.len and key.schema_requests[schema_cursor].input == input and samePath(key.schema_requests[schema_cursor].path, port.path);
+                },
+            };
+            binding.* = .{ .origin = port.origin, .value = if (requested) try self.supports.input(.constant) else .empty };
+        }
+        return Supports.Substitution.init(self.gpa, &self.supports, bindings);
+    }
+
+    fn behaviorWord(self: *RequestSummaries, bytes: *std.ArrayList(u8), value: u32) !void {
+        var word: [4]u8 = undefined;
+        std.mem.writeInt(u32, &word, value, .little);
+        try bytes.appendSlice(self.gpa, &word);
+    }
+
+    fn behaviorValue(self: *RequestSummaries, bytes: *std.ArrayList(u8), substitution: *Supports.Substitution, fact: FactId) !void {
+        try bytes.append(self.gpa, @intFromBool(try self.mode(substitution, fact)));
+    }
+
+    fn behaviorOutput(self: *RequestSummaries, bytes: *std.ArrayList(u8), substitution: *Supports.Substitution, fact: FactId, seen: *std.AutoHashMapUnmanaged(RequestValueId, void)) !void {
+        try self.behaviorValue(bytes, substitution, fact);
+        const root = self.flow.values.by_fact.get(fact) orelse {
+            try self.behaviorWord(bytes, std.math.maxInt(u32));
+            try self.behaviorWord(bytes, 0);
+            return;
+        };
+        // These are positions in the same logical body's immutable output
+        // topology, not runtime origin equality or a serialized access word.
+        try self.behaviorWord(bytes, @intFromEnum(root));
+        var pending: std.ArrayList(RequestValueId) = .empty;
+        defer pending.deinit(self.gpa);
+        var selected: std.ArrayList(RequestValueId) = .empty;
+        defer selected.deinit(self.gpa);
+        try pending.append(self.gpa, root);
+        while (pending.pop()) |value| {
+            const entry = try seen.getOrPut(self.gpa, value);
+            if (entry.found_existing) continue;
+            try selected.append(self.gpa, value);
+            var children = self.flow.values.nodes.items(.children)[value.index()].valueIterator();
+            while (children.next()) |child| try pending.append(self.gpa, child.*);
+        }
+        std.mem.sort(RequestValueId, selected.items, {}, struct {
+            fn less(_: void, a: RequestValueId, b: RequestValueId) bool {
+                return @intFromEnum(a) < @intFromEnum(b);
+            }
+        }.less);
+        try self.behaviorWord(bytes, std.math.cast(u32, selected.items.len) orelse return error.OutOfMemory);
+        for (selected.items) |value| {
+            try self.behaviorWord(bytes, @intFromEnum(value));
+            try self.behaviorValue(bytes, substitution, self.flow.values.rootFact(value));
+        }
+    }
+
+    /// Local labels are computed from settled symbolic summaries, before the
+    /// source templates are released. All sites and demanded outputs/effects
+    /// participate; unobserved incoming component paths do not define codegen.
+    fn behaviorLabel(self: *RequestSummaries, template: *const RepresentationFacts.Facts, substitution: *Supports.Substitution) ![]u8 {
+        const ModeSite = struct {
+            expression: ExprId,
+            schedule: ExprId = .none,
+            exit: ExprId = .none,
+            fact: FactId,
+            fn less(_: void, a: @This(), b: @This()) bool {
+                if (a.expression != b.expression) return @intFromEnum(a.expression) < @intFromEnum(b.expression);
+                if (a.schedule != b.schedule) return @intFromEnum(a.schedule) < @intFromEnum(b.schedule);
+                return @intFromEnum(a.exit) < @intFromEnum(b.exit);
+            }
+        };
+        var bytes: std.ArrayList(u8) = .empty;
+        errdefer bytes.deinit(self.gpa);
+        // Shared return/writeback subgraphs are visited once for this label.
+        var output_nodes: std.AutoHashMapUnmanaged(RequestValueId, void) = .empty;
+        defer output_nodes.deinit(self.gpa);
+        var sites: std.ArrayList(ModeSite) = .empty;
+        defer sites.deinit(self.gpa);
+        var expressions = template.expressions.iterator();
+        while (expressions.next()) |entry| try sites.append(self.gpa, .{ .expression = entry.key_ptr.*, .fact = entry.value_ptr.* });
+        var placed = template.placed_expressions.iterator();
+        while (placed.next()) |entry| try sites.append(self.gpa, .{ .expression = entry.key_ptr.expression, .schedule = entry.key_ptr.placement.schedule, .exit = entry.key_ptr.placement.exit, .fact = entry.value_ptr.* });
+        std.mem.sort(ModeSite, sites.items, {}, ModeSite.less);
+        try self.behaviorWord(&bytes, std.math.cast(u32, sites.items.len) orelse return error.OutOfMemory);
+        for (sites.items) |site| {
+            try self.behaviorWord(&bytes, @intFromEnum(site.expression));
+            try self.behaviorWord(&bytes, @intFromEnum(self.flow.program.ast.exprTag(site.expression)));
+            try self.behaviorWord(&bytes, @intFromEnum(site.schedule));
+            try self.behaviorWord(&bytes, @intFromEnum(site.exit));
+            try self.behaviorValue(&bytes, substitution, site.fact);
+        }
+        try self.behaviorWord(&bytes, std.math.cast(u32, template.parameters.items.len) orelse return error.OutOfMemory);
+        for (template.parameters.items) |fact| try self.behaviorValue(&bytes, substitution, fact);
+        var type_keys: std.ArrayList(RepresentationFacts.TypeParameterKey) = .empty;
+        defer type_keys.deinit(self.gpa);
+        var type_parameters = template.type_parameters.keyIterator();
+        while (type_parameters.next()) |key| try type_keys.append(self.gpa, key.*);
+        std.mem.sort(RepresentationFacts.TypeParameterKey, type_keys.items, {}, struct {
+            fn less(_: void, a: RepresentationFacts.TypeParameterKey, b: RepresentationFacts.TypeParameterKey) bool {
+                if (a.owner != b.owner) return a.owner.index() < b.owner.index();
+                if (a.ordinal != b.ordinal) return a.ordinal < b.ordinal;
+                return a.kind == .written and b.kind == .construction;
+            }
+        }.less);
+        try self.behaviorWord(&bytes, std.math.cast(u32, type_keys.items.len) orelse return error.OutOfMemory);
+        for (type_keys.items) |key| {
+            try self.behaviorWord(&bytes, @intFromEnum(key.owner));
+            try self.behaviorWord(&bytes, key.ordinal);
+            try self.behaviorWord(&bytes, @intFromEnum(key.kind));
+            try self.behaviorValue(&bytes, substitution, template.type_parameters.get(key).?);
+        }
+        try self.behaviorWord(&bytes, std.math.cast(u32, template.results.items.len) orelse return error.OutOfMemory);
+        for (template.results.items) |fact| try self.behaviorOutput(&bytes, substitution, fact, &output_nodes);
+        for ([2]?FactId{ template.kept_body_store, template.kept_body_load }) |output| {
+            try self.behaviorWord(&bytes, @intFromBool(output != null));
+            if (output) |fact| try self.behaviorOutput(&bytes, substitution, fact, &output_nodes);
+        }
+        var write_keys: std.ArrayList(RepresentationFacts.ParameterComponent) = .empty;
+        defer write_keys.deinit(self.gpa);
+        var writes = template.writebacks.keyIterator();
+        while (writes.next()) |key| try write_keys.append(self.gpa, key.*);
+        std.mem.sort(RepresentationFacts.ParameterComponent, write_keys.items, {}, struct {
+            fn less(_: void, a: RepresentationFacts.ParameterComponent, b: RepresentationFacts.ParameterComponent) bool {
+                if (a.parameter != b.parameter) return a.parameter < b.parameter;
+                return @intFromEnum(a.component) < @intFromEnum(b.component);
+            }
+        }.less);
+        try self.behaviorWord(&bytes, std.math.cast(u32, write_keys.items.len) orelse return error.OutOfMemory);
+        for (write_keys.items) |key| {
+            try self.behaviorWord(&bytes, key.parameter);
+            try self.behaviorWord(&bytes, @intFromEnum(key.component));
+            try self.behaviorOutput(&bytes, substitution, template.writebacks.get(key).?, &output_nodes);
+        }
+        return bytes.toOwnedSlice(self.gpa);
+    }
+
+    /// Only closed behaviors are compared. This quotient does not identify
+    /// origins, alter request equations, or bound pre-closure shape expansion.
+    fn behaviorBase(key: InstanceKey) InstanceKey {
+        var reduced = key;
+        reduced.component_requests = &.{};
+        reduced.input_profiles = &.{};
+        reduced.schema_requests = &.{};
+        return reduced;
+    }
+
+    const BehaviorBaseContext = struct {
+        pub fn hash(_: @This(), key: InstanceKey) u64 {
+            return behaviorBase(key).hash();
+        }
+        pub fn eql(_: @This(), a: InstanceKey, b: InstanceKey) bool {
+            return behaviorBase(a).eql(behaviorBase(b));
+        }
+    };
+
+    fn closedBehaviors(self: *RequestSummaries) ![]InstanceId {
+        const Partition = RepresentationFacts.BehaviorPartition;
+        const Label = struct {
+            key: InstanceKey,
+            logical: InstanceId,
+            local: []const u8,
+            release_signature: TypeId,
+            // Unmaterialized discovery entries must remain independent.
+            missing: InstanceId,
+        };
+        const LabelContext = struct {
+            pub fn hash(_: @This(), label: Label) u64 {
+                var digest = std.hash.Wyhash.init(BehaviorBaseContext.hash(.{}, label.key));
+                digest.update(label.local);
+                std.hash.autoHash(&digest, label.logical);
+                std.hash.autoHash(&digest, label.release_signature);
+                std.hash.autoHash(&digest, label.missing);
+                return digest.final();
+            }
+            pub fn eql(_: @This(), a: Label, b: Label) bool {
+                return a.logical == b.logical and a.release_signature == b.release_signature and a.missing == b.missing and BehaviorBaseContext.eql(.{}, a.key, b.key) and std.mem.eql(u8, a.local, b.local);
+            }
+        };
+        const Slot = struct {
+            kind: enum { call, placed, protocol, generated, reference, release },
+            role: ProtocolRole = .iterate,
+            expression: ExprId = .none,
+            schedule: ExprId = .none,
+            exit: ExprId = .none,
+            ordinal: u32 = 0,
+            part: u32 = 0,
+        };
+        const builder = &self.flow.out.builder;
+        const count = builder.instances.items.len;
+        const labels = try self.gpa.alloc(Partition.ClassId, count);
+        defer self.gpa.free(labels);
+        var distinct: std.HashMapUnmanaged(Label, Partition.ClassId, LabelContext, std.hash_map.default_max_load_percentage) = .empty;
+        defer distinct.deinit(self.gpa);
+        var slots: std.AutoHashMapUnmanaged(Slot, Partition.SlotId) = .empty;
+        defer slots.deinit(self.gpa);
+        var edges: std.ArrayList(Partition.Edge) = .empty;
+        defer edges.deinit(self.gpa);
+        for (builder.instances.items, 0..) |instance, ordinal| {
+            const id: InstanceId = .at(std.math.cast(u32, ordinal) orelse return error.OutOfMemory);
+            const local = self.behavior_labels.get(id);
+            const release = builder.release_plans.get(id);
+            const logical = self.flow.logical_origins.get(id) orelse id;
+            const label: Label = .{ .key = instance.key, .logical = logical, .local = local orelse &.{}, .release_signature = if (release) |plan| plan.signature else .poison, .missing = if (local == null) id else .none };
+            const group = try distinct.getOrPut(self.gpa, label);
+            if (!group.found_existing) group.value_ptr.* = @enumFromInt(std.math.cast(u32, distinct.count() - 1) orelse return error.OutOfMemory);
+            labels[ordinal] = group.value_ptr.*;
+        }
+        if (distinct.count() == count) {
+            const identity = try self.gpa.alloc(InstanceId, count);
+            for (identity, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));
+            return identity;
+        }
+        const class_sizes = try self.gpa.alloc(usize, distinct.count());
+        defer self.gpa.free(class_sizes);
+        @memset(class_sizes, 0);
+        for (labels) |label| class_sizes[@intFromEnum(label)] += 1;
+        for (builder.instances.items, 0..) |_, ordinal| {
+            if (class_sizes[@intFromEnum(labels[ordinal])] == 1) continue;
+            const id: InstanceId = .at(@intCast(ordinal));
+            const logical = self.flow.logical_origins.get(id) orelse id;
+            const release = builder.release_plans.get(id);
+            if (builder.representation_facts.get(id)) |facts| {
+                var calls = facts.calls.iterator();
+                while (calls.next()) |entry| try behaviorEdge(self.gpa, &slots, &edges, id, entry.value_ptr.*, Slot{ .kind = .call, .expression = entry.key_ptr.* });
+                var placed = facts.placed_calls.iterator();
+                while (placed.next()) |entry| try behaviorEdge(self.gpa, &slots, &edges, id, entry.value_ptr.*, Slot{ .kind = .placed, .expression = entry.key_ptr.expression, .schedule = entry.key_ptr.placement.schedule, .exit = entry.key_ptr.placement.exit });
+                if (facts.erased_callable) |callee|
+                    try behaviorEdge(self.gpa, &slots, &edges, id, callee, Slot{ .kind = .generated });
+                var protocols = facts.protocol_calls.iterator();
+                while (protocols.next()) |entry| try behaviorEdge(self.gpa, &slots, &edges, id, entry.value_ptr.callee, Slot{ .kind = .protocol, .role = entry.key_ptr.role, .expression = entry.key_ptr.expression, .schedule = if (entry.key_ptr.placement) |site| site.schedule else .none, .exit = if (entry.key_ptr.placement) |site| site.exit else .none });
+            }
+            if (logical.index() < builder.reference_ranges.items.len) {
+                const range = builder.reference_ranges.items[logical.index()];
+                for (builder.reference_targets.items[range.start..range.end], 0..) |target, index| try behaviorEdge(self.gpa, &slots, &edges, id, target, Slot{ .kind = .reference, .ordinal = std.math.cast(u32, index) orelse return error.OutOfMemory });
+            }
+            if (release) |plan| for (plan.calls, 0..) |call, index| try behaviorEdge(self.gpa, &slots, &edges, id, call.callee, Slot{ .kind = .release, .ordinal = std.math.cast(u32, index) orelse return error.OutOfMemory, .part = @intFromEnum(call.field) });
+        }
+        const canonical = try Partition.solve(self.gpa, labels, edges.items);
+        errdefer self.gpa.free(canonical);
+        const preferred = try self.gpa.alloc(InstanceId, count);
+        defer self.gpa.free(preferred);
+        @memset(preferred, .none);
+        for (canonical, 0..) |group, ordinal| {
+            const candidate: InstanceId = .at(@intCast(ordinal));
+            const previous = preferred[group.index()];
+            if (previous == .none or builder.instances.items[ordinal].key.component_requests.len < builder.instances.items[previous.index()].key.component_requests.len)
+                preferred[group.index()] = candidate;
+        }
+        for (canonical) |*group| group.* = preferred[group.index()];
+        return canonical;
+    }
+
+    fn behaviorEdge(gpa: std.mem.Allocator, slots: anytype, edges: *std.ArrayList(RepresentationFacts.BehaviorPartition.Edge), source: InstanceId, target: InstanceId, slot: anytype) !void {
+        const found = try slots.getOrPut(gpa, slot);
+        if (!found.found_existing) found.value_ptr.* = @enumFromInt(std.math.cast(u32, slots.count() - 1) orelse return error.OutOfMemory);
+        try edges.append(gpa, .{ .source = source, .target = target, .slot = found.value_ptr.* });
+    }
+
+    fn materialize(self: *RequestSummaries, logical_count: usize) !void {
+        var profiles = try RequestProfileBuilder.init(self);
+        defer profiles.deinit();
+        self.profile_builder = &profiles;
+        defer self.profile_builder = null;
+        const flow = self.flow;
+        const builder = &flow.out.builder;
+        const templates = try self.gpa.alloc(*const RepresentationFacts.Facts, logical_count);
+        defer self.gpa.free(templates);
+        for (templates, 0..) |*template, ordinal| template.* = builder.representation_facts.get(.at(@intCast(ordinal))).?;
+        var concrete: RepresentationMap = .empty;
+        errdefer {
+            var rows = concrete.valueIterator();
+            while (rows.next()) |row| {
+                row.*.deinit(self.gpa);
+                self.gpa.destroy(row.*);
+            }
+            concrete.deinit(self.gpa);
+        }
+        var graph = RepresentationFacts.Graph.init(self.gpa);
+        errdefer graph.deinit();
+        var pending: std.ArrayList(InstanceId) = .empty;
+        defer pending.deinit(self.gpa);
+        var reached: std.AutoHashMapUnmanaged(InstanceId, void) = .empty;
+        defer reached.deinit(self.gpa);
+        var roots = builder.roots.keyIterator();
+        while (roots.next()) |root| {
+            const slot = try reached.getOrPut(self.gpa, root.*);
+            if (!slot.found_existing) try pending.append(self.gpa, root.*);
+        }
+        sortPendingInstances(builder.instances.items, pending.items);
+        var cursor: usize = 0;
+        while (cursor < pending.items.len) : (cursor += 1) {
+            const owner = pending.items[cursor];
+            const logical = flow.logical_origins.get(owner) orelse owner;
+            std.debug.assert(logical.index() < logical_count);
+            const template = templates[logical.index()];
+            const key = builder.instances.items[owner.index()].key;
+            var view_evaluator: RequestViewEvaluator = .{ .gpa = self.gpa, .graph = &flow.views };
+            defer {
+                if (@import("builtin").is_test) {
+                    self.view_work.queries += view_evaluator.work.queries;
+                    self.view_work.edges += view_evaluator.work.edges;
+                    self.view_work.seed_steps += view_evaluator.work.seed_steps;
+                }
+                view_evaluator.deinit();
+            }
+            self.view_context = owner;
+            self.view_evaluator = if (flow.view_bodies.contains(logical)) &view_evaluator else null;
+            defer self.view_evaluator = null;
+            var substitution = try self.instanceSubstitution(logical, key);
+            defer substitution.deinit();
+            const facts = try RepresentationFacts.insert(self.gpa, &concrete, owner);
+            var ids: std.AutoHashMapUnmanaged(FactId, FactId) = .empty;
+            defer ids.deinit(self.gpa);
+            var expressions = template.expressions.iterator();
+            while (expressions.next()) |entry| try facts.expressions.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
+            var placed = template.placed_expressions.iterator();
+            while (placed.next()) |entry| try facts.placed_expressions.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
+            for (template.parameters.items) |fact| try facts.parameters.append(self.gpa, try self.concreteFact(&substitution, &graph, &ids, fact));
+            var type_parameters = template.type_parameters.iterator();
+            while (type_parameters.next()) |entry| try facts.type_parameters.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
+            if (template.creator_result) |fact| facts.creator_result = try self.concreteFact(&substitution, &graph, &ids, fact);
+            if (template.kept_body_store) |fact| facts.kept_body_store = try self.concreteFact(&substitution, &graph, &ids, fact);
+            if (template.kept_body_load) |fact| facts.kept_body_load = try self.concreteFact(&substitution, &graph, &ids, fact);
+            if (template.kept_body_input) |input| facts.kept_body_input = .{
+                .fact = try self.concreteFact(&substitution, &graph, &ids, input.fact),
+                .parameter = input.parameter,
+                .logical_type = input.logical_type,
+            };
+            var schema_inputs = template.schema_inputs.iterator();
+            while (schema_inputs.next()) |entry| try facts.schema_inputs.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
+            for (template.results.items) |fact| try facts.results.append(self.gpa, try self.concreteFact(&substitution, &graph, &ids, fact));
+            var writes = template.writebacks.iterator();
+            while (writes.next()) |entry| try facts.writebacks.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
+            facts.calls = try template.calls.clone(self.gpa);
+            facts.placed_calls = try template.placed_calls.clone(self.gpa);
+            facts.protocol_calls = try template.protocol_calls.clone(self.gpa);
+            // Call expressions are indexed per logical body below; no body
+            // rewalk or scan of the program participates in this loop.
+            for (self.body_calls[logical.index()].items) |call_index| {
+                const call = flow.calls.items[call_index];
+                var target_key = builder.instances.items[call.logical.index()].key;
+                const modes = try self.gpa.alloc(bool, call.arguments.len);
+                defer self.gpa.free(modes);
+                var any = false;
+                for (call.arguments, modes) |argument, *requested| {
+                    const value = flow.values.by_fact.get(argument).?;
+                    const view = flow.out.pool.view();
+                    requested.* = carriesArray(&view, flow.values.typeOf(value)) and try self.mode(&substitution, argument);
+                    any = any or requested.*;
+                }
+                target_key.representations = if (any) modes else &.{};
+                var components: std.ArrayList(ComponentRequest) = .empty;
+                defer {
+                    for (components.items) |component| self.gpa.free(component.path);
+                    components.deinit(self.gpa);
+                }
+                const input_range = self.by_body[call.logical.index()];
+                const input_ports = self.ports.items[input_range.start..input_range.end];
+                // These are exactly the domain and actual bindings computed
+                // by prepare(), not another traversal of projected children.
+                for (input_ports, self.calls[call_index].inputs) |port, actual| {
+                    if (port.input != .value or port.path.len == 0) continue;
+                    const requested = complete: {
+                        if (self.view_evaluator) |evaluator| {
+                            if (try evaluator.componentMode(call.arguments[port.input.value], port.path, RequestViewContext{ .summaries = self })) |known| break :complete known;
+                        }
+                        break :complete try self.mode(&substitution, actual);
+                    };
+                    if (!requested) continue;
+                    const owned = try self.gpa.dupe(ComponentProjection, port.path);
+                    errdefer self.gpa.free(owned);
+                    try components.append(self.gpa, .{ .parameter = port.input.value, .path = owned });
+                }
+                std.mem.sort(ComponentRequest, components.items, {}, componentRequestLess);
+                target_key.component_requests = components.items;
+                var type_requests: std.ArrayList(TypeRequest) = .empty;
+                defer {
+                    for (type_requests.items) |type_request| self.gpa.free(type_request.path);
+                    type_requests.deinit(self.gpa);
+                }
+                var arguments = call.type_arguments.iterator();
+                while (arguments.next()) |entry| try self.collectSignature(TypeRequest, &substitution, entry.key_ptr.*, flow.values.by_fact.get(entry.value_ptr.*).?, &type_requests);
+                std.mem.sort(TypeRequest, type_requests.items, {}, typeRequestLess);
+                target_key.type_requests = type_requests.items;
+                var creator_results: std.ArrayList(CreatorResultRequest) = .empty;
+                defer {
+                    for (creator_results.items) |result_request| self.gpa.free(result_request.path);
+                    creator_results.deinit(self.gpa);
+                }
+                for (input_ports, self.calls[call_index].inputs) |port, actual| {
+                    if (port.input != .creator_result or !try self.mode(&substitution, actual)) continue;
+                    const owned = try self.gpa.dupe(ComponentProjection, port.path);
+                    errdefer self.gpa.free(owned);
+                    try creator_results.append(self.gpa, .{ .path = owned });
+                }
+                std.mem.sort(CreatorResultRequest, creator_results.items, {}, creatorResultLess);
+                target_key.creator_results = creator_results.items;
+                var schema_requests: std.ArrayList(SchemaRequest) = .empty;
+                defer {
+                    for (schema_requests.items) |schema_request| self.gpa.free(schema_request.path);
+                    schema_requests.deinit(self.gpa);
+                }
+                for (input_ports, self.calls[call_index].inputs) |port, actual| {
+                    if (port.input != .schema or !try self.mode(&substitution, actual)) continue;
+                    const owned = try self.gpa.dupe(ComponentProjection, port.path);
+                    errdefer self.gpa.free(owned);
+                    try schema_requests.append(self.gpa, .{ .input = port.input.schema, .path = owned });
+                }
+                std.mem.sort(SchemaRequest, schema_requests.items, {}, schemaRequestLess);
+                target_key.schema_requests = schema_requests.items;
+                const input_profiles = try self.gpa.alloc(RequestProfileId, call.arguments.len);
+                defer self.gpa.free(input_profiles);
+                @memset(input_profiles, .none);
+                var keep_profiles = false;
+                const function_value = call.sourceExpression() != null and flow.typing.call_index.functionValueOf(flow.typing, call.sourceExpression().?) != null;
+                if (call.kept_bound or (call.site == .source and !function_value)) {
+                    if (sourceBody(&flow.program.ast, flow.resolution, flow.typing, target_key)) |body| if (body.body != .none) {
+                        for (call.arguments, input_profiles, 0..) |argument, *profile, parameter| {
+                            // The known ABI receipt supplies only its tagged
+                            // body environment; real callback arguments stay
+                            // opaque at a function-address creation.
+                            if (function_value and parameter + 1 != call.arguments.len) continue;
+                            profile.* = try profiles.source(owner, argument);
+                            if (!modes[parameter] and try profiles.flatOrdinary(profile.*)) profile.* = .ordinary;
+                            keep_profiles = keep_profiles or profile.* != .ordinary;
+                        }
+                    };
+                }
+                if (keep_profiles) try profiles.bindRecursive(owner, call.logical, &call, target_key.type_requests, input_profiles);
+                target_key.input_profiles = if (keep_profiles) input_profiles else &.{};
+                const target = try builder.intern(target_key, flow.program, &flow.out.pool);
+                if (target_key.input_profiles.len != 0) try profiles.noteBirth(target.id, owner, call_index);
+                if (target.fresh) {
+                    builder.request_contexts_created += 1;
+                    try flow.logical_origins.put(self.gpa, target.id, call.logical);
+                }
+                if (call.site == .generated) {
+                    std.debug.assert(call.placement == null and call.protocol == null and facts.erased_callable == null);
+                    facts.erased_callable = target.id;
+                } else if (call.protocol) |protocol| {
+                    try facts.protocol_calls.put(self.gpa, .{ .expression = call.sourceExpression().?, .placement = call.placement, .role = protocol.role }, .{ .callee = target.id, .trait = protocol.trait, .receiver = protocol.receiver, .answers = protocol.answers });
+                } else if (call.placement) |site|
+                    try facts.placed_calls.put(self.gpa, .{ .expression = call.sourceExpression().?, .placement = site }, target.id)
+                else
+                    try facts.calls.put(self.gpa, call.sourceExpression().?, target.id);
+            }
+            if (facts.erased_callable) |callee| {
+                const slot = try reached.getOrPut(self.gpa, callee);
+                if (!slot.found_existing) try pending.append(self.gpa, callee);
+            }
+            var protocol_targets = facts.protocol_calls.valueIterator();
+            while (protocol_targets.next()) |selected| {
+                const slot = try reached.getOrPut(self.gpa, selected.callee);
+                if (!slot.found_existing) try pending.append(self.gpa, selected.callee);
+            }
+            const queued_from = pending.items.len;
+            var calls = facts.calls.valueIterator();
+            while (calls.next()) |callee| {
+                const slot = try reached.getOrPut(self.gpa, callee.*);
+                if (!slot.found_existing) try pending.append(self.gpa, callee.*);
+            }
+            var placed_calls = facts.placed_calls.valueIterator();
+            while (placed_calls.next()) |callee| {
+                const slot = try reached.getOrPut(self.gpa, callee.*);
+                if (!slot.found_existing) try pending.append(self.gpa, callee.*);
+            }
+            const references = builder.reference_ranges.items[logical.index()];
+            for (builder.reference_targets.items[references.start..references.end]) |callee| {
+                const slot = try reached.getOrPut(self.gpa, callee);
+                if (!slot.found_existing) try pending.append(self.gpa, callee);
+            }
+            sortPendingInstances(builder.instances.items, pending.items[queued_from..]);
+        }
+        var variants: std.HashMapUnmanaged(InstanceKey, usize, BehaviorBaseContext, std.hash_map.default_max_load_percentage) = .empty;
+        defer variants.deinit(self.gpa);
+        for (pending.items) |owner| {
+            const key = builder.instances.items[owner.index()].key;
+            const slot = try variants.getOrPut(self.gpa, key);
+            if (!slot.found_existing) slot.value_ptr.* = 0;
+            slot.value_ptr.* += 1;
+        }
+        for (pending.items) |owner| {
+            const key = builder.instances.items[owner.index()].key;
+            if (variants.get(key).? == 1) continue;
+            const logical = flow.logical_origins.get(owner) orelse owner;
+            var view_evaluator: RequestViewEvaluator = .{ .gpa = self.gpa, .graph = &flow.views };
+            defer {
+                if (@import("builtin").is_test) {
+                    self.view_work.queries += view_evaluator.work.queries;
+                    self.view_work.edges += view_evaluator.work.edges;
+                    self.view_work.seed_steps += view_evaluator.work.seed_steps;
+                }
+                view_evaluator.deinit();
+            }
+            self.view_context = owner;
+            self.view_evaluator = if (flow.view_bodies.contains(logical)) &view_evaluator else null;
+            defer self.view_evaluator = null;
+            var substitution = try self.instanceSubstitution(logical, key);
+            defer substitution.deinit();
+            {
+                const label = try self.behaviorLabel(templates[logical.index()], &substitution);
+                errdefer self.gpa.free(label);
+                try self.behavior_labels.put(self.gpa, owner, label);
+            }
+        }
+        var old = builder.representation_facts.valueIterator();
+        while (old.next()) |row| {
+            row.*.deinit(self.gpa);
+            self.gpa.destroy(row.*);
+        }
+        builder.representation_facts.deinit(self.gpa);
+        builder.representation_facts = concrete;
+        builder.representation_graph.?.deinit();
+        builder.representation_graph = graph;
+    }
+};
+
+/// Conservative absence uses only checker-owned source observations and the
+/// canonical logical discovery already completed. Unselected free bodies may
+/// be ignored, but non-body/member recipes can supply a different body and
+/// therefore retain the full solver globally. No source or bound is rematched.
+fn representationSourcesMayBeReached(program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, builder: *const TableBuilder) bool {
+    const owners = typing.representationSourceOwners() orelse return true;
+    const ast = &program.ast;
+    var source_owners = owners.keyIterator();
+    while (source_owners.next()) |owner| {
+        if (owner.* == .none or owner.index() >= ast.declCount()) return true;
+        if (ast.declTag(owner.*) != .function or ast.declBody(owner.*) == .none or ast.declIsExtern(owner.*)) return true;
+        if (resolution.implEnclosing(owner.*) != .none or resolution.signatures.traitOf(ast, owner.*) != null) return true;
+    }
+    for (builder.instances.items) |instance| {
+        const key = instance.key;
+        if (key.hasSuppliedRepresentationInputs()) return true;
+        const source = sourceBody(ast, resolution, typing, key) orelse switch (key.body) {
+            // Existing discovery already retained their canonical target or
+            // release dependencies. These wrappers contain no written types.
+            .closure_release, .erased_entry, .erased_settle, .built_in => continue,
+            // A future body without an accounted source is not absence.
+            else => return true,
+        };
+        if (owners.contains(source.decl)) return true;
+    }
+    return false;
+}
+
+fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, disposals: *const DisposalPlan, sink: *Sink, out: *Instantiation) !void {
+    if (!representationSourcesMayBeReached(program, resolution, typing, &out.builder)) {
+        // Logical discovery already owns the ordinary call/reference/release
+        // targets. Publish those rows without constructing request topology.
+        var facts = out.builder.representation_facts.valueIterator();
+        while (facts.next()) |row| row.*.seal(null);
+        return;
+    }
+    std.debug.assert(out.builder.representation_graph == null);
+    out.builder.representation_graph = RepresentationFacts.Graph.init(gpa);
+    var flow: RequestFlow = .{ .gpa = gpa, .program = program, .resolution = resolution, .typing = typing, .disposals = disposals, .sink = sink, .out = out };
+    defer flow.deinit();
+    const logical_count = out.builder.instances.items.len;
+    for (0..logical_count) |ordinal| try RequestBody.build(&flow, .at(@intCast(ordinal)));
+    flow.views.freezePhysical();
+    var kept_protocols = RequestKeptProtocols.init(&flow);
+    defer kept_protocols.deinit();
+    try kept_protocols.publish(logical_count);
+    try kept_protocols.bindEntries();
+    flow.views.freeze();
+    var summaries = RequestSummaries.init(&flow);
+    defer summaries.deinit();
+    try summaries.prepare(logical_count);
+    try summaries.solve();
+    try summaries.materialize(logical_count);
+    const canonical = try summaries.closedBehaviors();
+    defer gpa.free(canonical);
+    try flow.publish(canonical);
+    if (@import("builtin").is_test) {
+        out.builder.request_work = .{
+            .values = flow.values.nodes.len,
+            .type_patterns = flow.type_uses.patterns.nodes.len,
+            .normalized_type_uses = flow.type_uses.normalized.count(),
+            .type_inputs = flow.type_demands.items.len,
+            .view_nodes = flow.views.nodes.len,
+            .view_queries = summaries.view_work.queries,
+            .view_edges = summaries.view_work.edges,
+            .view_seed_steps = summaries.view_work.seed_steps,
+            .schema_paths = flow.schema_paths.items.len,
+            .schema_sources = flow.schema_source_edges,
+            .schema_steps = flow.schema_steps,
+            .projection_events = flow.values.pending.items.len,
+            .unique_projections = flow.values.projection_progress.count(),
+            .incident_visits = flow.values.shape_work.incident_visits,
+            .max_degree = flow.values.shape_work.max_degree,
+            .transport_edges = flow.values.edges.items.len,
+        };
+        if (flow.values.ancestry) |ancestry| {
+            out.builder.request_work.ancestry_queries = ancestry.queries;
+            out.builder.request_work.ancestry_work = ancestry.probes;
+            out.builder.request_work.ancestry_keys = ancestry.keys.count();
+            out.builder.request_work.ancestry_nodes = ancestry.values.nodes.items.len;
+        }
+    }
+    flow.graph().solve();
+    flow.graph().seal();
+    var facts = out.builder.representation_facts.valueIterator();
+    while (facts.next()) |row| row.*.seal(flow.graph());
+}
+
+const RequestBody = struct {
+    const FactId = RepresentationFacts.FactId;
+    const Definition = struct { fact: FactId, stamp: usize };
+    const Change = struct { binding: BindingId, previous: ?Definition };
+    const Delta = struct { before: ?Definition, after: ?Definition };
+    const Deltas = std.AutoHashMapUnmanaged(BindingId, Delta);
+    const Reads = struct { initial: Definition, uses: std.ArrayList(FactId) = .empty };
+    const Loop = struct {
+        mark: usize,
+        stamp: usize,
+        result: ?FactId,
+        reads: std.AutoHashMapUnmanaged(BindingId, Reads) = .empty,
+        backedges: std.ArrayList(Deltas) = .empty,
+        exits: std.ArrayList(Deltas) = .empty,
+        fn deinit(self: *Loop, gpa: std.mem.Allocator) void {
+            var reads = self.reads.valueIterator();
+            while (reads.next()) |entry_read| entry_read.uses.deinit(gpa);
+            self.reads.deinit(gpa);
+            for (self.backedges.items) |*edge| edge.deinit(gpa);
+            for (self.exits.items) |*edge| edge.deinit(gpa);
+            self.backedges.deinit(gpa);
+            self.exits.deinit(gpa);
+        }
+    };
+    const ConstructionSite = struct { expression: ExprId, placement: ?@import("../ownership/cfg.zig").Placement };
+    const ConstructionPattern = union(enum) { pending, unknown, known: RequestPatterns.Id };
+    flow: *RequestFlow,
+    owner: InstanceId,
+    facts: *RepresentationFacts.Facts,
+    source: SourceBody,
+    instance: types_mod.Instantiation,
+    bindings: std.AutoHashMapUnmanaged(BindingId, Definition) = .empty,
+    binding_patterns: std.AutoHashMapUnmanaged(BindingId, RequestPatterns.Id) = .empty,
+    construction_patterns: std.AutoHashMapUnmanaged(ConstructionSite, ConstructionPattern) = .empty,
+    construction_calls: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    creator_seeded: std.AutoHashMapUnmanaged(ConstructionSite, void) = .empty,
+    construction_call_scopes: std.AutoHashMapUnmanaged(ConstructionSite, RequestTypeUses.Scope) = .empty,
+    construction_arguments: std.AutoHashMapUnmanaged(struct { call: ExprId, argument: ExprId }, u32) = .empty,
+    changes: std.ArrayList(Change) = .empty,
+    loops: std.ArrayList(*Loop) = .empty,
+    stamp: usize = 0,
+    execution: ?*RequestExecution = null,
+    placement: ?@import("../ownership/cfg.zig").Placement = null,
+    unplaced_calls: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    placed_calls: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
+    alias_inputs: @import("../ownership/cfg.zig").OpRange = .{ .start = 0, .end = 0 },
+    protocol_results: std.AutoHashMapUnmanaged(RepresentationFacts.ProtocolSite, FactId) = .empty,
+
+    /// The ABI receives unknown runtime arguments. Its compile-time lexical
+    /// environment is a separate request channel bound by the source address
+    /// creation and forwarded to the known closure through a generated edge.
+    fn buildErasedEntry(flow: *RequestFlow, owner: InstanceId) !bool {
+        const key = flow.out.builder.instances.items[owner.index()].key;
+        if (key.body != .erased_entry) return false;
+        const callable = key.body.erased_entry.callable;
+        if (flow.out.pool.get(callable) != .closure) return false;
+        const closure = flow.out.pool.get(callable).closure;
+        // Captured storage profiles remain on their existing route until
+        // their per-value environment binding is qualified independently.
+        if (closure.environment != .unit) return false;
+        const target = flow.out.table().lookupClosure(&flow.out.pool, closure) orelse
+            @panic("compiler defect: an erased entry's closure was not discovered");
+        const facts = flow.out.builder.representation_facts.get(owner).?;
+        const owned_call: RequestFlow.Call = owned: {
+            const arguments = try flow.erasedArguments(closure);
+            errdefer flow.gpa.free(arguments);
+            try facts.parameters.appendSlice(flow.gpa, arguments);
+            const environment = try flow.values.add(flow, callable, false);
+            const count = ClosedClosureArguments.count(&flow.out.pool.view(), closure);
+            for (0..count) |ordinal| {
+                const argument = ClosedClosureArguments.at(&flow.out.pool.view(), closure, ordinal).?;
+                switch (flow.out.pool.get(RequestValues.ordinaryType(flow, argument.ty))) {
+                    .array, .struct_, .enum_, .closure => {},
+                    else => continue,
+                }
+                const input = try flow.typeInput(owner, argument.parameter, argument.ty);
+                const child = try flow.values.project(flow, environment, .{ .type_argument = std.math.cast(u32, ordinal) orelse return error.OutOfMemory });
+                try flow.values.transport(flow, input, child);
+            }
+            const answer = flow.out.pool.get(closure.body_signature).callable.result;
+            const expected = try flow.creatorResultInput(owner, answer);
+            const result = try flow.values.add(flow, answer, false);
+            try facts.results.append(flow.gpa, flow.values.rootFact(result));
+            break :owned .{ .caller = owner, .site = .{ .generated = .erased_closure }, .logical = target, .arguments = arguments, .result = flow.values.rootFact(result), .closed_environment = flow.values.rootFact(environment), .creator_result = flow.values.rootFact(expected), .writebacks = &.{} };
+        };
+        try flow.noteCall(owned_call);
+        return true;
+    }
+
+    fn build(flow: *RequestFlow, owner: InstanceId) !void {
+        if (try buildErasedEntry(flow, owner)) return;
+        const key = flow.out.builder.instances.items[owner.index()].key;
+        const facts = flow.out.builder.representation_facts.get(owner).?;
+        const ast = &flow.program.ast;
+        const source = sourceBody(ast, flow.resolution, flow.typing, key) orelse return;
+        const parameters = typecheck.bodyParametersOf(ast, flow.resolution, flow.typing, source.decl);
+        const instance = try parameters.instantiation(flow.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
+        defer flow.gpa.free(instance.args);
+        const previous_view_owner = flow.view_owner;
+        flow.view_owner = owner;
+        defer flow.view_owner = previous_view_owner;
+        var body: RequestBody = .{ .flow = flow, .owner = owner, .facts = facts, .source = source, .instance = instance };
+        defer body.bindings.deinit(flow.gpa);
+        defer body.binding_patterns.deinit(flow.gpa);
+        defer body.construction_patterns.deinit(flow.gpa);
+        defer body.construction_calls.deinit(flow.gpa);
+        defer body.creator_seeded.deinit(flow.gpa);
+        defer body.construction_call_scopes.deinit(flow.gpa);
+        defer body.construction_arguments.deinit(flow.gpa);
+        defer body.changes.deinit(flow.gpa);
+        defer body.loops.deinit(flow.gpa);
+        defer body.unplaced_calls.deinit(flow.gpa);
+        defer body.placed_calls.deinit(flow.gpa);
+        defer body.protocol_results.deinit(flow.gpa);
+        const execution_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = if (key.body == .closure)
+            .{ .closure = flow.typing.closureOf(key.body.closure).expr }
+        else
+            .{ .declaration = source.decl };
+        // Generated constructors borrow their enclosing declaration only for
+        // generic scope. They have no authored execution stream of their own.
+        const execution_body = if (source.body == .none) null else flow.disposals.value_flow.bodyFor(execution_key);
+        var writeback_bindings: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
+        defer writeback_bindings.deinit(flow.gpa);
+        if (execution_body) |execution| for (flow.disposals.value_flow.writebacksOf(execution)) |binding| {
+            try writeback_bindings.put(flow.gpa, binding, {});
+        };
+        const written = if (key.body == .closure)
+            ast.lambda(flow.typing.closureOf(key.body.closure).expr).params
+        else
+            ast.declParams(source.decl);
+        std.debug.assert(key.representations.len == 0 or key.representations.len == source.inputCount());
+        var component_cursor: usize = 0;
+        for (0..source.inputCount()) |ordinal| {
+            const binding = source.inputBinding(ordinal);
+            const pattern = if (ordinal < written.len)
+                try flow.type_uses.read(flow, written[ordinal].written, source.decl, .ordinary, owner)
+            else captured: {
+                const expression = ast.withoutGroups(source.captures[ordinal - source.params.len].source);
+                if (ast.exprTag(expression) != .name_ref) break :captured RequestPatterns.Id.ordinary;
+                const original = flow.resolution.targetOf(expression);
+                break :captured try flow.type_uses.bindingPattern(flow, original, source.decl, owner);
+            };
+            const supplied = key.representations.len != 0 and key.representations[ordinal];
+            const fact = try flow.createValue(try body.through(flow.typing.bindingType(binding)), supplied);
+            try facts.parameters.append(flow.gpa, fact);
+            flow.views.input(fact, @intCast(ordinal));
+            // Canonical signatures group paths by parameter. Consume each
+            // request once instead of rescanning the full list per parameter.
+            while (component_cursor < key.component_requests.len and key.component_requests[component_cursor].parameter == ordinal) : (component_cursor += 1) {
+                const component = key.component_requests[component_cursor];
+                var value = flow.values.by_fact.get(fact).?;
+                for (component.path) |step| value = try flow.values.project(flow, value, step);
+                try flow.graph().connect(try flow.graph().add(true), flow.values.rootFact(value));
+            }
+            try body.binding_patterns.put(flow.gpa, binding, pattern);
+            try body.define(binding, fact);
+            try flow.values.indexFormalSchema(flow, flow.values.by_fact.get(fact).?, pattern, owner, @intCast(ordinal));
+            if (writeback_bindings.contains(binding)) {
+                const exit = try flow.createValue(try body.through(flow.typing.bindingType(binding)), false);
+                try body.seedBinding(binding, exit);
+                try facts.writebacks.put(flow.gpa, .{ .parameter = @intCast(ordinal), .component = .root }, exit);
+            }
+        }
+        std.debug.assert(component_cursor == key.component_requests.len);
+        const answer = try body.through(source.returns);
+        const result_written = if (key.body == .closure)
+            ast.lambda(flow.typing.closureOf(key.body.closure).expr).result
+        else
+            ast.declReturnRef(source.decl);
+        try facts.results.append(flow.gpa, try flow.createValue(answer, false));
+        try flow.seedWritten(facts.results.items[0], result_written, source.decl, owner);
+        const used_execution = if (execution_body) |execution| try body.fromFlow(execution) else false;
+        if (!used_execution) {
+            if (source.body != .none) {
+                const tail = try body.expr(source.body);
+                try flow.transport(tail, facts.results.items[0]);
+            }
+            if (source.body != .none and try body.through(flow.typing.exprType(source.body)) != .never)
+                try body.publishWritebacks();
+        }
+        // The same written call can run only as scheduled executions. Keep
+        // those exact rows rather than an invented ordinary/null-site call.
+        // Other logical expansion/default call provenance is left intact.
+        var placed_calls = body.placed_calls.keyIterator();
+        while (placed_calls.next()) |expression| {
+            if (!body.unplaced_calls.contains(expression.*)) _ = facts.calls.remove(expression.*);
+        }
+    }
+
+    /// Control order, joins, loop edges and disposal placement come from the
+    /// ownership producer. Specialized alias/capture operations are connected
+    /// in the following migration slice; no new source restriction is added.
+    fn fromFlow(self: *RequestBody, source: @import("../ownership/cfg.zig").ValueFlow.Body) !bool {
+        const execution = &self.flow.disposals.value_flow;
+        const operations = execution.operations.slice();
+        for (source.blocks.start..source.blocks.end) |block_ordinal| {
+            const range = execution.blocks[block_ordinal].operations;
+            for (range.start..range.end) |ordinal| {
+                const tag = operations.items(.tag)[ordinal];
+                if (tag == .lent) return false;
+                if (tag == .value and (operations.items(.projection)[ordinal] != .field or self.flow.program.ast.exprTag(operations.items(.expression)[ordinal]) != .lambda)) return false;
+            }
+        }
+        try self.flow.view_bodies.put(self.flow.gpa, self.owner, {});
+        var consumer = try RequestExecution.init(self, source);
+        defer consumer.deinit();
+        self.execution = &consumer;
+        defer {
+            self.execution = null;
+            self.placement = null;
+            self.flow.view_site = null;
+        }
+        try consumer.run();
+        return true;
+    }
+
+    fn expressionFact(self: *RequestBody, id: ExprId) ?FactId {
+        return if (self.placement) |site|
+            self.facts.placed_expressions.get(.{ .expression = id, .placement = site })
+        else
+            self.facts.expressions.get(id);
+    }
+
+    fn noteExpression(self: *RequestBody, id: ExprId, fact: FactId) !void {
+        if (self.placement) |site|
+            try self.facts.placed_expressions.put(self.flow.gpa, .{ .expression = id, .placement = site }, fact)
+        else
+            try self.facts.expressions.put(self.flow.gpa, id, fact);
+    }
+
+    fn executeBlock(self: *RequestBody, id: @import("../ownership/cfg.zig").BlockId) !void {
+        const execution = &self.flow.disposals.value_flow;
+        const execution_block = execution.blocks[id.index()];
+        const operations = execution.operations.slice();
+        var op: usize = execution_block.operations.start;
+        var value: usize = execution_block.values.start;
+        while (op < execution_block.operations.end or value < execution_block.values.end) {
+            if (value < execution_block.values.end and (op == execution_block.operations.end or execution.values[value].after_ops <= operations.items(.ordinal)[op])) {
+                const event = execution.values[value];
+                self.flow.view_site = .{ .expression = event.expression, .site = .{ .event = .at(@intCast(value)) } };
+                self.placement = event.placement;
+                value += 1;
+                if (event.source != .none or self.flow.program.ast.exprTag(event.expression) == .block) {
+                    const ty = try self.through(self.flow.typing.exprType(event.expression));
+                    const destination = self.expressionFact(event.expression) orelse fresh: {
+                        const fact = try self.flow.createValue(ty, false);
+                        try self.noteExpression(event.expression, fact);
+                        break :fresh fact;
+                    };
+                    if (event.source != .none) try self.join(try self.expr(event.source), destination);
+                } else _ = try self.expr(event.expression);
+                continue;
+            }
+            const ordinal = op;
+            op += 1;
+            self.placement = operations.items(.placement)[ordinal];
+            self.flow.view_site = .{ .expression = operations.items(.expression)[ordinal], .site = .{ .operation = .at(@intCast(ordinal)) } };
+            switch (operations.items(.tag)[ordinal]) {
+                .read, .consume => _ = try self.expr(operations.items(.expression)[ordinal]),
+                .init => {
+                    const binding = operations.items(.place)[ordinal].root;
+                    if (binding == .none) continue;
+                    const source = operations.items(.source)[ordinal];
+                    if (source == .none and self.bindings.contains(binding)) continue;
+                    if (operations.items(.replaces)[ordinal]) {
+                        if (source != .none) try self.writePlace(operations.items(.expression)[ordinal], try self.expr(source));
+                    } else {
+                        const fact = try self.flow.createValue(try self.through(self.flow.typing.bindingType(binding)), false);
+                        if (source != .none) try self.join(try self.executionSource(source, operations.items(.projection)[ordinal]), fact);
+                        try self.seedLocalConstruction(binding, fact);
+                        try self.define(binding, fact);
+                    }
+                },
+                .returned => {
+                    const source = operations.items(.source)[ordinal];
+                    if (source != .none) try self.join(try self.executionSource(source, operations.items(.projection)[ordinal]), self.facts.results.items[0]);
+                    try self.publishWritebacks();
+                },
+                .value => {
+                    // The checked execution stream emits each environment
+                    // field after its own initializer, before the next one.
+                    const expression = operations.items(.expression)[ordinal];
+                    const ty = try self.through(self.flow.typing.exprType(expression));
+                    const destination = self.expressionFact(expression) orelse fresh: {
+                        const fact = try self.flow.createValue(ty, false);
+                        try self.noteExpression(expression, fact);
+                        break :fresh fact;
+                    };
+                    // Field-name resolution belongs to checked Typing; the
+                    // reopened concrete type pool holds layout, not that map.
+                    const closure = self.flow.resolution.closures.closureOf(expression);
+                    const environment = self.flow.typing.closureOf(closure).environment;
+                    const field = self.flow.typing.fieldIndexByName(environment, operations.items(.projection)[ordinal].field).?;
+                    const selected: ComponentProjection = .{ .field = @enumFromInt(field) };
+                    const prepared = try self.prepareClosureValue(destination);
+                    try self.seedCreatorResult(expression, destination);
+                    const child = try self.flow.values.project(self.flow, self.flow.values.by_fact.get(destination).?, selected);
+                    const source = try self.expr(operations.items(.source)[ordinal]);
+                    if (prepared) try self.flow.views.field(self.flow.gpa, destination, selected, source);
+                    try self.join(source, self.flow.values.rootFact(child));
+                },
+                .committed => {
+                    const expression = operations.items(.expression)[ordinal];
+                    if (self.flow.program.ast.exprTag(expression) == .marked) {
+                        _ = try self.iteratorStep(expression);
+                    } else if (self.flow.program.ast.exprTag(expression) == .call) {
+                        self.alias_inputs = operations.items(.alias_inputs)[ordinal];
+                        defer self.alias_inputs = .{ .start = 0, .end = 0 };
+                        _ = try self.expr(expression);
+                    }
+                },
+                .held => {},
+                else => unreachable,
+            }
+        }
+    }
+
+    fn iteratorStep(self: *RequestBody, head: ExprId) !?FactId {
+        const flow = self.flow;
+        const site: RepresentationFacts.ProtocolSite = .{ .expression = head, .placement = self.placement, .role = .next };
+        if (self.protocol_results.get(site)) |known| return known;
+        const selected = self.facts.protocol_calls.get(.{ .expression = head, .role = .next }) orelse return null;
+        const ast = &flow.program.ast;
+        const operand = ast.withoutGroups(ast.unaryOperand(head));
+        const binding = flow.resolution.targetOf(operand);
+        // First source-backed route: a resolved local/parameter iterator.
+        // Complex projected/borrowed heads retain their existing unknown route.
+        if (binding == .none or !self.binding_patterns.contains(binding)) return null;
+        const execution = self.execution orelse return null;
+        const receiver = try execution.read(binding);
+        const result = try flow.createValue(selected.answers, false);
+        const changed = try flow.createValue(flow.values.typeOf(flow.values.by_fact.get(receiver).?), false);
+        try self.writePlace(head, changed);
+        const args = try flow.gpa.dupe(FactId, &.{receiver});
+        const writes = flow.gpa.dupe(RequestFlow.Writeback, &.{.{ .parameter = 0, .destination = changed }}) catch |err| {
+            flow.gpa.free(args);
+            return err;
+        };
+        try flow.noteCall(.{ .caller = self.owner, .site = .{ .source = head }, .placement = self.placement, .logical = selected.callee, .arguments = args, .result = result, .writebacks = writes, .protocol = .{ .role = .next, .trait = selected.trait, .receiver = selected.receiver, .answers = selected.answers } });
+        try self.protocol_results.put(flow.gpa, site, result);
+        try self.facts.protocol_calls.put(flow.gpa, site, selected);
+        return result;
+    }
+
+    fn executionSource(self: *RequestBody, expression: ExprId, projection: @import("../ownership/cfg.zig").Projection) !FactId {
+        const source = try self.expr(expression);
+        if (projection == .field) {
+            const flow = self.flow;
+            const parent = flow.values.by_fact.get(source).?;
+            var typing = flow.out.pool.view();
+            // Concrete layout and the checker's retained spelling index answer
+            // the same canonical field lookup; no pattern/name matcher is added.
+            typing.field_name_spellings = flow.typing.field_name_spellings;
+            const field = typing.fieldIndexByName(RequestValues.ordinaryType(flow, flow.values.typeOf(parent)), projection.field) orelse
+                @panic("compiler defect: checked pattern field has no concrete layout");
+            return self.projectExecutionSource(source, .{ .field = @enumFromInt(field) });
+        }
+        const selected: ComponentProjection = if (projection == .payload)
+            .{ .payload = .{ .variant = @enumFromInt(projection.payload.variant), .index = projection.payload.index } }
+        else if (projection == .element) {
+            const answer = self.protocol_results.get(.{ .expression = expression, .placement = self.placement, .role = .next }) orelse return source;
+            const flow = self.flow;
+            const parent = flow.values.by_fact.get(answer).?;
+            const variant = flow.out.pool.view().successVariantOf(flow.values.typeOf(parent)) orelse return source;
+            return self.projectExecutionSource(answer, .{ .payload = .{ .variant = @enumFromInt(variant), .index = 0 } });
+        } else return source;
+        return self.projectExecutionSource(source, selected);
+    }
+
+    fn projectExecutionSource(self: *RequestBody, source: FactId, selected: ComponentProjection) !FactId {
+        const flow = self.flow;
+        const parent = flow.values.by_fact.get(source).?;
+        const child = try flow.values.project(flow, parent, selected);
+        const result = try flow.createValue(flow.values.typeOf(child), false);
+        flow.views.select(result, source, selected);
+        try self.join(flow.values.rootFact(child), result);
+        return result;
+    }
+
+    fn define(self: *RequestBody, binding: BindingId, fact: FactId) !void {
+        try self.seedBinding(binding, fact);
+        if (self.execution) |execution| return execution.define(binding, fact);
+        try self.changes.append(self.flow.gpa, .{ .binding = binding, .previous = self.bindings.get(binding) });
+        self.stamp += 1;
+        try self.bindings.put(self.flow.gpa, binding, .{ .fact = fact, .stamp = self.stamp });
+    }
+
+    fn seedBinding(self: *RequestBody, binding: BindingId, fact: FactId) !void {
+        const pattern = self.binding_patterns.get(binding) orelse return;
+        if (pattern == .ordinary) return;
+        const value = self.flow.values.by_fact.get(fact) orelse try self.flow.values.attach(self.flow, fact, try self.through(self.flow.typing.bindingType(binding)));
+        try self.flow.values.seed(self.flow, value, pattern, self.owner);
+    }
+
+    fn remove(self: *RequestBody, binding: BindingId) !void {
+        const previous = self.bindings.get(binding) orelse return;
+        try self.changes.append(self.flow.gpa, .{ .binding = binding, .previous = previous });
+        _ = self.bindings.remove(binding);
+    }
+
+    fn capture(self: *RequestBody, mark: usize) !Deltas {
+        var delta: Deltas = .empty;
+        errdefer delta.deinit(self.flow.gpa);
+        for (self.changes.items[mark..]) |change| {
+            const row = try delta.getOrPut(self.flow.gpa, change.binding);
+            if (!row.found_existing) row.value_ptr.* = .{ .before = change.previous, .after = self.bindings.get(change.binding) };
+        }
+        return delta;
+    }
+
+    fn restore(self: *RequestBody, mark: usize) !void {
+        while (self.changes.items.len > mark) {
+            const change = self.changes.pop().?;
+            if (change.previous) |previous|
+                try self.bindings.put(self.flow.gpa, change.binding, previous)
+            else
+                _ = self.bindings.remove(change.binding);
+        }
+    }
+
+    fn recordRead(self: *RequestBody, loop: *Loop, binding: BindingId, initial: Definition, use: FactId) !void {
+        if (initial.stamp >= loop.stamp) return;
+        const row = try loop.reads.getOrPut(self.flow.gpa, binding);
+        if (!row.found_existing) row.value_ptr.* = .{ .initial = initial };
+        try row.value_ptr.uses.append(self.flow.gpa, use);
+    }
+
+    fn read(self: *RequestBody, binding: BindingId, use: FactId) !void {
+        if (binding == .none) return;
+        if (self.execution) |execution| return self.join(try execution.read(binding), use);
+        const definition = self.bindings.get(binding) orelse return;
+        try self.join(definition.fact, use);
+        if (self.loops.items.len != 0)
+            try self.recordRead(self.loops.items[self.loops.items.len - 1], binding, definition, use);
+    }
+
+    fn seedLocalConstruction(self: *RequestBody, binding: BindingId, fact: FactId) !void {
+        const pattern = self.binding_patterns.get(binding) orelse return;
+        const value = self.flow.values.by_fact.get(fact) orelse return;
+        try self.flow.values.seedAt(self.flow, value, pattern, self.owner, .construction);
+    }
+
+    /// Actual argument roots and their parameter order are checked call facts.
+    /// Index each demanded call once; nested constructions reuse that root row.
+    fn constructionCallInput(self: *RequestBody, logical: InstanceId, expression: ExprId, parameter: RepresentationFacts.TypeParameterKey) !RequestPatterns.Id {
+        return self.flow.type_uses.patterns.callInput(self.flow.gpa, .{
+            .caller = self.owner,
+            .logical = logical,
+            .expression = expression,
+            .placement = self.placement,
+            .parameter = parameter,
+        });
+    }
+
+    fn constructionArgumentPattern(self: *RequestBody, call_expression: ExprId, argument: ExprId) !?RequestPatterns.Id {
+        const flow = self.flow;
+        const ast = &flow.program.ast;
+        const accepted = flow.typing.call_index.callOf(flow.typing, call_expression) orelse return null;
+        if (!self.construction_calls.contains(call_expression)) {
+            for (accepted.args, 0..) |actual, ordinal| {
+                const entry = try self.construction_arguments.getOrPut(flow.gpa, .{ .call = call_expression, .argument = actual });
+                if (!entry.found_existing) entry.value_ptr.* = @intCast(ordinal);
+            }
+            try self.construction_calls.put(flow.gpa, call_expression, {});
+        }
+        const ordinal = self.construction_arguments.get(.{ .call = call_expression, .argument = argument }) orelse
+            @panic("compiler defect: construction argument is not in its accepted call");
+        const logical = self.facts.calls.get(call_expression) orelse return null;
+        const target = flow.out.builder.instances.items[logical.index()].key;
+        const source = sourceBody(ast, flow.resolution, flow.typing, target) orelse return null;
+        if (ordinal >= source.params.len) return null;
+        const written = RequestTypeUses.bindingReference(flow, source.params[ordinal], source.decl) orelse return null;
+        const site: ConstructionSite = .{ .expression = call_expression, .placement = self.placement };
+        const scope = self.construction_call_scopes.get(site) orelse build: {
+            const parameters = ast.declTypeParams(source.decl);
+            const body_parameters = typecheck.bodyParametersOf(ast, flow.resolution, flow.typing, source.decl);
+            // Read the same own/Self/implementation substitution layout as
+            // BodyParameters.instantiation, with request ports instead of types.
+            const own_count = parameters.len + @intFromBool(body_parameters.provided);
+            const arguments = try flow.gpa.alloc(RequestPatterns.Id, own_count);
+            defer flow.gpa.free(arguments);
+            for (arguments, 0..) |*actual, index|
+                actual.* = try self.constructionCallInput(logical, call_expression, .{ .owner = source.decl, .ordinal = @intCast(index) });
+            const environment = try flow.type_uses.patterns.nominal(flow.gpa, source.decl, arguments);
+            const enclosing = if (body_parameters.owner == .none) RequestPatterns.Id.ordinary else enclosing: {
+                const self_slot = !body_parameters.provided and target.self_ty != .poison;
+                const count = target.impl_args.len + @intFromBool(self_slot);
+                const supplied = try flow.gpa.alloc(RequestPatterns.Id, count);
+                defer flow.gpa.free(supplied);
+                for (supplied, 0..) |*actual, index|
+                    actual.* = try self.constructionCallInput(logical, call_expression, .{ .owner = body_parameters.owner, .ordinal = @intCast(index) });
+                break :enclosing try flow.type_uses.patterns.nominal(flow.gpa, body_parameters.owner, supplied);
+            };
+            const value: RequestTypeUses.Scope = .{ .environment = environment, .secondary = enclosing, .logical = try flow.type_uses.bodyScope(flow, logical) };
+            try self.construction_call_scopes.put(flow.gpa, site, value);
+            break :build value;
+        };
+        const formal = flow.typing.get(flow.typing.bindingType(source.params[ordinal]));
+        if (formal == .parameter and !formal.parameter.length) {
+            const owner: types_mod.BoundAdmissionOwner = .{ .parameter = .{ .declaration = DeclId.at(formal.parameter.owner), .ordinal = formal.parameter.index } };
+            const receiver = try flow.type_uses.readWithin(flow, written.reference, written.within, scope, self.owner);
+            const receiver_type = try flow.type_uses.resolveType(flow, scope.logical, flow.typing.bindingType(source.params[ordinal]));
+            const callable_bounds = flow.typing.callableBoundsOn(flow.typing.bindingType(source.params[ordinal]));
+            if (callable_bounds.len == 1) if (try flow.type_uses.callableBoundPattern(flow, owner, callable_bounds[0], scope, receiver, receiver_type, self.owner)) |pattern| return pattern;
+        }
+        const contextual = try flow.type_uses.contextualCallableSources(flow, source.decl, flow.typing.bindingType(source.params[ordinal]));
+        if (contextual.signature) |signature| {
+            if (!contextual.complete) return null;
+            const receiver = try flow.type_uses.readWithin(flow, written.reference, written.within, scope, self.owner);
+            const receiver_type = try flow.type_uses.resolveType(flow, scope.logical, flow.typing.bindingType(source.params[ordinal]));
+            var patterns: std.ArrayList(RequestPatterns.Id) = .empty;
+            defer patterns.deinit(flow.gpa);
+            // A concrete written associated callable can carry its own
+            // requests in addition to the contextual bound's templates.
+            if (flow.type_uses.patterns.callableResult(receiver) != null)
+                try patterns.append(flow.gpa, receiver);
+            for (contextual.owners) |owner| {
+                const pattern = try flow.type_uses.callableBoundPattern(flow, owner, signature, scope, receiver, receiver_type, self.owner) orelse return null;
+                try patterns.append(flow.gpa, pattern);
+            }
+            return flow.type_uses.joinCallablePatterns(flow, patterns.items);
+        }
+        return try flow.type_uses.readWithin(flow, written.reference, written.within, scope, self.owner);
+    }
+
+    /// The checker owns the source of each accepted construction expectation.
+    /// Follow that immutable recipe; never reconstruct it from erased types.
+    fn constructionPattern(self: *RequestBody, expression: ExprId) !?RequestPatterns.Id {
+        const flow = self.flow;
+        const Frame = struct { site: ConstructionSite, parent: ExprId, part: types_mod.ConstructionContext.Part };
+        var pending: std.ArrayList(Frame) = .empty;
+        defer pending.deinit(flow.gpa);
+        var current = expression;
+        var pattern: ?RequestPatterns.Id = null;
+        while (true) {
+            const site: ConstructionSite = .{ .expression = current, .placement = self.placement };
+            if (self.construction_patterns.get(site)) |known| {
+                switch (known) {
+                    .pending => @panic("compiler defect: cyclic construction-context recipe"),
+                    .unknown => {},
+                    .known => |value| pattern = value,
+                }
+                break;
+            }
+            try self.construction_patterns.put(flow.gpa, site, .pending);
+            const context = flow.typing.constructionContextOf(current) orelse {
+                self.construction_patterns.getPtr(site).?.* = .unknown;
+                break;
+            };
+            switch (context) {
+                .written => |written| {
+                    pattern = try flow.type_uses.read(flow, written.reference, written.within, .ordinary, self.owner);
+                    self.construction_patterns.getPtr(site).?.* = .{ .known = pattern.? };
+                    break;
+                },
+                .argument => |argument| {
+                    pattern = try self.constructionArgumentPattern(argument.call, argument.argument);
+                    self.construction_patterns.getPtr(site).?.* = if (pattern) |known| .{ .known = known } else .unknown;
+                    break;
+                },
+                .component => |component| {
+                    const owner_key = flow.out.builder.instances.items[self.owner.index()].key;
+                    if (component.part == .callable_result and owner_key.body == .closure and component.construction == flow.typing.closureOf(owner_key.body.closure).expr) {
+                        pattern = try flow.type_uses.patterns.creatorResult(flow.gpa, self.owner);
+                        self.construction_patterns.getPtr(site).?.* = .{ .known = pattern.? };
+                        break;
+                    }
+                    try pending.append(flow.gpa, .{ .site = site, .parent = component.construction, .part = component.part });
+                    current = component.construction;
+                },
+            }
+        }
+        while (pending.pop()) |frame| {
+            if (pattern) |parent| {
+                if (frame.part == .callable_result) {
+                    pattern = flow.type_uses.patterns.callableResult(parent);
+                } else {
+                    const part: ComponentProjection = switch (frame.part) {
+                        .field => |ordinal| .{ .field = ordinal },
+                        .element => .element,
+                        .payload => |payload| .{ .payload = .{ .variant = payload.variant, .index = @intCast(payload.field.index()) } },
+                        .callable_result => unreachable,
+                    };
+                    const ty = try self.through(flow.typing.exprType(frame.parent));
+                    pattern = try RequestValues.childPattern(flow, ty, .{ .pattern = parent, .context = self.owner, .kind = .construction }, part) orelse
+                        try flow.type_uses.patterns.projected(flow.gpa, parent, ty, part);
+                }
+            }
+            self.construction_patterns.getPtr(frame.site).?.* = if (pattern) |known| .{ .known = known } else .unknown;
+        }
+        return pattern;
+    }
+
+    fn seedConstructionContext(self: *RequestBody, expression: ExprId, fact: FactId) !void {
+        const pattern = try self.constructionPattern(expression) orelse return;
+        try self.flow.values.seedAt(self.flow, self.flow.values.by_fact.get(fact).?, pattern, self.owner, .construction);
+    }
+
+    fn publishWritebacks(self: *RequestBody) !void {
+        var exits = self.facts.writebacks.iterator();
+        while (exits.next()) |exit| {
+            const binding = self.source.inputBinding(exit.key_ptr.parameter);
+            if (self.execution) |execution| {
+                try self.join(try execution.read(binding), exit.value_ptr.*);
+            } else if (self.bindings.get(binding)) |definition| try self.join(definition.fact, exit.value_ptr.*);
+        }
+    }
+
+    fn block(self: *RequestBody, id: ExprId, result: FactId) !void {
+        const ast = &self.flow.program.ast;
+        const block_node = ast.blockOf(id);
+        var locals: std.ArrayList(BindingId) = .empty;
+        defer locals.deinit(self.flow.gpa);
+        var continues = true;
+        for (ast.blockStmts(block_node)) |statement| {
+            const data = ast.stmtData(statement);
+            if (data.init == .none) continue;
+            const value = try self.expr(data.init);
+            if (ast.stmtTag(statement) == .let_decl) {
+                const binding = self.flow.resolution.bindingOf(statement);
+                const pattern = try self.flow.type_uses.bindingPattern(self.flow, binding, self.source.decl, self.owner);
+                const definition = try self.flow.createValue(try self.through(self.flow.typing.exprType(data.init)), false);
+                try self.join(value, definition);
+                try self.binding_patterns.put(self.flow.gpa, binding, pattern);
+                try self.seedLocalConstruction(binding, definition);
+                try self.define(binding, definition);
+                try locals.append(self.flow.gpa, binding);
+            }
+            if (try self.through(self.flow.typing.exprType(data.init)) == .never) {
+                continues = false;
+                break;
+            }
+        }
+        if (continues) {
+            const value = try self.expr(block_node.tail);
+            try self.join(value, result);
+        }
+        for (locals.items) |binding| {
+            try self.remove(binding);
+            _ = self.binding_patterns.remove(binding);
+        }
+    }
+
+    fn conditional(self: *RequestBody, id: ExprId, result: FactId) !void {
+        const ast = &self.flow.program.ast;
+        const conditional_node = ast.conditional(id);
+        _ = try self.expr(conditional_node.cond);
+        const mark = self.changes.items.len;
+        const left = try self.expr(conditional_node.then);
+        const left_continues = try self.through(self.flow.typing.exprType(conditional_node.then)) != .never;
+        var left_changes = try self.capture(mark);
+        defer left_changes.deinit(self.flow.gpa);
+        try self.restore(mark);
+        const right = try self.expr(conditional_node.otherwise);
+        const right_continues = conditional_node.otherwise == .none or try self.through(self.flow.typing.exprType(conditional_node.otherwise)) != .never;
+        var right_changes = try self.capture(mark);
+        defer right_changes.deinit(self.flow.gpa);
+        try self.restore(mark);
+        {
+            if (left_continues) try self.join(left, result);
+            if (right_continues) try self.join(right, result);
+        }
+        var changed: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
+        defer changed.deinit(self.flow.gpa);
+        var a = left_changes.keyIterator();
+        while (a.next()) |binding| try changed.put(self.flow.gpa, binding.*, {});
+        var b = right_changes.keyIterator();
+        while (b.next()) |binding| try changed.put(self.flow.gpa, binding.*, {});
+        var keys = changed.keyIterator();
+        while (keys.next()) |binding| {
+            const initial = self.bindings.get(binding.*) orelse continue;
+            if (!left_continues and !right_continues) continue;
+            const joined = try self.flow.graph().add(false);
+            if (left_continues) {
+                const definition = if (left_changes.get(binding.*)) |change| change.after orelse initial else initial;
+                try self.join(definition.fact, joined);
+            }
+            if (right_continues) {
+                const definition = if (right_changes.get(binding.*)) |change| change.after orelse initial else initial;
+                try self.join(definition.fact, joined);
+            }
+            try self.define(binding.*, joined);
+        }
+    }
+
+    fn loopBody(self: *RequestBody, condition: ExprId, body: ExprId, result: FactId, unconditional: bool) !void {
+        const gpa = self.flow.gpa;
+        var loop: Loop = .{ .mark = self.changes.items.len, .stamp = self.stamp + 1, .result = result };
+        defer loop.deinit(gpa);
+        try self.loops.append(gpa, &loop);
+        var stacked = true;
+        defer if (stacked) {
+            _ = self.loops.pop();
+        };
+        if (condition != .none) _ = try self.expr(condition);
+        _ = try self.expr(body);
+        if (try self.through(self.flow.typing.exprType(body)) != .never) {
+            const delta = try self.capture(loop.mark);
+            loop.backedges.append(gpa, delta) catch |err| {
+                var owned = delta;
+                owned.deinit(gpa);
+                return err;
+            };
+        }
+        try self.restore(loop.mark);
+        _ = self.loops.pop();
+        stacked = false;
+        var changed: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
+        defer changed.deinit(gpa);
+        for (loop.backedges.items) |edge| {
+            var keys = edge.keyIterator();
+            while (keys.next()) |binding| try changed.put(gpa, binding.*, {});
+        }
+        for (loop.exits.items) |edge| {
+            var keys = edge.keyIterator();
+            while (keys.next()) |binding| try changed.put(gpa, binding.*, {});
+        }
+        var headers: std.AutoHashMapUnmanaged(BindingId, FactId) = .empty;
+        defer headers.deinit(gpa);
+        var keys = changed.keyIterator();
+        while (keys.next()) |binding| {
+            const initial = self.bindings.get(binding.*) orelse continue;
+            const header = try self.flow.graph().add(false);
+            try self.join(initial.fact, header);
+            for (loop.backedges.items) |edge| {
+                const definition = if (edge.get(binding.*)) |change| change.after orelse initial else initial;
+                if (definition.stamp >= loop.stamp) try self.join(definition.fact, header);
+            }
+            if (loop.reads.get(binding.*)) |reads| for (reads.uses.items) |use| try self.join(header, use);
+            try headers.put(gpa, binding.*, header);
+            if (self.loops.items.len != 0)
+                try self.recordRead(self.loops.items[self.loops.items.len - 1], binding.*, initial, header);
+            const exit = try self.flow.graph().add(false);
+            if (!unconditional) try self.join(header, exit);
+            for (loop.exits.items) |edge| {
+                const definition = if (edge.get(binding.*)) |change| change.after orelse initial else initial;
+                try self.join(if (definition.stamp < loop.stamp) header else definition.fact, exit);
+            }
+            try self.define(binding.*, exit);
+        }
+        // A read-only nested loop needs no local phi. Its entry reads still
+        // depend on the surrounding loop's header, through this sparse list.
+        if (self.loops.items.len != 0) {
+            const outer = self.loops.items[self.loops.items.len - 1];
+            var reads = loop.reads.iterator();
+            while (reads.next()) |row| {
+                if (headers.contains(row.key_ptr.*)) continue;
+                for (row.value_ptr.uses.items) |use| try self.recordRead(outer, row.key_ptr.*, row.value_ptr.initial, use);
+            }
+        }
+    }
+
+    fn through(self: *RequestBody, ty: TypeId) !TypeId {
+        return self.instance.through(&self.flow.out.pool, ty);
+    }
+
+    fn isArray(self: *RequestBody, ty: TypeId) bool {
+        const view = self.flow.out.pool.view();
+        return carriesArray(&view, ty);
+    }
+
+    fn join(self: *RequestBody, source: FactId, destination: FactId) !void {
+        try self.flow.transport(source, destination);
+    }
+
+    fn writeRoot(self: *RequestBody, binding: BindingId, source: FactId, weak: bool) !void {
+        const flow = self.flow;
+        const replacement = try flow.createValue(try self.through(flow.typing.bindingType(binding)), false);
+        if (weak) {
+            if (self.execution) |execution| {
+                try self.join(try execution.read(binding), replacement);
+            } else if (self.bindings.get(binding)) |previous| try self.join(previous.fact, replacement);
+        }
+        try self.join(source, replacement);
+        try self.define(binding, replacement);
+    }
+
+    fn writePlace(self: *RequestBody, expression: ExprId, source: FactId) !void {
+        const flow = self.flow;
+        const ast = &flow.program.ast;
+        var path: std.ArrayList(ComponentProjection) = .empty;
+        defer path.deinit(flow.gpa);
+        var at = expression;
+        const binding: BindingId = root: while (at != .none) switch (ast.exprTag(at)) {
+            .field => {
+                const selected = flow.typing.fieldSelection(ast.exprMain(at)) orelse return;
+                try path.append(flow.gpa, .{ .field = selected.field });
+                at = ast.unaryOperand(at);
+            },
+            .marked, .grouped, .dereference => at = ast.unaryOperand(at),
+            .name_ref, .param_argument => break :root flow.resolution.targetOf(at),
+            else => return,
+        } else return;
+        if (path.items.len == 0) {
+            return self.writeRoot(binding, source, false);
+        }
+        const previous = if (self.execution) |execution|
+            try execution.read(binding)
+        else if (self.bindings.get(binding)) |old|
+            old.fact
+        else
+            return;
+        const original = flow.values.by_fact.get(previous) orelse return;
+        var parents: std.ArrayList(RequestValues.ValueId) = .empty;
+        defer parents.deinit(flow.gpa);
+        var current = original;
+        var step = path.items.len;
+        while (step != 0) {
+            step -= 1;
+            try parents.append(flow.gpa, current);
+            current = try flow.values.project(flow, current, path.items[step]);
+        }
+        var changed = flow.values.by_fact.get(source) orelse return;
+        var depth = parents.items.len;
+        while (depth != 0) {
+            depth -= 1;
+            const parent = parents.items[depth];
+            const key = path.items[path.items.len - 1 - depth];
+            const replacement = try flow.values.add(flow, flow.values.typeOf(parent), false);
+            try flow.values.linkBlocked(flow, parent, replacement, true, key);
+            const child = try flow.values.project(flow, replacement, key);
+            try flow.values.transport(flow, changed, child);
+            changed = replacement;
+        }
+        try self.define(binding, flow.values.rootFact(changed));
+    }
+
+    /// Taking an address fixes a compile-time target but supplies no runtime
+    /// argument facts. Ordinary virtual formals close only that target's type
+    /// ports; a later opaque invocation keeps its existing ABI boundary.
+    /// A certified runtime receipt can later bind its separate kept-body port.
+    fn functionValue(self: *RequestBody, id: ExprId) !void {
+        const flow = self.flow;
+        const logical = self.facts.calls.get(id) orelse
+            @panic("compiler defect: declared function value has no discovered target");
+        if (self.placement) |site| {
+            try self.placed_calls.put(flow.gpa, id, {});
+            // A compiler-provided body has no authored request equations,
+            // but its exact executed placement still owns a selected target.
+            // Authored bodies refine this seed during materialization below.
+            try self.facts.placed_calls.put(flow.gpa, .{ .expression = id, .placement = site }, logical);
+        } else try self.unplaced_calls.put(flow.gpa, id, {});
+        const target_key = flow.out.builder.instances.items[logical.index()].key;
+        const source = sourceBody(&flow.program.ast, flow.resolution, flow.typing, target_key) orelse return;
+        if (source.body == .none) return;
+        const scope = try flow.type_uses.bodyScope(flow, logical);
+        const arguments = try flow.gpa.alloc(FactId, source.inputCount());
+        var handed_off = false;
+        errdefer if (!handed_off) flow.gpa.free(arguments);
+        // Use the selected body's canonical formals, independent of any
+        // compatible callable conversion at the address-taking expression.
+        for (arguments, 0..) |*argument, ordinal| {
+            const ty = try flow.type_uses.resolveType(flow, scope, flow.typing.bindingType(source.inputBinding(ordinal)));
+            argument.* = try flow.createValue(ty, false);
+        }
+        var creator_result: ?FactId = null;
+        var environment: ?FactId = null;
+        if (target_key.body == .closure) {
+            const answer = try flow.type_uses.resolveType(flow, scope, source.returns);
+            const root = flow.values.by_fact.get(self.expressionFact(id).?).?;
+            const expected = flow.values.nodes.items(.children)[root.index()].get(.creator_result) orelse try flow.values.add(flow, answer, false);
+            creator_result = flow.values.rootFact(expected);
+            const written_closure = flow.typing.call_index.functionValueOf(flow.typing, id).?.closure_type;
+            const closure_type = try self.through(written_closure);
+            environment = try flow.createValue(closure_type, false);
+            _ = try self.prepareClosureValue(environment.?);
+        }
+        const writes = try flow.gpa.alloc(RequestFlow.Writeback, 0);
+        // noteCall owns the run at entry, including append failure.
+        handed_off = true;
+        try flow.noteCall(.{ .caller = self.owner, .site = .{ .source = id }, .placement = self.placement, .logical = logical, .arguments = arguments, .result = null, .writebacks = writes, .creator_result = creator_result, .closed_environment = environment });
+    }
+
+    fn expr(self: *RequestBody, id: ExprId) std.mem.Allocator.Error!FactId {
+        const flow = self.flow;
+        const ast = &flow.program.ast;
+        if (id == .none) return flow.graph().add(false);
+        if (self.expressionFact(id)) |known| return known;
+        const ty = try self.through(flow.typing.exprType(id));
+        const result = try flow.createValue(ty, false);
+        try self.noteExpression(id, result);
+        if (flow.typing.constructionType(id) != .poison) try self.seedConstructionContext(id, result);
+        // Checking already classified a function address, including its
+        // generic application syntax. Preserve runtime capture-source visits,
+        // but never reinterpret written type arguments as array indices.
+        if (flow.typing.call_index.functionValueOf(flow.typing, id)) |value| {
+            flow.views.physicalRecipe(result, .computation);
+            if (ast.exprTag(id) == .lambda) try self.captureSources(id);
+            if (value.target == .declared or value.target == .closure) try self.functionValue(id);
+            return result;
+        }
+        // Executed control values are joined by ValueFlow events; their
+        // source structure must not run a second statement/CFG interpreter.
+        if (self.execution != null) switch (ast.exprTag(id)) {
+            .block, .conditional, .while_, .loop_, .return_, .break_, .continue_, .for_, .for_read, .for_inout, .match_, .match_read, .unwrap_else, .assign => return result,
+            else => {},
+        };
+        const array = self.isArray(ty);
+        switch (ast.exprTag(id)) {
+            .int_literal, .float_literal, .bool_literal, .unit_literal, .str_literal, .embed, .embed_bytes => flow.views.ordinary(result),
+            .variant_ref => if (types_mod.variantOrdinalOf(&flow.resolution.variant_ordinals, &flow.typing.variant_uses, id)) |ordinal| {
+                flow.views.physicalRecipe(result, .computation);
+                flow.views.physicalVariant(result, @enumFromInt(ordinal));
+            },
+            .name_ref, .param_argument => try self.read(flow.resolution.targetOf(id), result),
+            .block => try self.block(id, result),
+            .call => try self.call(id, result, array),
+            .add, .sub, .mul, .div, .rem, .logical_and, .logical_or, .eq, .ne, .lt, .le, .gt, .ge, .index => {
+                const pair = ast.binary(id);
+                const left = try self.expr(pair.lhs);
+                const right = try self.expr(pair.rhs);
+                if (ast.exprTag(id) != .index) flow.views.physicalRecipe(result, .computation);
+                if (ast.exprTag(id) == .index) {
+                    const left_type = try self.through(flow.typing.exprType(pair.lhs));
+                    if (flow.typing.call_index.projectionOf(flow.typing, id) == null and flow.out.pool.get(RequestValues.ordinaryType(flow, left_type)) == .array)
+                        flow.views.select(result, left, .element)
+                    else
+                        flow.views.unsupported(result);
+                    if (flow.values.by_fact.get(left)) |receiver| {
+                        const selected = if (flow.typing.call_index.projectionOf(flow.typing, id)) |found|
+                            try self.projectedValue(receiver, found)
+                        else
+                            try flow.values.project(flow, receiver, .element);
+                        try self.join(flow.values.rootFact(selected), result);
+                    }
+                }
+                if (array) {
+                    try self.join(left, result);
+                    try self.join(right, result);
+                }
+            },
+            .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => {
+                const pair = ast.binary(id);
+                const left = try self.expr(pair.lhs);
+                const right = try self.expr(pair.rhs);
+                // Assignment expressions are Unit, but compound operation
+                // selection belongs to this source site and uses its operands.
+                const destination = try self.through(flow.typing.exprType(pair.lhs));
+                if (self.isArray(destination)) {
+                    flow.views.operation(result);
+                    if (ast.exprTag(id) != .assign) try self.join(left, result);
+                    try self.join(right, result);
+                }
+                if (ast.exprTag(id) == .assign) {
+                    try self.writePlace(pair.lhs, right);
+                } else if (self.isArray(destination)) {
+                    const replacement = try flow.createValue(destination, false);
+                    try flow.graph().connect(result, replacement);
+                    try self.writePlace(pair.lhs, replacement);
+                }
+            },
+            .conditional => try self.conditional(id, result),
+            .while_ => {
+                const loop = ast.binary(id);
+                try self.loopBody(loop.lhs, loop.rhs, result, false);
+            },
+            .loop_ => try self.loopBody(.none, ast.unaryOperand(id), result, true),
+            .return_ => {
+                const value = try self.expr(ast.unaryOperand(id));
+                if (self.facts.results.items.len != 0) try self.join(value, self.facts.results.items[0]);
+                try self.publishWritebacks();
+            },
+            .borrow => {
+                const value = try self.expr(ast.unaryOperand(id));
+                var origin: ?RequestViewGraph.Origin = null;
+                if (flow.view_site) |site| if (site.expression == id) {
+                    const retained = &flow.disposals.value_flow;
+                    const known = switch (site.site) {
+                        .event => |at| retained.valueOriginsOf(at),
+                        .operation => |at| retained.operationValueOriginsOf(at),
+                    };
+                    if (known) |set| origin = .{ .site = site.site, .set = set };
+                };
+                const observed_type = try self.through(flow.typing.exprType(ast.unaryOperand(id)));
+                const target = if (origin) |known| try self.originView(known.set, observed_type) else null;
+                try flow.views.borrowTarget(flow.gpa, result, value, target, origin);
+                try self.join(value, result);
+            },
+            .grouped, .negate, .not, .marked, .dereference, .copy_, .panic, .from_end, .try_ => {
+                switch (ast.exprTag(id)) {
+                    .grouped, .copy_ => {},
+                    .marked => flow.views.physicalRecipe(result, .observation),
+                    else => flow.views.physicalRecipe(result, .computation),
+                }
+                const value = try self.expr(ast.unaryOperand(id));
+                try self.join(value, result);
+            },
+            .field => {
+                const receiver = try self.expr(ast.unaryOperand(id));
+                if (flow.typing.fieldSelection(ast.exprMain(id))) |selection| {
+                    flow.views.select(result, receiver, .{ .field = selection.field });
+                    if (flow.values.by_fact.get(receiver)) |parent_value| {
+                        const child = try flow.values.project(flow, parent_value, .{ .field = selection.field });
+                        try self.join(flow.values.rootFact(child), result);
+                    }
+                }
+            },
+            .tuple_literal => {
+                flow.views.product(result);
+                for (ast.call(id).args, 0..) |part, ordinal| {
+                    const source = try self.expr(part);
+                    try flow.views.field(flow.gpa, result, .{ .field = @enumFromInt(ordinal) }, source);
+                    const child = try flow.values.project(flow, flow.values.by_fact.get(result).?, .{ .field = @enumFromInt(ordinal) });
+                    try self.join(source, flow.values.rootFact(child));
+                }
+            },
+            .array_literal => {
+                flow.views.ordinary(result);
+                for (ast.call(id).args) |part| _ = try self.expr(part);
+            },
+            .struct_literal => {
+                flow.views.product(result);
+                const parts = ast.call(id).args;
+                const parent = flow.values.by_fact.get(result).?;
+                var given: std.AutoHashMapUnmanaged(types_mod.FieldOrdinal, void) = .empty;
+                defer given.deinit(flow.gpa);
+                var at: usize = 0;
+                while (at + 1 < parts.len) : (at += 2) {
+                    const source = try self.expr(parts[at + 1]);
+                    const name = ast.tokenText(ast.exprMain(parts[at]));
+                    const selected = flow.out.pool.view().lookupField(ty, name) orelse continue;
+                    const ordinal: types_mod.FieldOrdinal = @enumFromInt(selected.index);
+                    try given.put(flow.gpa, ordinal, {});
+                    try flow.views.field(flow.gpa, result, .{ .field = ordinal }, source);
+                    const child = try flow.values.project(flow, parent, .{ .field = ordinal });
+                    try self.join(source, flow.values.rootFact(child));
+                }
+                if (ast.structLiteralBase(id)) |base| {
+                    const source = try self.expr(base);
+                    if (flow.values.by_fact.get(source)) |base_value| {
+                        // A record update copies its remaining physical fields;
+                        // the metadata work is sized by this record's fields.
+                        const count = flow.out.pool.view().fieldCount(ty);
+                        for (0..count) |index| {
+                            const ordinal: types_mod.FieldOrdinal = @enumFromInt(index);
+                            if (given.contains(ordinal)) continue;
+                            const from = try flow.values.project(flow, base_value, .{ .field = ordinal });
+                            const to = try flow.values.project(flow, parent, .{ .field = ordinal });
+                            try self.join(flow.values.rootFact(from), flow.values.rootFact(to));
+                        }
+                    }
+                }
+            },
+            .lambda => try self.captureSources(id),
+            .for_, .for_read, .for_inout => {
+                const loop = ast.call(id);
+                _ = try self.expr(loop.callee);
+                if (loop.args.len > 1) try self.loopBody(.none, loop.args[1], result, false);
+            },
+            .break_, .continue_ => {
+                const value = if (ast.exprTag(id) == .break_) try self.expr(ast.unaryOperand(id)) else null;
+                if (self.loops.items.len != 0) {
+                    const loop = self.loops.items[self.loops.items.len - 1];
+                    if (ast.exprTag(id) == .break_) {
+                        if (loop.result) |destination| if (value) |source| try self.join(source, destination);
+                        const delta = try self.capture(loop.mark);
+                        loop.exits.append(flow.gpa, delta) catch |err| {
+                            var owned = delta;
+                            owned.deinit(flow.gpa);
+                            return err;
+                        };
+                    } else {
+                        const delta = try self.capture(loop.mark);
+                        loop.backedges.append(flow.gpa, delta) catch |err| {
+                            var owned = delta;
+                            owned.deinit(flow.gpa);
+                            return err;
+                        };
+                    }
+                }
+            },
+            .range => {
+                const range = ast.rangeEnds(id);
+                _ = try self.expr(range.lhs);
+                _ = try self.expr(range.rhs);
+            },
+            .match_, .match_read => {
+                const match = ast.call(id);
+                _ = try self.expr(match.callee);
+                var at: usize = 1;
+                while (at < match.args.len) : (at += 2) {
+                    const arm = try self.expr(match.args[at]);
+                    if (array) try self.join(arm, result);
+                }
+            },
+            .unwrap_else => {
+                const unwrap = ast.unwrapElse(id);
+                const value = try self.expr(unwrap.operand);
+                const alternative = try self.expr(unwrap.body);
+                if (array) {
+                    try self.join(value, result);
+                    try self.join(alternative, result);
+                }
+            },
+            .panic_at => {
+                const operands = ast.binary(id);
+                _ = try self.expr(operands.lhs);
+                _ = try self.expr(operands.rhs);
+            },
+            .interp => for (ast.interpolation(id).pieces) |piece| {
+                _ = try self.expr(piece);
+            },
+            else => {},
+        }
+        return result;
+    }
+
+    fn originView(self: *RequestBody, origins: @import("../ownership/cfg.zig").AliasRoutes.SetId, expected: TypeId) !?RequestViewGraph.Id {
+        const execution = self.execution orelse return null;
+        const flow = self.flow;
+        const aliases = &flow.disposals.value_flow.aliases;
+        var targets: std.AutoHashMapUnmanaged(RequestViewGraph.Id, void) = .empty;
+        defer targets.deinit(flow.gpa);
+        for (aliases.factsOf(origins)) |route| {
+            // Other carriers describe dependencies inside the observed value,
+            // rather than an alternative to this observation's root target.
+            if (route.carrier != .root) continue;
+            if (route.origin.root == .none or route.origin.temporary != .none or route.invalid != .none or route.ambient or route.exclusions != .empty) return null;
+            const binding = route.origin.root;
+            if (!self.binding_patterns.contains(binding)) return null;
+            if (route.symbolic and (!route.origin.external or switch (flow.resolution.kindOf(binding)) {
+                .parameter, .capture => false,
+                else => true,
+            })) return null;
+            const definition = try execution.read(binding);
+            var target = flow.views.by_fact.get(definition) orelse return null;
+            var source_type = flow.typing.bindingType(binding);
+            var remaining = route.origin.path;
+            while (remaining != .root) {
+                const part = aliases.pathAt(remaining);
+                remaining = part.tail;
+                switch (part.step) {
+                    .field => |name| {
+                        while (flow.typing.get(source_type) == .borrow) source_type = flow.typing.get(source_type).borrow.referent;
+                        const field = flow.typing.fieldIndexByName(source_type, name) orelse return null;
+                        source_type = flow.typing.fieldType(source_type, field);
+                        target = try flow.views.projected(flow.gpa, target, .{ .field = @enumFromInt(field) }, try self.through(source_type));
+                    },
+                    .payload => |payload| {
+                        while (flow.typing.get(source_type) == .borrow) source_type = flow.typing.get(source_type).borrow.referent;
+                        source_type = flow.typing.variantFieldType(source_type, @intFromEnum(payload.variant), payload.index);
+                        target = try flow.views.projected(flow.gpa, target, .{ .payload = .{ .variant = payload.variant, .index = payload.index } }, try self.through(source_type));
+                    },
+                    .observed => {
+                        if (flow.typing.get(source_type) != .borrow) return null;
+                        source_type = flow.typing.get(source_type).borrow.referent;
+                    },
+                    else => return null,
+                }
+            }
+            if (try self.through(source_type) != expected) return null;
+            try targets.put(flow.gpa, target, {});
+        }
+        if (targets.count() == 0) return null;
+        const choices = try flow.gpa.alloc(RequestViewGraph.Id, targets.count());
+        defer flow.gpa.free(choices);
+        var keys = targets.keyIterator();
+        var index: usize = 0;
+        while (keys.next()) |key| : (index += 1) choices[index] = key.*;
+        return try flow.views.alternatives(flow.gpa, self.owner, expected, choices);
+    }
+
+    /// Both retained field events and the fallback expression consumer use
+    /// this one metadata initializer. It never reevaluates capture sources.
+    fn prepareClosureValue(self: *RequestBody, root: FactId) !bool {
+        const flow = self.flow;
+        const value = flow.values.by_fact.get(root).?;
+        const closure_type = RequestValues.ordinaryType(flow, flow.values.typeOf(value));
+        if (flow.out.pool.get(closure_type) != .closure) return false;
+        const view = flow.views.by_fact.get(root).?;
+        if (flow.views.nodes.items(.kind)[view.index()] == .product) return true;
+        flow.views.product(root);
+        const closure = flow.out.pool.get(closure_type).closure;
+        const count = ClosedClosureArguments.count(&flow.out.pool.view(), closure);
+        for (0..count) |ordinal| {
+            const argument = ClosedClosureArguments.at(&flow.out.pool.view(), closure, ordinal).?;
+            switch (flow.out.pool.get(RequestValues.ordinaryType(flow, argument.ty))) {
+                .array, .struct_, .enum_, .closure => {},
+                else => continue,
+            }
+            const selected: ComponentProjection = .{ .type_argument = std.math.cast(u32, ordinal) orelse return error.OutOfMemory };
+            const supplied = try flow.createValue(argument.ty, false);
+            const pattern = try flow.type_uses.patterns.parameter(flow.gpa, argument.parameter);
+            try flow.values.seed(flow, flow.values.by_fact.get(supplied).?, pattern, self.owner);
+            const destination = try flow.values.project(flow, value, selected);
+            try flow.views.field(flow.gpa, root, selected, supplied);
+            try self.join(supplied, flow.values.rootFact(destination));
+        }
+        return true;
+    }
+
+    fn seedCreatorResult(self: *RequestBody, id: ExprId, root: FactId) !void {
+        const flow = self.flow;
+        const site: ConstructionSite = .{ .expression = id, .placement = self.placement };
+        if ((try self.creator_seeded.getOrPut(flow.gpa, site)).found_existing) return;
+        const value = flow.values.by_fact.get(root).?;
+        const parent_type = RequestValues.ordinaryType(flow, flow.values.typeOf(value));
+        const expected = try self.constructionPattern(id) orelse return;
+        const pattern = flow.type_uses.patterns.callableResult(expected) orelse return;
+        // A closure used only for its environment need not have a reachable
+        // body signature. Prepare the canonical signature only when its
+        // accepted construction context demands the result channel.
+        if (flow.out.pool.get(parent_type) == .closure) try flow.out.pool.prepareClosureBodySignature(parent_type);
+        const answer = requestCreatorResult(&flow.out.pool, parent_type) orelse return;
+        const supplied = try flow.createValue(answer, false);
+        if (pattern == .ordinary) flow.views.ordinary(supplied);
+        try flow.values.seedAt(flow, flow.values.by_fact.get(supplied).?, pattern, self.owner, .construction);
+        const destination = try flow.values.project(flow, value, .creator_result);
+        try flow.values.transport(flow, flow.values.by_fact.get(supplied).?, destination);
+        if (flow.out.pool.get(parent_type) == .callable) flow.views.product(root);
+        try flow.views.field(flow.gpa, root, .creator_result, supplied);
+    }
+
+    fn captureSources(self: *RequestBody, id: ExprId) std.mem.Allocator.Error!void {
+        const flow = self.flow;
+        const root = self.expressionFact(id) orelse return;
+        const value = flow.values.by_fact.get(root).?;
+        const has_environment = try self.prepareClosureValue(root);
+        try self.seedCreatorResult(id, root);
+        for (flow.program.ast.lambda(id).captures, 0..) |captured, ordinal| {
+            const source = try self.expr(captured.source);
+            if (!has_environment) continue;
+            const selected: ComponentProjection = .{ .field = @enumFromInt(ordinal) };
+            const destination = try flow.values.project(flow, value, selected);
+            try flow.views.field(flow.gpa, root, selected, source);
+            try self.join(source, flow.values.rootFact(destination));
+        }
+    }
+
+    const CaptureCertainty = struct {
+        complete: bool = true,
+        targets: usize = 0,
+
+        fn consider(self: *CaptureCertainty, route: @import("../ownership/cfg.zig").AliasRoutes.Fact, same_loan: bool, duplicate: bool) bool {
+            if (!same_loan or route.origin.root == .none or route.origin.path != .root or route.origin.external or route.origin.temporary != .none or route.invalid != .none or route.ambient or route.symbolic or route.exclusions != .empty) {
+                self.complete = false;
+                return false;
+            }
+            if (!duplicate) self.targets += 1;
+            return true;
+        }
+
+        fn strong(self: CaptureCertainty, unattributed: bool) bool {
+            return self.complete and !unattributed and self.targets == 1;
+        }
+    };
+
+    fn captureWritebacks(self: *RequestBody, source: SourceBody, destinations: []const ?FactId) !void {
+        const flow = self.flow;
+        const aliases = &flow.disposals.value_flow.aliases;
+        const StringId = @import("../support/interner.zig").StringId;
+        const Target = struct { capture: usize, root: BindingId };
+        var names: std.AutoHashMapUnmanaged(StringId, usize) = .empty;
+        defer names.deinit(flow.gpa);
+        for (source.captures, 0..) |captured_input, ordinal| {
+            const name = flow.program.ast.tokenName(flow.resolution.captureNameToken(captured_input.binding));
+            try names.put(flow.gpa, name, ordinal);
+        }
+        var targets: std.AutoHashMapUnmanaged(Target, void) = .empty;
+        defer targets.deinit(flow.gpa);
+        const certainty = try flow.gpa.alloc(CaptureCertainty, source.captures.len);
+        defer flow.gpa.free(certainty);
+        @memset(certainty, .{});
+        var unattributed = false;
+        for (aliases.callInput(self.alias_inputs, .callee)) |route| {
+            if (route.carrier == .root) {
+                unattributed = true;
+                continue;
+            }
+            const carrier = aliases.pathAt(route.carrier);
+            if (carrier.step != .field) {
+                unattributed = true;
+                continue;
+            }
+            const ordinal = names.get(carrier.step.field) orelse {
+                unattributed = true;
+                continue;
+            };
+            if (destinations[ordinal] == null) continue;
+            if (carrier.tail != .root) {
+                certainty[ordinal].complete = false;
+                continue;
+            }
+            const target: Target = .{ .capture = ordinal, .root = route.origin.root };
+            if (!certainty[ordinal].consider(route, route.origin.lent == source.captures[ordinal].source, targets.contains(target))) continue;
+            try targets.put(flow.gpa, target, {});
+        }
+        var target = targets.keyIterator();
+        while (target.next()) |entry| try self.writeRoot(entry.root, destinations[entry.capture].?, !certainty[entry.capture].strong(unattributed));
+    }
+
+    /// Reads only the checked structural projection. Runtime site operands
+    /// have already been consumed in ValueFlow order. This maps the selected
+    /// field/owned-storage element to metadata without changing its address.
+    fn projectedValue(self: *RequestBody, receiver: RequestValues.ValueId, expansion: types_mod.Expansion) !RequestValues.ValueId {
+        const flow = self.flow;
+        const ast = &flow.program.ast;
+        const Task = union(enum) {
+            route: struct { found: types_mod.Expansion, instance: types_mod.Instantiation },
+            path: struct { expression: ExprId, receiver: BindingId, instance: types_mod.Instantiation },
+            step: ComponentProjection,
+        };
+        var scratch = std.heap.ArenaAllocator.init(flow.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        var tasks: std.ArrayList(Task) = .empty;
+        try tasks.append(arena, .{ .route = .{ .found = expansion, .instance = self.instance } });
+        var value = receiver;
+        while (tasks.pop()) |task| switch (task) {
+            .step => |step| value = try flow.values.project(flow, value, step),
+            .route => |route| {
+                const found = route.found;
+                const receiver_type = RequestValues.ordinaryType(flow, flow.values.typeOf(value));
+                if (found.delegation) |delegation| {
+                    const selected = try delegatedRoute(arena, &flow.out.pool, flow.typing, route.instance, found, delegation, receiver_type);
+                    if (selected.backing) |backing| try tasks.append(arena, .{ .route = .{ .found = backing, .instance = route.instance } }) else try tasks.append(arena, .{ .step = .element });
+                    if (delegation.field) |field| value = try flow.values.project(flow, value, .{ .field = @enumFromInt(field) });
+                    continue;
+                }
+                const bound = try arena.alloc(TypeId, found.impl_args.len);
+                for (found.impl_args, bound) |written, *settled| settled.* = try route.instance.through(&flow.out.pool, written);
+                const instance = try typecheck.bodyParametersOf(ast, flow.resolution, flow.typing, found.member).splicedAt(arena, found.member, receiver_type, bound);
+                try tasks.append(arena, .{ .path = .{ .expression = found.path, .receiver = .at(found.receiver), .instance = instance } });
+            },
+            .path => |path| switch (ast.exprTag(path.expression)) {
+                .name_ref, .param_argument => std.debug.assert(flow.resolution.targetOf(path.expression) == path.receiver),
+                .grouped, .marked, .dereference, .borrow => try tasks.append(arena, .{ .path = .{ .expression = ast.unaryOperand(path.expression), .receiver = path.receiver, .instance = path.instance } }),
+                .field => {
+                    const selection = flow.typing.fieldSelection(ast.exprMain(path.expression)).?;
+                    try tasks.append(arena, .{ .step = .{ .field = selection.field } });
+                    try tasks.append(arena, .{ .path = .{ .expression = ast.unaryOperand(path.expression), .receiver = path.receiver, .instance = path.instance } });
+                },
+                .index => {
+                    if (flow.typing.call_index.projectionOf(flow.typing, path.expression)) |found|
+                        try tasks.append(arena, .{ .route = .{ .found = found, .instance = path.instance } })
+                    else
+                        try tasks.append(arena, .{ .step = .element });
+                    try tasks.append(arena, .{ .path = .{ .expression = ast.binary(path.expression).lhs, .receiver = path.receiver, .instance = path.instance } });
+                },
+                .call => {
+                    const normal = flow.typing.call_index.callOf(flow.typing, path.expression).?;
+                    std.debug.assert(normal.target == .declared and
+                        (normal.target.declared == flow.typing.raw_accesses.place or
+                            normal.target.declared == flow.typing.raw_accesses.slice_place or
+                            normal.target.declared == flow.typing.raw_accesses.view_place));
+                    try tasks.append(arena, .{ .step = .element });
+                    try tasks.append(arena, .{ .path = .{ .expression = normal.args[0], .receiver = path.receiver, .instance = path.instance } });
+                },
+                else => @panic("compiler defect: accepted projection has no structural request path"),
+            },
+        };
+        return value;
+    }
+
+    fn keptCallbacks(self: *RequestBody, normal: types_mod.NormalizedCall, arguments: []const FactId) !void {
+        const flow = self.flow;
+        const ast = &flow.program.ast;
+        if (normal.target != .declared or !ast.declIsExtern(normal.target.declared)) return;
+        const contract = @import("../support/runtime_symbols.zig").signatureOf(ast.tokenText(ast.declName(normal.target.declared))) orelse return;
+        if (!contract.starts_task) return;
+        for (contract.parameters, 0..) |parameter, ordinal| {
+            const callback = parameter.callback orelse continue;
+            const inner = callback.address orelse continue;
+            const outer = callback.address_argument orelse continue;
+            if (ordinal >= arguments.len or outer >= normal.args.len) continue;
+            const raw_call = flow.typing.call_index.callOf(flow.typing, ast.withoutGroups(normal.args[outer])) orelse continue;
+            if (raw_call.target != .declared or raw_call.target.declared != flow.typing.raw_accesses.address_raw or raw_call.args.len != 1) continue;
+            const address = self.expressionFact(raw_call.args[0]) orelse continue;
+            try flow.kept_receipts.append(flow.gpa, .{ .caller = self.owner, .callback = arguments[ordinal], .address = address, .address_parameter = inner });
+        }
+    }
+
+    fn call(self: *RequestBody, id: ExprId, result: FactId, array: bool) !void {
+        const flow = self.flow;
+        const ast = &flow.program.ast;
+        const node_call = ast.call(id);
+        if (types_mod.variantOrdinalOf(&flow.resolution.variant_ordinals, &flow.typing.variant_uses, ast.withoutGroups(node_call.callee))) |variant| {
+            flow.views.product(result);
+            flow.views.physicalVariant(result, @enumFromInt(variant));
+            const parent = flow.values.by_fact.get(result).?;
+            if (flow.out.pool.get(flow.values.typeOf(parent)) != .enum_) {
+                for (node_call.args) |argument| _ = try self.expr(argument);
+                return;
+            }
+            for (node_call.args, 0..) |argument, ordinal| {
+                const selected: ComponentProjection = .{ .payload = .{ .variant = @enumFromInt(variant), .index = @intCast(ordinal) } };
+                const supplied = try self.expr(argument);
+                const child = try flow.values.project(flow, parent, selected);
+                try flow.views.field(flow.gpa, result, selected, supplied);
+                try self.join(supplied, flow.values.rootFact(child));
+            }
+            return;
+        }
+        const normal = flow.typing.call_index.callOf(flow.typing, id) orelse {
+            for (node_call.args) |argument| _ = try self.expr(argument);
+            return;
+        };
+        flow.views.physicalRecipe(result, .computation);
+        if (normal.target.calleeIsValue()) _ = try self.expr(node_call.callee);
+        var arguments: std.ArrayList(FactId) = .empty;
+        defer arguments.deinit(flow.gpa);
+        var writes: std.ArrayList(RequestFlow.Writeback) = .empty;
+        defer writes.deinit(flow.gpa);
+        var storage_write: ?FactId = null;
+        const signature = switch (flow.out.pool.get(try self.through(normal.signature))) {
+            .callable => |value| value,
+            else => {
+                for (normal.args) |argument| _ = try self.expr(argument);
+                return;
+            },
+        };
+        const params = try flow.gpa.dupe(types_mod.CallableParam, flow.out.pool.callableParams(signature));
+        defer flow.gpa.free(params);
+        // This existing certified intrinsic observes/obscures storage without
+        // replacing its value. Unknown foreign inout calls still lose unknown
+        // request provenance; neither names nor matching signatures confer it.
+        const identity_barrier = normal.target == .declared and normal.target.declared == flow.typing.raw_accesses.benchmark_barrier;
+        for (normal.args, 0..) |argument, ordinal| {
+            const value = try self.expr(argument);
+            try arguments.append(flow.gpa, value);
+            if (ordinal < params.len and params[ordinal].convention == .inout and !identity_barrier) {
+                // A typed fresh cell represents the value after this call.
+                // Whole-record and field effects use the same versioned place
+                // transport as a direct source assignment, without copying or
+                // changing the runtime referent.
+                const written = try flow.createValue(params[ordinal].ty, false);
+                if (ordinal == 0 and normal.target == .declared and
+                    (normal.target.declared == flow.typing.raw_accesses.put or normal.target.declared == flow.typing.raw_accesses.take))
+                {
+                    flow.views.physicalHeader(written, value);
+                    storage_write = written;
+                }
+                try writes.append(flow.gpa, .{ .parameter = @intCast(ordinal), .destination = written });
+                try self.writePlace(argument, written);
+            }
+        }
+        if (storage_write) |written| {
+            // The checked storage role owns an out-of-line element summary.
+            // Its slots change independently of the preserved physical header
+            // and of the nominal type arguments. An offset does not prove that
+            // every other live slot was replaced, so this is a weak update.
+            const previous = flow.values.by_fact.get(arguments.items[0]).?;
+            const replacement = flow.values.by_fact.get(written).?;
+            try flow.values.linkBlocked(flow, previous, replacement, true, .element);
+            const existing = try self.projectExecutionSource(arguments.items[0], .element);
+            const element = if (normal.target.declared == flow.typing.raw_accesses.put) merged: {
+                std.debug.assert(arguments.items.len == 3);
+                const combined = try flow.createValue(flow.values.typeOf(flow.values.by_fact.get(existing).?), false);
+                try self.join(existing, combined);
+                try self.join(arguments.items[2], combined);
+                break :merged combined;
+            } else existing;
+            flow.views.product(written);
+            try flow.views.field(flow.gpa, written, .element, element);
+            const child = try flow.values.project(flow, replacement, .element);
+            try self.join(element, flow.values.rootFact(child));
+            if (normal.target.declared == flow.typing.raw_accesses.take) {
+                std.debug.assert(arguments.items.len == 2);
+                flow.views.select(result, arguments.items[0], .element);
+                try self.join(existing, result);
+            }
+        }
+        try self.keptCallbacks(normal, arguments.items);
+        if (normal.target == .closure_recovery) {
+            // Checking already selected this closure's exact capture record.
+            // Recovery moves its environment; it neither copies nor erases
+            // per-value requests in the corresponding ordinal fields.
+            std.debug.assert(arguments.items.len == 1);
+            const receiver = arguments.items[0];
+            const receiver_value = flow.values.by_fact.get(receiver).?;
+            const closure_type = RequestValues.ordinaryType(flow, flow.values.typeOf(receiver_value));
+            const closure = flow.out.pool.get(closure_type).closure;
+            const destination = flow.values.by_fact.get(result).?;
+            std.debug.assert(closure.environment == flow.values.typeOf(destination));
+            flow.views.product(result);
+            const count = flow.out.pool.view().fieldCount(closure.environment);
+            for (0..count) |ordinal| {
+                const selected: ComponentProjection = .{ .field = @enumFromInt(ordinal) };
+                const captured = try self.projectExecutionSource(receiver, selected);
+                const target = try flow.values.project(flow, destination, selected);
+                try flow.views.field(flow.gpa, result, selected, captured);
+                try self.join(captured, flow.values.rootFact(target));
+            }
+            return;
+        }
+        // The shared certificate supplies the canonical operation identity.
+        // Only request metadata crosses this summary: ordinary array typing,
+        // ownership and runtime values continue through the existing pipeline.
+        if (normal.target == .declared) {
+            if (flow.typing.raw_accesses.array_masks.operationOf(normal.target.declared)) |operation| {
+                const arity: usize = switch (operation) {
+                    .eq, .lt, .le => 2,
+                    .select => 3,
+                };
+                std.debug.assert(arguments.items.len == arity);
+                for (arguments.items) |argument| try flow.graph().connect(argument, result);
+            }
+        }
+        const logical = self.facts.calls.get(id) orelse return;
+        if (self.placement != null)
+            try self.placed_calls.put(flow.gpa, id, {})
+        else
+            try self.unplaced_calls.put(flow.gpa, id, {});
+        const key = flow.out.builder.instances.items[logical.index()].key;
+        if (key.body == .erased_entry) {
+            const callable = key.body.erased_entry.callable;
+            if (flow.out.pool.get(callable) == .closure and flow.out.pool.get(callable).closure.environment == .unit) {
+                std.debug.assert(arguments.items.len == 1);
+                const shape = flow.values.by_fact.get(arguments.items[0]).?;
+                const environment = try flow.values.project(flow, shape, .{ .type_argument = 0 });
+                std.debug.assert(flow.values.typeOf(environment) == callable);
+                const expected = try flow.values.project(flow, environment, .creator_result);
+                const args = try flow.erasedArguments(flow.out.pool.get(callable).closure);
+                try flow.noteCall(.{ .caller = self.owner, .site = .{ .address = id }, .placement = self.placement, .logical = logical, .arguments = args, .result = null, .closed_environment = flow.values.rootFact(environment), .creator_result = flow.values.rootFact(expected), .writebacks = &.{} });
+                return;
+            }
+        }
+        const source = sourceBody(ast, flow.resolution, flow.typing, key) orelse return;
+        if (source.body == .none) {
+            if (self.placement) |site| try self.facts.placed_calls.put(flow.gpa, .{ .expression = id, .placement = site }, logical);
+            if (array) try flow.seedWritten(result, ast.declReturnRef(source.decl), source.decl, self.owner);
+            return;
+        }
+        const closed_environment: ?FactId = if (key.body == .closure) try self.expr(node_call.callee) else null;
+        const creator_result: ?FactId = if (closed_environment) |environment| flow.values.rootFact(try flow.values.project(flow, flow.values.by_fact.get(environment).?, .creator_result)) else null;
+        if (source.captures.len != 0) {
+            const closure_fact = closed_environment.?;
+            const closure_value = flow.values.by_fact.get(closure_fact).?;
+            const closure_execution = flow.disposals.value_flow.bodyFor(.{ .closure = flow.typing.closureOf(key.body.closure).expr }).?;
+            var writable: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
+            defer writable.deinit(flow.gpa);
+            for (flow.disposals.value_flow.writebacksOf(closure_execution)) |binding| try writable.put(flow.gpa, binding, {});
+            const destinations = try flow.gpa.alloc(?FactId, source.captures.len);
+            defer flow.gpa.free(destinations);
+            @memset(destinations, null);
+            for (source.captures, 0..) |captured_input, ordinal| {
+                const captured = try flow.values.project(flow, closure_value, .{ .field = @enumFromInt(ordinal) });
+                try arguments.append(flow.gpa, flow.values.rootFact(captured));
+                if (writable.contains(captured_input.binding)) {
+                    const written = try flow.createValue(RequestValues.ordinaryType(flow, flow.values.typeOf(captured)), false);
+                    destinations[ordinal] = written;
+                    try writes.append(flow.gpa, .{ .parameter = @intCast(source.params.len + ordinal), .destination = written });
+                }
+            }
+            try self.captureWritebacks(source, destinations);
+        }
+        const owned: RequestFlow.Call = take: {
+            const args = try arguments.toOwnedSlice(flow.gpa);
+            errdefer flow.gpa.free(args);
+            const writebacks = try writes.toOwnedSlice(flow.gpa);
+            break :take .{ .caller = self.owner, .site = .{ .source = id }, .placement = self.placement, .logical = logical, .arguments = args, .result = result, .writebacks = writebacks, .closed_environment = closed_environment, .creator_result = creator_result };
+        };
+        try flow.noteCall(owned);
+    }
+};
+
+/// Consumes the ownership pass's execution order and control edges. The only
+/// new topology is sparse reaching-definition inputs at demanded CFG joins.
+/// Single-predecessor regions share persistent definition roots, so a long
+/// chain never copies or searches all live bindings at each block.
+const RequestExecution = struct {
+    const Cfg = @import("../ownership/cfg.zig");
+    const BlockId = Cfg.BlockId;
+    const Range = struct { start: usize, end: usize };
+    const Input = struct { block: BlockId, binding: BindingId };
+    const Work = struct { block: BlockId, region: BlockId, definitions: RepresentationFacts.Definitions.Root };
+    body: *RequestBody,
+    source: Cfg.ValueFlow.Body,
+    definitions: RepresentationFacts.Definitions,
+    predecessors: []Range = &.{},
+    incoming: []BlockId = &.{},
+    children: []Range = &.{},
+    descendants: []BlockId = &.{},
+    regions: []BlockId = &.{},
+    exits: []RepresentationFacts.Definitions.Root = &.{},
+    inputs: std.AutoHashMapUnmanaged(Input, RepresentationFacts.FactId) = .empty,
+    pending: std.ArrayList(Input) = .empty,
+    initial: RepresentationFacts.Definitions.Root = .empty,
+    current: RepresentationFacts.Definitions.Root = .empty,
+    region: BlockId = .none,
+    block_visits: usize = 0,
+    input_edges: usize = 0,
+
+    fn init(body: *RequestBody, source: Cfg.ValueFlow.Body) !RequestExecution {
+        var self: RequestExecution = .{ .body = body, .source = source, .definitions = .init(body.flow.gpa) };
+        errdefer self.deinit();
+        const gpa = body.flow.gpa;
+        const count = source.blocks.end - source.blocks.start;
+        self.predecessors = try gpa.alloc(Range, count);
+        @memset(self.predecessors, .{ .start = 0, .end = 0 });
+        self.children = try gpa.alloc(Range, count);
+        @memset(self.children, .{ .start = 0, .end = 0 });
+        self.regions = try gpa.alloc(BlockId, count);
+        @memset(self.regions, .none);
+        self.exits = try gpa.alloc(RepresentationFacts.Definitions.Root, count);
+        @memset(self.exits, .empty);
+        const flow = &body.flow.disposals.value_flow;
+        var total: usize = 0;
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            if (!self.reached(.at(ordinal))) continue;
+            const block = flow.blocks[ordinal];
+            for (flow.edges[block.edges.start..block.edges.end]) |target| {
+                if (!self.reached(target)) continue;
+                self.predecessors[self.local(target)].end += 1;
+                total += 1;
+            }
+        }
+        self.incoming = try gpa.alloc(BlockId, total);
+        var offset: usize = 0;
+        for (self.predecessors) |*range| {
+            const length = range.end;
+            range.* = .{ .start = offset, .end = offset };
+            offset += length;
+        }
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            if (!self.reached(.at(ordinal))) continue;
+            const block = flow.blocks[ordinal];
+            for (flow.edges[block.edges.start..block.edges.end]) |target| {
+                if (!self.reached(target)) continue;
+                const range = &self.predecessors[self.local(target)];
+                self.incoming[range.end] = .at(ordinal);
+                range.end += 1;
+            }
+        }
+        total = 0;
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            const id: BlockId = .at(ordinal);
+            if (!self.reached(id) or id == source.entry) continue;
+            const range = self.predecessors[self.local(id)];
+            if (range.end - range.start != 1) continue;
+            self.children[self.local(self.incoming[range.start])].end += 1;
+            total += 1;
+        }
+        self.descendants = try gpa.alloc(BlockId, total);
+        offset = 0;
+        for (self.children) |*range| {
+            const length = range.end;
+            range.* = .{ .start = offset, .end = offset };
+            offset += length;
+        }
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            const id: BlockId = .at(ordinal);
+            if (!self.reached(id) or id == source.entry) continue;
+            const predecessors = self.predecessors[self.local(id)];
+            if (predecessors.end - predecessors.start != 1) continue;
+            const range = &self.children[self.local(self.incoming[predecessors.start])];
+            self.descendants[range.end] = id;
+            range.end += 1;
+        }
+        const operations = flow.operations.slice();
+        for (source.blocks.start..source.blocks.end) |ordinal| {
+            const range = flow.blocks[ordinal].operations;
+            for (range.start..range.end) |operation| {
+                if (operations.items(.tag)[operation] != .init) continue;
+                const binding = operations.items(.place)[operation].root;
+                if (binding == .none or body.binding_patterns.contains(binding)) continue;
+                const pattern = try body.flow.type_uses.bindingPattern(body.flow, binding, body.source.decl, body.owner);
+                try body.binding_patterns.put(gpa, binding, pattern);
+            }
+        }
+        var bindings = body.bindings.iterator();
+        while (bindings.next()) |entry|
+            self.initial = try self.definitions.put(self.initial, entry.key_ptr.*, entry.value_ptr.fact);
+        return self;
+    }
+
+    fn deinit(self: *RequestExecution) void {
+        const gpa = self.body.flow.gpa;
+        self.definitions.deinit();
+        gpa.free(self.predecessors);
+        gpa.free(self.incoming);
+        gpa.free(self.children);
+        gpa.free(self.descendants);
+        gpa.free(self.regions);
+        gpa.free(self.exits);
+        self.inputs.deinit(gpa);
+        self.pending.deinit(gpa);
+    }
+
+    fn local(self: *const RequestExecution, block: BlockId) usize {
+        std.debug.assert(block.index() >= self.source.blocks.start and block.index() < self.source.blocks.end);
+        return block.index() - self.source.blocks.start;
+    }
+
+    fn reached(self: *const RequestExecution, block: BlockId) bool {
+        return block != .none and self.body.flow.disposals.value_flow.dominators[block.index()] != .none;
+    }
+
+    fn input(self: *RequestExecution, region: BlockId, binding: BindingId) !RepresentationFacts.FactId {
+        if (region == self.source.entry) {
+            if (self.definitions.get(self.initial, binding)) |known| return known;
+        }
+        const key: Input = .{ .block = region, .binding = binding };
+        if (self.inputs.get(key)) |known| return known;
+        const fact = try self.body.flow.createValue(try self.body.through(self.body.flow.typing.bindingType(binding)), false);
+        try self.body.seedBinding(binding, fact);
+        try self.inputs.put(self.body.flow.gpa, key, fact);
+        try self.pending.append(self.body.flow.gpa, key);
+        return fact;
+    }
+
+    fn read(self: *RequestExecution, binding: BindingId) !RepresentationFacts.FactId {
+        return self.definitions.get(self.current, binding) orelse try self.input(self.region, binding);
+    }
+
+    fn define(self: *RequestExecution, binding: BindingId, fact: RepresentationFacts.FactId) !void {
+        self.current = try self.definitions.put(self.current, binding, fact);
+    }
+
+    fn run(self: *RequestExecution) !void {
+        const gpa = self.body.flow.gpa;
+        var work: std.ArrayList(Work) = .empty;
+        defer work.deinit(gpa);
+        for (self.source.blocks.start..self.source.blocks.end) |ordinal| {
+            const id: BlockId = .at(ordinal);
+            if (!self.reached(id)) continue;
+            const predecessors = self.predecessors[self.local(id)];
+            if (id != self.source.entry and predecessors.end - predecessors.start == 1) continue;
+            try work.append(gpa, .{ .block = id, .region = id, .definitions = .empty });
+        }
+        while (work.pop()) |item| {
+            self.block_visits += 1;
+            const at = self.local(item.block);
+            std.debug.assert(self.regions[at] == .none);
+            self.regions[at] = item.region;
+            self.region = item.region;
+            self.current = item.definitions;
+            try self.body.executeBlock(item.block);
+            self.exits[at] = self.current;
+            const children = self.children[at];
+            for (self.descendants[children.start..children.end]) |child|
+                try work.append(gpa, .{ .block = child, .region = item.region, .definitions = self.current });
+        }
+        // Each region's input is minted before its incoming dependencies are
+        // followed. Backedges therefore close finite equations without source
+        // reexecution, native recursion, or an arbitrary traversal-depth cap.
+        var cursor: usize = 0;
+        while (cursor < self.pending.items.len) : (cursor += 1) {
+            const key = self.pending.items[cursor];
+            const destination = self.inputs.get(key).?;
+            const predecessors = self.predecessors[self.local(key.block)];
+            for (self.incoming[predecessors.start..predecessors.end]) |predecessor| {
+                self.input_edges += 1;
+                const at = self.local(predecessor);
+                const source = self.definitions.get(self.exits[at], key.binding) orelse try self.input(self.regions[at], key.binding);
+                try self.body.join(source, destination);
+            }
+        }
+    }
+};
+
+/// Request patterns describe source TypeUses, never logical types or runtime
+/// storage. Nominal children are projected lazily, so a recursive borrowed
+/// field does not eagerly expand an unbounded family of argument patterns.
+const TypeOriginProjection = union(enum) { project: ComponentProjection, transparent, unsupported };
+
+fn typeOriginProjection(step: types_mod.ImplementationParameters.Step) TypeOriginProjection {
+    return switch (step) {
+        .argument => |argument| .{ .project = .{ .type_argument = argument.index } },
+        .array => .{ .project = .element },
+        .borrow_ => .transparent,
+        .array_length, .callable_parameter, .callable_result => .unsupported,
+    };
+}
+
+/// Flat, canonical lexical substitutions. No parent-environment links are
+/// stored: arguments are resolved in the outer scope before a scope is interned.
+const RequestLogicalScopes = struct {
+    const Id = enum(u32) { none = 0, _ };
+    const Context = struct {
+        pub fn hash(_: @This(), key: types_mod.Instantiation) u64 {
+            var h: std.hash.Wyhash = .init(0);
+            std.hash.autoHash(&h, key.decl);
+            std.hash.autoHash(&h, key.impl);
+            std.hash.autoHash(&h, key.self_ty);
+            std.hash.autoHash(&h, key.args.len);
+            h.update(std.mem.sliceAsBytes(key.args));
+            std.hash.autoHash(&h, key.impl_args.len);
+            h.update(std.mem.sliceAsBytes(key.impl_args));
+            return h.final();
+        }
+        pub fn eql(_: @This(), a: types_mod.Instantiation, b: types_mod.Instantiation) bool {
+            return a.decl == b.decl and a.impl == b.impl and a.self_ty == b.self_ty and
+                std.mem.eql(TypeId, a.args, b.args) and std.mem.eql(TypeId, a.impl_args, b.impl_args);
+        }
+    };
+    entries: std.ArrayList(types_mod.Instantiation) = .empty,
+    index: std.HashMapUnmanaged(types_mod.Instantiation, Id, Context, std.hash_map.default_max_load_percentage) = .empty,
+
+    fn deinit(self: *RequestLogicalScopes, gpa: std.mem.Allocator) void {
+        for (self.entries.items) |entry| {
+            gpa.free(entry.args);
+            gpa.free(entry.impl_args);
+        }
+        self.entries.deinit(gpa);
+        self.index.deinit(gpa);
+    }
+    fn intern(self: *RequestLogicalScopes, gpa: std.mem.Allocator, key: types_mod.Instantiation) !Id {
+        if (self.index.get(key)) |known| return known;
+        const args = try gpa.dupe(TypeId, key.args);
+        errdefer gpa.free(args);
+        const impl_args = try gpa.dupe(TypeId, key.impl_args);
+        errdefer gpa.free(impl_args);
+        var owned = key;
+        owned.args = args;
+        owned.impl_args = impl_args;
+        const id: Id = @enumFromInt(std.math.cast(u32, self.entries.items.len + 1) orelse return error.OutOfMemory);
+        try self.entries.ensureUnusedCapacity(gpa, 1);
+        try self.index.put(gpa, owned, id);
+        self.entries.appendAssumeCapacity(owned);
+        return id;
+    }
+    fn get(self: *const RequestLogicalScopes, id: Id) types_mod.Instantiation {
+        std.debug.assert(id != .none);
+        return self.entries.items[@intFromEnum(id) - 1];
+    }
+};
+
+const RequestPatterns = struct {
+    const Id = enum(u32) { ordinary = 0, _ };
+    const Array = struct { requested: bool, element: Id };
+    const Projection = struct { base: Id, ty: TypeId, step: ComponentProjection };
+    const Admission = struct {
+        context: InstanceId,
+        environment: Id,
+        secondary: Id = .ordinary,
+        logical: RequestLogicalScopes.Id = .none,
+        receiver: Id,
+        receiver_type: TypeId = .poison,
+        state: types_mod.BoundAdmissionId,
+        ordinal: u32,
+    };
+    const Nominal = struct { declaration: DeclId, arguments: []const Id };
+    const Node = struct {
+        kind: enum { array, nominal, callable, parameter, call_input, creator_result, projection, admission, joined },
+        requested: bool = false,
+        creator_owner: InstanceId = .none,
+        element: Id = .ordinary,
+        declaration: DeclId = .none,
+        arguments: []const Id = &.{},
+        parameter_key: RepresentationFacts.TypeParameterKey = .{ .owner = .none, .ordinal = 0 },
+        call_input: RequestFlow.CallTypeInputKey = .{ .caller = .none, .logical = .none, .expression = .none, .placement = null, .parameter = .{ .owner = .none, .ordinal = 0 } },
+        projection: Projection = .{ .base = .ordinary, .ty = .poison, .step = .element },
+        admission: Admission = .{ .context = @enumFromInt(0), .environment = .ordinary, .receiver = .ordinary, .state = @enumFromInt(0), .ordinal = 0 },
+    };
+    const NominalContext = struct {
+        pub fn hash(_: @This(), key: Nominal) u64 {
+            var h = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&h, key.declaration);
+            h.update(std.mem.sliceAsBytes(key.arguments));
+            return h.final();
+        }
+        pub fn eql(_: @This(), a: Nominal, b: Nominal) bool {
+            return a.declaration == b.declaration and std.mem.eql(Id, a.arguments, b.arguments);
+        }
+    };
+    const CallableContext = struct {
+        pub fn hash(_: @This(), parts: []const Id) u64 {
+            return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(parts));
+        }
+        pub fn eql(_: @This(), a: []const Id, b: []const Id) bool {
+            return std.mem.eql(Id, a, b);
+        }
+    };
+    // Ordered parameter patterns followed by the result pattern. These are
+    // source schemas, never runtime fields of a callable value.
+    callables: std.HashMapUnmanaged([]const Id, Id, CallableContext, std.hash_map.default_max_load_percentage) = .empty,
+    nodes: std.MultiArrayList(Node) = .empty,
+    arrays: std.AutoHashMapUnmanaged(Array, Id) = .empty,
+    projections: std.AutoHashMapUnmanaged(Projection, Id) = .empty,
+    admissions: std.AutoHashMapUnmanaged(Admission, Id) = .empty,
+    joins: std.HashMapUnmanaged(Nominal, Id, NominalContext, std.hash_map.default_max_load_percentage) = .empty,
+    parameters: std.AutoHashMapUnmanaged(RepresentationFacts.TypeParameterKey, Id) = .empty,
+    call_inputs: std.AutoHashMapUnmanaged(RequestFlow.CallTypeInputKey, Id) = .empty,
+    creator_results: std.AutoHashMapUnmanaged(InstanceId, Id) = .empty,
+    nominals: std.HashMapUnmanaged(Nominal, Id, NominalContext, std.hash_map.default_max_load_percentage) = .empty,
+
+    fn deinit(self: *RequestPatterns, gpa: std.mem.Allocator) void {
+        for (self.nodes.items(.arguments)) |arguments| if (arguments.len != 0) gpa.free(arguments);
+        self.nodes.deinit(gpa);
+        self.arrays.deinit(gpa);
+        self.projections.deinit(gpa);
+        self.admissions.deinit(gpa);
+        self.joins.deinit(gpa);
+        self.parameters.deinit(gpa);
+        self.call_inputs.deinit(gpa);
+        self.creator_results.deinit(gpa);
+        self.nominals.deinit(gpa);
+        self.callables.deinit(gpa);
+    }
+
+    fn creatorResult(self: *RequestPatterns, gpa: std.mem.Allocator, owner: InstanceId) !Id {
+        const row = try self.creator_results.getOrPut(gpa, owner);
+        if (row.found_existing) return row.value_ptr.*;
+        errdefer _ = self.creator_results.remove(owner);
+        const id: Id = @enumFromInt(self.nodes.len + 1);
+        try self.nodes.append(gpa, .{ .kind = .creator_result, .creator_owner = owner });
+        row.value_ptr.* = id;
+        return id;
+    }
+
+    fn callInput(self: *RequestPatterns, gpa: std.mem.Allocator, key: RequestFlow.CallTypeInputKey) !Id {
+        const row = try self.call_inputs.getOrPut(gpa, key);
+        if (row.found_existing) return row.value_ptr.*;
+        errdefer _ = self.call_inputs.remove(key);
+        const id: Id = @enumFromInt(self.nodes.len + 1);
+        try self.nodes.append(gpa, .{ .kind = .call_input, .call_input = key });
+        row.value_ptr.* = id;
+        return id;
+    }
+
+    fn callable(self: *RequestPatterns, gpa: std.mem.Allocator, parts: []const Id) !Id {
+        std.debug.assert(parts.len != 0);
+        var ordinary = true;
+        for (parts) |part| ordinary = ordinary and part == .ordinary;
+        if (ordinary) return .ordinary;
+        const entry = try self.callables.getOrPut(gpa, parts);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.callables.remove(parts);
+        const owned = try gpa.dupe(Id, parts);
+        errdefer gpa.free(owned);
+        const id: Id = @enumFromInt(self.nodes.len + 1);
+        try self.nodes.append(gpa, .{ .kind = .callable, .arguments = owned });
+        entry.key_ptr.* = owned;
+        entry.value_ptr.* = id;
+        return id;
+    }
+
+    fn callableResult(self: *const RequestPatterns, pattern: Id) ?Id {
+        if (pattern == .ordinary) return .ordinary;
+        const index = @intFromEnum(pattern) - 1;
+        if (self.nodes.items(.kind)[index] != .callable) return null;
+        const parts = self.nodes.items(.arguments)[index];
+        std.debug.assert(parts.len != 0);
+        return parts[parts.len - 1];
+    }
+
+    fn admitted(self: *RequestPatterns, gpa: std.mem.Allocator, key: Admission) !Id {
+        const entry = try self.admissions.getOrPut(gpa, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.admissions.remove(key);
+        const id: Id = @enumFromInt(self.nodes.len + 1);
+        try self.nodes.append(gpa, .{ .kind = .admission, .admission = key });
+        entry.value_ptr.* = id;
+        return id;
+    }
+
+    fn joined(self: *RequestPatterns, gpa: std.mem.Allocator, inputs: []const Id) !Id {
+        if (inputs.len == 0) return .ordinary;
+        if (inputs.len == 1) return inputs[0];
+        const key: Nominal = .{ .declaration = .none, .arguments = inputs };
+        const entry = try self.joins.getOrPut(gpa, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.joins.remove(key);
+        const owned = try gpa.dupe(Id, inputs);
+        errdefer gpa.free(owned);
+        const id: Id = @enumFromInt(self.nodes.len + 1);
+        try self.nodes.append(gpa, .{ .kind = .joined, .arguments = owned });
+        entry.key_ptr.arguments = owned;
+        entry.value_ptr.* = id;
+        return id;
+    }
+
+    fn parameter(self: *RequestPatterns, gpa: std.mem.Allocator, key: RepresentationFacts.TypeParameterKey) !Id {
+        const entry = try self.parameters.getOrPut(gpa, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.parameters.remove(key);
+        const id: Id = @enumFromInt(self.nodes.len + 1);
+        try self.nodes.append(gpa, .{ .kind = .parameter, .parameter_key = key });
+        entry.value_ptr.* = id;
+        return id;
+    }
+
+    fn projected(self: *RequestPatterns, gpa: std.mem.Allocator, base: Id, ty: TypeId, step: ComponentProjection) !Id {
+        if (base == .ordinary) return .ordinary;
+        const key: Projection = .{ .base = base, .ty = ty, .step = step };
+        const entry = try self.projections.getOrPut(gpa, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.projections.remove(key);
+        const id: Id = @enumFromInt(self.nodes.len + 1);
+        try self.nodes.append(gpa, .{ .kind = .projection, .projection = key });
+        entry.value_ptr.* = id;
+        return id;
+    }
+
+    fn array(self: *RequestPatterns, gpa: std.mem.Allocator, requested: bool, element: Id) !Id {
+        if (!requested and element == .ordinary) return .ordinary;
+        const entry = try self.arrays.getOrPut(gpa, .{ .requested = requested, .element = element });
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.arrays.remove(.{ .requested = requested, .element = element });
+        const id: Id = @enumFromInt(self.nodes.len + 1);
+        try self.nodes.append(gpa, .{ .kind = .array, .requested = requested, .element = element });
+        entry.value_ptr.* = id;
+        return id;
+    }
+
+    fn nominal(self: *RequestPatterns, gpa: std.mem.Allocator, declaration: DeclId, arguments: []const Id) !Id {
+        const key: Nominal = .{ .declaration = declaration, .arguments = arguments };
+        const entry = try self.nominals.getOrPut(gpa, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.nominals.remove(key);
+        const owned = try gpa.dupe(Id, arguments);
+        errdefer gpa.free(owned);
+        const id: Id = @enumFromInt(self.nodes.len + 1);
+        try self.nodes.append(gpa, .{ .kind = .nominal, .declaration = declaration, .arguments = owned });
+        entry.key_ptr.arguments = owned;
+        entry.value_ptr.* = id;
+        return id;
+    }
+};
+
+/// Pass-local template-origin queries. A returned view is consumed before the
+/// next query; no origin table is keyed by a function or the whole program.
+const ImplementationOriginCache = struct {
+    entries: std.AutoHashMapUnmanaged(types_mod.ImplementationId, types_mod.ImplementationParameters) = .empty,
+    builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+
+    fn deinit(self: *ImplementationOriginCache, gpa: std.mem.Allocator) void {
+        var values = self.entries.valueIterator();
+        while (values.next()) |value| value.deinit(gpa);
+        self.entries.deinit(gpa);
+    }
+
+    fn get(self: *ImplementationOriginCache, gpa: std.mem.Allocator, pool: anytype, rows: []const types_mod.Implementation, id: types_mod.ImplementationId) !*const types_mod.ImplementationParameters {
+        const entry = try self.entries.getOrPut(gpa, id);
+        if (entry.found_existing) return entry.value_ptr;
+        errdefer _ = self.entries.remove(id);
+        entry.value_ptr.* = try types_mod.ImplementationParameters.init(gpa, pool, rows[id.index()]);
+        if (@import("builtin").is_test) self.builds += 1;
+        return entry.value_ptr;
+    }
+};
+
+/// Normalizes accepted syntax recipes, not types. An environment is an
+/// interned ordered argument pattern for one lexical parameter owner. Child
+/// evaluations use an explicit stack; alias depth never consumes native stack.
+const RequestTypeUses = struct {
+    const Id = RequestPatterns.Id;
+    const Query = struct { at: TokenId, within: DeclId, environment: Id, secondary: Id, logical: RequestLogicalScopes.Id, context: InstanceId };
+    const AdmissionEnvironment = struct { context: InstanceId, environment: Id, secondary: Id, logical: RequestLogicalScopes.Id, receiver: Id, receiver_type: TypeId, state: types_mod.BoundAdmissionId };
+    const Scope = struct { environment: Id, secondary: Id = .ordinary, logical: RequestLogicalScopes.Id };
+    const ImplementingTraitEnvironment = struct { context: InstanceId, scope: Scope, trait: DeclId, receiver: Id, receiver_type: TypeId };
+    const ImplementingTraitBinding = struct { key: ImplementingTraitEnvironment, implementation: types_mod.ImplementationId };
+    const TraitScope = struct { trait: DeclId, scope: Scope };
+    const CallTraitArgument = struct { caller: InstanceId, expression: ExprId, placement: ?@import("../ownership/cfg.zig").Placement, ordinal: u32, scope: Scope, receiver: Id, receiver_type: TypeId };
+    const ContextualCallableKey = struct { owner: DeclId, subject: TypeId };
+    const ContextualCallableSources = struct {
+        signature: ?TypeId = null,
+        owners: []const types_mod.BoundAdmissionOwner = &.{},
+        complete: bool = true,
+    };
+    const Frame = struct {
+        written: node.TypeRef,
+        within: DeclId,
+        environment: Id,
+        secondary: Id = .ordinary,
+        logical: RequestLogicalScopes.Id = .none,
+        action: enum { enter, array, product, callable, application, associated, implementing_scope, alias } = .enter,
+        start: usize = 0,
+        declaration: DeclId = .none,
+        alias: bool = false,
+        auxiliary_start: usize = 0,
+        implementing_binding: ?ImplementingTraitBinding = null,
+        implementing_scope: ?TraitScope = null,
+    };
+    patterns: RequestPatterns = .{},
+    logical_scopes: RequestLogicalScopes = .{},
+    body_scopes: std.AutoHashMapUnmanaged(InstanceId, RequestLogicalScopes.Id) = .empty,
+    implementation_origins: ImplementationOriginCache = .{},
+    normalized: std.AutoHashMapUnmanaged(Query, Id) = .empty,
+    admission_values: std.AutoHashMapUnmanaged(RequestPatterns.Admission, RequestValueId) = .empty,
+    pending_admissions: std.ArrayList(RequestPatterns.Admission) = .empty,
+    admission_cursor: usize = 0,
+    admission_environments: std.AutoHashMapUnmanaged(AdmissionEnvironment, Scope) = .empty,
+    implementing_traits: std.AutoHashMapUnmanaged(ImplementingTraitEnvironment, Scope) = .empty,
+    call_trait_arguments: std.AutoHashMapUnmanaged(CallTraitArgument, Id) = .empty,
+    contextual_callable_sources: std.AutoHashMapUnmanaged(ContextualCallableKey, ContextualCallableSources) = .empty,
+
+    fn deinit(self: *RequestTypeUses, gpa: std.mem.Allocator) void {
+        self.patterns.deinit(gpa);
+        self.logical_scopes.deinit(gpa);
+        self.body_scopes.deinit(gpa);
+        self.implementation_origins.deinit(gpa);
+        self.normalized.deinit(gpa);
+        self.admission_values.deinit(gpa);
+        self.pending_admissions.deinit(gpa);
+        self.admission_environments.deinit(gpa);
+        self.implementing_traits.deinit(gpa);
+        self.call_trait_arguments.deinit(gpa);
+        var contextual = self.contextual_callable_sources.valueIterator();
+        while (contextual.next()) |value| gpa.free(value.owners);
+        self.contextual_callable_sources.deinit(gpa);
+    }
+
+    const AssociatedBody = struct { declaration: DeclId, environment: Id, secondary: Id = .ordinary, logical: RequestLogicalScopes.Id };
+
+    fn associated(self: *RequestTypeUses, flow: *RequestFlow, context: InstanceId, selection: types_mod.AssociatedSelection, patterns: []const Id, root_scope: Scope, trait_scope: ?TraitScope) !?AssociatedBody {
+        const ast = &flow.program.ast;
+        const receiver = try self.resolveType(flow, root_scope.logical, selection.receiver);
+        const arguments = try flow.gpa.alloc(TypeId, selection.args.len);
+        defer flow.gpa.free(arguments);
+        for (selection.args, arguments) |argument, *actual| actual.* = try self.resolveType(flow, root_scope.logical, argument);
+        const choice = try flow.out.pool.implementationChoice(selection.trait, arguments, receiver) orelse return null;
+        const view = flow.out.pool.view();
+        const selected = selectedMember(ast, &view, choice, selection.member) orelse return null;
+        if (selected.body != .declaration) return null;
+        const receiver_pattern = patterns[0];
+        if (choice.supplier != .declared) return null;
+        var admitted_patterns: std.ArrayList(Id) = .empty;
+        defer admitted_patterns.deinit(flow.gpa);
+        if (selection.admissions.len != 0) {
+            const lanes = try flow.gpa.alloc(Id, selection.admissions.len);
+            defer flow.gpa.free(lanes);
+            for (selection.args, 0..) |_, ordinal| {
+                for (selection.admissions, lanes) |state, *pattern| {
+                    const admission = flow.typing.admission(state);
+                    std.debug.assert(admission.trait == selection.trait and admission.args.len == selection.args.len);
+                    const scope = if (trait_scope != null and admission.owner == .declaration and admission.owner.declaration == trait_scope.?.trait) trait_scope.?.scope else root_scope;
+                    pattern.* = try self.patterns.admitted(flow.gpa, .{ .context = context, .environment = scope.environment, .secondary = scope.secondary, .logical = scope.logical, .receiver = receiver_pattern, .receiver_type = receiver, .state = state, .ordinal = @intCast(ordinal) });
+                }
+                try admitted_patterns.append(flow.gpa, try self.patterns.joined(flow.gpa, lanes));
+            }
+        }
+        const bound_patterns = if (selection.admissions.len != 0) admitted_patterns.items else patterns[1..];
+        const parameters = typecheck.bodyParametersOf(ast, flow.resolution, flow.typing, selected.body.declaration);
+        const instance = try parameters.instantiation(flow.gpa, selected.body, selected.body.declaration, &.{}, selected.self_ty, selected.impl_args);
+        defer flow.gpa.free(instance.args);
+        const logical = try self.logical_scopes.intern(flow.gpa, instance);
+        if (parameters.provided) {
+            const environment = try self.patterns.nominal(flow.gpa, parameters.owner, bound_patterns);
+            const secondary = try self.patterns.nominal(flow.gpa, selected.body.declaration, &.{receiver_pattern});
+            return .{ .declaration = selected.body.declaration, .environment = environment, .secondary = secondary, .logical = logical };
+        }
+        const environment = try self.implementationEnvironment(flow, choice.supplier.declared, receiver, arguments, receiver_pattern, bound_patterns);
+        return .{ .declaration = selected.body.declaration, .environment = environment, .logical = logical };
+    }
+
+    /// Bind only the current implementation's original trait declaration;
+    /// this is an identity lookup in the accepted row, never another matcher.
+    fn implementingTraitBinding(self: *RequestTypeUses, flow: *RequestFlow, context: InstanceId, owner: types_mod.BoundAdmissionOwner, outer: Scope, receiver: Id, receiver_type: TypeId) ?ImplementingTraitBinding {
+        if (owner != .declaration) return null;
+        const trait = owner.declaration;
+        const logical = self.logical_scopes.get(outer.logical);
+        const id = flow.typing.implementationIdOf(logical.decl) orelse return null;
+        const implementation = flow.typing.implementations[id.index()];
+        if (implementation.trait != trait.index() or implementation.decl != logical.impl) return null;
+        return .{ .key = .{ .context = context, .scope = outer, .trait = trait, .receiver = receiver, .receiver_type = receiver_type }, .implementation = id };
+    }
+
+    /// Both the normalizer's explicit stack and the outside call-port queue
+    /// finish the same flat logical/request binding through this routine.
+    fn finishImplementingTraitScope(self: *RequestTypeUses, flow: *RequestFlow, binding: ImplementingTraitBinding, arguments: []const Id) !Scope {
+        if (self.implementing_traits.get(binding.key)) |known| return known;
+        const implementation = flow.typing.implementations[binding.implementation.index()];
+        std.debug.assert(arguments.len == implementation.args.len);
+        const requests = try flow.gpa.alloc(Id, arguments.len + 1);
+        defer flow.gpa.free(requests);
+        @memcpy(requests[0..arguments.len], arguments);
+        requests[arguments.len] = binding.key.receiver;
+        const semantic = try flow.gpa.alloc(TypeId, arguments.len + 1);
+        defer flow.gpa.free(semantic);
+        for (implementation.args, 0..) |ty, ordinal| semantic[ordinal] = try self.resolveType(flow, binding.key.scope.logical, ty);
+        semantic[arguments.len] = binding.key.receiver_type;
+        const scope: Scope = .{
+            .environment = try self.patterns.nominal(flow.gpa, binding.key.trait, requests),
+            .logical = try self.logical_scopes.intern(flow.gpa, .{ .decl = binding.key.trait, .args = semantic, .self_ty = binding.key.receiver_type }),
+        };
+        try self.implementing_traits.put(flow.gpa, binding.key, scope);
+        return scope;
+    }
+
+    /// Called only by the outside type-input work queue. Nested source reads
+    /// inside readWithin use its pending frames instead of entering it again.
+    fn implementingTraitScope(self: *RequestTypeUses, flow: *RequestFlow, context: InstanceId, owner: types_mod.BoundAdmissionOwner, outer: Scope, receiver: Id, receiver_type: TypeId) !Scope {
+        const binding = self.implementingTraitBinding(flow, context, owner, outer, receiver, receiver_type) orelse return outer;
+        if (self.implementing_traits.get(binding.key)) |known| return known;
+        const implementation = flow.typing.implementations[binding.implementation.index()];
+        const written = flow.program.ast.typeArgs(flow.program.ast.declTraitArgs(implementation.decl));
+        std.debug.assert(written.len == implementation.args.len);
+        const requests = try flow.gpa.alloc(Id, written.len);
+        defer flow.gpa.free(requests);
+        for (written, requests) |argument, *request| request.* = try self.readWithin(flow, argument, implementation.decl, outer, context);
+        return self.finishImplementingTraitScope(flow, binding, requests);
+    }
+
+    fn implementationEnvironment(self: *RequestTypeUses, flow: *RequestFlow, id: types_mod.ImplementationId, receiver: TypeId, arguments: []const TypeId, receiver_pattern: Id, bound_patterns: []const Id) !Id {
+        const view = flow.out.pool.view();
+        const implementation = view.implementations[id.index()];
+        const origins = try self.implementation_origins.get(flow.gpa, &view, view.implementations, id);
+        const arguments_patterns = try flow.gpa.alloc(Id, origins.origins.len + 1);
+        defer flow.gpa.free(arguments_patterns);
+        for (origins.origins, 0..) |maybe_origin, ordinal| {
+            arguments_patterns[ordinal] = .ordinary;
+            const origin = maybe_origin orelse continue;
+            const pattern: Id = switch (origin.root) {
+                .receiver => receiver_pattern,
+                .argument => |index| if (index < bound_patterns.len) bound_patterns[index] else .ordinary,
+            };
+            const ty: TypeId = switch (origin.root) {
+                .receiver => receiver,
+                .argument => |index| arguments[index],
+            };
+            arguments_patterns[ordinal] = try self.projectImplementationPattern(flow, ty, pattern, origins.path(origin));
+        }
+        arguments_patterns[origins.origins.len] = receiver_pattern;
+        const environment = try self.patterns.nominal(flow.gpa, implementation.decl, arguments_patterns);
+        return environment;
+    }
+
+    /// Read the resolver's source receiver identity, never its erased TypeId.
+    /// Type arguments written in an alias remain compile-time ports even when
+    /// the receiver has no stored fields or no runtime receiver parameter.
+    fn staticReceiverPattern(self: *RequestTypeUses, flow: *RequestFlow, call: RequestFlow.Call) !Id {
+        const ast = &flow.program.ast;
+        const source_expression = if (flow.typing.call_index.functionValueOf(flow.typing, call.sourceExpression().?) != null) call.sourceExpression().? else ast.call(call.sourceExpression().?).callee;
+        const callee = typecheck.postfixSelection(ast, source_expression);
+        if (ast.exprTag(callee) != .field or typecheck.isPostfixCallee(ast, flow.resolution, callee)) return .ordinary;
+        const receiver = typecheck.fieldBase(ast, callee);
+        const binding = flow.resolution.targetOf(receiver);
+        if (binding == .none) return .ordinary;
+        return switch (flow.resolution.kindOf(binding)) {
+            .type_alias => alias: {
+                const declaration = flow.resolution.declaredBy(binding);
+                break :alias self.read(flow, ast.declReturnRef(declaration), declaration, .ordinary, call.caller);
+            },
+            .type_parameter => self.patterns.parameter(flow.gpa, .{ .owner = flow.resolution.typeParameterOwner(binding), .ordinal = flow.resolution.paramIndexOf(binding) }),
+            .declared_type => self.patterns.nominal(flow.gpa, flow.resolution.declaredBy(binding), &.{}),
+            else => .ordinary,
+        };
+    }
+
+    /// Read only the selected trait-argument ordinal. Its original admitted
+    /// sources were retained by checking; no bound or head is matched here.
+    fn callTraitArgument(self: *RequestTypeUses, flow: *RequestFlow, call: RequestFlow.Call, record: types_mod.CallImpl, ordinal: u32, receiver: Id, receiver_type: TypeId) !Id {
+        const normal = flow.typing.call_index.callOf(flow.typing, call.sourceExpression().?) orelse return .ordinary;
+        if (normal.trait_bound_admissions.len == 0) return .ordinary;
+        std.debug.assert(ordinal < record.args.len);
+        const outer: Scope = .{ .environment = .ordinary, .logical = try self.bodyScope(flow, call.caller) };
+        const key: CallTraitArgument = .{ .caller = call.caller, .expression = call.sourceExpression().?, .placement = call.placement, .ordinal = ordinal, .scope = outer, .receiver = receiver, .receiver_type = receiver_type };
+        if (self.call_trait_arguments.get(key)) |known| return known;
+        const lanes = try flow.gpa.alloc(Id, normal.trait_bound_admissions.len);
+        defer flow.gpa.free(lanes);
+        for (normal.trait_bound_admissions, lanes) |state, *pattern| {
+            const admission = flow.typing.admission(state);
+            std.debug.assert(admission.trait.index() == record.trait and admission.args.len == record.args.len);
+            const scope = try self.implementingTraitScope(flow, call.caller, admission.owner, outer, receiver, receiver_type);
+            pattern.* = try self.patterns.admitted(flow.gpa, .{ .context = call.caller, .environment = scope.environment, .secondary = scope.secondary, .logical = scope.logical, .receiver = receiver, .receiver_type = receiver_type, .state = state, .ordinal = ordinal });
+        }
+        const pattern = try self.patterns.joined(flow.gpa, lanes);
+        try self.call_trait_arguments.put(flow.gpa, key, pattern);
+        return pattern;
+    }
+
+    fn projectImplementationPattern(self: *RequestTypeUses, flow: *RequestFlow, base_type: TypeId, base_pattern: Id, path: []const types_mod.ImplementationParameters.Step) !Id {
+        const view = flow.out.pool.view();
+        var ty = base_type;
+        var pattern = base_pattern;
+        for (path) |step| {
+            switch (typeOriginProjection(step)) {
+                .project => |component| pattern = try self.patterns.projected(flow.gpa, pattern, ty, component),
+                .transparent => {},
+                .unsupported => return .ordinary,
+            }
+            ty = step.child(&view, ty) orelse .poison;
+        }
+        return pattern;
+    }
+
+    fn seedImplementationArgument(self: *RequestTypeUses, flow: *RequestFlow, call: RequestFlow.Call, parameter: RepresentationFacts.TypeParameterKey, actual: RequestValues.ValueId) !void {
+        const ast = &flow.program.ast;
+        const target_key = flow.out.builder.instances.items[call.logical.index()].key;
+        const target = sourceBody(ast, flow.resolution, flow.typing, target_key) orelse return;
+        const function_value = flow.typing.call_index.functionValueOf(flow.typing, call.sourceExpression().?);
+        const record: ?types_mod.CallImpl = if (call.protocol != null) null else (if (function_value) |value| value.implementation else flow.typing.call_index.callOf(flow.typing, call.sourceExpression().?).?.selection.implementation);
+        if (record == null and call.protocol == null) return;
+        const logical = try self.bodyScope(flow, call.caller);
+        const receiver_type = if (call.protocol) |protocol| protocol.receiver else try self.resolveType(flow, logical, record.?.self_ty);
+        const postfix = if (call.protocol != null) true else selected: {
+            const source_expression = if (function_value != null) call.sourceExpression().? else ast.call(call.sourceExpression().?).callee;
+            const callee = typecheck.postfixSelection(ast, source_expression);
+            break :selected function_value == null and typecheck.isPostfixCallee(ast, flow.resolution, callee);
+        };
+        const receiver = if (postfix) Id.ordinary else try self.staticReceiverPattern(flow, call);
+        const parameters = typecheck.bodyParametersOf(ast, flow.resolution, flow.typing, target.decl);
+        if (parameters.provided) {
+            if (record != null and parameter.owner == parameters.owner and parameter.ordinal < record.?.args.len) {
+                const pattern = try self.callTraitArgument(flow, call, record.?, parameter.ordinal, receiver, receiver_type);
+                try flow.values.seedAt(flow, actual, pattern, call.caller, if (parameter.kind == .construction) .construction else .written);
+            } else if (parameter.owner == target.decl and parameter.ordinal == ast.declTypeParams(target.decl).len) {
+                if (postfix) {
+                    std.debug.assert(call.arguments.len != 0);
+                    try flow.values.transport(flow, flow.values.by_fact.get(call.arguments[0]).?, actual);
+                } else try flow.values.seedAt(flow, actual, receiver, call.caller, if (parameter.kind == .construction) .construction else .written);
+            }
+            return;
+        }
+        const id = flow.typing.implementationIdOf(target.decl) orelse return;
+        if (flow.typing.implementations[id.index()].decl != parameter.owner) return;
+        const view = flow.out.pool.view();
+        // Copy the small view before an associated argument can insert another
+        // cached implementation. Its owned origin/path runs remain stable.
+        const origins = (try self.implementation_origins.get(flow.gpa, &view, view.implementations, id)).*;
+        if (parameter.ordinal == origins.origins.len) {
+            if (postfix) {
+                std.debug.assert(call.arguments.len != 0);
+                try flow.values.transport(flow, flow.values.by_fact.get(call.arguments[0]).?, actual);
+            } else try flow.values.seedAt(flow, actual, receiver, call.caller, if (parameter.kind == .construction) .construction else .written);
+            return;
+        }
+        if (parameter.ordinal >= origins.origins.len) return;
+        const origin = origins.origins[parameter.ordinal] orelse return;
+        const path = origins.path(origin);
+        if (origin.root == .receiver and postfix) {
+            std.debug.assert(call.arguments.len != 0);
+            var value = flow.values.by_fact.get(call.arguments[0]).?;
+            for (path) |step| switch (typeOriginProjection(step)) {
+                .project => |component| value = try flow.values.project(flow, value, component),
+                .transparent => {},
+                .unsupported => return,
+            };
+            try flow.values.transport(flow, value, actual);
+            return;
+        }
+        const base_pattern = switch (origin.root) {
+            .receiver => receiver,
+            .argument => |ordinal| if (record) |selected| try self.callTraitArgument(flow, call, selected, ordinal, receiver, receiver_type) else @panic("compiler defect: parameterless iterator protocol has a trait argument origin"),
+        };
+        const base_type = switch (origin.root) {
+            .receiver => receiver_type,
+            .argument => |ordinal| try self.resolveType(flow, logical, record.?.args[ordinal]),
+        };
+        const pattern = try self.projectImplementationPattern(flow, base_type, base_pattern, path);
+        try flow.values.seedAt(flow, actual, pattern, call.caller, if (parameter.kind == .construction) .construction else .written);
+    }
+
+    /// Intern before following incoming edges. Recursive/diamond admissions
+    /// therefore share one port per context/environment/state/ordinal instead
+    /// of expanding source routes or nested substitution environments.
+    fn admissionValue(self: *RequestTypeUses, flow: *RequestFlow, key: RequestPatterns.Admission, ty: TypeId) !RequestValueId {
+        const entry = try self.admission_values.getOrPut(flow.gpa, key);
+        if (entry.found_existing) {
+            std.debug.assert(RequestValues.ordinaryType(flow, flow.values.typeOf(entry.value_ptr.*)) == RequestValues.ordinaryType(flow, ty));
+            return entry.value_ptr.*;
+        }
+        errdefer _ = self.admission_values.remove(key);
+        const value = try flow.values.add(flow, ty, false);
+        try self.pending_admissions.append(flow.gpa, key);
+        entry.value_ptr.* = value;
+        return value;
+    }
+
+    fn admissionEnvironment(self: *RequestTypeUses, flow: *RequestFlow, key: RequestPatterns.Admission, parent_id: types_mod.BoundAdmissionId) !Scope {
+        const identity: AdmissionEnvironment = .{ .context = key.context, .environment = key.environment, .secondary = key.secondary, .logical = key.logical, .receiver = key.receiver, .receiver_type = key.receiver_type, .state = parent_id };
+        if (self.admission_environments.get(identity)) |known| return known;
+        const parent = flow.typing.admission(parent_id);
+        const arguments = try flow.gpa.alloc(Id, parent.args.len + 1);
+        defer flow.gpa.free(arguments);
+        for (parent.args, 0..) |_, ordinal| {
+            var source = key;
+            source.state = parent_id;
+            source.ordinal = @intCast(ordinal);
+            arguments[ordinal] = try self.patterns.admitted(flow.gpa, source);
+        }
+        arguments[parent.args.len] = key.receiver;
+        const environment = try self.patterns.nominal(flow.gpa, parent.trait, arguments);
+        const semantic = try flow.gpa.alloc(TypeId, parent.args.len + 1);
+        defer flow.gpa.free(semantic);
+        for (parent.args, 0..) |ty, ordinal| semantic[ordinal] = try self.resolveType(flow, key.logical, ty);
+        semantic[parent.args.len] = key.receiver_type;
+        const logical = try self.logical_scopes.intern(flow.gpa, .{ .decl = parent.trait, .args = semantic, .self_ty = key.receiver_type });
+        const scope: Scope = .{ .environment = environment, .logical = logical };
+        try self.admission_environments.put(flow.gpa, identity, scope);
+        return scope;
+    }
+
+    fn closeAdmission(self: *RequestTypeUses, flow: *RequestFlow) !void {
+        const key = self.pending_admissions.items[self.admission_cursor];
+        self.admission_cursor += 1;
+        const target = self.admission_values.get(key).?;
+        const state = flow.typing.admission(key.state);
+        const ast = &flow.program.ast;
+        for (flow.typing.admissionInputs(key.state)) |input| {
+            const recipe = switch (input.source) {
+                .root => |root| root.written,
+                .inherited => |edge| edge.written,
+            };
+            const within = switch (input.source) {
+                .root => |root| root.within,
+                .inherited => |edge| edge.within,
+            };
+            std.debug.assert(recipe.kind == .named);
+            // Trait bounds have no default/inferred parameter language. The
+            // producer retained the exact accepted positional arguments.
+            const references = ast.typeArgs(recipe.named.args);
+            std.debug.assert(references.len == state.args.len and key.ordinal < references.len);
+            var scope: Scope = .{ .environment = key.environment, .secondary = key.secondary, .logical = key.logical };
+            if (input.source == .inherited) scope = try self.admissionEnvironment(flow, key, input.source.inherited.from);
+            const pattern = try self.readWithin(flow, references[key.ordinal], within, scope, key.context);
+            try flow.values.seed(flow, target, pattern, key.context);
+        }
+    }
+
+    /// Written binding/parameter annotations have one syntax lookup. Callers
+    /// supply their current closed lexical scope; no value mode is inferred.
+    fn bindingPattern(self: *RequestTypeUses, flow: *RequestFlow, binding: BindingId, within: DeclId, context: InstanceId) !Id {
+        const written = bindingReference(flow, binding, within) orelse return .ordinary;
+        return self.read(flow, written.reference, written.within, .ordinary, context);
+    }
+
+    fn bindingReference(flow: *RequestFlow, binding: BindingId, within: DeclId) ?types_mod.TypeApplication.Argument {
+        if (binding == .none) return null;
+        const ast = &flow.program.ast;
+        const statement = flow.resolution.stmtOf(binding);
+        if (statement != .none) return .{ .reference = ast.stmtData(statement).annotation, .within = within, .origin = .supplied };
+        if (flow.resolution.kindOf(binding) != .parameter) return null;
+        const owner = flow.resolution.parameterOwner(binding);
+        const parameters = switch (owner) {
+            .declaration => |declaration| ast.declParams(declaration),
+            .closure => |closure| ast.lambda(flow.resolution.closures.exprOf(closure)).params,
+        };
+        const ordinal = flow.resolution.paramIndexOf(binding);
+        if (ordinal >= parameters.len) return null;
+        const lexical = switch (owner) {
+            .declaration => |declaration| declaration,
+            .closure => |closure| flow.typing.closureOf(closure).enclosing,
+        };
+        return .{ .reference = parameters[ordinal].written, .within = lexical, .origin = .supplied };
+    }
+
+    fn bodyScope(self: *RequestTypeUses, flow: *RequestFlow, context: InstanceId) !RequestLogicalScopes.Id {
+        if (self.body_scopes.get(context)) |known| return known;
+        const key = flow.out.builder.instances.items[context.index()].key;
+        const source = sourceBody(&flow.program.ast, flow.resolution, flow.typing, key).?;
+        const parameters = typecheck.bodyParametersOf(&flow.program.ast, flow.resolution, flow.typing, source.decl);
+        const instance = try parameters.instantiation(flow.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
+        defer flow.gpa.free(instance.args);
+        const logical = try self.logical_scopes.intern(flow.gpa, instance);
+        try self.body_scopes.put(flow.gpa, context, logical);
+        return logical;
+    }
+
+    fn resolveType(self: *RequestTypeUses, flow: *RequestFlow, logical: RequestLogicalScopes.Id, ty: TypeId) !TypeId {
+        return self.logical_scopes.get(logical).through(&flow.out.pool, ty);
+    }
+
+    fn parameterWithin(self: *RequestTypeUses, flow: *RequestFlow, environment: Id, secondary: Id, key: RepresentationFacts.TypeParameterKey) !Id {
+        return self.patternParameter(environment, key) orelse
+            self.patternParameter(secondary, key) orelse
+            try self.patterns.parameter(flow.gpa, key);
+    }
+
+    fn patternParameter(self: *RequestTypeUses, environment: Id, key: RepresentationFacts.TypeParameterKey) ?Id {
+        if (environment == .ordinary) return null;
+        const at = @intFromEnum(environment) - 1;
+        if (self.patterns.nodes.items(.declaration)[at] != key.owner) return null;
+        const arguments = self.patterns.nodes.items(.arguments)[at];
+        return if (key.ordinal < arguments.len) arguments[key.ordinal] else null;
+    }
+
+    /// Select canonical retained source rows once per original subject/scope.
+    /// Patterns stay creation-specific and are never cached in this index.
+    fn contextualCallableSources(self: *RequestTypeUses, flow: *RequestFlow, owner: DeclId, subject: TypeId) !ContextualCallableSources {
+        const key: ContextualCallableKey = .{ .owner = owner, .subject = subject };
+        const entry = try self.contextual_callable_sources.getOrPut(flow.gpa, key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.contextual_callable_sources.remove(key);
+        const signature = flow.typing.contextual_constraints.singleCallable(owner, subject) orelse {
+            entry.value_ptr.* = .{};
+            return entry.value_ptr.*;
+        };
+        var owners: std.ArrayList(types_mod.BoundAdmissionOwner) = .empty;
+        defer owners.deinit(flow.gpa);
+        var seen: std.AutoHashMapUnmanaged(types_mod.BoundAdmissionOwner, void) = .empty;
+        defer seen.deinit(flow.gpa);
+        var complete = true;
+        var constraints = flow.typing.contextual_constraints.on(owner, subject);
+        while (constraints.next()) |constraint| {
+            var carries = false;
+            for (constraint.demand.callables) |held| carries = carries or held == signature;
+            if (!carries) continue;
+            const source = constraint.admission_source orelse {
+                complete = false;
+                continue;
+            };
+            if ((try seen.getOrPut(flow.gpa, source)).found_existing) continue;
+            try owners.append(flow.gpa, source);
+        }
+        entry.value_ptr.* = .{ .signature = signature, .owners = try owners.toOwnedSlice(flow.gpa), .complete = complete };
+        return entry.value_ptr.*;
+    }
+
+    /// Consume the callable family already selected by checking. Every
+    /// authored source contributes; erased signature equality is not a request.
+    fn callableBoundPattern(self: *RequestTypeUses, flow: *RequestFlow, owner: types_mod.BoundAdmissionOwner, signature: TypeId, scope: Scope, receiver: Id, receiver_type: TypeId, context: InstanceId) !?Id {
+        const sources = flow.typing.callableBoundSourcesOf(owner);
+        if (sources.len == 0) return null;
+        var patterns: std.ArrayList(Id) = .empty;
+        defer patterns.deinit(flow.gpa);
+        for (sources) |source| {
+            if (source.signature != signature) continue;
+            var selected_scope = scope;
+            if (source.via) |admission| selected_scope = try self.admissionEnvironment(flow, .{
+                .context = context,
+                .environment = scope.environment,
+                .secondary = scope.secondary,
+                .logical = scope.logical,
+                .receiver = receiver,
+                .receiver_type = receiver_type,
+                .state = admission,
+                .ordinal = 0,
+            }, admission);
+            const written = switch (source.written.kind) {
+                .callable => flow.program.ast.callableRef(source.written.callable),
+                // Resolution and TypeApplication have already selected this
+                // alias at its final name token, including qualified names.
+                .named => node.TypeRef{ .kind = .named, .at = source.written.named.name, .name = source.written.named.name, .args = source.written.named.args },
+            };
+            const pattern = try self.readWithin(flow, written, source.within, selected_scope, context);
+            try patterns.append(flow.gpa, pattern);
+        }
+        return self.joinCallablePatterns(flow, patterns.items);
+    }
+
+    fn joinCallablePatterns(self: *RequestTypeUses, flow: *RequestFlow, patterns: []const Id) !?Id {
+        var count: ?usize = null;
+        for (patterns) |pattern| if (pattern != .ordinary) {
+            const ordinal = @intFromEnum(pattern) - 1;
+            if (self.patterns.nodes.items(.kind)[ordinal] != .callable) return null;
+            const length = self.patterns.nodes.items(.arguments)[ordinal].len;
+            if (count) |previous| std.debug.assert(previous == length) else count = length;
+        };
+        if (patterns.len == 0) return null;
+        const length = count orelse return Id.ordinary;
+        const parts = try flow.gpa.alloc(Id, length);
+        defer flow.gpa.free(parts);
+        var alternatives: std.ArrayList(Id) = .empty;
+        defer alternatives.deinit(flow.gpa);
+        for (parts, 0..) |*part, ordinal| {
+            alternatives.clearRetainingCapacity();
+            for (patterns) |pattern| {
+                const value = if (pattern == .ordinary) Id.ordinary else self.patterns.nodes.items(.arguments)[@intFromEnum(pattern) - 1][ordinal];
+                try alternatives.append(flow.gpa, value);
+            }
+            part.* = try self.patterns.joined(flow.gpa, alternatives.items);
+        }
+        return try self.patterns.callable(flow.gpa, parts);
+    }
+
+    fn read(self: *RequestTypeUses, flow: *RequestFlow, written: node.TypeRef, within: DeclId, environment: Id, context: InstanceId) !Id {
+        if (!written.wasWritten()) return .ordinary;
+        return self.readWithin(flow, written, within, .{ .environment = environment, .logical = try self.bodyScope(flow, context) }, context);
+    }
+
+    fn readWithin(self: *RequestTypeUses, flow: *RequestFlow, written: node.TypeRef, within: DeclId, scope: Scope, context: InstanceId) !Id {
+        if (!written.wasWritten()) return .ordinary;
+        const ast = &flow.program.ast;
+        var pending: std.ArrayList(Frame) = .empty;
+        defer pending.deinit(flow.gpa);
+        var results: std.ArrayList(Id) = .empty;
+        defer results.deinit(flow.gpa);
+        try pending.append(flow.gpa, .{ .written = written, .within = within, .environment = scope.environment, .secondary = scope.secondary, .logical = scope.logical });
+        while (pending.pop()) |frame| {
+            const ref = frame.written;
+            const query: Query = .{ .at = ref.at, .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical, .context = context };
+            if (frame.action == .enter) {
+                if (self.normalized.get(query)) |known| {
+                    try results.append(flow.gpa, known);
+                    continue;
+                }
+                switch (ref.kind) {
+                    .borrow, .grouped => {
+                        const children = ast.typeArgs(ref.args);
+                        std.debug.assert(children.len == 1);
+                        var finish = frame;
+                        finish.action = .alias;
+                        try pending.append(flow.gpa, finish);
+                        try pending.append(flow.gpa, .{ .written = children[0], .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
+                        continue;
+                    },
+                    .array, .tuple => {
+                        const children = ast.typeArgs(ref.args);
+                        var finish = frame;
+                        finish.action = if (ref.kind == .array) .array else .product;
+                        finish.start = results.items.len;
+                        try pending.append(flow.gpa, finish);
+                        var cursor = children.len;
+                        while (cursor != 0) {
+                            cursor -= 1;
+                            try pending.append(flow.gpa, .{ .written = children[cursor], .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
+                        }
+                        continue;
+                    },
+                    .named, .selection => {
+                        if (ref.kind == .selection) if (flow.typing.associatedSelectionAt(ref.name)) |selection| {
+                            var finish = frame;
+                            finish.action = .associated;
+                            finish.start = results.items.len;
+                            try pending.append(flow.gpa, finish);
+                            // The exact admitted source bound supplies trait argument
+                            // syntax. The selected logical key is never rematched.
+                            if (selection.admissions.len == 0) if (selection.source_bound) |bound| {
+                                if (bound.trait == selection.trait and bound.written.kind == .named) {
+                                    const arguments = ast.typeArgs(bound.written.named.args);
+                                    var cursor = arguments.len;
+                                    while (cursor != 0) {
+                                        cursor -= 1;
+                                        try pending.append(flow.gpa, .{ .written = arguments[cursor], .within = bound.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
+                                    }
+                                }
+                            };
+                            try pending.append(flow.gpa, .{ .written = ast.selectionBase(ref), .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
+                            continue;
+                        };
+                        const binding = if (ref.name == .none) .none else flow.resolution.writtenAt(ref.name);
+                        if (binding != .none and flow.resolution.kindOf(binding) == .type_parameter) {
+                            const key: RepresentationFacts.TypeParameterKey = .{ .owner = flow.resolution.typeParameterOwner(binding), .ordinal = flow.resolution.paramIndexOf(binding) };
+                            const value = try self.parameterWithin(flow, frame.environment, frame.secondary, key);
+                            try self.normalized.put(flow.gpa, query, value);
+                            try results.append(flow.gpa, value);
+                            continue;
+                        }
+                        if (flow.typing.typeApplicationAt(ref.name)) |recipe| {
+                            var finish = frame;
+                            finish.action = .application;
+                            finish.start = results.items.len;
+                            finish.declaration = recipe.declaration;
+                            finish.alias = ast.declTag(recipe.declaration) == .alias;
+                            try pending.append(flow.gpa, finish);
+                            var cursor = recipe.parameter_count;
+                            while (cursor != 0) {
+                                cursor -= 1;
+                                const argument = recipe.argumentAt(ast, cursor);
+                                try pending.append(flow.gpa, .{ .written = argument.reference, .within = argument.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
+                            }
+                            continue;
+                        }
+                        if (binding != .none and flow.resolution.kindOf(binding) == .type_alias) {
+                            var finish = frame;
+                            finish.action = .alias;
+                            try pending.append(flow.gpa, finish);
+                            const declaration = flow.resolution.declaredBy(binding);
+                            std.debug.assert(ast.declTypeParams(declaration).len == 0);
+                            const logical = try self.logical_scopes.intern(flow.gpa, .{ .decl = declaration });
+                            try pending.append(flow.gpa, .{ .written = ast.declReturnRef(declaration), .within = declaration, .environment = .ordinary, .logical = logical });
+                            continue;
+                        }
+                        // Synthetic lexical parameters such as signature Self
+                        // have no resolver binding. Checking retains their source
+                        // identity separately from context-selected logical types.
+                        if (binding == .none and ref.kind == .named) if (flow.typing.writtenParameterSource(ref.name, frame.within)) |parameter| {
+                            const key: RepresentationFacts.TypeParameterKey = .{ .owner = parameter.owner, .ordinal = parameter.ordinal };
+                            const value = try self.parameterWithin(flow, frame.environment, frame.secondary, key);
+                            try self.normalized.put(flow.gpa, query, value);
+                            try results.append(flow.gpa, value);
+                            continue;
+                        };
+                        const value = if (binding != .none and flow.resolution.kindOf(binding) == .declared_type)
+                            try self.patterns.nominal(flow.gpa, flow.resolution.declaredBy(binding), &.{})
+                        else
+                            Id.ordinary;
+                        try self.normalized.put(flow.gpa, query, value);
+                        try results.append(flow.gpa, value);
+                        continue;
+                    },
+                    .callable => {
+                        const signature = ast.callableType(ref);
+                        var finish = frame;
+                        finish.action = .callable;
+                        finish.start = results.items.len;
+                        try pending.append(flow.gpa, finish);
+                        // The stack evaluates parameters in source order, then
+                        // the result, under exactly this accepted lexical scope.
+                        try pending.append(flow.gpa, .{ .written = signature.result, .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
+                        var cursor = signature.params.end;
+                        while (cursor != signature.params.start) {
+                            cursor -= 1;
+                            try pending.append(flow.gpa, .{ .written = ast.params[cursor].written, .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
+                        }
+                        continue;
+                    },
+                    .length_argument => {
+                        try self.normalized.put(flow.gpa, query, .ordinary);
+                        try results.append(flow.gpa, .ordinary);
+                        continue;
+                    },
+                }
+            }
+            const value = switch (frame.action) {
+                .enter => unreachable,
+                .alias => results.pop().?,
+                .array => try self.patterns.array(flow.gpa, ref.simd, results.items[frame.start]),
+                .product => try self.patterns.nominal(flow.gpa, .none, results.items[frame.start..]),
+                .callable => try self.patterns.callable(flow.gpa, results.items[frame.start..]),
+                .implementing_scope => {
+                    const binding = frame.implementing_binding.?;
+                    const bound_scope = try self.finishImplementingTraitScope(flow, binding, results.items[frame.auxiliary_start..]);
+                    results.shrinkRetainingCapacity(frame.auxiliary_start);
+                    var finish = frame;
+                    finish.action = .associated;
+                    finish.implementing_binding = null;
+                    finish.implementing_scope = .{ .trait = binding.key.trait, .scope = bound_scope };
+                    try pending.append(flow.gpa, finish);
+                    continue;
+                },
+                .associated => {
+                    const selection = flow.typing.associatedSelectionAt(ref.name).?;
+                    const outer: Scope = .{ .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical };
+                    var trait_scope = frame.implementing_scope;
+                    if (trait_scope == null) {
+                        const receiver_type = try self.resolveType(flow, frame.logical, selection.receiver);
+                        var scheduled = false;
+                        for (selection.admissions) |state| {
+                            const owner = flow.typing.admission(state).owner;
+                            const binding = self.implementingTraitBinding(flow, context, owner, outer, results.items[frame.start], receiver_type) orelse continue;
+                            if (self.implementing_traits.get(binding.key)) |cached_scope| {
+                                trait_scope = .{ .trait = binding.key.trait, .scope = cached_scope };
+                                break;
+                            }
+                            var finish = frame;
+                            finish.action = .implementing_scope;
+                            finish.auxiliary_start = results.items.len;
+                            finish.implementing_binding = binding;
+                            try pending.append(flow.gpa, finish);
+                            const implementation = flow.typing.implementations[binding.implementation.index()];
+                            const trait_arguments = ast.typeArgs(ast.declTraitArgs(implementation.decl));
+                            std.debug.assert(trait_arguments.len == implementation.args.len);
+                            var cursor = trait_arguments.len;
+                            while (cursor != 0) {
+                                cursor -= 1;
+                                try pending.append(flow.gpa, .{ .written = trait_arguments[cursor], .within = implementation.decl, .environment = outer.environment, .secondary = outer.secondary, .logical = outer.logical });
+                            }
+                            scheduled = true;
+                            break;
+                        }
+                        if (scheduled) continue;
+                    }
+                    const selected = try self.associated(flow, context, selection, results.items[frame.start..], outer, trait_scope);
+                    results.shrinkRetainingCapacity(frame.start);
+                    if (selected) |body| {
+                        var finish = frame;
+                        finish.action = .alias;
+                        try pending.append(flow.gpa, finish);
+                        try pending.append(flow.gpa, .{ .written = ast.declReturnRef(body.declaration), .within = body.declaration, .environment = body.environment, .secondary = body.secondary, .logical = body.logical });
+                        continue;
+                    }
+                    try self.normalized.put(flow.gpa, query, .ordinary);
+                    try results.append(flow.gpa, .ordinary);
+                    continue;
+                },
+                .application => application: {
+                    const environment_id = try self.patterns.nominal(flow.gpa, frame.declaration, results.items[frame.start..]);
+                    results.shrinkRetainingCapacity(frame.start);
+                    if (!frame.alias) break :application environment_id;
+                    const accepted = flow.typing.typeApplicationArgumentsAt(ref.name).?;
+                    std.debug.assert(accepted.len == ast.declTypeParams(frame.declaration).len);
+                    const arguments = try flow.gpa.alloc(TypeId, accepted.len);
+                    defer flow.gpa.free(arguments);
+                    for (accepted, arguments) |argument, *actual| actual.* = try self.resolveType(flow, frame.logical, argument);
+                    const logical = try self.logical_scopes.intern(flow.gpa, .{ .decl = frame.declaration, .args = arguments });
+                    var finish = frame;
+                    finish.action = .alias;
+                    try pending.append(flow.gpa, finish);
+                    try pending.append(flow.gpa, .{ .written = ast.declReturnRef(frame.declaration), .within = frame.declaration, .environment = environment_id, .logical = logical });
+                    continue;
+                },
+            };
+            if (frame.action == .array or frame.action == .product or frame.action == .callable) results.shrinkRetainingCapacity(frame.start);
+            try self.normalized.put(flow.gpa, query, value);
+            try results.append(flow.gpa, value);
+        }
+        std.debug.assert(results.items.len == 1);
+        return results.items[0];
+    }
+};
+
+const RequestValueId = enum(u32) {
+    _,
+    fn index(self: RequestValueId) usize {
+        return @intFromEnum(self);
+    }
+};
+
+/// Ancestor identity is local to one value path. Equal semantic types on
+/// unrelated roots/siblings do not identify request values or their modes.
+const ProjectionAncestry = struct {
+    const Key = struct { ty: TypeId, incoming: ComponentProjection };
+    const KeyId = enum(u32) { _ };
+    const Map = RepresentationFacts.VersionMap(KeyId, RequestValueId);
+    const Root = Map.Root;
+    gpa: std.mem.Allocator,
+    keys: std.AutoHashMapUnmanaged(Key, KeyId) = .empty,
+    values: Map,
+    probes: usize = 0,
+    queries: usize = 0,
+
+    fn init(gpa: std.mem.Allocator) ProjectionAncestry {
+        return .{ .gpa = gpa, .values = Map.init(gpa) };
+    }
+
+    fn deinit(self: *ProjectionAncestry) void {
+        self.keys.deinit(self.gpa);
+        self.values.deinit();
+    }
+
+    fn find(self: *ProjectionAncestry, root: Root, key: Key) ?RequestValueId {
+        self.queries += 1;
+        self.probes += 1;
+        const id = self.keys.get(key) orelse return null;
+        const before = self.values.visits;
+        defer self.probes += self.values.visits - before;
+        return self.values.get(root, id);
+    }
+
+    fn extend(self: *ProjectionAncestry, root: Root, key: Key, value: RequestValueId) !Root {
+        self.probes += 1;
+        const entry = try self.keys.getOrPut(self.gpa, key);
+        errdefer if (!entry.found_existing) {
+            _ = self.keys.remove(key);
+        };
+        if (!entry.found_existing) entry.value_ptr.* = @enumFromInt(self.keys.count() - 1);
+        const before = self.values.visits;
+        defer self.probes += self.values.visits - before;
+        return self.values.put(root, entry.value_ptr.*, value);
+    }
+};
+
+/// Producer-only request values. Projection demand propagates through indexed
+/// transport edges; semantic types/layouts are read from the existing pool.
+/// Nothing here changes a TypeId or copies runtime storage.
+const RequestValues = struct {
+    const ValueId = RequestValueId;
+    const Key = ComponentProjection;
+    const Seed = struct {
+        const Kind = enum { written, construction };
+        pattern: RequestPatterns.Id,
+        context: InstanceId,
+        kind: @This().Kind = .written,
+    };
+    const Node = struct {
+        ty: TypeId,
+        fact: RepresentationFacts.FactId,
+        ancestry: ProjectionAncestry.Root = .empty,
+        children: std.AutoHashMapUnmanaged(Key, ValueId) = .empty,
+        edges: std.ArrayList(u32) = .empty,
+        seeds: std.ArrayList(Seed) = .empty,
+    };
+    const Edge = struct { source: ValueId, destination: ValueId, modes: bool, projected_modes: bool, blocked: ?Key, filter: enum { all, type_arguments, creator_result } = .all };
+    const Projection = struct { value: ValueId, key: Key };
+    // One cursor per demanded child, sized by actual projection keys. Child
+    // identities and incident edge runs are append-only; new seeds still
+    // schedule seedChild even when there are no new incident edges.
+    const ProjectionProgress = struct { queued: bool = false, edge_cursor: usize = 0 };
+    projection_progress: std.AutoHashMapUnmanaged(Projection, ProjectionProgress) = .empty,
+    by_fact: std.AutoHashMapUnmanaged(RepresentationFacts.FactId, ValueId) = .empty,
+    nodes: std.MultiArrayList(Node) = .empty,
+    edges: std.ArrayList(Edge) = .empty,
+    edge_index: std.AutoHashMapUnmanaged(Edge, void) = .empty,
+    pending: std.ArrayList(Projection) = .empty,
+    cursor: usize = 0,
+    ancestry: ?ProjectionAncestry = null,
+    shape_work: if (@import("builtin").is_test) struct { incident_visits: usize = 0, max_degree: usize = 0 } else void = if (@import("builtin").is_test) .{} else {},
+
+    fn deinit(self: *RequestValues, gpa: std.mem.Allocator) void {
+        if (self.ancestry) |*ancestry| ancestry.deinit();
+        for (self.nodes.items(.children)) |*children| children.deinit(gpa);
+        for (self.nodes.items(.edges)) |*edges| edges.deinit(gpa);
+        for (self.nodes.items(.seeds)) |*seeds| seeds.deinit(gpa);
+        self.by_fact.deinit(gpa);
+        self.nodes.deinit(gpa);
+        self.edges.deinit(gpa);
+        self.edge_index.deinit(gpa);
+        self.pending.deinit(gpa);
+        self.projection_progress.deinit(gpa);
+    }
+
+    /// One projection walk shared by input-port and concrete-key collection.
+    /// Only ancestors are excluded: the same value reached through sibling
+    /// paths still carries independent positional request provenance.
+    const Walk = struct {
+        const Frame = struct { value: ValueId, children: std.AutoHashMapUnmanaged(Key, ValueId).Iterator };
+        const Entry = struct { value: ValueId, path: []const Key };
+        gpa: std.mem.Allocator,
+        values: *const RequestValues,
+        frames: std.ArrayList(Frame) = .empty,
+        active: std.AutoHashMapUnmanaged(ValueId, void) = .empty,
+        path: std.ArrayList(Key) = .empty,
+        ancestry_probes: usize = 0,
+
+        fn init(gpa: std.mem.Allocator, values: *const RequestValues, root: ValueId) !Walk {
+            var self: Walk = .{ .gpa = gpa, .values = values };
+            errdefer self.deinit();
+            try self.active.put(gpa, root, {});
+            try self.frames.append(gpa, .{ .value = root, .children = values.nodes.items(.children)[root.index()].iterator() });
+            return self;
+        }
+
+        fn deinit(self: *Walk) void {
+            self.frames.deinit(self.gpa);
+            self.active.deinit(self.gpa);
+            self.path.deinit(self.gpa);
+        }
+
+        fn next(self: *Walk) !?Entry {
+            while (self.frames.items.len != 0) {
+                const frame = &self.frames.items[self.frames.items.len - 1];
+                if (frame.children.next()) |entry| {
+                    const child = entry.value_ptr.*;
+                    self.ancestry_probes += 1;
+                    if (self.active.contains(child)) continue;
+                    try self.path.append(self.gpa, entry.key_ptr.*);
+                    try self.active.put(self.gpa, child, {});
+                    try self.frames.append(self.gpa, .{ .value = child, .children = self.values.nodes.items(.children)[child.index()].iterator() });
+                    return .{ .value = child, .path = self.path.items };
+                }
+                const leaving = self.frames.pop().?;
+                const removed = self.active.remove(leaving.value);
+                std.debug.assert(removed);
+                if (self.frames.items.len != 0) _ = self.path.pop();
+            }
+            return null;
+        }
+    };
+
+    fn ordinaryType(flow: *RequestFlow, ty: TypeId) TypeId {
+        var current = ty;
+        while (flow.out.pool.get(current) == .borrow) current = flow.out.pool.get(current).borrow.referent;
+        return current;
+    }
+
+    fn elementType(flow: *RequestFlow, ty: TypeId) ?TypeId {
+        const view = flow.out.pool.view();
+        if (view.get(ty) == .array) return view.get(ty).array.element;
+        if (view.ownedParts(ty).stored) |stored| return stored;
+        const declaration = view.declOfType(ty) orelse return null;
+        // Role identity belongs to checked semantic metadata. The open
+        // pool's view carries only the subset needed for layout/ownership.
+        if (declaration != flow.typing.raw_accesses.slice and declaration != flow.typing.raw_accesses.view) return null;
+        return view.argsOf(view.instanceOf(ty).?)[0];
+    }
+
+    fn add(self: *RequestValues, flow: *RequestFlow, ty: TypeId, request: bool) !ValueId {
+        const view = flow.out.pool.view();
+        return self.attach(flow, try flow.graph().add(request and carriesArray(&view, ty)), ty);
+    }
+
+    fn attach(self: *RequestValues, flow: *RequestFlow, fact_id: RepresentationFacts.FactId, ty: TypeId) !ValueId {
+        if (self.by_fact.get(fact_id)) |known| return known;
+        const id: ValueId = @enumFromInt(self.nodes.len);
+        try self.nodes.append(flow.gpa, .{ .ty = ty, .fact = fact_id });
+        try self.by_fact.put(flow.gpa, fact_id, id);
+        return id;
+    }
+
+    fn rootFact(self: *const RequestValues, value: ValueId) RepresentationFacts.FactId {
+        return self.nodes.items(.fact)[value.index()];
+    }
+
+    fn typeOf(self: *const RequestValues, value: ValueId) TypeId {
+        return self.nodes.items(.ty)[value.index()];
+    }
+
+    fn seed(self: *RequestValues, flow: *RequestFlow, value: ValueId, pattern: RequestPatterns.Id, context: InstanceId) std.mem.Allocator.Error!void {
+        return self.seedAt(flow, value, pattern, context, .written);
+    }
+
+    fn seedAt(self: *RequestValues, flow: *RequestFlow, value: ValueId, pattern: RequestPatterns.Id, context: InstanceId, kind: Seed.Kind) std.mem.Allocator.Error!void {
+        if (pattern == .ordinary) return;
+        const supplied: Seed = .{ .pattern = pattern, .context = context, .kind = kind };
+        try flow.views.seed(flow.gpa, self.rootFact(value), supplied);
+        for (self.nodes.items(.seeds)[value.index()].items) |known| if (std.meta.eql(known, supplied)) return;
+        try self.nodes.items(.seeds)[value.index()].append(flow.gpa, supplied);
+        const patterns = &flow.type_uses.patterns;
+        const index = @intFromEnum(pattern) - 1;
+        switch (patterns.nodes.items(.kind)[index]) {
+            .array => if (patterns.nodes.items(.requested)[index]) {
+                try flow.graph().connect(try flow.graph().add(true), self.rootFact(value));
+            },
+            .nominal, .callable => {},
+            .joined => {
+                // Copy the owned run: recursive seeding may grow the pattern
+                // interner, but never changes this immutable argument slice.
+                const inputs = patterns.nodes.items(.arguments)[index];
+                for (inputs) |input| try self.seedAt(flow, value, input, context, kind);
+            },
+            .admission => {
+                const key = patterns.nodes.items(.admission)[index];
+                std.debug.assert(key.context == context);
+                const input = try flow.type_uses.admissionValue(flow, key, self.typeOf(value));
+                try self.transport(flow, input, value);
+            },
+            .projection => {
+                const projection = patterns.nodes.items(.projection)[index];
+                const key = flow.out.builder.instances.items[context.index()].key;
+                const source = sourceBody(&flow.program.ast, flow.resolution, flow.typing, key).?;
+                const parameters = typecheck.bodyParametersOf(&flow.program.ast, flow.resolution, flow.typing, source.decl);
+                const instance = try parameters.instantiation(flow.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
+                defer flow.gpa.free(instance.args);
+                const parent = try self.add(flow, try instance.through(&flow.out.pool, projection.ty), false);
+                try self.seedAt(flow, parent, projection.base, context, kind);
+                const child = try self.project(flow, parent, projection.step);
+                try self.transport(flow, child, value);
+            },
+            .creator_result => {
+                const owner = patterns.nodes.items(.creator_owner)[index];
+                const input = try flow.creatorResultInput(owner, self.typeOf(value));
+                try self.transport(flow, input, value);
+            },
+            .call_input => {
+                var key = patterns.nodes.items(.call_input)[index];
+                const input = try flow.callTypeInput(key, self.typeOf(value));
+                try self.transport(flow, input, value);
+                if (kind == .construction and key.parameter.kind == .written) {
+                    key.parameter.kind = .construction;
+                    const hint = try flow.callTypeInput(key, self.typeOf(value));
+                    try self.transport(flow, hint, value);
+                }
+            },
+            .parameter => {
+                const parameter = patterns.nodes.items(.parameter_key)[index];
+                const input = try flow.typeInput(context, parameter, self.typeOf(value));
+                try self.transport(flow, input, value);
+                if (kind == .construction and parameter.kind == .written) {
+                    const hint = try flow.constructionInput(context, parameter, self.typeOf(value));
+                    try self.transport(flow, hint, value);
+                }
+            },
+        }
+        var children = self.nodes.items(.children)[value.index()].keyIterator();
+        while (children.next()) |key| try self.schedule(flow, .{ .value = value, .key = key.* });
+    }
+
+    fn seedChild(self: *RequestValues, flow: *RequestFlow, value: ValueId, child: ValueId, key: Key) !void {
+        const count = self.nodes.items(.seeds)[value.index()].items.len;
+        for (0..count) |ordinal| {
+            const supplied = self.nodes.items(.seeds)[value.index()].items[ordinal];
+            const pattern = try childPattern(flow, self.typeOf(value), supplied, key) orelse continue;
+            try self.seedAt(flow, child, pattern, supplied.context, supplied.kind);
+        }
+    }
+
+    fn childPattern(flow: *RequestFlow, parent_ty: TypeId, supplied: Seed, key: Key) !?RequestPatterns.Id {
+        if (supplied.pattern == .ordinary) return .ordinary;
+        const index = @intFromEnum(supplied.pattern) - 1;
+        const patterns = &flow.type_uses.patterns;
+        if (key == .creator_result) return patterns.callableResult(supplied.pattern);
+        return switch (patterns.nodes.items(.kind)[index]) {
+            .parameter, .call_input, .creator_result, .projection, .admission, .joined, .callable => return null,
+            .array => if (key == .element) patterns.nodes.items(.element)[index] else .ordinary,
+            .nominal => nominal: {
+                const declaration = patterns.nodes.items(.declaration)[index];
+                if (key == .type_argument) {
+                    const arguments = patterns.nodes.items(.arguments)[index];
+                    break :nominal if (key.type_argument < arguments.len) arguments[key.type_argument] else .ordinary;
+                }
+                if (key == .element) {
+                    if (elementType(flow, ordinaryType(flow, parent_ty)) == null) break :nominal .ordinary;
+                    break :nominal patterns.nodes.items(.arguments)[index][0];
+                }
+                if (declaration == .none) {
+                    if (key != .field) break :nominal .ordinary;
+                    const arguments = patterns.nodes.items(.arguments)[index];
+                    break :nominal if (key.field.index() < arguments.len) arguments[key.field.index()] else .ordinary;
+                }
+                const fields = if (key == .payload) payload: {
+                    const variants = flow.program.ast.declVariants(declaration);
+                    break :payload flow.program.ast.variantFields(variants[@intFromEnum(key.payload.variant)]);
+                } else flow.program.ast.declFields(declaration);
+                const field = if (key == .payload) key.payload.index else key.field.index();
+                if (field >= fields.len) break :nominal .ordinary;
+                const parent_type = ordinaryType(flow, parent_ty);
+                const view = flow.out.pool.view();
+                std.debug.assert(view.declOfType(parent_type) == declaration);
+                const arguments = if (view.instanceOf(parent_type)) |actual| view.argsOf(actual) else empty: {
+                    std.debug.assert(flow.program.ast.declTypeParams(declaration).len == 0);
+                    break :empty &.{};
+                };
+                const logical = try flow.type_uses.logical_scopes.intern(flow.gpa, .{ .decl = declaration, .args = arguments, .self_ty = parent_type });
+                break :nominal try flow.type_uses.readWithin(flow, fields[field].written, declaration, .{ .environment = supplied.pattern, .logical = logical }, supplied.context);
+            },
+        };
+    }
+
+    fn project(self: *RequestValues, flow: *RequestFlow, value: ValueId, key: Key) !ValueId {
+        if (self.nodes.items(.children)[value.index()].get(key)) |known| return known;
+        const parent_type = ordinaryType(flow, self.typeOf(value));
+        if (key == .creator_result and flow.out.pool.get(parent_type) == .closure)
+            try flow.out.pool.prepareClosureBodySignature(parent_type);
+        const view = flow.out.pool.view();
+        const child_type = switch (key) {
+            .field => |ordinal| view.fieldType(parent_type, ordinal.index()),
+            .creator_result => requestCreatorResult(&view, parent_type) orelse @panic("compiler defect: creator input has no canonical callable signature"),
+            .element => elementType(flow, parent_type) orelse @panic("compiler defect: element projection has no checked element"),
+            .type_argument => |ordinal| requestTypeArgument(&view, parent_type, ordinal) orelse @panic("compiler defect: missing canonical request type argument"),
+            .payload => |part| view.variantFieldType(parent_type, @intFromEnum(part.variant), part.index),
+        };
+        // Recursive referent paths are regular states: repeat a nominal type
+        // plus incoming projection through an ancestor backreference. Sibling
+        // fields and distinct value roots never share state by TypeId alone.
+        if (self.ancestry == null) self.ancestry = ProjectionAncestry.init(flow.gpa);
+        const ancestry = &self.ancestry.?;
+        const root = self.nodes.items(.ancestry)[value.index()];
+        const state: ProjectionAncestry.Key = .{ .ty = ordinaryType(flow, child_type), .incoming = key };
+        const repeated = ancestry.find(root, state);
+        const child = if (repeated) |known| known else fresh: {
+            const made = try self.add(flow, child_type, false);
+            self.nodes.items(.ancestry)[made.index()] = try ancestry.extend(root, state, made);
+            break :fresh made;
+        };
+        try self.nodes.items(.children)[value.index()].put(flow.gpa, key, child);
+        try self.seedChild(flow, value, child, key);
+        // Associated selection can intern substituted types while seeding.
+        // Keep the TypeId and reacquire the immutable pool view afterwards.
+        const after_seed = flow.out.pool.view();
+        if (componentReceivesRootRequest(&after_seed, key, child_type))
+            try flow.graph().connect(self.rootFact(value), self.rootFact(child));
+        try self.schedule(flow, .{ .value = value, .key = key });
+        return child;
+    }
+
+    /// Only written formal nominal argument positions constrain lexical
+    /// schema ports. Runtime array-root modes remain per-value inputs.
+    fn indexFormalSchema(_: *RequestValues, flow: *RequestFlow, root: ValueId, pattern: RequestPatterns.Id, owner: InstanceId, input_ordinal: u32) !void {
+        try flow.noteSchemaFormal(owner, .{ .input = input_ordinal, .root = root, .pattern = pattern });
+    }
+
+    fn legacyIndexFormalSchema(self: *RequestValues, flow: *RequestFlow, root: ValueId, pattern: RequestPatterns.Id, owner: InstanceId, input_ordinal: u32) !void {
+        const State = struct { value: ValueId, pattern: RequestPatterns.Id, schema: bool, path: RequestFlow.SchemaPathId };
+        var pending: std.ArrayList(State) = .empty;
+        defer pending.deinit(flow.gpa);
+        var seen: std.AutoHashMapUnmanaged(State, void) = .empty;
+        defer seen.deinit(flow.gpa);
+        try pending.append(flow.gpa, .{ .value = root, .pattern = pattern, .schema = false, .path = .root });
+        while (pending.pop()) |state| {
+            if (@import("builtin").is_test) flow.schema_steps += 1;
+            if (state.pattern == .ordinary) continue;
+            if ((try seen.getOrPut(flow.gpa, state)).found_existing) continue;
+            const index = @intFromEnum(state.pattern) - 1;
+            const patterns = &flow.type_uses.patterns;
+            switch (patterns.nodes.items(.kind)[index]) {
+                .parameter => {
+                    const ty = ordinaryType(flow, self.typeOf(state.value));
+                    const array = flow.out.pool.get(ty) == .array;
+                    const nominal = flow.out.pool.get(ty) == .struct_ or flow.out.pool.get(ty) == .enum_;
+                    const closure = flow.out.pool.get(ty) == .closure;
+                    if ((!state.schema or !array) and !nominal and !closure) continue;
+                    try flow.noteSchemaSource(owner, patterns.nodes.items(.parameter_key)[index], .{
+                        .input = input_ordinal,
+                        .path = state.path,
+                        .arguments_only = !(state.schema and array),
+                    });
+                },
+                .nominal, .joined => {
+                    const nominal = patterns.nodes.items(.kind)[index] == .nominal;
+                    if (nominal) switch (flow.out.pool.get(ordinaryType(flow, self.typeOf(state.value)))) {
+                        .struct_, .enum_ => {},
+                        else => continue,
+                    };
+                    const args = try flow.gpa.dupe(RequestPatterns.Id, patterns.nodes.items(.arguments)[index]);
+                    defer flow.gpa.free(args);
+                    for (args, 0..) |argument, ordinal| {
+                        if (argument == .ordinary) continue;
+                        const value = if (nominal) try self.project(flow, state.value, .{ .type_argument = @intCast(ordinal) }) else state.value;
+                        const path = if (nominal) try flow.schemaStep(state.path, .{ .type_argument = @intCast(ordinal) }) else state.path;
+                        try pending.append(flow.gpa, .{ .value = value, .pattern = argument, .schema = state.schema or nominal, .path = path });
+                    }
+                },
+                // Other source selections keep their canonical existing
+                // implementation/admission routes; no type matcher runs here.
+                else => {},
+            }
+        }
+    }
+
+    fn transport(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId) !void {
+        return self.link(flow, source, destination, true);
+    }
+
+    fn link(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool) !void {
+        return self.linkBlocked(flow, source, destination, modes, null);
+    }
+
+    fn linkBlocked(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool, blocked: ?Key) !void {
+        return self.linkEdge(flow, source, destination, modes, modes, blocked, .all);
+    }
+
+    fn linkKind(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool, blocked: ?Key, filter: @FieldType(Edge, "filter")) !void {
+        // Local schema metadata excludes the root but transports requests
+        // inside its selected type arguments. This is distinct from a call
+        // boundary's shape equation, whose modes require substitution.
+        return self.linkEdge(flow, source, destination, modes, modes or filter != .all, blocked, filter);
+    }
+
+    fn linkShape(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, filter: @FieldType(Edge, "filter")) !void {
+        return self.linkEdge(flow, source, destination, false, false, null, filter);
+    }
+
+    fn linkEdge(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool, projected_modes: bool, blocked: ?Key, filter: @FieldType(Edge, "filter")) !void {
+        if (source == destination) return;
+        // Never compare or coerce record representations structurally.
+        if (ordinaryType(flow, self.typeOf(source)) != ordinaryType(flow, self.typeOf(destination))) return;
+        const callable = flow.out.pool.get(ordinaryType(flow, self.typeOf(source))) == .callable;
+        switch (flow.out.pool.get(ordinaryType(flow, self.typeOf(source)))) {
+            .array, .struct_, .closure, .enum_, .callable => {},
+            else => return,
+        }
+        if (callable and filter == .type_arguments) return;
+        const edge: Edge = .{ .source = source, .destination = destination, .modes = modes and !callable, .projected_modes = projected_modes, .blocked = blocked, .filter = if (callable) .creator_result else filter };
+        const seen = try self.edge_index.getOrPut(flow.gpa, edge);
+        if (seen.found_existing) return;
+        const index: u32 = @intCast(self.edges.items.len);
+        try self.edges.append(flow.gpa, edge);
+        try self.nodes.items(.edges)[source.index()].append(flow.gpa, index);
+        try self.nodes.items(.edges)[destination.index()].append(flow.gpa, index);
+        if (edge.modes) try flow.graph().connect(self.rootFact(source), self.rootFact(destination));
+        var from = self.nodes.items(.children)[source.index()].keyIterator();
+        while (from.next()) |key| try self.schedule(flow, .{ .value = source, .key = key.* });
+        var to = self.nodes.items(.children)[destination.index()].keyIterator();
+        while (to.next()) |key| try self.schedule(flow, .{ .value = destination, .key = key.* });
+    }
+
+    fn schedule(self: *RequestValues, flow: *RequestFlow, projection: Projection) !void {
+        const progress = try self.projection_progress.getOrPut(flow.gpa, projection);
+        if (!progress.found_existing) progress.value_ptr.* = .{};
+        if (progress.value_ptr.queued) return;
+        try self.pending.append(flow.gpa, projection);
+        progress.value_ptr.queued = true;
+    }
+
+    fn drain(self: *RequestValues, flow: *RequestFlow) !void {
+        while (self.cursor < self.pending.items.len) : (self.cursor += 1) {
+            const projection = self.pending.items[self.cursor];
+            self.projection_progress.getPtr(projection).?.queued = false;
+            const child = self.nodes.items(.children)[projection.value.index()].get(projection.key).?;
+            try self.seedChild(flow, projection.value, child, projection.key);
+            const count = self.nodes.items(.edges)[projection.value.index()].items.len;
+            if (@import("builtin").is_test) self.shape_work.max_degree = @max(self.shape_work.max_degree, count);
+            // No progress pointer survives seeding or projection: either may
+            // intern another key and relocate this map. Newly appended edges
+            // queue the projection again, beyond this captured prefix.
+            var incident = self.projection_progress.get(projection).?.edge_cursor;
+            self.projection_progress.getPtr(projection).?.edge_cursor = count;
+            while (incident < count) : (incident += 1) {
+                // Recursive regular paths can add an incident transport while
+                // processing this node. Reacquire the indexed item after each
+                // insertion rather than borrowing a reallocatable list.
+                if (@import("builtin").is_test) self.shape_work.incident_visits += 1;
+                const index = self.nodes.items(.edges)[projection.value.index()].items[incident];
+                const edge = self.edges.items[index];
+                if (edge.blocked) |blocked| if (std.meta.eql(blocked, projection.key)) continue;
+                switch (edge.filter) {
+                    .all => {},
+                    .type_arguments => if (projection.key != .type_argument) continue,
+                    .creator_result => if (projection.key != .creator_result) continue,
+                }
+                if (edge.source == projection.value) {
+                    const other = try self.project(flow, edge.destination, projection.key);
+                    try self.link(flow, child, other, edge.projected_modes);
+                } else {
+                    const other = try self.project(flow, edge.source, projection.key);
+                    try self.link(flow, other, child, edge.projected_modes);
+                }
+            }
+        }
+    }
+};
+
+fn componentWalkAllocationFailure(gpa: std.mem.Allocator) !void {
+    var values: RequestValues = .{};
+    defer values.deinit(testing.allocator);
+    for (0..3) |ordinal| try values.nodes.append(testing.allocator, .{ .ty = .unit, .fact = @enumFromInt(@as(u32, @intCast(ordinal))) });
+    try values.nodes.items(.children)[0].put(testing.allocator, .{ .field = @enumFromInt(0) }, @enumFromInt(1));
+    try values.nodes.items(.children)[1].put(testing.allocator, .{ .field = @enumFromInt(1) }, @enumFromInt(2));
+    try values.nodes.items(.children)[2].put(testing.allocator, .{ .field = @enumFromInt(2) }, @enumFromInt(0));
+    var walk = try RequestValues.Walk.init(gpa, &values, @enumFromInt(0));
+    defer walk.deinit();
+    var count: usize = 0;
+    while (try walk.next()) |_| count += 1;
+    try testing.expectEqual(@as(usize, 2), count);
+}
+
+fn typeUsePatternAllocationFailure(gpa: std.mem.Allocator) !void {
+    var patterns: RequestPatterns = .{};
+    defer patterns.deinit(gpa);
+    const requested = try patterns.array(gpa, true, .ordinary);
+    var arguments = [_]RequestPatterns.Id{ requested, .ordinary };
+    const forward = try patterns.nominal(gpa, @enumFromInt(11), &arguments);
+    arguments[0] = .ordinary;
+    try std.testing.expectEqual(forward, try patterns.nominal(gpa, @enumFromInt(11), &.{ requested, .ordinary }));
+    const reverse = try patterns.nominal(gpa, @enumFromInt(11), &.{ .ordinary, requested });
+    try std.testing.expect(forward != reverse);
+}
+
+fn typeRequestPathAllocationFailure(gpa: std.mem.Allocator) !void {
+    var path = [_]ComponentProjection{ .{ .field = @enumFromInt(0) }, .element };
+    const source = [_]TypeRequest{.{ .parameter = .{ .owner = .at(2), .ordinal = 0 }, .path = &path }};
+    const copied = try copyTypeRequests(gpa, &source);
+    defer freeTypeRequests(gpa, copied);
+    path[0] = .element;
+    try std.testing.expect(copied[0].path[0] == .field);
+    try std.testing.expectEqual(@as(usize, 2), copied[0].path.len);
+}
+
+fn implementationOriginCacheOwnership(gpa: std.mem.Allocator) !void {
+    var pool = try Typing.Builder.init(gpa);
+    defer pool.deinit();
+    const first = try pool.intern(.{ .parameter = .{ .name = "T", .owner = 3, .index = 0 } });
+    const second = try pool.intern(.{ .parameter = .{ .name = "U", .owner = 4, .index = 0 } });
+    const rows = [_]types_mod.Implementation{
+        .{ .trait = types_mod.Implementation.no_trait, .head = .array, .ty = try pool.arrayOf(first, 3), .decl = .at(3), .parameters = 1 },
+        .{ .trait = types_mod.Implementation.no_trait, .head = .array, .ty = try pool.arrayOf(second, 9), .decl = .at(4), .parameters = 1 },
+    };
+    var cache: ImplementationOriginCache = .{};
+    defer cache.deinit(gpa);
+    for (0..256) |_| {
+        const origins = try cache.get(gpa, &pool, &rows, @enumFromInt(0));
+        const origin = origins.origins[0].?;
+        try std.testing.expect(origin.root == .receiver);
+        try std.testing.expectEqual(@as(usize, 1), origins.path(origin).len);
+        try std.testing.expect(origins.path(origin)[0] == .array);
+    }
+    _ = try cache.get(gpa, &pool, &rows, @enumFromInt(1));
+    _ = try cache.get(gpa, &pool, &rows, @enumFromInt(0));
+    try std.testing.expectEqual(@as(usize, 2), cache.builds);
+}
+
+fn associatedAdmissionOwnership(backing: std.mem.Allocator) !void {
+    var counted = std.testing.FailingAllocator.init(backing, .{});
+    const gpa = counted.allocator();
+    var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.init(gpa) };
+    defer out.deinit();
+    const array = try out.pool.arrayOf(.f32, 4);
+    var typing = out.pool.view();
+    const states = [_]types_mod.BoundAdmission{.{ .owner = .{ .declaration = .at(1) }, .representative = .none, .trait = .at(2), .args = &.{ array, array }, .through_growing = false }};
+    typing.bound_admissions = &states;
+    // These helpers consume only the pool, retained admission rows and graph.
+    // They neither parse source nor inspect any body/ownership representation.
+    const unused_program: ExpandedProgram = undefined;
+    const unused_resolution: Resolution = undefined;
+    const unused_disposals: DisposalPlan = undefined;
+    var sink = Sink.init(gpa);
+    var flow: RequestFlow = .{ .gpa = gpa, .program = &unused_program, .resolution = &unused_resolution, .typing = &typing, .disposals = &unused_disposals, .sink = &sink, .out = &out };
+    defer flow.deinit();
+    const logical = try flow.type_uses.logical_scopes.intern(gpa, .{ .decl = .at(2), .args = &.{ array, array } });
+    const first: RequestPatterns.Admission = .{ .context = @enumFromInt(0), .environment = .ordinary, .logical = logical, .receiver = .ordinary, .receiver_type = array, .state = @enumFromInt(0), .ordinal = 0 };
+    var second = first;
+    second.ordinal = 1;
+    var other_context = first;
+    other_context.context = @enumFromInt(1);
+    const a = try flow.type_uses.admissionValue(&flow, first, array);
+    const b = try flow.type_uses.admissionValue(&flow, second, array);
+    const c = try flow.type_uses.admissionValue(&flow, other_context, array);
+    try std.testing.expect(a != b and a != c);
+    const environment = try flow.type_uses.admissionEnvironment(&flow, first, first.state);
+    const patterns = &flow.type_uses.patterns;
+    const pa = try patterns.admitted(gpa, first);
+    const pb = try patterns.admitted(gpa, second);
+    const joined = try patterns.joined(gpa, &.{ pa, pb });
+    try std.testing.expect(joined != pa and joined != pb);
+    const before = counted.alloc_index;
+    const before_resize = counted.resize_index;
+    for (0..256) |_| {
+        try std.testing.expectEqual(a, try flow.type_uses.admissionValue(&flow, first, array));
+        try std.testing.expectEqual(environment, try flow.type_uses.admissionEnvironment(&flow, second, first.state));
+        try std.testing.expectEqual(joined, try patterns.joined(gpa, &.{ pa, pb }));
+    }
+    try std.testing.expectEqual(before, counted.alloc_index);
+    try std.testing.expectEqual(before_resize, counted.resize_index);
+    try std.testing.expectEqual(@as(usize, 3), flow.type_uses.pending_admissions.items.len);
+    try std.testing.expectEqual(@as(usize, 1), flow.type_uses.admission_environments.count());
+}
+
+fn associatedLogicalScopeOwnership(backing: std.mem.Allocator) !void {
+    var counted = std.testing.FailingAllocator.init(backing, .{});
+    const gpa = counted.allocator();
+    var scopes: RequestLogicalScopes = .{};
+    defer scopes.deinit(gpa);
+    var own = [_]TypeId{ .u8, .f32, .bool_ };
+    var enclosing = [_]TypeId{ .u16, .f64 };
+    const source: types_mod.Instantiation = .{ .decl = .at(1), .args = &own, .self_ty = .bool_, .impl = .at(2), .impl_args = &enclosing };
+    const first = try scopes.intern(gpa, source);
+    own[0] = .u32;
+    enclosing[0] = .u64;
+    try std.testing.expectEqual(TypeId.u8, scopes.get(first).args[0]);
+    try std.testing.expectEqual(TypeId.u16, scopes.get(first).impl_args[0]);
+    const key: types_mod.Instantiation = .{ .decl = .at(1), .args = &.{ .u8, .f32, .bool_ }, .self_ty = .bool_, .impl = .at(2), .impl_args = &.{ .u16, .f64 } };
+    var swapped = key;
+    swapped.args = &.{ .f32, .u8, .bool_ };
+    try std.testing.expect(first != try scopes.intern(gpa, swapped));
+    swapped = key;
+    swapped.impl_args = &.{ .f64, .u16 };
+    try std.testing.expect(first != try scopes.intern(gpa, swapped));
+    swapped = key;
+    swapped.self_ty = .u8;
+    try std.testing.expect(first != try scopes.intern(gpa, swapped));
+    swapped = key;
+    swapped.impl = .at(3);
+    try std.testing.expect(first != try scopes.intern(gpa, swapped));
+    const before = counted.alloc_index;
+    const before_resize = counted.resize_index;
+    for (0..256) |_| try std.testing.expectEqual(first, try scopes.intern(gpa, key));
+    try std.testing.expectEqual(before, counted.alloc_index);
+    try std.testing.expectEqual(before_resize, counted.resize_index);
+    var pool = try Typing.Builder.init(gpa);
+    defer pool.deinit();
+    const parameter = try pool.intern(.{ .parameter = .{ .name = "Outer", .owner = 2, .index = 0 } });
+    const array = try pool.arrayOf(parameter, 3);
+    const resolved = try scopes.get(first).through(&pool, array);
+    try std.testing.expectEqual(TypeId.u16, pool.get(resolved).array.element);
+    const self_parameter = try pool.intern(.{ .parameter = .{ .name = "Self", .owner = 1, .index = 2 } });
+    try std.testing.expectEqual(TypeId.bool_, try scopes.get(first).through(&pool, self_parameter));
+}
+
+/// Source-owned request equations produced by the existing checked execution
+/// consumer. Their identities never reuse legacy projected-child facts.
+/// Borrowed targets and view-local requests remain independent.
+const RequestViewGraph = struct {
+    const Id = enum(u32) {
+        _,
+        fn index(self: @This()) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const Origin = struct { site: @import("../ownership/cfg.zig").ValueFlow.ValueSite, set: @import("../ownership/cfg.zig").AliasRoutes.SetId };
+    const ViewKind = enum { unknown, unsupported, ordinary, input, forward, product, selected, borrowed };
+    // Request dependency is not value equality: negate(x), for example, may
+    // inherit x's request while producing a different value. This recipe is
+    // recorded by the existing expression consumer, never inferred from modes.
+    const PhysicalRecipe = enum { transfer, observation, computation };
+    const Node = struct {
+        owner: InstanceId,
+        ty: TypeId,
+        kind: ViewKind = .unknown,
+        numeric_operation: bool = false,
+        physical: PhysicalRecipe = .transfer,
+        physical_header: ?Id = null,
+        physical_variant: ?types_mod.VariantOrdinal = null,
+        parameter: u32 = 0,
+        origin: ?Origin = null,
+        parent: ?Id = null,
+        projection: ComponentProjection = .element,
+        sources: std.ArrayList(Id) = .empty,
+        fields: std.AutoHashMapUnmanaged(ComponentProjection, Id) = .empty,
+        seeds: std.ArrayList(RequestValues.Seed) = .empty,
+    };
+    const ProjectionKey = struct { parent: Id, step: ComponentProjection };
+    sealed: bool = false,
+    physical_sealed: bool = false,
+    physical_source_count: usize = 0,
+    by_fact: std.AutoHashMapUnmanaged(RepresentationFacts.FactId, Id) = .empty,
+    nodes: std.MultiArrayList(Node) = .empty,
+    projections: std.AutoHashMapUnmanaged(ProjectionKey, Id) = .empty,
+
+    fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
+        for (self.nodes.items(.sources)) |*sources| sources.deinit(gpa);
+        for (self.nodes.items(.fields)) |*fields| fields.deinit(gpa);
+        for (self.nodes.items(.seeds)) |*seeds| seeds.deinit(gpa);
+        self.nodes.deinit(gpa);
+        self.by_fact.deinit(gpa);
+        self.projections.deinit(gpa);
+    }
+
+    /// Authored execution recipes finish with RequestBody. Later closure
+    /// allocates only synthetic RequestValues roots, never authored views.
+    fn freeze(self: *@This()) void {
+        std.debug.assert(!self.sealed);
+        if (!self.physical_sealed) self.freezePhysical();
+        self.sealed = true;
+    }
+
+    /// Physical source recipes close before the memory certificate is read.
+    /// Certified memory dependencies may then extend qualification only: old
+    /// computation atoms retain their identity and their projection answers.
+    fn freezePhysical(self: *@This()) void {
+        std.debug.assert(!self.sealed and !self.physical_sealed);
+        self.physical_sealed = true;
+        self.physical_source_count = self.nodes.len;
+    }
+
+    fn assertSourceMutable(self: *const @This(), id: Id) void {
+        std.debug.assert(!self.sealed);
+        std.debug.assert(!self.physical_sealed or id.index() >= self.physical_source_count);
+    }
+
+    fn projected(self: *@This(), gpa: std.mem.Allocator, parent: Id, step: ComponentProjection, ty: TypeId) !Id {
+        const key: ProjectionKey = .{ .parent = parent, .step = step };
+        if (self.projections.get(key)) |known| {
+            std.debug.assert(self.nodes.items(.ty)[known.index()] == ty);
+            return known;
+        }
+        std.debug.assert(!self.sealed);
+        const id: Id = @enumFromInt(std.math.cast(u32, self.nodes.len) orelse return error.OutOfMemory);
+        try self.nodes.append(gpa, .{ .owner = self.nodes.items(.owner)[parent.index()], .ty = ty, .kind = .selected, .parent = parent, .projection = step });
+        errdefer _ = self.nodes.pop();
+        try self.projections.put(gpa, key, id);
+        return id;
+    }
+
+    fn alternatives(self: *@This(), gpa: std.mem.Allocator, owner: InstanceId, ty: TypeId, choices: []const Id) !Id {
+        std.debug.assert(choices.len != 0);
+        if (choices.len == 1) return choices[0];
+        var sources: std.ArrayList(Id) = .empty;
+        errdefer sources.deinit(gpa);
+        try sources.appendSlice(gpa, choices);
+        std.debug.assert(!self.sealed);
+        const id: Id = @enumFromInt(std.math.cast(u32, self.nodes.len) orelse return error.OutOfMemory);
+        try self.nodes.append(gpa, .{ .owner = owner, .ty = ty, .kind = .forward, .sources = sources });
+        return id;
+    }
+
+    // Authored values and explicit certified summary ports are registered here.
+    // Legacy RequestValues.project synthetic children must never become view
+    // identities: that graph already contains the unresolved ancestor alias.
+    fn register(self: *@This(), gpa: std.mem.Allocator, fact: RepresentationFacts.FactId, owner: InstanceId, ty: TypeId) !Id {
+        if (self.by_fact.get(fact)) |known| return known;
+        std.debug.assert(!self.sealed);
+        const id: Id = @enumFromInt(std.math.cast(u32, self.nodes.len) orelse return error.OutOfMemory);
+        try self.nodes.append(gpa, .{ .owner = owner, .ty = ty });
+        errdefer _ = self.nodes.pop();
+        try self.by_fact.put(gpa, fact, id);
+        return id;
+    }
+
+    fn unsupported(self: *@This(), fact: RepresentationFacts.FactId) void {
+        const id = self.by_fact.get(fact) orelse return;
+        std.debug.assert(self.nodes.items(.kind)[id.index()] == .unknown);
+        self.assertSourceMutable(id);
+        self.nodes.items(.kind)[id.index()] = .unsupported;
+    }
+
+    fn operation(self: *@This(), fact: RepresentationFacts.FactId) void {
+        const id = self.by_fact.get(fact) orelse return;
+        self.assertSourceMutable(id);
+        self.nodes.items(.numeric_operation)[id.index()] = true;
+    }
+
+    fn physicalRecipe(self: *@This(), fact: RepresentationFacts.FactId, recipe: PhysicalRecipe) void {
+        const id = self.by_fact.get(fact) orelse return;
+        self.assertSourceMutable(id);
+        self.nodes.items(.physical)[id.index()] = recipe;
+    }
+
+    // Certified slot operations write element bytes, not the Storage header.
+    // This is deliberately separate from the fresh post-inout request value.
+    fn physicalHeader(self: *@This(), destination: RepresentationFacts.FactId, source: RepresentationFacts.FactId) void {
+        const to = self.by_fact.get(destination) orelse return;
+        const from = self.by_fact.get(source) orelse return;
+        self.assertSourceMutable(to);
+        std.debug.assert(self.nodes.items(.owner)[to.index()] == self.nodes.items(.owner)[from.index()]);
+        std.debug.assert(self.nodes.items(.physical_header)[to.index()] == null);
+        self.nodes.items(.physical_header)[to.index()] = from;
+    }
+
+    fn physicalVariant(self: *@This(), fact: RepresentationFacts.FactId, variant: types_mod.VariantOrdinal) void {
+        const id = self.by_fact.get(fact) orelse return;
+        self.assertSourceMutable(id);
+        self.nodes.items(.physical_variant)[id.index()] = variant;
+    }
+
+    fn ordinary(self: *@This(), fact: RepresentationFacts.FactId) void {
+        const id = self.by_fact.get(fact) orelse return;
+        std.debug.assert(self.nodes.items(.kind)[id.index()] == .unknown);
+        self.assertSourceMutable(id);
+        self.nodes.items(.kind)[id.index()] = .ordinary;
+    }
+
+    fn input(self: *@This(), fact: RepresentationFacts.FactId, parameter: u32) void {
+        const id = self.by_fact.get(fact).?;
+        std.debug.assert(self.nodes.items(.kind)[id.index()] == .unknown);
+        self.assertSourceMutable(id);
+        self.nodes.items(.kind)[id.index()] = .input;
+        self.nodes.items(.parameter)[id.index()] = parameter;
+    }
+
+    fn forward(self: *@This(), gpa: std.mem.Allocator, source: RepresentationFacts.FactId, destination: RepresentationFacts.FactId) !void {
+        const from = self.by_fact.get(source) orelse return;
+        const to = self.by_fact.get(destination) orelse return;
+        // Calls bind an environment separately. They cannot accidentally
+        // acquire a caller by transporting an unbound callee template node.
+        if (self.nodes.items(.owner)[from.index()] != self.nodes.items(.owner)[to.index()]) return;
+        if (from == to) return;
+        std.debug.assert(!self.sealed);
+        if (self.physical_sealed and to.index() < self.physical_source_count)
+            std.debug.assert(self.nodes.items(.physical)[to.index()] == .computation);
+        const kind = self.nodes.items(.kind)[to.index()];
+        if (kind == .unknown) self.nodes.items(.kind)[to.index()] = .forward;
+        // A source-specific product/selector/borrow equation owns its transfer
+        // semantics; no legacy synthetic-child edge is added to that equation.
+        if (self.nodes.items(.kind)[to.index()] != .forward) return;
+        try self.nodes.items(.sources)[to.index()].append(gpa, from);
+    }
+
+    fn select(self: *@This(), destination: RepresentationFacts.FactId, parent: RepresentationFacts.FactId, step: ComponentProjection) void {
+        const to = self.by_fact.get(destination) orelse return;
+        const from = self.by_fact.get(parent) orelse return;
+        std.debug.assert(self.nodes.items(.kind)[to.index()] == .unknown);
+        self.assertSourceMutable(to);
+        self.nodes.items(.kind)[to.index()] = .selected;
+        self.nodes.items(.parent)[to.index()] = from;
+        self.nodes.items(.projection)[to.index()] = step;
+    }
+
+    fn borrowTarget(self: *@This(), gpa: std.mem.Allocator, destination: RepresentationFacts.FactId, source_view: RepresentationFacts.FactId, checked_target: ?Id, origin: ?Origin) !void {
+        const to = self.by_fact.get(destination) orelse return;
+        const view = self.by_fact.get(source_view) orelse return;
+        std.debug.assert(self.nodes.items(.kind)[to.index()] == .unknown);
+        self.assertSourceMutable(to);
+        self.nodes.items(.kind)[to.index()] = .borrowed;
+        self.nodes.items(.origin)[to.index()] = origin;
+        self.nodes.items(.parent)[to.index()] = checked_target;
+        try self.nodes.items(.sources)[to.index()].append(gpa, view);
+        // The target remains distinct from this view's own seeds/sources.
+        // In particular, copy(view) must preserve view-local requests without
+        // writing them back onto checked_target's storage definition.
+    }
+
+    fn product(self: *@This(), fact: RepresentationFacts.FactId) void {
+        const id = self.by_fact.get(fact).?;
+        std.debug.assert(self.nodes.items(.kind)[id.index()] == .unknown);
+        self.assertSourceMutable(id);
+        self.nodes.items(.kind)[id.index()] = .product;
+        self.nodes.items(.physical)[id.index()] = .transfer;
+    }
+
+    fn field(self: *@This(), gpa: std.mem.Allocator, product_fact: RepresentationFacts.FactId, step: ComponentProjection, source: RepresentationFacts.FactId) !void {
+        const parent = self.by_fact.get(product_fact) orelse return;
+        const child = self.by_fact.get(source) orelse return;
+        std.debug.assert(self.nodes.items(.kind)[parent.index()] == .product);
+        // The caller supplies the existing checked ordinal/projection. No field
+        // lookup, nominal matching, or type inference is performed here.
+        self.assertSourceMutable(parent);
+        try self.nodes.items(.fields)[parent.index()].put(gpa, step, child);
+    }
+
+    fn seed(self: *@This(), gpa: std.mem.Allocator, fact: RepresentationFacts.FactId, supplied: RequestValues.Seed) !void {
+        const id = self.by_fact.get(fact) orelse return;
+        if (supplied.pattern == .ordinary) return;
+        for (self.nodes.items(.seeds)[id.index()].items) |known|
+            if (std.meta.eql(known, supplied)) return;
+        std.debug.assert(!self.sealed);
+        try self.nodes.items(.seeds)[id.index()].append(gpa, supplied);
+    }
+};
+
+/// Equality of closed source value transfers, for the kept-body protocol
+/// witness only. An atom is a source value, never a storage identity or a mode.
+/// The graph must be sealed before a question is asked. Every alternative must
+/// resolve to the same atom; unsupported selectors and cycles remain unknown.
+const RequestPhysicalValues = struct {
+    const ViewId = RequestViewGraph.Id;
+    const Query = struct { view: ViewId, field: ?types_mod.FieldOrdinal = null };
+    const Answer = union(enum) { pending, unknown, atom: Query };
+    const Plan = union(enum) { atom, unknown, one: Query, sources };
+    const Frame = struct {
+        query: Query,
+        plan: Plan,
+        cursor: usize = 0,
+        candidate: ?Query = null,
+        failed: bool = false,
+    };
+    gpa: std.mem.Allocator,
+    graph: *const RequestViewGraph,
+    memo: std.AutoHashMapUnmanaged(Query, Answer) = .empty,
+    work: if (@import("builtin").is_test) struct { questions: usize = 0, edges: usize = 0 } else void = if (@import("builtin").is_test) .{} else {},
+
+    fn deinit(self: *@This()) void {
+        self.memo.deinit(self.gpa);
+    }
+
+    fn plan(self: *const @This(), query: Query) Plan {
+        const view = self.graph.nodes.get(query.view.index());
+        if (query.field != null) if (view.physical_header) |header|
+            return .{ .one = .{ .view = header, .field = query.field } };
+        if (view.physical == .computation) return .atom;
+        if (view.physical == .observation and query.field == null) return .atom;
+        switch (view.kind) {
+            .ordinary => return if (query.field == null) .atom else .unknown,
+            .input => return .atom,
+            .unknown, .unsupported => return .unknown,
+            .forward => return if (view.sources.items.len == 0) .unknown else .sources,
+            .product => {
+                const field = query.field orelse return .atom;
+                const child = view.fields.get(.{ .field = field }) orelse return .unknown;
+                return .{ .one = .{ .view = child } };
+            },
+            .selected => {
+                if (query.field != null or view.projection != .field) return .unknown;
+                return .{ .one = .{ .view = view.parent.?, .field = view.projection.field } };
+            },
+            .borrowed => {
+                if (query.field == null) return .atom;
+                return .{ .one = .{ .view = view.parent orelse return .unknown, .field = query.field } };
+            },
+        }
+    }
+
+    fn dependency(self: *const @This(), frame: Frame) ?Query {
+        return switch (frame.plan) {
+            .atom, .unknown => null,
+            .one => |one| if (frame.cursor == 0) one else null,
+            .sources => blk: {
+                const sources = self.graph.nodes.items(.sources)[frame.query.view.index()].items;
+                if (frame.cursor == sources.len) break :blk null;
+                break :blk .{ .view = sources[frame.cursor], .field = frame.query.field };
+            },
+        };
+    }
+
+    fn resolve(self: *@This(), query: Query) !?Query {
+        std.debug.assert(self.graph.physical_sealed);
+        if (self.memo.get(query)) |known| return switch (known) {
+            .atom => |atom| atom,
+            .unknown => null,
+            .pending => unreachable,
+        };
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(self.gpa);
+        // On allocation failure no partially explored answers are retained.
+        // Previously completed answers remain valid on the immutable graph.
+        errdefer {
+            for (frames.items) |frame| _ = self.memo.remove(frame.query);
+        }
+        try frames.append(self.gpa, .{ .query = query, .plan = self.plan(query) });
+        try self.memo.put(self.gpa, query, .pending);
+        if (@import("builtin").is_test) self.work.questions += 1;
+        while (frames.items.len != 0) {
+            const top = frames.items.len - 1;
+            if (self.dependency(frames.items[top])) |child| {
+                const answer = self.memo.get(child) orelse {
+                    try frames.append(self.gpa, .{ .query = child, .plan = self.plan(child) });
+                    try self.memo.put(self.gpa, child, .pending);
+                    if (@import("builtin").is_test) self.work.questions += 1;
+                    continue;
+                };
+                if (@import("builtin").is_test) self.work.edges += 1;
+                switch (answer) {
+                    .pending, .unknown => frames.items[top].failed = true,
+                    .atom => |atom| if (frames.items[top].candidate) |previous| {
+                        if (!std.meta.eql(previous, atom)) frames.items[top].failed = true;
+                    } else {
+                        frames.items[top].candidate = atom;
+                    },
+                }
+                frames.items[top].cursor += 1;
+                continue;
+            }
+            const frame = frames.pop().?;
+            self.memo.getPtr(frame.query).?.* = switch (frame.plan) {
+                .atom => .{ .atom = frame.query },
+                .unknown => .unknown,
+                .one, .sources => if (!frame.failed and frame.candidate != null)
+                    .{ .atom = frame.candidate.? }
+                else
+                    .unknown,
+            };
+        }
+        return switch (self.memo.get(query).?) {
+            .atom => |atom| atom,
+            .unknown => null,
+            .pending => unreachable,
+        };
+    }
+};
+
+/// A deliberately closed memory protocol, read from the checked execution and
+/// selected calls. This does not infer aliases or an arbitrary heap state. A
+/// successful certificate exports the actual stored/loaded value; role/type
+/// metadata alone never supplies either answer.
+const RequestKeptProtocols = struct {
+    const FactId = RepresentationFacts.FactId;
+    const Physical = RequestPhysicalValues.Query;
+    const StorageField = RawAccesses.StorageField;
+    const Call = struct { at: ExprId, normal: types_mod.NormalizedCall, result: FactId };
+    const State = enum { pending, yes, no };
+    const Frame = struct { owner: InstanceId, calls: std.ArrayList(Call), cursor: usize = 0, valid: bool };
+    const VariantIndex = struct {
+        eligible: bool = false,
+        branches: std.AutoHashMapUnmanaged(types_mod.VariantOrdinal, bool) = .empty,
+    };
+    flow: *RequestFlow,
+    values: RequestPhysicalValues,
+    effects: std.AutoHashMapUnmanaged(InstanceId, State) = .empty,
+    disposal_forwarding: std.AutoHashMapUnmanaged(InstanceId, ?InstanceId) = .empty,
+    variant_indices: std.AutoHashMapUnmanaged(InstanceId, VariantIndex) = .empty,
+
+    fn init(flow: *RequestFlow) @This() {
+        return .{ .flow = flow, .values = .{ .gpa = flow.gpa, .graph = &flow.views } };
+    }
+
+    fn deinit(self: *@This()) void {
+        self.values.deinit();
+        self.effects.deinit(self.flow.gpa);
+        self.disposal_forwarding.deinit(self.flow.gpa);
+        var indices = self.variant_indices.valueIterator();
+        while (indices.next()) |index| index.branches.deinit(self.flow.gpa);
+        self.variant_indices.deinit(self.flow.gpa);
+    }
+
+    fn facts(self: *const @This(), owner: InstanceId) *RepresentationFacts.Facts {
+        return self.flow.out.builder.representation_facts.get(owner).?;
+    }
+
+    fn fact(self: *const @This(), owner: InstanceId, expression: ExprId) ?FactId {
+        return self.facts(owner).expressions.get(expression);
+    }
+
+    fn physical(self: *@This(), value: FactId, field: ?types_mod.FieldOrdinal) !?Physical {
+        const view = self.flow.views.by_fact.get(value) orelse return null;
+        return self.values.resolve(.{ .view = view, .field = field });
+    }
+
+    fn argument(self: *@This(), owner: InstanceId, call: Call, ordinal: usize) !?Physical {
+        if (ordinal >= call.normal.args.len) return null;
+        return self.physical(self.fact(owner, call.normal.args[ordinal]) orelse return null, null);
+    }
+
+    fn header(self: *@This(), owner: InstanceId, call: Call, field: StorageField) !?Physical {
+        if (call.normal.args.len == 0) return null;
+        return self.physical(self.fact(owner, call.normal.args[0]) orelse return null, field.ordinal());
+    }
+
+    fn zero(self: *const @This(), expression: ExprId) bool {
+        const value = self.flow.typing.literalValue(self.flow.program.ast.withoutGroups(expression)) orelse return false;
+        return value == .integer and value.integer == 0;
+    }
+
+    /// One acyclic execution path only. Tables are sized by this body's blocks
+    /// and calls, and every retained event is visited once. Unsupported
+    /// branches, placements, writes and call forms refuse this certificate.
+    fn closedCalls(self: *@This(), owner: InstanceId, calls: *std.ArrayList(Call)) !bool {
+        const flow = self.flow;
+        const ast = &flow.program.ast;
+        const key = flow.out.builder.instances.items[owner.index()].key;
+        const source = sourceBody(ast, flow.resolution, flow.typing, key) orelse return false;
+        if (source.body == .none or source.captures.len != 0) return false;
+        const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = if (key.body == .closure)
+            .{ .closure = flow.typing.closureOf(key.body.closure).expr }
+        else
+            .{ .declaration = source.decl };
+        const execution = &flow.disposals.value_flow;
+        const body = execution.bodyFor(body_key) orelse return false;
+        const visited = try flow.gpa.alloc(bool, body.blocks.end - body.blocks.start);
+        defer flow.gpa.free(visited);
+        @memset(visited, false);
+        var seen: std.AutoHashMapUnmanaged(ExprId, void) = .empty;
+        defer seen.deinit(flow.gpa);
+        var current = body.entry;
+        while (true) {
+            if (current.index() < body.blocks.start or current.index() >= body.blocks.end) return false;
+            const local = current.index() - body.blocks.start;
+            if (visited[local]) return false;
+            visited[local] = true;
+            const block = execution.blocks[current.index()];
+            const operations = execution.operations.slice();
+            for (block.operations.start..block.operations.end) |ordinal| {
+                if (operations.items(.placement)[ordinal] != null) return false;
+                if (!operations.items(.replaces)[ordinal]) continue;
+                const pending = operations.items(.pending_for)[ordinal];
+                if (pending == .none) return false;
+                const accepted = flow.typing.call_index.callOf(flow.typing, pending) orelse return false;
+                if (accepted.target != .declared or
+                    (accepted.target.declared != flow.typing.raw_accesses.put and accepted.target.declared != flow.typing.raw_accesses.take)) return false;
+            }
+            for (execution.values[block.values.start..block.values.end]) |event| {
+                if (event.placement != null) return false;
+                if (event.expression == .none) return false;
+                switch (ast.exprTag(event.expression)) {
+                    .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => return false,
+                    .call => {},
+                    else => continue,
+                }
+                const normal = flow.typing.call_index.callOf(flow.typing, event.expression) orelse {
+                    if (types_mod.variantOrdinalOf(&flow.resolution.variant_ordinals, &flow.typing.variant_uses, ast.withoutGroups(ast.call(event.expression).callee)) != null) continue;
+                    return false;
+                };
+                if (normal.target != .declared) return false;
+                const entry = try seen.getOrPut(flow.gpa, event.expression);
+                if (entry.found_existing) return false;
+                try calls.append(flow.gpa, .{ .at = event.expression, .normal = normal, .result = self.fact(owner, event.expression) orelse return false });
+            }
+            const successors = execution.edges[block.edges.start..block.edges.end];
+            if (successors.len == 0) return true;
+            if (successors.len != 1) return false;
+            current = successors[0];
+        }
+    }
+
+    fn primitiveRead(self: *const @This(), declaration: DeclId) bool {
+        const raw = self.flow.typing.raw_accesses;
+        return declaration == raw.stride or declaration == raw.owned_address_in or declaration == raw.address_raw;
+    }
+
+    fn pushEffect(self: *@This(), frames: *std.ArrayList(Frame), owner: InstanceId) !void {
+        var calls: std.ArrayList(Call) = .empty;
+        errdefer calls.deinit(self.flow.gpa);
+        const key = self.flow.out.builder.instances.items[owner.index()].key;
+        const source = sourceBody(&self.flow.program.ast, self.flow.resolution, self.flow.typing, key);
+        var valid = source != null and source.?.body != .none and source.?.captures.len == 0;
+        if (valid) {
+            const signature = self.flow.typing.get(source.?.signature).callable;
+            for (self.flow.typing.callableParams(signature)) |parameter|
+                if (parameter.convention == .inout) {
+                    valid = false;
+                    break;
+                };
+        }
+        if (valid) valid = try self.closedCalls(owner, &calls);
+        try self.effects.put(self.flow.gpa, owner, .pending);
+        errdefer _ = self.effects.remove(owner);
+        try frames.append(self.flow.gpa, .{ .owner = owner, .calls = calls, .valid = valid });
+    }
+
+    /// Read-only helpers are certified through their selected source bodies.
+    /// Recursive/unknown/external effects remain unsupported. Registering a
+    /// state before its successors makes this finite in actual bodies+edges.
+    fn pure(self: *@This(), owner: InstanceId) !bool {
+        if (self.effects.get(owner)) |known| return known == .yes;
+        var frames: std.ArrayList(Frame) = .empty;
+        defer {
+            for (frames.items) |*frame| frame.calls.deinit(self.flow.gpa);
+            frames.deinit(self.flow.gpa);
+        }
+        errdefer {
+            for (frames.items) |frame| _ = self.effects.remove(frame.owner);
+        }
+        try self.pushEffect(&frames, owner);
+        while (frames.items.len != 0) {
+            const top = frames.items.len - 1;
+            if (frames.items[top].valid and frames.items[top].cursor < frames.items[top].calls.items.len) {
+                const call = frames.items[top].calls.items[frames.items[top].cursor];
+                const target = call.normal.target.declared;
+                if (self.primitiveRead(target)) {
+                    frames.items[top].cursor += 1;
+                    continue;
+                }
+                const child = self.facts(frames.items[top].owner).calls.get(call.at) orelse {
+                    frames.items[top].valid = false;
+                    continue;
+                };
+                if (self.effects.get(child)) |known| {
+                    if (known != .yes) frames.items[top].valid = false;
+                    frames.items[top].cursor += 1;
+                } else try self.pushEffect(&frames, child);
+                continue;
+            }
+            var frame = frames.pop().?;
+            self.effects.getPtr(frame.owner).?.* = if (frame.valid) .yes else .no;
+            frame.calls.deinit(self.flow.gpa);
+        }
+        return self.effects.get(owner).? == .yes;
+    }
+
+    fn empty(self: *const @This(), expression: ExprId) bool {
+        const ast = &self.flow.program.ast;
+        var at = expression;
+        while (at != .none) {
+            at = ast.withoutGroups(at);
+            if (ast.exprTag(at) == .unit_literal) return true;
+            if (ast.exprTag(at) != .block) return false;
+            const block = ast.blockOf(at);
+            if (ast.blockStmts(block).len != 0) return false;
+            at = block.tail;
+        }
+        return true;
+    }
+
+    fn buildVariantIndex(self: *@This(), owner: InstanceId) !VariantIndex {
+        const flow = self.flow;
+        const ast = &flow.program.ast;
+        const key = flow.out.builder.instances.items[owner.index()].key;
+        const source = sourceBody(ast, flow.resolution, flow.typing, key) orelse return .{};
+        if (source.params.len != 1 or source.captures.len != 0) return .{};
+        var at = source.body;
+        while (at != .none) {
+            at = ast.withoutGroups(at);
+            if (ast.exprTag(at) != .block) break;
+            const block = ast.blockOf(at);
+            if (ast.blockStmts(block).len != 0) return .{};
+            at = block.tail;
+        }
+        if (at == .none or (ast.exprTag(at) != .match_ and ast.exprTag(at) != .match_read)) return .{};
+        const matched = ast.call(at);
+        const parameters = self.facts(owner).parameters.items;
+        if (parameters.len != 1) return .{};
+        const actual = try self.physical(self.fact(owner, matched.callee) orelse return .{}, null) orelse return .{};
+        const formal = try self.physical(parameters[0], null) orelse return .{};
+        if (!std.meta.eql(actual, formal)) return .{};
+        const ty = flow.views.nodes.items(.ty)[formal.view.index()];
+        if (flow.out.pool.get(ty) != .enum_) return .{};
+        var index: VariantIndex = .{ .eligible = true };
+        errdefer index.branches.deinit(flow.gpa);
+        var ordinal: usize = 0;
+        while (ordinal + 1 < matched.args.len) : (ordinal += 2) {
+            const accepted = types_mod.variantOrdinalOf(&flow.resolution.variant_ordinals, &flow.typing.variant_uses, matched.args[ordinal]) orelse {
+                index.eligible = false;
+                return index;
+            };
+            const entry = try index.branches.getOrPut(flow.gpa, @enumFromInt(accepted));
+            if (entry.found_existing) {
+                index.eligible = false;
+                return index;
+            }
+            entry.value_ptr.* = flow.out.pool.view().variantFieldCount(ty, accepted) == 0 and self.empty(matched.args[ordinal + 1]);
+        }
+        return index;
+    }
+
+    fn emptyVariant(self: *@This(), owner: InstanceId, variant: types_mod.VariantOrdinal) !bool {
+        if (self.variant_indices.get(owner)) |index|
+            return index.eligible and (index.branches.get(variant) orelse false);
+        var index = try self.buildVariantIndex(owner);
+        errdefer index.branches.deinit(self.flow.gpa);
+        try self.variant_indices.put(self.flow.gpa, owner, index);
+        return index.eligible and (index.branches.get(variant) orelse false);
+    }
+
+    fn computeDisposalTarget(self: *@This(), selected: InstanceId) !?InstanceId {
+        const key = self.flow.out.builder.instances.items[selected.index()].key;
+        if (key.body != .declaration or key.body.declaration != self.flow.typing.raw_accesses.storage_dispose) return null;
+        const inputs = self.facts(selected).parameters.items;
+        if (inputs.len != 1) return null;
+        var calls: std.ArrayList(Call) = .empty;
+        defer calls.deinit(self.flow.gpa);
+        if (!try self.closedCalls(selected, &calls) or calls.items.len != 1) return null;
+        const release = calls.items[0];
+        if (release.normal.args.len != 1) return null;
+        const actual = try self.argument(selected, release, 0) orelse return null;
+        const expected = try self.physical(inputs[0], StorageField.buffer.ordinal()) orelse return null;
+        if (!std.meta.eql(actual, expected)) return null;
+        return self.facts(selected).calls.get(release.at);
+    }
+
+    fn emptyDisposal(self: *@This(), owner: InstanceId, call: Call) !bool {
+        if (call.normal.target.declared != self.flow.typing.raw_accesses.storage_dispose or call.normal.args.len != 1) return false;
+        const buffer = try self.header(owner, call, .buffer) orelse return false;
+        if (buffer.field != null) return false;
+        const variant = self.flow.views.nodes.items(.physical_variant)[buffer.view.index()] orelse return false;
+        const selected = self.facts(owner).calls.get(call.at) orelse return false;
+        const target = if (self.disposal_forwarding.get(selected)) |known| known else answer: {
+            const found = try self.computeDisposalTarget(selected);
+            try self.disposal_forwarding.put(self.flow.gpa, selected, found);
+            break :answer found;
+        };
+        return self.emptyVariant(target orelse return false, variant);
+    }
+
+    fn callProducing(self: *const @This(), by_result: *const std.AutoHashMapUnmanaged(RequestViewGraph.Id, usize), calls: []const Call, value: Physical) ?usize {
+        if (value.field != null) return null;
+        const ordinal = by_result.get(value.view) orelse return null;
+        if (calls[ordinal].normal.target.declared != self.flow.typing.raw_accesses.owned_address_in or calls[ordinal].normal.args.len != 2) return null;
+        return ordinal;
+    }
+
+    fn checked(self: *@This(), owner: InstanceId, keep: bool, calls: []const Call) !?FactId {
+        const flow = self.flow;
+        const raw = flow.typing.raw_accesses;
+        const role = flow.typing.kept_body_contract orelse return null;
+        var stores: std.ArrayList(usize) = .empty;
+        defer stores.deinit(flow.gpa);
+        var loads: std.ArrayList(usize) = .empty;
+        defer loads.deinit(flow.gpa);
+        var disposals: std.ArrayList(usize) = .empty;
+        defer disposals.deinit(flow.gpa);
+        var by_result: std.AutoHashMapUnmanaged(RequestViewGraph.Id, usize) = .empty;
+        defer by_result.deinit(flow.gpa);
+        for (calls, 0..) |call, ordinal| {
+            if (flow.views.by_fact.get(call.result)) |view| {
+                const entry = try by_result.getOrPut(flow.gpa, view);
+                if (entry.found_existing) return null;
+                entry.value_ptr.* = ordinal;
+            }
+            const declaration = call.normal.target.declared;
+            if (declaration == raw.put or declaration == raw.take) {
+                if (call.normal.args.len != (if (declaration == raw.put) @as(usize, 3) else 2) or !self.zero(call.normal.args[1])) return null;
+                if (declaration == raw.put) try stores.append(flow.gpa, ordinal) else try loads.append(flow.gpa, ordinal);
+            } else if (declaration == raw.storage_dispose) {
+                if (!try self.emptyDisposal(owner, call)) return null;
+                try disposals.append(flow.gpa, ordinal);
+            } else if (!self.primitiveRead(declaration)) {
+                if (!try self.pure(self.facts(owner).calls.get(call.at) orelse return null)) return null;
+            }
+        }
+        if (!keep) {
+            if (stores.items.len != 0 or loads.items.len != 1 or disposals.items.len != 1) return null;
+            const loaded = calls[loads.items[0]];
+            const inputs = self.facts(owner).parameters.items;
+            if (inputs.len != 1 or disposals.items[0] <= loads.items[0]) return null;
+            const at = try self.header(owner, loaded, .at) orelse return null;
+            const incoming = try self.physical(inputs[0], null) orelse return null;
+            const disposed = try self.header(owner, calls[disposals.items[0]], .at) orelse return null;
+            if (!std.meta.eql(at, incoming) or !std.meta.eql(at, disposed)) return null;
+            return loaded.result;
+        }
+        if (loads.items.len != 0 or stores.items.len != 2 or disposals.items.len != 2 or self.facts(owner).results.items.len != 1) return null;
+        const returned = try self.physical(self.facts(owner).results.items[0], role.body_address) orelse return null;
+        var body_store: ?usize = null;
+        var buffer_store: ?usize = null;
+        for (stores.items) |ordinal| {
+            const address = try self.header(owner, calls[ordinal], .at) orelse return null;
+            if (std.meta.eql(address, returned)) {
+                if (body_store != null) return null;
+                body_store = ordinal;
+            } else buffer_store = ordinal;
+        }
+        const body = body_store orelse return null;
+        const buffer = buffer_store orelse return null;
+        if (buffer <= body) return null;
+        const body_address = self.callProducing(&by_result, calls, returned) orelse return null;
+        if (body_address >= body or !self.zero(calls[body_address].normal.args[1])) return null;
+        const buffer_at = try self.header(owner, calls[buffer], .at) orelse return null;
+        const buffer_address = self.callProducing(&by_result, calls, buffer_at) orelse return null;
+        if (buffer_address >= body) return null;
+        const first_buffer = try self.argument(owner, calls[body_address], 0) orelse return null;
+        const second_buffer = try self.argument(owner, calls[buffer_address], 0) orelse return null;
+        const saved_buffer = try self.argument(owner, calls[buffer], 2) orelse return null;
+        if (!std.meta.eql(first_buffer, second_buffer) or !std.meta.eql(first_buffer, saved_buffer)) return null;
+        const extent = try self.header(owner, calls[body], .len) orelse return null;
+        const offset = try self.argument(owner, calls[buffer_address], 1) orelse return null;
+        if (!std.meta.eql(extent, offset)) return null;
+        // Successful checked body slot_put proves size(F) <= extent. The only
+        // later byte store begins at that extent in the same buffer. This
+        // proves disjoint ranges without assuming distinct pointer bits.
+        for (stores.items) |stored| {
+            const address = try self.header(owner, calls[stored], .at) orelse return null;
+            var matching: usize = 0;
+            for (disposals.items) |disposed| {
+                if (disposed <= stored) continue;
+                const released = try self.header(owner, calls[disposed], .at) orelse return null;
+                if (std.meta.eql(address, released)) matching += 1;
+            }
+            if (matching != 1) return null;
+        }
+        return self.fact(owner, calls[body].normal.args[2]);
+    }
+
+    fn publish(self: *@This(), count: usize) !void {
+        if (self.flow.typing.kept_body_contract == null) return;
+        const raw = self.flow.typing.raw_accesses;
+        for (0..count) |ordinal| {
+            const owner: InstanceId = .at(@intCast(ordinal));
+            const key = self.flow.out.builder.instances.items[ordinal].key;
+            if (key.body != .declaration) continue;
+            const declaration = key.body.declaration;
+            if (declaration != raw.keep_body and declaration != raw.take_kept_body) continue;
+            var calls: std.ArrayList(Call) = .empty;
+            defer calls.deinit(self.flow.gpa);
+            const result = if (try self.closedCalls(owner, &calls)) try self.checked(owner, declaration == raw.keep_body, calls.items) else null;
+            if (result == null) {
+                continue;
+            }
+            if (declaration == raw.keep_body) self.facts(owner).kept_body_store = result.? else self.facts(owner).kept_body_load = result.?;
+        }
+    }
+
+    fn keptInput(self: *@This(), owner: InstanceId, ty: TypeId, address_parameter: ?u8) !RepresentationFacts.KeptBodyInput {
+        const flow = self.flow;
+        const row = self.facts(owner);
+        if (row.kept_body_input) |known| {
+            std.debug.assert(known.logical_type == ty);
+            return known;
+        }
+        const fact_id = try flow.summaryValue(owner, ty);
+        const parameter = std.math.cast(u32, row.parameters.items.len) orelse return error.OutOfMemory;
+        try row.parameters.append(flow.gpa, fact_id);
+        const input: RepresentationFacts.KeptBodyInput = .{ .fact = fact_id, .parameter = parameter, .logical_type = ty };
+        row.kept_body_input = input;
+        flow.views.input(fact_id, parameter);
+        // Fixed written qualification remains a type-use question. Inferred
+        // construction hints and runtime contents do not seed this channel.
+        if (address_parameter) |ordinal| {
+            const address_fact = row.parameters.items[ordinal];
+            const address_view = flow.views.by_fact.get(address_fact).?;
+            const address_ty = flow.values.typeOf(flow.values.by_fact.get(address_fact).?);
+            const count = flow.views.nodes.items(.seeds)[address_view.index()].items.len;
+            for (0..count) |index| {
+                const seed = flow.views.nodes.items(.seeds)[address_view.index()].items[index];
+                if (seed.kind != .written) continue;
+                const pattern = try flow.type_uses.patterns.projected(flow.gpa, seed.pattern, address_ty, .{ .type_argument = 0 });
+                try flow.values.seedAt(flow, flow.values.by_fact.get(fact_id).?, pattern, seed.context, .written);
+            }
+        } else {
+            const key = flow.out.builder.instances.items[owner.index()].key;
+            try flow.seedWritten(fact_id, flow.program.ast.declReturnRef(key.body.declaration), key.body.declaration, owner);
+        }
+        return input;
+    }
+
+    /// Pair the runtime's typed-byte receipt with an actual retained function
+    /// creation and the exact witnessed Kept carrier. These are value ports;
+    /// no raw Address scalar or shared F type acquires qualification.
+    fn bindEntries(self: *@This()) !void {
+        const flow = self.flow;
+        const raw = flow.typing.raw_accesses;
+        const role = flow.typing.kept_body_contract orelse return;
+        const Entry = struct { address: u8, ty: TypeId, valid: bool = true };
+        const Binding = struct { body: ?FactId, ambiguous: bool = false };
+        var entries: std.AutoHashMapUnmanaged(InstanceId, Entry) = .empty;
+        defer entries.deinit(flow.gpa);
+        var creations: std.AutoHashMapUnmanaged(RequestViewGraph.Id, ?usize) = .empty;
+        defer creations.deinit(flow.gpa);
+        var keeps: std.AutoHashMapUnmanaged(RequestViewGraph.Id, usize) = .empty;
+        defer keeps.deinit(flow.gpa);
+        var bindings: std.AutoHashMapUnmanaged(usize, Binding) = .empty;
+        defer bindings.deinit(flow.gpa);
+        const call_count = flow.calls.items.len;
+        for (0..call_count) |ordinal| {
+            const call = flow.calls.items[ordinal];
+            const key = flow.out.builder.instances.items[call.logical.index()].key;
+            if (key.body != .declaration) continue;
+            if (key.body.declaration == raw.keep_body and self.facts(call.logical).kept_body_store != null and call.result != null) {
+                if (role.body_parameter >= call.arguments.len) continue;
+                const ty = flow.values.typeOf(flow.values.by_fact.get(call.arguments[role.body_parameter]).?);
+                const output = try flow.summaryValue(call.caller, ty);
+                flow.views.physicalRecipe(output, .computation);
+                flow.calls.items[ordinal].kept_output = output;
+                try keeps.put(flow.gpa, flow.views.by_fact.get(call.result.?).?, ordinal);
+            }
+            if (key.body.declaration != raw.task_run_body) continue;
+            const expression = call.sourceExpression() orelse continue;
+            const value = flow.typing.call_index.functionValueOf(flow.typing, expression) orelse continue;
+            if (value.target != .declared or value.target.declared != raw.task_run_body) continue;
+            const row = self.facts(call.caller);
+            const fact_id = if (call.placement) |placement|
+                row.placed_expressions.get(.{ .expression = expression, .placement = placement })
+            else
+                row.expressions.get(expression);
+            const created_value = try self.physical(fact_id orelse continue, null) orelse continue;
+            if (created_value.field != null) continue;
+            const entry = try creations.getOrPut(flow.gpa, created_value.view);
+            if (entry.found_existing) entry.value_ptr.* = null else entry.value_ptr.* = ordinal;
+        }
+        for (flow.kept_receipts.items) |receipt| {
+            const callback = try self.physical(receipt.callback, null) orelse continue;
+            if (callback.field != null) continue;
+            const creation = (creations.get(callback.view) orelse continue) orelse continue;
+            const target = flow.calls.items[creation].logical;
+            const parameters = self.facts(target).parameters.items;
+            if (receipt.address_parameter >= parameters.len) continue;
+            const address_ty = flow.values.typeOf(flow.values.by_fact.get(parameters[receipt.address_parameter]).?);
+            const pool = flow.out.pool.view();
+            const body_ty = raw.addressElement(&pool, address_ty) orelse continue;
+            const entry = try entries.getOrPut(flow.gpa, target);
+            if (entry.found_existing) {
+                if (entry.value_ptr.address != receipt.address_parameter or entry.value_ptr.ty != body_ty) entry.value_ptr.valid = false;
+            } else entry.value_ptr.* = .{ .address = receipt.address_parameter, .ty = body_ty };
+            var body: ?FactId = null;
+            if (try self.physical(receipt.address, null)) |address| {
+                if (address.field == role.body_address) if (keeps.get(address.view)) |kept| {
+                    const source = flow.calls.items[kept];
+                    if (source.caller == receipt.caller) if (source.kept_output) |output| {
+                        if (flow.values.typeOf(flow.values.by_fact.get(output).?) == body_ty) body = output;
+                    };
+                };
+            }
+            const binding = try bindings.getOrPut(flow.gpa, creation);
+            if (binding.found_existing) {
+                if (binding.value_ptr.body != body) binding.value_ptr.ambiguous = true;
+            } else binding.value_ptr.* = .{ .body = body };
+        }
+        var entry_rows = entries.iterator();
+        while (entry_rows.next()) |item| {
+            if (item.value_ptr.valid) _ = try self.keptInput(item.key_ptr.*, item.value_ptr.ty, item.value_ptr.address);
+        }
+        // The recovery input decorates only the actual checked slot_take
+        // result. Later local operations and returns keep their own equations.
+        for (0..flow.out.builder.instances.items.len) |ordinal| {
+            const owner: InstanceId = .at(@intCast(ordinal));
+            if (self.facts(owner).kept_body_load) |loaded| {
+                const ty = flow.values.typeOf(flow.values.by_fact.get(loaded).?);
+                const input = try self.keptInput(owner, ty, null);
+                try flow.transport(input.fact, loaded);
+            }
+        }
+        for (0..call_count) |ordinal| {
+            const call = flow.calls.items[ordinal];
+            const input = self.facts(call.logical).kept_body_input orelse continue;
+            std.debug.assert(call.arguments.len == input.parameter);
+            var supplied: ?FactId = null;
+            if (entries.get(call.logical)) |known| {
+                if (known.valid) {
+                    if (bindings.get(ordinal)) |binding| {
+                        if (!binding.ambiguous) supplied = binding.body;
+                    }
+                }
+            } else if (self.facts(call.caller).kept_body_input) |incoming| {
+                if (entries.get(call.caller)) |known| {
+                    if (known.valid and incoming.logical_type == input.logical_type and call.arguments.len != 0) {
+                        const actual = try self.physical(call.arguments[0], null);
+                        const expected = try self.physical(self.facts(call.caller).parameters.items[known.address], null);
+                        if (actual != null and expected != null and std.meta.eql(actual.?, expected.?)) supplied = incoming.fact;
+                    }
+                }
+            }
+            const actual = supplied orelse unknown: {
+                const value = try flow.summaryValue(call.caller, input.logical_type);
+                flow.views.physicalRecipe(value, .computation);
+                flow.views.unsupported(value);
+                break :unknown value;
+            };
+            const arguments = try flow.gpa.alloc(FactId, call.arguments.len + 1);
+            @memcpy(arguments[0..call.arguments.len], call.arguments);
+            arguments[call.arguments.len] = actual;
+            flow.gpa.free(call.arguments);
+            flow.calls.items[ordinal].arguments = arguments;
+            flow.calls.items[ordinal].kept_input = true;
+            flow.calls.items[ordinal].kept_bound = supplied != null;
+        }
+        std.debug.assert(flow.calls.items.len == call_count);
+    }
+};
+
+fn requestPhysicalValueOwnership(gpa: std.mem.Allocator) !void {
+    var graph: RequestViewGraph = .{};
+    defer graph.deinit(gpa);
+    const FactId = RepresentationFacts.FactId;
+    const owner: InstanceId = @enumFromInt(0);
+    for (0..12) |index| _ = try graph.register(gpa, @enumFromInt(index), owner, .poison);
+    graph.input(@enumFromInt(0), 0);
+    graph.input(@enumFromInt(1), 1);
+    try graph.forward(gpa, @enumFromInt(0), @enumFromInt(2));
+    try graph.forward(gpa, @enumFromInt(0), @enumFromInt(3));
+    graph.physicalRecipe(@enumFromInt(3), .computation);
+    graph.product(@enumFromInt(4));
+    try graph.field(gpa, @enumFromInt(4), .{ .field = @enumFromInt(0) }, @enumFromInt(2));
+    try graph.field(gpa, @enumFromInt(4), .{ .field = @enumFromInt(1) }, @enumFromInt(1));
+    graph.select(@enumFromInt(5), @enumFromInt(4), .{ .field = @enumFromInt(0) });
+    try graph.forward(gpa, @enumFromInt(0), @enumFromInt(6));
+    try graph.forward(gpa, @enumFromInt(1), @enumFromInt(6));
+    try graph.forward(gpa, @enumFromInt(8), @enumFromInt(7));
+    try graph.forward(gpa, @enumFromInt(7), @enumFromInt(8));
+    try graph.forward(gpa, @enumFromInt(0), @enumFromInt(9));
+    graph.physicalRecipe(@enumFromInt(9), .observation);
+    try graph.borrowTarget(gpa, @enumFromInt(10), @as(FactId, @enumFromInt(0)), @enumFromInt(4), null);
+    graph.physicalHeader(@enumFromInt(11), @enumFromInt(10));
+    graph.freezePhysical();
+    var values: RequestPhysicalValues = .{ .gpa = gpa, .graph = &graph };
+    defer values.deinit();
+    const Query = RequestPhysicalValues.Query;
+    const computed: Query = .{ .view = @enumFromInt(3) };
+    const computed_field: Query = .{ .view = @enumFromInt(3), .field = @enumFromInt(0) };
+    try testing.expectEqual(computed, (try values.resolve(computed)).?);
+    try testing.expectEqual(computed_field, (try values.resolve(computed_field)).?);
+    // Force metadata append/growth and a new qualification dependency after
+    // the physical question was memoized. Neither changes a source atom.
+    for (12..40) |index| {
+        _ = try graph.register(gpa, @enumFromInt(index), owner, .poison);
+        graph.input(@enumFromInt(index), @intCast(index));
+    }
+    try graph.forward(gpa, @enumFromInt(12), @enumFromInt(3));
+    graph.freeze();
+    try testing.expectEqual(computed, (try values.resolve(computed)).?);
+    try testing.expectEqual(computed_field, (try values.resolve(computed_field)).?);
+    const input: Query = .{ .view = @enumFromInt(0) };
+    try testing.expectEqual(input, (try values.resolve(.{ .view = @enumFromInt(2) })).?);
+    try testing.expectEqual(input, (try values.resolve(.{ .view = @enumFromInt(5) })).?);
+    try testing.expectEqual(Query{ .view = @enumFromInt(1) }, (try values.resolve(.{ .view = @enumFromInt(4), .field = @enumFromInt(1) })).?);
+    try testing.expectEqual(input, (try values.resolve(.{ .view = @enumFromInt(10), .field = @enumFromInt(0) })).?);
+    try testing.expectEqual(input, (try values.resolve(.{ .view = @enumFromInt(11), .field = @enumFromInt(0) })).?);
+    try testing.expect(try values.resolve(.{ .view = @enumFromInt(11) }) == null);
+    try testing.expectEqual(Query{ .view = @enumFromInt(3) }, (try values.resolve(.{ .view = @enumFromInt(3) })).?);
+    try testing.expectEqual(Query{ .view = @enumFromInt(9) }, (try values.resolve(.{ .view = @enumFromInt(9) })).?);
+    try testing.expect(try values.resolve(.{ .view = @enumFromInt(6) }) == null);
+    try testing.expect(try values.resolve(.{ .view = @enumFromInt(7) }) == null);
+    try testing.expect(try values.resolve(.{ .view = @enumFromInt(5), .field = @enumFromInt(0) }) == null);
+}
+
+// Initial bounded evaluator. Unsupported or cyclic source equations stay
+// unknown; they do not become false and do not identify storage or contexts.
+// It deliberately has no interprocedural substitution rule yet.
+const RequestViewEvaluator = struct {
+    const Work = if (@import("builtin").is_test) struct { queries: usize = 0, edges: usize = 0, seed_steps: usize = 0 } else void;
+    const ViewId = RequestViewGraph.Id;
+    const PathId = enum(u32) { root = 0, _ };
+    const Path = struct { head: ComponentProjection, tail: PathId };
+    const Query = struct { view: ViewId, path: PathId };
+    // This key answers only the fixed annotation projection question. Storage
+    // origins and inferred view dataflow remain keyed separately by Query.
+    const SeedQuery = struct {
+        pattern: RequestPatterns.Id,
+        context: InstanceId,
+        ty: TypeId,
+        path: PathId,
+        inherited: bool,
+    };
+    const Answer = enum { no, unknown, yes };
+    const State = enum { pending, no, unknown, yes };
+    const Frame = struct {
+        query: Query,
+        answer: Answer = .no,
+        entered: bool = false,
+        active: bool = false,
+        dependencies: std.ArrayList(Query) = .empty,
+        cursor: usize = 0,
+    };
+    gpa: std.mem.Allocator,
+    graph: *const RequestViewGraph,
+    work: Work = if (@import("builtin").is_test) .{} else {},
+    paths: std.ArrayList(Path) = .empty,
+    path_index: std.AutoHashMapUnmanaged(Path, PathId) = .empty,
+    results: std.AutoHashMapUnmanaged(Query, State) = .empty,
+    active: std.AutoHashMapUnmanaged(ViewId, void) = .empty,
+    seed_results: std.AutoHashMapUnmanaged(SeedQuery, Answer) = .empty,
+
+    fn deinit(self: *@This()) void {
+        self.paths.deinit(self.gpa);
+        self.path_index.deinit(self.gpa);
+        self.results.deinit(self.gpa);
+        self.active.deinit(self.gpa);
+        self.seed_results.deinit(self.gpa);
+    }
+
+    fn prepend(self: *@This(), head: ComponentProjection, tail: PathId) !PathId {
+        const path: Path = .{ .head = head, .tail = tail };
+        if (self.path_index.get(path)) |known| return known;
+        const id: PathId = @enumFromInt(std.math.cast(u32, self.paths.items.len + 1) orelse return error.OutOfMemory);
+        try self.paths.append(self.gpa, path);
+        errdefer _ = self.paths.pop();
+        try self.path_index.put(self.gpa, path, id);
+        return id;
+    }
+
+    fn merge(answer: *Answer, source: ?bool) void {
+        if (source) |known| {
+            if (known) answer.* = .yes;
+        } else if (answer.* != .yes) answer.* = .unknown;
+    }
+
+    fn finished(answer: Answer) State {
+        return switch (answer) {
+            .no => .no,
+            .unknown => .unknown,
+            .yes => .yes,
+        };
+    }
+
+    fn value(answer: State) ?bool {
+        return switch (answer) {
+            .no => false,
+            .yes => true,
+            .pending, .unknown => null,
+        };
+    }
+
+    // Context.seed reads the same normalized pattern projection routine as
+    // RequestValues.seedChild; Context.input reads this sealed context's
+    // ordered input requests. Neither callback performs semantic checking.
+    fn mode(self: *@This(), fact: RepresentationFacts.FactId, context: anytype) !?bool {
+        return self.componentMode(fact, &.{}, context);
+    }
+
+    fn componentMode(self: *@This(), fact: RepresentationFacts.FactId, selector: []const ComponentProjection, context: anytype) !?bool {
+        const id = self.graph.by_fact.get(fact) orelse return null;
+        const node_view = self.graph.nodes.get(id.index());
+        const typing = context.summaries.flow.out.pool.view();
+        if (selector.len == 0 and !carriesArray(&typing, node_view.ty) and !node_view.numeric_operation) return null;
+        var selected_path: PathId = .root;
+        var remaining = selector.len;
+        while (remaining != 0) {
+            remaining -= 1;
+            selected_path = try self.prepend(selector[remaining], selected_path);
+        }
+        const root: Query = .{ .view = id, .path = selected_path };
+        if (self.results.get(root)) |known| return value(known);
+        var frames: std.ArrayList(Frame) = .empty;
+        defer {
+            for (frames.items) |*frame| frame.dependencies.deinit(self.gpa);
+            frames.deinit(self.gpa);
+            self.active.clearRetainingCapacity();
+        }
+        try frames.append(self.gpa, .{ .query = root });
+        while (frames.items.len != 0) {
+            const top = frames.items.len - 1;
+            const query = frames.items[top].query;
+            if (!frames.items[top].entered) {
+                frames.items[top].entered = true;
+                if (@import("builtin").is_test) self.work.queries += 1;
+                if (self.active.contains(query.view)) {
+                    // This is an unsupported equation cycle, not a proof of
+                    // ordinary mode or of equality with an ancestor's value.
+                    try self.results.put(self.gpa, query, .unknown);
+                    var leaving = frames.pop().?;
+                    leaving.dependencies.deinit(self.gpa);
+                    continue;
+                }
+                try self.active.put(self.gpa, query.view, {});
+                frames.items[top].active = true;
+                try self.results.put(self.gpa, query, .pending);
+                const view = self.graph.nodes.get(query.view.index());
+                for (view.seeds.items) |seed| merge(&frames.items[top].answer, try context.seed(view.ty, seed, self, query.path));
+                if (frames.items[top].answer != .yes) switch (view.kind) {
+                    .unknown, .unsupported => merge(&frames.items[top].answer, null),
+                    .ordinary => if (query.path != .root) {
+                        merge(&frames.items[top].answer, null);
+                    },
+                    .input => merge(&frames.items[top].answer, try context.input(view.owner, view.parameter, view.ty, self, query.path)),
+                    .forward => for (view.sources.items) |source| {
+                        try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
+                    },
+                    .selected => {
+                        const path = try self.prepend(view.projection, query.path);
+                        try frames.items[top].dependencies.append(self.gpa, .{ .view = view.parent.?, .path = path });
+                    },
+                    .borrowed => {
+                        if (view.parent) |target|
+                            try frames.items[top].dependencies.append(self.gpa, .{ .view = target, .path = query.path })
+                        else
+                            merge(&frames.items[top].answer, null);
+                        for (view.sources.items) |source| try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
+                    },
+                    .product => if (query.path != .root) {
+                        const part = self.paths.items[@intFromEnum(query.path) - 1];
+                        if (view.fields.get(part.head)) |child|
+                            try frames.items[top].dependencies.append(self.gpa, .{ .view = child, .path = part.tail })
+                        else
+                            merge(&frames.items[top].answer, null);
+                    },
+                };
+            }
+            if (frames.items[top].answer != .yes and frames.items[top].cursor < frames.items[top].dependencies.items.len) {
+                const child = frames.items[top].dependencies.items[frames.items[top].cursor];
+                if (@import("builtin").is_test) self.work.edges += 1;
+                if (self.results.get(child)) |known| {
+                    merge(&frames.items[top].answer, value(known));
+                    frames.items[top].cursor += 1;
+                } else try frames.append(self.gpa, .{ .query = child });
+                continue;
+            }
+            var leaving = frames.pop().?;
+            defer leaving.dependencies.deinit(self.gpa);
+            if (leaving.active) {
+                const removed = self.active.remove(leaving.query.view);
+                std.debug.assert(removed);
+            }
+            try self.results.put(self.gpa, leaving.query, finished(leaving.answer));
+        }
+        return value(self.results.get(root).?);
+    }
+};
+
+/// Bounded source-view consumer. Aggregate inputs reached by source calls still
+/// use the existing summary until parametric profile bindings are available;
+/// they are unknown here, never an ordinary lower bound published as truth.
+const RequestViewContext = struct {
+    summaries: *RequestSummaries,
+
+    // Compare one already checked port path with an interned selector without
+    // flattening each suffix or scanning every input port for every query.
+    fn pathOrder(evaluator: *const RequestViewEvaluator, left: []const ComponentProjection, right: RequestViewEvaluator.PathId) std.math.Order {
+        var cursor = right;
+        for (left) |step| {
+            if (cursor == .root) return .gt;
+            const part = evaluator.paths.items[@intFromEnum(cursor) - 1];
+            if (!std.meta.eql(step, part.head)) return if (componentRequestLess({}, .{ .parameter = 0, .path = &.{step} }, .{ .parameter = 0, .path = &.{part.head} })) .lt else .gt;
+            cursor = part.tail;
+        }
+        return if (cursor == .root) .eq else .lt;
+    }
+
+    fn input(self: @This(), owner: InstanceId, parameter: u32, ty: TypeId, evaluator: *RequestViewEvaluator, path: RequestViewEvaluator.PathId) !?bool {
+        const flow = self.summaries.flow;
+        const current = self.summaries.view_context;
+        const logical = flow.logical_origins.get(current) orelse current;
+        if (owner != logical) return null;
+        const key = flow.out.builder.instances.items[current.index()].key;
+        if (parameter < key.input_profiles.len) if (self.summaries.profile_builder) |profiles| {
+            var selected = key.input_profiles[parameter];
+            var suffix = path;
+            while (selected != .none and suffix != .root) {
+                const part = evaluator.paths.items[@intFromEnum(suffix) - 1];
+                selected = try profiles.resolve(.{ .field = .{ .parent = selected, .step = part.head } });
+                suffix = part.tail;
+            }
+            if (selected != .none) switch (profiles.mode(selected)) {
+                .requested => return true,
+                .ordinary => return false,
+                .unknown => {},
+            };
+        };
+        if (path == .root) {
+            const view = flow.out.pool.view();
+            if (!carriesArray(&view, ty)) return false;
+            return key.representations.len != 0 and key.representations[parameter];
+        }
+        // No runtime request tags cross an opaque entry. Its fixed written
+        // requests are evaluated independently by seed(), including fields.
+        if (self.summaries.view_incoming[logical.index()] == 0 and key.component_requests.len == 0) return false;
+        const range = self.summaries.by_body[logical.index()];
+        const ports = self.summaries.ports.items[range.start..range.end];
+        var lo: usize = 0;
+        var hi = ports.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const port = ports[mid];
+            const before = port.input == .value and (port.input.value < parameter or (port.input.value == parameter and pathOrder(evaluator, port.path, path) == .lt));
+            if (before) lo = mid + 1 else hi = mid;
+        }
+        // Absence is ordinary only inside the already closed canonical input
+        // domain. A selector not asked by that summary remains unknown.
+        if (lo == ports.len or ports[lo].input != .value or ports[lo].input.value != parameter or pathOrder(evaluator, ports[lo].path, path) != .eq) return null;
+        lo = 0;
+        hi = key.component_requests.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const request = key.component_requests[mid];
+            if (request.parameter < parameter or (request.parameter == parameter and pathOrder(evaluator, request.path, path) == .lt)) lo = mid + 1 else hi = mid;
+        }
+        return lo < key.component_requests.len and key.component_requests[lo].parameter == parameter and pathOrder(evaluator, key.component_requests[lo].path, path) == .eq;
+    }
+
+    fn seed(self: @This(), source_ty: TypeId, supplied: RequestValues.Seed, evaluator: *RequestViewEvaluator, path: RequestViewEvaluator.PathId) !?bool {
+        const flow = self.summaries.flow;
+        var current = supplied.pattern;
+        var ty = source_ty;
+        var remaining = path;
+        var inherited = false;
+        var visited: std.ArrayList(RequestViewEvaluator.SeedQuery) = .empty;
+        defer visited.deinit(evaluator.gpa);
+        const answer: ?bool = result: while (true) {
+            const query: RequestViewEvaluator.SeedQuery = .{
+                .pattern = current,
+                .context = supplied.context,
+                .ty = ty,
+                .path = remaining,
+                .inherited = inherited,
+            };
+            if (evaluator.seed_results.get(query)) |known| break :result switch (known) {
+                .no => false,
+                .unknown => null,
+                .yes => true,
+            };
+            try visited.append(evaluator.gpa, query);
+            if (remaining == .root) {
+                if (inherited) break :result true;
+                if (current == .ordinary) break :result false;
+                const patterns = &flow.type_uses.patterns;
+                const index = @intFromEnum(current) - 1;
+                break :result switch (patterns.nodes.items(.kind)[index]) {
+                    .array => patterns.nodes.items(.requested)[index],
+                    .nominal, .callable => false,
+                    .parameter, .call_input, .creator_result, .projection, .admission, .joined => null,
+                };
+            }
+            if (@import("builtin").is_test) evaluator.work.seed_steps += 1;
+            if (current == .ordinary and !inherited) break :result false;
+            const part = evaluator.paths.items[@intFromEnum(remaining) - 1];
+            remaining = part.tail;
+            const parent = RequestValues.ordinaryType(flow, ty);
+            var request = inherited;
+            if (current != .ordinary) {
+                const index = @intFromEnum(current) - 1;
+                const patterns = &flow.type_uses.patterns;
+                switch (patterns.nodes.items(.kind)[index]) {
+                    .parameter, .call_input, .creator_result, .projection, .admission, .joined => break :result null,
+                    .array => request = request or patterns.nodes.items(.requested)[index],
+                    .nominal => {},
+                    .callable => break :result null,
+                }
+                current = try RequestValues.childPattern(flow, ty, .{ .pattern = current, .context = supplied.context, .kind = supplied.kind }, part.head) orelse break :result null;
+            }
+            // The normalizer above can intern substituted types. Reacquire
+            // the pool view rather than keeping its borrowed slices across it.
+            const view = flow.out.pool.view();
+            ty = switch (part.head) {
+                .field => |ordinal| switch (view.get(parent)) {
+                    .struct_ => view.fieldType(parent, ordinal.index()),
+                    else => break :result null,
+                },
+                .element => RequestValues.elementType(flow, parent) orelse break :result null,
+                .type_argument => break :result null,
+                .creator_result => requestCreatorResult(&view, parent) orelse break :result null,
+                .payload => |payload| if (view.get(parent) == .enum_) view.variantFieldType(parent, @intFromEnum(payload.variant), payload.index) else break :result null,
+            };
+            inherited = request and componentReceivesRootRequest(&view, part.head, ty);
+        };
+        const state: RequestViewEvaluator.Answer = if (answer) |known| (if (known) .yes else .no) else .unknown;
+        for (visited.items) |query| try evaluator.seed_results.put(evaluator.gpa, query, state);
+        return answer;
+    }
+};
+
+// Annotation overlays use the existing canonical support set, rather than
+// copying every inherited seed along every value/call path.
+const RequestProfileSeeds = struct {
+    const Supports = RepresentationFacts.Supports;
+    const SupportId = RepresentationFacts.SupportId;
+    const OriginId = RepresentationFacts.OriginId;
+    const Written = struct { supplied: RequestValues.Seed, owner: InstanceId };
+    const Leaf = union(enum) { unknown, written: Written };
+    const Projection = struct { ty: TypeId, step: ComponentProjection };
+    const Transform = struct {
+        memo: std.AutoHashMapUnmanaged(SupportId, SupportId) = .empty,
+        visits: usize = 0,
+    };
+    gpa: std.mem.Allocator,
+    flow: *RequestFlow,
+    store: Supports,
+    leaves: std.ArrayList(Leaf) = .empty,
+    known: std.AutoHashMapUnmanaged(Leaf, OriginId) = .empty,
+    projections: std.AutoHashMapUnmanaged(Projection, *Transform) = .empty,
+    modes: std.AutoHashMapUnmanaged(TypeId, *Transform) = .empty,
+
+    fn init(flow: *RequestFlow) @This() {
+        return .{ .gpa = flow.gpa, .flow = flow, .store = Supports.init(flow.gpa) };
+    }
+
+    fn deinit(self: *@This()) void {
+        var projections = self.projections.valueIterator();
+        while (projections.next()) |entry| {
+            entry.*.memo.deinit(self.gpa);
+            self.gpa.destroy(entry.*);
+        }
+        self.projections.deinit(self.gpa);
+        var modes = self.modes.valueIterator();
+        while (modes.next()) |entry| {
+            entry.*.memo.deinit(self.gpa);
+            self.gpa.destroy(entry.*);
+        }
+        self.modes.deinit(self.gpa);
+        self.leaves.deinit(self.gpa);
+        self.known.deinit(self.gpa);
+        self.store.deinit();
+    }
+
+    fn leaf(self: *@This(), value: Leaf) !SupportId {
+        if (self.known.get(value)) |known| return self.store.input(known);
+        const id = inserted: {
+            const created: OriginId = @enumFromInt(std.math.cast(u32, self.leaves.items.len + 1) orelse return error.OutOfMemory);
+            try self.leaves.append(self.gpa, value);
+            errdefer _ = self.leaves.pop();
+            try self.known.put(self.gpa, value, created);
+            break :inserted created;
+        };
+        // The leaf has transferred to the interner. Later failures leave it
+        // owned there; no error defer removes a published entry.
+        return self.store.input(id);
+    }
+
+    fn written(self: *@This(), seeds: []const RequestValues.Seed, owner: InstanceId) !SupportId {
+        var root: SupportId = .empty;
+        for (seeds) |seed| root = try self.store.join(root, try self.leaf(.{ .written = .{ .supplied = seed, .owner = owner } }));
+        return root;
+    }
+
+    fn transform(self: *@This(), comptime Key: type, index: *std.AutoHashMapUnmanaged(Key, *Transform), key: Key) !*Transform {
+        if (index.get(key)) |known| return known;
+        const result = inserted: {
+            const created = try self.gpa.create(Transform);
+            errdefer self.gpa.destroy(created);
+            created.* = .{};
+            try index.put(self.gpa, key, created);
+            break :inserted created;
+        };
+        return result;
+    }
+
+    fn projected(self: *@This(), root: SupportId, ty: TypeId, step: ComponentProjection) !SupportId {
+        const cached = try self.transform(Projection, &self.projections, .{ .ty = ty, .step = step });
+        const Context = struct {
+            seeds: *RequestProfileSeeds,
+            ty: TypeId,
+            step: ComponentProjection,
+
+            pub fn resolve(context: @This(), origin: OriginId) std.mem.Allocator.Error!SupportId {
+                const seeds = context.seeds;
+                const parent = RequestValues.ordinaryType(seeds.flow, context.ty);
+                const child = childType(seeds.flow, parent, context.step) orelse return seeds.leaf(.unknown);
+                if (origin == .constant) {
+                    const typing = seeds.flow.out.pool.view();
+                    return if (componentReceivesRootRequest(&typing, context.step, child)) seeds.store.input(.constant) else .empty;
+                }
+                const source = seeds.leaves.items[@intFromEnum(origin) - 1];
+                if (source == .unknown) return seeds.leaf(.unknown);
+                const supplied = source.written.supplied;
+                const pattern = try RequestValues.childPattern(seeds.flow, context.ty, supplied, context.step) orelse return seeds.leaf(.unknown);
+                var result = if (pattern == .ordinary) SupportId.empty else try seeds.leaf(.{ .written = .{ .supplied = .{ .pattern = pattern, .context = supplied.context, .kind = supplied.kind }, .owner = source.written.owner } });
+                const patterns = &seeds.flow.type_uses.patterns;
+                if (supplied.pattern != .ordinary) {
+                    const ordinal = @intFromEnum(supplied.pattern) - 1;
+                    if (patterns.nodes.items(.kind)[ordinal] == .array and patterns.nodes.items(.requested)[ordinal]) {
+                        const typing = seeds.flow.out.pool.view();
+                        if (componentReceivesRootRequest(&typing, context.step, child)) result = try seeds.store.join(result, try seeds.store.input(.constant));
+                    }
+                }
+                return result;
+            }
+        };
+        return self.store.map(root, self.gpa, &cached.memo, Context{ .seeds = self, .ty = ty, .step = step }, &cached.visits);
+    }
+
+    fn childType(flow: *RequestFlow, ty: TypeId, step: ComponentProjection) ?TypeId {
+        const parent = RequestValues.ordinaryType(flow, ty);
+        const typing = flow.out.pool.view();
+        return switch (step) {
+            .field => |ordinal| if (typing.get(parent) == .struct_) typing.fieldType(parent, ordinal.index()) else null,
+            .element => RequestValues.elementType(flow, parent),
+            .type_argument => |ordinal| requestTypeArgument(&typing, parent, ordinal),
+            .creator_result => requestCreatorResult(&typing, parent),
+            .payload => |part| if (typing.get(parent) == .enum_) typing.variantFieldType(parent, @intFromEnum(part.variant), part.index) else null,
+        };
+    }
+
+    fn mode(self: *@This(), root: SupportId, ty: TypeId) !RequestProfiles.Mode {
+        const cached = try self.transform(TypeId, &self.modes, ty);
+        const Context = struct {
+            seeds: *RequestProfileSeeds,
+            pub fn resolve(context: @This(), origin: OriginId) std.mem.Allocator.Error!SupportId {
+                const seeds = context.seeds;
+                if (origin == .constant) return seeds.store.input(.constant);
+                const source = seeds.leaves.items[@intFromEnum(origin) - 1];
+                if (source == .unknown) return seeds.leaf(.unknown);
+                const pattern = source.written.supplied.pattern;
+                if (pattern == .ordinary) return .empty;
+                const patterns = &seeds.flow.type_uses.patterns;
+                const ordinal = @intFromEnum(pattern) - 1;
+                return switch (patterns.nodes.items(.kind)[ordinal]) {
+                    .array => if (patterns.nodes.items(.requested)[ordinal]) seeds.store.input(.constant) else .empty,
+                    .nominal, .callable => .empty,
+                    .parameter => selected: {
+                        const parameter = patterns.nodes.items(.parameter_key)[ordinal];
+                        const owner = source.written.owner;
+                        const logical = seeds.flow.logical_origins.get(owner) orelse owner;
+                        if (source.written.supplied.context != logical) break :selected seeds.leaf(.unknown);
+                        const facts = seeds.flow.out.builder.representation_facts.get(logical) orelse break :selected seeds.leaf(.unknown);
+                        // Only an already demanded numeric root has a closed negative domain.
+                        if (!facts.type_parameters.contains(parameter)) break :selected seeds.leaf(.unknown);
+                        const requested = seeds.flow.out.builder.instances.items[owner.index()].key.type_requests;
+                        const needle: TypeRequest = .{ .parameter = parameter, .path = &.{} };
+                        var lo: usize = 0;
+                        var hi = requested.len;
+                        while (lo < hi) {
+                            const mid = lo + (hi - lo) / 2;
+                            if (typeRequestLess({}, requested[mid], needle)) lo = mid + 1 else hi = mid;
+                        }
+                        if (lo < requested.len and std.meta.eql(requested[lo].parameter, parameter) and requested[lo].path.len == 0) break :selected seeds.store.input(.constant);
+                        if (source.written.supplied.kind == .construction and parameter.kind == .written) {
+                            var hint = parameter;
+                            hint.kind = .construction;
+                            if (!facts.type_parameters.contains(hint)) break :selected seeds.leaf(.unknown);
+                            const hinted: TypeRequest = .{ .parameter = hint, .path = &.{} };
+                            lo = 0;
+                            hi = requested.len;
+                            while (lo < hi) {
+                                const mid = lo + (hi - lo) / 2;
+                                if (typeRequestLess({}, requested[mid], hinted)) lo = mid + 1 else hi = mid;
+                            }
+                            if (lo < requested.len and std.meta.eql(requested[lo].parameter, hint) and requested[lo].path.len == 0) break :selected seeds.store.input(.constant);
+                        }
+                        break :selected .empty;
+                    },
+                    .call_input, .creator_result, .projection, .admission, .joined => seeds.leaf(.unknown),
+                };
+            }
+        };
+        const mapped = try self.store.map(root, self.gpa, &cached.memo, Context{ .seeds = self }, &cached.visits);
+        if (self.store.contains(mapped, .constant)) return .requested;
+        return if (mapped == .empty) .ordinary else .unknown;
+    }
+};
+
+/// Prototype of closed input profiles. Source/origin interpretation stays in
+/// this producer; only logical shape, answers and demanded transitions survive.
+const RequestProfileBuilder = struct {
+    const FactId = RepresentationFacts.FactId;
+    const Id = RequestProfileId;
+    const Mode = RequestProfiles.Mode;
+    const Seeds = RequestProfileSeeds;
+    const SupportId = RepresentationFacts.SupportId;
+    const OriginId = RepresentationFacts.OriginId;
+    const EnvironmentId = enum(u32) { none = 0, _ };
+    const FamilyId = enum(u32) { _ };
+    const Birth = struct { caller: InstanceId, call: usize };
+    const TypeContextId = enum(u32) { _ };
+    const TypeContext = struct { logical: InstanceId, requests: []const TypeRequest };
+    const TypeContextHash = struct {
+        pub fn hash(_: @This(), value: TypeContext) u64 {
+            var h: std.hash.Wyhash = .init(0);
+            std.hash.autoHash(&h, value.logical);
+            hashTypeRequests(&h, value.requests);
+            return h.final();
+        }
+        pub fn eql(_: @This(), a: TypeContext, b: TypeContext) bool {
+            return a.logical == b.logical and typeRequestsEqual(a.requests, b.requests);
+        }
+    };
+    const Frames = RepresentationFacts.VersionMap(TypeContextId, InstanceId);
+    const Trace = struct { root: Frames.Root = .empty, depth: usize = 0 };
+    const EnvironmentKey = struct { family: FamilyId, owner: InstanceId };
+    const Derived = struct { family: FamilyId, birth: Birth };
+    const CallBinding = struct { caller: InstanceId, environment: EnvironmentId, call: usize };
+    const Environment = struct { owner: InstanceId, inputs: []Id = &.{}, derived: ?Derived = null, call: ?CallBinding = null, loops: SupportId = .empty };
+    const MatchKey = struct { logical: InstanceId, type_context: TypeContextId, site: ExprId, placement: ?@import("../ownership/cfg.zig").Placement };
+    const Match = struct { memo: std.AutoHashMapUnmanaged(SupportId, SupportId) = .empty, visits: usize = 0 };
+    const Registry = struct { root: SupportId, parameter: u32, ty: TypeId };
+    const Family = struct { site: ExprId, placement: ?@import("../ownership/cfg.zig").Placement, logical: InstanceId, type_context: TypeContextId, variables: []Id, templates: []Id, arguments: []const FactId, environment: EnvironmentId, anchor: InstanceId };
+    const Recurrence = struct { family: FamilyId, parameter: u32 };
+    const Source = struct { view: RequestViewGraph.Id, owner: InstanceId, environment: EnvironmentId = .none };
+    const Field = struct { parent: Id, step: ComponentProjection };
+    const Alternatives = struct { root: SupportId, step: ComponentProjection, parent_type: TypeId };
+    const Query = union(enum) { source: Source, field: Field, alternatives: Alternatives, registry: Registry };
+    const Opaque = struct { boundary: RequestViewGraph.Id, owner: InstanceId, ty: TypeId, seeds: SupportId, base: Mode };
+    const Overlay = struct { parent: Id, ty: TypeId, seeds: SupportId };
+    const Leaf = struct { ty: TypeId, mode: Mode };
+    const Recipe = union(enum) { leaf, unavailable, product: Source, boundary: Opaque, overlay: Overlay, alternatives: SupportId, recurrence: Recurrence };
+    const ChoiceKey = struct { ty: TypeId, root: SupportId };
+    const DecorationKey = struct { ty: TypeId, seeds: SupportId };
+    const Decoration = struct { memo: std.AutoHashMapUnmanaged(SupportId, SupportId) = .empty, visits: usize = 0 };
+    const Meta = struct { recipe: Recipe, seeds: SupportId = .empty, ancestry: SupportId = .empty, loops: SupportId = .empty };
+    const Frame = struct {
+        query: Query,
+        entered: bool = false,
+        active: bool = false,
+        project_after: bool = false,
+        direct: ?Id = null,
+        dependencies: std.ArrayList(Query) = .empty,
+        answers: std.ArrayList(Id) = .empty,
+        cursor: usize = 0,
+    };
+    gpa: std.mem.Allocator,
+    summaries: *RequestSummaries,
+    seeds: Seeds,
+    provenance: RepresentationFacts.Supports,
+    loop_origins: RepresentationFacts.Supports,
+    context_loops: std.AutoHashMapUnmanaged(InstanceId, SupportId) = .empty,
+    births: std.AutoHashMapUnmanaged(InstanceId, Birth) = .empty,
+    traces: std.AutoHashMapUnmanaged(InstanceId, Trace) = .empty,
+    frames: Frames,
+    type_contexts: std.HashMapUnmanaged(TypeContext, TypeContextId, TypeContextHash, std.hash_map.default_max_load_percentage) = .empty,
+    annotation_owners: std.AutoHashMapUnmanaged(TypeContextId, InstanceId) = .empty,
+    family_environments: std.AutoHashMapUnmanaged(EnvironmentKey, EnvironmentId) = .empty,
+    call_environments: std.AutoHashMapUnmanaged(CallBinding, EnvironmentId) = .empty,
+    result_calls: std.AutoHashMapUnmanaged(RequestViewGraph.Id, usize) = .empty,
+    matches: std.AutoHashMapUnmanaged(MatchKey, *Match) = .empty,
+    alternatives: RepresentationFacts.Supports,
+    choices: std.AutoHashMapUnmanaged(ChoiceKey, Id) = .empty,
+    decorations: std.AutoHashMapUnmanaged(DecorationKey, *Decoration) = .empty,
+    environments: std.ArrayList(Environment) = .empty,
+    families: std.ArrayList(Family) = .empty,
+    productions: std.AutoHashMapUnmanaged(RequestViewGraph.Id, OriginId) = .empty,
+    context_ancestry: std.AutoHashMapUnmanaged(InstanceId, SupportId) = .empty,
+    metadata: std.ArrayList(Meta) = .empty,
+    results: std.AutoHashMapUnmanaged(Query, Id) = .empty,
+    active: std.AutoHashMapUnmanaged(Query, void) = .empty,
+    leaves: std.AutoHashMapUnmanaged(Leaf, Id) = .empty,
+    boundaries: std.AutoHashMapUnmanaged(Opaque, Id) = .empty,
+    overlays: std.AutoHashMapUnmanaged(Overlay, Id) = .empty,
+
+    fn init(summaries: *RequestSummaries) !@This() {
+        var self: @This() = .{ .gpa = summaries.gpa, .summaries = summaries, .seeds = Seeds.init(summaries.flow), .provenance = .init(summaries.gpa), .loop_origins = .init(summaries.gpa), .frames = .init(summaries.gpa), .alternatives = .init(summaries.gpa) };
+        errdefer self.deinit();
+        const ordinary = try self.add(.poison, .ordinary, .{ .recipe = .leaf });
+        std.debug.assert(ordinary == .ordinary);
+        for (summaries.flow.calls.items, 0..) |call, ordinal| {
+            const result = call.result orelse continue;
+            const target = summaries.flow.out.builder.instances.items[call.logical.index()].key;
+            // Certified mask operations already have their canonical request summary.
+            if (target.body == .declaration and summaries.flow.typing.raw_accesses.array_masks.operationOf(target.body.declaration) != null) continue;
+            const view = summaries.flow.views.by_fact.get(result) orelse continue;
+            std.debug.assert(!self.result_calls.contains(view));
+            try self.result_calls.put(self.gpa, view, ordinal);
+        }
+        return self;
+    }
+    fn deinit(self: *@This()) void {
+        self.seeds.deinit();
+        self.provenance.deinit();
+        self.loop_origins.deinit();
+        self.context_loops.deinit(self.gpa);
+        self.births.deinit(self.gpa);
+        self.traces.deinit(self.gpa);
+        self.frames.deinit();
+        var type_contexts = self.type_contexts.keyIterator();
+        while (type_contexts.next()) |key| freeTypeRequests(self.gpa, key.requests);
+        self.type_contexts.deinit(self.gpa);
+        self.annotation_owners.deinit(self.gpa);
+        self.family_environments.deinit(self.gpa);
+        self.call_environments.deinit(self.gpa);
+        self.result_calls.deinit(self.gpa);
+        var matches = self.matches.valueIterator();
+        while (matches.next()) |entry| {
+            entry.*.memo.deinit(self.gpa);
+            self.gpa.destroy(entry.*);
+        }
+        self.matches.deinit(self.gpa);
+        self.alternatives.deinit();
+        self.choices.deinit(self.gpa);
+        var decorations = self.decorations.valueIterator();
+        while (decorations.next()) |decoration| {
+            decoration.*.memo.deinit(self.gpa);
+            self.gpa.destroy(decoration.*);
+        }
+        self.decorations.deinit(self.gpa);
+        for (self.environments.items) |environment| self.gpa.free(environment.inputs);
+        self.environments.deinit(self.gpa);
+        for (self.families.items) |family| {
+            self.gpa.free(family.variables);
+            self.gpa.free(family.templates);
+        }
+        self.families.deinit(self.gpa);
+        self.productions.deinit(self.gpa);
+        self.context_ancestry.deinit(self.gpa);
+        self.metadata.deinit(self.gpa);
+        self.results.deinit(self.gpa);
+        self.active.deinit(self.gpa);
+        self.leaves.deinit(self.gpa);
+        self.boundaries.deinit(self.gpa);
+        self.overlays.deinit(self.gpa);
+    }
+    fn table(self: *@This()) *RequestProfiles {
+        return &self.summaries.flow.out.builder.request_profiles;
+    }
+    fn ty(self: *@This(), id: Id) TypeId {
+        return self.table().nodes.items(.logical_type)[id.index()];
+    }
+    fn mode(self: *@This(), id: Id) Mode {
+        return if (id == .none) .unknown else self.table().nodes.items(.mode)[id.index()];
+    }
+    fn merge(a: Mode, b: Mode) Mode {
+        return if (a == .requested or b == .requested) .requested else if (a == .unknown or b == .unknown) .unknown else .ordinary;
+    }
+    fn plain(self: *@This(), supplied: TypeId) TypeId {
+        return RequestValues.ordinaryType(self.summaries.flow, supplied);
+    }
+    fn add(self: *@This(), supplied: TypeId, answer: Mode, meta: Meta) !Id {
+        std.debug.assert(self.metadata.items.len == self.table().nodes.len);
+        const id = try self.table().add(self.gpa, self.plain(supplied), answer);
+        errdefer _ = self.table().nodes.pop();
+        try self.metadata.append(self.gpa, meta);
+        return id;
+    }
+    fn leaf(self: *@This(), supplied: TypeId, answer: Mode) !Id {
+        const key: Leaf = .{ .ty = self.plain(supplied), .mode = answer };
+        if (self.leaves.get(key)) |known| return known;
+        const id = try self.add(key.ty, answer, .{ .recipe = if (answer == .unknown) .unavailable else .leaf });
+        try self.leaves.put(self.gpa, key, id);
+        return id;
+    }
+    fn numericLeaf(self: *@This(), supplied: TypeId) bool {
+        const flow = self.summaries.flow;
+        return switch (flow.out.pool.get(self.plain(supplied))) {
+            .array => |array| switch (flow.out.pool.get(array.element)) {
+                .integer, .float, .boolean, .unit, .never => true,
+                else => false,
+            },
+            else => false,
+        };
+    }
+    fn scalar(self: *@This(), supplied: TypeId) bool {
+        return switch (self.summaries.flow.out.pool.get(self.plain(supplied))) {
+            .integer, .float, .boolean, .unit, .never => true,
+            else => false,
+        };
+    }
+    fn unavailable(self: *@This(), supplied: TypeId) !Id {
+        return self.leaf(supplied, if (self.scalar(supplied)) .ordinary else .unknown);
+    }
+    // A deliberately narrow negative proof: only primitive leaves and a
+    // complete flat constructed record. Recursive/opaque/unknown structure is
+    // not considered ordinary merely because its current root bit is false.
+    fn flatOrdinary(self: *@This(), id: Id) !bool {
+        if (id == .none) return false;
+        if (id == .ordinary) return true;
+        if (self.mode(id) != .ordinary) return false;
+        const meta = self.metadata.items[id.index()];
+        if (meta.recipe == .leaf) return self.numericLeaf(self.ty(id)) or self.scalar(self.ty(id));
+        const base = if (meta.recipe == .overlay) meta.recipe.overlay.parent else id;
+        if (base == .none or self.metadata.items[base.index()].recipe != .product) return false;
+        const origin = self.metadata.items[base.index()].recipe.product;
+        const view = self.summaries.flow.views.nodes.get(origin.view.index());
+        const shape = self.summaries.flow.out.pool.get(self.ty(id));
+        if (shape != .struct_ or view.fields.count() != shape.struct_.field_count) return false;
+        var fields = view.fields.keyIterator();
+        while (fields.next()) |step| {
+            const child = try self.resolve(.{ .field = .{ .parent = id, .step = step.* } });
+            if (child == .none or self.mode(child) != .ordinary) return false;
+            if (child != .ordinary and self.metadata.items[child.index()].recipe != .leaf) return false;
+            if (child != .ordinary and !self.numericLeaf(self.ty(child)) and !self.scalar(self.ty(child))) return false;
+        }
+        return true;
+    }
+    fn choice(self: *@This(), supplied: TypeId, inputs: []const Id) !Id {
+        var root: SupportId = .empty;
+        var answer: Mode = .ordinary;
+        var ancestry_root: SupportId = .empty;
+        var loop_root: SupportId = .empty;
+        for (inputs) |provided| {
+            const input = if (provided == .none) try self.unavailable(supplied) else provided;
+            answer = merge(answer, self.mode(input));
+            ancestry_root = try self.provenance.join(ancestry_root, self.metadata.items[input.index()].ancestry);
+            loop_root = try self.loop_origins.join(loop_root, self.metadata.items[input.index()].loops);
+            const recipe = self.metadata.items[input.index()].recipe;
+            root = try self.alternatives.join(root, if (recipe == .alternatives) recipe.alternatives else try self.alternatives.input(@enumFromInt(@intFromEnum(input))));
+        }
+        if (root == .empty) return .none;
+        switch (self.alternatives.parts(root)) {
+            .origin => |origin| return @enumFromInt(@intFromEnum(origin)),
+            else => {},
+        }
+        if (self.numericLeaf(supplied) or self.scalar(supplied)) return self.leaf(supplied, if (self.scalar(supplied)) .ordinary else answer);
+        const key: ChoiceKey = .{ .ty = self.plain(supplied), .root = root };
+        if (self.choices.get(key)) |known| return known;
+        const id = try self.add(supplied, answer, .{ .recipe = .{ .alternatives = root }, .ancestry = ancestry_root, .loops = loop_root });
+        try self.choices.put(self.gpa, key, id);
+        return id;
+    }
+
+    // First prototype: close a same-logical-body recursive call after a
+    // constructor production actually feeds itself. Free callers retain
+    // distinct environments; this does not coalesce storage origins.
+    fn typeContext(self: *@This(), logical: InstanceId, requests: []const TypeRequest) !TypeContextId {
+        const key: TypeContext = .{ .logical = logical, .requests = requests };
+        if (self.type_contexts.get(key)) |known| return known;
+        const owned = try copyTypeRequests(self.gpa, requests);
+        errdefer freeTypeRequests(self.gpa, owned);
+        const id: TypeContextId = @enumFromInt(std.math.cast(u32, self.type_contexts.count()) orelse return error.OutOfMemory);
+        try self.type_contexts.put(self.gpa, .{ .logical = logical, .requests = owned }, id);
+        return id;
+    }
+
+    fn noteBirth(self: *@This(), target: InstanceId, caller: InstanceId, call: usize) !void {
+        // Exploratory only: a repeated codegen key is not enough to prove
+        // equivalence of unresolved incoming origin environments. General
+        // publication requires independent call-binding identity here.
+        if (self.births.contains(target)) return;
+        const logical = self.summaries.flow.logical_origins.get(caller) orelse caller;
+        const parent = self.traces.get(caller) orelse Trace{};
+        const type_context = try self.typeContext(logical, self.summaries.flow.out.builder.instances.items[caller.index()].key.type_requests);
+        const root = try self.frames.put(parent.root, type_context, caller);
+        try self.births.put(self.gpa, target, .{ .caller = caller, .call = call });
+        try self.traces.put(self.gpa, target, .{ .root = root, .depth = std.math.add(usize, parent.depth, 1) catch return error.OutOfMemory });
+    }
+    fn loops(self: *@This(), owner: InstanceId) !SupportId {
+        if (self.context_loops.get(owner)) |known| return known;
+        const key = self.summaries.flow.out.builder.instances.items[owner.index()].key;
+        var root: SupportId = .empty;
+        for (key.input_profiles) |profile| if (profile != .none) {
+            root = try self.loop_origins.join(root, self.metadata.items[profile.index()].loops);
+        };
+        try self.context_loops.put(self.gpa, owner, root);
+        return root;
+    }
+    fn environmentFor(self: *@This(), family: FamilyId, owner: InstanceId) !EnvironmentId {
+        const key: EnvironmentKey = .{ .family = family, .owner = owner };
+        if (self.family_environments.get(key)) |known| return known;
+        const birth = self.births.get(owner) orelse @panic("prototype: matched recursive source environment has no checked call binding");
+        const entry = self.families.items[@intFromEnum(family)];
+        const inherited = self.environments.items[@intFromEnum(self.family_environments.get(.{ .family = family, .owner = entry.anchor }).?) - 1].loops;
+        const id: EnvironmentId = @enumFromInt(std.math.cast(u32, self.environments.items.len + 1) orelse return error.OutOfMemory);
+        try self.environments.append(self.gpa, .{ .owner = owner, .derived = .{ .family = family, .birth = birth }, .loops = inherited });
+        try self.family_environments.put(self.gpa, key, id);
+        return id;
+    }
+    fn matching(self: *@This(), root: SupportId, key: MatchKey) !SupportId {
+        if (root == .empty) return .empty;
+        const cached = self.matches.get(key) orelse create: {
+            const value = try self.gpa.create(Match);
+            errdefer self.gpa.destroy(value);
+            value.* = .{};
+            try self.matches.put(self.gpa, key, value);
+            break :create value;
+        };
+        const Context = struct {
+            profiles: *RequestProfileBuilder,
+            key: MatchKey,
+            pub fn resolve(context: @This(), origin: OriginId) std.mem.Allocator.Error!SupportId {
+                const family = context.profiles.families.items[@intFromEnum(origin) - 1];
+                return if (family.logical == context.key.logical and family.type_context == context.key.type_context and family.site == context.key.site and std.meta.eql(family.placement, context.key.placement)) context.profiles.loop_origins.input(origin) else .empty;
+            }
+        };
+        return self.loop_origins.map(root, self.gpa, &cached.memo, Context{ .profiles = self, .key = key }, &cached.visits);
+    }
+
+    fn bindRecursive(self: *@This(), owner: InstanceId, logical: InstanceId, call: *const RequestFlow.Call, type_requests: []const TypeRequest, profiles: []Id) !void {
+        const flow = self.summaries.flow;
+        const current_logical = flow.logical_origins.get(owner) orelse owner;
+        const current_trace = self.traces.get(owner) orelse Trace{};
+        const current_scope = try self.typeContext(current_logical, flow.out.builder.instances.items[owner.index()].key.type_requests);
+        const target_scope = try self.typeContext(logical, type_requests);
+        const anchor = if (current_scope == target_scope) owner else self.frames.get(current_trace.root, target_scope) orelse return;
+        const current = flow.out.builder.instances.items[anchor.index()].key;
+        const matched_families = try self.matching(try self.loops(owner), .{ .logical = logical, .type_context = target_scope, .site = call.sourceExpression().?, .placement = call.placement });
+        if (matched_families != .empty) {
+            for (profiles, 0..) |*profile, ordinal| {
+                const shape = if (profile.* == .none or profile.* == .ordinary) flow.views.nodes.get(flow.views.by_fact.get(call.arguments[ordinal]).?.index()).ty else self.ty(profile.*);
+                profile.* = try self.resolve(.{ .registry = .{ .root = matched_families, .parameter = @intCast(ordinal), .ty = shape } });
+            }
+            return;
+        }
+        const inherited = try self.ancestry(anchor);
+        const anchor_depth = (self.traces.get(anchor) orelse Trace{}).depth;
+        var feedback = false;
+        for (profiles) |profile| {
+            if (profile == .none or profile == .ordinary) continue;
+            var recipe = self.metadata.items[profile.index()].recipe;
+            if (recipe == .overlay) recipe = self.metadata.items[recipe.overlay.parent.index()].recipe;
+            if (recipe != .product or recipe.product.environment != .none) continue;
+            const origin = recipe.product.owner;
+            const origin_logical = flow.logical_origins.get(origin) orelse origin;
+            const origin_scope = try self.typeContext(origin_logical, flow.out.builder.instances.items[origin.index()].key.type_requests);
+            const on_segment = origin == owner or self.frames.get(current_trace.root, origin_scope) == origin;
+            const origin_depth = (self.traces.get(origin) orelse Trace{}).depth;
+            if (on_segment and origin_depth >= anchor_depth and self.provenance.contains(inherited, try self.production(recipe.product.view))) feedback = true;
+        }
+        if (!feedback) return;
+        var variables_owned = true;
+        const variables = try self.gpa.alloc(Id, profiles.len);
+        errdefer if (variables_owned) self.gpa.free(variables);
+        var templates_owned = true;
+        const templates = try self.gpa.alloc(Id, profiles.len);
+        errdefer if (templates_owned) self.gpa.free(templates);
+        @memset(templates, .none);
+        const family_id: FamilyId = @enumFromInt(std.math.cast(u32, self.families.items.len) orelse return error.OutOfMemory);
+        const family_loops = try self.loop_origins.join(try self.loops(anchor), try self.loop_origins.input(@enumFromInt(@as(u32, @intFromEnum(family_id)) + 1)));
+        for (profiles, variables, 0..) |profile, *variable, ordinal| {
+            variable.* = try self.add(if (profile == .none or profile == .ordinary) flow.views.nodes.get(flow.views.by_fact.get(call.arguments[ordinal]).?.index()).ty else self.ty(profile), self.mode(profile), .{ .recipe = .{ .recurrence = .{ .family = family_id, .parameter = @intCast(ordinal) } }, .loops = family_loops });
+        }
+        var inputs_owned = true;
+        const inputs = try self.gpa.alloc(Id, profiles.len);
+        errdefer if (inputs_owned) self.gpa.free(inputs);
+        for (inputs, variables, 0..) |*input, variable, ordinal| {
+            const previous = if (ordinal < current.input_profiles.len) current.input_profiles[ordinal] else RequestProfileId.ordinary;
+            input.* = try self.choice(self.ty(variable), &.{ previous, variable });
+        }
+        const environment: EnvironmentId = @enumFromInt(std.math.cast(u32, self.environments.items.len + 1) orelse return error.OutOfMemory);
+        try self.environments.append(self.gpa, .{ .owner = anchor, .inputs = inputs, .loops = family_loops });
+        inputs_owned = false;
+        // Ownership is transferred before later recursive interpretation.
+        try self.families.append(self.gpa, .{ .site = call.sourceExpression().?, .placement = call.placement, .logical = logical, .type_context = target_scope, .variables = variables, .templates = templates, .arguments = call.arguments, .environment = environment, .anchor = anchor });
+        variables_owned = false;
+        templates_owned = false;
+        try self.family_environments.put(self.gpa, .{ .family = family_id, .owner = anchor }, environment);
+        const template_environment = try self.environmentFor(family_id, owner);
+        self.families.items[@intFromEnum(family_id)].environment = template_environment;
+        for (call.arguments, 0..) |fact, ordinal| {
+            const view = flow.views.by_fact.get(fact) orelse continue;
+            const template = try self.resolve(.{ .source = .{ .view = view, .owner = owner, .environment = template_environment } });
+            self.families.items[@intFromEnum(family_id)].templates[ordinal] = template;
+            if (template != .none) self.table().nodes.items(.mode)[variables[ordinal].index()] = self.mode(template);
+        }
+        @memcpy(profiles, variables);
+    }
+
+    fn annotation(self: *@This(), parent: Id, supplied: TypeId, extra: SupportId) std.mem.Allocator.Error!Id {
+        if (extra == .empty) return parent;
+        const shape = self.plain(supplied);
+        const held = if (parent == .none) SupportId.empty else self.metadata.items[parent.index()].seeds;
+        const joined = try self.seeds.store.join(held, extra);
+        if (parent != .none and joined == held) return parent;
+        const request = try self.seeds.mode(joined, shape);
+        const answer = merge(self.mode(parent), request);
+        if (self.numericLeaf(shape) or self.scalar(shape)) return self.leaf(shape, if (self.scalar(shape)) .ordinary else answer);
+        const base = if (parent != .none and self.metadata.items[parent.index()].recipe == .overlay) self.metadata.items[parent.index()].recipe.overlay.parent else parent;
+        if (base != .none and self.metadata.items[base.index()].recipe == .alternatives) {
+            const decoration_key: DecorationKey = .{ .ty = shape, .seeds = joined };
+            const decoration = self.decorations.get(decoration_key) orelse create: {
+                const made = try self.gpa.create(Decoration);
+                errdefer self.gpa.destroy(made);
+                made.* = .{};
+                try self.decorations.put(self.gpa, decoration_key, made);
+                break :create made;
+            };
+            const Context = struct {
+                profiles: *RequestProfileBuilder,
+                ty: TypeId,
+                seeds: SupportId,
+                pub fn resolve(context: @This(), origin: OriginId) std.mem.Allocator.Error!SupportId {
+                    const decorated = try context.profiles.annotation(@enumFromInt(@intFromEnum(origin)), context.ty, context.seeds);
+                    const recipe = context.profiles.metadata.items[decorated.index()].recipe;
+                    return if (recipe == .alternatives) recipe.alternatives else context.profiles.alternatives.input(@enumFromInt(@intFromEnum(decorated)));
+                }
+            };
+            const root = try self.alternatives.map(self.metadata.items[base.index()].recipe.alternatives, self.gpa, &decoration.memo, Context{ .profiles = self, .ty = shape, .seeds = joined }, &decoration.visits);
+            switch (self.alternatives.parts(root)) {
+                .origin => |origin| return @enumFromInt(@intFromEnum(origin)),
+                else => {},
+            }
+            const choice_key: ChoiceKey = .{ .ty = shape, .root = root };
+            if (self.choices.get(choice_key)) |known| return known;
+            const result = try self.add(shape, answer, .{ .recipe = .{ .alternatives = root }, .ancestry = self.metadata.items[base.index()].ancestry, .loops = self.metadata.items[base.index()].loops });
+            try self.choices.put(self.gpa, choice_key, result);
+            return result;
+        }
+        const key: Overlay = .{ .parent = base, .ty = shape, .seeds = joined };
+        if (self.overlays.get(key)) |known| return known;
+        const id = try self.add(shape, answer, .{ .recipe = .{ .overlay = key }, .seeds = joined, .ancestry = if (base == .none) .empty else self.metadata.items[base.index()].ancestry, .loops = if (base == .none) .empty else self.metadata.items[base.index()].loops });
+        try self.overlays.put(self.gpa, key, id);
+        return id;
+    }
+    fn opaqueProfile(self: *@This(), key: Opaque) !Id {
+        if (self.boundaries.get(key)) |known| return known;
+        const answer = merge(key.base, try self.seeds.mode(key.seeds, key.ty));
+        const id = if (self.numericLeaf(key.ty) or self.scalar(key.ty))
+            try self.leaf(key.ty, if (self.scalar(key.ty)) .ordinary else answer)
+        else
+            try self.add(key.ty, answer, .{ .recipe = .{ .boundary = key }, .seeds = key.seeds });
+        try self.boundaries.put(self.gpa, key, id);
+        return id;
+    }
+    fn ancestry(self: *@This(), owner: InstanceId) !SupportId {
+        if (self.context_ancestry.get(owner)) |known| return known;
+        var root: SupportId = .empty;
+        const key = self.summaries.flow.out.builder.instances.items[owner.index()].key;
+        for (key.input_profiles) |profile| if (profile != .none) {
+            root = try self.provenance.join(root, self.metadata.items[profile.index()].ancestry);
+        };
+        try self.context_ancestry.put(self.gpa, owner, root);
+        return root;
+    }
+    fn production(self: *@This(), view: RequestViewGraph.Id) !OriginId {
+        if (self.productions.get(view)) |known| return known;
+        const id: OriginId = @enumFromInt(std.math.cast(u32, self.productions.count() + 1) orelse return error.OutOfMemory);
+        try self.productions.put(self.gpa, view, id);
+        return id;
+    }
+    // Written annotations ask only for lexical type-request substitution.
+    // Their identity is independent of the runtime input profile or storage origin.
+    fn annotationOwner(self: *@This(), owner: InstanceId) !InstanceId {
+        const flow = self.summaries.flow;
+        const logical = flow.logical_origins.get(owner) orelse owner;
+        const context = try self.typeContext(logical, flow.out.builder.instances.items[owner.index()].key.type_requests);
+        const entry = try self.annotation_owners.getOrPut(self.gpa, context);
+        if (!entry.found_existing) entry.value_ptr.* = owner;
+        return entry.value_ptr.*;
+    }
+    fn callEnvironment(self: *@This(), binding: CallBinding, target: InstanceId) !EnvironmentId {
+        if (self.call_environments.get(binding)) |known| return known;
+        const id: EnvironmentId = @enumFromInt(std.math.cast(u32, self.environments.items.len + 1) orelse return error.OutOfMemory);
+        try self.environments.append(self.gpa, .{ .owner = target, .call = binding });
+        errdefer _ = self.environments.pop();
+        try self.call_environments.put(self.gpa, binding, id);
+        return id;
+    }
+    fn source(self: *@This(), owner: InstanceId, fact: RepresentationFacts.FactId) !Id {
+        const view = self.summaries.flow.views.by_fact.get(fact) orelse return .none;
+        return self.resolve(.{ .source = .{ .view = view, .owner = owner } });
+    }
+    fn selected(self: *@This(), root: Id, path: []const ComponentProjection) !Id {
+        var at = root;
+        for (path) |step| {
+            if (at == .none) return .none;
+            at = try self.resolve(.{ .field = .{ .parent = at, .step = step } });
+        }
+        return at;
+    }
+    fn prepare(self: *@This(), frame: *Frame) !void {
+        const flow = self.summaries.flow;
+        switch (frame.query) {
+            .source => |query| {
+                const view = flow.views.nodes.get(query.view.index());
+                const fixed = if (view.seeds.items.len == 0) SupportId.empty else try self.seeds.written(view.seeds.items, try self.annotationOwner(query.owner));
+                switch (view.kind) {
+                    .input => {
+                        const key = flow.out.builder.instances.items[query.owner.index()].key;
+                        if (query.environment != .none) {
+                            const environment = self.environments.items[@intFromEnum(query.environment) - 1];
+                            if (environment.call) |binding| {
+                                const site = flow.calls.items[binding.call];
+                                if (view.parameter >= site.arguments.len) {
+                                    frame.direct = try self.annotation(try self.unavailable(view.ty), view.ty, fixed);
+                                    return;
+                                }
+                                const actual = flow.views.by_fact.get(site.arguments[view.parameter]) orelse {
+                                    frame.direct = try self.annotation(try self.unavailable(view.ty), view.ty, fixed);
+                                    return;
+                                };
+                                try frame.dependencies.append(self.gpa, .{ .source = .{ .view = actual, .owner = binding.caller, .environment = binding.environment } });
+                                return;
+                            }
+                            if (environment.derived) |derived| {
+                                const actual_call = flow.calls.items[derived.birth.call];
+                                if (view.parameter >= actual_call.arguments.len) {
+                                    frame.direct = try self.annotation(try self.unavailable(view.ty), view.ty, fixed);
+                                    return;
+                                }
+                                const actual = flow.views.by_fact.get(actual_call.arguments[view.parameter]) orelse {
+                                    frame.direct = try self.annotation(try self.unavailable(view.ty), view.ty, fixed);
+                                    return;
+                                };
+                                try frame.dependencies.append(self.gpa, .{ .source = .{ .view = actual, .owner = derived.birth.caller, .environment = try self.environmentFor(derived.family, derived.birth.caller) } });
+                                return;
+                            }
+                        }
+                        const inputs = if (query.environment == .none) key.input_profiles else self.environments.items[@intFromEnum(query.environment) - 1].inputs;
+                        const base = if (view.parameter < inputs.len) inputs[view.parameter] else null;
+                        frame.direct = if (base) |profile|
+                            try self.annotation(profile, view.ty, fixed)
+                        else
+                            try self.opaqueProfile(.{ .boundary = query.view, .owner = query.owner, .ty = self.plain(view.ty), .seeds = fixed, .base = if (view.parameter < key.representations.len and key.representations[view.parameter]) .requested else .ordinary });
+                    },
+                    .product => {
+                        const inherited = try self.ancestry(query.owner);
+                        const site = try self.production(query.view);
+                        // Local products stay exact. Only an actual recursive
+                        // call binder may create a regular production.
+                        frame.direct = try self.add(view.ty, .ordinary, .{ .recipe = .{ .product = query }, .seeds = fixed, .ancestry = try self.provenance.join(inherited, try self.provenance.input(site)), .loops = if (query.environment == .none) try self.loops(query.owner) else self.environments.items[@intFromEnum(query.environment) - 1].loops });
+                    },
+                    .ordinary => frame.direct = try self.annotation(try self.leaf(view.ty, .ordinary), view.ty, fixed),
+                    .unknown => {
+                        if (self.numericLeaf(view.ty)) if (self.result_calls.get(query.view)) |ordinal| {
+                            const call = flow.calls.items[ordinal];
+                            const facts = flow.out.builder.representation_facts.get(call.logical).?;
+                            // First bounded transfer: a checked source leaf body has no
+                            // recursive/callee substitution and no unresolved type input.
+                            // All other result routes keep their existing unknown answer.
+                            if (self.summaries.body_calls[call.logical.index()].items.len == 0 and facts.type_parameters.count() == 0 and facts.results.items.len != 0) {
+                                if (flow.views.by_fact.get(facts.results.items[0])) |returned| {
+                                    const environment = try self.callEnvironment(.{ .caller = query.owner, .environment = query.environment, .call = ordinal }, call.logical);
+                                    try frame.dependencies.append(self.gpa, .{ .source = .{ .view = returned, .owner = call.logical, .environment = environment } });
+                                    return;
+                                }
+                            }
+                        };
+                        frame.direct = try self.annotation(try self.unavailable(view.ty), view.ty, fixed);
+                    },
+                    .unsupported => frame.direct = try self.annotation(try self.unavailable(view.ty), view.ty, fixed),
+                    .selected => try frame.dependencies.append(self.gpa, .{ .source = .{ .view = view.parent.?, .owner = query.owner, .environment = query.environment } }),
+                    .forward => for (view.sources.items) |input| {
+                        try frame.dependencies.append(self.gpa, .{ .source = .{ .view = input, .owner = query.owner, .environment = query.environment } });
+                    },
+                    .borrowed => {
+                        if (view.parent) |target| try frame.dependencies.append(self.gpa, .{ .source = .{ .view = target, .owner = query.owner, .environment = query.environment } });
+                        for (view.sources.items) |input| try frame.dependencies.append(self.gpa, .{ .source = .{ .view = input, .owner = query.owner, .environment = query.environment } });
+                    },
+                }
+            },
+            .field => |query| {
+                // Compile-time type argument ports are answered by the
+                // existing type-input summary, not a runtime value profile.
+                if (query.step == .type_argument) {
+                    frame.direct = .none;
+                    return;
+                }
+                if (query.parent == .ordinary) {
+                    frame.direct = .ordinary;
+                    return;
+                }
+                if (query.parent == .none) {
+                    frame.direct = .none;
+                    return;
+                }
+                if (self.table().nodes.items(.fields)[query.parent.index()].get(query.step)) |known| {
+                    frame.direct = known;
+                    return;
+                }
+                const meta = self.metadata.items[query.parent.index()];
+                const parent = self.ty(query.parent);
+                const child = Seeds.childType(flow, parent, query.step) orelse {
+                    frame.direct = .none;
+                    return;
+                };
+                const fixed = try self.seeds.projected(meta.seeds, parent, query.step);
+                switch (meta.recipe) {
+                    .boundary => |key| frame.direct = try self.opaqueProfile(.{ .boundary = key.boundary, .owner = key.owner, .ty = self.plain(child), .seeds = fixed, .base = .ordinary }),
+                    .product => |origin| {
+                        const view = flow.views.nodes.get(origin.view.index());
+                        if (view.fields.get(query.step)) |value|
+                            try frame.dependencies.append(self.gpa, .{ .source = .{ .view = value, .owner = origin.owner, .environment = origin.environment } })
+                        else
+                            frame.direct = try self.annotation(try self.unavailable(child), child, fixed);
+                    },
+                    .overlay => |overlay| try frame.dependencies.append(self.gpa, .{ .field = .{ .parent = overlay.parent, .step = query.step } }),
+                    .alternatives => |root| try frame.dependencies.append(self.gpa, .{ .alternatives = .{ .root = root, .step = query.step, .parent_type = parent } }),
+                    .recurrence => |recurrence| {
+                        const family = self.families.items[@intFromEnum(recurrence.family)];
+                        const template = family.templates[recurrence.parameter];
+                        if (template != .none) {
+                            try frame.dependencies.append(self.gpa, .{ .field = .{ .parent = template, .step = query.step } });
+                        } else {
+                            const environment = self.environments.items[@intFromEnum(family.environment) - 1];
+                            const argument = flow.views.by_fact.get(family.arguments[recurrence.parameter]).?;
+                            try frame.dependencies.append(self.gpa, .{ .source = .{ .view = argument, .owner = environment.owner, .environment = family.environment } });
+                            frame.project_after = true;
+                        }
+                    },
+                    .leaf => frame.direct = try self.annotation(try self.leaf(child, if (self.scalar(child)) .ordinary else .unknown), child, fixed),
+                    .unavailable => frame.direct = try self.annotation(try self.unavailable(child), child, fixed),
+                }
+            },
+            .registry => |query| switch (self.loop_origins.parts(query.root)) {
+                .empty => unreachable,
+                .origin => |origin| frame.direct = self.families.items[@intFromEnum(origin) - 1].variables[query.parameter],
+                .branch => |branch| {
+                    try frame.dependencies.append(self.gpa, .{ .registry = .{ .root = branch.zero, .parameter = query.parameter, .ty = query.ty } });
+                    try frame.dependencies.append(self.gpa, .{ .registry = .{ .root = branch.one, .parameter = query.parameter, .ty = query.ty } });
+                },
+            },
+            .alternatives => |query| switch (self.alternatives.parts(query.root)) {
+                .empty => unreachable,
+                .origin => |origin| try frame.dependencies.append(self.gpa, .{ .field = .{ .parent = @enumFromInt(@intFromEnum(origin)), .step = query.step } }),
+                .branch => |branch| {
+                    try frame.dependencies.append(self.gpa, .{ .alternatives = .{ .root = branch.zero, .step = query.step, .parent_type = query.parent_type } });
+                    try frame.dependencies.append(self.gpa, .{ .alternatives = .{ .root = branch.one, .step = query.step, .parent_type = query.parent_type } });
+                },
+            },
+        }
+    }
+    fn finish(self: *@This(), query: Query, answers: []const Id) !Id {
+        const flow = self.summaries.flow;
+        switch (query) {
+            .source => |source_query| {
+                const view = flow.views.nodes.get(source_query.view.index());
+                const fixed = if (view.seeds.items.len == 0) SupportId.empty else try self.seeds.written(view.seeds.items, try self.annotationOwner(source_query.owner));
+                var base: Id = .none;
+                if (view.kind == .selected) {
+                    std.debug.assert(answers.len == 2);
+                    base = answers[1];
+                } else {
+                    var different = false;
+                    var have_source = false;
+                    for (answers) |answer| {
+                        if (!have_source) {
+                            base = answer;
+                            have_source = true;
+                        } else if (base != answer) different = true;
+                    }
+                    if (view.kind == .borrowed and view.parent == null) different = true;
+                    if (different) {
+                        if (self.numericLeaf(view.ty) or self.scalar(view.ty)) {
+                            var merged: Mode = .ordinary;
+                            for (answers) |answer| merged = merge(merged, self.mode(answer));
+                            if (view.kind == .borrowed and view.parent == null) merged = merge(merged, .unknown);
+                            base = try self.leaf(view.ty, merged);
+                        } else base = try self.choice(view.ty, answers);
+                    }
+                }
+                return self.annotation(base, view.ty, fixed);
+            },
+            .registry => |registry| return self.choice(registry.ty, answers),
+            .alternatives => |alternatives| {
+                const child = Seeds.childType(flow, alternatives.parent_type, alternatives.step) orelse return .none;
+                return self.choice(child, answers);
+            },
+            .field => |field| {
+                std.debug.assert(answers.len == 1 or answers.len == 2);
+                const parent = self.ty(field.parent);
+                const child = Seeds.childType(flow, parent, field.step) orelse return .none;
+                const fixed = try self.seeds.projected(self.metadata.items[field.parent.index()].seeds, parent, field.step);
+                return self.annotation(answers[answers.len - 1], child, fixed);
+            },
+        }
+    }
+    fn resolve(self: *@This(), root: Query) std.mem.Allocator.Error!Id {
+        if (self.results.get(root)) |known| return known;
+        var frames: std.ArrayList(Frame) = .empty;
+        defer {
+            for (frames.items) |*frame| {
+                frame.dependencies.deinit(self.gpa);
+                frame.answers.deinit(self.gpa);
+            }
+            frames.deinit(self.gpa);
+        }
+        try frames.append(self.gpa, .{ .query = root });
+        while (frames.items.len != 0) {
+            const top = frames.items.len - 1;
+            if (!frames.items[top].entered) {
+                frames.items[top].entered = true;
+                const query = frames.items[top].query;
+                if (self.active.contains(query)) {
+                    frames.items[top].direct = .none;
+                } else {
+                    try self.active.put(self.gpa, query, {});
+                    frames.items[top].active = true;
+                    try self.prepare(&frames.items[top]);
+                }
+            }
+            if (frames.items[top].direct == null and frames.items[top].cursor < frames.items[top].dependencies.items.len) {
+                const dependency = frames.items[top].dependencies.items[frames.items[top].cursor];
+                if (self.results.get(dependency)) |known| {
+                    try frames.items[top].answers.append(self.gpa, known);
+                    frames.items[top].cursor += 1;
+                } else try frames.append(self.gpa, .{ .query = dependency });
+                continue;
+            }
+            if (frames.items[top].direct == null and frames.items[top].project_after) {
+                frames.items[top].project_after = false;
+                try frames.items[top].dependencies.append(self.gpa, .{ .field = .{ .parent = frames.items[top].answers.items[0], .step = frames.items[top].query.field.step } });
+                continue;
+            }
+            if (frames.items[top].direct == null and frames.items[top].query == .source and frames.items[top].dependencies.items.len == 1) {
+                const view = self.summaries.flow.views.nodes.get(frames.items[top].query.source.view.index());
+                if (view.kind == .selected) {
+                    try frames.items[top].dependencies.append(self.gpa, .{ .field = .{ .parent = frames.items[top].answers.items[0], .step = view.projection } });
+                    continue;
+                }
+            }
+            var leaving = frames.pop().?;
+            defer {
+                leaving.dependencies.deinit(self.gpa);
+                leaving.answers.deinit(self.gpa);
+            }
+            const result = leaving.direct orelse try self.finish(leaving.query, leaving.answers.items);
+            if (leaving.active) {
+                const removed = self.active.remove(leaving.query);
+                std.debug.assert(removed);
+            }
+            try self.results.put(self.gpa, leaving.query, result);
+            if (leaving.query == .field and leaving.query.field.parent != .none)
+                try self.table().nodes.items(.fields)[leaving.query.field.parent.index()].put(self.gpa, leaving.query.field.step, result);
+        }
+        return self.results.get(root).?;
+    }
+};
+
+fn requestOwnerNameOwnership(gpa: std.mem.Allocator, program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, own: DeclId, left: DeclId, right: DeclId) !void {
+    var names: TypeRequestOwnerNames = .{ .program = program, .resolution = resolution };
+    defer names.deinit(gpa);
+    var pool = try Typing.Builder.reopen(gpa, typing);
+    defer pool.deinit();
+    const scope = names.scope(.{ .declaration = own }, &pool);
+    // The context borrows the live builder, not a pool slice invalidated by
+    // symbol construction interning another substituted type.
+    for (1..65) |width| _ = try pool.arrayOf(.u8, @intCast(width));
+    const requests = [_]TypeRequest{
+        .{ .parameter = .{ .owner = right, .ordinal = 0 }, .path = &.{} },
+        .{ .parameter = .{ .owner = left, .ordinal = 0 }, .path = &.{.element} },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try appendTypeRequests(gpa, &out, &requests, scope);
+    const first = try names.declaration(gpa, &pool.view(), left);
+    const again = try names.declaration(gpa, &pool.view(), left);
+    try testing.expectEqual(first.ptr, again.ptr);
+    try testing.expectEqual(@as(u32, 2), names.names.count());
+    try testing.expect(std.mem.indexOf(u8, out.items, ";_alpha") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, ";_beta") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, ";_alpha").? < std.mem.indexOf(u8, out.items, ";_beta").?);
+}
+
+fn callableSourcePatternOwnership(gpa: std.mem.Allocator) !void {
+    var patterns: RequestPatterns = .{};
+    defer patterns.deinit(gpa);
+    const array = try patterns.array(gpa, true, .ordinary);
+    const input = try patterns.callable(gpa, &.{ array, .ordinary });
+    const output = try patterns.callable(gpa, &.{ .ordinary, array });
+    try std.testing.expect(input != output);
+    try std.testing.expectEqual(output, try patterns.callable(gpa, &.{ .ordinary, array }));
+    try std.testing.expectEqual(@as(?RequestPatterns.Id, .ordinary), patterns.callableResult(input));
+    try std.testing.expectEqual(@as(?RequestPatterns.Id, array), patterns.callableResult(output));
+    try std.testing.expectEqual(RequestPatterns.Id.ordinary, try patterns.callable(gpa, &.{ .ordinary, .ordinary }));
+    const tuple = try patterns.nominal(gpa, .none, &.{ .ordinary, array });
+    try std.testing.expect(output != tuple);
+    try std.testing.expect(patterns.callableResult(tuple) == null);
+}
+
+test "a symbol's route is the prefix its alphabet allows, and the separator follows it" {
+    // The shapes that met under dots alone read apart at the first step: the
+    // prefix in the route alphabet, and what follows it.
+    const pairs = [_][2][]const u8{
+        .{ ";_1.helper", "_1;helper" },
+        .{ "A;;_1[W].size", "A;_1;W.size" },
+        .{ "_1;_2.helper", "_1._2;helper" },
+        .{ ";Cell._1[_2]", "Cell;;_1._2" },
+    };
+    for (pairs) |pair| {
+        const left = std.mem.indexOfNone(u8, pair[0], route_alphabet).?;
+        const right = std.mem.indexOfNone(u8, pair[1], route_alphabet).?;
+        const same_prefix = std.mem.eql(u8, pair[0][0..left], pair[1][0..right]);
+        const rest_left = pair[0][left + 1 ..];
+        const rest_right = pair[1][right + 1 ..];
+        const second_left = std.mem.indexOfNone(u8, rest_left, route_alphabet);
+        const second_right = std.mem.indexOfNone(u8, rest_right, route_alphabet);
+        try testing.expect(!same_prefix or !std.meta.eql(second_left, second_right) or
+            !std.mem.eql(u8, rest_left, rest_right));
+    }
+}
+
+test "no generated body's symbol reads as a declaration's" {
+    for (std.enums.values(Kind)) |kind| {
+        const name = @tagName(kind);
+        // The kind is spelled in the route alphabet, so the first byte of the
+        // symbol outside it is the `@` after the kind; a declaration's route
+        // is ended by `;` there instead.
+        try testing.expect(std.mem.indexOfNone(u8, name, route_alphabet) == null);
+        // The one type spelling that puts `@` after a name, a closure type,
+        // which may head a declaration's symbol, is named by no kind.
+        try testing.expect(!std.mem.eql(u8, name, types_mod.closure_type_mark[0 .. types_mod.closure_type_mark.len - 1]));
+    }
+
+    var builder = try Typing.Builder.init(testing.allocator);
+    defer builder.deinit();
+    for (std.enums.values(Kind)) |kind| {
+        const identity: Identity = if (kind == .closure_release or kind == .closure_entry or kind == .closure_settle) .{ .type = .u8 } else .{ .closure = .at(0) };
+        var spelled: std.ArrayList(u8) = .empty;
+        defer spelled.deinit(testing.allocator);
+        try spellGenerated(testing.allocator, &spelled, kind, identity, &.{}, .poison, &.{}, &builder);
+        const name = spelled.items;
+        const at = std.mem.indexOfNone(u8, name, route_alphabet).?;
+        try testing.expectEqualStrings(@tagName(kind), name[0..at]);
+        try testing.expectEqual(@as(u8, '@'), name[at]);
+    }
+}
+
+test "a default's text in a type spelling does not end the list it sits in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // Two functions whose aggregate defaults are spelled with a `;` after
+    // every part, each instantiated as the argument of one generic. A default
+    // string's text, which may hold `[` and `]` as well, is in the corpus case
+    // that loads the library. Counting separators by character misreads both
+    // symbols; the type grammar does not.
+    const source: @import("../support/source.zig").Source = .{ .path = "defaults.lin", .text =
+        \\@copyable
+        \\struct P { a: UInt8, b: UInt8 }
+        \\fn greet(p: P = P { a = 1, b = 2 }) -> UInt8 { p.a + p.b }
+        \\fn hail(p: P = P { a = 2, b = 1 }) -> UInt8 { p.a + p.b }
+        \\fn id[T](sink t: T) -> T { t }
+        \\fn main() -> UInt8 {
+        \\    let f = id(greet)
+        \\    let g = id(hail)
+        \\    f() + g() - 6
+        \\}
+    };
+    var interner: @import("../support/interner.zig").Interner = .empty;
+    var sink = Sink.init(gpa);
+    const tokens = try @import("../lexer/lexer.zig").tokenize(gpa, &source, .from(0), &sink, &interner);
+    var ast = try @import("../parser/parser.zig").parse(gpa, &source, .from(0), tokens, &sink);
+    var resolved = try @import("resolve.zig").resolveTree(gpa, &ast, &sink);
+    var typing = try typecheck.typecheckTree(gpa, &resolved, &sink);
+    var disposals = try @import("../ownership/check.zig").checkTree(gpa, &resolved, &typing, &sink);
+    defer disposals.deinit(gpa);
+    var instances = try instantiate(gpa, &resolved.expanded, &resolved.resolution, &typing, &disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expectEqual(@as(u32, 0), sink.error_count);
+
+    var ids: std.ArrayList([]const u8) = .empty;
+    const table = instances.table();
+    for (0..table.count()) |i| {
+        const name = table.get(.at(@intCast(i))).name;
+        if (std.mem.startsWith(u8, name, ";id[")) try ids.append(gpa, name);
+    }
+    try testing.expectEqual(@as(usize, 2), ids.items.len);
+    try testing.expect(!std.mem.eql(u8, ids.items[0], ids.items[1]));
+    for (ids.items) |name| {
+        // The type spelling the argument list holds carries the default's
+        // encoding, so it holds `;` outside any bracket of its own: a
+        // separator is not what ends a part of a symbol.
+        const argument = name[";id[".len .. name.len - 1];
+        var depth: isize = 0;
+        var outside: usize = 0;
+        for (argument) |c| switch (c) {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ';' => if (depth <= 0) {
+                outside += 1;
+            },
+            else => {},
+        };
+        try testing.expect(outside > 1);
+        try testing.expect(symbol_names.holds(name));
+    }
+}
 
 test "duplicate generic requests retain one symbol without allocating" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -2695,3536 +10798,6 @@ test "simd representation keys distinguish generated symbols before bounded spel
     try testing.expectEqualStrings(a, same);
 }
 
-/// Producer-owned request topology and logical call sites. Shared summaries
-/// settle before root-reachable concrete contexts are materialized.
-const RequestFlow = struct {
-    const FactId = RepresentationFacts.FactId;
-    const Writeback = struct { parameter: u32, destination: FactId };
-    const Call = struct {
-        caller: InstanceId,
-        expression: ExprId,
-        placement: ?@import("../ownership/cfg.zig").Placement = null,
-        logical: InstanceId,
-        arguments: []FactId,
-        result: ?FactId,
-        writebacks: []Writeback,
-        type_arguments: std.AutoHashMapUnmanaged(RepresentationFacts.TypeParameterKey, FactId) = .empty,
-    };
-
-    gpa: std.mem.Allocator,
-    program: *const ExpandedProgram,
-    resolution: *const Resolution,
-    typing: *const Typing,
-    disposals: *const DisposalPlan,
-    sink: *Sink,
-    out: *Instantiation,
-    logical_origins: std.AutoHashMapUnmanaged(InstanceId, InstanceId) = .empty,
-    values: RequestValues = .{},
-    views: RequestViewGraph = .{},
-    view_owner: InstanceId = .none,
-    view_bodies: std.AutoHashMapUnmanaged(InstanceId, void) = .empty,
-    view_site: ?struct { expression: ExprId, site: @import("../ownership/cfg.zig").ValueFlow.ValueSite } = null,
-    type_uses: RequestTypeUses = .{},
-    type_demands: std.ArrayList(TypeDemand) = .empty,
-    calls: std.ArrayList(Call) = .empty,
-    const TypeDemand = struct { owner: InstanceId, parameter: RepresentationFacts.TypeParameterKey };
-
-    fn typeInput(self: *RequestFlow, owner: InstanceId, parameter: RepresentationFacts.TypeParameterKey, ty: TypeId) !RequestValues.ValueId {
-        const facts = self.out.builder.representation_facts.get(owner).?;
-        if (facts.type_parameters.get(parameter)) |known| return self.values.by_fact.get(known).?;
-        const value = try self.values.add(self, ty, false);
-        try facts.type_parameters.put(self.gpa, parameter, self.values.rootFact(value));
-        try self.type_demands.append(self.gpa, .{ .owner = owner, .parameter = parameter });
-        return value;
-    }
-
-    fn seedWritten(self: *RequestFlow, fact: FactId, written: node.TypeRef, within: DeclId, context: InstanceId) !void {
-        const pattern = try self.type_uses.read(self, written, within, .ordinary, context);
-        try self.values.seed(self, self.values.by_fact.get(fact).?, pattern, context);
-    }
-
-    /// Publishes only the final reachable contexts. Discovery's fixed references
-    /// retain address-taken, generated and cleanup dependencies; source calls
-    /// follow their sealed selected targets instead of provisional defaults.
-    /// Work is O(instances + reached call/reference edges), plus rebuilding the
-    /// retained key index. The only instance-sized arrays belong to this pass.
-    fn publish(self: *RequestFlow, canonical: []const InstanceId) !void {
-        const builder = &self.out.builder;
-        const count = builder.instances.items.len;
-        std.debug.assert(canonical.len == count);
-        const kept = try self.gpa.alloc(bool, count);
-        defer self.gpa.free(kept);
-        @memset(kept, false);
-        const remap = try self.gpa.alloc(InstanceId, count);
-        defer self.gpa.free(remap);
-        @memset(remap, .none);
-        var reached: std.ArrayList(InstanceId) = .empty;
-        defer reached.deinit(self.gpa);
-        try reached.ensureTotalCapacity(self.gpa, count);
-        var roots = builder.roots.keyIterator();
-        while (roots.next()) |root| {
-            const selected = canonical[root.index()];
-            if (remap[selected.index()] != .none) continue;
-            remap[selected.index()] = selected;
-            reached.appendAssumeCapacity(selected);
-        }
-        var cursor: usize = 0;
-        while (cursor < reached.items.len) : (cursor += 1) {
-            const owner = reached.items[cursor];
-            const facts = builder.representation_facts.get(owner).?;
-            var calls = facts.calls.valueIterator();
-            while (calls.next()) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            var placed_calls = facts.placed_calls.valueIterator();
-            while (placed_calls.next()) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            const logical = self.logical_origins.get(owner) orelse owner;
-            const refs = builder.reference_ranges.items[logical.index()];
-            for (builder.reference_targets.items[refs.start..refs.end]) |callee| {
-                const selected = canonical[callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            }
-            if (builder.release_plans.get(owner)) |plan| for (plan.calls) |call| {
-                const selected = canonical[call.callee.index()];
-                if (remap[selected.index()] != .none) continue;
-                remap[selected.index()] = selected;
-                reached.appendAssumeCapacity(selected);
-            };
-        }
-        // Stable original order keeps identity numbering deterministic. Allocate
-        // every replacement before transferring ownership or mutating facts.
-        var instances: std.ArrayList(Instance) = .empty;
-        errdefer instances.deinit(self.gpa);
-        try instances.ensureTotalCapacity(self.gpa, reached.items.len);
-        var keyed: Chain(.newest_first) = .empty;
-        errdefer keyed.deinit(self.gpa);
-        try keyed.reserve(self.gpa, @intCast(reached.items.len), reached.items.len);
-        for (builder.instances.items, 0..) |instance, old| {
-            if (remap[old] == .none) continue;
-            std.debug.assert(canonical[old].index() == old);
-            kept[old] = true;
-            const id = InstanceId.at(@intCast(instances.items.len));
-            remap[old] = id;
-            try keyed.note(self.gpa, instance.key.hash(), @intCast(id.index()));
-            instances.appendAssumeCapacity(instance);
-        }
-        // Alias remaps are needed by calls/references, but aliases do not
-        // transfer ownership of another retained instance's key or fact row.
-        for (0..count) |old| if (!kept[old]) {
-            remap[old] = remap[canonical[old].index()];
-        };
-        var published_facts: RepresentationMap = .empty;
-        errdefer published_facts.deinit(self.gpa);
-        try published_facts.ensureTotalCapacity(self.gpa, @intCast(reached.items.len));
-        var published_roots: std.AutoHashMapUnmanaged(InstanceId, void) = .empty;
-        errdefer published_roots.deinit(self.gpa);
-        try published_roots.ensureTotalCapacity(self.gpa, builder.roots.count());
-        roots = builder.roots.keyIterator();
-        while (roots.next()) |root| published_roots.putAssumeCapacity(remap[root.index()], {});
-        var published_plans: std.AutoHashMapUnmanaged(InstanceId, ClosureReleasePlan) = .empty;
-        errdefer {
-            var plans = published_plans.valueIterator();
-            while (plans.next()) |plan| self.gpa.free(plan.calls);
-            published_plans.deinit(self.gpa);
-        }
-        try published_plans.ensureTotalCapacity(self.gpa, builder.release_plans.count());
-        var old_plans = builder.release_plans.iterator();
-        while (old_plans.next()) |entry| {
-            if (!kept[entry.key_ptr.index()]) continue;
-            const id = remap[entry.key_ptr.index()];
-            if (id == .none) continue;
-            const calls = try self.gpa.dupe(ClosureReleaseCall, entry.value_ptr.calls);
-            for (calls) |*call| {
-                call.callee = remap[call.callee.index()];
-                std.debug.assert(call.callee != .none);
-            }
-            published_plans.putAssumeCapacity(id, .{ .signature = entry.value_ptr.signature, .calls = calls });
-        }
-        var old_facts = builder.representation_facts.iterator();
-        while (old_facts.next()) |entry| {
-            const id = remap[entry.key_ptr.index()];
-            if (kept[entry.key_ptr.index()]) published_facts.putAssumeCapacity(id, entry.value_ptr.*);
-        }
-        // No fallible work below this ownership-transfer boundary.
-        var facts = published_facts.valueIterator();
-        while (facts.next()) |row| {
-            var calls = row.*.calls.valueIterator();
-            while (calls.next()) |callee| {
-                callee.* = remap[callee.index()];
-                std.debug.assert(callee.* != .none);
-            }
-        }
-        facts = published_facts.valueIterator();
-        while (facts.next()) |row| {
-            var calls = row.*.placed_calls.valueIterator();
-            while (calls.next()) |callee| {
-                callee.* = remap[callee.index()];
-                std.debug.assert(callee.* != .none);
-            }
-        }
-        for (builder.instances.items, 0..) |instance, old| if (!kept[old]) {
-            self.gpa.free(instance.key.args);
-            self.gpa.free(instance.key.impl_args);
-            self.gpa.free(instance.key.representations);
-            freeComponentRequests(self.gpa, instance.key.component_requests);
-            freeTypeRequests(self.gpa, instance.key.type_requests);
-            self.gpa.free(instance.name);
-        };
-        old_facts = builder.representation_facts.iterator();
-        while (old_facts.next()) |entry| if (!kept[entry.key_ptr.index()]) {
-            entry.value_ptr.*.deinit(self.gpa);
-            self.gpa.destroy(entry.value_ptr.*);
-        };
-        var plans = builder.release_plans.valueIterator();
-        while (plans.next()) |plan| self.gpa.free(plan.calls);
-        builder.instances.deinit(self.gpa);
-        builder.keyed.deinit(self.gpa);
-        builder.representation_facts.deinit(self.gpa);
-        builder.release_plans.deinit(self.gpa);
-        builder.roots.deinit(self.gpa);
-        builder.instances = instances;
-        builder.keyed = keyed;
-        builder.representation_facts = published_facts;
-        builder.release_plans = published_plans;
-        builder.roots = published_roots;
-        builder.reference_targets.clearAndFree(self.gpa);
-        builder.reference_ranges.clearAndFree(self.gpa);
-    }
-
-    fn deinit(self: *RequestFlow) void {
-        self.type_demands.deinit(self.gpa);
-        self.type_uses.deinit(self.gpa);
-        self.values.deinit(self.gpa);
-        self.views.deinit(self.gpa);
-        self.view_bodies.deinit(self.gpa);
-        self.logical_origins.deinit(self.gpa);
-        for (self.calls.items) |*call| {
-            self.gpa.free(call.arguments);
-            self.gpa.free(call.writebacks);
-            call.type_arguments.deinit(self.gpa);
-        }
-        self.calls.deinit(self.gpa);
-    }
-
-    fn graph(self: *RequestFlow) *RepresentationFacts.Graph {
-        return &self.out.builder.representation_graph;
-    }
-
-    fn createValue(self: *RequestFlow, ty: TypeId, request: bool) !FactId {
-        const value_id = try self.values.add(self, ty, request);
-        const fact = self.values.rootFact(value_id);
-        if (self.view_owner != .none) _ = try self.views.register(self.gpa, fact, self.view_owner, ty);
-        return fact;
-    }
-
-    fn transport(self: *RequestFlow, source: FactId, destination: FactId) !void {
-        try self.graph().connect(source, destination);
-        try self.views.forward(self.gpa, source, destination);
-        const source_value = self.values.by_fact.get(source);
-        const destination_value = self.values.by_fact.get(destination);
-        if (source_value == null and destination_value == null) return;
-        const a = source_value orelse try self.values.attach(self, source, self.values.typeOf(destination_value.?));
-        const b = destination_value orelse try self.values.attach(self, destination, self.values.typeOf(a));
-        try self.values.transport(self, a, b);
-    }
-
-    fn noteCall(self: *RequestFlow, call: Call) !void {
-        self.calls.append(self.gpa, call) catch |err| {
-            self.gpa.free(call.arguments);
-            self.gpa.free(call.writebacks);
-            return err;
-        };
-        // Ownership transfers on append. The flow tears down all later errors.
-    }
-
-    /// Each newly demanded lexical type input visits only its indexed incoming
-    /// call sites. Seeding a symbolic actual may demand another caller input;
-    /// the append-only queue closes those dependencies before support roots
-    /// are allocated. No body or parameter matcher is rerun.
-    fn closeTypeInputs(self: *RequestFlow, logical_count: usize) !void {
-        const incoming = try self.gpa.alloc(std.ArrayList(usize), logical_count);
-        defer {
-            for (incoming) |*sites| sites.deinit(self.gpa);
-            self.gpa.free(incoming);
-        }
-        @memset(incoming, .empty);
-        for (self.calls.items, 0..) |call, ordinal| try incoming[call.logical.index()].append(self.gpa, ordinal);
-        var cursor: usize = 0;
-        while (true) {
-            try self.values.drain(self);
-            if (self.type_uses.admission_cursor < self.type_uses.pending_admissions.items.len) {
-                try self.type_uses.closeAdmission(self);
-                continue;
-            }
-            if (cursor == self.type_demands.items.len) break;
-            const demand = self.type_demands.items[cursor];
-            cursor += 1;
-            const formal_fact = self.out.builder.representation_facts.get(demand.owner).?.type_parameters.get(demand.parameter).?;
-            const formal = self.values.by_fact.get(formal_fact).?;
-            for (incoming[demand.owner.index()].items) |ordinal| {
-                const call = &self.calls.items[ordinal];
-                const actual = try self.values.add(self, self.values.typeOf(formal), false);
-                try call.type_arguments.put(self.gpa, demand.parameter, self.values.rootFact(actual));
-                const function_value = self.typing.call_index.functionValueOf(self.typing, call.expression);
-                const normal = if (function_value == null) self.typing.call_index.callOf(self.typing, call.expression).? else null;
-                const authored_decl: ?DeclId = if (function_value) |value|
-                    if (value.target == .declared) value.target.declared else null
-                else if (normal.?.target == .declared) normal.?.target.declared else null;
-                const target_key = self.out.builder.instances.items[call.logical.index()].key;
-                const target = sourceBody(&self.program.ast, self.resolution, self.typing, target_key).?;
-                // Discovery already selected the implementation body and
-                // copied NormalizedCall.selection.own_args in parameter
-                // order. Its own ports therefore read the authored member's
-                // accepted provenance at the same ordinal. Enclosing impl
-                // ports retain their independent declared owner.
-                const authored_owner = if (authored_decl != null and demand.parameter.owner == target.decl)
-                    authored_decl.?
-                else
-                    demand.parameter.owner;
-                const caller_key = self.out.builder.instances.items[call.caller.index()].key;
-                const caller = sourceBody(&self.program.ast, self.resolution, self.typing, caller_key).?;
-                var written: ?types_mod.TypeApplication.Argument = null;
-                if (function_value) |_| {
-                    if (authored_decl == authored_owner) if (self.program.ast.bracketTypes(call.expression)) |brackets| {
-                        const refs = self.program.ast.typeArgs(brackets);
-                        // This is already accepted FunctionValue syntax. No
-                        // generic argument/default matcher runs here.
-                        if (demand.parameter.ordinal < refs.len) written = .{ .reference = refs[demand.parameter.ordinal], .within = caller.decl, .origin = .supplied };
-                    };
-                } else if (self.typing.callTypeDefault(call.expression, authored_owner, demand.parameter.ordinal)) |source| {
-                    written = .{ .reference = self.program.ast.declTypeParams(source.declaration)[source.ordinal].default, .within = source.declaration, .origin = .defaulted };
-                } else if (normal.?.written_type_arguments and normal.?.target == .declared and normal.?.target.declared == authored_owner) {
-                    const refs = self.program.ast.typeArgs(self.program.ast.bracketTypes(self.program.ast.call(call.expression).callee).?);
-                    if (demand.parameter.ordinal < refs.len) written = .{ .reference = refs[demand.parameter.ordinal], .within = caller.decl, .origin = .supplied };
-                }
-                if (written) |argument| {
-                    const pattern = try self.type_uses.read(self, argument.reference, argument.within, .ordinary, call.caller);
-                    try self.values.seed(self, actual, pattern, call.caller);
-                } else {
-                    try self.type_uses.seedImplementationArgument(self, call.*, demand.parameter, actual);
-                }
-                try self.values.link(self, actual, formal, false);
-            }
-        }
-    }
-};
-
-fn carriesArray(typing: *const Typing, ty: TypeId) bool {
-    return switch (typing.get(ty)) {
-        .array => true,
-        .borrow => |borrow| carriesArray(typing, borrow.referent),
-        else => false,
-    };
-}
-
-fn componentReceivesRootRequest(typing: *const Typing, step: ComponentProjection, child: TypeId) bool {
-    return step == .element and carriesArray(typing, child);
-}
-
-/// Orders a newly enqueued batch only; already pending parents keep their place.
-fn sortPendingInstances(instances: []const Instance, pending: []InstanceId) void {
-    std.mem.sort(InstanceId, pending, instances, struct {
-        fn less(rows: []const Instance, a: InstanceId, b: InstanceId) bool {
-            const order = std.mem.order(u8, rows[a.index()].name, rows[b.index()].name);
-            return if (order == .eq) a.index() < b.index() else order == .lt;
-        }
-    }.less);
-}
-
-/// Closed logical-body request equations. Concrete instance keys are created
-/// only after this pass-wide symbolic closure settles; no pending lower bound
-/// is ever interned as a specialization.
-const RequestSummaries = struct {
-    const Supports = RepresentationFacts.Supports;
-    const SupportId = RepresentationFacts.SupportId;
-    const OriginId = RepresentationFacts.OriginId;
-    const FactId = RepresentationFacts.FactId;
-    const Input = union(enum) { value: u32, type_parameter: RepresentationFacts.TypeParameterKey };
-    const Port = struct { input: Input, path: []const ComponentProjection, fact: FactId, origin: OriginId };
-    const Range = struct { start: usize, end: usize };
-    const Output = struct { source: FactId, destination: FactId };
-    const Call = struct { inputs: []const FactId = &.{}, outputs: std.ArrayList(Output) = .empty };
-
-    gpa: std.mem.Allocator,
-    flow: *RequestFlow,
-    supports: Supports,
-    roots: []SupportId = &.{},
-    ports: std.ArrayList(Port) = .empty,
-    by_body: []Range = &.{},
-    calls: []Call = &.{},
-    body_calls: []std.ArrayList(usize) = &.{},
-    users: std.AutoHashMapUnmanaged(FactId, std.ArrayList(usize)) = .empty,
-    nodes: std.ArrayList(FactId) = .empty,
-    node_queued: []bool = &.{},
-    node_cursor: usize = 0,
-    pending: std.ArrayList(usize) = .empty,
-    call_queued: []bool = &.{},
-    call_cursor: usize = 0,
-    updates: usize = 0,
-    edge_visits: usize = 0,
-    behavior_labels: std.AutoHashMapUnmanaged(InstanceId, []u8) = .empty,
-    view_incoming: []usize = &.{},
-    view_evaluator: ?*RequestViewEvaluator = null,
-    view_context: InstanceId = .none,
-    view_work: RequestViewEvaluator.Work = if (@import("builtin").is_test) .{} else {},
-
-    fn init(flow: *RequestFlow) RequestSummaries {
-        return .{ .gpa = flow.gpa, .flow = flow, .supports = Supports.init(flow.gpa) };
-    }
-
-    fn deinit(self: *RequestSummaries) void {
-        var behavior_labels = self.behavior_labels.valueIterator();
-        while (behavior_labels.next()) |label| self.gpa.free(label.*);
-        self.behavior_labels.deinit(self.gpa);
-        self.gpa.free(self.view_incoming);
-        self.supports.deinit();
-        self.gpa.free(self.roots);
-        for (self.ports.items) |port| self.gpa.free(port.path);
-        self.ports.deinit(self.gpa);
-        self.gpa.free(self.by_body);
-        for (self.calls) |*call| {
-            self.gpa.free(call.inputs);
-            call.outputs.deinit(self.gpa);
-        }
-        self.gpa.free(self.calls);
-        for (self.body_calls) |*calls| calls.deinit(self.gpa);
-        self.gpa.free(self.body_calls);
-        var users = self.users.valueIterator();
-        while (users.next()) |list| list.deinit(self.gpa);
-        self.users.deinit(self.gpa);
-        self.nodes.deinit(self.gpa);
-        self.gpa.free(self.node_queued);
-        self.pending.deinit(self.gpa);
-        self.gpa.free(self.call_queued);
-    }
-
-    fn watch(self: *RequestSummaries, fact: FactId, call: usize) !void {
-        const slot = try self.users.getOrPut(self.gpa, fact);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
-        try slot.value_ptr.append(self.gpa, call);
-    }
-
-    fn request(self: *RequestSummaries, call: usize) !void {
-        if (self.call_queued[call]) return;
-        try self.pending.append(self.gpa, call);
-        self.call_queued[call] = true;
-    }
-
-    fn merge(self: *RequestSummaries, fact: FactId, source: SupportId) !void {
-        const now = try self.supports.join(self.roots[fact.index()], source);
-        if (now == self.roots[fact.index()]) return;
-        self.roots[fact.index()] = now;
-        self.updates += 1;
-        if (!self.node_queued[fact.index()]) {
-            try self.nodes.append(self.gpa, fact);
-            self.node_queued[fact.index()] = true;
-        }
-    }
-
-    fn portLess(_: void, a: Port, b: Port) bool {
-        if (std.meta.activeTag(a.input) != std.meta.activeTag(b.input)) return a.input == .value;
-        return switch (a.input) {
-            .value => |parameter| componentRequestLess({}, .{ .parameter = parameter, .path = a.path }, .{ .parameter = b.input.value, .path = b.path }),
-            .type_parameter => |parameter| typeRequestLess({}, .{ .parameter = parameter, .path = a.path }, .{ .parameter = b.input.type_parameter, .path = b.path }),
-        };
-    }
-
-    fn collectPorts(self: *RequestSummaries, input: Input, root: RequestValues.ValueId) !void {
-        const values = &self.flow.values;
-        const view = self.flow.out.pool.view();
-        if (carriesArray(&view, values.typeOf(root))) try self.addPort(input, &.{}, values.rootFact(root));
-        var walk = try RequestValues.Walk.init(self.gpa, values, root);
-        defer walk.deinit();
-        while (try walk.next()) |entry| {
-            if (carriesArray(&view, values.typeOf(entry.value))) try self.addPort(input, entry.path, values.rootFact(entry.value));
-        }
-    }
-
-    fn addPort(self: *RequestSummaries, input: Input, path: []const ComponentProjection, fact: FactId) !void {
-        const owned = try self.gpa.dupe(ComponentProjection, path);
-        errdefer self.gpa.free(owned);
-        try self.ports.append(self.gpa, .{ .input = input, .path = owned, .fact = fact, .origin = @enumFromInt(@as(u32, @intCast(self.ports.items.len + 1))) });
-    }
-
-    fn actualFact(self: *const RequestSummaries, call: RequestFlow.Call, port: Port) FactId {
-        const actual = switch (port.input) {
-            .value => |parameter| call.arguments[parameter],
-            .type_parameter => |parameter| call.type_arguments.get(parameter).?,
-        };
-        const root = self.flow.values.by_fact.get(actual).?;
-        var value = root;
-        for (port.path) |step| value = self.flow.values.nodes.items(.children)[value.index()].get(step) orelse
-            @panic("compiler defect: closed call topology omitted a requested component");
-        return self.flow.values.rootFact(value);
-    }
-
-    fn outputs(self: *RequestSummaries, target: *Call, source: FactId, destination: FactId) !void {
-        const ValuePair = struct { source: RequestValues.ValueId, destination: RequestValues.ValueId };
-        var pending: std.ArrayList(ValuePair) = .empty;
-        defer pending.deinit(self.gpa);
-        var seen: std.AutoHashMapUnmanaged(ValuePair, void) = .empty;
-        defer seen.deinit(self.gpa);
-        const values = &self.flow.values;
-        const a = values.by_fact.get(source) orelse return;
-        const b = values.by_fact.get(destination) orelse return;
-        try pending.append(self.gpa, .{ .source = a, .destination = b });
-        var cursor: usize = 0;
-        while (cursor < pending.items.len) : (cursor += 1) {
-            const pair = pending.items[cursor];
-            const slot = try seen.getOrPut(self.gpa, pair);
-            if (slot.found_existing) continue;
-            try target.outputs.append(self.gpa, .{ .source = values.rootFact(pair.source), .destination = values.rootFact(pair.destination) });
-            var children = values.nodes.items(.children)[pair.source.index()].iterator();
-            while (children.next()) |entry| {
-                const child = values.nodes.items(.children)[pair.destination.index()].get(entry.key_ptr.*) orelse
-                    @panic("compiler defect: closed return topology omitted a component");
-                try pending.append(self.gpa, .{ .source = entry.value_ptr.*, .destination = child });
-            }
-        }
-    }
-
-    fn prepare(self: *RequestSummaries, logical_count: usize) !void {
-        const flow = self.flow;
-        const builder = &flow.out.builder;
-        self.view_incoming = try self.gpa.alloc(usize, logical_count);
-        @memset(self.view_incoming, 0);
-        for (flow.calls.items) |call| {
-            // Function values bind compile-time arguments but have no runtime
-            // actuals at this site. Their declared ABI input stays opaque.
-            if (flow.typing.call_index.functionValueOf(flow.typing, call.expression) == null)
-                self.view_incoming[call.logical.index()] += 1;
-        }
-        // Shape demand is bidirectional, while request modes stay local to
-        // each logical body. Call substitution, below, composes those modes.
-        for (flow.calls.items) |call| {
-            const facts = builder.representation_facts.get(call.logical).?;
-            for (facts.parameters.items, call.arguments) |formal_fact, actual_fact| {
-                const formal = flow.values.by_fact.get(formal_fact).?;
-                const actual = flow.values.by_fact.get(actual_fact) orelse try flow.values.attach(flow, actual_fact, flow.values.typeOf(formal));
-                try flow.values.link(flow, actual, formal, false);
-            }
-            if (call.result) |result| if (facts.results.items.len != 0) {
-                const formal = flow.values.by_fact.get(facts.results.items[0]).?;
-                const actual = flow.values.by_fact.get(result).?;
-                try flow.values.link(flow, formal, actual, false);
-            };
-            for (call.writebacks) |writeback| {
-                const source = facts.writebacks.get(.{ .parameter = writeback.parameter, .component = .root }) orelse continue;
-                const formal = flow.values.by_fact.get(source) orelse try flow.values.attach(flow, source, flow.values.typeOf(flow.values.by_fact.get(facts.parameters.items[writeback.parameter]).?));
-                const actual = flow.values.by_fact.get(writeback.destination).?;
-                try flow.values.link(flow, formal, actual, false);
-            }
-        }
-        try flow.values.drain(flow);
-        try flow.closeTypeInputs(logical_count);
-        self.by_body = try self.gpa.alloc(Range, logical_count);
-        self.body_calls = try self.gpa.alloc(std.ArrayList(usize), logical_count);
-        @memset(self.body_calls, .empty);
-        for (0..logical_count) |ordinal| {
-            const start = self.ports.items.len;
-            const facts = builder.representation_facts.get(.at(@intCast(ordinal))).?;
-            for (facts.parameters.items, 0..) |fact, parameter| try self.collectPorts(.{ .value = @intCast(parameter) }, flow.values.by_fact.get(fact).?);
-            var type_parameters = facts.type_parameters.iterator();
-            while (type_parameters.next()) |entry| try self.collectPorts(.{ .type_parameter = entry.key_ptr.* }, flow.values.by_fact.get(entry.value_ptr.*).?);
-            std.mem.sort(Port, self.ports.items[start..], {}, portLess);
-            self.by_body[ordinal] = .{ .start = start, .end = self.ports.items.len };
-        }
-        flow.graph().solve();
-        self.roots = try self.gpa.alloc(SupportId, flow.graph().nodes.items.len);
-        @memset(self.roots, .empty);
-        self.node_queued = try self.gpa.alloc(bool, self.roots.len);
-        @memset(self.node_queued, false);
-        self.call_queued = try self.gpa.alloc(bool, flow.calls.items.len);
-        @memset(self.call_queued, false);
-        self.calls = try self.gpa.alloc(Call, flow.calls.items.len);
-        for (self.calls) |*call| call.* = .{};
-        const forced = try self.supports.input(.constant);
-        for (0..self.roots.len) |ordinal| {
-            const fact: FactId = @enumFromInt(@as(u32, @intCast(ordinal)));
-            if (flow.graph().lowerBound(fact)) try self.merge(fact, forced);
-        }
-        for (self.ports.items) |port| try self.merge(port.fact, try self.supports.input(port.origin));
-        for (flow.calls.items, self.calls, 0..) |call, *summary, ordinal| {
-            try self.body_calls[call.caller.index()].append(self.gpa, ordinal);
-            const range = self.by_body[call.logical.index()];
-            const ports = self.ports.items[range.start..range.end];
-            const inputs = try self.gpa.alloc(FactId, ports.len);
-            summary.inputs = inputs;
-            for (ports, inputs) |port, *actual| {
-                actual.* = self.actualFact(call, port);
-                try self.watch(actual.*, ordinal);
-            }
-            const target = builder.representation_facts.get(call.logical).?;
-            if (call.result) |result| if (target.results.items.len != 0) try self.outputs(summary, target.results.items[0], result);
-            for (call.writebacks) |writeback| {
-                const source = target.writebacks.get(.{ .parameter = writeback.parameter, .component = .root }) orelse continue;
-                try self.outputs(summary, source, writeback.destination);
-            }
-            for (summary.outputs.items) |output| try self.watch(output.source, ordinal);
-            try self.request(ordinal);
-        }
-    }
-
-    fn solve(self: *RequestSummaries) !void {
-        while (true) {
-            while (self.node_cursor < self.nodes.items.len) : (self.node_cursor += 1) {
-                const fact = self.nodes.items[self.node_cursor];
-                self.node_queued[fact.index()] = false;
-                const root = self.roots[fact.index()];
-                var edges = self.flow.graph().targets(fact);
-                while (edges.next()) |destination| {
-                    self.edge_visits += 1;
-                    try self.merge(destination, root);
-                }
-                if (self.users.get(fact)) |users| for (users.items) |call| try self.request(call);
-            }
-            if (self.call_cursor == self.pending.items.len) break;
-            const ordinal = self.pending.items[self.call_cursor];
-            self.call_cursor += 1;
-            self.call_queued[ordinal] = false;
-            const call = self.flow.calls.items[ordinal];
-            const range = self.by_body[call.logical.index()];
-            const ports = self.ports.items[range.start..range.end];
-            const bindings = try self.gpa.alloc(Supports.Binding, ports.len);
-            defer self.gpa.free(bindings);
-            for (ports, self.calls[ordinal].inputs, bindings) |port, actual, *binding| binding.* = .{ .origin = port.origin, .value = self.roots[actual.index()] };
-            var substitution = try Supports.Substitution.init(self.gpa, &self.supports, bindings);
-            defer substitution.deinit();
-            for (self.calls[ordinal].outputs.items) |output| try self.merge(output.destination, try substitution.apply(self.roots[output.source.index()]));
-        }
-    }
-    fn samePath(first: []const ComponentProjection, second: []const ComponentProjection) bool {
-        if (first.len != second.len) return false;
-        for (first, second) |a, b| if (!std.meta.eql(a, b)) return false;
-        return true;
-    }
-
-    fn mode(self: *RequestSummaries, substitution: *Supports.Substitution, fact: FactId) !bool {
-        if (self.view_evaluator) |evaluator| {
-            const answer = try evaluator.mode(fact, RequestViewContext{ .summaries = self });
-            if (answer) |known| return known;
-        }
-        return self.supports.contains(try substitution.apply(self.roots[fact.index()]), .constant);
-    }
-
-    fn concreteFact(self: *RequestSummaries, substitution: *Supports.Substitution, graph: *RepresentationFacts.Graph, ids: *std.AutoHashMapUnmanaged(FactId, FactId), fact: FactId) !FactId {
-        if (ids.get(fact)) |known| return known;
-        const result = try graph.add(try self.mode(substitution, fact));
-        try ids.put(self.gpa, fact, result);
-        return result;
-    }
-
-    fn collectSignature(self: *RequestSummaries, comptime Request: type, substitution: *Supports.Substitution, parameter: anytype, root: RequestValues.ValueId, components: *std.ArrayList(Request)) !void {
-        const values = &self.flow.values;
-        const view = self.flow.out.pool.view();
-        if (Request == TypeRequest and carriesArray(&view, values.typeOf(root)) and try self.mode(substitution, values.rootFact(root))) {
-            const owned = try self.gpa.alloc(ComponentProjection, 0);
-            errdefer self.gpa.free(owned);
-            try components.append(self.gpa, .{ .parameter = parameter, .path = owned });
-        }
-        var walk = try RequestValues.Walk.init(self.gpa, values, root);
-        defer walk.deinit();
-        while (try walk.next()) |entry| {
-            if (carriesArray(&view, values.typeOf(entry.value)) and try self.mode(substitution, values.rootFact(entry.value))) {
-                const owned = try self.gpa.dupe(ComponentProjection, entry.path);
-                errdefer self.gpa.free(owned);
-                try components.append(self.gpa, .{ .parameter = parameter, .path = owned });
-            }
-        }
-    }
-
-    fn instanceSubstitution(self: *RequestSummaries, logical: InstanceId, key: InstanceKey) !Supports.Substitution {
-        const range = self.by_body[logical.index()];
-        const ports = self.ports.items[range.start..range.end];
-        const bindings = try self.gpa.alloc(Supports.Binding, ports.len);
-        defer self.gpa.free(bindings);
-        var component_cursor: usize = 0;
-        var type_cursor: usize = 0;
-        for (ports, bindings) |port, *binding| {
-            const requested = switch (port.input) {
-                .value => |parameter| if (port.path.len == 0)
-                    key.representations.len != 0 and key.representations[parameter]
-                else selected: {
-                    while (component_cursor < key.component_requests.len and componentRequestLess({}, key.component_requests[component_cursor], .{ .parameter = parameter, .path = port.path })) : (component_cursor += 1) {}
-                    break :selected component_cursor < key.component_requests.len and key.component_requests[component_cursor].parameter == parameter and samePath(key.component_requests[component_cursor].path, port.path);
-                },
-                .type_parameter => |parameter| selected: {
-                    while (type_cursor < key.type_requests.len and typeRequestLess({}, key.type_requests[type_cursor], .{ .parameter = parameter, .path = port.path })) : (type_cursor += 1) {}
-                    break :selected type_cursor < key.type_requests.len and std.meta.eql(key.type_requests[type_cursor].parameter, parameter) and samePath(key.type_requests[type_cursor].path, port.path);
-                },
-            };
-            binding.* = .{ .origin = port.origin, .value = if (requested) try self.supports.input(.constant) else .empty };
-        }
-        return Supports.Substitution.init(self.gpa, &self.supports, bindings);
-    }
-
-    fn behaviorWord(self: *RequestSummaries, bytes: *std.ArrayList(u8), value: u32) !void {
-        var word: [4]u8 = undefined;
-        std.mem.writeInt(u32, &word, value, .little);
-        try bytes.appendSlice(self.gpa, &word);
-    }
-
-    fn behaviorValue(self: *RequestSummaries, bytes: *std.ArrayList(u8), substitution: *Supports.Substitution, fact: FactId) !void {
-        try bytes.append(self.gpa, @intFromBool(try self.mode(substitution, fact)));
-    }
-
-    fn behaviorOutput(self: *RequestSummaries, bytes: *std.ArrayList(u8), substitution: *Supports.Substitution, fact: FactId, seen: *std.AutoHashMapUnmanaged(RequestValueId, void)) !void {
-        try self.behaviorValue(bytes, substitution, fact);
-        const root = self.flow.values.by_fact.get(fact) orelse {
-            try self.behaviorWord(bytes, std.math.maxInt(u32));
-            try self.behaviorWord(bytes, 0);
-            return;
-        };
-        // These are positions in the same logical body's immutable output
-        // topology, not runtime origin equality or a serialized access word.
-        try self.behaviorWord(bytes, @intFromEnum(root));
-        var pending: std.ArrayList(RequestValueId) = .empty;
-        defer pending.deinit(self.gpa);
-        var selected: std.ArrayList(RequestValueId) = .empty;
-        defer selected.deinit(self.gpa);
-        try pending.append(self.gpa, root);
-        while (pending.pop()) |value| {
-            const entry = try seen.getOrPut(self.gpa, value);
-            if (entry.found_existing) continue;
-            try selected.append(self.gpa, value);
-            var children = self.flow.values.nodes.items(.children)[value.index()].valueIterator();
-            while (children.next()) |child| try pending.append(self.gpa, child.*);
-        }
-        std.mem.sort(RequestValueId, selected.items, {}, struct {
-            fn less(_: void, a: RequestValueId, b: RequestValueId) bool {
-                return @intFromEnum(a) < @intFromEnum(b);
-            }
-        }.less);
-        try self.behaviorWord(bytes, std.math.cast(u32, selected.items.len) orelse return error.OutOfMemory);
-        for (selected.items) |value| {
-            try self.behaviorWord(bytes, @intFromEnum(value));
-            try self.behaviorValue(bytes, substitution, self.flow.values.rootFact(value));
-        }
-    }
-
-    /// Local labels are computed from settled symbolic summaries, before the
-    /// source templates are released. All sites and demanded outputs/effects
-    /// participate; unobserved incoming component paths do not define codegen.
-    fn behaviorLabel(self: *RequestSummaries, template: *const RepresentationFacts.Facts, substitution: *Supports.Substitution) ![]u8 {
-        const ModeSite = struct {
-            expression: ExprId,
-            schedule: ExprId = .none,
-            exit: ExprId = .none,
-            fact: FactId,
-            fn less(_: void, a: @This(), b: @This()) bool {
-                if (a.expression != b.expression) return @intFromEnum(a.expression) < @intFromEnum(b.expression);
-                if (a.schedule != b.schedule) return @intFromEnum(a.schedule) < @intFromEnum(b.schedule);
-                return @intFromEnum(a.exit) < @intFromEnum(b.exit);
-            }
-        };
-        var bytes: std.ArrayList(u8) = .empty;
-        errdefer bytes.deinit(self.gpa);
-        // Shared return/writeback subgraphs are visited once for this label.
-        var output_nodes: std.AutoHashMapUnmanaged(RequestValueId, void) = .empty;
-        defer output_nodes.deinit(self.gpa);
-        var sites: std.ArrayList(ModeSite) = .empty;
-        defer sites.deinit(self.gpa);
-        var expressions = template.expressions.iterator();
-        while (expressions.next()) |entry| try sites.append(self.gpa, .{ .expression = entry.key_ptr.*, .fact = entry.value_ptr.* });
-        var placed = template.placed_expressions.iterator();
-        while (placed.next()) |entry| try sites.append(self.gpa, .{ .expression = entry.key_ptr.expression, .schedule = entry.key_ptr.placement.schedule, .exit = entry.key_ptr.placement.exit, .fact = entry.value_ptr.* });
-        std.mem.sort(ModeSite, sites.items, {}, ModeSite.less);
-        try self.behaviorWord(&bytes, std.math.cast(u32, sites.items.len) orelse return error.OutOfMemory);
-        for (sites.items) |site| {
-            try self.behaviorWord(&bytes, @intFromEnum(site.expression));
-            try self.behaviorWord(&bytes, @intFromEnum(self.flow.program.ast.exprTag(site.expression)));
-            try self.behaviorWord(&bytes, @intFromEnum(site.schedule));
-            try self.behaviorWord(&bytes, @intFromEnum(site.exit));
-            try self.behaviorValue(&bytes, substitution, site.fact);
-        }
-        try self.behaviorWord(&bytes, std.math.cast(u32, template.parameters.items.len) orelse return error.OutOfMemory);
-        for (template.parameters.items) |fact| try self.behaviorValue(&bytes, substitution, fact);
-        var type_keys: std.ArrayList(RepresentationFacts.TypeParameterKey) = .empty;
-        defer type_keys.deinit(self.gpa);
-        var type_parameters = template.type_parameters.keyIterator();
-        while (type_parameters.next()) |key| try type_keys.append(self.gpa, key.*);
-        std.mem.sort(RepresentationFacts.TypeParameterKey, type_keys.items, {}, struct {
-            fn less(_: void, a: RepresentationFacts.TypeParameterKey, b: RepresentationFacts.TypeParameterKey) bool {
-                if (a.owner != b.owner) return a.owner.index() < b.owner.index();
-                return a.ordinal < b.ordinal;
-            }
-        }.less);
-        try self.behaviorWord(&bytes, std.math.cast(u32, type_keys.items.len) orelse return error.OutOfMemory);
-        for (type_keys.items) |key| {
-            try self.behaviorWord(&bytes, @intFromEnum(key.owner));
-            try self.behaviorWord(&bytes, key.ordinal);
-            try self.behaviorValue(&bytes, substitution, template.type_parameters.get(key).?);
-        }
-        try self.behaviorWord(&bytes, std.math.cast(u32, template.results.items.len) orelse return error.OutOfMemory);
-        for (template.results.items) |fact| try self.behaviorOutput(&bytes, substitution, fact, &output_nodes);
-        var write_keys: std.ArrayList(RepresentationFacts.ParameterComponent) = .empty;
-        defer write_keys.deinit(self.gpa);
-        var writes = template.writebacks.keyIterator();
-        while (writes.next()) |key| try write_keys.append(self.gpa, key.*);
-        std.mem.sort(RepresentationFacts.ParameterComponent, write_keys.items, {}, struct {
-            fn less(_: void, a: RepresentationFacts.ParameterComponent, b: RepresentationFacts.ParameterComponent) bool {
-                if (a.parameter != b.parameter) return a.parameter < b.parameter;
-                return @intFromEnum(a.component) < @intFromEnum(b.component);
-            }
-        }.less);
-        try self.behaviorWord(&bytes, std.math.cast(u32, write_keys.items.len) orelse return error.OutOfMemory);
-        for (write_keys.items) |key| {
-            try self.behaviorWord(&bytes, key.parameter);
-            try self.behaviorWord(&bytes, @intFromEnum(key.component));
-            try self.behaviorOutput(&bytes, substitution, template.writebacks.get(key).?, &output_nodes);
-        }
-        return bytes.toOwnedSlice(self.gpa);
-    }
-
-    /// Only closed behaviors are compared. This quotient does not identify
-    /// origins, alter request equations, or bound pre-closure shape expansion.
-    fn behaviorBase(key: InstanceKey) InstanceKey {
-        var reduced = key;
-        reduced.component_requests = &.{};
-        return reduced;
-    }
-
-    const BehaviorBaseContext = struct {
-        pub fn hash(_: @This(), key: InstanceKey) u64 {
-            return behaviorBase(key).hash();
-        }
-        pub fn eql(_: @This(), a: InstanceKey, b: InstanceKey) bool {
-            return behaviorBase(a).eql(behaviorBase(b));
-        }
-    };
-
-    fn closedBehaviors(self: *RequestSummaries) ![]InstanceId {
-        const Partition = RepresentationFacts.BehaviorPartition;
-        const Label = struct {
-            key: InstanceKey,
-            logical: InstanceId,
-            local: []const u8,
-            release_signature: TypeId,
-            // Unmaterialized discovery entries must remain independent.
-            missing: InstanceId,
-        };
-        const LabelContext = struct {
-            pub fn hash(_: @This(), label: Label) u64 {
-                var digest = std.hash.Wyhash.init(BehaviorBaseContext.hash(.{}, label.key));
-                digest.update(label.local);
-                std.hash.autoHash(&digest, label.logical);
-                std.hash.autoHash(&digest, label.release_signature);
-                std.hash.autoHash(&digest, label.missing);
-                return digest.final();
-            }
-            pub fn eql(_: @This(), a: Label, b: Label) bool {
-                return a.logical == b.logical and a.release_signature == b.release_signature and a.missing == b.missing and BehaviorBaseContext.eql(.{}, a.key, b.key) and std.mem.eql(u8, a.local, b.local);
-            }
-        };
-        const Slot = struct {
-            kind: enum { call, placed, reference, release },
-            expression: ExprId = .none,
-            schedule: ExprId = .none,
-            exit: ExprId = .none,
-            ordinal: u32 = 0,
-            part: u32 = 0,
-        };
-        const builder = &self.flow.out.builder;
-        const count = builder.instances.items.len;
-        const labels = try self.gpa.alloc(Partition.ClassId, count);
-        defer self.gpa.free(labels);
-        var distinct: std.HashMapUnmanaged(Label, Partition.ClassId, LabelContext, std.hash_map.default_max_load_percentage) = .empty;
-        defer distinct.deinit(self.gpa);
-        var slots: std.AutoHashMapUnmanaged(Slot, Partition.SlotId) = .empty;
-        defer slots.deinit(self.gpa);
-        var edges: std.ArrayList(Partition.Edge) = .empty;
-        defer edges.deinit(self.gpa);
-        for (builder.instances.items, 0..) |instance, ordinal| {
-            const id: InstanceId = .at(std.math.cast(u32, ordinal) orelse return error.OutOfMemory);
-            const local = self.behavior_labels.get(id);
-            const release = builder.release_plans.get(id);
-            const logical = self.flow.logical_origins.get(id) orelse id;
-            const label: Label = .{ .key = instance.key, .logical = logical, .local = local orelse &.{}, .release_signature = if (release) |plan| plan.signature else .poison, .missing = if (local == null) id else .none };
-            const group = try distinct.getOrPut(self.gpa, label);
-            if (!group.found_existing) group.value_ptr.* = @enumFromInt(std.math.cast(u32, distinct.count() - 1) orelse return error.OutOfMemory);
-            labels[ordinal] = group.value_ptr.*;
-        }
-        if (distinct.count() == count) {
-            const identity = try self.gpa.alloc(InstanceId, count);
-            for (identity, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));
-            return identity;
-        }
-        const class_sizes = try self.gpa.alloc(usize, distinct.count());
-        defer self.gpa.free(class_sizes);
-        @memset(class_sizes, 0);
-        for (labels) |label| class_sizes[@intFromEnum(label)] += 1;
-        for (builder.instances.items, 0..) |_, ordinal| {
-            if (class_sizes[@intFromEnum(labels[ordinal])] == 1) continue;
-            const id: InstanceId = .at(@intCast(ordinal));
-            const logical = self.flow.logical_origins.get(id) orelse id;
-            const release = builder.release_plans.get(id);
-            if (builder.representation_facts.get(id)) |facts| {
-                var calls = facts.calls.iterator();
-                while (calls.next()) |entry| try behaviorEdge(self.gpa, &slots, &edges, id, entry.value_ptr.*, Slot{ .kind = .call, .expression = entry.key_ptr.* });
-                var placed = facts.placed_calls.iterator();
-                while (placed.next()) |entry| try behaviorEdge(self.gpa, &slots, &edges, id, entry.value_ptr.*, Slot{ .kind = .placed, .expression = entry.key_ptr.expression, .schedule = entry.key_ptr.placement.schedule, .exit = entry.key_ptr.placement.exit });
-            }
-            if (logical.index() < builder.reference_ranges.items.len) {
-                const range = builder.reference_ranges.items[logical.index()];
-                for (builder.reference_targets.items[range.start..range.end], 0..) |target, index| try behaviorEdge(self.gpa, &slots, &edges, id, target, Slot{ .kind = .reference, .ordinal = std.math.cast(u32, index) orelse return error.OutOfMemory });
-            }
-            if (release) |plan| for (plan.calls, 0..) |call, index| try behaviorEdge(self.gpa, &slots, &edges, id, call.callee, Slot{ .kind = .release, .ordinal = std.math.cast(u32, index) orelse return error.OutOfMemory, .part = @intFromEnum(call.field) });
-        }
-        const canonical = try Partition.solve(self.gpa, labels, edges.items);
-        errdefer self.gpa.free(canonical);
-        const preferred = try self.gpa.alloc(InstanceId, count);
-        defer self.gpa.free(preferred);
-        @memset(preferred, .none);
-        for (canonical, 0..) |group, ordinal| {
-            const candidate: InstanceId = .at(@intCast(ordinal));
-            const previous = preferred[group.index()];
-            if (previous == .none or builder.instances.items[ordinal].key.component_requests.len < builder.instances.items[previous.index()].key.component_requests.len)
-                preferred[group.index()] = candidate;
-        }
-        for (canonical) |*group| group.* = preferred[group.index()];
-        return canonical;
-    }
-
-    fn behaviorEdge(gpa: std.mem.Allocator, slots: anytype, edges: *std.ArrayList(RepresentationFacts.BehaviorPartition.Edge), source: InstanceId, target: InstanceId, slot: anytype) !void {
-        const found = try slots.getOrPut(gpa, slot);
-        if (!found.found_existing) found.value_ptr.* = @enumFromInt(std.math.cast(u32, slots.count() - 1) orelse return error.OutOfMemory);
-        try edges.append(gpa, .{ .source = source, .target = target, .slot = found.value_ptr.* });
-    }
-
-    fn materialize(self: *RequestSummaries, logical_count: usize) !void {
-        const flow = self.flow;
-        const builder = &flow.out.builder;
-        const templates = try self.gpa.alloc(*const RepresentationFacts.Facts, logical_count);
-        defer self.gpa.free(templates);
-        for (templates, 0..) |*template, ordinal| template.* = builder.representation_facts.get(.at(@intCast(ordinal))).?;
-        var concrete: RepresentationMap = .empty;
-        errdefer {
-            var rows = concrete.valueIterator();
-            while (rows.next()) |row| {
-                row.*.deinit(self.gpa);
-                self.gpa.destroy(row.*);
-            }
-            concrete.deinit(self.gpa);
-        }
-        var graph = RepresentationFacts.Graph.init(self.gpa);
-        errdefer graph.deinit();
-        var pending: std.ArrayList(InstanceId) = .empty;
-        defer pending.deinit(self.gpa);
-        var reached: std.AutoHashMapUnmanaged(InstanceId, void) = .empty;
-        defer reached.deinit(self.gpa);
-        var roots = builder.roots.keyIterator();
-        while (roots.next()) |root| {
-            const slot = try reached.getOrPut(self.gpa, root.*);
-            if (!slot.found_existing) try pending.append(self.gpa, root.*);
-        }
-        sortPendingInstances(builder.instances.items, pending.items);
-        var cursor: usize = 0;
-        while (cursor < pending.items.len) : (cursor += 1) {
-            const owner = pending.items[cursor];
-            const logical = flow.logical_origins.get(owner) orelse owner;
-            std.debug.assert(logical.index() < logical_count);
-            const template = templates[logical.index()];
-            const key = builder.instances.items[owner.index()].key;
-            var view_evaluator: RequestViewEvaluator = .{ .gpa = self.gpa, .graph = &flow.views };
-            defer {
-                if (@import("builtin").is_test) {
-                    self.view_work.queries += view_evaluator.work.queries;
-                    self.view_work.edges += view_evaluator.work.edges;
-                    self.view_work.seed_steps += view_evaluator.work.seed_steps;
-                }
-                view_evaluator.deinit();
-            }
-            self.view_context = owner;
-            self.view_evaluator = if (flow.view_bodies.contains(logical)) &view_evaluator else null;
-            defer self.view_evaluator = null;
-            var substitution = try self.instanceSubstitution(logical, key);
-            defer substitution.deinit();
-            const facts = try RepresentationFacts.insert(self.gpa, &concrete, owner);
-            var ids: std.AutoHashMapUnmanaged(FactId, FactId) = .empty;
-            defer ids.deinit(self.gpa);
-            var expressions = template.expressions.iterator();
-            while (expressions.next()) |entry| try facts.expressions.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
-            var placed = template.placed_expressions.iterator();
-            while (placed.next()) |entry| try facts.placed_expressions.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
-            for (template.parameters.items) |fact| try facts.parameters.append(self.gpa, try self.concreteFact(&substitution, &graph, &ids, fact));
-            var type_parameters = template.type_parameters.iterator();
-            while (type_parameters.next()) |entry| try facts.type_parameters.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
-            for (template.results.items) |fact| try facts.results.append(self.gpa, try self.concreteFact(&substitution, &graph, &ids, fact));
-            var writes = template.writebacks.iterator();
-            while (writes.next()) |entry| try facts.writebacks.put(self.gpa, entry.key_ptr.*, try self.concreteFact(&substitution, &graph, &ids, entry.value_ptr.*));
-            facts.calls = try template.calls.clone(self.gpa);
-            facts.placed_calls = try template.placed_calls.clone(self.gpa);
-            // Call expressions are indexed per logical body below; no body
-            // rewalk or scan of the program participates in this loop.
-            for (self.body_calls[logical.index()].items) |call_index| {
-                const call = flow.calls.items[call_index];
-                var target_key = builder.instances.items[call.logical.index()].key;
-                const modes = try self.gpa.alloc(bool, call.arguments.len);
-                defer self.gpa.free(modes);
-                var any = false;
-                for (call.arguments, modes) |argument, *requested| {
-                    const value = flow.values.by_fact.get(argument).?;
-                    const view = flow.out.pool.view();
-                    requested.* = carriesArray(&view, flow.values.typeOf(value)) and try self.mode(&substitution, argument);
-                    any = any or requested.*;
-                }
-                target_key.representations = if (any) modes else &.{};
-                var components: std.ArrayList(ComponentRequest) = .empty;
-                defer {
-                    for (components.items) |component| self.gpa.free(component.path);
-                    components.deinit(self.gpa);
-                }
-                for (call.arguments, 0..) |argument, parameter| try self.collectSignature(ComponentRequest, &substitution, @as(u32, @intCast(parameter)), flow.values.by_fact.get(argument).?, &components);
-                std.mem.sort(ComponentRequest, components.items, {}, componentRequestLess);
-                target_key.component_requests = components.items;
-                var type_requests: std.ArrayList(TypeRequest) = .empty;
-                defer {
-                    for (type_requests.items) |type_request| self.gpa.free(type_request.path);
-                    type_requests.deinit(self.gpa);
-                }
-                var arguments = call.type_arguments.iterator();
-                while (arguments.next()) |entry| try self.collectSignature(TypeRequest, &substitution, entry.key_ptr.*, flow.values.by_fact.get(entry.value_ptr.*).?, &type_requests);
-                std.mem.sort(TypeRequest, type_requests.items, {}, typeRequestLess);
-                target_key.type_requests = type_requests.items;
-                const target = try builder.intern(target_key, flow.program, &flow.out.pool);
-                if (target.fresh) {
-                    builder.request_contexts_created += 1;
-                    try flow.logical_origins.put(self.gpa, target.id, call.logical);
-                }
-                if (call.placement) |site|
-                    try facts.placed_calls.put(self.gpa, .{ .expression = call.expression, .placement = site }, target.id)
-                else
-                    try facts.calls.put(self.gpa, call.expression, target.id);
-            }
-            const queued_from = pending.items.len;
-            var calls = facts.calls.valueIterator();
-            while (calls.next()) |callee| {
-                const slot = try reached.getOrPut(self.gpa, callee.*);
-                if (!slot.found_existing) try pending.append(self.gpa, callee.*);
-            }
-            var placed_calls = facts.placed_calls.valueIterator();
-            while (placed_calls.next()) |callee| {
-                const slot = try reached.getOrPut(self.gpa, callee.*);
-                if (!slot.found_existing) try pending.append(self.gpa, callee.*);
-            }
-            const references = builder.reference_ranges.items[logical.index()];
-            for (builder.reference_targets.items[references.start..references.end]) |callee| {
-                const slot = try reached.getOrPut(self.gpa, callee);
-                if (!slot.found_existing) try pending.append(self.gpa, callee);
-            }
-            sortPendingInstances(builder.instances.items, pending.items[queued_from..]);
-        }
-        var variants: std.HashMapUnmanaged(InstanceKey, usize, BehaviorBaseContext, std.hash_map.default_max_load_percentage) = .empty;
-        defer variants.deinit(self.gpa);
-        for (pending.items) |owner| {
-            const key = builder.instances.items[owner.index()].key;
-            const slot = try variants.getOrPut(self.gpa, key);
-            if (!slot.found_existing) slot.value_ptr.* = 0;
-            slot.value_ptr.* += 1;
-        }
-        for (pending.items) |owner| {
-            const key = builder.instances.items[owner.index()].key;
-            if (variants.get(key).? == 1) continue;
-            const logical = flow.logical_origins.get(owner) orelse owner;
-            var view_evaluator: RequestViewEvaluator = .{ .gpa = self.gpa, .graph = &flow.views };
-            defer {
-                if (@import("builtin").is_test) {
-                    self.view_work.queries += view_evaluator.work.queries;
-                    self.view_work.edges += view_evaluator.work.edges;
-                    self.view_work.seed_steps += view_evaluator.work.seed_steps;
-                }
-                view_evaluator.deinit();
-            }
-            self.view_context = owner;
-            self.view_evaluator = if (flow.view_bodies.contains(logical)) &view_evaluator else null;
-            defer self.view_evaluator = null;
-            var substitution = try self.instanceSubstitution(logical, key);
-            defer substitution.deinit();
-            {
-                const label = try self.behaviorLabel(templates[logical.index()], &substitution);
-                errdefer self.gpa.free(label);
-                try self.behavior_labels.put(self.gpa, owner, label);
-            }
-        }
-        var old = builder.representation_facts.valueIterator();
-        while (old.next()) |row| {
-            row.*.deinit(self.gpa);
-            self.gpa.destroy(row.*);
-        }
-        builder.representation_facts.deinit(self.gpa);
-        builder.representation_facts = concrete;
-        builder.representation_graph.deinit();
-        builder.representation_graph = graph;
-    }
-};
-
-fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, disposals: *const DisposalPlan, sink: *Sink, out: *Instantiation) !void {
-    var flow: RequestFlow = .{ .gpa = gpa, .program = program, .resolution = resolution, .typing = typing, .disposals = disposals, .sink = sink, .out = out };
-    defer flow.deinit();
-    const logical_count = out.builder.instances.items.len;
-    for (0..logical_count) |ordinal| try RequestBody.build(&flow, .at(@intCast(ordinal)));
-    var summaries = RequestSummaries.init(&flow);
-    defer summaries.deinit();
-    try summaries.prepare(logical_count);
-    try summaries.solve();
-    try summaries.materialize(logical_count);
-    const canonical = try summaries.closedBehaviors();
-    defer gpa.free(canonical);
-    try flow.publish(canonical);
-    if (@import("builtin").is_test) {
-        out.builder.request_work = .{
-            .values = flow.values.nodes.len,
-            .type_patterns = flow.type_uses.patterns.nodes.len,
-            .normalized_type_uses = flow.type_uses.normalized.count(),
-            .type_inputs = flow.type_demands.items.len,
-            .view_nodes = flow.views.nodes.len,
-            .view_queries = summaries.view_work.queries,
-            .view_edges = summaries.view_work.edges,
-            .view_seed_steps = summaries.view_work.seed_steps,
-        };
-        if (flow.values.ancestry) |ancestry| {
-            out.builder.request_work.ancestry_queries = ancestry.queries;
-            out.builder.request_work.ancestry_work = ancestry.probes;
-            out.builder.request_work.ancestry_keys = ancestry.keys.count();
-            out.builder.request_work.ancestry_nodes = ancestry.values.nodes.items.len;
-        }
-    }
-    flow.graph().solve();
-    flow.graph().seal();
-    var facts = out.builder.representation_facts.valueIterator();
-    while (facts.next()) |row| row.*.seal(flow.graph());
-}
-
-const RequestBody = struct {
-    const FactId = RepresentationFacts.FactId;
-    const Definition = struct { fact: FactId, stamp: usize };
-    const Change = struct { binding: BindingId, previous: ?Definition };
-    const Delta = struct { before: ?Definition, after: ?Definition };
-    const Deltas = std.AutoHashMapUnmanaged(BindingId, Delta);
-    const Reads = struct { initial: Definition, uses: std.ArrayList(FactId) = .empty };
-    const Loop = struct {
-        mark: usize,
-        stamp: usize,
-        result: ?FactId,
-        reads: std.AutoHashMapUnmanaged(BindingId, Reads) = .empty,
-        backedges: std.ArrayList(Deltas) = .empty,
-        exits: std.ArrayList(Deltas) = .empty,
-        fn deinit(self: *Loop, gpa: std.mem.Allocator) void {
-            var reads = self.reads.valueIterator();
-            while (reads.next()) |entry_read| entry_read.uses.deinit(gpa);
-            self.reads.deinit(gpa);
-            for (self.backedges.items) |*edge| edge.deinit(gpa);
-            for (self.exits.items) |*edge| edge.deinit(gpa);
-            self.backedges.deinit(gpa);
-            self.exits.deinit(gpa);
-        }
-    };
-    flow: *RequestFlow,
-    owner: InstanceId,
-    facts: *RepresentationFacts.Facts,
-    source: SourceBody,
-    instance: types_mod.Instantiation,
-    bindings: std.AutoHashMapUnmanaged(BindingId, Definition) = .empty,
-    binding_patterns: std.AutoHashMapUnmanaged(BindingId, RequestPatterns.Id) = .empty,
-    changes: std.ArrayList(Change) = .empty,
-    loops: std.ArrayList(*Loop) = .empty,
-    stamp: usize = 0,
-    execution: ?*RequestExecution = null,
-    placement: ?@import("../ownership/cfg.zig").Placement = null,
-    unplaced_calls: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
-    placed_calls: std.AutoHashMapUnmanaged(ExprId, void) = .empty,
-    alias_inputs: @import("../ownership/cfg.zig").OpRange = .{ .start = 0, .end = 0 },
-
-    fn build(flow: *RequestFlow, owner: InstanceId) !void {
-        const key = flow.out.builder.instances.items[owner.index()].key;
-        const facts = flow.out.builder.representation_facts.get(owner).?;
-        const ast = &flow.program.ast;
-        const source = sourceBody(ast, flow.resolution, flow.typing, key) orelse return;
-        const parameters = typecheck.bodyParametersOf(ast, flow.resolution, flow.typing, source.decl);
-        const instance = try parameters.instantiation(flow.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
-        defer flow.gpa.free(instance.args);
-        const previous_view_owner = flow.view_owner;
-        flow.view_owner = owner;
-        defer flow.view_owner = previous_view_owner;
-        var body: RequestBody = .{ .flow = flow, .owner = owner, .facts = facts, .source = source, .instance = instance };
-        defer body.bindings.deinit(flow.gpa);
-        defer body.binding_patterns.deinit(flow.gpa);
-        defer body.changes.deinit(flow.gpa);
-        defer body.loops.deinit(flow.gpa);
-        defer body.unplaced_calls.deinit(flow.gpa);
-        defer body.placed_calls.deinit(flow.gpa);
-        const execution_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = if (key.body == .closure)
-            .{ .closure = flow.typing.closureOf(key.body.closure).expr }
-        else
-            .{ .declaration = source.decl };
-        // Generated constructors borrow their enclosing declaration only for
-        // generic scope. They have no authored execution stream of their own.
-        const execution_body = if (source.body == .none) null else flow.disposals.value_flow.bodyFor(execution_key);
-        var writeback_bindings: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
-        defer writeback_bindings.deinit(flow.gpa);
-        if (execution_body) |execution| for (flow.disposals.value_flow.writebacksOf(execution)) |binding| {
-            try writeback_bindings.put(flow.gpa, binding, {});
-        };
-        const written = if (key.body == .closure)
-            ast.lambda(flow.typing.closureOf(key.body.closure).expr).params
-        else
-            ast.declParams(source.decl);
-        std.debug.assert(key.representations.len == 0 or key.representations.len == source.inputCount());
-        var component_cursor: usize = 0;
-        for (0..source.inputCount()) |ordinal| {
-            const binding = source.inputBinding(ordinal);
-            const pattern = if (ordinal < written.len) try flow.type_uses.read(flow, written[ordinal].written, source.decl, .ordinary, owner) else .ordinary;
-            const supplied = key.representations.len != 0 and key.representations[ordinal];
-            const fact = try flow.createValue(try body.through(flow.typing.bindingType(binding)), supplied);
-            try facts.parameters.append(flow.gpa, fact);
-            flow.views.input(fact, @intCast(ordinal));
-            // Canonical signatures group paths by parameter. Consume each
-            // request once instead of rescanning the full list per parameter.
-            while (component_cursor < key.component_requests.len and key.component_requests[component_cursor].parameter == ordinal) : (component_cursor += 1) {
-                const component = key.component_requests[component_cursor];
-                var value = flow.values.by_fact.get(fact).?;
-                for (component.path) |step| value = try flow.values.project(flow, value, step);
-                try flow.graph().connect(try flow.graph().add(true), flow.values.rootFact(value));
-            }
-            try body.binding_patterns.put(flow.gpa, binding, pattern);
-            try body.define(binding, fact);
-            if (writeback_bindings.contains(binding)) {
-                const exit = try flow.createValue(try body.through(flow.typing.bindingType(binding)), false);
-                try body.seedBinding(binding, exit);
-                try facts.writebacks.put(flow.gpa, .{ .parameter = @intCast(ordinal), .component = .root }, exit);
-            }
-        }
-        std.debug.assert(component_cursor == key.component_requests.len);
-        const answer = try body.through(source.returns);
-        const result_written = if (key.body == .closure)
-            ast.lambda(flow.typing.closureOf(key.body.closure).expr).result
-        else
-            ast.declReturnRef(source.decl);
-        try facts.results.append(flow.gpa, try flow.createValue(answer, false));
-        try flow.seedWritten(facts.results.items[0], result_written, source.decl, owner);
-        const used_execution = if (execution_body) |execution| try body.fromFlow(execution) else false;
-        if (!used_execution) {
-            if (source.body != .none) {
-                const tail = try body.expr(source.body);
-                try flow.transport(tail, facts.results.items[0]);
-            }
-            if (source.body != .none and try body.through(flow.typing.exprType(source.body)) != .never)
-                try body.publishWritebacks();
-        }
-        // The same written call can run only as scheduled executions. Keep
-        // those exact rows rather than an invented ordinary/null-site call.
-        // Other logical expansion/default call provenance is left intact.
-        var placed_calls = body.placed_calls.keyIterator();
-        while (placed_calls.next()) |expression| {
-            if (!body.unplaced_calls.contains(expression.*)) _ = facts.calls.remove(expression.*);
-        }
-    }
-
-    /// Control order, joins, loop edges and disposal placement come from the
-    /// ownership producer. Specialized alias/capture operations are connected
-    /// in the following migration slice; no new source restriction is added.
-    fn fromFlow(self: *RequestBody, source: @import("../ownership/cfg.zig").ValueFlow.Body) !bool {
-        const execution = &self.flow.disposals.value_flow;
-        const operations = execution.operations.slice();
-        for (source.blocks.start..source.blocks.end) |block_ordinal| {
-            const range = execution.blocks[block_ordinal].operations;
-            for (range.start..range.end) |ordinal| {
-                const tag = operations.items(.tag)[ordinal];
-                if (tag == .lent) return false;
-                if (tag == .value and (operations.items(.projection)[ordinal] != .field or self.flow.program.ast.exprTag(operations.items(.expression)[ordinal]) != .lambda)) return false;
-            }
-        }
-        try self.flow.view_bodies.put(self.flow.gpa, self.owner, {});
-        var consumer = try RequestExecution.init(self, source);
-        defer consumer.deinit();
-        self.execution = &consumer;
-        defer {
-            self.execution = null;
-            self.placement = null;
-            self.flow.view_site = null;
-        }
-        try consumer.run();
-        return true;
-    }
-
-    fn expressionFact(self: *RequestBody, id: ExprId) ?FactId {
-        return if (self.placement) |site|
-            self.facts.placed_expressions.get(.{ .expression = id, .placement = site })
-        else
-            self.facts.expressions.get(id);
-    }
-
-    fn noteExpression(self: *RequestBody, id: ExprId, fact: FactId) !void {
-        if (self.placement) |site|
-            try self.facts.placed_expressions.put(self.flow.gpa, .{ .expression = id, .placement = site }, fact)
-        else
-            try self.facts.expressions.put(self.flow.gpa, id, fact);
-    }
-
-    fn executeBlock(self: *RequestBody, id: @import("../ownership/cfg.zig").BlockId) !void {
-        const execution = &self.flow.disposals.value_flow;
-        const execution_block = execution.blocks[id.index()];
-        const operations = execution.operations.slice();
-        var op: usize = execution_block.operations.start;
-        var value: usize = execution_block.values.start;
-        while (op < execution_block.operations.end or value < execution_block.values.end) {
-            if (value < execution_block.values.end and (op == execution_block.operations.end or execution.values[value].after_ops <= operations.items(.ordinal)[op])) {
-                const event = execution.values[value];
-                self.flow.view_site = .{ .expression = event.expression, .site = .{ .event = .at(@intCast(value)) } };
-                self.placement = event.placement;
-                value += 1;
-                if (event.source != .none or self.flow.program.ast.exprTag(event.expression) == .block) {
-                    const ty = try self.through(self.flow.typing.exprType(event.expression));
-                    const destination = self.expressionFact(event.expression) orelse fresh: {
-                        const fact = try self.flow.createValue(ty, false);
-                        try self.noteExpression(event.expression, fact);
-                        break :fresh fact;
-                    };
-                    if (event.source != .none) try self.join(try self.expr(event.source), destination);
-                } else _ = try self.expr(event.expression);
-                continue;
-            }
-            const ordinal = op;
-            op += 1;
-            self.placement = operations.items(.placement)[ordinal];
-            self.flow.view_site = .{ .expression = operations.items(.expression)[ordinal], .site = .{ .operation = .at(@intCast(ordinal)) } };
-            switch (operations.items(.tag)[ordinal]) {
-                .read, .consume => _ = try self.expr(operations.items(.expression)[ordinal]),
-                .init => {
-                    const binding = operations.items(.place)[ordinal].root;
-                    if (binding == .none) continue;
-                    const source = operations.items(.source)[ordinal];
-                    if (source == .none and self.bindings.contains(binding)) continue;
-                    if (operations.items(.replaces)[ordinal]) {
-                        if (source != .none) try self.writePlace(operations.items(.expression)[ordinal], try self.expr(source));
-                    } else {
-                        const fact = try self.flow.createValue(try self.through(self.flow.typing.bindingType(binding)), false);
-                        if (source != .none) try self.join(try self.expr(source), fact);
-                        try self.define(binding, fact);
-                    }
-                },
-                .returned => {
-                    const source = operations.items(.source)[ordinal];
-                    if (source != .none) try self.join(try self.expr(source), self.facts.results.items[0]);
-                    try self.publishWritebacks();
-                },
-                .value => {
-                    // The checked execution stream emits each environment
-                    // field after its own initializer, before the next one.
-                    const expression = operations.items(.expression)[ordinal];
-                    const ty = try self.through(self.flow.typing.exprType(expression));
-                    const destination = self.expressionFact(expression) orelse fresh: {
-                        const fact = try self.flow.createValue(ty, false);
-                        try self.noteExpression(expression, fact);
-                        break :fresh fact;
-                    };
-                    // Field-name resolution belongs to checked Typing; the
-                    // reopened concrete type pool holds layout, not that map.
-                    const closure = self.flow.resolution.closures.closureOf(expression);
-                    const environment = self.flow.typing.closureOf(closure).environment;
-                    const field = self.flow.typing.fieldIndexByName(environment, operations.items(.projection)[ordinal].field).?;
-                    const child = try self.flow.values.project(self.flow, self.flow.values.by_fact.get(destination).?, .{ .field = @enumFromInt(field) });
-                    try self.join(try self.expr(operations.items(.source)[ordinal]), self.flow.values.rootFact(child));
-                },
-                .committed => {
-                    const expression = operations.items(.expression)[ordinal];
-                    if (self.flow.program.ast.exprTag(expression) == .call) {
-                        self.alias_inputs = operations.items(.alias_inputs)[ordinal];
-                        defer self.alias_inputs = .{ .start = 0, .end = 0 };
-                        _ = try self.expr(expression);
-                    }
-                },
-                .held => {},
-                else => unreachable,
-            }
-        }
-    }
-
-    fn define(self: *RequestBody, binding: BindingId, fact: FactId) !void {
-        try self.seedBinding(binding, fact);
-        if (self.execution) |execution| return execution.define(binding, fact);
-        try self.changes.append(self.flow.gpa, .{ .binding = binding, .previous = self.bindings.get(binding) });
-        self.stamp += 1;
-        try self.bindings.put(self.flow.gpa, binding, .{ .fact = fact, .stamp = self.stamp });
-    }
-
-    fn seedBinding(self: *RequestBody, binding: BindingId, fact: FactId) !void {
-        const pattern = self.binding_patterns.get(binding) orelse return;
-        if (pattern == .ordinary) return;
-        const value = self.flow.values.by_fact.get(fact) orelse try self.flow.values.attach(self.flow, fact, try self.through(self.flow.typing.bindingType(binding)));
-        try self.flow.values.seed(self.flow, value, pattern, self.owner);
-    }
-
-    fn remove(self: *RequestBody, binding: BindingId) !void {
-        const previous = self.bindings.get(binding) orelse return;
-        try self.changes.append(self.flow.gpa, .{ .binding = binding, .previous = previous });
-        _ = self.bindings.remove(binding);
-    }
-
-    fn capture(self: *RequestBody, mark: usize) !Deltas {
-        var delta: Deltas = .empty;
-        errdefer delta.deinit(self.flow.gpa);
-        for (self.changes.items[mark..]) |change| {
-            const row = try delta.getOrPut(self.flow.gpa, change.binding);
-            if (!row.found_existing) row.value_ptr.* = .{ .before = change.previous, .after = self.bindings.get(change.binding) };
-        }
-        return delta;
-    }
-
-    fn restore(self: *RequestBody, mark: usize) !void {
-        while (self.changes.items.len > mark) {
-            const change = self.changes.pop().?;
-            if (change.previous) |previous|
-                try self.bindings.put(self.flow.gpa, change.binding, previous)
-            else
-                _ = self.bindings.remove(change.binding);
-        }
-    }
-
-    fn recordRead(self: *RequestBody, loop: *Loop, binding: BindingId, initial: Definition, use: FactId) !void {
-        if (initial.stamp >= loop.stamp) return;
-        const row = try loop.reads.getOrPut(self.flow.gpa, binding);
-        if (!row.found_existing) row.value_ptr.* = .{ .initial = initial };
-        try row.value_ptr.uses.append(self.flow.gpa, use);
-    }
-
-    fn read(self: *RequestBody, binding: BindingId, use: FactId) !void {
-        if (binding == .none) return;
-        if (self.execution) |execution| return self.join(try execution.read(binding), use);
-        const definition = self.bindings.get(binding) orelse return;
-        try self.join(definition.fact, use);
-        if (self.loops.items.len != 0)
-            try self.recordRead(self.loops.items[self.loops.items.len - 1], binding, definition, use);
-    }
-
-    fn publishWritebacks(self: *RequestBody) !void {
-        var exits = self.facts.writebacks.iterator();
-        while (exits.next()) |exit| {
-            const binding = self.source.inputBinding(exit.key_ptr.parameter);
-            if (self.execution) |execution| {
-                try self.join(try execution.read(binding), exit.value_ptr.*);
-            } else if (self.bindings.get(binding)) |definition| try self.join(definition.fact, exit.value_ptr.*);
-        }
-    }
-
-    fn block(self: *RequestBody, id: ExprId, result: FactId) !void {
-        const ast = &self.flow.program.ast;
-        const block_node = ast.blockOf(id);
-        var locals: std.ArrayList(BindingId) = .empty;
-        defer locals.deinit(self.flow.gpa);
-        var continues = true;
-        for (ast.blockStmts(block_node)) |statement| {
-            const data = ast.stmtData(statement);
-            if (data.init == .none) continue;
-            const value = try self.expr(data.init);
-            if (ast.stmtTag(statement) == .let_decl) {
-                const binding = self.flow.resolution.bindingOf(statement);
-                const pattern = try self.flow.type_uses.read(self.flow, data.annotation, self.source.decl, .ordinary, self.owner);
-                const definition = try self.flow.createValue(try self.through(self.flow.typing.exprType(data.init)), false);
-                try self.join(value, definition);
-                try self.binding_patterns.put(self.flow.gpa, binding, pattern);
-                try self.define(binding, definition);
-                try locals.append(self.flow.gpa, binding);
-            }
-            if (try self.through(self.flow.typing.exprType(data.init)) == .never) {
-                continues = false;
-                break;
-            }
-        }
-        if (continues) {
-            const value = try self.expr(block_node.tail);
-            try self.join(value, result);
-        }
-        for (locals.items) |binding| {
-            try self.remove(binding);
-            _ = self.binding_patterns.remove(binding);
-        }
-    }
-
-    fn conditional(self: *RequestBody, id: ExprId, result: FactId) !void {
-        const ast = &self.flow.program.ast;
-        const conditional_node = ast.conditional(id);
-        _ = try self.expr(conditional_node.cond);
-        const mark = self.changes.items.len;
-        const left = try self.expr(conditional_node.then);
-        const left_continues = try self.through(self.flow.typing.exprType(conditional_node.then)) != .never;
-        var left_changes = try self.capture(mark);
-        defer left_changes.deinit(self.flow.gpa);
-        try self.restore(mark);
-        const right = try self.expr(conditional_node.otherwise);
-        const right_continues = conditional_node.otherwise == .none or try self.through(self.flow.typing.exprType(conditional_node.otherwise)) != .never;
-        var right_changes = try self.capture(mark);
-        defer right_changes.deinit(self.flow.gpa);
-        try self.restore(mark);
-        {
-            if (left_continues) try self.join(left, result);
-            if (right_continues) try self.join(right, result);
-        }
-        var changed: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
-        defer changed.deinit(self.flow.gpa);
-        var a = left_changes.keyIterator();
-        while (a.next()) |binding| try changed.put(self.flow.gpa, binding.*, {});
-        var b = right_changes.keyIterator();
-        while (b.next()) |binding| try changed.put(self.flow.gpa, binding.*, {});
-        var keys = changed.keyIterator();
-        while (keys.next()) |binding| {
-            const initial = self.bindings.get(binding.*) orelse continue;
-            if (!left_continues and !right_continues) continue;
-            const joined = try self.flow.graph().add(false);
-            if (left_continues) {
-                const definition = if (left_changes.get(binding.*)) |change| change.after orelse initial else initial;
-                try self.join(definition.fact, joined);
-            }
-            if (right_continues) {
-                const definition = if (right_changes.get(binding.*)) |change| change.after orelse initial else initial;
-                try self.join(definition.fact, joined);
-            }
-            try self.define(binding.*, joined);
-        }
-    }
-
-    fn loopBody(self: *RequestBody, condition: ExprId, body: ExprId, result: FactId, unconditional: bool) !void {
-        const gpa = self.flow.gpa;
-        var loop: Loop = .{ .mark = self.changes.items.len, .stamp = self.stamp + 1, .result = result };
-        defer loop.deinit(gpa);
-        try self.loops.append(gpa, &loop);
-        var stacked = true;
-        defer if (stacked) {
-            _ = self.loops.pop();
-        };
-        if (condition != .none) _ = try self.expr(condition);
-        _ = try self.expr(body);
-        if (try self.through(self.flow.typing.exprType(body)) != .never) {
-            const delta = try self.capture(loop.mark);
-            loop.backedges.append(gpa, delta) catch |err| {
-                var owned = delta;
-                owned.deinit(gpa);
-                return err;
-            };
-        }
-        try self.restore(loop.mark);
-        _ = self.loops.pop();
-        stacked = false;
-        var changed: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
-        defer changed.deinit(gpa);
-        for (loop.backedges.items) |edge| {
-            var keys = edge.keyIterator();
-            while (keys.next()) |binding| try changed.put(gpa, binding.*, {});
-        }
-        for (loop.exits.items) |edge| {
-            var keys = edge.keyIterator();
-            while (keys.next()) |binding| try changed.put(gpa, binding.*, {});
-        }
-        var headers: std.AutoHashMapUnmanaged(BindingId, FactId) = .empty;
-        defer headers.deinit(gpa);
-        var keys = changed.keyIterator();
-        while (keys.next()) |binding| {
-            const initial = self.bindings.get(binding.*) orelse continue;
-            const header = try self.flow.graph().add(false);
-            try self.join(initial.fact, header);
-            for (loop.backedges.items) |edge| {
-                const definition = if (edge.get(binding.*)) |change| change.after orelse initial else initial;
-                if (definition.stamp >= loop.stamp) try self.join(definition.fact, header);
-            }
-            if (loop.reads.get(binding.*)) |reads| for (reads.uses.items) |use| try self.join(header, use);
-            try headers.put(gpa, binding.*, header);
-            if (self.loops.items.len != 0)
-                try self.recordRead(self.loops.items[self.loops.items.len - 1], binding.*, initial, header);
-            const exit = try self.flow.graph().add(false);
-            if (!unconditional) try self.join(header, exit);
-            for (loop.exits.items) |edge| {
-                const definition = if (edge.get(binding.*)) |change| change.after orelse initial else initial;
-                try self.join(if (definition.stamp < loop.stamp) header else definition.fact, exit);
-            }
-            try self.define(binding.*, exit);
-        }
-        // A read-only nested loop needs no local phi. Its entry reads still
-        // depend on the surrounding loop's header, through this sparse list.
-        if (self.loops.items.len != 0) {
-            const outer = self.loops.items[self.loops.items.len - 1];
-            var reads = loop.reads.iterator();
-            while (reads.next()) |row| {
-                if (headers.contains(row.key_ptr.*)) continue;
-                for (row.value_ptr.uses.items) |use| try self.recordRead(outer, row.key_ptr.*, row.value_ptr.initial, use);
-            }
-        }
-    }
-
-    fn through(self: *RequestBody, ty: TypeId) !TypeId {
-        return self.instance.through(&self.flow.out.pool, ty);
-    }
-
-    fn isArray(self: *RequestBody, ty: TypeId) bool {
-        const view = self.flow.out.pool.view();
-        return carriesArray(&view, ty);
-    }
-
-    fn join(self: *RequestBody, source: FactId, destination: FactId) !void {
-        try self.flow.transport(source, destination);
-    }
-
-    fn writeRoot(self: *RequestBody, binding: BindingId, source: FactId, weak: bool) !void {
-        const flow = self.flow;
-        const replacement = try flow.createValue(try self.through(flow.typing.bindingType(binding)), false);
-        if (weak) {
-            if (self.execution) |execution| {
-                try self.join(try execution.read(binding), replacement);
-            } else if (self.bindings.get(binding)) |previous| try self.join(previous.fact, replacement);
-        }
-        try self.join(source, replacement);
-        try self.define(binding, replacement);
-    }
-
-    fn writePlace(self: *RequestBody, expression: ExprId, source: FactId) !void {
-        const flow = self.flow;
-        const ast = &flow.program.ast;
-        var path: std.ArrayList(ComponentProjection) = .empty;
-        defer path.deinit(flow.gpa);
-        var at = expression;
-        const binding: BindingId = root: while (at != .none) switch (ast.exprTag(at)) {
-            .field => {
-                const selected = flow.typing.fieldSelection(ast.exprMain(at)) orelse return;
-                try path.append(flow.gpa, .{ .field = selected.field });
-                at = ast.unaryOperand(at);
-            },
-            .marked, .grouped, .dereference => at = ast.unaryOperand(at),
-            .name_ref, .param_argument => break :root flow.resolution.targetOf(at),
-            else => return,
-        } else return;
-        if (path.items.len == 0) {
-            return self.writeRoot(binding, source, false);
-        }
-        const previous = if (self.execution) |execution|
-            try execution.read(binding)
-        else if (self.bindings.get(binding)) |old|
-            old.fact
-        else
-            return;
-        const original = flow.values.by_fact.get(previous) orelse return;
-        var parents: std.ArrayList(RequestValues.ValueId) = .empty;
-        defer parents.deinit(flow.gpa);
-        var current = original;
-        var step = path.items.len;
-        while (step != 0) {
-            step -= 1;
-            try parents.append(flow.gpa, current);
-            current = try flow.values.project(flow, current, path.items[step]);
-        }
-        var changed = flow.values.by_fact.get(source) orelse return;
-        var depth = parents.items.len;
-        while (depth != 0) {
-            depth -= 1;
-            const parent = parents.items[depth];
-            const key = path.items[path.items.len - 1 - depth];
-            const replacement = try flow.values.add(flow, flow.values.typeOf(parent), false);
-            try flow.values.linkBlocked(flow, parent, replacement, true, key);
-            const child = try flow.values.project(flow, replacement, key);
-            try flow.values.transport(flow, changed, child);
-            changed = replacement;
-        }
-        try self.define(binding, flow.values.rootFact(changed));
-    }
-
-    /// Taking an address fixes a compile-time target but supplies no runtime
-    /// argument facts. Ordinary virtual formals close only that target's type
-    /// ports; a later opaque invocation keeps its existing ABI boundary.
-    fn functionValue(self: *RequestBody, id: ExprId) !void {
-        const flow = self.flow;
-        const logical = self.facts.calls.get(id) orelse
-            @panic("compiler defect: declared function value has no discovered target");
-        if (self.placement) |site| {
-            try self.placed_calls.put(flow.gpa, id, {});
-            // A compiler-provided body has no authored request equations,
-            // but its exact executed placement still owns a selected target.
-            // Authored bodies refine this seed during materialization below.
-            try self.facts.placed_calls.put(flow.gpa, .{ .expression = id, .placement = site }, logical);
-        } else try self.unplaced_calls.put(flow.gpa, id, {});
-        const target_key = flow.out.builder.instances.items[logical.index()].key;
-        const source = sourceBody(&flow.program.ast, flow.resolution, flow.typing, target_key) orelse return;
-        if (source.body == .none) return;
-        const scope = try flow.type_uses.bodyScope(flow, logical);
-        const arguments = try flow.gpa.alloc(FactId, source.inputCount());
-        var handed_off = false;
-        errdefer if (!handed_off) flow.gpa.free(arguments);
-        // Use the selected body's canonical formals, independent of any
-        // compatible callable conversion at the address-taking expression.
-        for (arguments, 0..) |*argument, ordinal| {
-            const ty = try flow.type_uses.resolveType(flow, scope, flow.typing.bindingType(source.inputBinding(ordinal)));
-            argument.* = try flow.createValue(ty, false);
-        }
-        const writes = try flow.gpa.alloc(RequestFlow.Writeback, 0);
-        // noteCall owns the run at entry, including append failure.
-        handed_off = true;
-        try flow.noteCall(.{ .caller = self.owner, .expression = id, .placement = self.placement, .logical = logical, .arguments = arguments, .result = null, .writebacks = writes });
-    }
-
-    fn expr(self: *RequestBody, id: ExprId) std.mem.Allocator.Error!FactId {
-        const flow = self.flow;
-        const ast = &flow.program.ast;
-        if (id == .none) return flow.graph().add(false);
-        if (self.expressionFact(id)) |known| return known;
-        const ty = try self.through(flow.typing.exprType(id));
-        const result = try flow.createValue(ty, false);
-        try self.noteExpression(id, result);
-        // Checking already classified a function address, including its
-        // generic application syntax. Preserve runtime capture-source visits,
-        // but never reinterpret written type arguments as array indices.
-        if (flow.typing.call_index.functionValueOf(flow.typing, id)) |value| {
-            if (ast.exprTag(id) == .lambda) try self.captureSources(id);
-            if (value.target == .declared) try self.functionValue(id);
-            return result;
-        }
-        // Executed control values are joined by ValueFlow events; their
-        // source structure must not run a second statement/CFG interpreter.
-        if (self.execution != null) switch (ast.exprTag(id)) {
-            .block, .conditional, .while_, .loop_, .return_, .break_, .continue_, .for_, .for_read, .for_inout, .match_, .match_read, .unwrap_else, .assign => return result,
-            else => {},
-        };
-        const array = self.isArray(ty);
-        switch (ast.exprTag(id)) {
-            .int_literal, .float_literal, .bool_literal, .unit_literal, .str_literal, .embed, .embed_bytes => flow.views.ordinary(result),
-            .name_ref, .param_argument => try self.read(flow.resolution.targetOf(id), result),
-            .block => try self.block(id, result),
-            .call => try self.call(id, result, array),
-            .add, .sub, .mul, .div, .rem, .logical_and, .logical_or, .eq, .ne, .lt, .le, .gt, .ge, .index => {
-                const pair = ast.binary(id);
-                const left = try self.expr(pair.lhs);
-                const right = try self.expr(pair.rhs);
-                if (ast.exprTag(id) == .index) {
-                    const left_type = try self.through(flow.typing.exprType(pair.lhs));
-                    if (flow.typing.call_index.projectionOf(flow.typing, id) == null and flow.out.pool.get(RequestValues.ordinaryType(flow, left_type)) == .array)
-                        flow.views.select(result, left, .element)
-                    else
-                        flow.views.unsupported(result);
-                    if (flow.values.by_fact.get(left)) |receiver| {
-                        const selected = if (flow.typing.call_index.projectionOf(flow.typing, id)) |found|
-                            try self.projectedValue(receiver, found)
-                        else
-                            try flow.values.project(flow, receiver, .element);
-                        try self.join(flow.values.rootFact(selected), result);
-                    }
-                }
-                if (array) {
-                    try self.join(left, result);
-                    try self.join(right, result);
-                }
-            },
-            .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => {
-                const pair = ast.binary(id);
-                const left = try self.expr(pair.lhs);
-                const right = try self.expr(pair.rhs);
-                // Assignment expressions are Unit, but compound operation
-                // selection belongs to this source site and uses its operands.
-                const destination = try self.through(flow.typing.exprType(pair.lhs));
-                if (self.isArray(destination)) {
-                    flow.views.operation(result);
-                    if (ast.exprTag(id) != .assign) try self.join(left, result);
-                    try self.join(right, result);
-                }
-                if (ast.exprTag(id) == .assign) {
-                    try self.writePlace(pair.lhs, right);
-                } else if (self.isArray(destination)) {
-                    const replacement = try flow.createValue(destination, false);
-                    try flow.graph().connect(result, replacement);
-                    try self.writePlace(pair.lhs, replacement);
-                }
-            },
-            .conditional => try self.conditional(id, result),
-            .while_ => {
-                const loop = ast.binary(id);
-                try self.loopBody(loop.lhs, loop.rhs, result, false);
-            },
-            .loop_ => try self.loopBody(.none, ast.unaryOperand(id), result, true),
-            .return_ => {
-                const value = try self.expr(ast.unaryOperand(id));
-                if (self.facts.results.items.len != 0) try self.join(value, self.facts.results.items[0]);
-                try self.publishWritebacks();
-            },
-            .borrow => {
-                const value = try self.expr(ast.unaryOperand(id));
-                var origin: ?RequestViewGraph.Origin = null;
-                if (flow.view_site) |site| if (site.expression == id) {
-                    const retained = &flow.disposals.value_flow;
-                    const known = switch (site.site) {
-                        .event => |at| retained.valueOriginsOf(at),
-                        .operation => |at| retained.operationValueOriginsOf(at),
-                    };
-                    if (known) |set| origin = .{ .site = site.site, .set = set };
-                };
-                const observed_type = try self.through(flow.typing.exprType(ast.unaryOperand(id)));
-                const target = if (origin) |known| try self.originView(known.set, observed_type) else null;
-                try flow.views.borrowTarget(flow.gpa, result, value, target, origin);
-                try self.join(value, result);
-            },
-            .grouped, .negate, .not, .marked, .dereference, .copy_, .panic, .from_end, .try_ => {
-                const value = try self.expr(ast.unaryOperand(id));
-                try self.join(value, result);
-            },
-            .field => {
-                const receiver = try self.expr(ast.unaryOperand(id));
-                if (flow.typing.fieldSelection(ast.exprMain(id))) |selection| {
-                    flow.views.select(result, receiver, .{ .field = selection.field });
-                    if (flow.values.by_fact.get(receiver)) |parent_value| {
-                        const child = try flow.values.project(flow, parent_value, .{ .field = selection.field });
-                        try self.join(flow.values.rootFact(child), result);
-                    }
-                }
-            },
-            .tuple_literal => {
-                flow.views.product(result);
-                for (ast.call(id).args, 0..) |part, ordinal| {
-                    const source = try self.expr(part);
-                    try flow.views.field(flow.gpa, result, .{ .field = @enumFromInt(ordinal) }, source);
-                    const child = try flow.values.project(flow, flow.values.by_fact.get(result).?, .{ .field = @enumFromInt(ordinal) });
-                    try self.join(source, flow.values.rootFact(child));
-                }
-            },
-            .array_literal => {
-                flow.views.ordinary(result);
-                for (ast.call(id).args) |part| _ = try self.expr(part);
-            },
-            .struct_literal => {
-                flow.views.product(result);
-                if (ast.structLiteralHead(id)) |written| try flow.seedWritten(result, written, self.source.decl, self.owner);
-                const parts = ast.call(id).args;
-                const parent = flow.values.by_fact.get(result).?;
-                var given: std.AutoHashMapUnmanaged(types_mod.FieldOrdinal, void) = .empty;
-                defer given.deinit(flow.gpa);
-                var at: usize = 0;
-                while (at + 1 < parts.len) : (at += 2) {
-                    const source = try self.expr(parts[at + 1]);
-                    const name = ast.tokenText(ast.exprMain(parts[at]));
-                    const selected = flow.out.pool.view().lookupField(ty, name) orelse continue;
-                    const ordinal: types_mod.FieldOrdinal = @enumFromInt(selected.index);
-                    try given.put(flow.gpa, ordinal, {});
-                    try flow.views.field(flow.gpa, result, .{ .field = ordinal }, source);
-                    const child = try flow.values.project(flow, parent, .{ .field = ordinal });
-                    try self.join(source, flow.values.rootFact(child));
-                }
-                if (ast.structLiteralBase(id)) |base| {
-                    const source = try self.expr(base);
-                    if (flow.values.by_fact.get(source)) |base_value| {
-                        // A record update copies its remaining physical fields;
-                        // the metadata work is sized by this record's fields.
-                        const count = flow.out.pool.view().fieldCount(ty);
-                        for (0..count) |index| {
-                            const ordinal: types_mod.FieldOrdinal = @enumFromInt(index);
-                            if (given.contains(ordinal)) continue;
-                            const from = try flow.values.project(flow, base_value, .{ .field = ordinal });
-                            const to = try flow.values.project(flow, parent, .{ .field = ordinal });
-                            try self.join(flow.values.rootFact(from), flow.values.rootFact(to));
-                        }
-                    }
-                }
-            },
-            .lambda => try self.captureSources(id),
-            .for_, .for_read, .for_inout => {
-                const loop = ast.call(id);
-                _ = try self.expr(loop.callee);
-                if (loop.args.len > 1) try self.loopBody(.none, loop.args[1], result, false);
-            },
-            .break_, .continue_ => {
-                const value = if (ast.exprTag(id) == .break_) try self.expr(ast.unaryOperand(id)) else null;
-                if (self.loops.items.len != 0) {
-                    const loop = self.loops.items[self.loops.items.len - 1];
-                    if (ast.exprTag(id) == .break_) {
-                        if (loop.result) |destination| if (value) |source| try self.join(source, destination);
-                        const delta = try self.capture(loop.mark);
-                        loop.exits.append(flow.gpa, delta) catch |err| {
-                            var owned = delta;
-                            owned.deinit(flow.gpa);
-                            return err;
-                        };
-                    } else {
-                        const delta = try self.capture(loop.mark);
-                        loop.backedges.append(flow.gpa, delta) catch |err| {
-                            var owned = delta;
-                            owned.deinit(flow.gpa);
-                            return err;
-                        };
-                    }
-                }
-            },
-            .range => {
-                const range = ast.rangeEnds(id);
-                _ = try self.expr(range.lhs);
-                _ = try self.expr(range.rhs);
-            },
-            .match_, .match_read => {
-                const match = ast.call(id);
-                _ = try self.expr(match.callee);
-                var at: usize = 1;
-                while (at < match.args.len) : (at += 2) {
-                    const arm = try self.expr(match.args[at]);
-                    if (array) try self.join(arm, result);
-                }
-            },
-            .unwrap_else => {
-                const unwrap = ast.unwrapElse(id);
-                const value = try self.expr(unwrap.operand);
-                const alternative = try self.expr(unwrap.body);
-                if (array) {
-                    try self.join(value, result);
-                    try self.join(alternative, result);
-                }
-            },
-            .panic_at => {
-                const operands = ast.binary(id);
-                _ = try self.expr(operands.lhs);
-                _ = try self.expr(operands.rhs);
-            },
-            .interp => for (ast.interpolation(id).pieces) |piece| {
-                _ = try self.expr(piece);
-            },
-            else => {},
-        }
-        return result;
-    }
-
-    fn originView(self: *RequestBody, origins: @import("../ownership/cfg.zig").AliasRoutes.SetId, expected: TypeId) !?RequestViewGraph.Id {
-        const execution = self.execution orelse return null;
-        const flow = self.flow;
-        const aliases = &flow.disposals.value_flow.aliases;
-        var targets: std.AutoHashMapUnmanaged(RequestViewGraph.Id, void) = .empty;
-        defer targets.deinit(flow.gpa);
-        for (aliases.factsOf(origins)) |route| {
-            // Other carriers describe dependencies inside the observed value,
-            // rather than an alternative to this observation's root target.
-            if (route.carrier != .root) continue;
-            if (route.origin.root == .none or route.origin.temporary != .none or route.invalid != .none or route.ambient or route.exclusions != .empty) return null;
-            const binding = route.origin.root;
-            if (!self.binding_patterns.contains(binding)) return null;
-            if (route.symbolic and (!route.origin.external or switch (flow.resolution.kindOf(binding)) {
-                .parameter, .capture => false,
-                else => true,
-            })) return null;
-            const definition = try execution.read(binding);
-            var target = flow.views.by_fact.get(definition) orelse return null;
-            var source_type = flow.typing.bindingType(binding);
-            var remaining = route.origin.path;
-            while (remaining != .root) {
-                const part = aliases.pathAt(remaining);
-                remaining = part.tail;
-                switch (part.step) {
-                    .field => |name| {
-                        while (flow.typing.get(source_type) == .borrow) source_type = flow.typing.get(source_type).borrow.referent;
-                        const field = flow.typing.fieldIndexByName(source_type, name) orelse return null;
-                        source_type = flow.typing.fieldType(source_type, field);
-                        target = try flow.views.projected(flow.gpa, target, .{ .field = @enumFromInt(field) }, try self.through(source_type));
-                    },
-                    .observed => {
-                        if (flow.typing.get(source_type) != .borrow) return null;
-                        source_type = flow.typing.get(source_type).borrow.referent;
-                    },
-                    else => return null,
-                }
-            }
-            if (try self.through(source_type) != expected) return null;
-            try targets.put(flow.gpa, target, {});
-        }
-        if (targets.count() == 0) return null;
-        const choices = try flow.gpa.alloc(RequestViewGraph.Id, targets.count());
-        defer flow.gpa.free(choices);
-        var keys = targets.keyIterator();
-        var index: usize = 0;
-        while (keys.next()) |key| : (index += 1) choices[index] = key.*;
-        return try flow.views.alternatives(flow.gpa, self.owner, expected, choices);
-    }
-
-    fn captureSources(self: *RequestBody, id: ExprId) std.mem.Allocator.Error!void {
-        const flow = self.flow;
-        const root = self.expressionFact(id) orelse return;
-        const value = flow.values.by_fact.get(root).?;
-        const closure_type = RequestValues.ordinaryType(flow, flow.values.typeOf(value));
-        const has_environment = flow.out.pool.get(closure_type) == .closure;
-        for (flow.program.ast.lambda(id).captures, 0..) |captured, ordinal| {
-            const source = try self.expr(captured.source);
-            if (!has_environment) continue;
-            const destination = try flow.values.project(flow, value, .{ .field = @enumFromInt(ordinal) });
-            try self.join(source, flow.values.rootFact(destination));
-        }
-    }
-
-    const CaptureCertainty = struct {
-        complete: bool = true,
-        targets: usize = 0,
-
-        fn consider(self: *CaptureCertainty, route: @import("../ownership/cfg.zig").AliasRoutes.Fact, same_loan: bool, duplicate: bool) bool {
-            if (!same_loan or route.origin.root == .none or route.origin.path != .root or route.origin.external or route.origin.temporary != .none or route.invalid != .none or route.ambient or route.symbolic or route.exclusions != .empty) {
-                self.complete = false;
-                return false;
-            }
-            if (!duplicate) self.targets += 1;
-            return true;
-        }
-
-        fn strong(self: CaptureCertainty, unattributed: bool) bool {
-            return self.complete and !unattributed and self.targets == 1;
-        }
-    };
-
-    fn captureWritebacks(self: *RequestBody, source: SourceBody, destinations: []const ?FactId) !void {
-        const flow = self.flow;
-        const aliases = &flow.disposals.value_flow.aliases;
-        const StringId = @import("../support/interner.zig").StringId;
-        const Target = struct { capture: usize, root: BindingId };
-        var names: std.AutoHashMapUnmanaged(StringId, usize) = .empty;
-        defer names.deinit(flow.gpa);
-        for (source.captures, 0..) |captured_input, ordinal| {
-            const name = flow.program.ast.tokenName(flow.resolution.captureNameToken(captured_input.binding));
-            try names.put(flow.gpa, name, ordinal);
-        }
-        var targets: std.AutoHashMapUnmanaged(Target, void) = .empty;
-        defer targets.deinit(flow.gpa);
-        const certainty = try flow.gpa.alloc(CaptureCertainty, source.captures.len);
-        defer flow.gpa.free(certainty);
-        @memset(certainty, .{});
-        var unattributed = false;
-        for (aliases.callInput(self.alias_inputs, .callee)) |route| {
-            if (route.carrier == .root) {
-                unattributed = true;
-                continue;
-            }
-            const carrier = aliases.pathAt(route.carrier);
-            if (carrier.step != .field) {
-                unattributed = true;
-                continue;
-            }
-            const ordinal = names.get(carrier.step.field) orelse {
-                unattributed = true;
-                continue;
-            };
-            if (destinations[ordinal] == null) continue;
-            if (carrier.tail != .root) {
-                certainty[ordinal].complete = false;
-                continue;
-            }
-            const target: Target = .{ .capture = ordinal, .root = route.origin.root };
-            if (!certainty[ordinal].consider(route, route.origin.lent == source.captures[ordinal].source, targets.contains(target))) continue;
-            try targets.put(flow.gpa, target, {});
-        }
-        var target = targets.keyIterator();
-        while (target.next()) |entry| try self.writeRoot(entry.root, destinations[entry.capture].?, !certainty[entry.capture].strong(unattributed));
-    }
-
-    /// Reads only the checked structural projection. Runtime site operands
-    /// have already been consumed in ValueFlow order. This maps the selected
-    /// field/owned-storage element to metadata without changing its address.
-    fn projectedValue(self: *RequestBody, receiver: RequestValues.ValueId, expansion: types_mod.Expansion) !RequestValues.ValueId {
-        const flow = self.flow;
-        const ast = &flow.program.ast;
-        const Task = union(enum) {
-            route: struct { found: types_mod.Expansion, instance: types_mod.Instantiation },
-            path: struct { expression: ExprId, receiver: BindingId, instance: types_mod.Instantiation },
-            step: ComponentProjection,
-        };
-        var scratch = std.heap.ArenaAllocator.init(flow.gpa);
-        defer scratch.deinit();
-        const arena = scratch.allocator();
-        var tasks: std.ArrayList(Task) = .empty;
-        try tasks.append(arena, .{ .route = .{ .found = expansion, .instance = self.instance } });
-        var value = receiver;
-        while (tasks.pop()) |task| switch (task) {
-            .step => |step| value = try flow.values.project(flow, value, step),
-            .route => |route| {
-                const found = route.found;
-                const receiver_type = RequestValues.ordinaryType(flow, flow.values.typeOf(value));
-                if (found.delegation) |delegation| {
-                    const selected = try delegatedRoute(arena, &flow.out.pool, flow.typing, route.instance, found, delegation, receiver_type);
-                    if (selected.backing) |backing| try tasks.append(arena, .{ .route = .{ .found = backing, .instance = route.instance } }) else try tasks.append(arena, .{ .step = .element });
-                    if (delegation.field) |field| value = try flow.values.project(flow, value, .{ .field = @enumFromInt(field) });
-                    continue;
-                }
-                const bound = try arena.alloc(TypeId, found.impl_args.len);
-                for (found.impl_args, bound) |written, *settled| settled.* = try route.instance.through(&flow.out.pool, written);
-                const instance = try typecheck.bodyParametersOf(ast, flow.resolution, flow.typing, found.member).splicedAt(arena, found.member, receiver_type, bound);
-                try tasks.append(arena, .{ .path = .{ .expression = found.path, .receiver = .at(found.receiver), .instance = instance } });
-            },
-            .path => |path| switch (ast.exprTag(path.expression)) {
-                .name_ref, .param_argument => std.debug.assert(flow.resolution.targetOf(path.expression) == path.receiver),
-                .grouped, .marked, .dereference, .borrow => try tasks.append(arena, .{ .path = .{ .expression = ast.unaryOperand(path.expression), .receiver = path.receiver, .instance = path.instance } }),
-                .field => {
-                    const selection = flow.typing.fieldSelection(ast.exprMain(path.expression)).?;
-                    try tasks.append(arena, .{ .step = .{ .field = selection.field } });
-                    try tasks.append(arena, .{ .path = .{ .expression = ast.unaryOperand(path.expression), .receiver = path.receiver, .instance = path.instance } });
-                },
-                .index => {
-                    if (flow.typing.call_index.projectionOf(flow.typing, path.expression)) |found|
-                        try tasks.append(arena, .{ .route = .{ .found = found, .instance = path.instance } })
-                    else
-                        try tasks.append(arena, .{ .step = .element });
-                    try tasks.append(arena, .{ .path = .{ .expression = ast.binary(path.expression).lhs, .receiver = path.receiver, .instance = path.instance } });
-                },
-                .call => {
-                    const normal = flow.typing.call_index.callOf(flow.typing, path.expression).?;
-                    std.debug.assert(normal.target == .declared and
-                        (normal.target.declared == flow.typing.raw_accesses.place or
-                            normal.target.declared == flow.typing.raw_accesses.slice_place or
-                            normal.target.declared == flow.typing.raw_accesses.view_place));
-                    try tasks.append(arena, .{ .step = .element });
-                    try tasks.append(arena, .{ .path = .{ .expression = normal.args[0], .receiver = path.receiver, .instance = path.instance } });
-                },
-                else => @panic("compiler defect: accepted projection has no structural request path"),
-            },
-        };
-        return value;
-    }
-
-    fn call(self: *RequestBody, id: ExprId, result: FactId, array: bool) !void {
-        const flow = self.flow;
-        const ast = &flow.program.ast;
-        const node_call = ast.call(id);
-        const normal = flow.typing.call_index.callOf(flow.typing, id) orelse {
-            for (node_call.args) |argument| _ = try self.expr(argument);
-            return;
-        };
-        if (normal.target.calleeIsValue()) _ = try self.expr(node_call.callee);
-        var arguments: std.ArrayList(FactId) = .empty;
-        defer arguments.deinit(flow.gpa);
-        var writes: std.ArrayList(RequestFlow.Writeback) = .empty;
-        defer writes.deinit(flow.gpa);
-        const signature = switch (flow.out.pool.get(try self.through(normal.signature))) {
-            .callable => |value| value,
-            else => {
-                for (normal.args) |argument| _ = try self.expr(argument);
-                return;
-            },
-        };
-        const params = try flow.gpa.dupe(types_mod.CallableParam, flow.out.pool.callableParams(signature));
-        defer flow.gpa.free(params);
-        // This existing certified intrinsic observes/obscures storage without
-        // replacing its value. Unknown foreign inout calls still lose unknown
-        // request provenance; neither names nor matching signatures confer it.
-        const identity_barrier = normal.target == .declared and normal.target.declared == flow.typing.raw_accesses.benchmark_barrier;
-        for (normal.args, 0..) |argument, ordinal| {
-            const value = try self.expr(argument);
-            try arguments.append(flow.gpa, value);
-            if (ordinal < params.len and params[ordinal].convention == .inout and !identity_barrier) {
-                // A typed fresh cell represents the value after this call.
-                // Whole-record and field effects use the same versioned place
-                // transport as a direct source assignment, without copying or
-                // changing the runtime referent.
-                const written = try flow.createValue(params[ordinal].ty, false);
-                try writes.append(flow.gpa, .{ .parameter = @intCast(ordinal), .destination = written });
-                try self.writePlace(argument, written);
-            }
-        }
-        // The shared certificate supplies the canonical operation identity.
-        // Only request metadata crosses this summary: ordinary array typing,
-        // ownership and runtime values continue through the existing pipeline.
-        if (normal.target == .declared) {
-            if (flow.typing.raw_accesses.array_masks.operationOf(normal.target.declared)) |operation| {
-                const arity: usize = switch (operation) {
-                    .eq, .lt, .le => 2,
-                    .select => 3,
-                };
-                std.debug.assert(arguments.items.len == arity);
-                for (arguments.items) |argument| try flow.graph().connect(argument, result);
-            }
-        }
-        const logical = self.facts.calls.get(id) orelse return;
-        if (self.placement != null)
-            try self.placed_calls.put(flow.gpa, id, {})
-        else
-            try self.unplaced_calls.put(flow.gpa, id, {});
-        const key = flow.out.builder.instances.items[logical.index()].key;
-        const source = sourceBody(ast, flow.resolution, flow.typing, key) orelse return;
-        if (source.body == .none) {
-            if (self.placement) |site| try self.facts.placed_calls.put(flow.gpa, .{ .expression = id, .placement = site }, logical);
-            if (array) try flow.seedWritten(result, ast.declReturnRef(source.decl), source.decl, self.owner);
-            return;
-        }
-        if (source.captures.len != 0) {
-            const closure_fact = try self.expr(node_call.callee);
-            const closure_value = flow.values.by_fact.get(closure_fact).?;
-            const closure_execution = flow.disposals.value_flow.bodyFor(.{ .closure = flow.typing.closureOf(key.body.closure).expr }).?;
-            var writable: std.AutoHashMapUnmanaged(BindingId, void) = .empty;
-            defer writable.deinit(flow.gpa);
-            for (flow.disposals.value_flow.writebacksOf(closure_execution)) |binding| try writable.put(flow.gpa, binding, {});
-            const destinations = try flow.gpa.alloc(?FactId, source.captures.len);
-            defer flow.gpa.free(destinations);
-            @memset(destinations, null);
-            for (source.captures, 0..) |captured_input, ordinal| {
-                const captured = try flow.values.project(flow, closure_value, .{ .field = @enumFromInt(ordinal) });
-                try arguments.append(flow.gpa, flow.values.rootFact(captured));
-                if (writable.contains(captured_input.binding)) {
-                    const written = try flow.createValue(RequestValues.ordinaryType(flow, flow.values.typeOf(captured)), false);
-                    destinations[ordinal] = written;
-                    try writes.append(flow.gpa, .{ .parameter = @intCast(source.params.len + ordinal), .destination = written });
-                }
-            }
-            try self.captureWritebacks(source, destinations);
-        }
-        const owned: RequestFlow.Call = take: {
-            const args = try arguments.toOwnedSlice(flow.gpa);
-            errdefer flow.gpa.free(args);
-            const writebacks = try writes.toOwnedSlice(flow.gpa);
-            break :take .{ .caller = self.owner, .expression = id, .placement = self.placement, .logical = logical, .arguments = args, .result = result, .writebacks = writebacks };
-        };
-        try flow.noteCall(owned);
-    }
-};
-
-/// Consumes the ownership pass's execution order and control edges. The only
-/// new topology is sparse reaching-definition inputs at demanded CFG joins.
-/// Single-predecessor regions share persistent definition roots, so a long
-/// chain never copies or searches all live bindings at each block.
-const RequestExecution = struct {
-    const Cfg = @import("../ownership/cfg.zig");
-    const BlockId = Cfg.BlockId;
-    const Range = struct { start: usize, end: usize };
-    const Input = struct { block: BlockId, binding: BindingId };
-    const Work = struct { block: BlockId, region: BlockId, definitions: RepresentationFacts.Definitions.Root };
-    body: *RequestBody,
-    source: Cfg.ValueFlow.Body,
-    definitions: RepresentationFacts.Definitions,
-    predecessors: []Range = &.{},
-    incoming: []BlockId = &.{},
-    children: []Range = &.{},
-    descendants: []BlockId = &.{},
-    regions: []BlockId = &.{},
-    exits: []RepresentationFacts.Definitions.Root = &.{},
-    inputs: std.AutoHashMapUnmanaged(Input, RepresentationFacts.FactId) = .empty,
-    pending: std.ArrayList(Input) = .empty,
-    initial: RepresentationFacts.Definitions.Root = .empty,
-    current: RepresentationFacts.Definitions.Root = .empty,
-    region: BlockId = .none,
-    block_visits: usize = 0,
-    input_edges: usize = 0,
-
-    fn init(body: *RequestBody, source: Cfg.ValueFlow.Body) !RequestExecution {
-        var self: RequestExecution = .{ .body = body, .source = source, .definitions = .init(body.flow.gpa) };
-        errdefer self.deinit();
-        const gpa = body.flow.gpa;
-        const count = source.blocks.end - source.blocks.start;
-        self.predecessors = try gpa.alloc(Range, count);
-        @memset(self.predecessors, .{ .start = 0, .end = 0 });
-        self.children = try gpa.alloc(Range, count);
-        @memset(self.children, .{ .start = 0, .end = 0 });
-        self.regions = try gpa.alloc(BlockId, count);
-        @memset(self.regions, .none);
-        self.exits = try gpa.alloc(RepresentationFacts.Definitions.Root, count);
-        @memset(self.exits, .empty);
-        const flow = &body.flow.disposals.value_flow;
-        var total: usize = 0;
-        for (source.blocks.start..source.blocks.end) |ordinal| {
-            if (!self.reached(.at(ordinal))) continue;
-            const block = flow.blocks[ordinal];
-            for (flow.edges[block.edges.start..block.edges.end]) |target| {
-                if (!self.reached(target)) continue;
-                self.predecessors[self.local(target)].end += 1;
-                total += 1;
-            }
-        }
-        self.incoming = try gpa.alloc(BlockId, total);
-        var offset: usize = 0;
-        for (self.predecessors) |*range| {
-            const length = range.end;
-            range.* = .{ .start = offset, .end = offset };
-            offset += length;
-        }
-        for (source.blocks.start..source.blocks.end) |ordinal| {
-            if (!self.reached(.at(ordinal))) continue;
-            const block = flow.blocks[ordinal];
-            for (flow.edges[block.edges.start..block.edges.end]) |target| {
-                if (!self.reached(target)) continue;
-                const range = &self.predecessors[self.local(target)];
-                self.incoming[range.end] = .at(ordinal);
-                range.end += 1;
-            }
-        }
-        total = 0;
-        for (source.blocks.start..source.blocks.end) |ordinal| {
-            const id: BlockId = .at(ordinal);
-            if (!self.reached(id) or id == source.entry) continue;
-            const range = self.predecessors[self.local(id)];
-            if (range.end - range.start != 1) continue;
-            self.children[self.local(self.incoming[range.start])].end += 1;
-            total += 1;
-        }
-        self.descendants = try gpa.alloc(BlockId, total);
-        offset = 0;
-        for (self.children) |*range| {
-            const length = range.end;
-            range.* = .{ .start = offset, .end = offset };
-            offset += length;
-        }
-        for (source.blocks.start..source.blocks.end) |ordinal| {
-            const id: BlockId = .at(ordinal);
-            if (!self.reached(id) or id == source.entry) continue;
-            const predecessors = self.predecessors[self.local(id)];
-            if (predecessors.end - predecessors.start != 1) continue;
-            const range = &self.children[self.local(self.incoming[predecessors.start])];
-            self.descendants[range.end] = id;
-            range.end += 1;
-        }
-        const operations = flow.operations.slice();
-        for (source.blocks.start..source.blocks.end) |ordinal| {
-            const range = flow.blocks[ordinal].operations;
-            for (range.start..range.end) |operation| {
-                if (operations.items(.tag)[operation] != .init) continue;
-                const binding = operations.items(.place)[operation].root;
-                if (binding == .none or body.binding_patterns.contains(binding)) continue;
-                const statement = body.flow.resolution.stmtOf(binding);
-                const pattern = if (statement != .none) try body.flow.type_uses.read(body.flow, body.flow.program.ast.stmtData(statement).annotation, body.source.decl, .ordinary, body.owner) else .ordinary;
-                try body.binding_patterns.put(gpa, binding, pattern);
-            }
-        }
-        var bindings = body.bindings.iterator();
-        while (bindings.next()) |entry|
-            self.initial = try self.definitions.put(self.initial, entry.key_ptr.*, entry.value_ptr.fact);
-        return self;
-    }
-
-    fn deinit(self: *RequestExecution) void {
-        const gpa = self.body.flow.gpa;
-        self.definitions.deinit();
-        gpa.free(self.predecessors);
-        gpa.free(self.incoming);
-        gpa.free(self.children);
-        gpa.free(self.descendants);
-        gpa.free(self.regions);
-        gpa.free(self.exits);
-        self.inputs.deinit(gpa);
-        self.pending.deinit(gpa);
-    }
-
-    fn local(self: *const RequestExecution, block: BlockId) usize {
-        std.debug.assert(block.index() >= self.source.blocks.start and block.index() < self.source.blocks.end);
-        return block.index() - self.source.blocks.start;
-    }
-
-    fn reached(self: *const RequestExecution, block: BlockId) bool {
-        return block != .none and self.body.flow.disposals.value_flow.dominators[block.index()] != .none;
-    }
-
-    fn input(self: *RequestExecution, region: BlockId, binding: BindingId) !RepresentationFacts.FactId {
-        if (region == self.source.entry) {
-            if (self.definitions.get(self.initial, binding)) |known| return known;
-        }
-        const key: Input = .{ .block = region, .binding = binding };
-        if (self.inputs.get(key)) |known| return known;
-        const fact = try self.body.flow.createValue(try self.body.through(self.body.flow.typing.bindingType(binding)), false);
-        try self.body.seedBinding(binding, fact);
-        try self.inputs.put(self.body.flow.gpa, key, fact);
-        try self.pending.append(self.body.flow.gpa, key);
-        return fact;
-    }
-
-    fn read(self: *RequestExecution, binding: BindingId) !RepresentationFacts.FactId {
-        return self.definitions.get(self.current, binding) orelse try self.input(self.region, binding);
-    }
-
-    fn define(self: *RequestExecution, binding: BindingId, fact: RepresentationFacts.FactId) !void {
-        self.current = try self.definitions.put(self.current, binding, fact);
-    }
-
-    fn run(self: *RequestExecution) !void {
-        const gpa = self.body.flow.gpa;
-        var work: std.ArrayList(Work) = .empty;
-        defer work.deinit(gpa);
-        for (self.source.blocks.start..self.source.blocks.end) |ordinal| {
-            const id: BlockId = .at(ordinal);
-            if (!self.reached(id)) continue;
-            const predecessors = self.predecessors[self.local(id)];
-            if (id != self.source.entry and predecessors.end - predecessors.start == 1) continue;
-            try work.append(gpa, .{ .block = id, .region = id, .definitions = .empty });
-        }
-        while (work.pop()) |item| {
-            self.block_visits += 1;
-            const at = self.local(item.block);
-            std.debug.assert(self.regions[at] == .none);
-            self.regions[at] = item.region;
-            self.region = item.region;
-            self.current = item.definitions;
-            try self.body.executeBlock(item.block);
-            self.exits[at] = self.current;
-            const children = self.children[at];
-            for (self.descendants[children.start..children.end]) |child|
-                try work.append(gpa, .{ .block = child, .region = item.region, .definitions = self.current });
-        }
-        // Each region's input is minted before its incoming dependencies are
-        // followed. Backedges therefore close finite equations without source
-        // reexecution, native recursion, or an arbitrary traversal-depth cap.
-        var cursor: usize = 0;
-        while (cursor < self.pending.items.len) : (cursor += 1) {
-            const key = self.pending.items[cursor];
-            const destination = self.inputs.get(key).?;
-            const predecessors = self.predecessors[self.local(key.block)];
-            for (self.incoming[predecessors.start..predecessors.end]) |predecessor| {
-                self.input_edges += 1;
-                const at = self.local(predecessor);
-                const source = self.definitions.get(self.exits[at], key.binding) orelse try self.input(self.regions[at], key.binding);
-                try self.body.join(source, destination);
-            }
-        }
-    }
-};
-
-/// Request patterns describe source TypeUses, never logical types or runtime
-/// storage. Nominal children are projected lazily, so a recursive borrowed
-/// field does not eagerly expand an unbounded family of argument patterns.
-const TypeOriginProjection = union(enum) { project: ComponentProjection, transparent, unsupported };
-
-fn typeOriginProjection(step: types_mod.ImplementationParameters.Step) TypeOriginProjection {
-    return switch (step) {
-        .argument => |argument| .{ .project = .{ .type_argument = argument.index } },
-        .array => .{ .project = .element },
-        .borrow_ => .transparent,
-        .array_length, .callable_parameter, .callable_result => .unsupported,
-    };
-}
-
-/// Flat, canonical lexical substitutions. No parent-environment links are
-/// stored: arguments are resolved in the outer scope before a scope is interned.
-const RequestLogicalScopes = struct {
-    const Id = enum(u32) { none = 0, _ };
-    const Context = struct {
-        pub fn hash(_: @This(), key: types_mod.Instantiation) u64 {
-            var h: std.hash.Wyhash = .init(0);
-            std.hash.autoHash(&h, key.decl);
-            std.hash.autoHash(&h, key.impl);
-            std.hash.autoHash(&h, key.self_ty);
-            std.hash.autoHash(&h, key.args.len);
-            h.update(std.mem.sliceAsBytes(key.args));
-            std.hash.autoHash(&h, key.impl_args.len);
-            h.update(std.mem.sliceAsBytes(key.impl_args));
-            return h.final();
-        }
-        pub fn eql(_: @This(), a: types_mod.Instantiation, b: types_mod.Instantiation) bool {
-            return a.decl == b.decl and a.impl == b.impl and a.self_ty == b.self_ty and
-                std.mem.eql(TypeId, a.args, b.args) and std.mem.eql(TypeId, a.impl_args, b.impl_args);
-        }
-    };
-    entries: std.ArrayList(types_mod.Instantiation) = .empty,
-    index: std.HashMapUnmanaged(types_mod.Instantiation, Id, Context, std.hash_map.default_max_load_percentage) = .empty,
-
-    fn deinit(self: *RequestLogicalScopes, gpa: std.mem.Allocator) void {
-        for (self.entries.items) |entry| {
-            gpa.free(entry.args);
-            gpa.free(entry.impl_args);
-        }
-        self.entries.deinit(gpa);
-        self.index.deinit(gpa);
-    }
-    fn intern(self: *RequestLogicalScopes, gpa: std.mem.Allocator, key: types_mod.Instantiation) !Id {
-        if (self.index.get(key)) |known| return known;
-        const args = try gpa.dupe(TypeId, key.args);
-        errdefer gpa.free(args);
-        const impl_args = try gpa.dupe(TypeId, key.impl_args);
-        errdefer gpa.free(impl_args);
-        var owned = key;
-        owned.args = args;
-        owned.impl_args = impl_args;
-        const id: Id = @enumFromInt(std.math.cast(u32, self.entries.items.len + 1) orelse return error.OutOfMemory);
-        try self.entries.ensureUnusedCapacity(gpa, 1);
-        try self.index.put(gpa, owned, id);
-        self.entries.appendAssumeCapacity(owned);
-        return id;
-    }
-    fn get(self: *const RequestLogicalScopes, id: Id) types_mod.Instantiation {
-        std.debug.assert(id != .none);
-        return self.entries.items[@intFromEnum(id) - 1];
-    }
-};
-
-const RequestPatterns = struct {
-    const Id = enum(u32) { ordinary = 0, _ };
-    const Array = struct { requested: bool, element: Id };
-    const Projection = struct { base: Id, ty: TypeId, step: ComponentProjection };
-    const Admission = struct {
-        context: InstanceId,
-        environment: Id,
-        secondary: Id = .ordinary,
-        logical: RequestLogicalScopes.Id = .none,
-        receiver: Id,
-        receiver_type: TypeId = .poison,
-        state: types_mod.BoundAdmissionId,
-        ordinal: u32,
-    };
-    const Nominal = struct { declaration: DeclId, arguments: []const Id };
-    const Node = struct {
-        kind: enum { array, nominal, parameter, projection, admission, joined },
-        requested: bool = false,
-        element: Id = .ordinary,
-        declaration: DeclId = .none,
-        arguments: []const Id = &.{},
-        parameter_key: RepresentationFacts.TypeParameterKey = .{ .owner = .none, .ordinal = 0 },
-        projection: Projection = .{ .base = .ordinary, .ty = .poison, .step = .element },
-        admission: Admission = .{ .context = @enumFromInt(0), .environment = .ordinary, .receiver = .ordinary, .state = @enumFromInt(0), .ordinal = 0 },
-    };
-    const NominalContext = struct {
-        pub fn hash(_: @This(), key: Nominal) u64 {
-            var h = std.hash.Wyhash.init(0);
-            std.hash.autoHash(&h, key.declaration);
-            h.update(std.mem.sliceAsBytes(key.arguments));
-            return h.final();
-        }
-        pub fn eql(_: @This(), a: Nominal, b: Nominal) bool {
-            return a.declaration == b.declaration and std.mem.eql(Id, a.arguments, b.arguments);
-        }
-    };
-    nodes: std.MultiArrayList(Node) = .empty,
-    arrays: std.AutoHashMapUnmanaged(Array, Id) = .empty,
-    projections: std.AutoHashMapUnmanaged(Projection, Id) = .empty,
-    admissions: std.AutoHashMapUnmanaged(Admission, Id) = .empty,
-    joins: std.HashMapUnmanaged(Nominal, Id, NominalContext, std.hash_map.default_max_load_percentage) = .empty,
-    parameters: std.AutoHashMapUnmanaged(RepresentationFacts.TypeParameterKey, Id) = .empty,
-    nominals: std.HashMapUnmanaged(Nominal, Id, NominalContext, std.hash_map.default_max_load_percentage) = .empty,
-
-    fn deinit(self: *RequestPatterns, gpa: std.mem.Allocator) void {
-        for (self.nodes.items(.arguments)) |arguments| if (arguments.len != 0) gpa.free(arguments);
-        self.nodes.deinit(gpa);
-        self.arrays.deinit(gpa);
-        self.projections.deinit(gpa);
-        self.admissions.deinit(gpa);
-        self.joins.deinit(gpa);
-        self.parameters.deinit(gpa);
-        self.nominals.deinit(gpa);
-    }
-
-    fn admitted(self: *RequestPatterns, gpa: std.mem.Allocator, key: Admission) !Id {
-        const entry = try self.admissions.getOrPut(gpa, key);
-        if (entry.found_existing) return entry.value_ptr.*;
-        errdefer _ = self.admissions.remove(key);
-        const id: Id = @enumFromInt(self.nodes.len + 1);
-        try self.nodes.append(gpa, .{ .kind = .admission, .admission = key });
-        entry.value_ptr.* = id;
-        return id;
-    }
-
-    fn joined(self: *RequestPatterns, gpa: std.mem.Allocator, inputs: []const Id) !Id {
-        if (inputs.len == 0) return .ordinary;
-        if (inputs.len == 1) return inputs[0];
-        const key: Nominal = .{ .declaration = .none, .arguments = inputs };
-        const entry = try self.joins.getOrPut(gpa, key);
-        if (entry.found_existing) return entry.value_ptr.*;
-        errdefer _ = self.joins.remove(key);
-        const owned = try gpa.dupe(Id, inputs);
-        errdefer gpa.free(owned);
-        const id: Id = @enumFromInt(self.nodes.len + 1);
-        try self.nodes.append(gpa, .{ .kind = .joined, .arguments = owned });
-        entry.key_ptr.arguments = owned;
-        entry.value_ptr.* = id;
-        return id;
-    }
-
-    fn parameter(self: *RequestPatterns, gpa: std.mem.Allocator, key: RepresentationFacts.TypeParameterKey) !Id {
-        const entry = try self.parameters.getOrPut(gpa, key);
-        if (entry.found_existing) return entry.value_ptr.*;
-        errdefer _ = self.parameters.remove(key);
-        const id: Id = @enumFromInt(self.nodes.len + 1);
-        try self.nodes.append(gpa, .{ .kind = .parameter, .parameter_key = key });
-        entry.value_ptr.* = id;
-        return id;
-    }
-
-    fn projected(self: *RequestPatterns, gpa: std.mem.Allocator, base: Id, ty: TypeId, step: ComponentProjection) !Id {
-        if (base == .ordinary) return .ordinary;
-        const key: Projection = .{ .base = base, .ty = ty, .step = step };
-        const entry = try self.projections.getOrPut(gpa, key);
-        if (entry.found_existing) return entry.value_ptr.*;
-        errdefer _ = self.projections.remove(key);
-        const id: Id = @enumFromInt(self.nodes.len + 1);
-        try self.nodes.append(gpa, .{ .kind = .projection, .projection = key });
-        entry.value_ptr.* = id;
-        return id;
-    }
-
-    fn array(self: *RequestPatterns, gpa: std.mem.Allocator, requested: bool, element: Id) !Id {
-        if (!requested and element == .ordinary) return .ordinary;
-        const entry = try self.arrays.getOrPut(gpa, .{ .requested = requested, .element = element });
-        if (entry.found_existing) return entry.value_ptr.*;
-        errdefer _ = self.arrays.remove(.{ .requested = requested, .element = element });
-        const id: Id = @enumFromInt(self.nodes.len + 1);
-        try self.nodes.append(gpa, .{ .kind = .array, .requested = requested, .element = element });
-        entry.value_ptr.* = id;
-        return id;
-    }
-
-    fn nominal(self: *RequestPatterns, gpa: std.mem.Allocator, declaration: DeclId, arguments: []const Id) !Id {
-        const key: Nominal = .{ .declaration = declaration, .arguments = arguments };
-        const entry = try self.nominals.getOrPut(gpa, key);
-        if (entry.found_existing) return entry.value_ptr.*;
-        errdefer _ = self.nominals.remove(key);
-        const owned = try gpa.dupe(Id, arguments);
-        errdefer gpa.free(owned);
-        const id: Id = @enumFromInt(self.nodes.len + 1);
-        try self.nodes.append(gpa, .{ .kind = .nominal, .declaration = declaration, .arguments = owned });
-        entry.key_ptr.arguments = owned;
-        entry.value_ptr.* = id;
-        return id;
-    }
-};
-
-/// Pass-local template-origin queries. A returned view is consumed before the
-/// next query; no origin table is keyed by a function or the whole program.
-const ImplementationOriginCache = struct {
-    entries: std.AutoHashMapUnmanaged(types_mod.ImplementationId, types_mod.ImplementationParameters) = .empty,
-    builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
-
-    fn deinit(self: *ImplementationOriginCache, gpa: std.mem.Allocator) void {
-        var values = self.entries.valueIterator();
-        while (values.next()) |value| value.deinit(gpa);
-        self.entries.deinit(gpa);
-    }
-
-    fn get(self: *ImplementationOriginCache, gpa: std.mem.Allocator, pool: anytype, rows: []const types_mod.Implementation, id: types_mod.ImplementationId) !*const types_mod.ImplementationParameters {
-        const entry = try self.entries.getOrPut(gpa, id);
-        if (entry.found_existing) return entry.value_ptr;
-        errdefer _ = self.entries.remove(id);
-        entry.value_ptr.* = try types_mod.ImplementationParameters.init(gpa, pool, rows[id.index()]);
-        if (@import("builtin").is_test) self.builds += 1;
-        return entry.value_ptr;
-    }
-};
-
-/// Normalizes accepted syntax recipes, not types. An environment is an
-/// interned ordered argument pattern for one lexical parameter owner. Child
-/// evaluations use an explicit stack; alias depth never consumes native stack.
-const RequestTypeUses = struct {
-    const Id = RequestPatterns.Id;
-    const Query = struct { at: TokenId, within: DeclId, environment: Id, secondary: Id, logical: RequestLogicalScopes.Id, context: InstanceId };
-    const AdmissionEnvironment = struct { context: InstanceId, environment: Id, secondary: Id, logical: RequestLogicalScopes.Id, receiver: Id, receiver_type: TypeId, state: types_mod.BoundAdmissionId };
-    const Scope = struct { environment: Id, secondary: Id = .ordinary, logical: RequestLogicalScopes.Id };
-    const ImplementingTraitEnvironment = struct { context: InstanceId, scope: Scope, trait: DeclId, receiver: Id, receiver_type: TypeId };
-    const ImplementingTraitBinding = struct { key: ImplementingTraitEnvironment, implementation: types_mod.ImplementationId };
-    const TraitScope = struct { trait: DeclId, scope: Scope };
-    const CallTraitArgument = struct { caller: InstanceId, expression: ExprId, placement: ?@import("../ownership/cfg.zig").Placement, ordinal: u32, scope: Scope, receiver: Id, receiver_type: TypeId };
-    const Frame = struct {
-        written: node.TypeRef,
-        within: DeclId,
-        environment: Id,
-        secondary: Id = .ordinary,
-        logical: RequestLogicalScopes.Id = .none,
-        action: enum { enter, array, product, application, associated, implementing_scope, alias } = .enter,
-        start: usize = 0,
-        declaration: DeclId = .none,
-        alias: bool = false,
-        auxiliary_start: usize = 0,
-        implementing_binding: ?ImplementingTraitBinding = null,
-        implementing_scope: ?TraitScope = null,
-    };
-    patterns: RequestPatterns = .{},
-    logical_scopes: RequestLogicalScopes = .{},
-    body_scopes: std.AutoHashMapUnmanaged(InstanceId, RequestLogicalScopes.Id) = .empty,
-    implementation_origins: ImplementationOriginCache = .{},
-    normalized: std.AutoHashMapUnmanaged(Query, Id) = .empty,
-    admission_values: std.AutoHashMapUnmanaged(RequestPatterns.Admission, RequestValueId) = .empty,
-    pending_admissions: std.ArrayList(RequestPatterns.Admission) = .empty,
-    admission_cursor: usize = 0,
-    admission_environments: std.AutoHashMapUnmanaged(AdmissionEnvironment, Scope) = .empty,
-    implementing_traits: std.AutoHashMapUnmanaged(ImplementingTraitEnvironment, Scope) = .empty,
-    call_trait_arguments: std.AutoHashMapUnmanaged(CallTraitArgument, Id) = .empty,
-
-    fn deinit(self: *RequestTypeUses, gpa: std.mem.Allocator) void {
-        self.patterns.deinit(gpa);
-        self.logical_scopes.deinit(gpa);
-        self.body_scopes.deinit(gpa);
-        self.implementation_origins.deinit(gpa);
-        self.normalized.deinit(gpa);
-        self.admission_values.deinit(gpa);
-        self.pending_admissions.deinit(gpa);
-        self.admission_environments.deinit(gpa);
-        self.implementing_traits.deinit(gpa);
-        self.call_trait_arguments.deinit(gpa);
-    }
-
-    const AssociatedBody = struct { declaration: DeclId, environment: Id, secondary: Id = .ordinary, logical: RequestLogicalScopes.Id };
-
-    fn associated(self: *RequestTypeUses, flow: *RequestFlow, context: InstanceId, selection: types_mod.AssociatedSelection, patterns: []const Id, root_scope: Scope, trait_scope: ?TraitScope) !?AssociatedBody {
-        const ast = &flow.program.ast;
-        const receiver = try self.resolveType(flow, root_scope.logical, selection.receiver);
-        const arguments = try flow.gpa.alloc(TypeId, selection.args.len);
-        defer flow.gpa.free(arguments);
-        for (selection.args, arguments) |argument, *actual| actual.* = try self.resolveType(flow, root_scope.logical, argument);
-        const choice = try flow.out.pool.implementationChoice(selection.trait, arguments, receiver) orelse return null;
-        const view = flow.out.pool.view();
-        const selected = selectedMember(ast, &view, choice, selection.member) orelse return null;
-        if (selected.body != .declaration) return null;
-        const receiver_pattern = patterns[0];
-        if (choice.supplier != .declared) return null;
-        var admitted_patterns: std.ArrayList(Id) = .empty;
-        defer admitted_patterns.deinit(flow.gpa);
-        if (selection.admissions.len != 0) {
-            const lanes = try flow.gpa.alloc(Id, selection.admissions.len);
-            defer flow.gpa.free(lanes);
-            for (selection.args, 0..) |_, ordinal| {
-                for (selection.admissions, lanes) |state, *pattern| {
-                    const admission = flow.typing.admission(state);
-                    std.debug.assert(admission.trait == selection.trait and admission.args.len == selection.args.len);
-                    const scope = if (trait_scope != null and admission.owner == .declaration and admission.owner.declaration == trait_scope.?.trait) trait_scope.?.scope else root_scope;
-                    pattern.* = try self.patterns.admitted(flow.gpa, .{ .context = context, .environment = scope.environment, .secondary = scope.secondary, .logical = scope.logical, .receiver = receiver_pattern, .receiver_type = receiver, .state = state, .ordinal = @intCast(ordinal) });
-                }
-                try admitted_patterns.append(flow.gpa, try self.patterns.joined(flow.gpa, lanes));
-            }
-        }
-        const bound_patterns = if (selection.admissions.len != 0) admitted_patterns.items else patterns[1..];
-        const parameters = typecheck.bodyParametersOf(ast, flow.resolution, flow.typing, selected.body.declaration);
-        const instance = try parameters.instantiation(flow.gpa, selected.body, selected.body.declaration, &.{}, selected.self_ty, selected.impl_args);
-        defer flow.gpa.free(instance.args);
-        const logical = try self.logical_scopes.intern(flow.gpa, instance);
-        if (parameters.provided) {
-            const environment = try self.patterns.nominal(flow.gpa, parameters.owner, bound_patterns);
-            const secondary = try self.patterns.nominal(flow.gpa, selected.body.declaration, &.{receiver_pattern});
-            return .{ .declaration = selected.body.declaration, .environment = environment, .secondary = secondary, .logical = logical };
-        }
-        const environment = try self.implementationEnvironment(flow, choice.supplier.declared, receiver, arguments, receiver_pattern, bound_patterns);
-        return .{ .declaration = selected.body.declaration, .environment = environment, .logical = logical };
-    }
-
-    /// Bind only the current implementation's original trait declaration;
-    /// this is an identity lookup in the accepted row, never another matcher.
-    fn implementingTraitBinding(self: *RequestTypeUses, flow: *RequestFlow, context: InstanceId, owner: types_mod.BoundAdmissionOwner, outer: Scope, receiver: Id, receiver_type: TypeId) ?ImplementingTraitBinding {
-        if (owner != .declaration) return null;
-        const trait = owner.declaration;
-        const logical = self.logical_scopes.get(outer.logical);
-        const id = flow.typing.implementationIdOf(logical.decl) orelse return null;
-        const implementation = flow.typing.implementations[id.index()];
-        if (implementation.trait != trait.index() or implementation.decl != logical.impl) return null;
-        return .{ .key = .{ .context = context, .scope = outer, .trait = trait, .receiver = receiver, .receiver_type = receiver_type }, .implementation = id };
-    }
-
-    /// Both the normalizer's explicit stack and the outside call-port queue
-    /// finish the same flat logical/request binding through this routine.
-    fn finishImplementingTraitScope(self: *RequestTypeUses, flow: *RequestFlow, binding: ImplementingTraitBinding, arguments: []const Id) !Scope {
-        if (self.implementing_traits.get(binding.key)) |known| return known;
-        const implementation = flow.typing.implementations[binding.implementation.index()];
-        std.debug.assert(arguments.len == implementation.args.len);
-        const requests = try flow.gpa.alloc(Id, arguments.len + 1);
-        defer flow.gpa.free(requests);
-        @memcpy(requests[0..arguments.len], arguments);
-        requests[arguments.len] = binding.key.receiver;
-        const semantic = try flow.gpa.alloc(TypeId, arguments.len + 1);
-        defer flow.gpa.free(semantic);
-        for (implementation.args, 0..) |ty, ordinal| semantic[ordinal] = try self.resolveType(flow, binding.key.scope.logical, ty);
-        semantic[arguments.len] = binding.key.receiver_type;
-        const scope: Scope = .{
-            .environment = try self.patterns.nominal(flow.gpa, binding.key.trait, requests),
-            .logical = try self.logical_scopes.intern(flow.gpa, .{ .decl = binding.key.trait, .args = semantic, .self_ty = binding.key.receiver_type }),
-        };
-        try self.implementing_traits.put(flow.gpa, binding.key, scope);
-        return scope;
-    }
-
-    /// Called only by the outside type-input work queue. Nested source reads
-    /// inside readWithin use its pending frames instead of entering it again.
-    fn implementingTraitScope(self: *RequestTypeUses, flow: *RequestFlow, context: InstanceId, owner: types_mod.BoundAdmissionOwner, outer: Scope, receiver: Id, receiver_type: TypeId) !Scope {
-        const binding = self.implementingTraitBinding(flow, context, owner, outer, receiver, receiver_type) orelse return outer;
-        if (self.implementing_traits.get(binding.key)) |known| return known;
-        const implementation = flow.typing.implementations[binding.implementation.index()];
-        const written = flow.program.ast.typeArgs(flow.program.ast.declTraitArgs(implementation.decl));
-        std.debug.assert(written.len == implementation.args.len);
-        const requests = try flow.gpa.alloc(Id, written.len);
-        defer flow.gpa.free(requests);
-        for (written, requests) |argument, *request| request.* = try self.readWithin(flow, argument, implementation.decl, outer, context);
-        return self.finishImplementingTraitScope(flow, binding, requests);
-    }
-
-    fn implementationEnvironment(self: *RequestTypeUses, flow: *RequestFlow, id: types_mod.ImplementationId, receiver: TypeId, arguments: []const TypeId, receiver_pattern: Id, bound_patterns: []const Id) !Id {
-        const view = flow.out.pool.view();
-        const implementation = view.implementations[id.index()];
-        const origins = try self.implementation_origins.get(flow.gpa, &view, view.implementations, id);
-        const arguments_patterns = try flow.gpa.alloc(Id, origins.origins.len + 1);
-        defer flow.gpa.free(arguments_patterns);
-        for (origins.origins, 0..) |maybe_origin, ordinal| {
-            arguments_patterns[ordinal] = .ordinary;
-            const origin = maybe_origin orelse continue;
-            const pattern: Id = switch (origin.root) {
-                .receiver => receiver_pattern,
-                .argument => |index| if (index < bound_patterns.len) bound_patterns[index] else .ordinary,
-            };
-            const ty: TypeId = switch (origin.root) {
-                .receiver => receiver,
-                .argument => |index| arguments[index],
-            };
-            arguments_patterns[ordinal] = try self.projectImplementationPattern(flow, ty, pattern, origins.path(origin));
-        }
-        arguments_patterns[origins.origins.len] = receiver_pattern;
-        const environment = try self.patterns.nominal(flow.gpa, implementation.decl, arguments_patterns);
-        return environment;
-    }
-
-    /// Read the resolver's source receiver identity, never its erased TypeId.
-    /// Type arguments written in an alias remain compile-time ports even when
-    /// the receiver has no stored fields or no runtime receiver parameter.
-    fn staticReceiverPattern(self: *RequestTypeUses, flow: *RequestFlow, call: RequestFlow.Call) !Id {
-        const ast = &flow.program.ast;
-        const source_expression = if (flow.typing.call_index.functionValueOf(flow.typing, call.expression) != null) call.expression else ast.call(call.expression).callee;
-        const callee = typecheck.postfixSelection(ast, source_expression);
-        if (ast.exprTag(callee) != .field or typecheck.isPostfixCallee(ast, flow.resolution, callee)) return .ordinary;
-        const receiver = typecheck.fieldBase(ast, callee);
-        const binding = flow.resolution.targetOf(receiver);
-        if (binding == .none) return .ordinary;
-        return switch (flow.resolution.kindOf(binding)) {
-            .type_alias => alias: {
-                const declaration = flow.resolution.declaredBy(binding);
-                break :alias self.read(flow, ast.declReturnRef(declaration), declaration, .ordinary, call.caller);
-            },
-            .type_parameter => self.patterns.parameter(flow.gpa, .{ .owner = flow.resolution.typeParameterOwner(binding), .ordinal = flow.resolution.paramIndexOf(binding) }),
-            .declared_type => self.patterns.nominal(flow.gpa, flow.resolution.declaredBy(binding), &.{}),
-            else => .ordinary,
-        };
-    }
-
-    /// Read only the selected trait-argument ordinal. Its original admitted
-    /// sources were retained by checking; no bound or head is matched here.
-    fn callTraitArgument(self: *RequestTypeUses, flow: *RequestFlow, call: RequestFlow.Call, record: types_mod.CallImpl, ordinal: u32, receiver: Id, receiver_type: TypeId) !Id {
-        const normal = flow.typing.call_index.callOf(flow.typing, call.expression) orelse return .ordinary;
-        if (normal.trait_bound_admissions.len == 0) return .ordinary;
-        std.debug.assert(ordinal < record.args.len);
-        const outer: Scope = .{ .environment = .ordinary, .logical = try self.bodyScope(flow, call.caller) };
-        const key: CallTraitArgument = .{ .caller = call.caller, .expression = call.expression, .placement = call.placement, .ordinal = ordinal, .scope = outer, .receiver = receiver, .receiver_type = receiver_type };
-        if (self.call_trait_arguments.get(key)) |known| return known;
-        const lanes = try flow.gpa.alloc(Id, normal.trait_bound_admissions.len);
-        defer flow.gpa.free(lanes);
-        for (normal.trait_bound_admissions, lanes) |state, *pattern| {
-            const admission = flow.typing.admission(state);
-            std.debug.assert(admission.trait.index() == record.trait and admission.args.len == record.args.len);
-            const scope = try self.implementingTraitScope(flow, call.caller, admission.owner, outer, receiver, receiver_type);
-            pattern.* = try self.patterns.admitted(flow.gpa, .{ .context = call.caller, .environment = scope.environment, .secondary = scope.secondary, .logical = scope.logical, .receiver = receiver, .receiver_type = receiver_type, .state = state, .ordinal = ordinal });
-        }
-        const pattern = try self.patterns.joined(flow.gpa, lanes);
-        try self.call_trait_arguments.put(flow.gpa, key, pattern);
-        return pattern;
-    }
-
-    fn projectImplementationPattern(self: *RequestTypeUses, flow: *RequestFlow, base_type: TypeId, base_pattern: Id, path: []const types_mod.ImplementationParameters.Step) !Id {
-        const view = flow.out.pool.view();
-        var ty = base_type;
-        var pattern = base_pattern;
-        for (path) |step| {
-            switch (typeOriginProjection(step)) {
-                .project => |component| pattern = try self.patterns.projected(flow.gpa, pattern, ty, component),
-                .transparent => {},
-                .unsupported => return .ordinary,
-            }
-            ty = step.child(&view, ty) orelse .poison;
-        }
-        return pattern;
-    }
-
-    fn seedImplementationArgument(self: *RequestTypeUses, flow: *RequestFlow, call: RequestFlow.Call, parameter: RepresentationFacts.TypeParameterKey, actual: RequestValues.ValueId) !void {
-        const ast = &flow.program.ast;
-        const target_key = flow.out.builder.instances.items[call.logical.index()].key;
-        const target = sourceBody(ast, flow.resolution, flow.typing, target_key) orelse return;
-        const function_value = flow.typing.call_index.functionValueOf(flow.typing, call.expression);
-        const record = (if (function_value) |value| value.implementation else flow.typing.call_index.callOf(flow.typing, call.expression).?.selection.implementation) orelse return;
-        const logical = try self.bodyScope(flow, call.caller);
-        const receiver_type = try self.resolveType(flow, logical, record.self_ty);
-        const source_expression = if (function_value != null) call.expression else ast.call(call.expression).callee;
-        const callee = typecheck.postfixSelection(ast, source_expression);
-        const postfix = function_value == null and typecheck.isPostfixCallee(ast, flow.resolution, callee);
-        const receiver = if (postfix) Id.ordinary else try self.staticReceiverPattern(flow, call);
-        const parameters = typecheck.bodyParametersOf(ast, flow.resolution, flow.typing, target.decl);
-        if (parameters.provided) {
-            if (parameter.owner == parameters.owner and parameter.ordinal < record.args.len) {
-                const pattern = try self.callTraitArgument(flow, call, record, parameter.ordinal, receiver, receiver_type);
-                try flow.values.seed(flow, actual, pattern, call.caller);
-            } else if (parameter.owner == target.decl and parameter.ordinal == ast.declTypeParams(target.decl).len) {
-                if (postfix) {
-                    std.debug.assert(call.arguments.len != 0);
-                    try flow.values.transport(flow, flow.values.by_fact.get(call.arguments[0]).?, actual);
-                } else try flow.values.seed(flow, actual, receiver, call.caller);
-            }
-            return;
-        }
-        const id = flow.typing.implementationIdOf(target.decl) orelse return;
-        if (flow.typing.implementations[id.index()].decl != parameter.owner) return;
-        const view = flow.out.pool.view();
-        // Copy the small view before an associated argument can insert another
-        // cached implementation. Its owned origin/path runs remain stable.
-        const origins = (try self.implementation_origins.get(flow.gpa, &view, view.implementations, id)).*;
-        if (parameter.ordinal == origins.origins.len) {
-            if (postfix) {
-                std.debug.assert(call.arguments.len != 0);
-                try flow.values.transport(flow, flow.values.by_fact.get(call.arguments[0]).?, actual);
-            } else try flow.values.seed(flow, actual, receiver, call.caller);
-            return;
-        }
-        if (parameter.ordinal >= origins.origins.len) return;
-        const origin = origins.origins[parameter.ordinal] orelse return;
-        const path = origins.path(origin);
-        if (origin.root == .receiver and postfix) {
-            std.debug.assert(call.arguments.len != 0);
-            var value = flow.values.by_fact.get(call.arguments[0]).?;
-            for (path) |step| switch (typeOriginProjection(step)) {
-                .project => |component| value = try flow.values.project(flow, value, component),
-                .transparent => {},
-                .unsupported => return,
-            };
-            try flow.values.transport(flow, value, actual);
-            return;
-        }
-        const base_pattern = switch (origin.root) {
-            .receiver => receiver,
-            .argument => |ordinal| try self.callTraitArgument(flow, call, record, ordinal, receiver, receiver_type),
-        };
-        const base_type = switch (origin.root) {
-            .receiver => receiver_type,
-            .argument => |ordinal| try self.resolveType(flow, logical, record.args[ordinal]),
-        };
-        const pattern = try self.projectImplementationPattern(flow, base_type, base_pattern, path);
-        try flow.values.seed(flow, actual, pattern, call.caller);
-    }
-
-    /// Intern before following incoming edges. Recursive/diamond admissions
-    /// therefore share one port per context/environment/state/ordinal instead
-    /// of expanding source routes or nested substitution environments.
-    fn admissionValue(self: *RequestTypeUses, flow: *RequestFlow, key: RequestPatterns.Admission, ty: TypeId) !RequestValueId {
-        const entry = try self.admission_values.getOrPut(flow.gpa, key);
-        if (entry.found_existing) {
-            std.debug.assert(RequestValues.ordinaryType(flow, flow.values.typeOf(entry.value_ptr.*)) == RequestValues.ordinaryType(flow, ty));
-            return entry.value_ptr.*;
-        }
-        errdefer _ = self.admission_values.remove(key);
-        const value = try flow.values.add(flow, ty, false);
-        try self.pending_admissions.append(flow.gpa, key);
-        entry.value_ptr.* = value;
-        return value;
-    }
-
-    fn admissionEnvironment(self: *RequestTypeUses, flow: *RequestFlow, key: RequestPatterns.Admission, parent_id: types_mod.BoundAdmissionId) !Scope {
-        const identity: AdmissionEnvironment = .{ .context = key.context, .environment = key.environment, .secondary = key.secondary, .logical = key.logical, .receiver = key.receiver, .receiver_type = key.receiver_type, .state = parent_id };
-        if (self.admission_environments.get(identity)) |known| return known;
-        const parent = flow.typing.admission(parent_id);
-        const arguments = try flow.gpa.alloc(Id, parent.args.len + 1);
-        defer flow.gpa.free(arguments);
-        for (parent.args, 0..) |_, ordinal| {
-            var source = key;
-            source.state = parent_id;
-            source.ordinal = @intCast(ordinal);
-            arguments[ordinal] = try self.patterns.admitted(flow.gpa, source);
-        }
-        arguments[parent.args.len] = key.receiver;
-        const environment = try self.patterns.nominal(flow.gpa, parent.trait, arguments);
-        const semantic = try flow.gpa.alloc(TypeId, parent.args.len + 1);
-        defer flow.gpa.free(semantic);
-        for (parent.args, 0..) |ty, ordinal| semantic[ordinal] = try self.resolveType(flow, key.logical, ty);
-        semantic[parent.args.len] = key.receiver_type;
-        const logical = try self.logical_scopes.intern(flow.gpa, .{ .decl = parent.trait, .args = semantic, .self_ty = key.receiver_type });
-        const scope: Scope = .{ .environment = environment, .logical = logical };
-        try self.admission_environments.put(flow.gpa, identity, scope);
-        return scope;
-    }
-
-    fn closeAdmission(self: *RequestTypeUses, flow: *RequestFlow) !void {
-        const key = self.pending_admissions.items[self.admission_cursor];
-        self.admission_cursor += 1;
-        const target = self.admission_values.get(key).?;
-        const state = flow.typing.admission(key.state);
-        const ast = &flow.program.ast;
-        for (flow.typing.admissionInputs(key.state)) |input| {
-            const recipe = switch (input.source) {
-                .root => |root| root.written,
-                .inherited => |edge| edge.written,
-            };
-            const within = switch (input.source) {
-                .root => |root| root.within,
-                .inherited => |edge| edge.within,
-            };
-            std.debug.assert(recipe.kind == .named);
-            // Trait bounds have no default/inferred parameter language. The
-            // producer retained the exact accepted positional arguments.
-            const references = ast.typeArgs(recipe.named.args);
-            std.debug.assert(references.len == state.args.len and key.ordinal < references.len);
-            var scope: Scope = .{ .environment = key.environment, .secondary = key.secondary, .logical = key.logical };
-            if (input.source == .inherited) scope = try self.admissionEnvironment(flow, key, input.source.inherited.from);
-            const pattern = try self.readWithin(flow, references[key.ordinal], within, scope, key.context);
-            try flow.values.seed(flow, target, pattern, key.context);
-        }
-    }
-
-    fn bodyScope(self: *RequestTypeUses, flow: *RequestFlow, context: InstanceId) !RequestLogicalScopes.Id {
-        if (self.body_scopes.get(context)) |known| return known;
-        const key = flow.out.builder.instances.items[context.index()].key;
-        const source = sourceBody(&flow.program.ast, flow.resolution, flow.typing, key).?;
-        const parameters = typecheck.bodyParametersOf(&flow.program.ast, flow.resolution, flow.typing, source.decl);
-        const instance = try parameters.instantiation(flow.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
-        defer flow.gpa.free(instance.args);
-        const logical = try self.logical_scopes.intern(flow.gpa, instance);
-        try self.body_scopes.put(flow.gpa, context, logical);
-        return logical;
-    }
-
-    fn resolveType(self: *RequestTypeUses, flow: *RequestFlow, logical: RequestLogicalScopes.Id, ty: TypeId) !TypeId {
-        return self.logical_scopes.get(logical).through(&flow.out.pool, ty);
-    }
-
-    fn patternParameter(self: *RequestTypeUses, environment: Id, key: RepresentationFacts.TypeParameterKey) ?Id {
-        if (environment == .ordinary) return null;
-        const at = @intFromEnum(environment) - 1;
-        if (self.patterns.nodes.items(.declaration)[at] != key.owner) return null;
-        const arguments = self.patterns.nodes.items(.arguments)[at];
-        return if (key.ordinal < arguments.len) arguments[key.ordinal] else null;
-    }
-
-    fn read(self: *RequestTypeUses, flow: *RequestFlow, written: node.TypeRef, within: DeclId, environment: Id, context: InstanceId) !Id {
-        if (!written.wasWritten()) return .ordinary;
-        return self.readWithin(flow, written, within, .{ .environment = environment, .logical = try self.bodyScope(flow, context) }, context);
-    }
-
-    fn readWithin(self: *RequestTypeUses, flow: *RequestFlow, written: node.TypeRef, within: DeclId, scope: Scope, context: InstanceId) !Id {
-        if (!written.wasWritten()) return .ordinary;
-        const ast = &flow.program.ast;
-        var pending: std.ArrayList(Frame) = .empty;
-        defer pending.deinit(flow.gpa);
-        var results: std.ArrayList(Id) = .empty;
-        defer results.deinit(flow.gpa);
-        try pending.append(flow.gpa, .{ .written = written, .within = within, .environment = scope.environment, .secondary = scope.secondary, .logical = scope.logical });
-        while (pending.pop()) |frame| {
-            const ref = frame.written;
-            const query: Query = .{ .at = ref.at, .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical, .context = context };
-            if (frame.action == .enter) {
-                if (self.normalized.get(query)) |known| {
-                    try results.append(flow.gpa, known);
-                    continue;
-                }
-                switch (ref.kind) {
-                    .borrow, .grouped => {
-                        const children = ast.typeArgs(ref.args);
-                        std.debug.assert(children.len == 1);
-                        var finish = frame;
-                        finish.action = .alias;
-                        try pending.append(flow.gpa, finish);
-                        try pending.append(flow.gpa, .{ .written = children[0], .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
-                        continue;
-                    },
-                    .array, .tuple => {
-                        const children = ast.typeArgs(ref.args);
-                        var finish = frame;
-                        finish.action = if (ref.kind == .array) .array else .product;
-                        finish.start = results.items.len;
-                        try pending.append(flow.gpa, finish);
-                        var cursor = children.len;
-                        while (cursor != 0) {
-                            cursor -= 1;
-                            try pending.append(flow.gpa, .{ .written = children[cursor], .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
-                        }
-                        continue;
-                    },
-                    .named, .selection => {
-                        if (ref.kind == .selection) if (flow.typing.associatedSelectionAt(ref.name)) |selection| {
-                            var finish = frame;
-                            finish.action = .associated;
-                            finish.start = results.items.len;
-                            try pending.append(flow.gpa, finish);
-                            // The exact admitted source bound supplies trait argument
-                            // syntax. The selected logical key is never rematched.
-                            if (selection.admissions.len == 0) if (selection.source_bound) |bound| {
-                                if (bound.trait == selection.trait and bound.written.kind == .named) {
-                                    const arguments = ast.typeArgs(bound.written.named.args);
-                                    var cursor = arguments.len;
-                                    while (cursor != 0) {
-                                        cursor -= 1;
-                                        try pending.append(flow.gpa, .{ .written = arguments[cursor], .within = bound.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
-                                    }
-                                }
-                            };
-                            try pending.append(flow.gpa, .{ .written = ast.selectionBase(ref), .within = frame.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
-                            continue;
-                        };
-                        const binding = if (ref.name == .none) .none else flow.resolution.writtenAt(ref.name);
-                        if (binding != .none and flow.resolution.kindOf(binding) == .type_parameter) {
-                            const key: RepresentationFacts.TypeParameterKey = .{ .owner = flow.resolution.typeParameterOwner(binding), .ordinal = flow.resolution.paramIndexOf(binding) };
-                            const value = self.patternParameter(frame.environment, key) orelse
-                                self.patternParameter(frame.secondary, key) orelse
-                                try self.patterns.parameter(flow.gpa, key);
-                            try self.normalized.put(flow.gpa, query, value);
-                            try results.append(flow.gpa, value);
-                            continue;
-                        }
-                        if (flow.typing.typeApplicationAt(ref.name)) |recipe| {
-                            var finish = frame;
-                            finish.action = .application;
-                            finish.start = results.items.len;
-                            finish.declaration = recipe.declaration;
-                            finish.alias = ast.declTag(recipe.declaration) == .alias;
-                            try pending.append(flow.gpa, finish);
-                            var cursor = recipe.parameter_count;
-                            while (cursor != 0) {
-                                cursor -= 1;
-                                const argument = recipe.argumentAt(ast, cursor);
-                                try pending.append(flow.gpa, .{ .written = argument.reference, .within = argument.within, .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical });
-                            }
-                            continue;
-                        }
-                        if (binding != .none and flow.resolution.kindOf(binding) == .type_alias) {
-                            var finish = frame;
-                            finish.action = .alias;
-                            try pending.append(flow.gpa, finish);
-                            const declaration = flow.resolution.declaredBy(binding);
-                            std.debug.assert(ast.declTypeParams(declaration).len == 0);
-                            const logical = try self.logical_scopes.intern(flow.gpa, .{ .decl = declaration });
-                            try pending.append(flow.gpa, .{ .written = ast.declReturnRef(declaration), .within = declaration, .environment = .ordinary, .logical = logical });
-                            continue;
-                        }
-                        const value = if (binding != .none and flow.resolution.kindOf(binding) == .declared_type)
-                            try self.patterns.nominal(flow.gpa, flow.resolution.declaredBy(binding), &.{})
-                        else
-                            Id.ordinary;
-                        try self.normalized.put(flow.gpa, query, value);
-                        try results.append(flow.gpa, value);
-                        continue;
-                    },
-                    .length_argument, .callable => {
-                        try self.normalized.put(flow.gpa, query, .ordinary);
-                        try results.append(flow.gpa, .ordinary);
-                        continue;
-                    },
-                }
-            }
-            const value = switch (frame.action) {
-                .enter => unreachable,
-                .alias => results.pop().?,
-                .array => try self.patterns.array(flow.gpa, ref.simd, results.items[frame.start]),
-                .product => try self.patterns.nominal(flow.gpa, .none, results.items[frame.start..]),
-                .implementing_scope => {
-                    const binding = frame.implementing_binding.?;
-                    const bound_scope = try self.finishImplementingTraitScope(flow, binding, results.items[frame.auxiliary_start..]);
-                    results.shrinkRetainingCapacity(frame.auxiliary_start);
-                    var finish = frame;
-                    finish.action = .associated;
-                    finish.implementing_binding = null;
-                    finish.implementing_scope = .{ .trait = binding.key.trait, .scope = bound_scope };
-                    try pending.append(flow.gpa, finish);
-                    continue;
-                },
-                .associated => {
-                    const selection = flow.typing.associatedSelectionAt(ref.name).?;
-                    const outer: Scope = .{ .environment = frame.environment, .secondary = frame.secondary, .logical = frame.logical };
-                    var trait_scope = frame.implementing_scope;
-                    if (trait_scope == null) {
-                        const receiver_type = try self.resolveType(flow, frame.logical, selection.receiver);
-                        var scheduled = false;
-                        for (selection.admissions) |state| {
-                            const owner = flow.typing.admission(state).owner;
-                            const binding = self.implementingTraitBinding(flow, context, owner, outer, results.items[frame.start], receiver_type) orelse continue;
-                            if (self.implementing_traits.get(binding.key)) |cached_scope| {
-                                trait_scope = .{ .trait = binding.key.trait, .scope = cached_scope };
-                                break;
-                            }
-                            var finish = frame;
-                            finish.action = .implementing_scope;
-                            finish.auxiliary_start = results.items.len;
-                            finish.implementing_binding = binding;
-                            try pending.append(flow.gpa, finish);
-                            const implementation = flow.typing.implementations[binding.implementation.index()];
-                            const trait_arguments = ast.typeArgs(ast.declTraitArgs(implementation.decl));
-                            std.debug.assert(trait_arguments.len == implementation.args.len);
-                            var cursor = trait_arguments.len;
-                            while (cursor != 0) {
-                                cursor -= 1;
-                                try pending.append(flow.gpa, .{ .written = trait_arguments[cursor], .within = implementation.decl, .environment = outer.environment, .secondary = outer.secondary, .logical = outer.logical });
-                            }
-                            scheduled = true;
-                            break;
-                        }
-                        if (scheduled) continue;
-                    }
-                    const selected = try self.associated(flow, context, selection, results.items[frame.start..], outer, trait_scope);
-                    results.shrinkRetainingCapacity(frame.start);
-                    if (selected) |body| {
-                        var finish = frame;
-                        finish.action = .alias;
-                        try pending.append(flow.gpa, finish);
-                        try pending.append(flow.gpa, .{ .written = ast.declReturnRef(body.declaration), .within = body.declaration, .environment = body.environment, .secondary = body.secondary, .logical = body.logical });
-                        continue;
-                    }
-                    try self.normalized.put(flow.gpa, query, .ordinary);
-                    try results.append(flow.gpa, .ordinary);
-                    continue;
-                },
-                .application => application: {
-                    const environment_id = try self.patterns.nominal(flow.gpa, frame.declaration, results.items[frame.start..]);
-                    results.shrinkRetainingCapacity(frame.start);
-                    if (!frame.alias) break :application environment_id;
-                    const accepted = flow.typing.typeApplicationArgumentsAt(ref.name).?;
-                    std.debug.assert(accepted.len == ast.declTypeParams(frame.declaration).len);
-                    const arguments = try flow.gpa.alloc(TypeId, accepted.len);
-                    defer flow.gpa.free(arguments);
-                    for (accepted, arguments) |argument, *actual| actual.* = try self.resolveType(flow, frame.logical, argument);
-                    const logical = try self.logical_scopes.intern(flow.gpa, .{ .decl = frame.declaration, .args = arguments });
-                    var finish = frame;
-                    finish.action = .alias;
-                    try pending.append(flow.gpa, finish);
-                    try pending.append(flow.gpa, .{ .written = ast.declReturnRef(frame.declaration), .within = frame.declaration, .environment = environment_id, .logical = logical });
-                    continue;
-                },
-            };
-            if (frame.action == .array or frame.action == .product) results.shrinkRetainingCapacity(frame.start);
-            try self.normalized.put(flow.gpa, query, value);
-            try results.append(flow.gpa, value);
-        }
-        std.debug.assert(results.items.len == 1);
-        return results.items[0];
-    }
-};
-
-const RequestValueId = enum(u32) {
-    _,
-    fn index(self: RequestValueId) usize {
-        return @intFromEnum(self);
-    }
-};
-
-/// Ancestor identity is local to one value path. Equal semantic types on
-/// unrelated roots/siblings do not identify request values or their modes.
-const ProjectionAncestry = struct {
-    const Key = struct { ty: TypeId, incoming: ComponentProjection };
-    const KeyId = enum(u32) { _ };
-    const Map = RepresentationFacts.VersionMap(KeyId, RequestValueId);
-    const Root = Map.Root;
-    gpa: std.mem.Allocator,
-    keys: std.AutoHashMapUnmanaged(Key, KeyId) = .empty,
-    values: Map,
-    probes: usize = 0,
-    queries: usize = 0,
-
-    fn init(gpa: std.mem.Allocator) ProjectionAncestry {
-        return .{ .gpa = gpa, .values = Map.init(gpa) };
-    }
-
-    fn deinit(self: *ProjectionAncestry) void {
-        self.keys.deinit(self.gpa);
-        self.values.deinit();
-    }
-
-    fn find(self: *ProjectionAncestry, root: Root, key: Key) ?RequestValueId {
-        self.queries += 1;
-        self.probes += 1;
-        const id = self.keys.get(key) orelse return null;
-        const before = self.values.visits;
-        defer self.probes += self.values.visits - before;
-        return self.values.get(root, id);
-    }
-
-    fn extend(self: *ProjectionAncestry, root: Root, key: Key, value: RequestValueId) !Root {
-        self.probes += 1;
-        const entry = try self.keys.getOrPut(self.gpa, key);
-        errdefer if (!entry.found_existing) {
-            _ = self.keys.remove(key);
-        };
-        if (!entry.found_existing) entry.value_ptr.* = @enumFromInt(self.keys.count() - 1);
-        const before = self.values.visits;
-        defer self.probes += self.values.visits - before;
-        return self.values.put(root, entry.value_ptr.*, value);
-    }
-};
-
-/// Producer-only request values. Projection demand propagates through indexed
-/// transport edges; semantic types/layouts are read from the existing pool.
-/// Nothing here changes a TypeId or copies runtime storage.
-const RequestValues = struct {
-    const ValueId = RequestValueId;
-    const Key = ComponentProjection;
-    const Seed = struct { pattern: RequestPatterns.Id, context: InstanceId };
-    const Node = struct {
-        ty: TypeId,
-        fact: RepresentationFacts.FactId,
-        ancestry: ProjectionAncestry.Root = .empty,
-        children: std.AutoHashMapUnmanaged(Key, ValueId) = .empty,
-        edges: std.ArrayList(u32) = .empty,
-        seeds: std.ArrayList(Seed) = .empty,
-    };
-    const Edge = struct { source: ValueId, destination: ValueId, modes: bool, blocked: ?Key };
-    const Projection = struct { value: ValueId, key: Key };
-    by_fact: std.AutoHashMapUnmanaged(RepresentationFacts.FactId, ValueId) = .empty,
-    nodes: std.MultiArrayList(Node) = .empty,
-    edges: std.ArrayList(Edge) = .empty,
-    edge_index: std.AutoHashMapUnmanaged(Edge, void) = .empty,
-    pending: std.ArrayList(Projection) = .empty,
-    cursor: usize = 0,
-    ancestry: ?ProjectionAncestry = null,
-
-    fn deinit(self: *RequestValues, gpa: std.mem.Allocator) void {
-        if (self.ancestry) |*ancestry| ancestry.deinit();
-        for (self.nodes.items(.children)) |*children| children.deinit(gpa);
-        for (self.nodes.items(.edges)) |*edges| edges.deinit(gpa);
-        for (self.nodes.items(.seeds)) |*seeds| seeds.deinit(gpa);
-        self.by_fact.deinit(gpa);
-        self.nodes.deinit(gpa);
-        self.edges.deinit(gpa);
-        self.edge_index.deinit(gpa);
-        self.pending.deinit(gpa);
-    }
-
-    /// One projection walk shared by input-port and concrete-key collection.
-    /// Only ancestors are excluded: the same value reached through sibling
-    /// paths still carries independent positional request provenance.
-    const Walk = struct {
-        const Frame = struct { value: ValueId, children: std.AutoHashMapUnmanaged(Key, ValueId).Iterator };
-        const Entry = struct { value: ValueId, path: []const Key };
-        gpa: std.mem.Allocator,
-        values: *const RequestValues,
-        frames: std.ArrayList(Frame) = .empty,
-        active: std.AutoHashMapUnmanaged(ValueId, void) = .empty,
-        path: std.ArrayList(Key) = .empty,
-        ancestry_probes: usize = 0,
-
-        fn init(gpa: std.mem.Allocator, values: *const RequestValues, root: ValueId) !Walk {
-            var self: Walk = .{ .gpa = gpa, .values = values };
-            errdefer self.deinit();
-            try self.active.put(gpa, root, {});
-            try self.frames.append(gpa, .{ .value = root, .children = values.nodes.items(.children)[root.index()].iterator() });
-            return self;
-        }
-
-        fn deinit(self: *Walk) void {
-            self.frames.deinit(self.gpa);
-            self.active.deinit(self.gpa);
-            self.path.deinit(self.gpa);
-        }
-
-        fn next(self: *Walk) !?Entry {
-            while (self.frames.items.len != 0) {
-                const frame = &self.frames.items[self.frames.items.len - 1];
-                if (frame.children.next()) |entry| {
-                    const child = entry.value_ptr.*;
-                    self.ancestry_probes += 1;
-                    if (self.active.contains(child)) continue;
-                    try self.path.append(self.gpa, entry.key_ptr.*);
-                    try self.active.put(self.gpa, child, {});
-                    try self.frames.append(self.gpa, .{ .value = child, .children = self.values.nodes.items(.children)[child.index()].iterator() });
-                    return .{ .value = child, .path = self.path.items };
-                }
-                const leaving = self.frames.pop().?;
-                const removed = self.active.remove(leaving.value);
-                std.debug.assert(removed);
-                if (self.frames.items.len != 0) _ = self.path.pop();
-            }
-            return null;
-        }
-    };
-
-    fn ordinaryType(flow: *RequestFlow, ty: TypeId) TypeId {
-        var current = ty;
-        while (flow.out.pool.get(current) == .borrow) current = flow.out.pool.get(current).borrow.referent;
-        return current;
-    }
-
-    fn elementType(flow: *RequestFlow, ty: TypeId) ?TypeId {
-        const view = flow.out.pool.view();
-        if (view.get(ty) == .array) return view.get(ty).array.element;
-        if (view.ownedParts(ty).stored) |stored| return stored;
-        const declaration = view.declOfType(ty) orelse return null;
-        // Role identity belongs to checked semantic metadata. The open
-        // pool's view carries only the subset needed for layout/ownership.
-        if (declaration != flow.typing.raw_accesses.slice and declaration != flow.typing.raw_accesses.view) return null;
-        return view.argsOf(view.instanceOf(ty).?)[0];
-    }
-
-    fn add(self: *RequestValues, flow: *RequestFlow, ty: TypeId, request: bool) !ValueId {
-        const view = flow.out.pool.view();
-        return self.attach(flow, try flow.graph().add(request and carriesArray(&view, ty)), ty);
-    }
-
-    fn attach(self: *RequestValues, flow: *RequestFlow, fact_id: RepresentationFacts.FactId, ty: TypeId) !ValueId {
-        if (self.by_fact.get(fact_id)) |known| return known;
-        const id: ValueId = @enumFromInt(self.nodes.len);
-        try self.nodes.append(flow.gpa, .{ .ty = ty, .fact = fact_id });
-        try self.by_fact.put(flow.gpa, fact_id, id);
-        return id;
-    }
-
-    fn rootFact(self: *const RequestValues, value: ValueId) RepresentationFacts.FactId {
-        return self.nodes.items(.fact)[value.index()];
-    }
-
-    fn typeOf(self: *const RequestValues, value: ValueId) TypeId {
-        return self.nodes.items(.ty)[value.index()];
-    }
-
-    fn seed(self: *RequestValues, flow: *RequestFlow, value: ValueId, pattern: RequestPatterns.Id, context: InstanceId) std.mem.Allocator.Error!void {
-        if (pattern == .ordinary) return;
-        const supplied: Seed = .{ .pattern = pattern, .context = context };
-        try flow.views.seed(flow.gpa, self.rootFact(value), supplied);
-        for (self.nodes.items(.seeds)[value.index()].items) |known| if (std.meta.eql(known, supplied)) return;
-        try self.nodes.items(.seeds)[value.index()].append(flow.gpa, supplied);
-        const patterns = &flow.type_uses.patterns;
-        const index = @intFromEnum(pattern) - 1;
-        switch (patterns.nodes.items(.kind)[index]) {
-            .array => if (patterns.nodes.items(.requested)[index]) {
-                try flow.graph().connect(try flow.graph().add(true), self.rootFact(value));
-            },
-            .nominal => {},
-            .joined => {
-                // Copy the owned run: recursive seeding may grow the pattern
-                // interner, but never changes this immutable argument slice.
-                const inputs = patterns.nodes.items(.arguments)[index];
-                for (inputs) |input| try self.seed(flow, value, input, context);
-            },
-            .admission => {
-                const key = patterns.nodes.items(.admission)[index];
-                std.debug.assert(key.context == context);
-                const input = try flow.type_uses.admissionValue(flow, key, self.typeOf(value));
-                try self.transport(flow, input, value);
-            },
-            .projection => {
-                const projection = patterns.nodes.items(.projection)[index];
-                const key = flow.out.builder.instances.items[context.index()].key;
-                const source = sourceBody(&flow.program.ast, flow.resolution, flow.typing, key).?;
-                const parameters = typecheck.bodyParametersOf(&flow.program.ast, flow.resolution, flow.typing, source.decl);
-                const instance = try parameters.instantiation(flow.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
-                defer flow.gpa.free(instance.args);
-                const parent = try self.add(flow, try instance.through(&flow.out.pool, projection.ty), false);
-                try self.seed(flow, parent, projection.base, context);
-                const child = try self.project(flow, parent, projection.step);
-                try self.transport(flow, child, value);
-            },
-            .parameter => {
-                const input = try flow.typeInput(context, patterns.nodes.items(.parameter_key)[index], self.typeOf(value));
-                try self.transport(flow, input, value);
-            },
-        }
-        var children = self.nodes.items(.children)[value.index()].keyIterator();
-        while (children.next()) |key| try self.pending.append(flow.gpa, .{ .value = value, .key = key.* });
-    }
-
-    fn seedChild(self: *RequestValues, flow: *RequestFlow, value: ValueId, child: ValueId, key: Key) !void {
-        const count = self.nodes.items(.seeds)[value.index()].items.len;
-        for (0..count) |ordinal| {
-            const supplied = self.nodes.items(.seeds)[value.index()].items[ordinal];
-            const pattern = try childPattern(flow, self.typeOf(value), supplied, key) orelse continue;
-            try self.seed(flow, child, pattern, supplied.context);
-        }
-    }
-
-    fn childPattern(flow: *RequestFlow, parent_ty: TypeId, supplied: Seed, key: Key) !?RequestPatterns.Id {
-        if (supplied.pattern == .ordinary) return .ordinary;
-        const index = @intFromEnum(supplied.pattern) - 1;
-        const patterns = &flow.type_uses.patterns;
-        return switch (patterns.nodes.items(.kind)[index]) {
-            .parameter, .projection, .admission, .joined => return null,
-            .array => if (key == .element) patterns.nodes.items(.element)[index] else .ordinary,
-            .nominal => nominal: {
-                const declaration = patterns.nodes.items(.declaration)[index];
-                if (key == .type_argument) {
-                    const arguments = patterns.nodes.items(.arguments)[index];
-                    break :nominal if (key.type_argument < arguments.len) arguments[key.type_argument] else .ordinary;
-                }
-                if (key == .element) {
-                    if (elementType(flow, ordinaryType(flow, parent_ty)) == null) break :nominal .ordinary;
-                    break :nominal patterns.nodes.items(.arguments)[index][0];
-                }
-                if (declaration == .none) {
-                    const arguments = patterns.nodes.items(.arguments)[index];
-                    break :nominal if (key.field.index() < arguments.len) arguments[key.field.index()] else .ordinary;
-                }
-                const fields = flow.program.ast.declFields(declaration);
-                if (key.field.index() >= fields.len) break :nominal .ordinary;
-                const parent_type = ordinaryType(flow, parent_ty);
-                const view = flow.out.pool.view();
-                std.debug.assert(view.declOfType(parent_type) == declaration);
-                const arguments = if (view.instanceOf(parent_type)) |actual| view.argsOf(actual) else empty: {
-                    std.debug.assert(flow.program.ast.declTypeParams(declaration).len == 0);
-                    break :empty &.{};
-                };
-                const logical = try flow.type_uses.logical_scopes.intern(flow.gpa, .{ .decl = declaration, .args = arguments, .self_ty = parent_type });
-                break :nominal try flow.type_uses.readWithin(flow, fields[key.field.index()].written, declaration, .{ .environment = supplied.pattern, .logical = logical }, supplied.context);
-            },
-        };
-    }
-
-    fn project(self: *RequestValues, flow: *RequestFlow, value: ValueId, key: Key) !ValueId {
-        if (self.nodes.items(.children)[value.index()].get(key)) |known| return known;
-        const parent_type = ordinaryType(flow, self.typeOf(value));
-        const view = flow.out.pool.view();
-        const child_type = switch (key) {
-            .field => |ordinal| view.fieldType(parent_type, ordinal.index()),
-            .element => elementType(flow, parent_type) orelse @panic("compiler defect: element projection has no checked element"),
-            .type_argument => |ordinal| view.argsOf(view.instanceOf(parent_type).?)[ordinal],
-        };
-        // Recursive referent paths are regular states: repeat a nominal type
-        // plus incoming projection through an ancestor backreference. Sibling
-        // fields and distinct value roots never share state by TypeId alone.
-        if (self.ancestry == null) self.ancestry = ProjectionAncestry.init(flow.gpa);
-        const ancestry = &self.ancestry.?;
-        const root = self.nodes.items(.ancestry)[value.index()];
-        const state: ProjectionAncestry.Key = .{ .ty = ordinaryType(flow, child_type), .incoming = key };
-        const repeated = ancestry.find(root, state);
-        const child = if (repeated) |known| known else fresh: {
-            const made = try self.add(flow, child_type, false);
-            self.nodes.items(.ancestry)[made.index()] = try ancestry.extend(root, state, made);
-            break :fresh made;
-        };
-        try self.nodes.items(.children)[value.index()].put(flow.gpa, key, child);
-        try self.seedChild(flow, value, child, key);
-        // Associated selection can intern substituted types while seeding.
-        // Keep the TypeId and reacquire the immutable pool view afterwards.
-        const after_seed = flow.out.pool.view();
-        if (componentReceivesRootRequest(&after_seed, key, child_type))
-            try flow.graph().connect(self.rootFact(value), self.rootFact(child));
-        try self.pending.append(flow.gpa, .{ .value = value, .key = key });
-        return child;
-    }
-
-    fn transport(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId) !void {
-        return self.link(flow, source, destination, true);
-    }
-
-    fn link(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool) !void {
-        return self.linkBlocked(flow, source, destination, modes, null);
-    }
-
-    fn linkBlocked(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool, blocked: ?Key) !void {
-        if (source == destination) return;
-        // Never compare or coerce record representations structurally.
-        if (ordinaryType(flow, self.typeOf(source)) != ordinaryType(flow, self.typeOf(destination))) return;
-        switch (flow.out.pool.get(ordinaryType(flow, self.typeOf(source)))) {
-            .array, .struct_, .closure => {},
-            else => return,
-        }
-        const edge: Edge = .{ .source = source, .destination = destination, .modes = modes, .blocked = blocked };
-        const seen = try self.edge_index.getOrPut(flow.gpa, edge);
-        if (seen.found_existing) return;
-        const index: u32 = @intCast(self.edges.items.len);
-        try self.edges.append(flow.gpa, edge);
-        try self.nodes.items(.edges)[source.index()].append(flow.gpa, index);
-        try self.nodes.items(.edges)[destination.index()].append(flow.gpa, index);
-        if (modes) try flow.graph().connect(self.rootFact(source), self.rootFact(destination));
-        var from = self.nodes.items(.children)[source.index()].keyIterator();
-        while (from.next()) |key| try self.pending.append(flow.gpa, .{ .value = source, .key = key.* });
-        var to = self.nodes.items(.children)[destination.index()].keyIterator();
-        while (to.next()) |key| try self.pending.append(flow.gpa, .{ .value = destination, .key = key.* });
-    }
-
-    fn drain(self: *RequestValues, flow: *RequestFlow) !void {
-        while (self.cursor < self.pending.items.len) : (self.cursor += 1) {
-            const projection = self.pending.items[self.cursor];
-            const child = self.nodes.items(.children)[projection.value.index()].get(projection.key).?;
-            try self.seedChild(flow, projection.value, child, projection.key);
-            const count = self.nodes.items(.edges)[projection.value.index()].items.len;
-            var incident: usize = 0;
-            while (incident < count) : (incident += 1) {
-                // Recursive regular paths can add an incident transport while
-                // processing this node. Reacquire the indexed item after each
-                // insertion rather than borrowing a reallocatable list.
-                const index = self.nodes.items(.edges)[projection.value.index()].items[incident];
-                const edge = self.edges.items[index];
-                if (edge.blocked) |blocked| if (std.meta.eql(blocked, projection.key)) continue;
-                if (edge.source == projection.value) {
-                    const other = try self.project(flow, edge.destination, projection.key);
-                    try self.link(flow, child, other, edge.modes);
-                } else {
-                    const other = try self.project(flow, edge.source, projection.key);
-                    try self.link(flow, other, child, edge.modes);
-                }
-            }
-        }
-    }
-};
-
 test "simd projection ancestry bounds deep distinct paths and isolates siblings" {
     var ancestry = ProjectionAncestry.init(testing.allocator);
     defer ancestry.deinit();
@@ -6338,20 +10911,6 @@ test "simd component walking indexes deep active paths and preserves sibling ali
     try testing.expectEqual(@as(usize, 2), seen);
 }
 
-fn componentWalkAllocationFailure(gpa: std.mem.Allocator) !void {
-    var values: RequestValues = .{};
-    defer values.deinit(testing.allocator);
-    for (0..3) |ordinal| try values.nodes.append(testing.allocator, .{ .ty = .unit, .fact = @enumFromInt(@as(u32, @intCast(ordinal))) });
-    try values.nodes.items(.children)[0].put(testing.allocator, .{ .field = @enumFromInt(0) }, @enumFromInt(1));
-    try values.nodes.items(.children)[1].put(testing.allocator, .{ .field = @enumFromInt(1) }, @enumFromInt(2));
-    try values.nodes.items(.children)[2].put(testing.allocator, .{ .field = @enumFromInt(2) }, @enumFromInt(0));
-    var walk = try RequestValues.Walk.init(gpa, &values, @enumFromInt(0));
-    defer walk.deinit();
-    var count: usize = 0;
-    while (try walk.next()) |_| count += 1;
-    try testing.expectEqual(@as(usize, 2), count);
-}
-
 test "simd component walking allocation failures keep one path owner" {
     try testing.checkAllAllocationFailures(testing.allocator, componentWalkAllocationFailure, .{});
 }
@@ -6408,18 +10967,6 @@ test "simd type use patterns preserve ordered nominal arguments and shared array
         prefix = next;
     }
     try std.testing.expectEqual(@as(usize, 4099), patterns.nodes.len);
-}
-
-fn typeUsePatternAllocationFailure(gpa: std.mem.Allocator) !void {
-    var patterns: RequestPatterns = .{};
-    defer patterns.deinit(gpa);
-    const requested = try patterns.array(gpa, true, .ordinary);
-    var arguments = [_]RequestPatterns.Id{ requested, .ordinary };
-    const forward = try patterns.nominal(gpa, @enumFromInt(11), &arguments);
-    arguments[0] = .ordinary;
-    try std.testing.expectEqual(forward, try patterns.nominal(gpa, @enumFromInt(11), &.{ requested, .ordinary }));
-    const reverse = try patterns.nominal(gpa, @enumFromInt(11), &.{ .ordinary, requested });
-    try std.testing.expect(forward != reverse);
 }
 
 test "simd type use pattern allocation failures retain one argument owner" {
@@ -6485,16 +11032,6 @@ test "simd type request signatures distinguish generated symbols and canonical p
     try std.testing.expectEqual(@as(usize, 1), unordered[1].path.len);
     try std.testing.expectEqual(@as(u32, 1), unordered[2].parameter.ordinal);
     try std.testing.expectEqual(DeclId.at(3), unordered[3].parameter.owner);
-}
-
-fn typeRequestPathAllocationFailure(gpa: std.mem.Allocator) !void {
-    var path = [_]ComponentProjection{ .{ .field = @enumFromInt(0) }, .element };
-    const source = [_]TypeRequest{.{ .parameter = .{ .owner = .at(2), .ordinal = 0 }, .path = &path }};
-    const copied = try copyTypeRequests(gpa, &source);
-    defer freeTypeRequests(gpa, copied);
-    path[0] = .element;
-    try std.testing.expect(copied[0].path[0] == .field);
-    try std.testing.expectEqual(@as(usize, 2), copied[0].path.len);
 }
 
 test "simd type request path allocation failures preserve one owner" {
@@ -6600,29 +11137,6 @@ test "simd implementation origin type argument projection hashes retain every or
         try std.testing.expect(!(try type_hashes.getOrPut(gpa, type_key.hash())).found_existing);
         try std.testing.expect(!(try value_hashes.getOrPut(gpa, value_key.hash())).found_existing);
     }
-}
-
-fn implementationOriginCacheOwnership(gpa: std.mem.Allocator) !void {
-    var pool = try Typing.Builder.init(gpa);
-    defer pool.deinit();
-    const first = try pool.intern(.{ .parameter = .{ .name = "T", .owner = 3, .index = 0 } });
-    const second = try pool.intern(.{ .parameter = .{ .name = "U", .owner = 4, .index = 0 } });
-    const rows = [_]types_mod.Implementation{
-        .{ .trait = types_mod.Implementation.no_trait, .head = .array, .ty = try pool.arrayOf(first, 3), .decl = .at(3), .parameters = 1 },
-        .{ .trait = types_mod.Implementation.no_trait, .head = .array, .ty = try pool.arrayOf(second, 9), .decl = .at(4), .parameters = 1 },
-    };
-    var cache: ImplementationOriginCache = .{};
-    defer cache.deinit(gpa);
-    for (0..256) |_| {
-        const origins = try cache.get(gpa, &pool, &rows, @enumFromInt(0));
-        const origin = origins.origins[0].?;
-        try std.testing.expect(origin.root == .receiver);
-        try std.testing.expectEqual(@as(usize, 1), origins.path(origin).len);
-        try std.testing.expect(origins.path(origin)[0] == .array);
-    }
-    _ = try cache.get(gpa, &pool, &rows, @enumFromInt(1));
-    _ = try cache.get(gpa, &pool, &rows, @enumFromInt(0));
-    try std.testing.expectEqual(@as(usize, 2), cache.builds);
 }
 
 test "simd implementation origin queries build each selected template once" {
@@ -6731,99 +11245,12 @@ test "simd closed behavior publication allocation failures preserve key and fact
     try testing.expect(failure != 0);
 }
 
-fn associatedAdmissionOwnership(backing: std.mem.Allocator) !void {
-    var counted = std.testing.FailingAllocator.init(backing, .{});
-    const gpa = counted.allocator();
-    var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.init(gpa) };
-    defer out.deinit();
-    const array = try out.pool.arrayOf(.f32, 4);
-    var typing = out.pool.view();
-    const states = [_]types_mod.BoundAdmission{.{ .owner = .{ .declaration = .at(1) }, .representative = .none, .trait = .at(2), .args = &.{ array, array }, .through_growing = false }};
-    typing.bound_admissions = &states;
-    // These helpers consume only the pool, retained admission rows and graph.
-    // They neither parse source nor inspect any body/ownership representation.
-    const unused_program: ExpandedProgram = undefined;
-    const unused_resolution: Resolution = undefined;
-    const unused_disposals: DisposalPlan = undefined;
-    var sink = Sink.init(gpa);
-    var flow: RequestFlow = .{ .gpa = gpa, .program = &unused_program, .resolution = &unused_resolution, .typing = &typing, .disposals = &unused_disposals, .sink = &sink, .out = &out };
-    defer flow.deinit();
-    const logical = try flow.type_uses.logical_scopes.intern(gpa, .{ .decl = .at(2), .args = &.{ array, array } });
-    const first: RequestPatterns.Admission = .{ .context = @enumFromInt(0), .environment = .ordinary, .logical = logical, .receiver = .ordinary, .receiver_type = array, .state = @enumFromInt(0), .ordinal = 0 };
-    var second = first;
-    second.ordinal = 1;
-    var other_context = first;
-    other_context.context = @enumFromInt(1);
-    const a = try flow.type_uses.admissionValue(&flow, first, array);
-    const b = try flow.type_uses.admissionValue(&flow, second, array);
-    const c = try flow.type_uses.admissionValue(&flow, other_context, array);
-    try std.testing.expect(a != b and a != c);
-    const environment = try flow.type_uses.admissionEnvironment(&flow, first, first.state);
-    const patterns = &flow.type_uses.patterns;
-    const pa = try patterns.admitted(gpa, first);
-    const pb = try patterns.admitted(gpa, second);
-    const joined = try patterns.joined(gpa, &.{ pa, pb });
-    try std.testing.expect(joined != pa and joined != pb);
-    const before = counted.alloc_index;
-    const before_resize = counted.resize_index;
-    for (0..256) |_| {
-        try std.testing.expectEqual(a, try flow.type_uses.admissionValue(&flow, first, array));
-        try std.testing.expectEqual(environment, try flow.type_uses.admissionEnvironment(&flow, second, first.state));
-        try std.testing.expectEqual(joined, try patterns.joined(gpa, &.{ pa, pb }));
-    }
-    try std.testing.expectEqual(before, counted.alloc_index);
-    try std.testing.expectEqual(before_resize, counted.resize_index);
-    try std.testing.expectEqual(@as(usize, 3), flow.type_uses.pending_admissions.items.len);
-    try std.testing.expectEqual(@as(usize, 1), flow.type_uses.admission_environments.count());
-}
-
 test "simd associated admission ports retain identity and reuse parent environments" {
     try associatedAdmissionOwnership(std.testing.allocator);
 }
 
 test "simd associated admission ports release owned joins and maps on allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, associatedAdmissionOwnership, .{});
-}
-
-fn associatedLogicalScopeOwnership(backing: std.mem.Allocator) !void {
-    var counted = std.testing.FailingAllocator.init(backing, .{});
-    const gpa = counted.allocator();
-    var scopes: RequestLogicalScopes = .{};
-    defer scopes.deinit(gpa);
-    var own = [_]TypeId{ .u8, .f32, .bool_ };
-    var enclosing = [_]TypeId{ .u16, .f64 };
-    const source: types_mod.Instantiation = .{ .decl = .at(1), .args = &own, .self_ty = .bool_, .impl = .at(2), .impl_args = &enclosing };
-    const first = try scopes.intern(gpa, source);
-    own[0] = .u32;
-    enclosing[0] = .u64;
-    try std.testing.expectEqual(TypeId.u8, scopes.get(first).args[0]);
-    try std.testing.expectEqual(TypeId.u16, scopes.get(first).impl_args[0]);
-    const key: types_mod.Instantiation = .{ .decl = .at(1), .args = &.{ .u8, .f32, .bool_ }, .self_ty = .bool_, .impl = .at(2), .impl_args = &.{ .u16, .f64 } };
-    var swapped = key;
-    swapped.args = &.{ .f32, .u8, .bool_ };
-    try std.testing.expect(first != try scopes.intern(gpa, swapped));
-    swapped = key;
-    swapped.impl_args = &.{ .f64, .u16 };
-    try std.testing.expect(first != try scopes.intern(gpa, swapped));
-    swapped = key;
-    swapped.self_ty = .u8;
-    try std.testing.expect(first != try scopes.intern(gpa, swapped));
-    swapped = key;
-    swapped.impl = .at(3);
-    try std.testing.expect(first != try scopes.intern(gpa, swapped));
-    const before = counted.alloc_index;
-    const before_resize = counted.resize_index;
-    for (0..256) |_| try std.testing.expectEqual(first, try scopes.intern(gpa, key));
-    try std.testing.expectEqual(before, counted.alloc_index);
-    try std.testing.expectEqual(before_resize, counted.resize_index);
-    var pool = try Typing.Builder.init(gpa);
-    defer pool.deinit();
-    const parameter = try pool.intern(.{ .parameter = .{ .name = "Outer", .owner = 2, .index = 0 } });
-    const array = try pool.arrayOf(parameter, 3);
-    const resolved = try scopes.get(first).through(&pool, array);
-    try std.testing.expectEqual(TypeId.u16, pool.get(resolved).array.element);
-    const self_parameter = try pool.intern(.{ .parameter = .{ .name = "Self", .owner = 1, .index = 2 } });
-    try std.testing.expectEqual(TypeId.bool_, try scopes.get(first).through(&pool, self_parameter));
 }
 
 test "simd associated logical scopes keep lexical owners positions and Self flat" {
@@ -6833,421 +11260,6 @@ test "simd associated logical scopes keep lexical owners positions and Self flat
 test "simd associated logical scope allocation failures release both owned argument runs" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, associatedLogicalScopeOwnership, .{});
 }
-
-/// Source-owned request equations produced by the existing checked execution
-/// consumer. Their identities never reuse legacy projected-child facts.
-/// Borrowed targets and view-local requests remain independent.
-const RequestViewGraph = struct {
-    const Id = enum(u32) {
-        _,
-        fn index(self: @This()) usize {
-            return @intFromEnum(self);
-        }
-    };
-    const Origin = struct { site: @import("../ownership/cfg.zig").ValueFlow.ValueSite, set: @import("../ownership/cfg.zig").AliasRoutes.SetId };
-    const ViewKind = enum { unknown, unsupported, ordinary, input, forward, product, selected, borrowed };
-    const Node = struct {
-        owner: InstanceId,
-        ty: TypeId,
-        kind: ViewKind = .unknown,
-        numeric_operation: bool = false,
-        parameter: u32 = 0,
-        origin: ?Origin = null,
-        parent: ?Id = null,
-        projection: ComponentProjection = .element,
-        sources: std.ArrayList(Id) = .empty,
-        fields: std.AutoHashMapUnmanaged(ComponentProjection, Id) = .empty,
-        seeds: std.ArrayList(RequestValues.Seed) = .empty,
-    };
-    const ProjectionKey = struct { parent: Id, step: ComponentProjection };
-    by_fact: std.AutoHashMapUnmanaged(RepresentationFacts.FactId, Id) = .empty,
-    nodes: std.MultiArrayList(Node) = .empty,
-    projections: std.AutoHashMapUnmanaged(ProjectionKey, Id) = .empty,
-
-    fn deinit(self: *@This(), gpa: std.mem.Allocator) void {
-        for (self.nodes.items(.sources)) |*sources| sources.deinit(gpa);
-        for (self.nodes.items(.fields)) |*fields| fields.deinit(gpa);
-        for (self.nodes.items(.seeds)) |*seeds| seeds.deinit(gpa);
-        self.nodes.deinit(gpa);
-        self.by_fact.deinit(gpa);
-        self.projections.deinit(gpa);
-    }
-
-    fn projected(self: *@This(), gpa: std.mem.Allocator, parent: Id, step: ComponentProjection, ty: TypeId) !Id {
-        const key: ProjectionKey = .{ .parent = parent, .step = step };
-        if (self.projections.get(key)) |known| {
-            std.debug.assert(self.nodes.items(.ty)[known.index()] == ty);
-            return known;
-        }
-        const id: Id = @enumFromInt(std.math.cast(u32, self.nodes.len) orelse return error.OutOfMemory);
-        try self.nodes.append(gpa, .{ .owner = self.nodes.items(.owner)[parent.index()], .ty = ty, .kind = .selected, .parent = parent, .projection = step });
-        errdefer _ = self.nodes.pop();
-        try self.projections.put(gpa, key, id);
-        return id;
-    }
-
-    fn alternatives(self: *@This(), gpa: std.mem.Allocator, owner: InstanceId, ty: TypeId, choices: []const Id) !Id {
-        std.debug.assert(choices.len != 0);
-        if (choices.len == 1) return choices[0];
-        var sources: std.ArrayList(Id) = .empty;
-        errdefer sources.deinit(gpa);
-        try sources.appendSlice(gpa, choices);
-        const id: Id = @enumFromInt(std.math.cast(u32, self.nodes.len) orelse return error.OutOfMemory);
-        try self.nodes.append(gpa, .{ .owner = owner, .ty = ty, .kind = .forward, .sources = sources });
-        return id;
-    }
-
-    // Only authored expression/definition/effect facts are registered here.
-    // Legacy RequestValues.project synthetic children must never become view
-    // identities: that graph already contains the unresolved ancestor alias.
-    fn register(self: *@This(), gpa: std.mem.Allocator, fact: RepresentationFacts.FactId, owner: InstanceId, ty: TypeId) !Id {
-        if (self.by_fact.get(fact)) |known| return known;
-        const id: Id = @enumFromInt(std.math.cast(u32, self.nodes.len) orelse return error.OutOfMemory);
-        try self.nodes.append(gpa, .{ .owner = owner, .ty = ty });
-        errdefer _ = self.nodes.pop();
-        try self.by_fact.put(gpa, fact, id);
-        return id;
-    }
-
-    fn unsupported(self: *@This(), fact: RepresentationFacts.FactId) void {
-        const id = self.by_fact.get(fact) orelse return;
-        std.debug.assert(self.nodes.items(.kind)[id.index()] == .unknown);
-        self.nodes.items(.kind)[id.index()] = .unsupported;
-    }
-
-    fn operation(self: *@This(), fact: RepresentationFacts.FactId) void {
-        const id = self.by_fact.get(fact) orelse return;
-        self.nodes.items(.numeric_operation)[id.index()] = true;
-    }
-
-    fn ordinary(self: *@This(), fact: RepresentationFacts.FactId) void {
-        const id = self.by_fact.get(fact) orelse return;
-        std.debug.assert(self.nodes.items(.kind)[id.index()] == .unknown);
-        self.nodes.items(.kind)[id.index()] = .ordinary;
-    }
-
-    fn input(self: *@This(), fact: RepresentationFacts.FactId, parameter: u32) void {
-        const id = self.by_fact.get(fact).?;
-        std.debug.assert(self.nodes.items(.kind)[id.index()] == .unknown);
-        self.nodes.items(.kind)[id.index()] = .input;
-        self.nodes.items(.parameter)[id.index()] = parameter;
-    }
-
-    fn forward(self: *@This(), gpa: std.mem.Allocator, source: RepresentationFacts.FactId, destination: RepresentationFacts.FactId) !void {
-        const from = self.by_fact.get(source) orelse return;
-        const to = self.by_fact.get(destination) orelse return;
-        // Calls bind an environment separately. They cannot accidentally
-        // acquire a caller by transporting an unbound callee template node.
-        if (self.nodes.items(.owner)[from.index()] != self.nodes.items(.owner)[to.index()]) return;
-        if (from == to) return;
-        const kind = self.nodes.items(.kind)[to.index()];
-        if (kind == .unknown) self.nodes.items(.kind)[to.index()] = .forward;
-        // A source-specific product/selector/borrow equation owns its transfer
-        // semantics; no legacy synthetic-child edge is added to that equation.
-        if (self.nodes.items(.kind)[to.index()] != .forward) return;
-        try self.nodes.items(.sources)[to.index()].append(gpa, from);
-    }
-
-    fn select(self: *@This(), destination: RepresentationFacts.FactId, parent: RepresentationFacts.FactId, step: ComponentProjection) void {
-        const to = self.by_fact.get(destination) orelse return;
-        const from = self.by_fact.get(parent) orelse return;
-        std.debug.assert(self.nodes.items(.kind)[to.index()] == .unknown);
-        self.nodes.items(.kind)[to.index()] = .selected;
-        self.nodes.items(.parent)[to.index()] = from;
-        self.nodes.items(.projection)[to.index()] = step;
-    }
-
-    fn borrowTarget(self: *@This(), gpa: std.mem.Allocator, destination: RepresentationFacts.FactId, source_view: RepresentationFacts.FactId, checked_target: ?Id, origin: ?Origin) !void {
-        const to = self.by_fact.get(destination) orelse return;
-        const view = self.by_fact.get(source_view) orelse return;
-        std.debug.assert(self.nodes.items(.kind)[to.index()] == .unknown);
-        self.nodes.items(.kind)[to.index()] = .borrowed;
-        self.nodes.items(.origin)[to.index()] = origin;
-        self.nodes.items(.parent)[to.index()] = checked_target;
-        try self.nodes.items(.sources)[to.index()].append(gpa, view);
-        // The target remains distinct from this view's own seeds/sources.
-        // In particular, copy(view) must preserve view-local requests without
-        // writing them back onto checked_target's storage definition.
-    }
-
-    fn product(self: *@This(), fact: RepresentationFacts.FactId) void {
-        const id = self.by_fact.get(fact).?;
-        std.debug.assert(self.nodes.items(.kind)[id.index()] == .unknown);
-        self.nodes.items(.kind)[id.index()] = .product;
-    }
-
-    fn field(self: *@This(), gpa: std.mem.Allocator, product_fact: RepresentationFacts.FactId, step: ComponentProjection, source: RepresentationFacts.FactId) !void {
-        const parent = self.by_fact.get(product_fact) orelse return;
-        const child = self.by_fact.get(source) orelse return;
-        std.debug.assert(self.nodes.items(.kind)[parent.index()] == .product);
-        // The caller supplies the existing checked ordinal/projection. No field
-        // lookup, nominal matching, or type inference is performed here.
-        try self.nodes.items(.fields)[parent.index()].put(gpa, step, child);
-    }
-
-    fn seed(self: *@This(), gpa: std.mem.Allocator, fact: RepresentationFacts.FactId, supplied: RequestValues.Seed) !void {
-        const id = self.by_fact.get(fact) orelse return;
-        if (supplied.pattern == .ordinary) return;
-        for (self.nodes.items(.seeds)[id.index()].items) |known|
-            if (std.meta.eql(known, supplied)) return;
-        try self.nodes.items(.seeds)[id.index()].append(gpa, supplied);
-    }
-};
-
-// Initial bounded evaluator. Unsupported or cyclic source equations stay
-// unknown; they do not become false and do not identify storage or contexts.
-// It deliberately has no interprocedural substitution rule yet.
-const RequestViewEvaluator = struct {
-    const Work = if (@import("builtin").is_test) struct { queries: usize = 0, edges: usize = 0, seed_steps: usize = 0 } else void;
-    const ViewId = RequestViewGraph.Id;
-    const PathId = enum(u32) { root = 0, _ };
-    const Path = struct { head: ComponentProjection, tail: PathId };
-    const Query = struct { view: ViewId, path: PathId };
-    // This key answers only the fixed annotation projection question. Storage
-    // origins and inferred view dataflow remain keyed separately by Query.
-    const SeedQuery = struct {
-        pattern: RequestPatterns.Id,
-        context: InstanceId,
-        ty: TypeId,
-        path: PathId,
-        inherited: bool,
-    };
-    const Answer = enum { no, unknown, yes };
-    const State = enum { pending, no, unknown, yes };
-    const Frame = struct {
-        query: Query,
-        answer: Answer = .no,
-        entered: bool = false,
-        active: bool = false,
-        dependencies: std.ArrayList(Query) = .empty,
-        cursor: usize = 0,
-    };
-    gpa: std.mem.Allocator,
-    graph: *const RequestViewGraph,
-    work: Work = if (@import("builtin").is_test) .{} else {},
-    paths: std.ArrayList(Path) = .empty,
-    path_index: std.AutoHashMapUnmanaged(Path, PathId) = .empty,
-    results: std.AutoHashMapUnmanaged(Query, State) = .empty,
-    active: std.AutoHashMapUnmanaged(ViewId, void) = .empty,
-    seed_results: std.AutoHashMapUnmanaged(SeedQuery, Answer) = .empty,
-
-    fn deinit(self: *@This()) void {
-        self.paths.deinit(self.gpa);
-        self.path_index.deinit(self.gpa);
-        self.results.deinit(self.gpa);
-        self.active.deinit(self.gpa);
-        self.seed_results.deinit(self.gpa);
-    }
-
-    fn prepend(self: *@This(), head: ComponentProjection, tail: PathId) !PathId {
-        const path: Path = .{ .head = head, .tail = tail };
-        if (self.path_index.get(path)) |known| return known;
-        const id: PathId = @enumFromInt(std.math.cast(u32, self.paths.items.len + 1) orelse return error.OutOfMemory);
-        try self.paths.append(self.gpa, path);
-        errdefer _ = self.paths.pop();
-        try self.path_index.put(self.gpa, path, id);
-        return id;
-    }
-
-    fn merge(answer: *Answer, source: ?bool) void {
-        if (source) |known| {
-            if (known) answer.* = .yes;
-        } else if (answer.* != .yes) answer.* = .unknown;
-    }
-
-    fn finished(answer: Answer) State {
-        return switch (answer) {
-            .no => .no,
-            .unknown => .unknown,
-            .yes => .yes,
-        };
-    }
-
-    fn value(answer: State) ?bool {
-        return switch (answer) {
-            .no => false,
-            .yes => true,
-            .pending, .unknown => null,
-        };
-    }
-
-    // Context.seed reads the same normalized pattern projection routine as
-    // RequestValues.seedChild; Context.input reads this sealed context's
-    // ordered input requests. Neither callback performs semantic checking.
-    fn mode(self: *@This(), fact: RepresentationFacts.FactId, context: anytype) !?bool {
-        const id = self.graph.by_fact.get(fact) orelse return null;
-        const node_view = self.graph.nodes.get(id.index());
-        const typing = context.summaries.flow.out.pool.view();
-        if (!carriesArray(&typing, node_view.ty) and !node_view.numeric_operation) return null;
-        const root: Query = .{ .view = id, .path = .root };
-        if (self.results.get(root)) |known| return value(known);
-        var frames: std.ArrayList(Frame) = .empty;
-        defer {
-            for (frames.items) |*frame| frame.dependencies.deinit(self.gpa);
-            frames.deinit(self.gpa);
-            self.active.clearRetainingCapacity();
-        }
-        try frames.append(self.gpa, .{ .query = root });
-        while (frames.items.len != 0) {
-            const top = frames.items.len - 1;
-            const query = frames.items[top].query;
-            if (!frames.items[top].entered) {
-                frames.items[top].entered = true;
-                if (@import("builtin").is_test) self.work.queries += 1;
-                if (self.active.contains(query.view)) {
-                    // This is an unsupported equation cycle, not a proof of
-                    // ordinary mode or of equality with an ancestor's value.
-                    try self.results.put(self.gpa, query, .unknown);
-                    var leaving = frames.pop().?;
-                    leaving.dependencies.deinit(self.gpa);
-                    continue;
-                }
-                try self.active.put(self.gpa, query.view, {});
-                frames.items[top].active = true;
-                try self.results.put(self.gpa, query, .pending);
-                const view = self.graph.nodes.get(query.view.index());
-                for (view.seeds.items) |seed| merge(&frames.items[top].answer, try context.seed(view.ty, seed, self, query.path));
-                if (frames.items[top].answer != .yes) switch (view.kind) {
-                    .unknown, .unsupported => merge(&frames.items[top].answer, null),
-                    .ordinary => if (query.path != .root) {
-                        merge(&frames.items[top].answer, null);
-                    },
-                    .input => merge(&frames.items[top].answer, try context.input(view.owner, view.parameter, view.ty, self, query.path)),
-                    .forward => for (view.sources.items) |source| {
-                        try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
-                    },
-                    .selected => {
-                        const path = try self.prepend(view.projection, query.path);
-                        try frames.items[top].dependencies.append(self.gpa, .{ .view = view.parent.?, .path = path });
-                    },
-                    .borrowed => {
-                        if (view.parent) |target|
-                            try frames.items[top].dependencies.append(self.gpa, .{ .view = target, .path = query.path })
-                        else
-                            merge(&frames.items[top].answer, null);
-                        for (view.sources.items) |source| try frames.items[top].dependencies.append(self.gpa, .{ .view = source, .path = query.path });
-                    },
-                    .product => if (query.path != .root) {
-                        const part = self.paths.items[@intFromEnum(query.path) - 1];
-                        if (view.fields.get(part.head)) |child|
-                            try frames.items[top].dependencies.append(self.gpa, .{ .view = child, .path = part.tail })
-                        else
-                            merge(&frames.items[top].answer, null);
-                    },
-                };
-            }
-            if (frames.items[top].answer != .yes and frames.items[top].cursor < frames.items[top].dependencies.items.len) {
-                const child = frames.items[top].dependencies.items[frames.items[top].cursor];
-                if (@import("builtin").is_test) self.work.edges += 1;
-                if (self.results.get(child)) |known| {
-                    merge(&frames.items[top].answer, value(known));
-                    frames.items[top].cursor += 1;
-                } else try frames.append(self.gpa, .{ .query = child });
-                continue;
-            }
-            var leaving = frames.pop().?;
-            defer leaving.dependencies.deinit(self.gpa);
-            if (leaving.active) {
-                const removed = self.active.remove(leaving.query.view);
-                std.debug.assert(removed);
-            }
-            try self.results.put(self.gpa, leaving.query, finished(leaving.answer));
-        }
-        return value(self.results.get(root).?);
-    }
-};
-
-/// Bounded source-view consumer. Aggregate inputs reached by source calls still
-/// use the existing summary until parametric profile bindings are available;
-/// they are unknown here, never an ordinary lower bound published as truth.
-const RequestViewContext = struct {
-    summaries: *RequestSummaries,
-
-    fn input(self: @This(), owner: InstanceId, parameter: u32, ty: TypeId, evaluator: *RequestViewEvaluator, path: RequestViewEvaluator.PathId) !?bool {
-        _ = evaluator;
-        const flow = self.summaries.flow;
-        const current = self.summaries.view_context;
-        const logical = flow.logical_origins.get(current) orelse current;
-        if (owner != logical) return null;
-        const key = flow.out.builder.instances.items[current.index()].key;
-        if (path == .root) {
-            const view = flow.out.pool.view();
-            if (!carriesArray(&view, ty)) return false;
-            return key.representations.len != 0 and key.representations[parameter];
-        }
-        // No runtime request tags cross an opaque entry. Its fixed written
-        // requests are evaluated independently by seed(), including fields.
-        if (self.summaries.view_incoming[logical.index()] == 0 and key.component_requests.len == 0) return false;
-        return null;
-    }
-
-    fn seed(self: @This(), source_ty: TypeId, supplied: RequestValues.Seed, evaluator: *RequestViewEvaluator, path: RequestViewEvaluator.PathId) !?bool {
-        const flow = self.summaries.flow;
-        var current = supplied.pattern;
-        var ty = source_ty;
-        var remaining = path;
-        var inherited = false;
-        var visited: std.ArrayList(RequestViewEvaluator.SeedQuery) = .empty;
-        defer visited.deinit(evaluator.gpa);
-        const answer: ?bool = result: while (true) {
-            const query: RequestViewEvaluator.SeedQuery = .{
-                .pattern = current,
-                .context = supplied.context,
-                .ty = ty,
-                .path = remaining,
-                .inherited = inherited,
-            };
-            if (evaluator.seed_results.get(query)) |known| break :result switch (known) {
-                .no => false,
-                .unknown => null,
-                .yes => true,
-            };
-            try visited.append(evaluator.gpa, query);
-            if (remaining == .root) {
-                if (inherited) break :result true;
-                if (current == .ordinary) break :result false;
-                const patterns = &flow.type_uses.patterns;
-                const index = @intFromEnum(current) - 1;
-                break :result switch (patterns.nodes.items(.kind)[index]) {
-                    .array => patterns.nodes.items(.requested)[index],
-                    .nominal => false,
-                    .parameter, .projection, .admission, .joined => null,
-                };
-            }
-            if (@import("builtin").is_test) evaluator.work.seed_steps += 1;
-            if (current == .ordinary and !inherited) break :result false;
-            const part = evaluator.paths.items[@intFromEnum(remaining) - 1];
-            remaining = part.tail;
-            const parent = RequestValues.ordinaryType(flow, ty);
-            var request = inherited;
-            if (current != .ordinary) {
-                const index = @intFromEnum(current) - 1;
-                const patterns = &flow.type_uses.patterns;
-                switch (patterns.nodes.items(.kind)[index]) {
-                    .parameter, .projection, .admission, .joined => break :result null,
-                    .array => request = request or patterns.nodes.items(.requested)[index],
-                    .nominal => {},
-                }
-                current = try RequestValues.childPattern(flow, ty, .{ .pattern = current, .context = supplied.context }, part.head) orelse break :result null;
-            }
-            // The normalizer above can intern substituted types. Reacquire
-            // the pool view rather than keeping its borrowed slices across it.
-            const view = flow.out.pool.view();
-            ty = switch (part.head) {
-                .field => |ordinal| switch (view.get(parent)) {
-                    .struct_ => view.fieldType(parent, ordinal.index()),
-                    else => break :result null,
-                },
-                .element => RequestValues.elementType(flow, parent) orelse break :result null,
-                .type_argument => break :result null,
-            };
-            inherited = request and componentReceivesRootRequest(&view, part.head, ty);
-        };
-        const state: RequestViewEvaluator.Answer = if (answer) |known| (if (known) .yes else .no) else .unknown;
-        for (visited.items) |query| try evaluator.seed_results.put(evaluator.gpa, query, state);
-        return answer;
-    }
-};
 
 test "simd request symbols distinguish own enclosing and provided owners" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -7343,31 +11355,6 @@ test "simd request symbols distinguish own enclosing and provided owners" {
     try testing.expect(found);
 }
 
-fn requestOwnerNameOwnership(gpa: std.mem.Allocator, program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, own: DeclId, left: DeclId, right: DeclId) !void {
-    var names: TypeRequestOwnerNames = .{ .program = program, .resolution = resolution };
-    defer names.deinit(gpa);
-    var pool = try Typing.Builder.reopen(gpa, typing);
-    defer pool.deinit();
-    const scope = names.scope(.{ .declaration = own }, &pool);
-    // The context borrows the live builder, not a pool slice invalidated by
-    // symbol construction interning another substituted type.
-    for (1..65) |width| _ = try pool.arrayOf(.u8, @intCast(width));
-    const requests = [_]TypeRequest{
-        .{ .parameter = .{ .owner = right, .ordinal = 0 }, .path = &.{} },
-        .{ .parameter = .{ .owner = left, .ordinal = 0 }, .path = &.{.element} },
-    };
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try appendTypeRequests(gpa, &out, &requests, scope);
-    const first = try names.declaration(gpa, &pool.view(), left);
-    const again = try names.declaration(gpa, &pool.view(), left);
-    try testing.expectEqual(first.ptr, again.ptr);
-    try testing.expectEqual(@as(u32, 2), names.names.count());
-    try testing.expect(std.mem.indexOf(u8, out.items, ";_alpha") != null);
-    try testing.expect(std.mem.indexOf(u8, out.items, ";_beta") != null);
-    try testing.expect(std.mem.indexOf(u8, out.items, ";_alpha").? < std.mem.indexOf(u8, out.items, ";_beta").?);
-}
-
 test "simd request symbol declaration identities own cache and output through failures" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -7426,4 +11413,402 @@ test "simd selected callee batches ignore hash layout and prefix source IDs" {
         try testing.expectEqual(InstanceId.at(3), pending.items[0]);
         try testing.expectEqualSlices(InstanceId, &.{ .at(2), .at(1), .at(3), .at(0) }, pending.items[queued_from..]);
     };
+}
+
+test "simd kept body physical transfers preserve distinct computations and release allocations" {
+    try testing.checkAllAllocationFailures(testing.allocator, requestPhysicalValueOwnership, .{});
+}
+
+test "simd kept body physical transfer queries have indexed deep work" {
+    const gpa = testing.allocator;
+    const depth = 4096;
+    var graph: RequestViewGraph = .{};
+    defer graph.deinit(gpa);
+    _ = try graph.register(gpa, @enumFromInt(0), @enumFromInt(0), .poison);
+    graph.input(@enumFromInt(0), 0);
+    for (1..depth + 1) |index| {
+        _ = try graph.register(gpa, @enumFromInt(index), @enumFromInt(0), .poison);
+        try graph.forward(gpa, @enumFromInt(index - 1), @enumFromInt(index));
+    }
+    graph.freeze();
+    var values: RequestPhysicalValues = .{ .gpa = gpa, .graph = &graph };
+    defer values.deinit();
+    const root: RequestPhysicalValues.Query = .{ .view = @enumFromInt(0) };
+    try testing.expectEqual(root, (try values.resolve(.{ .view = @enumFromInt(depth) })).?);
+    for (0..depth + 1) |index|
+        try testing.expectEqual(root, (try values.resolve(.{ .view = @enumFromInt(index) })).?);
+    try testing.expectEqual(@as(usize, depth + 1), values.work.questions);
+    try testing.expectEqual(@as(usize, depth), values.work.edges);
+}
+
+test "simd callable source patterns preserve result position and release every allocation" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, callableSourcePatternOwnership, .{});
+}
+
+test "simd generated erased entry equations retain lexical ports and release allocations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const source: @import("../support/source.zig").Source = .{ .path = "entry.lin", .text =
+        \\struct Tag[phantom T] {}
+        \\fn outer[T](_tag: Tag[T]) -> UInt8 {
+        \\ let body = |value: [UInt8; 2]| { let _typed: Tag[T] = .{}; value[0] }
+        \\ body([1, 2])
+        \\}
+        \\fn main() -> UInt8 { outer[[UInt8; 2]](.{}) }
+    };
+    var names: @import("../support/interner.zig").Interner = .empty;
+    var diagnostics = Sink.init(setup);
+    const tokens = try @import("../lexer/lexer.zig").tokenize(setup, &source, .from(0), &diagnostics, &names);
+    var ast = try @import("../parser/parser.zig").parse(setup, &source, .from(0), tokens, &diagnostics);
+    var resolved = try @import("resolve.zig").resolveTree(setup, &ast, &diagnostics);
+    var typing = try typecheck.typecheckTree(setup, &resolved, &diagnostics);
+    var disposals = try @import("../ownership/check.zig").checkTree(setup, &resolved, &typing, &diagnostics);
+    defer disposals.deinit(setup);
+    if (diagnostics.hasErrors()) for (diagnostics.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!diagnostics.hasErrors());
+    var prepared = try instantiate(setup, &resolved.expanded, &resolved.resolution, &typing, &disposals, &diagnostics, .program);
+    defer prepared.deinit();
+    const concrete = prepared.pool.view();
+    var selected: ?TypeId = null;
+    for (concrete.pool, 0..) |item, ordinal| {
+        if (item != .closure or item.closure.environment != .unit or item.closure.arg_count != 1 or item.closure.body_signature == .poison) continue;
+        const argument = concrete.closureArgs(item.closure)[0];
+        if (concrete.get(argument) != .array or concrete.get(argument).array.element != .u8) continue;
+        try testing.expect(selected == null);
+        selected = TypeId.at(@intCast(ordinal));
+    }
+    try testing.expect(selected != null);
+    const Probe = struct {
+        fn run(gpa: std.mem.Allocator, program: *const ExpandedProgram, resolution: *const Resolution, checked: *const Typing, plan: *const DisposalPlan, sink: *Sink, callable: TypeId, attempts: *usize) !void {
+            attempts.* += 1;
+            var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.reopen(gpa, checked) };
+            defer out.deinit();
+            // This probe enters the full request producer directly, after the
+            // optional-graph policy decision normal discovery makes.
+            out.builder.representation_graph = RepresentationFacts.Graph.init(gpa);
+            const closure = out.pool.get(callable).closure;
+            const target = try out.builder.intern(closureKey(&out.pool, closure), program, &out.pool);
+            const entry = try out.builder.intern(.{ .body = .{ .erased_entry = .{ .callable = callable, .signature = closure.body_signature } }, .args = &.{}, .self_ty = .poison }, program, &out.pool);
+            // Discovery initializes each logical body's facts before the
+            // request producer runs. Reuse that exact insertion routine.
+            _ = try RepresentationFacts.insert(gpa, &out.builder.representation_facts, target.id);
+            _ = try RepresentationFacts.insert(gpa, &out.builder.representation_facts, entry.id);
+            var flow: RequestFlow = .{ .gpa = gpa, .program = program, .resolution = resolution, .typing = checked, .disposals = plan, .sink = sink, .out = &out };
+            defer flow.deinit();
+            try testing.expect(try RequestBody.buildErasedEntry(&flow, entry.id));
+            const facts = out.builder.representation_facts.get(entry.id).?;
+            try testing.expectEqual(@as(usize, 1), facts.parameters.items.len);
+            try testing.expectEqual(@as(usize, 2), facts.type_parameters.count());
+            try testing.expectEqual(@as(usize, 1), facts.results.items.len);
+            try testing.expectEqual(@as(usize, 1), flow.calls.items.len);
+            const call = flow.calls.items[0];
+            try testing.expect(call.site == .generated and call.site.generated == .erased_closure);
+            try testing.expect(call.sourceExpression() == null and call.placement == null);
+            try testing.expectEqual(target.id, call.logical);
+            try testing.expectEqual(@as(usize, 1), call.arguments.len);
+            try testing.expectEqual(@as(usize, 2), flow.type_demands.items.len);
+            // Compiler metadata never appends an authored source-view recipe.
+            try testing.expectEqual(@as(usize, 0), flow.views.nodes.len);
+            try testing.expect(!sink.hasErrors());
+            var duplicate_key = closureKey(&out.pool, closure);
+            duplicate_key.representations = &.{true};
+            const duplicate = try out.builder.intern(duplicate_key, program, &out.pool);
+            _ = try RepresentationFacts.insert(gpa, &out.builder.representation_facts, duplicate.id);
+            facts.erased_callable = duplicate.id;
+            try out.builder.roots.put(gpa, entry.id, {});
+            for (out.builder.instances.items) |_| try out.builder.reference_ranges.append(gpa, .{ .start = 0, .end = 0 });
+            const canonical = try gpa.alloc(InstanceId, out.builder.instances.items.len);
+            defer gpa.free(canonical);
+            for (canonical, 0..) |*id, ordinal| id.* = .at(@intCast(ordinal));
+            canonical[duplicate.id.index()] = target.id;
+            flow.publish(canonical) catch |err| {
+                // Publication is transactional even for compiler-generated
+                // edges, whose caller has no source expression identity.
+                try testing.expectEqual(duplicate.id, facts.erased_callable.?);
+                return err;
+            };
+            try testing.expectEqual(@as(usize, 2), out.builder.instances.items.len);
+            var published_roots = out.builder.roots.keyIterator();
+            const published_owner = published_roots.next().?.*;
+            const published_entry = out.builder.representation_facts.get(published_owner).?;
+            const published_target = out.table().lookupClosure(&out.pool, closure).?;
+            try testing.expectEqual(published_target, published_entry.erased_callable.?);
+            try testing.expect(published_target != duplicate.id);
+            try testing.expect(out.builder.instances.items[published_owner.index()].key.body == .erased_entry);
+            try testing.expect(out.builder.instances.items[published_target.index()].key.body == .closure);
+        }
+    };
+    var attempts: usize = 0;
+    try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{ &resolved.expanded, &resolved.resolution, &concrete, &disposals, &diagnostics, selected.?, &attempts });
+    try testing.expect(attempts > 1);
+    std.debug.print("generated entry failure positions checked: {d}\n", .{attempts - 1});
+}
+
+test "simd closed erased entry behaviors include generated call successors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const setup = arena.allocator();
+    const source: @import("../support/source.zig").Source = .{ .path = "entry.lin", .text =
+        \\struct Tag[phantom T] {}
+        \\fn outer[T](_tag: Tag[T]) -> UInt8 {
+        \\ let body = |value: [UInt8; 2]| { let _typed: Tag[T] = .{}; value[0] }
+        \\ body([1, 2])
+        \\}
+        \\fn main() -> UInt8 { outer[[UInt8; 2]](.{}) }
+    };
+    var names: @import("../support/interner.zig").Interner = .empty;
+    var diagnostics = Sink.init(setup);
+    const tokens = try @import("../lexer/lexer.zig").tokenize(setup, &source, .from(0), &diagnostics, &names);
+    var ast = try @import("../parser/parser.zig").parse(setup, &source, .from(0), tokens, &diagnostics);
+    var resolved = try @import("resolve.zig").resolveTree(setup, &ast, &diagnostics);
+    var typing = try typecheck.typecheckTree(setup, &resolved, &diagnostics);
+    var disposals = try @import("../ownership/check.zig").checkTree(setup, &resolved, &typing, &diagnostics);
+    defer disposals.deinit(setup);
+    if (diagnostics.hasErrors()) for (diagnostics.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!diagnostics.hasErrors());
+    var prepared = try instantiate(setup, &resolved.expanded, &resolved.resolution, &typing, &disposals, &diagnostics, .program);
+    defer prepared.deinit();
+    const concrete = prepared.pool.view();
+    var selected: ?TypeId = null;
+    for (concrete.pool, 0..) |item, ordinal| {
+        if (item != .closure or item.closure.environment != .unit or item.closure.arg_count != 1 or item.closure.body_signature == .poison) continue;
+        const argument = concrete.closureArgs(item.closure)[0];
+        if (concrete.get(argument) != .array or concrete.get(argument).array.element != .u8) continue;
+        try testing.expect(selected == null);
+        selected = TypeId.at(@intCast(ordinal));
+    }
+    try testing.expect(selected != null);
+    const gpa = testing.allocator;
+    var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.reopen(gpa, &concrete) };
+    defer out.deinit();
+    const closure = out.pool.get(selected.?).closure;
+    const target = try out.builder.intern(closureKey(&out.pool, closure), &resolved.expanded, &out.pool);
+    var requested_key = closureKey(&out.pool, closure);
+    requested_key.representations = &.{true};
+    const requested = try out.builder.intern(requested_key, &resolved.expanded, &out.pool);
+    const entry_key: InstanceKey = .{ .body = .{ .erased_entry = .{ .callable = selected.?, .signature = closure.body_signature } }, .args = &.{}, .self_ty = .poison };
+    const first = try out.builder.intern(entry_key, &resolved.expanded, &out.pool);
+    var other_key = entry_key;
+    // Same logical body and ABI, different context IDs. The quotient clears
+    // profiles only after comparing the complete closed successor behavior.
+    _ = try out.builder.request_profiles.add(gpa, .unit, .ordinary);
+    const parameter = out.pool.callableParams(out.pool.get(closure.body_signature).callable)[0].ty;
+    const unknown = try out.builder.request_profiles.add(gpa, parameter, .unknown);
+    other_key.input_profiles = &.{unknown};
+    const second = try out.builder.intern(other_key, &resolved.expanded, &out.pool);
+    for (out.builder.instances.items, 0..) |_, ordinal| {
+        _ = try RepresentationFacts.insert(gpa, &out.builder.representation_facts, .at(@intCast(ordinal)));
+        try out.builder.reference_ranges.append(gpa, .{ .start = 0, .end = 0 });
+    }
+    out.builder.representation_facts.get(first.id).?.erased_callable = target.id;
+    out.builder.representation_facts.get(second.id).?.erased_callable = requested.id;
+    var flow: RequestFlow = .{ .gpa = gpa, .program = &resolved.expanded, .resolution = &resolved.resolution, .typing = &concrete, .disposals = &disposals, .sink = &diagnostics, .out = &out };
+    defer flow.deinit();
+    try flow.logical_origins.put(gpa, requested.id, target.id);
+    try flow.logical_origins.put(gpa, second.id, first.id);
+    var summaries = RequestSummaries.init(&flow);
+    defer summaries.deinit();
+    for (out.builder.instances.items, 0..) |_, ordinal| try summaries.behavior_labels.put(gpa, .at(@intCast(ordinal)), &.{});
+    const distinct = try summaries.closedBehaviors();
+    defer gpa.free(distinct);
+    try testing.expect(distinct[first.id.index()] != distinct[second.id.index()]);
+    out.builder.representation_facts.get(second.id).?.erased_callable = target.id;
+    const same = try summaries.closedBehaviors();
+    defer gpa.free(same);
+    try testing.expectEqual(same[first.id.index()], same[second.id.index()]);
+}
+
+test "simd creator result keys and call scoped inputs preserve independent namespaces" {
+    const gpa = testing.allocator;
+    const root_request = [_]CreatorResultRequest{.{ .path = &.{} }};
+    const nested_path = [_]ComponentProjection{.{ .field = @enumFromInt(0) }};
+    const nested_request = [_]CreatorResultRequest{.{ .path = &nested_path }};
+    const plain: InstanceKey = .{ .body = .{ .declaration = .at(4) }, .args = &.{}, .self_ty = .poison };
+    var requested = plain;
+    requested.creator_results = &root_request;
+    var nested = plain;
+    nested.creator_results = &nested_request;
+    try testing.expect(!plain.eql(requested));
+    try testing.expect(!requested.eql(nested));
+    try testing.expect(plain.hash() != requested.hash());
+    try testing.expect(requested.hash() != nested.hash());
+    const copied = try copyRequestPaths(CreatorResultRequest, gpa, &nested_request);
+    defer freeRequestPaths(gpa, copied);
+    var same = plain;
+    same.creator_results = copied;
+    try testing.expect(nested.eql(same));
+    try testing.expectEqual(nested.hash(), same.hash());
+    var root_name: std.ArrayList(u8) = .empty;
+    defer root_name.deinit(gpa);
+    var nested_name: std.ArrayList(u8) = .empty;
+    defer nested_name.deinit(gpa);
+    try appendCreatorResults(gpa, &root_name, &root_request);
+    try appendCreatorResults(gpa, &nested_name, &nested_request);
+    try testing.expect(!std.mem.eql(u8, root_name.items, nested_name.items));
+    var patterns: RequestPatterns = .{};
+    defer patterns.deinit(gpa);
+    const original: RequestFlow.CallTypeInputKey = .{ .caller = .at(1), .logical = .at(2), .expression = .at(3), .placement = null, .parameter = .{ .owner = .at(4), .ordinal = 0 } };
+    const first = try patterns.callInput(gpa, original);
+    try testing.expectEqual(first, try patterns.callInput(gpa, original));
+    var other = original;
+    other.caller = .at(5);
+    try testing.expect(first != try patterns.callInput(gpa, other));
+    other = original;
+    other.expression = .at(6);
+    try testing.expect(first != try patterns.callInput(gpa, other));
+    other = original;
+    other.parameter.ordinal = 1;
+    try testing.expect(first != try patterns.callInput(gpa, other));
+    other = original;
+    other.parameter.kind = .construction;
+    try testing.expect(first != try patterns.callInput(gpa, other));
+    other = original;
+    other.placement = .{ .schedule = .at(7), .exit = .at(8) };
+    try testing.expect(first != try patterns.callInput(gpa, other));
+    const creator = try patterns.creatorResult(gpa, .at(1));
+    try testing.expectEqual(creator, try patterns.creatorResult(gpa, .at(1)));
+    try testing.expect(creator != try patterns.creatorResult(gpa, .at(2)));
+}
+
+test "simd runtime schema input keys preserve logical and positional namespaces" {
+    const gpa = testing.allocator;
+    var registry: RequestSchemaInputs = .{};
+    defer registry.deinit(gpa);
+    const first_key: InstanceKey = .{ .body = .{ .declaration = .at(4) }, .args = &.{.u8}, .self_ty = .poison };
+    const owner = try registry.internContext(gpa, first_key);
+    try testing.expectEqual(owner, try registry.internContext(gpa, first_key));
+    var second_key = first_key;
+    second_key.args = &.{.u16};
+    const other_owner = try registry.internContext(gpa, second_key);
+    try testing.expect(owner != other_owner);
+    const question: RequestSchemaInputs.QuestionKey = .{ .owner = owner, .input = 0, .formal = owner, .formal_input = 0, .schema = false };
+    const original = try registry.internQuestion(gpa, question);
+    try testing.expectEqual(original, try registry.internQuestion(gpa, question));
+    var distinct = question;
+    distinct.owner = other_owner;
+    try testing.expect(original != try registry.internQuestion(gpa, distinct));
+    distinct = question;
+    distinct.input = 1;
+    try testing.expect(original != try registry.internQuestion(gpa, distinct));
+    distinct = question;
+    distinct.formal = other_owner;
+    try testing.expect(original != try registry.internQuestion(gpa, distinct));
+    distinct = question;
+    distinct.formal_input = 1;
+    try testing.expect(original != try registry.internQuestion(gpa, distinct));
+    distinct = question;
+    distinct.schema = true;
+    try testing.expect(original != try registry.internQuestion(gpa, distinct));
+    const parameter: RepresentationFacts.TypeParameterKey = .{ .owner = .at(8), .ordinal = 0 };
+    const port = try registry.internPort(gpa, original, parameter, .u8, true);
+    try testing.expectEqual(port, try registry.internPort(gpa, original, parameter, .u8, true));
+    var other_parameter = parameter;
+    other_parameter.ordinal = 1;
+    const other_port = try registry.internPort(gpa, original, other_parameter, .u8, true);
+    try testing.expect(port != other_port);
+    other_parameter = parameter;
+    other_parameter.kind = .construction;
+    try testing.expect(port != try registry.internPort(gpa, original, other_parameter, .u8, true));
+    const requests = [_]SchemaRequest{.{ .input = port, .path = &.{} }};
+    const path = [_]ComponentProjection{.{ .type_argument = 0 }};
+    const nested_requests = [_]SchemaRequest{.{ .input = port, .path = &path }};
+    var requested = first_key;
+    requested.schema_requests = &requests;
+    var nested = first_key;
+    nested.schema_requests = &nested_requests;
+    try testing.expect(!first_key.eql(requested));
+    try testing.expect(!requested.eql(nested));
+    try testing.expect(first_key.hash() != requested.hash());
+    try testing.expect(requested.hash() != nested.hash());
+    const copied = try copyRequestPaths(SchemaRequest, gpa, &nested_requests);
+    defer freeRequestPaths(gpa, copied);
+    var same = first_key;
+    same.schema_requests = copied;
+    try testing.expect(nested.eql(same));
+    try testing.expectEqual(nested.hash(), same.hash());
+    var root_name: std.ArrayList(u8) = .empty;
+    defer root_name.deinit(gpa);
+    var nested_name: std.ArrayList(u8) = .empty;
+    defer nested_name.deinit(gpa);
+    try appendSchemaRequests(gpa, &root_name, &requests);
+    try appendSchemaRequests(gpa, &nested_name, &nested_requests);
+    try testing.expect(!std.mem.eql(u8, root_name.items, nested_name.items));
+    var ordered = [_]SchemaRequest{ .{ .input = other_port, .path = &.{} }, .{ .input = port, .path = &path }, .{ .input = port, .path = &.{} } };
+    std.mem.sort(SchemaRequest, &ordered, {}, schemaRequestLess);
+    try testing.expectEqual(port, ordered[0].input);
+    try testing.expectEqual(@as(usize, 0), ordered[0].path.len);
+    try testing.expectEqual(port, ordered[1].input);
+    try testing.expectEqual(other_port, ordered[2].input);
+}
+
+fn projectionDeltaOwnership(gpa: std.mem.Allocator) !void {
+    var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.init(gpa) };
+    defer out.deinit();
+    out.builder.representation_graph = RepresentationFacts.Graph.init(gpa);
+    const inner = try out.pool.arrayOf(.u8, 2);
+    const outer = try out.pool.arrayOf(inner, 2);
+    const typing = out.pool.view();
+    // This probe consumes only array pool facts, patterns and the request graph;
+    // it does not query source declarations, resolution or ownership data.
+    const unused_program: ExpandedProgram = undefined;
+    const unused_resolution: Resolution = undefined;
+    const unused_disposals: DisposalPlan = undefined;
+    var sink = Sink.init(gpa);
+    var flow: RequestFlow = .{ .gpa = gpa, .program = &unused_program, .resolution = &unused_resolution, .typing = &typing, .disposals = &unused_disposals, .sink = &sink, .out = &out };
+    defer flow.deinit();
+    const a = try flow.values.add(&flow, outer, false);
+    const b = try flow.values.add(&flow, outer, false);
+    const c = try flow.values.add(&flow, outer, false);
+    const d = try flow.values.add(&flow, outer, false);
+    const a_child = try flow.values.project(&flow, a, .element);
+    try flow.values.link(&flow, a, b, false);
+    try flow.values.drain(&flow);
+    const b_child = try flow.values.project(&flow, b, .element);
+    try testing.expect(a_child != b_child);
+    // New projections enqueue descendants while the original event is active.
+    _ = try flow.values.project(&flow, a_child, .element);
+    try flow.values.drain(&flow);
+    const before = flow.values.shape_work.incident_visits;
+    // A new incident edge after the first drain must carry the existing child.
+    try flow.values.transport(&flow, a, c);
+    try flow.values.drain(&flow);
+    const c_child = try flow.values.project(&flow, c, .element);
+    try testing.expect(c_child != a_child and c_child != b_child);
+    try testing.expect(flow.values.shape_work.incident_visits > before);
+    // A late seed must be processed even though each prior edge cursor is full.
+    const requested = try flow.type_uses.patterns.array(gpa, true, .ordinary);
+    const parent = try flow.type_uses.patterns.array(gpa, false, requested);
+    try flow.values.seed(&flow, a, parent, .at(0));
+    try flow.values.drain(&flow);
+    flow.graph().solve();
+    try testing.expect(flow.graph().lowerBound(flow.values.rootFact(a_child)));
+    try testing.expect(flow.graph().lowerBound(flow.values.rootFact(c_child)));
+    try testing.expect(!flow.graph().lowerBound(flow.values.rootFact(b_child)));
+    // Another shape-only edge must create the complete descendant topology
+    // without copying the earlier request across a logical call boundary.
+    try flow.values.linkShape(&flow, a, d, .all);
+    try flow.values.drain(&flow);
+    const d_child = try flow.values.project(&flow, d, .element);
+    _ = try flow.values.project(&flow, d_child, .element);
+    try flow.values.drain(&flow);
+    flow.graph().solve();
+    try testing.expect(!flow.graph().lowerBound(flow.values.rootFact(d_child)));
+    const settled = flow.values.shape_work.incident_visits;
+    try flow.values.drain(&flow);
+    try testing.expectEqual(settled, flow.values.shape_work.incident_visits);
+    var progress = flow.values.projection_progress.valueIterator();
+    while (progress.next()) |entry| try testing.expect(!entry.queued);
+}
+
+test "request projection deltas preserve late edges descendants and written seeds" {
+    try projectionDeltaOwnership(std.testing.allocator);
+}
+
+test "request projection delta allocation failures preserve one pass owner" {
+    var measured = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    try projectionDeltaOwnership(measured.allocator());
+    try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+    std.debug.print("projection delta allocation positions: {d}\n", .{measured.alloc_index});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, projectionDeltaOwnership, .{});
 }

@@ -58,10 +58,14 @@ comptime {
     _ = @import("mir/notes.zig");
     _ = @import("backend/mlir.zig");
     _ = @import("backend/structured.zig");
+    _ = @import("backend/loops.zig");
+    _ = @import("backend/bulk.zig");
+    _ = @import("backend/dynamic.zig");
     _ = @import("backend/text.zig");
     _ = @import("backend/gpu.zig");
     _ = @import("backend/gpu_ranges.zig");
     _ = @import("driver/toolchain.zig");
+    _ = @import("driver/target_info.zig");
     _ = @import("driver/inspection.zig");
     _ = @import("driver/native_text.zig");
     _ = @import("driver/native_inspection.zig");

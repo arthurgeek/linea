@@ -34,6 +34,9 @@ contexts:
 
   attribute-item:
     - include: comments
+    - match: '\bsimd\b'
+      scope: storage.modifier.linea
+      pop: true
     - match: '\('
       scope: punctuation.section.group.begin.linea
       set: attribute-group
@@ -288,7 +291,10 @@ contexts:
         1: keyword.control.linea
         3: punctuation.accessor.linea
         5: variable.other.member.linea
-    - match: '\b(where|in|reflect)\b'
+    - match: '\b(where)\b'
+      scope: keyword.control.linea
+      push: where-tail
+    - match: '\b(in|reflect)\b'
       scope: keyword.control.linea
     # `it` is the clause's own spelling of the value it is about, and the only
     # one the compiler accepts -- but it is an ordinary name everywhere else,
@@ -356,6 +362,18 @@ contexts:
       scope: storage.type.builtin.linea
     - match: '{{type_ident}}'
       scope: entity.name.type.linea
+
+  # Only a declaration clause gives `requires` keyword meaning. Parentheses
+  # use main's existing stack, so an ordinary call named requires inside an
+  # expression keeps its name scope rather than becoming another clause.
+  where-tail:
+    - match: '(?=[{};)])'
+      pop: true
+    - match: '^(?=\s*(fn|proj|struct|enum|trait|impl|type|alias|let|var|test|bench)\b)'
+      pop: true
+    - match: '\b(requires)\b(?=\s*\()'
+      scope: keyword.storage.modifier.linea
+    - include: main
 
   # A parameter list and an argument list are the same brackets read from the
   # two ends of a call, and a name before a colon means one thing in both -- the

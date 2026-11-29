@@ -1,0 +1,54 @@
+import std.testing
+
+// Map one element function over a fixed value, preserving its shape.
+// Ordinary and SIMD-requested arrays share this implementation and signature.
+pub trait Mappable {
+    type Element
+
+    fn map[F: fn(value: Self.Element) -> Self.Element](self: Self, body: F) -> Self where carries(self, body)
+}
+
+impl[T: Copyable, let n: UInt64] Mappable for [T; n] {
+    type Element = T
+
+    fn map[F: fn(value: T) -> T](self: Self, body: F) -> Self where carries(self, body) {
+        var result = copy(self)
+        for inout value in result {
+            value = body(value)
+        }
+        result
+    }
+}
+
+fn increment(value: UInt8) -> UInt8 {
+    value + 1
+}
+
+test "fixed array map preserves shape order and source values" {
+    let source: [UInt8; 3] = [1, 5, 9]
+    let result = source.map(increment)
+    testing.assert_eq(result, [UInt8(2), 6, 10], "mapped elements")?
+    testing.assert_eq(source, [UInt8(1), 5, 9], "source remains unchanged")?
+}
+
+fn never_called(_value: UInt8) -> UInt8 {
+    panic("an empty map must not call its body")
+}
+
+test "fixed empty array map does not invoke its body" {
+    let empty: [UInt8; 0] = []
+    let result = empty.map(never_called)
+    testing.assert_eq(result.length(), UInt64(0), "empty result")?
+}
+
+fn twice(value: Float32) -> Float32 {
+    value + value
+}
+
+test "fixed array map accepts the same scalar body with a SIMD request" {
+    let source: @simd [Float32; 5] = [-2.0, -0.0, 0.5, Float32.from_bits(1), Float32.from_bits(2139095041)]
+    let result = source.map(twice)
+    for index in UInt64(0)..5 {
+        testing.assert_eq(result[index].to_bits(), twice(source[index]).to_bits(), "mapped Float32 bits")?
+    }
+}

@@ -40,22 +40,14 @@ function fail(message) { print "method type requests: " message > "/dev/stderr";
   if(argument($0,1)!="%sret" || root(current,argument($0,2))!="%a0") fail("doubled lost original array call/result connection")
  }
 }
-consumer(current) {
- if($3=="arith.addf") {
-  if($0 ~ /: vector<4xf32>( loc[(]|$)/) vector[current]++
-  else if($0 ~ /: f32( loc[(]|$)/) scalar[current]++
-  else fail("leaf arithmetic changed shape")
- }
- if($0 ~ /arith.cmpf uno/ && $0 ~ /: vector<4xf32>/) nan[current]++
- if($0 ~ /arith.constant dense<0x7FC00000> : vector<4xf32>/) canonical[current]++
- if($0 ~ /arith.select/ && $0 ~ /vector<4xi1>, vector<4xf32>/) selected[current]++
- if($0 ~ /arith.cmpf uno/ && $0 ~ /: f32( loc[(]|$)/) scalar_nan[current]++
- if($0 ~ /llvm.load/ && $0 ~ /-> vector</) { if($0 !~ /alignment = 4 : i64.*-> vector<4xf32>/) fail("leaf input extent/alignment changed"); loaded[current]++ }
- if($0 ~ /llvm.store/ && $0 ~ /: vector</) { if($0 !~ /alignment = 4 : i64.*: vector<4xf32>/) fail("leaf result extent/alignment changed"); stored[current]++ }
- if($0 ~ /tensor<|fastmath|reassoc|arith.fma/) fail("leaf strict arithmetic changed")
-}
 /^  }$/ { current="" }
 END {
+ for(f in definitions) if(consumer(f)) {
+  vector[f]=wf_count(f,"addf","f32",1);scalar[f]=wf_count(f,"addf","f32",0)
+  nan[f]=wf_count(f,"cmpf:uno","f32",1);canonical[f]=nan[f];selected[f]=wf_count(f,"select","f32",1)
+  scalar_nan[f]=wf_count(f,"cmpf:uno","f32",0);loaded[f]=wf_count(f,"load","f32",1);stored[f]=wf_count(f,"store","f32",1)
+  wf_require(f,"addf","f32",4,1)
+ }
  if(calls!=3) fail("expected three authored dispatch calls")
  for(i=1;i<=3;i++) {
   if(input[i]!=input[1] || output[i]==input[i]) fail("dispatch input/output independence changed")
@@ -68,8 +60,8 @@ END {
  for(j=1;j<=4;j++) if(chains[1,j]==chains[2,j] || chains[1,j]!=chains[3,j]) fail("plain/requested/plain selected chain collapsed")
  p=chains[1,4];q=chains[2,4]
  if(scalar[p]<1 || vector[p] || scalar_nan[p]<1) fail("ordinary leaf lost scalar canonical addition")
- if(vector[q]!=1 || scalar[q] || nan[q]!=1 || canonical[q]!=1 || selected[q]!=1 || loaded[q]!=2 || stored[q]!=1) fail("requested leaf lost strict packed addition")
+ if(vector[q]!=1 || scalar[q] || nan[q]!=1 || canonical[q]!=1 || selected[q]!=1 || loaded[q]!=2 || stored[q]!=1) fail("requested leaf lost strict requested addition")
  if(failed) exit 1
  print "bound method and inherited Self retain plain/requested/plain source call chains"
- print "ordinary array ABI, result connections and strict packed Float32 addition retained"
+ print "ordinary array ABI, result connections and strict requested Float32 addition retained"
 }

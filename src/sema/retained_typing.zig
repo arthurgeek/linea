@@ -55,20 +55,25 @@ pub fn attach(gpa: Allocator, saved: *const types.Typing, relocation: Relocation
 
 fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, saved: *const types.Typing, relocation: Relocation, result: *types.Typing) !void {
     const name = field.name;
-    if (comptime in(name, &.{
-        "literal_values",            "conversion_targets",    "integer_properties",      "length_reads",        "selected_places",         "place_projections", "swizzles",
-        "implicit_test_successes",   "field_names",           "type_selections",         "contract_variants",   "readonly_places",         "carried_places",    "borrowed_temporaries",
-        "constant_values",           "contract_parameters",   "variant_uses",            "part_selections",     "interpolation_positions", "refused",           "folded_indices",
-        "field_name_spellings",      "traversal_positions",   "expansion_of_impl",       "try_conversions",     "declined_contracts",      "adopted_contracts", "binding_labels",
-        "call_type_defaults",        "type_applications",     "aliased",                 "defaulted_contracts", "fixed_functions",         "refused_members",   "written_arrays",
-        "value_names_in_type_slots", "associated_selections", "bound_admission_sources",
+    if (comptime std.mem.eql(u8, name, "representation_source_owners")) {
+        result.representation_source_owners = if (saved.representation_source_owners) |owners|
+            try mapMap(gpa, relocation, owners)
+        else
+            null;
+    } else if (comptime in(name, &.{
+        "literal_values",            "conversion_targets",    "integer_properties",      "length_reads",           "selected_places",         "place_projections",     "swizzles",
+        "implicit_test_successes",   "field_names",           "type_selections",         "contract_variants",      "readonly_places",         "carried_places",        "borrowed_temporaries",
+        "constant_values",           "contract_parameters",   "variant_uses",            "part_selections",        "interpolation_positions", "refused",               "folded_indices",
+        "field_name_spellings",      "traversal_positions",   "expansion_of_impl",       "try_conversions",        "declined_contracts",      "adopted_contracts",     "binding_labels",
+        "call_type_defaults",        "type_applications",     "aliased",                 "defaulted_contracts",    "fixed_functions",         "refused_members",       "written_arrays",
+        "value_names_in_type_slots", "associated_selections", "bound_admission_sources", "callable_bound_sources", "construction_contexts",   "adopted_preconditions", "written_parameter_sources",
     })) {
         @field(result, name) = try mapMap(gpa, relocation, @field(saved, name));
     } else if (comptime in(name, &.{
         "pool",             "closures",               "closure_release",             "raw_accesses", "float_math", "calls",        "recovered_call_args", "recovered_calls",
         "function_values",  "implementations",        "suppressed_generated_bodies", "projected",    "traversals", "expansions",   "range_places",        "postfix",
         "bound_admissions", "bound_admission_inputs", "named",                       "templates",    "instances",  "owned_bounds", "standins",            "tuple_decls",
-        "matrix_decl",
+        "matrix_decl",      "kept_body_contract",
     })) {
         @field(result, name) = try mapValue(gpa, relocation, @field(saved, name));
     } else if (comptime in(name, &.{ "expr_types", "construction_types" })) {
@@ -367,6 +372,34 @@ test "type application recipes relocate fresh syntax and retain prefix identitie
     try std.testing.expectEqualDeep(fresh, saved.typeApplicationAt(.at(2)).?);
 }
 
+test "construction contexts relocate fresh source recipes and retain prefix identities" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    const prefix: types.ConstructionContext = .{ .written = .{ .reference = .{ .at = .at(1), .name = .at(1), .args = .{ .start = 0, .end = 2 } }, .within = .at(0) } };
+    const fresh: types.ConstructionContext = .{ .written = .{ .reference = .{ .at = .at(2), .name = .at(2), .args = .{ .start = 2, .end = 4 }, .length = .at(3) }, .within = .at(3) } };
+    try saved.construction_contexts.put(gpa, .at(1), prefix);
+    try saved.construction_contexts.put(gpa, .at(2), fresh);
+    try saved.construction_contexts.put(gpa, .at(3), .{ .component = .{ .construction = .at(2), .part = .{ .field = @enumFromInt(1) } } });
+    try saved.construction_contexts.put(gpa, .at(4), .{ .component = .{ .construction = .at(1), .part = .element } });
+    try saved.construction_contexts.put(gpa, .at(5), .{ .argument = .{ .call = .at(3), .argument = .at(1) } });
+    try saved.construction_contexts.put(gpa, .at(6), .{ .argument = .{ .call = .at(1), .argument = .at(3) } });
+    try saved.construction_contexts.put(gpa, .at(7), .{ .component = .{ .construction = .at(3), .part = .{ .payload = .{ .variant = @enumFromInt(2), .field = @enumFromInt(1) } } } });
+    try saved.construction_contexts.put(gpa, .at(8), .{ .component = .{ .construction = .at(3), .part = .callable_result } });
+    const attached = try attach(gpa, &saved, .{ .source = .{ .decls = 2, .exprs = 2, .tokens = 2, .type_refs = 2 }, .destination = .{ .decls = 5, .exprs = 6, .tokens = 6, .type_refs = 7 } });
+    try std.testing.expectEqualDeep(prefix, attached.constructionContextOf(.at(1)).?);
+    try std.testing.expectEqualDeep(types.ConstructionContext{ .written = .{ .reference = .{ .at = .at(6), .name = .at(6), .args = .{ .start = 7, .end = 9 }, .length = .at(7) }, .within = .at(6) } }, attached.constructionContextOf(.at(6)).?);
+    try std.testing.expectEqualDeep(types.ConstructionContext{ .component = .{ .construction = .at(6), .part = .{ .field = @enumFromInt(1) } } }, attached.constructionContextOf(.at(7)).?);
+    try std.testing.expectEqualDeep(types.ConstructionContext{ .component = .{ .construction = .at(1), .part = .element } }, attached.constructionContextOf(.at(8)).?);
+    try std.testing.expectEqualDeep(types.ConstructionContext{ .argument = .{ .call = .at(7), .argument = .at(1) } }, attached.constructionContextOf(.at(9)).?);
+    try std.testing.expectEqualDeep(types.ConstructionContext{ .argument = .{ .call = .at(1), .argument = .at(7) } }, attached.constructionContextOf(.at(10)).?);
+    try std.testing.expectEqualDeep(types.ConstructionContext{ .component = .{ .construction = .at(7), .part = .{ .payload = .{ .variant = @enumFromInt(2), .field = @enumFromInt(1) } } } }, attached.constructionContextOf(.at(11)).?);
+    try std.testing.expectEqualDeep(types.ConstructionContext{ .component = .{ .construction = .at(7), .part = .callable_result } }, attached.constructionContextOf(.at(12)).?);
+    try std.testing.expect(attached.constructionContextOf(.at(2)) == null);
+    try std.testing.expectEqualDeep(fresh, saved.constructionContextOf(.at(2)).?);
+}
+
 test "call type default sources relocate formal and declaration owners independently" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -497,4 +530,141 @@ test "method bound provenance call relocation preserves admission IDs" {
     try std.testing.expect(saved.calls[0].trait_bound_admissions.ptr != relocated.calls[0].trait_bound_admissions.ptr);
     try std.testing.expectEqual(node.DeclId.at(6), relocated.admission(relocated.calls[0].trait_bound_admissions[0]).trait);
     try std.testing.expectEqual(node.DeclId.at(3), saved.admission(saved.calls[0].trait_bound_admissions[0]).trait);
+}
+
+test "callable bound sources relocate source owners while preserving semantic admission IDs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    const prefix: types.CallableBoundSource = .{ .signature = .u8, .written = .{ .named = .{ .name = .at(1), .args = .empty } }, .within = .at(1) };
+    const fresh: types.CallableBoundSource = .{ .signature = .u16, .written = .{ .named = .{ .name = .at(4), .args = .{ .start = 2, .end = 3 } } }, .within = .at(3), .via = @enumFromInt(7) };
+    try saved.callable_bound_sources.put(gpa, .{ .declaration = .at(1) }, &.{prefix});
+    try saved.callable_bound_sources.put(gpa, .{ .parameter = .{ .declaration = .at(3), .ordinal = 2 } }, &.{fresh});
+    const attached = try attach(gpa, &saved, .{ .source = .{ .decls = 2, .tokens = 2, .type_refs = 2 }, .destination = .{ .decls = 5, .tokens = 6, .type_refs = 7 } });
+    const original = saved.callableBoundSourcesOf(.{ .parameter = .{ .declaration = .at(3), .ordinal = 2 } });
+    const retained = attached.callableBoundSourcesOf(.{ .parameter = .{ .declaration = .at(6), .ordinal = 2 } });
+    try std.testing.expectEqual(@as(usize, 1), retained.len);
+    try std.testing.expect(retained.ptr != original.ptr);
+    try std.testing.expectEqualDeep(prefix, attached.callableBoundSourcesOf(.{ .declaration = .at(1) })[0]);
+    try std.testing.expectEqualDeep(fresh, original[0]);
+    try std.testing.expectEqual(types.TypeId.u16, retained[0].signature);
+    try std.testing.expectEqual(node.DeclId.at(6), retained[0].within);
+    try std.testing.expectEqual(@import("../lexer/token.zig").TokenId.at(8), retained[0].written.named.name);
+    try std.testing.expectEqual(@as(u32, 7), retained[0].written.named.args.start);
+    try std.testing.expectEqual(@as(u32, 8), retained[0].written.named.args.end);
+    try std.testing.expectEqual(types.BoundAdmissionId, @TypeOf(retained[0].via.?));
+    try std.testing.expectEqual(@as(usize, 7), retained[0].via.?.index());
+}
+
+test "synthetic Self sources relocate token and lexical owner independently" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    try saved.written_parameter_sources.put(gpa, .{ .at = .at(1), .within = .at(1) }, .{ .owner = .at(1), .ordinal = 2 });
+    try saved.written_parameter_sources.put(gpa, .{ .at = .at(4), .within = .at(3) }, .{ .owner = .at(4), .ordinal = 5 });
+    const attached = try attach(gpa, &saved, .{ .source = .{ .decls = 2, .tokens = 2 }, .destination = .{ .decls = 5, .tokens = 6 } });
+    try std.testing.expectEqualDeep(types.WrittenParameterSource{ .owner = .at(1), .ordinal = 2 }, attached.writtenParameterSource(.at(1), .at(1)).?);
+    try std.testing.expectEqualDeep(types.WrittenParameterSource{ .owner = .at(7), .ordinal = 5 }, attached.writtenParameterSource(.at(8), .at(6)).?);
+    try std.testing.expect(attached.writtenParameterSource(.at(8), .at(3)) == null);
+    try std.testing.expectEqualDeep(types.WrittenParameterSource{ .owner = .at(4), .ordinal = 5 }, saved.writtenParameterSource(.at(4), .at(3)).?);
+    var extended = attached;
+    try extended.written_parameter_sources.put(gpa, .{ .at = .at(9), .within = .at(6) }, .{ .owner = .at(7), .ordinal = 8 });
+    try std.testing.expect(saved.writtenParameterSource(.at(9), .at(6)) == null);
+}
+
+test "retained representation source owners relocate with explicit availability" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    const relocation: Relocation = .{ .source = .{ .decls = 2 }, .destination = .{ .decls = 5 } };
+    const unknown = try attach(gpa, &saved, relocation);
+    try std.testing.expect(unknown.representationSourceOwners() == null);
+    saved.representation_source_owners = types.RepresentationSourceOwners.empty;
+    const empty = try attach(gpa, &saved, relocation);
+    try std.testing.expectEqual(@as(usize, 0), empty.representationSourceOwners().?.count());
+    try saved.representation_source_owners.?.put(gpa, .at(1), {});
+    try saved.representation_source_owners.?.put(gpa, .at(3), {});
+    try saved.representation_source_owners.?.put(gpa, .none, {});
+    const attached = try attach(gpa, &saved, relocation);
+    const original = saved.representationSourceOwners().?;
+    const mapped = attached.representationSourceOwners().?;
+    try std.testing.expectEqual(@as(usize, 3), mapped.count());
+    try std.testing.expect(mapped.contains(.at(1)) and mapped.contains(.at(6)) and mapped.contains(.none));
+    try std.testing.expect(!mapped.contains(.at(3)));
+    try std.testing.expect(original.contains(.at(3)) and !original.contains(.at(6)));
+    try std.testing.expect(original.getPtr(.at(1)).? != mapped.getPtr(.at(1)).?);
+}
+
+test "kept body contract ordinals remain local through typed attachment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    const expected: types.KeptBodyContract = .{ .body_parameter = 3, .body_address = @enumFromInt(7) };
+    saved.kept_body_contract = expected;
+    saved.raw_accesses = .{ .keep_body = .at(1), .take_kept_body = .at(3), .kept = .at(4), .address = .at(0) };
+    const attached = try attach(gpa, &saved, .{ .source = .{ .decls = 2, .tokens = 2 }, .destination = .{ .decls = 5, .tokens = 6 } });
+    try std.testing.expectEqualDeep(expected, attached.kept_body_contract.?);
+    try std.testing.expectEqual(node.DeclId.at(1), attached.raw_accesses.keep_body);
+    try std.testing.expectEqual(node.DeclId.at(6), attached.raw_accesses.take_kept_body);
+    try std.testing.expectEqual(node.DeclId.at(7), attached.raw_accesses.kept);
+    try std.testing.expectEqual(node.DeclId.at(0), attached.raw_accesses.address);
+    var independent = attached;
+    independent.kept_body_contract = .{ .body_parameter = 5, .body_address = @enumFromInt(9) };
+    try std.testing.expectEqualDeep(expected, saved.kept_body_contract.?);
+    try std.testing.expectEqual(@as(u32, 5), independent.kept_body_contract.?.body_parameter);
+}
+
+test "kept body contract attachment owns caller arena allocations" {
+    // This is the role admitted by the accepted task-source producer gate.
+    // The role contains no allocation; the nonempty retained source table
+    // exercises the real attach transaction's caller-owned arena allocation.
+    const expected: types.KeptBodyContract = .{ .body_parameter = 1, .body_address = @enumFromInt(0) };
+    var saved: types.Typing = .{ .pool = &.{}, .variants = .empty, .fields = .empty, .expr_types = &.{}, .binding_types = .empty, .decl_returns = .{ .entries = &.{} } };
+    saved.kept_body_contract = expected;
+    saved.raw_accesses = .{ .keep_body = .at(1), .take_kept_body = .at(3), .kept = .at(4), .address = .at(0) };
+    defer saved.written_parameter_sources.deinit(std.testing.allocator);
+    try saved.written_parameter_sources.put(std.testing.allocator, .{ .at = .at(1), .within = .at(1) }, .{ .owner = .at(1), .ordinal = 2 });
+    try saved.written_parameter_sources.put(std.testing.allocator, .{ .at = .at(4), .within = .at(3) }, .{ .owner = .at(4), .ordinal = 5 });
+    const Probe = struct {
+        fn run(backing: Allocator, original: *const types.Typing) !void {
+            var arena = std.heap.ArenaAllocator.init(backing);
+            defer arena.deinit();
+            const gpa = arena.allocator();
+            var attached = try attach(gpa, original, .{ .source = .{ .decls = 2, .tokens = 2 }, .destination = .{ .decls = 5, .tokens = 6 } });
+            try std.testing.expectEqualDeep(original.kept_body_contract.?, attached.kept_body_contract.?);
+            try std.testing.expectEqual(node.DeclId.at(6), attached.raw_accesses.take_kept_body);
+            try std.testing.expectEqual(node.DeclId.at(7), attached.raw_accesses.kept);
+            const fresh = attached.writtenParameterSource(.at(8), .at(6)).?;
+            try std.testing.expectEqualDeep(types.WrittenParameterSource{ .owner = .at(7), .ordinal = 5 }, fresh);
+            try std.testing.expect(attached.written_parameter_sources.getPtr(.{ .at = .at(8), .within = .at(6) }).? != original.written_parameter_sources.getPtr(.{ .at = .at(4), .within = .at(3) }).?);
+            try attached.written_parameter_sources.put(gpa, .{ .at = .at(9), .within = .at(6) }, .{ .owner = .at(7), .ordinal = 8 });
+            attached.kept_body_contract = null;
+            try std.testing.expect(original.kept_body_contract != null);
+            try std.testing.expect(original.writtenParameterSource(.at(9), .at(6)) == null);
+        }
+    };
+    var measured = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try Probe.run(measured.allocator(), &saved);
+    const positions = measured.allocations;
+    try std.testing.expect(positions != 0);
+    try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+    var recovered: usize = 0;
+    for (0..positions + 1) |position| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = position, .resize_fail_index = 0 });
+        if (Probe.run(failing.allocator(), &saved)) |_| {
+            if (position < positions) recovered += 1;
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory);
+            try std.testing.expect(position < positions);
+        }
+        try std.testing.expectEqual(position < positions, failing.has_induced_failure);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expectEqualDeep(expected, saved.kept_body_contract.?);
+        try std.testing.expectEqual(@as(usize, 2), saved.written_parameter_sources.count());
+    }
+    std.debug.print("kept body attach arena failures: positions={d}, recovered={d}; role/query allocate nothing\n", .{ positions, recovered });
 }

@@ -34,18 +34,16 @@ current in bodies {
     if ($0 ~ /^[ \t]*scf[.]for /) loops[current]++
     if ($0 ~ /llvm[.]alloca .* x i8 /) arrays[current]++
     if ($0 ~ /"llvm[.]intr[.]memcpy"\(%sret,/) copies[current]++
-    if ($0 ~ /^[ \t]*llvm[.]store .*: vector</) {
+    if ($0 ~ /^[ \t]*llvm[.]store / && wf_depth>0) {
         stores[current]++
-        if ($0 ~ /: vector<1xf(32|64)>,/) tails[current]++
     }
     if ($0 ~ /arith[.]cmpf uno,/) nan[current]++
     if ($0 ~ /fastmath|llvm[.]intr[.]fma|vector[.]fma/) fail("relaxed float operation")
     if ($0 ~ /^[ \t]*%[^ ]+ = arith[.](mulf|addf) /) {
         if ($0 ~ /arith[.]mulf /) mul[current]++
         else add[current]++
-        if ((current ~ /chain_f32/ && $0 ~ /: vector<[14]xf32>( loc[(]|$)/) || (current ~ /chain_f64/ && $0 ~ /: vector<[12]xf64>( loc[(]|$)/)) vectors[current]++
-        else if ($0 ~ /: f(32|64)( loc[(]|$)/) scalars[current]++
-        else fail("unexpected arithmetic shape")
+        if ($0 !~ /: f(32|64)( loc[(]|$)/) fail("raw recipe authors a vector width")
+
     }
 }
 /^  }$/ { current = "" }
@@ -62,12 +60,13 @@ END {
         lanes = s
         sub(/^.*\[/, "", lanes)
         sub(/\]$/, "", lanes)
-        native = s ~ /^f32/ ? 4 : 2
-        packets = 4 + int((lanes % (4 * native)) / native) + 1
-        if (mul[requested] != packets || mul[requested] != add[requested] || vectors[requested] != 2 * packets || scalars[requested] != 0 || nan[requested] != vectors[requested]) fail("strict vector SSA chain missing: " s)
-        if (stores[requested] != packets || tails[requested] != 1) fail("exact vector output tail missing: " s)
+        element=s ~ /^f32/ ? "f32" : "f64"
+        wf_require(requested,"mulf",element,lanes,1);wf_require(requested,"addf",element,lanes,1)
+        if(wf_count(requested,"mulf",element,1)!=1 || wf_count(requested,"addf",element,1)!=1 || mul[requested]!=1 || add[requested]!=1 || nan[requested]!=2) fail("strict logical SSA chain missing: " s)
+        if(stores[requested]!=1) fail("exact logical output store missing: " s)
+
     }
     if (count != 8) fail("expected eight odd-width source call pairs, found " count)
     if (failed) exit 1
-    print "8 source float chains retain strict vector SSA, exact tails and final snapshots"
+    print "8 source float chains retain strict scalar SSA, logical extents and final snapshots"
 }

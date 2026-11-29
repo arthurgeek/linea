@@ -1,0 +1,2 @@
+trap
+linea: precondition failed at tests/preconditions/imported_false/requirements/requirements.lin:3:20

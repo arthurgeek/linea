@@ -265,6 +265,9 @@ pub const Code = enum {
     t_reflection,
     t_divide_by_zero,
     t_condition,
+    /// A declaration precondition is outside its admitted scalar domain,
+    /// incompatible with its signature, or false at a known constant call.
+    t_precondition,
     /// A `for` walks a value that implements no `Sequence`, or one whose
     /// iterator implements no `Iterator`. Both are bounds the construct
     /// demands; that the iterator can be abandoned is a question about its
@@ -527,6 +530,7 @@ pub const Code = enum {
             .t_poly_rec => "T-PolyRec",
             .t_divide_by_zero => "T-DivideByZero",
             .t_condition => "T-Condition",
+            .t_precondition => "T-Precondition",
             .t_for => "T-For",
             .t_lend => "T-Lend",
             .t_borrow_contract => "T-BorrowContract",

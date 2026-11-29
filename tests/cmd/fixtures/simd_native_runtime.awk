@@ -5,6 +5,12 @@ function fail(message) { print "SIMD native source: " message > "/dev/stderr"; f
 function quoted(line) { sub(/^[^"]*"/, "", line); sub(/".*$/, "", line); return line }
 function family(name) { return name == "lin.array_kernel;step" || name ~ /^lin[.]array_kernel;step[$]21simd\[[01]+\]$/ }
 function barrier(name) { return name == "lin.std.bench;black_box[[Float32;4]]" || name == "lin.std.bench;black_box[[Float32;4]]$21simd[1]" }
+function vector_lanes(line) {
+    if (!match(line, /<[0-9]+ x float>/)) return 0
+    line = substr(line, RSTART + 1, RLENGTH - 2)
+    sub(/ x float$/, "", line)
+    return line + 0
+}
 function pointer_argument(line, ordinal, text, args) {
     text = line
     sub(/^.*@"[^"]+"[(]/, "", text)
@@ -39,7 +45,16 @@ mode == "llvm" && current == "lin.;main" && /call .*@"lin[.]std[.]bench;black_bo
 mode == "llvm" && family(current) && /^[ \t]*%[^ ]+ = (fmul|fadd) / {
     if (/fmul /) mul[current]++
     else add[current]++
-    if (/<4 x float>/) vector[current]++
+    lanes = vector_lanes($0)
+    if (lanes) {
+        # Arithmetic SSA may be wider than the exact memory object. Raw loop
+        # extents and protected execution prove access; this proves packing.
+        if (lanes < 2) fail("operation is not packed")
+        vector[current]++
+        widths[current SUBSEP lanes] = 1
+        if (/fmul /) vector_mul[current SUBSEP lanes]++
+        else vector_add[current SUBSEP lanes]++
+    }
     else if (/ (fmul|fadd) float /) scalar[current]++
     else fail("unexpected LLVM floating-point shape")
     if (/ = (fmul|fadd) (fast|contract|reassoc|afn|nsz|nnan|ninf|arcp) /) fail("relaxed floating-point arithmetic")
@@ -60,8 +75,8 @@ mode == "native" {
     }
     if (active) {
         if (target ~ /^(arm64|aarch64)/) {
-            if (/^[ \t]*fmul([.]4s[ \t]|[ \t]+v[0-9]+[.]4s[, \t])/) packed_mul++
-            if (/^[ \t]*fadd([.]4s[ \t]|[ \t]+v[0-9]+[.]4s[, \t])/) packed_add++
+            if (/^[ \t]*fmul([.][24]s[ \t]|[ \t]+v[0-9]+[.][24]s[, \t])/) packed_mul++
+            if (/^[ \t]*fadd([.][24]s[ \t]|[ \t]+v[0-9]+[.][24]s[, \t])/) packed_add++
             if (/^[ \t]*f(mla|mls|madd|msub)([. \t])/) fail("native fused float operation")
         } else if (target ~ /^x86_64/) {
             if (/^[ \t]*v?mulps[ \t]/) packed_mul++
@@ -77,7 +92,13 @@ END {
         for (name in used_barriers) if (clobbers[name] != 1) fail("typed result barrier lacks a memory observation")
         if (calls != 2 || plain == requested || plain != "lin.array_kernel;step" || requested !~ /[$]21simd\[10\]$/) fail("plain and requested calls do not select distinct source bodies")
         if (bodies[plain] != 1 || scalar[plain] < 2 || vector[plain] != 0) fail("ordinary O0 callee must retain scalar multiply/add")
-        if (bodies[requested] != 1 || mul[requested] != 1 || add[requested] != 1 || vector[requested] != 2 || scalar[requested] != 0) fail("requested O0 callee lacks vector<4xf32> multiply/add")
+        if (bodies[requested] != 1 || mul[requested] < 1 || add[requested] < 1 || vector[requested] < 2) fail("requested O0 callee lacks packed Float32 multiply/add")
+        packed_mul_count = 0; packed_add_count = 0
+        for (shape in widths) {
+            split(shape, components, SUBSEP)
+            if (components[1] == requested) { packed_mul_count += vector_mul[shape]; packed_add_count += vector_add[shape] }
+        }
+        if (packed_mul_count < 1 || packed_add_count < 1) fail("requested callee lacks packed multiply/add")
         if (failed) exit 1
         print requested
     } else if (mode == "native") {

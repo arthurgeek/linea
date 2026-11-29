@@ -1,0 +1,13 @@
+fn bounded(active: Bool) -> Bool where requires(active) {
+    active
+}
+
+fn invoke(action: fn(active: Bool) -> Bool, active: Bool) -> Bool {
+    action(active)
+}
+
+fn main() -> UInt8 {
+    let callback = bounded
+    let _answer = invoke(callback, false)
+    0
+}
