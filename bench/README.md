@@ -63,7 +63,7 @@ base; retain modified and untracked inputs or a complete source manifest for a
 dirty build. The executable and compiler hashes identify the measured artifacts.
 Keep the machine/OS description and timing conditions with the raw output.
 
-For a new run, `python3 bench/capture.py` records this provenance automatically
+For a new run, `bench/capture.zig` records this provenance automatically
 from an explicit JSON build manifest. It runs the existing executable with the
 arguments after `--`, without a shell or any workload changes. All paths in the
 manifest are relative to that manifest's directory. For example, place
@@ -100,9 +100,14 @@ description. Complete source/dependency enumeration is the build author's
 responsibility.
 
 ```sh
-python3 bench/capture.py --manifest cpu-build.json --output .scratch/matrix-benchmark/cpu-run-17 -- 17
-python3 bench/capture_test.py
+zig build-exe bench/capture.zig -femit-bin=.scratch/matrix-benchmark/capture
+.scratch/matrix-benchmark/capture --manifest cpu-build.json --output .scratch/matrix-benchmark/cpu-run-17 -- 17
+zig test bench/capture.zig
 ```
+
+Build the capture executable before starting a quiet measurement window.
+The helper also hashes its own executable; it streams the measured output directly
+to files rather than retaining it in memory.
 
 The output directory must be new. It holds byte-exact `stdout` and `stderr`,
 the original manifest, and an atomically replaced `provenance.json` (version 1).
