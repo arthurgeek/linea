@@ -31,6 +31,7 @@ const BlockId = mir_mod.BlockId;
 const LocalId = mir_mod.LocalId;
 const FunctionId = mir_mod.FunctionId;
 const verify_mod = @import("verify.zig");
+const ControlFlow = @import("control_flow.zig");
 const Address = verify_mod.Address;
 const Step = verify_mod.Step;
 
@@ -795,15 +796,8 @@ pub const Phase = struct {
     /// each use once.
     refused_at: []bool,
 
-    // Control flow, over reachable blocks only.
-    order: []BlockId = &.{},
-    rpo_index: []u32,
-    idom: []u32,
-    child_first: []u32,
-    child_next: []u32,
-    pred_first: []u32,
-    pred_next: []u32,
-    pred_block: []u32,
+    // Shared immutable CFG facts; storage-specific joins remain below.
+    control: ?ControlFlow.Facts = null,
     segment: []Segment,
     segment_valid: []bool,
     /// Per block, how many edges from it enter the block being joined, and
@@ -814,9 +808,6 @@ pub const Phase = struct {
     /// How many edges into the block being joined leave each block's
     /// subtree, counted over the blocks on a chain; zero outside a join.
     chain_preds: []u32,
-    /// Each block's entry and exit number in one walk of the dominator tree.
-    tree_enter: []u32,
-    tree_exit: []u32,
     /// The join a block applied when it was last entered, for deciding whether
     /// a loop header's join grew.
     applied: []std.ArrayList(Applied),
@@ -824,8 +815,6 @@ pub const Phase = struct {
     /// The state at each block's entry as the trail walk saw it, compared
     /// against the dense fixpoint afterwards.
     dual_entry: ?[]Values = null,
-    /// Whether an edge enters a loop other than at a block dominating it.
-    irreducible: bool = false,
 
     const Applied = struct { entity: Entity, values: Values };
     const none: u32 = std.math.maxInt(u32);
@@ -888,21 +877,6 @@ pub const Phase = struct {
         errdefer gpa.free(refused_at);
         @memset(refused_at, false);
 
-        const rpo_index = try gpa.alloc(u32, block_count);
-        errdefer gpa.free(rpo_index);
-        @memset(rpo_index, none);
-        const idom = try gpa.alloc(u32, block_count);
-        errdefer gpa.free(idom);
-        @memset(idom, none);
-        const child_first = try gpa.alloc(u32, block_count);
-        errdefer gpa.free(child_first);
-        @memset(child_first, none);
-        const child_next = try gpa.alloc(u32, block_count);
-        errdefer gpa.free(child_next);
-        @memset(child_next, none);
-        const pred_first = try gpa.alloc(u32, block_count);
-        errdefer gpa.free(pred_first);
-        @memset(pred_first, none);
         const segment = try gpa.alloc(Segment, block_count);
         errdefer gpa.free(segment);
         const segment_valid = try gpa.alloc(bool, block_count);
@@ -917,12 +891,6 @@ pub const Phase = struct {
         const chain_preds = try gpa.alloc(u32, block_count);
         errdefer gpa.free(chain_preds);
         @memset(chain_preds, 0);
-        const tree_enter = try gpa.alloc(u32, block_count);
-        errdefer gpa.free(tree_enter);
-        @memset(tree_enter, 0);
-        const tree_exit = try gpa.alloc(u32, block_count);
-        errdefer gpa.free(tree_exit);
-        @memset(tree_exit, 0);
         const applied = try gpa.alloc(std.ArrayList(Applied), block_count);
         errdefer gpa.free(applied);
         @memset(applied, .empty);
@@ -953,20 +921,11 @@ pub const Phase = struct {
             .carrier_entry_first = carrier_entry_first,
             .live_entries = live_entries,
             .refused_at = refused_at,
-            .rpo_index = rpo_index,
-            .idom = idom,
-            .child_first = child_first,
-            .child_next = child_next,
-            .pred_first = pred_first,
-            .pred_next = &.{},
-            .pred_block = &.{},
             .segment = segment,
             .segment_valid = segment_valid,
             .pred_times = pred_times,
             .on_chain = on_chain,
             .chain_preds = chain_preds,
-            .tree_enter = tree_enter,
-            .tree_exit = tree_exit,
             .applied = applied,
             .exit_mark = exit_mark,
         };
@@ -994,6 +953,7 @@ pub const Phase = struct {
 
     fn deinit(self: *Phase) void {
         if (self.initialization) |*initialization| initialization.deinit();
+        if (self.control) |*control| control.deinit(self.gpa);
         const gpa = self.gpa;
         gpa.free(self.root_kind);
         gpa.free(self.root_extent);
@@ -1011,21 +971,11 @@ pub const Phase = struct {
         gpa.free(self.carrier_entry_first);
         gpa.free(self.live_entries);
         gpa.free(self.refused_at);
-        gpa.free(self.order);
-        gpa.free(self.rpo_index);
-        gpa.free(self.idom);
-        gpa.free(self.child_first);
-        gpa.free(self.child_next);
-        gpa.free(self.pred_first);
-        gpa.free(self.pred_next);
-        gpa.free(self.pred_block);
         gpa.free(self.segment);
         gpa.free(self.segment_valid);
         gpa.free(self.pred_times);
         gpa.free(self.on_chain);
         gpa.free(self.chain_preds);
-        gpa.free(self.tree_enter);
-        gpa.free(self.tree_exit);
         for (self.applied) |*a| a.deinit(gpa);
         gpa.free(self.applied);
         gpa.free(self.exit_mark);
@@ -2599,238 +2549,13 @@ pub const Phase = struct {
         return true;
     }
 
-    // -- Control flow: reachable blocks, reverse postorder, dominators. --
-
     fn controlFlow(self: *Phase) !void {
-        const mir = self.mir;
-        const gpa = self.gpa;
-        const count = mir.blocks.len;
-
-        // Postorder over reachable blocks, iteratively.
-        var post: std.ArrayList(BlockId) = .empty;
-        defer post.deinit(gpa);
-        const seen = try gpa.alloc(bool, count);
-        defer gpa.free(seen);
-        @memset(seen, false);
-        const Frame = struct { block: BlockId, next: u8 };
-        var stack: std.ArrayList(Frame) = .empty;
-        defer stack.deinit(gpa);
-        seen[mir.entry.index()] = true;
-        try stack.append(gpa, .{ .block = mir.entry, .next = 0 });
-        while (stack.items.len > 0) {
-            const top = &stack.items[stack.items.len - 1];
-            const successors = mir.successorsOf(mir.terminatorOf(top.block));
-            if (top.next < 2) {
-                const which = top.next;
-                top.next += 1;
-                if (successors[which]) |s| {
-                    if (!seen[s.index()]) {
-                        seen[s.index()] = true;
-                        try stack.append(gpa, .{ .block = s, .next = 0 });
-                    }
-                }
-                continue;
-            }
-            try post.append(gpa, top.block);
-            _ = stack.pop();
-        }
-
-        const order = try gpa.alloc(BlockId, post.items.len);
-        for (order, 0..) |*o, i| o.* = post.items[post.items.len - 1 - i];
-        self.order = order;
-        for (order, 0..) |b, i| self.rpo_index[b.index()] = @intCast(i);
-
-        // Predecessors of reachable blocks, as intrusive lists.
-        var edges: u32 = 0;
-        for (order) |b| for (mir.successorsOf(mir.terminatorOf(b))) |s| {
-            if (s != null) edges += 1;
-        };
-        // Each table belongs to the phase as soon as it exists, so `deinit`
-        // frees the first when allocating the second fails.
-        const pred_next = try gpa.alloc(u32, edges);
-        self.pred_next = pred_next;
-        const pred_block = try gpa.alloc(u32, edges);
-        self.pred_block = pred_block;
-        var at: u32 = 0;
-        for (order) |b| for (mir.successorsOf(mir.terminatorOf(b))) |successor| {
-            const s = successor orelse continue;
-            pred_block[at] = b.index();
-            pred_next[at] = self.pred_first[s.index()];
-            self.pred_first[s.index()] = at;
-            at += 1;
-        };
-
-        // Immediate dominators by semidominators: a depth-first numbering,
-        // each vertex's semidominator from its predecessors -- an earlier
-        // vertex directly, a later one through the least semidominator on
-        // the path down to it, found with path compression -- and then one
-        // walk up the tree per vertex to where the semidominator is reached.
-        // A block entered from many deeper blocks, which a loop of many
-        // conditional exits has, costs that block one walk and not one per
-        // predecessor.
-        try self.dominators();
-
-        // An edge back to a block that does not dominate its source is a
-        // loop no walk of the dominator tree joins at a header, which
-        // structured lowering never emits; it is reported, not analysed.
-        for (order) |b| {
-            var p = self.pred_first[b.index()];
-            while (p != none) : (p = pred_next[p]) {
-                const pb = pred_block[p];
-                if (self.rpo_index[pb] >= self.rpo_index[b.index()] and !self.dominatesByChain(b.index(), pb)) self.irreducible = true;
-            }
-        }
-
-        // Children in reverse postorder, so a forward predecessor's subtree
-        // is walked before the block it reaches.
-        var i = order.len;
-        while (i > 1) {
-            i -= 1;
-            const b = order[i].index();
-            const d = self.idom[b];
-            self.child_next[b] = self.child_first[d];
-            self.child_first[d] = b;
-        }
-
-        // Entry and exit numbers of one walk of the dominator tree, so that
-        // one block dominating another is a comparison of intervals.
-        var visit: std.ArrayList(u32) = .empty;
-        defer visit.deinit(gpa);
-        var cursor: std.ArrayList(u32) = .empty;
-        defer cursor.deinit(gpa);
-        var clock: u32 = 0;
-        try visit.append(gpa, mir.entry.index());
-        try cursor.append(gpa, self.child_first[mir.entry.index()]);
-        self.tree_enter[mir.entry.index()] = clock;
-        clock += 1;
-        while (visit.items.len > 0) {
-            const top = visit.items[visit.items.len - 1];
-            const next = cursor.items[cursor.items.len - 1];
-            if (next != none) {
-                cursor.items[cursor.items.len - 1] = self.child_next[next];
-                self.tree_enter[next] = clock;
-                clock += 1;
-                try visit.append(gpa, next);
-                try cursor.append(gpa, self.child_first[next]);
-                continue;
-            }
-            self.tree_exit[top] = clock;
-            clock += 1;
-            _ = visit.pop();
-            _ = cursor.pop();
-        }
-    }
-
-    fn dominators(self: *Phase) !void {
-        const mir = self.mir;
-        const gpa = self.gpa;
-        const count = mir.blocks.len;
-        const entry = mir.entry.index();
-        const pre = try gpa.alloc(u32, count);
-        defer gpa.free(pre);
-        @memset(pre, none);
-        const parent = try gpa.alloc(u32, count);
-        defer gpa.free(parent);
-        const vertex = try gpa.alloc(u32, self.order.len);
-        defer gpa.free(vertex);
-        const sdom = try gpa.alloc(u32, count);
-        defer gpa.free(sdom);
-        const label = try gpa.alloc(u32, count);
-        defer gpa.free(label);
-        const ancestor = try gpa.alloc(u32, count);
-        defer gpa.free(ancestor);
-        @memset(ancestor, none);
-
-        // Preorder of the depth-first tree over successors, iteratively.
-        var numbered: u32 = 0;
-        const Frame = struct { block: u32, next: u8 };
-        var stack: std.ArrayList(Frame) = .empty;
-        defer stack.deinit(gpa);
-        pre[entry] = 0;
-        vertex[0] = entry;
-        parent[entry] = none;
-        numbered = 1;
-        try stack.append(gpa, .{ .block = entry, .next = 0 });
-        while (stack.items.len > 0) {
-            const top = &stack.items[stack.items.len - 1];
-            if (top.next >= 2) {
-                _ = stack.pop();
-                continue;
-            }
-            const successors = mir.successorsOf(mir.terminatorOf(BlockId.at(top.block)));
-            const which = top.next;
-            top.next += 1;
-            const s = (successors[which] orelse continue).index();
-            if (pre[s] != none) continue;
-            pre[s] = numbered;
-            vertex[numbered] = s;
-            parent[s] = top.block;
-            numbered += 1;
-            try stack.append(gpa, .{ .block = s, .next = 0 });
-        }
-        std.debug.assert(numbered == self.order.len);
-        for (0..count) |b| {
-            sdom[b] = pre[b];
-            label[b] = @intCast(b);
-        }
-
-        var path: std.ArrayList(u32) = .empty;
-        defer path.deinit(gpa);
-        var i = numbered;
-        while (i > 1) {
-            i -= 1;
-            const v = vertex[i];
-            var p = self.pred_first[v];
-            while (p != none) : (p = self.pred_next[p]) {
-                const u = self.pred_block[p];
-                const candidate = if (pre[u] < pre[v]) pre[u] else sdom[try evalCompressed(u, ancestor, label, sdom, &path, gpa)];
-                if (candidate < sdom[v]) sdom[v] = candidate;
-            }
-            ancestor[v] = parent[v];
-        }
-
-        self.idom[entry] = entry;
-        for (vertex[1..]) |v| {
-            var d = parent[v];
-            while (pre[d] > sdom[v]) d = self.idom[d];
-            self.idom[v] = d;
-        }
-    }
-
-    /// The vertex with the least semidominator on the path from `v` up to
-    /// the root of its tree in the forest, compressing the path so that the
-    /// next question about any vertex on it is one step.
-    fn evalCompressed(v: u32, ancestor: []u32, label: []u32, sdom: []const u32, path: *std.ArrayList(u32), gpa: std.mem.Allocator) !u32 {
-        if (ancestor[v] == none) return v;
-        path.clearRetainingCapacity();
-        var at = v;
-        while (ancestor[ancestor[at]] != none) : (at = ancestor[at]) try path.append(gpa, at);
-        // `at` hangs directly off the root; everything on the path is
-        // relinked to the root with the least label found above it.
-        var j = path.items.len;
-        while (j > 0) {
-            j -= 1;
-            const x = path.items[j];
-            const above = ancestor[x];
-            if (sdom[label[above]] < sdom[label[x]]) label[x] = label[above];
-            ancestor[x] = ancestor[above];
-        }
-        return label[v];
+        std.debug.assert(self.control == null);
+        self.control = try ControlFlow.analyze(self.gpa, self.mir);
     }
 
     fn dominates(self: *const Phase, a: u32, b: u32) bool {
-        return self.tree_enter[a] <= self.tree_enter[b] and self.tree_exit[b] <= self.tree_exit[a];
-    }
-
-    /// Dominance up the immediate-dominator chain, for before the tree is
-    /// numbered.
-    fn dominatesByChain(self: *const Phase, a: u32, b: u32) bool {
-        var at = b;
-        while (true) {
-            if (at == a) return true;
-            if (at == self.mir.entry.index()) return false;
-            at = self.idom[at];
-        }
+        return self.control.?.dominates(BlockId.at(a), BlockId.at(b));
     }
 
     // -- The walk. --
@@ -2848,7 +2573,7 @@ pub const Phase = struct {
         // a backedge, not an entry edge to a loop. Dead code carries no
         // execution claim and needs only the structural check above.
         for (mir.loop_requests) |request| {
-            if (self.rpo_index[request.latch.index()] == none) continue;
+            if (self.control.?.rpo_index[request.latch.index()] == none) continue;
             if (!self.dominates(request.header.index(), request.latch.index())) {
                 self.ok = false;
                 try self.sink.add(.{
@@ -2867,7 +2592,7 @@ pub const Phase = struct {
             var members: std.AutoHashMapUnmanaged(InstId, BlockId) = .empty;
             defer members.deinit(self.gpa);
             for (mir.loop_calls) |member| {
-                if (self.rpo_index[member.latch.index()] != none and !self.dominates(member.header.index(), member.latch.index())) {
+                if (self.control.?.rpo_index[member.latch.index()] != none and !self.dominates(member.header.index(), member.latch.index())) {
                     self.ok = false;
                     try self.sink.add(.{
                         .severity = .err,
@@ -2879,7 +2604,7 @@ pub const Phase = struct {
                 }
                 try members.put(self.gpa, member.call, member.header);
             }
-            for (self.order) |block| for (mir.instsOf(block)) |inst| {
+            for (self.control.?.order) |block| for (mir.instsOf(block)) |inst| {
                 const header = members.get(inst) orelse continue;
                 if (!self.dominates(header.index(), block.index())) {
                     self.ok = false;
@@ -2894,7 +2619,7 @@ pub const Phase = struct {
             };
         }
 
-        const cells = @as(usize, self.order.len) * self.entity_count;
+        const cells = @as(usize, self.control.?.order.len) * self.entity_count;
         const work = @as(usize, mir.insts.len) * self.entity_count;
         if (std.debug.runtime_safety and cells <= dual_cells_max and work <= dual_work_max and cells > 0) {
             const dual = try self.gpa.alloc(Values, cells);
@@ -2902,7 +2627,7 @@ pub const Phase = struct {
             self.dual_entry = dual;
         }
 
-        if (self.irreducible) {
+        if (self.control.?.irreducible) {
             self.ok = false;
             try self.sink.add(.{
                 .severity = .err,
@@ -2940,14 +2665,14 @@ pub const Phase = struct {
             const top = &pending.items[pending.items.len - 1];
             const b = top.block;
             if (!top.entered) {
-                const d = self.idom[b];
+                const d = self.control.?.idom[b];
                 self.rollback(if (b == entry) 0 else self.exit_mark[d]);
                 const start: u32 = @intCast(self.trail.items.len);
                 self.block_start = start;
                 // The entry block joins too where a back edge reaches it.
-                if (b != entry or self.pred_first[b] != none) try self.join(b);
+                if (b != entry or self.control.?.pred_first[b] != none) try self.join(b);
                 if (self.dual_entry) |dual| {
-                    const row = dual[@as(usize, self.rpo_index[b]) * self.entity_count ..][0..self.entity_count];
+                    const row = dual[@as(usize, self.control.?.rpo_index[b]) * self.entity_count ..][0..self.entity_count];
                     for (row, 0..) |*v, e| v.* = self.valuesOf(@intCast(e));
                 }
                 const block = BlockId.at(b);
@@ -2956,12 +2681,12 @@ pub const Phase = struct {
                 self.exit_mark[b] = @intCast(self.trail.items.len);
                 try self.saveSegment(b, start);
                 top.entered = true;
-                top.child = self.child_first[b];
+                top.child = self.control.?.child_first[b];
                 continue;
             }
             if (top.child != none) {
                 const c = top.child;
-                top.child = self.child_next[c];
+                top.child = self.control.?.child_next[c];
                 try pending.append(self.gpa, .{ .block = c, .child = none, .entered = false });
                 continue;
             }
@@ -2975,9 +2700,9 @@ pub const Phase = struct {
     }
 
     fn hasBackEdge(self: *const Phase, b: u32) bool {
-        var p = self.pred_first[b];
-        while (p != none) : (p = self.pred_next[p]) {
-            if (self.dominates(b, self.pred_block[p])) return true;
+        var p = self.control.?.pred_first[b];
+        while (p != none) : (p = self.control.?.pred_next[p]) {
+            if (self.dominates(b, self.control.?.pred_block[p])) return true;
         }
         return false;
     }
@@ -3022,7 +2747,7 @@ pub const Phase = struct {
     /// cost is the segments on the chains, not the chains times their
     /// length.
     fn joined(self: *Phase, b: u32, out: *std.AutoArrayHashMapUnmanaged(Entity, Values)) !void {
-        const d = self.idom[b];
+        const d = self.control.?.idom[b];
         var partial: std.AutoArrayHashMapUnmanaged(Entity, Joined) = .empty;
         defer partial.deinit(self.gpa);
         var given: std.ArrayList(Given) = .empty;
@@ -3037,22 +2762,22 @@ pub const Phase = struct {
         // How many times each block enters `b`, and which blocks lie on a
         // chain; all cleared again before returning.
         var preds: u32 = 0;
-        var p = self.pred_first[b];
-        while (p != none) : (p = self.pred_next[p]) {
-            const pb = self.pred_block[p];
+        var p = self.control.?.pred_first[b];
+        while (p != none) : (p = self.control.?.pred_next[p]) {
+            const pb = self.control.?.pred_block[p];
             if (!self.segment_valid[pb]) continue;
             preds += 1;
             self.pred_times[pb] += 1;
             var at = pb;
-            while (at != d and !self.on_chain[at]) : (at = self.idom[at]) self.on_chain[at] = true;
+            while (at != d and !self.on_chain[at]) : (at = self.control.?.idom[at]) self.on_chain[at] = true;
         }
         defer {
-            var q = self.pred_first[b];
-            while (q != none) : (q = self.pred_next[q]) {
-                const pb = self.pred_block[q];
+            var q = self.control.?.pred_first[b];
+            while (q != none) : (q = self.control.?.pred_next[q]) {
+                const pb = self.control.?.pred_block[q];
                 self.pred_times[pb] = 0;
                 var at = pb;
-                while (at != d and self.on_chain[at]) : (at = self.idom[at]) {
+                while (at != d and self.on_chain[at]) : (at = self.control.?.idom[at]) {
                     self.on_chain[at] = false;
                     self.chain_preds[at] = 0;
                 }
@@ -3061,15 +2786,15 @@ pub const Phase = struct {
 
         // The predecessors below each block on a chain, summed on the way
         // out of the first walk.
-        try descent.append(self.gpa, .{ .block = d, .child = self.child_first[d], .undo_mark = 0 });
+        try descent.append(self.gpa, .{ .block = d, .child = self.control.?.child_first[d], .undo_mark = 0 });
         while (descent.items.len > 0) {
             const top = &descent.items[descent.items.len - 1];
             const child = top.child;
             if (child != none) {
-                top.child = self.child_next[child];
+                top.child = self.control.?.child_next[child];
                 if (!self.on_chain[child]) continue;
                 self.chain_preds[child] = self.pred_times[child];
-                try descent.append(self.gpa, .{ .block = child, .child = self.child_first[child], .undo_mark = 0 });
+                try descent.append(self.gpa, .{ .block = child, .child = self.control.?.child_first[child], .undo_mark = 0 });
                 continue;
             }
             const done = descent.pop().?;
@@ -3079,12 +2804,12 @@ pub const Phase = struct {
             }
         }
 
-        try descent.append(self.gpa, .{ .block = d, .child = self.child_first[d], .undo_mark = 0 });
+        try descent.append(self.gpa, .{ .block = d, .child = self.control.?.child_first[d], .undo_mark = 0 });
         while (descent.items.len > 0) {
             const top = &descent.items[descent.items.len - 1];
             const child = top.child;
             if (child != none) {
-                top.child = self.child_next[child];
+                top.child = self.control.?.child_next[child];
                 if (!self.on_chain[child]) continue;
                 const mark: u32 = @intCast(undo.items.len);
                 const below = self.chain_preds[child];
@@ -3097,7 +2822,7 @@ pub const Phase = struct {
                     got.value_ptr.* = @intCast(given.items.len);
                     try given.append(self.gpa, .{ .entity = e, .values = c.state.new, .seen_by = below });
                 }
-                try descent.append(self.gpa, .{ .block = child, .child = self.child_first[child], .undo_mark = mark });
+                try descent.append(self.gpa, .{ .block = child, .child = self.control.?.child_first[child], .undo_mark = mark });
                 continue;
             }
             const done = descent.pop().?;
@@ -3154,7 +2879,7 @@ pub const Phase = struct {
         var out: std.AutoArrayHashMapUnmanaged(Entity, Values) = .empty;
         defer out.deinit(self.gpa);
         // From the dominator's exit state, as `join` sees it.
-        self.rollback(if (b == self.mir.entry.index()) 0 else self.exit_mark[self.idom[b]]);
+        self.rollback(if (b == self.mir.entry.index()) 0 else self.exit_mark[self.control.?.idom[b]]);
         try self.joined(b, &out);
         if (out.count() != self.applied[b].items.len) return true;
         for (self.applied[b].items) |was| {
@@ -3170,7 +2895,7 @@ pub const Phase = struct {
     /// trail walk saw at each block's entry.
     fn dense(self: *Phase) !void {
         const dual = self.dual_entry.?;
-        const n = self.order.len;
+        const n = self.control.?.order.len;
         const width = self.entity_count;
         const in = try self.gpa.alloc(Values, n * width);
         defer self.gpa.free(in);
@@ -3191,7 +2916,7 @@ pub const Phase = struct {
         var changed = true;
         while (changed) {
             changed = false;
-            for (self.order, 0..) |b, i| {
+            for (self.control.?.order, 0..) |b, i| {
                 if (!computed[i]) continue;
                 const row = in[i * width ..][0..width];
                 for (row, 0..) |v, e| self.store(@intCast(e), v);
@@ -3200,7 +2925,7 @@ pub const Phase = struct {
                 try self.step(self.mir.terminatorOf(block));
                 for (self.mir.successorsOf(self.mir.terminatorOf(block))) |successor| {
                     const s = successor orelse continue;
-                    const si = self.rpo_index[s.index()];
+                    const si = self.control.?.rpo_index[s.index()];
                     const target = in[si * width ..][0..width];
                     if (!computed[si]) {
                         for (target, 0..) |*t, e| t.* = self.valuesOf(@intCast(e));
@@ -3226,7 +2951,7 @@ pub const Phase = struct {
             for (trail_row, dense_row, 0..) |t, d, e| {
                 if (!std.meta.eql(t, d)) {
                     std.debug.print("DUAL MISMATCH in `{s}` block @{d} (rpo {d}) entity {d} (slots {d}): trail moved={} deps={d} stale={d} events={d}; dense moved={} deps={d} stale={d} events={d}\n", .{
-                        self.module.nameOf(self.id), self.order[i].index(), i, e, self.slot_count, t.moved, t.deps, t.stale, t.events, d.moved, d.deps, d.stale, d.events,
+                        self.module.nameOf(self.id), self.control.?.order[i].index(), i, e, self.slot_count, t.moved, t.deps, t.stale, t.events, d.moved, d.deps, d.stale, d.events,
                     });
                 }
                 std.debug.assert(std.meta.eql(t, d));

@@ -2269,6 +2269,15 @@ compiler produced invalid MIR for accepted source, so it returns exit 70.
 Source diagnostics use a different status to let callers distinguish invalid
 programs from compiler defects.
 
+`mir/control_flow.zig` owns reachable reverse postorder, predecessor edge
+multiplicity, immediate dominators and dominator-tree intervals for one checked
+MIR function. Storage verification consumes those facts while keeping its entity
+state and join trails local; lane and region consumers use the same producer.
+Public queries use `BlockId`, report a located cycle edge, and define dominance
+only for reachable blocks. An acyclic reachable reverse postorder is a topological
+order. The extraction preserves the existing semidominator algorithm and ordering;
+its retained and construction storage is sized by the function's blocks and edges.
+
 Function-local verification uses one reusable scratch arena, reset after each
 function description and body. Its retained capacity follows the largest body
 checked, even when the caller supplies an arena. The shared enum-parts index

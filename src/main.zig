@@ -54,6 +54,7 @@ comptime {
     _ = @import("mir/dump.zig");
     _ = @import("mir/verify.zig");
     _ = @import("mir/index_loops.zig");
+    _ = @import("mir/control_flow.zig");
     _ = @import("mir/storage.zig");
     _ = @import("mir/notes.zig");
     _ = @import("backend/mlir.zig");
