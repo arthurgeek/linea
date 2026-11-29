@@ -77,15 +77,15 @@ module {
   ^b0:
     %v0 = llvm.load %s0 : !llvm.ptr -> f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
     %v1 = arith.constant 0x3F000000 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:12)
-    %nr2 = arith.mulf %v0, %v1 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
-    %nu2 = arith.cmpf uno, %nr2, %nr2 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
-    %nq2 = arith.constant 0x7FC00000 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
-    %v2 = arith.select %nu2, %nq2, %nr2 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
+    %nr2 = arith.mulf %v0, %v1 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:10)
+    %nu2 = arith.cmpf uno, %nr2, %nr2 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:10)
+    %nq2 = arith.constant 0x7FC00000 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:10)
+    %v2 = arith.select %nu2, %nq2, %nr2 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:10)
     %v3 = llvm.load %s1 : !llvm.ptr -> f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:18)
-    %nr4 = arith.addf %v2, %v3 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
-    %nu4 = arith.cmpf uno, %nr4, %nr4 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
-    %nq4 = arith.constant 0x7FC00000 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
-    %v4 = arith.select %nu4, %nq4, %nr4 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
+    %nr4 = arith.addf %v2, %v3 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:16)
+    %nu4 = arith.cmpf uno, %nr4, %nr4 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:16)
+    %nq4 = arith.constant 0x7FC00000 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:16)
+    %v4 = arith.select %nu4, %nq4, %nr4 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:16)
     func.return %v4 : f32 loc("tests/codegen/float32_lowers_to_f32.lin":2:5)
   }
   func.func private @"lin.;widen"(%a0: f32) -> f64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
