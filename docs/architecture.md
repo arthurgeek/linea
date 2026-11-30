@@ -2571,10 +2571,11 @@ exclusive upper bound. It proves the active and terminal transitions using
 the cursor's relation to that bound and checks the operations reached in
 both states. A dominating checked precondition or a control edge that every
 path to the loop must take can bound the same immutable incoming parameter.
-Region analysis uses that upper bound for array extent and dependence proofs.
-Emission computes full packets from the actual runtime count with 64-bit
-induction and resumes the verified scalar iterator at the first remaining
-element.
+Region analysis uses the upper bound for array extent and dependence proofs.
+For a nonzero start, the iterator proof also requires that the runtime end
+is at least the start, which rules out descending ranges. Emission computes
+full packets from the actual interval with 64-bit induction and resumes
+the verified scalar iterator at the first remaining element.
 
 A checked borrowed access pairs the address and length fields of an incoming
 descriptor with a zero-based contiguous access. The runtime guard checks that

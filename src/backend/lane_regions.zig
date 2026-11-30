@@ -494,69 +494,6 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
     };
 }
 
-fn comparisonUpperBound(f: *const mir.Mir, condition: mir.InstId, parameter: mir.LocalId, holds: bool) ?u64 {
-    const tag = f.tagOf(condition);
-    switch (tag) {
-        .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {},
-        else => return null,
-    }
-    const operands = f.binaryOf(condition);
-    if (f.typeOf(operands.lhs) != .u64 or f.typeOf(operands.rhs) != .u64) return null;
-    const reversed = f.tagOf(operands.lhs) == .constant;
-    const load = if (reversed) operands.rhs else operands.lhs;
-    const constant = if (reversed) operands.lhs else operands.rhs;
-    if (f.tagOf(load) != .load or f.localOf(load) != parameter or f.tagOf(constant) != .constant) return null;
-
-    // Swapping operands flips the comparison direction. Taking the false
-    // edge also changes whether equality is included.
-    const less = tag == .cmp_lt or tag == .cmp_le;
-    if ((less != reversed) != holds) return null;
-    const inclusive = (tag == .cmp_le or tag == .cmp_ge) == holds;
-    const bound = std.math.cast(u64, f.constantOf(constant)) orelse return null;
-    if (inclusive) return bound;
-    if (bound == 0) return null;
-    return bound - 1;
-}
-
-/// A dominating check or control edge bounds the input captured by the
-/// iterator. A mutable or exposed parameter slot cannot witness that bound.
-fn checkedRuntimeLimit(f: *const mir.Mir, cfg: *const flow.Facts, preheader: mir.BlockId, parameter: mir.LocalId) ?u64 {
-    if (parameter.index() >= f.param_count or f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value) return null;
-    for (f.insts.items(.tag), 0..) |tag, ordinal| {
-        const id: mir.InstId = .at(@intCast(ordinal));
-        if ((tag == .store and f.storeOf(id).local == parameter) or
-            (tag == .addr_of and f.localOf(id) == parameter)) return null;
-    }
-    var bound: ?u64 = null;
-    var current = preheader;
-    var child: ?mir.BlockId = null;
-    while (true) {
-        for (f.instsOf(current)) |id| {
-            if (f.tagOf(id) != .check) continue;
-            const check = f.checkOf(id);
-            if (check.kind != .precondition_failed) continue;
-            const maximum = comparisonUpperBound(f, check.value, parameter, true) orelse continue;
-            bound = @min(bound orelse maximum, maximum);
-        }
-        if (child) |successor| {
-            const terminator = f.terminatorOf(current);
-            if (f.tagOf(terminator) == .branch) {
-                const branch = f.branchOf(terminator);
-                var incoming = cfg.predecessors(successor);
-                // A dominating block alone does not prove which edge was taken.
-                if (incoming.next() == current and incoming.next() == null) {
-                    if (comparisonUpperBound(f, branch.cond, parameter, branch.then_block == successor)) |maximum|
-                        bound = @min(bound orelse maximum, maximum);
-                }
-            }
-        }
-        if (current == f.entry) break;
-        child = current;
-        current = cfg.immediateDominator(current).?;
-    }
-    return bound;
-}
-
 /// One query owns function-sized temporary indexes and region-sized retained
 /// output. Natural-loop predecessor closure is O(blocks+edges); instruction
 /// indexing/validation is O(instructions). Dependence checks are O(accesses²),
@@ -596,7 +533,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         limit = switch (proof.limit) {
             .known => |known_limit| known_limit,
             .parameter => |parameter| bounded: {
-                const upper = checkedRuntimeLimit(f, cfg, proof.preheader, parameter) orelse
+                const upper = proof.runtime_max orelse
                     return refused(&report, .unsupported_induction, branch.cond);
                 runtime_bound = parameter;
                 break :bounded upper;

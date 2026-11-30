@@ -156,8 +156,12 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             const proof = selection.report.induction orelse return .{ .row = row, .reason = .entry };
             if (proof.outcome != .accepted or proof.outcome.accepted.limit != .parameter or
                 proof.outcome.accepted.limit.parameter != parameter or parameter.index() >= f.param_count or
-                f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value or region.first != 0 or
+                f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value or
                 selection.stages != null) return .{ .row = row, .reason = .shape };
+            const certified = proof.outcome.accepted;
+            const maximum = certified.runtime_max orelse return .{ .row = row, .reason = .shape };
+            if (certified.first != region.first or maximum < region.first or maximum - region.first != region.count)
+                return .{ .row = row, .reason = .shape };
         }
         // A target plan cannot replace nontrivial explicit SIMD with an
         // all-scalar cleanup merely because it chose an over-wide shape.
@@ -474,7 +478,13 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     if (borrowed_count) |count| {
         try writer.print("    %l{d}_packets = arith.divui {s}, %l{d}_width : i64\n", .{ n, count.text(), n });
     } else if (region.runtime_bound) |parameter| {
-        try writer.print("    %l{d}_packets = arith.divui %a{d}, %l{d}_width : i64\n", .{ n, parameter.index(), n });
+        const end = Value.named("%a{d}", .{parameter.index()}, .u64, .uniform);
+        const count = if (region.first == 0) end else count: {
+            const size = operations.fresh(.u64, .uniform);
+            try writer.print("    {s} = arith.subi {s}, %l{d}_first : i64\n", .{ size.text(), end.text(), n });
+            break :count size;
+        };
+        try writer.print("    %l{d}_packets = arith.divui {s}, %l{d}_width : i64\n", .{ n, count.text(), n });
     } else {
         try writer.print("    %l{d}_packets = arith.constant {d} : i64\n", .{ n, packets });
     }
@@ -713,7 +723,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.writeAll("      scf.yield\n    }\n");
         if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
         if (region.runtime_bound != null or borrowed_count != null) {
-            try writer.print("    %l{0d}_cleanup = arith.muli %l{0d}_packets, %l{0d}_width : i64\n", .{n});
+            try writer.print("    %l{0d}_processed = arith.muli %l{0d}_packets, %l{0d}_width : i64\n", .{n});
+            try writer.print("    %l{0d}_cleanup = arith.addi %l{0d}_processed, %l{0d}_first : i64\n", .{n});
         } else {
             const cleanup = region.first + packets * width;
             try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });

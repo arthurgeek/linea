@@ -21,6 +21,7 @@ pub const Certificate = struct {
     exit: mir.BlockId,
     first: u64,
     limit: Limit,
+    runtime_max: ?u64 = null,
     next: mir.InstId,
     payload: mir.InstId,
     payloads: []const mir.InstId,
@@ -63,6 +64,7 @@ const Builder = struct {
     block_of: []mir.BlockId,
     aliases: []?mir.InstId,
     control: []bool,
+    bounds: std.AutoHashMapUnmanaged(mir.LocalId, RuntimeBounds) = .empty,
 
     fn fail(self: *Builder, reason: Reason, instruction: mir.InstId) error{Refused} {
         self.report.outcome = .{ .refused = .{ .reason = reason, .site = .{ .function = self.owner, .instruction = instruction } } };
@@ -318,31 +320,113 @@ fn returnedTag(report: *const transfer.Report, returned: transfer.Returned) ?tra
     }
     return result;
 }
-fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const Initial, cursor: usize, bound: usize, header: anytype) Error!struct { first: u64, limit: Limit, checked: []const transfer.Site } {
+const RuntimeBounds = struct {
+    minimum: u64 = 0,
+    maximum: ?u64 = null,
+
+    fn add(self: *RuntimeBounds, f: *const mir.Mir, condition: mir.InstId, parameter: mir.LocalId, holds: bool) void {
+        switch (comparisonBound(f, condition, parameter, holds) orelse return) {
+            .lower => |minimum| self.minimum = @max(self.minimum, minimum),
+            .upper => |maximum| self.maximum = @min(self.maximum orelse maximum, maximum),
+        }
+    }
+};
+
+fn comparisonBound(f: *const mir.Mir, condition: mir.InstId, parameter: mir.LocalId, holds: bool) ?union(enum) { lower: u64, upper: u64 } {
+    const tag = f.tagOf(condition);
+    switch (tag) {
+        .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {},
+        else => return null,
+    }
+    const operands = f.binaryOf(condition);
+    if (f.typeOf(operands.lhs) != .u64 or f.typeOf(operands.rhs) != .u64) return null;
+    const reversed = f.tagOf(operands.lhs) == .constant;
+    const load = if (reversed) operands.rhs else operands.lhs;
+    const constant = if (reversed) operands.lhs else operands.rhs;
+    if (f.tagOf(load) != .load or f.localOf(load) != parameter or f.tagOf(constant) != .constant) return null;
+
+    // Swapping operands flips the comparison direction. Taking the false
+    // edge also changes whether equality is included.
+    const less = tag == .cmp_lt or tag == .cmp_le;
+    const inclusive = (tag == .cmp_le or tag == .cmp_ge) == holds;
+    const bound = std.math.cast(u64, f.constantOf(constant)) orelse return null;
+    if ((less != reversed) == holds) {
+        if (!inclusive and bound == 0) return null;
+        return .{ .upper = if (inclusive) bound else bound - 1 };
+    }
+    if (!inclusive and bound == std.math.maxInt(u64)) return null;
+    return .{ .lower = if (inclusive) bound else bound + 1 };
+}
+
+/// A dominating check or control edge bounds the input captured by the
+/// iterator. A mutable or exposed parameter slot cannot witness that bound.
+fn runtimeBounds(f: *const mir.Mir, cfg: *const flow.Facts, preheader: mir.BlockId, parameter: mir.LocalId) RuntimeBounds {
+    if (parameter.index() >= f.param_count or f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value) return .{};
+    for (f.insts.items(.tag), 0..) |tag, ordinal| {
+        const id: mir.InstId = .at(@intCast(ordinal));
+        if ((tag == .store and f.storeOf(id).local == parameter) or
+            (tag == .addr_of and f.localOf(id) == parameter)) return .{};
+    }
+    var bounds: RuntimeBounds = .{};
+    var current = preheader;
+    var child: ?mir.BlockId = null;
+    while (true) {
+        for (f.instsOf(current)) |id| {
+            if (f.tagOf(id) != .check) continue;
+            const check = f.checkOf(id);
+            if (check.kind != .precondition_failed) continue;
+            bounds.add(f, check.value, parameter, true);
+        }
+        if (child) |successor| {
+            const terminator = f.terminatorOf(current);
+            if (f.tagOf(terminator) == .branch) {
+                const branch = f.branchOf(terminator);
+                var incoming = cfg.predecessors(successor);
+                // A dominating block alone does not prove which edge was taken.
+                if (branch.then_block != branch.else_block and incoming.next() == current and incoming.next() == null) {
+                    bounds.add(f, branch.cond, parameter, branch.then_block == successor);
+                }
+            }
+        }
+        if (current == f.entry) break;
+        child = current;
+        current = cfg.immediateDominator(current).?;
+    }
+    return bounds;
+}
+
+fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const Initial, cursor: usize, bound: usize, header: anytype) Error!struct { first: u64, limit: Limit, runtime_max: ?u64, checked: []const transfer.Site } {
     if (initials[cursor].value != .constant) return b.fail(.unknown_initial, header.call);
     const first = std.math.cast(u64, initials[cursor].value.constant) orelse return b.fail(.unknown_initial, header.call);
     const limit: Limit = switch (initials[bound].value) {
         .constant => |constant| .{ .known = std.math.cast(u64, constant) orelse return b.fail(.unknown_initial, header.call) },
         .parameter => |parameter| .{ .parameter = parameter },
     };
-    // The proof covers every runtime value of an unsigned bound. Starting
-    // past it could execute a descending walk, which has a different proof.
-    if (first > (if (limit == .known) limit.known else 0)) return b.fail(.unknown_transition, header.call);
+    const bounds: RuntimeBounds = switch (limit) {
+        .known => |end| .{ .minimum = end, .maximum = end },
+        .parameter => |parameter| bounds: {
+            const entry = try b.bounds.getOrPut(b.allocator, parameter);
+            if (!entry.found_existing) entry.value_ptr.* = runtimeBounds(b.f, b.cfg, header.entry, parameter);
+            break :bounds entry.value_ptr.*;
+        },
+    };
+    const maximum = bounds.maximum orelse std.math.maxInt(u64);
+    // Linea ranges can descend. Prove that every entry is ascending or empty.
+    if (first > bounds.minimum or bounds.minimum > maximum) return b.fail(.unknown_transition, header.call);
     const summary = schema.summaries[@intFromEnum(schema.outcome.accepted)];
     var checked: std.ArrayList(transfer.Site) = .empty;
     var sites: std.AutoHashMapUnmanaged(transfer.Site, void) = .empty;
     const payload_address = b.address(b.f.unaryOf(header.payload)).?;
     for ([_]bool{ true, false }) |active| {
-        if (active and limit == .known and first == limit.known) continue;
+        if (active and first == maximum) continue;
         const bindings = try b.allocator.alloc(intervals.Binding, initials.len);
-        const maximum = if (limit == .known) limit.known else std.math.maxInt(u64);
         for (initials, bindings, 0..) |initial, *binding, index| {
             const interval: intervals.Interval = if (index == cursor) interval: {
                 if (active) break :interval .{ .min = first, .max = maximum - 1 };
-                break :interval .{ .min = if (limit == .known) maximum else 0, .max = maximum };
+                break :interval .{ .min = bounds.minimum, .max = maximum };
             } else switch (initial.value) {
                 .constant => |value| .{ .min = value, .max = value },
-                .parameter => if (index == bound) .{ .min = if (active) 1 else 0, .max = maximum } else return b.fail(.unknown_initial, header.call),
+                .parameter => if (index == bound) .{ .min = if (active) @max(bounds.minimum, first + 1) else bounds.minimum, .max = maximum } else return b.fail(.unknown_initial, header.call),
             };
             binding.* = .{ .location = initial.location, .value = interval };
         }
@@ -394,7 +478,7 @@ fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const
         if (returns == 0) return b.fail(.unknown_transition, header.call);
         try checks(b, &evaluation, schema.outcome.accepted, &checked, &sites);
     }
-    return .{ .first = first, .limit = limit, .checked = try b.retained.dupe(transfer.Site, checked.items) };
+    return .{ .first = first, .limit = limit, .runtime_max = if (limit == .parameter) bounds.maximum else null, .checked = try b.retained.dupe(transfer.Site, checked.items) };
 }
 
 /// Work is bounded by the queried function's instruction/block/local domain,
@@ -546,7 +630,7 @@ fn produce(b: *Builder) Error!void {
             var control_ids: std.ArrayList(mir.InstId) = .empty;
             for (b.control, 0..) |accounted, ordinal| if (accounted) try control_ids.append(b.retained, .at(@intCast(ordinal)));
             const path = try b.retained.dupe(transfer.Projection, cursor.projection.path);
-            b.report.outcome = .{ .accepted = .{ .preheader = header.entry, .header = b.request.header, .latch = b.request.latch, .exit = header.exit, .first = proved.first, .limit = proved.limit, .next = header.call, .payload = header.payload, .payloads = header.payloads, .state = .{ .local = state, .root_type = cursor.projection.root_type, .offset = schema.locations[@intFromEnum(cursor.location)].byte_offset, .ty = .u64, .path = path }, .control = try control_ids.toOwnedSlice(b.retained), .checked = proved.checked } };
+            b.report.outcome = .{ .accepted = .{ .preheader = header.entry, .header = b.request.header, .latch = b.request.latch, .exit = header.exit, .first = proved.first, .limit = proved.limit, .runtime_max = proved.runtime_max, .next = header.call, .payload = header.payload, .payloads = header.payloads, .state = .{ .local = state, .root_type = cursor.projection.root_type, .offset = schema.locations[@intFromEnum(cursor.location)].byte_offset, .ty = .u64, .path = path }, .control = try control_ids.toOwnedSlice(b.retained), .checked = proved.checked } };
             return;
         }
     }
