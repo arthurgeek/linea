@@ -9,6 +9,77 @@ data transfers stay explicit in the calling code.
 The compiler is written in Zig and produces native code through MLIR and LLVM,
 with Vulkan compute for GPU execution. Linea is unreleased and changes without notice.
 
+## Showcase: GPU Mandelbrot in an SDL window
+
+The [Mandelbrot example](examples/mandelbrot/) draws a 640 × 512 image in a
+resizable SDL3 window. One ordinary Linea function computes escape counts on a
+single CPU thread, across concurrent CPU workers, and in a Vulkan compute
+shader. Device invocations can exit the loop at different iterations. Linea
+compiles the shader and the ordinary functions it calls to SPIR-V.
+
+![Mandelbrot rendered by the Linea Vulkan compute shader in an SDL3 window](examples/mandelbrot/mandelbrot.png)
+
+```sh
+nix develop -c linea run -O3 examples/mandelbrot
+```
+
+The shared [escape function](examples/mandelbrot/fractal/fractal.lin) uses
+mutable local values and an ordinary early exit.
+
+```linea
+pub fn round_limit() -> Float32 {
+    64.0
+}
+
+pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
+    var zr = Float32(0.0)
+    var zi = Float32(0.0)
+    var rounds = Float32(0.0)
+
+    // Iterate z = z² + c until z leaves the radius-two disk.
+    while rounds < round_limit() {
+        let zr_squared = zr * zr
+        let zi_squared = zi * zi
+        if zr_squared + zi_squared > 4.0 {
+            break
+        }
+
+        zi = 2.0 * zr * zi + imaginary
+        zr = zr_squared - zi_squared + real
+        rounds += 1.0
+    }
+    rounds
+}
+```
+
+The [windowed application](examples/mandelbrot/main.lin) calls the ordinary
+`shade` function across two device-resident coordinate grids. `shade` calls
+`escape_rounds` and chooses a color on the GPU. The application downloads the
+result, unpacks it to RGBA, and passes borrowed bytes through the example's
+[SDL3 C binding](examples/mandelbrot/sdl/sdl.lin). The `defer let` bindings settle
+the owned device and host buffers.
+
+```linea
+defer let image = real.zip_with(imaginary, shade)?
+defer let colors = gpu.download(image)?
+```
+
+One `-O3` run on an Apple M1 Pro measured these times for a 640 × 360
+escape-count frame. Each case includes output allocation and release. The
+GPU cases reuse uploaded coordinates and wait for computation to complete.
+Coloring and window presentation are outside the measurements.
+
+| Execution | Time per frame |
+| --- | ---: |
+| CPU, one thread | 35.76 ms |
+| CPU, four workers | 17.07 ms |
+| GPU, device-resident output | 6.70 ms |
+| GPU, with readback | 10.34 ms |
+
+```sh
+nix develop -c linea bench -O3 examples/mandelbrot
+```
+
 ## Memory safety and resource ownership
 
 What if memory bugs and resource leaks were impossible to express?
