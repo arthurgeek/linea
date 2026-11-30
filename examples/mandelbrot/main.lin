@@ -1,0 +1,117 @@
+// Compute color on the GPU and present the completed image in SDL.
+import fractal
+import sdl
+import std.env
+import std.gpu
+import std.io
+import std.mem
+import std.testing
+
+let width: UInt64 = 640
+
+let height: UInt64 = 512
+
+let pixel_count: UInt64 = width * height
+
+@derive(Display, Release, From[mem.Oom], From[gpu.GpuError], From[io.IoError], From[sdl.WindowError])
+enum DemoError {
+    Allocation(mem.Oom),
+    Device(gpu.GpuError),
+    Output(io.IoError),
+    Window(sdl.WindowError),
+}
+
+// A 24-bit RGB word fits exactly in one Float32, the device tensor's element.
+// The host only unpacks the selected color into SDL's RGBA byte order.
+fn rgb(red: Float32, green: Float32, blue: Float32) -> Float32 {
+    red * 65536.0 + green * 256.0 + blue
+}
+
+fn shade(real: Float32, imaginary: Float32) -> Float32 {
+    let rounds = fractal.escape_rounds(real, imaginary)
+    if rounds == fractal.round_limit() {
+        return rgb(9.0, 7.0, 28.0)
+    }
+    if rounds <= 1.0 {
+        return rgb(16.0, 0.0, 43.0)
+    }
+    if rounds <= 3.0 {
+        return rgb(36.0, 0.0, 70.0)
+    }
+    if rounds <= 5.0 {
+        return rgb(90.0, 24.0, 154.0)
+    }
+    if rounds <= 8.0 {
+        return rgb(157.0, 78.0, 221.0)
+    }
+    if rounds <= 13.0 {
+        return rgb(224.0, 170.0, 255.0)
+    }
+    if rounds <= 21.0 {
+        return rgb(255.0, 175.0, 204.0)
+    }
+    if rounds <= 34.0 {
+        return rgb(255.0, 209.0, 102.0)
+    }
+    rgb(255.0, 237.0, 184.0)
+}
+
+fn rgba_byte(color: Float32, channel: UInt64) -> UInt8 {
+    let word = UInt32(color)
+    match channel {
+        0 => UInt8(word / 65536),
+        1 => UInt8((word / 256) % 256),
+        2 => UInt8(word % 256),
+        _ => 255,
+    }
+}
+
+fn main() -> Result[UInt8, DemoError] {
+    let argument = env.args().at(1)
+    if argument == .Some("--ascii") {
+        return .Ok(show_ascii()?)
+    }
+    let presentation: sdl.Presentation = if argument == .Some("--headless") {
+        .Headless
+    } else if argument == .Some("--once") {
+        .Once
+    } else {
+        .Window
+    }
+    defer let device = gpu.Device.open()?
+    defer let real_grid = mem.Vec.from_fn(pixel_count, |index| fractal.real_at(index % width, width))?
+    defer let imaginary_grid = mem.Vec.from_fn(pixel_count, |index| fractal.imaginary_at(index / width, height))?
+    defer let real = device.upload(real_grid.as_slice(), [height, width])?
+    defer let imaginary = device.upload(imaginary_grid.as_slice(), [height, width])?
+    defer let image = real.zip_with(imaginary, shade)?
+    defer let colors = gpu.download(image)?
+    defer let pixels = mem.Vec.from_fn(pixel_count * 4, [colors] |index| rgba_byte(colors[index / 4], index % 4))?
+    sdl.show_rgba(pixels.as_slice(), width, height, presentation)?
+    .Ok(0)
+}
+
+test "packed colors unpack into RGBA byte order" {
+    let color = rgb(9.0, 7.0, 28.0)
+    let bytes = [rgba_byte(color, 0), rgba_byte(color, 1), rgba_byte(color, 2), rgba_byte(color, 3)]
+    testing.assert_eq(bytes, [UInt8(9), 7, 28, 255], "the RGBA channels changed")?
+}
+
+test "the GPU shader selects the expected colors" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let real = [Float32(0.0), 3.0, 1.0]
+    let imaginary = [Float32(0.0), 0.0, 0.0]
+    let expected: [UInt8; 12] = [9, 7, 28, 255, 16, 0, 43, 255, 36, 0, 70, 255]
+    defer let x = device.upload(real.as_slice(), [UInt64(3)]).unwrap()
+    defer let y = device.upload(imaginary.as_slice(), [UInt64(3)]).unwrap()
+    defer let image = x.zip_with(y, shade).unwrap()
+    defer let colors = gpu.download(image).unwrap()
+    testing.assert_eq(colors.length(), UInt64(3), "GPU pixel count")?
+    for index in UInt64(0)..expected.length() {
+        testing.assert_eq(rgba_byte(colors[index / 4], index % 4), expected[index], "GPU color or RGBA channel differs")?
+    }
+    .Ok(())
+}

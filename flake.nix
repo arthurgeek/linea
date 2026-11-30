@@ -191,6 +191,8 @@
             # include its header; the shell's compiler wrapper puts both on
             # the search paths.
             pkgs.sqlite
+            # The Mandelbrot window links SDL3 through its local C library.
+            pkgs.sdl3
           ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [ pkgs.moltenvk ];
 
           # The runtime's TLS calls rustls through rustls-ffi, linked
