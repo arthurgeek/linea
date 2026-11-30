@@ -1,6 +1,7 @@
 A checked subspan narrows the borrow while retaining its source element
 request. The ordinary Option wrapper and consumer interfaces carry that
-request through their usual value flow.
+request through returned slices and separate fields of one value. Only the
+field carrying the qualified borrow selects a packed consumer.
 
   $ source="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/qualified_slice_subspan.lin"
   $ linea dump-mlir --function=collect "$source" > selected.mlir

@@ -10,6 +10,8 @@ const Sink = @import("../diagnostics/sink.zig").Sink;
 const Allocator = std.mem.Allocator;
 const callables = @import("../mir/callables.zig");
 
+const refresh_planner = "refresh the toolchain with `nix develop -c zig build` from the current checkout";
+
 const CallableContext = struct {
     facts: *const callables.Facts,
     module: *const mir.Module,
@@ -211,7 +213,11 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
     switch (try tools.planVectors(gpa, io, prefix, .{ .target = &facts, .digest = digest, .regions = costs.items })) {
         .failure => |failure| {
             defer gpa.free(failure.output);
-            try sink.add(.{ .severity = .err, .message = try std.fmt.allocPrint(sink.arena, "SIMD target planner failed: {s}", .{failure.output}) });
+            try sink.add(.{
+                .severity = .err,
+                .message = try std.fmt.allocPrint(sink.arena, "SIMD target planner failed: {s}", .{failure.output}),
+                .notes = &.{refresh_planner},
+            });
             result.ready = false;
             result.failure = .tool;
         },
@@ -230,7 +236,7 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                         try sink.add(.{
                             .severity = .err,
                             .message = try std.fmt.allocPrint(sink.arena, "linea-target-plan does not recognize the SIMD operation `{s}`", .{operation.name}),
-                            .notes = &.{"refresh the toolchain with `nix develop -c zig build` from the current checkout"},
+                            .notes = &.{refresh_planner},
                         });
                         result.failure = .tool;
                     } else {

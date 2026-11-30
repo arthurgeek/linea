@@ -35,6 +35,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     // successful process or an empty filter with no skipped tests.
     const library_tests = hardwareTests(b, compiler, runtime, "std", "gpu.", &.{
         "gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies",
+        "gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits",
         "gpu.matrix dimensions follow nested array lengths",
         "gpu.opening a device reports unavailable capability or owns a device",
         "gpu.upload preserves raw bits and checks zero dimensions before overflow",

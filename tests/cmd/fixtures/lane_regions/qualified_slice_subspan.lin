@@ -15,17 +15,33 @@ where requires(end <= 17) {
     collect(source, end)
 }
 
+struct Sources { ordinary: mem.Slice[Float32], requested: mem.Slice[Float32] }
+
+fn forward(source: mem.Slice[Float32]) -> mem.Slice[Float32] where carries(source) {
+    copy(source)
+}
+
 fn main() -> UInt8 {
     let ordinary: [Float32; 17] = bench.black_box([Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0])
     let requested: @simd [Float32; 17] = copy(ordinary)
     let start = bench.black_box(UInt64(1))
     let end = bench.black_box(UInt64(13))
-    let plain = through(ordinary.as_slice().subspan(start: start, count: 16).unwrap(), end)
     let slice = requested.as_slice().subspan(start: start, count: 16).unwrap()
-    let packed = through(slice, end)
+    let sources: Sources = .{
+        ordinary = ordinary.as_slice().subspan(start: start, count: 16).unwrap(),
+        requested = slice,
+    }
+    let plain = through(forward(sources.ordinary), end)
+    let packed = through(forward(sources.requested), end)
     for i in UInt64(0)..17 {
-        let expected = if i < end { ordinary[i + start] * 2.0 } else { -1.0 }
-        if plain[i] != expected || packed[i] != expected { return 1 }
+        let expected = if i < end {
+            ordinary[i + start] * 2.0
+        } else {
+            -1.0
+        }
+        if plain[i] != expected || packed[i] != expected {
+            return 1
+        }
     }
     0
 }

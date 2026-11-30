@@ -7,6 +7,23 @@ fn vector_math(value: Float32) -> Float32 {
     lanes.x + lanes.z
 }
 
+fn wide_input(value: Float32) -> [Float32; 17] {
+    [value, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, value]
+}
+
+fn negate_wide(values: [Float32; 17]) -> [Float32; 17] {
+    -values
+}
+
+fn ordinary_wide(value: Float32) -> Float32 {
+    negate_wide(wide_input(value))[16]
+}
+
+fn requested_wide(value: Float32) -> Float32 {
+    let values: @simd [Float32; 17] = wide_input(value)
+    negate_wide(values)[16]
+}
+
 fn rearrange(value: Float32) -> Float32 {
     var lanes = [value, 1.0, 2.0, 3.0]
     lanes.xy = lanes.yx
@@ -139,6 +156,12 @@ fn main() -> UInt8 {
     }
     if !vector {
         return 1
+    }
+    if !matches_device(input, values, ordinary_wide).unwrap() {
+        return 10
+    }
+    if !matches_device(input, values, requested_wide).unwrap() {
+        return 11
     }
     let shuffled = match matches_device(input, values, rearrange) {
         Ok(value) => value,
