@@ -1420,6 +1420,42 @@ pub const Mir = struct {
         };
     }
 
+    /// Instruction references in a verified payload. Caller storage holds the
+    /// fixed references in operand order. Variadic arguments remain in MIR.
+    pub fn operandRefs(self: *const Mir, id: InstId, scratch: *[6]InstId) struct { fixed: []const InstId, args: []const InstId = &.{} } {
+        const fixed: []const InstId = switch (self.tagOf(id).payload()) {
+            .unary => &.{self.unaryOf(id)},
+            .binary, .field => pair: {
+                const pair = self.binaryOf(id);
+                break :pair &.{ pair.lhs, pair.rhs };
+            },
+            .float_math => pair: {
+                const math = self.floatMathOf(id);
+                break :pair &.{ math.lhs, math.rhs };
+            },
+            .store => &.{self.storeOf(id).value},
+            .check => &.{self.checkOf(id).value},
+            .branch => &.{self.branchOf(id).cond},
+            .trap => refs: {
+                const trap = self.trapOf(id);
+                break :refs &.{ trap.message, trap.location };
+            },
+            .raw_access => refs: {
+                const raw = self.rawAccessOf(id);
+                break :refs &.{ raw.address, raw.length, raw.value, raw.overflow_check, raw.bounds_check, raw.alignment_check };
+            },
+            .call => return .{ .fixed = &.{}, .args = self.callOf(id).args },
+            .indirect_call => {
+                const call = self.indirectCallOf(id);
+                scratch[0] = call.callee;
+                return .{ .fixed = scratch[0..1], .args = call.args };
+            },
+            .constant, .bytes, .site, .static, .local, .function, .target => &.{},
+        };
+        @memcpy(scratch[0..fixed.len], fixed);
+        return .{ .fixed = scratch[0..fixed.len] };
+    }
+
     pub const RawAddress = struct {
         base: InstId,
         byte_offset: InstId,

@@ -461,8 +461,9 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
     const parts = f.rawAddressOf(raw) orelse return null;
     const element = f.typeOf(id);
     if (!lanes.scalarValue(element)) return null;
-    const bytes = module.layoutOf(element).size;
-    if (bytes == 0) return null;
+    const layout = module.layoutOf(element);
+    const bytes = layout.size;
+    if (bytes == 0 or bytes % layout.alignment != 0) return null;
     const extent = checkedScale(f, parts.byte_extent, bytes, checks) orelse return null;
     const offset = checkedScale(f, parts.byte_offset, bytes, checks) orelse return null;
     const base = descriptorField(f, parts.base) orelse return null;
@@ -673,33 +674,55 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     }
     var address_checks: AddressChecks = .{};
     var borrowed: std.AutoHashMapUnmanaged(mir.InstId, BorrowedAccess) = .empty;
-    for (blocks.items) |block| for (f.instsOf(block)) |id| {
-        if (f.tagOf(id) != .check) continue;
-        const check = f.checkOf(id);
-        if (check.kind == .overflow) {
-            try address_checks.overflow.put(temporary, check.value, id);
+    var borrowed_control: std.AutoHashMapUnmanaged(mir.InstId, void) = .empty;
+    // Collect witnesses in execution order within each block. Witnesses
+    // carried from a previous block are rejected by the ownership check below.
+    for (blocks.items) |block| {
+        for (f.instsOf(block)) |id| {
+            const address = switch (f.tagOf(id)) {
+                .check => {
+                    const check = f.checkOf(id);
+                    if (check.kind == .overflow)
+                        try address_checks.overflow.put(temporary, check.value, id);
+                    if (check.kind == .index_out_of_bounds and f.tagOf(check.value) == .cmp_lt) {
+                        const pair = f.binaryOf(check.value);
+                        try address_checks.indices.put(temporary, .{ .index = pair.lhs, .length = pair.rhs }, id);
+                    }
+                    continue;
+                },
+                .load_indirect => f.unaryOf(id),
+                .store_indirect => f.binaryOf(id).lhs,
+                else => continue,
+            };
+            if (f.tagOf(address) != .storage_addr) continue;
+            if (dominated_latches[block.index()] != latch_count)
+                return refused(&report, .unsupported_access, id);
+            const proof = borrowedAccess(module, f, id, &address_checks) orelse return refused(&report, .unsupported_access, id);
+            for (proof.control) |accounted| {
+                if (accounted == .none) continue;
+                if (block_of[accounted.index()] != block or positions[accounted.index()]) return refused(&report, .unsupported_access, id);
+                try borrowed_control.put(temporary, accounted, {});
+                control[accounted.index()] = true;
+            }
+            try borrowed.put(temporary, id, proof);
         }
-        if (check.kind != .index_out_of_bounds or f.tagOf(check.value) != .cmp_lt) continue;
-        const pair = f.binaryOf(check.value);
-        try address_checks.indices.put(temporary, .{ .index = pair.lhs, .length = pair.rhs }, id);
-    };
-    for (blocks.items) |block| for (f.instsOf(block)) |id| {
-        const address = switch (f.tagOf(id)) {
-            .load_indirect => f.unaryOf(id),
-            .store_indirect => f.binaryOf(id).lhs,
-            else => continue,
-        };
-        if (f.tagOf(address) != .storage_addr) continue;
-        if (dominated_latches[block.index()] != latch_count)
-            return refused(&report, .unsupported_access, id);
-        const proof = borrowedAccess(module, f, id, &address_checks) orelse return refused(&report, .unsupported_access, id);
-        for (proof.control) |accounted| {
-            if (accounted == .none) continue;
-            if (block_of[accounted.index()] != block or positions[accounted.index()]) return refused(&report, .unsupported_access, id);
-            control[accounted.index()] = true;
+    }
+    if (borrowed_control.count() != 0) {
+        // The guard replaces only these bookkeeping operations. The rebuilt
+        // accesses consume their addresses; all other uses need scalar values
+        // or effects that the packet emitter would no longer provide.
+        for (0..f.insts.len) |ordinal| {
+            const id: mir.InstId = .at(@intCast(ordinal));
+            if (borrowed_control.contains(id)) continue;
+            var scratch_operands: [6]mir.InstId = undefined;
+            const operands = f.operandRefs(id, &scratch_operands);
+            const fixed = if (borrowed.contains(id)) operands.fixed[1..] else operands.fixed;
+            for (fixed) |operand| if (borrowed_control.contains(operand))
+                return refused(&report, .unsupported_access, id);
+            for (operands.args) |operand| if (borrowed_control.contains(operand))
+                return refused(&report, .unsupported_access, id);
         }
-        try borrowed.put(temporary, id, proof);
-    };
+    }
 
     const expressions = try temporary.alloc(?Linear, f.insts.len);
     @memset(expressions, null);

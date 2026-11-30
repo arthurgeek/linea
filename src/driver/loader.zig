@@ -21333,6 +21333,98 @@ fn expectTransferOwnedAllocationFailures(module: *const @import("../mir/mir.zig"
     try testing.checkAllAllocationFailures(testing.allocator, Trial.publication, .{ module, request });
     try testing.checkAllAllocationFailures(testing.allocator, Trial.query, .{ module, report });
 }
+test "borrowed lane regions refuse address bookkeeping used as a stored value" {
+    try checkBorrowedAddressProof(.escaped_value);
+}
+
+test "borrowed lane regions refuse address checks after the access" {
+    try checkBorrowedAddressProof(.late_check);
+}
+
+fn checkBorrowedAddressProof(mutation: enum { escaped_value, late_check }) !void {
+    const mir = @import("../mir/mir.zig");
+    const regions = @import("../backend/lane_regions.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var prefix = try LibraryPrefix.init(gpa);
+    defer prefix.deinit();
+    var sink = Sink.init(gpa);
+    var files: FileTable = .empty;
+    var names: Interner = .empty;
+    const source = try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/borrowed_slice.lin");
+    var program = try prefix.loadFromMemory(gpa, &files, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
+    defer program.deinit(gpa);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var matched = false;
+    for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl == .none) continue;
+        const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
+        if (!std.mem.eql(u8, name, "collect")) continue;
+        matched = true;
+        const owner: mir.FunctionId = .at(@intCast(ordinal));
+        const f = &module.functions[owner.index()];
+        try testing.expectEqual(@as(usize, 1), f.loop_requests.len);
+        const request = f.loop_requests[0];
+        var cfg = try @import("../mir/control_flow.zig").analyze(gpa, f);
+        defer cfg.deinit(gpa);
+        var original = try regions.analyze(gpa, &module, owner, &cfg, request, .{});
+        defer original.deinit();
+        try testing.expect(original.outcome == .accepted);
+
+        var raw_address: mir.InstId = .none;
+        var access: mir.InstId = .none;
+        var arithmetic: mir.InstId = .none;
+        for (f.instsOf(request.latch)) |id| {
+            if (f.tagOf(id) == .storage_addr) raw_address = id;
+            if (f.tagOf(id) == .load_indirect and f.unaryOf(id) == raw_address) access = id;
+            if (f.tagOf(id) == .mul and f.typeOf(id) == .f32) arithmetic = id;
+        }
+        try testing.expect(raw_address != .none and access != .none and arithmetic != .none);
+        const raw = f.rawAddressOf(f.rawAccessOf(raw_address)).?;
+        const witness = switch (mutation) {
+            .escaped_value => witness: {
+                f.insts.items(.tag)[arithmetic.index()] = .int_to_float;
+                f.insts.items(.data)[arithmetic.index()] = .{ .unary = raw.base };
+                break :witness arithmetic;
+            },
+            .late_check => witness: {
+                // Keep the arithmetic and typed-address checks intact. The
+                // descriptor extent's multiplication check now trails the load.
+                const ids = @constCast(f.instsOf(request.latch));
+                var check_pos: ?usize = null;
+                for (ids, 0..) |id, pos| {
+                    if (f.tagOf(id) == .check and f.checkOf(id).kind == .overflow and f.checkOf(id).value == raw.byte_extent)
+                        check_pos = pos;
+                    if (id == access) {
+                        const before = check_pos orelse return error.MissingBorrowedExtentCheck;
+                        const check = ids[before];
+                        std.mem.copyForwards(mir.InstId, ids[before..pos], ids[before + 1 .. pos + 1]);
+                        ids[pos] = check;
+                        break;
+                    }
+                } else return error.MissingBorrowedAccess;
+                break :witness access;
+            },
+        };
+        try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+
+        var changed = try regions.analyze(gpa, &module, owner, &cfg, request, .{});
+        defer changed.deinit();
+        try testing.expect(changed.outcome == .refused);
+        try testing.expectEqual(.unsupported_access, changed.outcome.refused.reason);
+        try testing.expectEqual(witness, changed.outcome.refused.instruction);
+    }
+    try testing.expect(matched);
+}
+
 test "lane regions refuse frozen preheader counter snapshots as current induction" {
     try checkLaneRegionRegression(.frozen_counter);
 }

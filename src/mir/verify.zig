@@ -1542,61 +1542,11 @@ const Function = struct {
         const mir = self.mir;
         for (0..mir.insts.len) |i| {
             const user = InstId.at(@intCast(i));
-            var single: [6]InstId = @splat(.none);
-            const used: []const InstId = switch (mir.tagOf(user).payload()) {
-                .call => {
-                    const c = mir.callOf(user);
-                    if (self.module.isExternal(c.func)) continue;
-                    for (c.args) |a| if (try self.refuseForeignEntry(user, a)) return false;
-                    continue;
-                },
-                .indirect_call => {
-                    const c = mir.indirectCallOf(user);
-                    if (try self.refuseForeignEntry(user, c.callee)) return false;
-                    for (c.args) |a| if (try self.refuseForeignEntry(user, a)) return false;
-                    continue;
-                },
-                .unary => blk: {
-                    single[0] = mir.unaryOf(user);
-                    break :blk single[0..1];
-                },
-                .binary, .field => blk: {
-                    const pair = mir.binaryOf(user);
-                    single[0] = pair.lhs;
-                    single[1] = pair.rhs;
-                    break :blk single[0..2];
-                },
-                .store => blk: {
-                    single[0] = mir.storeOf(user).value;
-                    break :blk single[0..1];
-                },
-                .float_math => blk: {
-                    const math = mir.floatMathOf(user);
-                    single[0] = math.lhs;
-                    single[1] = math.rhs;
-                    break :blk single[0..2];
-                },
-                .raw_access => blk: {
-                    const raw = mir.rawAccessOf(user);
-                    single = .{ raw.address, raw.length, raw.value, raw.overflow_check, raw.bounds_check, raw.alignment_check };
-                    break :blk single[0..6];
-                },
-                .check => blk: {
-                    single[0] = mir.checkOf(user).value;
-                    break :blk single[0..1];
-                },
-                .branch => blk: {
-                    single[0] = mir.branchOf(user).cond;
-                    break :blk single[0..1];
-                },
-                .trap => blk: {
-                    single[0] = mir.trapOf(user).message;
-                    single[1] = mir.trapOf(user).location;
-                    break :blk single[0..2];
-                },
-                .constant, .bytes, .site, .static, .local, .function, .target => continue,
-            };
-            for (used) |operand| if (try self.refuseForeignEntry(user, operand)) return false;
+            if (mir.tagOf(user).payload() == .call and self.module.isExternal(mir.callOf(user).func)) continue;
+            var scratch: [6]InstId = undefined;
+            const payload_refs = mir.operandRefs(user, &scratch);
+            for (payload_refs.fixed) |operand| if (try self.refuseForeignEntry(user, operand)) return false;
+            for (payload_refs.args) |operand| if (try self.refuseForeignEntry(user, operand)) return false;
         }
         return true;
     }

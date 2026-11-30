@@ -2584,6 +2584,9 @@ the verified scalar iterator at the first remaining element.
 
 A checked borrowed access pairs the address and length fields of an incoming
 descriptor with a contiguous access, including constant index displacements.
+The checked scale and index witnesses must precede the access in its block.
+Replaced address instructions may feed one another and the rebuilt access's
+address operand. Other uses make the region ineligible for this replacement.
 The runtime guard checks that the descriptor extent is representable in bytes,
 the displaced exclusive end fits, and the address interval does not wrap.
 Writes require an incoming mutable descriptor. Before packet execution, each
