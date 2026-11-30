@@ -587,10 +587,12 @@ const Function = struct {
         return result;
     }
     fn scalarMask(self: *Function, mask: Value, role: lanes.Role) Error!Value {
-        if (role == .varying) return mask;
+        if (role == .varying or mask.role == .uniform) return mask;
         const result = self.fresh(.bool_, .uniform);
         var buffer: [40]u8 = undefined;
-        try self.w.print("    {s} = vector.extract {s}[0] : i1 from {s}\n", .{ result.text(), mask.text(), self.valueType(&buffer, mask) });
+        // Uniform candidates agree for all participating lanes. An edge can
+        // carry the selected value even when lane zero is inactive.
+        try self.w.print("    {s} = vector.reduction <or>, {s} : {s} into i1\n", .{ result.text(), mask.text(), self.valueType(&buffer, mask) });
         return result;
     }
     fn select(self: *Function, mask: Value, yes: Value, no: Value, role: lanes.Role) Error!Value {

@@ -16,7 +16,7 @@ function finish() {
     active = start != 0 && (following == "." || following == "(")
 }
 active && /llvm.load.*vector</ { loads++ }
-active && /llvm.store.*vector</ { stores++ }
+active && /llvm[.](intr[.]masked[.])?store.*vector</ { stores++ }
 active && index($0, operation) && /vector</ { calls++ }
 END {
     finish()
