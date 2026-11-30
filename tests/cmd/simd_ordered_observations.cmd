@@ -41,3 +41,11 @@ even when the write is in a deeper helper.
   $ grep -Fq 'classify(&seen, values[index])' writing.stderr
   $ grep -Fq 'record(&seen)' writing.stderr
   $ grep -Fq 'seen = 7' writing.stderr
+
+Consuming a local ticket does not hide the effects of its release.
+
+  $ linea dump-mlir "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/ordered_releasing_aggregate.lin" > release.mlir 2> release.stderr; test "$?" -eq 1
+  $ grep -q 'T-SimdExecution' release.stderr
+  $ grep -Fq 'classify(values[index])' release.stderr
+  $ grep -Fq 'consume_ticket(Ticket.Open)' release.stderr
+  $ grep -Fq 'ticket.release()' release.stderr

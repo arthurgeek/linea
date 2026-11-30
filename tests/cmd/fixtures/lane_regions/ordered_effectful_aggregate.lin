@@ -12,6 +12,13 @@ fn report(value: Float32) {
 }
 
 fn classify(value: Float32) -> Observation {
+    classify_again(value)
+}
+
+fn classify_again(value: Float32) -> Observation {
+    if value == 99.0 {
+        return classify(value - 1.0)
+    }
     report(value)
     .{ negative = value < 0.0 }
 }

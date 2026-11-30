@@ -1,7 +1,9 @@
 A checked subspan narrows the borrow while retaining its source element
 request. The ordinary Option wrapper and consumer interfaces carry that
-request through returned slices and separate fields of one value. Only the
-field carrying the qualified borrow selects a packed consumer.
+request through returned slices and separate fields of one value. A generic
+wrapper conditionally reassigns a descriptor and returns it in an Option.
+The request survives the join and only the joined call selects a packed
+consumer.
 Reading a qualified array for the offset and a qualified slice for its
 length does not qualify the ordinary field.
 

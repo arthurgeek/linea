@@ -21403,7 +21403,11 @@ test "borrowed lane regions refuse address checks after the access" {
     try checkBorrowedAddressProof(.late_check);
 }
 
-fn checkBorrowedAddressProof(mutation: enum { escaped_value, late_check }) !void {
+test "borrowed lane regions refuse address checks for a different extent" {
+    try checkBorrowedAddressProof(.wrong_extent);
+}
+
+fn checkBorrowedAddressProof(mutation: enum { escaped_value, late_check, wrong_extent }) !void {
     const mir = @import("../mir/mir.zig");
     const regions = @import("../backend/lane_regions.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -21457,9 +21461,7 @@ fn checkBorrowedAddressProof(mutation: enum { escaped_value, late_check }) !void
                 f.insts.items(.data)[arithmetic.index()] = .{ .unary = raw.base };
                 break :witness arithmetic;
             },
-            .late_check => witness: {
-                // Keep the arithmetic and typed-address checks intact. The
-                // descriptor extent's multiplication check now trails the load.
+            .late_check, .wrong_extent => witness: {
                 const ids = @constCast(f.instsOf(request.latch));
                 var check_pos: ?usize = null;
                 for (ids, 0..) |id, pos| {
@@ -21468,8 +21470,14 @@ fn checkBorrowedAddressProof(mutation: enum { escaped_value, late_check }) !void
                     if (id == access) {
                         const before = check_pos orelse return error.MissingBorrowedExtentCheck;
                         const check = ids[before];
-                        std.mem.copyForwards(mir.InstId, ids[before..pos], ids[before + 1 .. pos + 1]);
-                        ids[pos] = check;
+                        // Leave the typed-address checks intact. The extent
+                        // check either trails the load or checks its offset
+                        // before the load instead of checking the extent.
+                        const at = if (mutation == .late_check) pos else pos - 1;
+                        std.mem.copyForwards(mir.InstId, ids[before..at], ids[before + 1 .. at + 1]);
+                        ids[at] = check;
+                        if (mutation == .wrong_extent)
+                            f.insts.items(.data)[check.index()].check.value = raw.byte_offset;
                         break;
                     }
                 } else return error.MissingBorrowedAccess;

@@ -48,17 +48,21 @@ struct Observation {
     matches: Bool,
 }
 
-fn describe(value: Float32) -> Observation {
-    .{ matches = negative(value) }
+struct Evidence { observation: Observation }
+
+fn describe(value: Float32) -> Evidence {
+    var answer: Evidence = .{ observation = .{ matches = false } }
+    answer.observation.matches = negative(value)
+    answer
 }
 
-fn classify(value: Float32) -> Observation {
+fn classify(value: Float32) -> Evidence {
     describe(value)
 }
 
 fn first_classified(values: [Float32; 5]) -> UInt8 {
     for index in UInt64(0)..5 {
-        if classify(values[index]).matches {
+        if classify(values[index]).observation.matches {
             return UInt8(index)
         }
     }
