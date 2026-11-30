@@ -23,7 +23,7 @@ function mp_require_extent(name, width, extent,    packet_end) {
         mp_fail("packed loop does not cover the exact extent in " name)
 }
 /^  func.func .*@".*[{]$/ { mp_function = wf_symbol($0) }
-mp_function != "" && /_packets = arith.constant [0-9]+ : index/ { mp_packets[mp_function] = $4 + 0 }
+mp_function != "" && /_packets = arith.constant [0-9]+ : i64/ { mp_packets[mp_function] = $4 + 0 }
 mp_function != "" && /_cleanup = arith.constant [0-9]+ : i64/ { mp_cleanup[mp_function] = $4 + 0 }
 mp_function != "" && / = arith.cmp[fi] .* : vector<[0-9]+x[fi][0-9]+>/ {
     if (/fastmath/) mp_relaxed[mp_function] = 1

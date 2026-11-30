@@ -16,7 +16,7 @@ NR == FNR {
 }
 /^  func.func .*@".*[{]$/ {
     current=symbol($0); base=plain(current); qualified=current ~ /[$]2421simd\[/
-    prefix=""; committing=0
+    prefix=""; width_id=""; width=0; shape=""; committing=0
     if (base in opcode) {
         definitions[current]++
         if ($0 !~ /[(]%sret: !llvm[.]ptr, %a0: !llvm[.]ptr, %a1: !llvm[.]ptr[)] attributes/) fail(base " changed ordinary array ABI")
@@ -33,12 +33,14 @@ NR == FNR {
 }
 base in opcode && !qualified && /vector</ { fail(base " ordinary control is vectorized before LLVM") }
 base in opcode && qualified {
+    if ($1 ~ /_width$/ && $3=="arith.constant") {
+        width_id=$1; width=$4+0
+    }
     if ($1 ~ /_packets$/ && $3=="arith.constant") {
         prefix=$1; sub(/_packets$/, "", prefix); packets=$4+0
-    }
-    if (prefix!="" && $1==prefix "_width" && $3=="arith.constant") {
-        width=$4+0; shape="vector<" width "xi" bits[base] ">"
-        if (width<2 || packets!=int(lanes[base]/width)) fail(base " wrong packet extent")
+        shape="vector<" width "xi" bits[base] ">"
+        if (width_id!=prefix "_width" || width<2 || packets!=int(lanes[base]/width))
+            fail(base " wrong packet extent")
     }
     if ($2=="=" && /vector</) {
         operation=$3; sub(/[(].*$/, "", operation)
@@ -54,7 +56,7 @@ base in opcode && qualified {
         if (!committing || !index($0,shape) || !index($0,"alignment = " bits[base]/8 " : i64")) fail(base " unguarded or misaligned vector store")
         stores[current]++
     }
-    if (prefix!="" && $1==prefix "_resume_word" && $4==(prefix "_resume#0")) replay[current]++
+    if (prefix!="" && $1==prefix "_processed" && $3=="arith.muli" && $4==(prefix "_resume#0,") && $5==(prefix "_width") && $NF=="i64") replay[current]++
     if ($0 ~ /func.call @linea_trap/) traps[current]++
 }
 /^  }$/ { current=""; base=""; for (id in safe) delete safe[id] }

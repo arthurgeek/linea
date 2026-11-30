@@ -12,7 +12,7 @@ and optimized loads against the checked allocator's protected boundary.
   $ linea run --check-storage -O3 "$LINEA_ROOT"/tests/simd/vector_odd_width_guard_ending.lin
   $ checker="$LINEA_ROOT/tests/cmd/fixtures/simd_array_guard_width.awk"
   $ reject() { if awk -f "$checker" "$1" > actual 2>&1; then cat actual; echo "checker accepted $2"; return 1; fi; echo "$2 rejected"; }
-  $ sed '/_packets = arith.constant 1 : index/s/1 : index/2 : index/' lowered > rounded-width
+  $ sed '/_packets = arith.constant 1 : i64/s/1 : i64/2 : i64/' lowered > rounded-width
   $ reject rounded-width rounded-read-width
   rounded-read-width rejected
   $ sed '/arith.addf/s/arith.addf/arith.mulf/' lowered > wrong-operation

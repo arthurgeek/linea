@@ -26,3 +26,16 @@ An ordinary branch can establish the same bound on the path to the loop.
   $ sed 's/panic("invalid prefix")/let _seen = bench.black_box(active)/' guarded.lin > rejoined.lin
   $ linea dump-mlir rejoined.lin > rejoined.mlir 2> rejoined.stderr; test "$?" -eq 1
   $ grep -q 'T-SimdExecution' rejoined.stderr
+
+Packet counters are 64-bit even when the verified extent exceeds Int32.max.
+Inspect this fixture without allocating its large input array.
+
+  $ wide="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/wide_runtime_prefix.lin"
+  $ linea dump-mlir --function=copy_prefix "$wide" > wide.mlir
+  $ grep -Eq 'arith.constant 2147483653 : i64' wide.mlir
+  $ grep -Eq 'scf.for %l[0-9]+_packet = .* : i64' wide.mlir
+  $ grep -Eq 'llvm[.]load .*vector<[0-9]+xi8>' wide.mlir
+  $ grep -Eq 'llvm[.]store .*vector<[0-9]+xi8>' wide.mlir
+  $ if grep -Eq 'arith.index_cast.*%l[0-9]+_packet' wide.mlir; then echo 'packet counter depends on index width'; exit 1; fi
+  $ mlir-opt --convert-scf-to-cf wide.mlir -o wide.cf
+  $ awk '$3=="arith.divui" && $NF=="i64" { bound[$1]=1 } $3=="arith.cmpi" && $4=="slt," && bound[$6] && $NF=="i64" { wide=1 } END { exit !wide }' wide.cf

@@ -157,7 +157,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             if (proof.outcome != .accepted or proof.outcome.accepted.limit != .parameter or
                 proof.outcome.accepted.limit.parameter != parameter or parameter.index() >= f.param_count or
                 f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value or region.first != 0 or
-                region.count > std.math.maxInt(i32) or selection.stages != null) return .{ .row = row, .reason = .shape };
+                selection.stages != null) return .{ .row = row, .reason = .shape };
         }
         // A target plan cannot replace nontrivial explicit SIMD with an
         // all-scalar cleanup merely because it chose an over-wide shape.
@@ -371,7 +371,7 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
                 vector.Value.named("%a{d}", .{parameter.index()}, .u64, .uniform)
             else constant: {
                 const count = operations.fresh(.u64, .uniform);
-                try w.print("    {s} = arith.constant {d} : i64\n", .{ count.text(), region.count });
+                try w.print("    {s} = arith.constant {d} : i64\n", .{ count.text(), @as(i64, @bitCast(region.count)) });
                 break :constant count;
             };
         }
@@ -468,33 +468,33 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
     };
     if (region.runtime_bound == null) try bindUniforms(context, region, values, loaded_slots);
-    try writer.print("    %l{d}_zero = arith.constant 0 : index\n    %l{d}_one = arith.constant 1 : index\n", .{ n, n });
+    try writer.print("    %l{d}_zero = arith.constant 0 : i64\n    %l{d}_one = arith.constant 1 : i64\n", .{ n, n });
     try writer.print("    %l{d}_width = arith.constant {d} : i64\n    %l{d}_first = arith.constant {d} : i64\n", .{ n, width, n, @as(i64, @bitCast(region.first)) });
     const borrowed_count = try guardedBorrowedCount(gpa, &operations, region, n);
     if (borrowed_count) |count| {
-        try writer.print("    %l{d}_packet_count = arith.divui {s}, %l{d}_width : i64\n", .{ n, count.text(), n });
-        try writer.print("    %l{0d}_packets = arith.index_cast %l{0d}_packet_count : i64 to index\n", .{n});
+        try writer.print("    %l{d}_packets = arith.divui {s}, %l{d}_width : i64\n", .{ n, count.text(), n });
     } else if (region.runtime_bound) |parameter| {
-        try writer.print("    %l{d}_packet_count = arith.divui %a{d}, %l{d}_width : i64\n", .{ n, parameter.index(), n });
-        try writer.print("    %l{0d}_packets = arith.index_cast %l{0d}_packet_count : i64 to index\n", .{n});
+        try writer.print("    %l{d}_packets = arith.divui %a{d}, %l{d}_width : i64\n", .{ n, parameter.index(), n });
     } else {
-        try writer.print("    %l{d}_packets = arith.constant {d} : index\n", .{ n, packets });
+        try writer.print("    %l{d}_packets = arith.constant {d} : i64\n", .{ n, packets });
     }
     if (selection.stages) |stages| {
-        try writer.print("    %l{d}_stages = arith.constant {d} : index\n", .{ n, stages.count });
-        try writer.print("    scf.for %l{d}_stage = %l{d}_zero to %l{d}_stages step %l{d}_one {{\n", .{ n, n, n, n });
+        try writer.print("    %l{d}_stages = arith.constant {d} : i64\n", .{ n, stages.count });
+        try writer.print("    scf.for %l{d}_stage = %l{d}_zero to %l{d}_stages step %l{d}_one : i64 {{\n", .{ n, n, n, n });
     }
+    // Every packet contains at least two elements, so the unsigned
+    // quotient fits in a positive i64 or is zero.
     const replay = region.requiresReplay();
     if (replay) {
         try writer.print("    %l{0d}_true = arith.constant true\n", .{n});
-        try writer.print("    %l{0d}_resume:2 = scf.while (%l{0d}_cursor = %l{0d}_zero, %l{0d}_ready = %l{0d}_true) : (index, i1) -> (index, i1) {{\n", .{n});
-        try writer.print("      %l{0d}_has_packet = arith.cmpi ult, %l{0d}_cursor, %l{0d}_packets : index\n", .{n});
+        try writer.print("    %l{0d}_resume:2 = scf.while (%l{0d}_cursor = %l{0d}_zero, %l{0d}_ready = %l{0d}_true) : (i64, i1) -> (i64, i1) {{\n", .{n});
+        try writer.print("      %l{0d}_has_packet = arith.cmpi ult, %l{0d}_cursor, %l{0d}_packets : i64\n", .{n});
         try writer.print("      %l{0d}_keep_going = arith.andi %l{0d}_has_packet, %l{0d}_ready : i1\n", .{n});
-        try writer.print("      scf.condition(%l{0d}_keep_going) %l{0d}_cursor, %l{0d}_ready : index, i1\n    }} do {{\n", .{n});
-        try writer.print("    ^bb0(%l{0d}_packet: index, %l{0d}_prior: i1):\n", .{n});
-    } else try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one {{\n", .{ n, n, n, n });
+        try writer.print("      scf.condition(%l{0d}_keep_going) %l{0d}_cursor, %l{0d}_ready : i64, i1\n    }} do {{\n", .{n});
+        try writer.print("    ^bb0(%l{0d}_packet: i64, %l{0d}_prior: i1):\n", .{n});
+    } else try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one : i64 {{\n", .{ n, n, n, n });
     if (region.runtime_bound != null) try bindUniforms(context, region, values, loaded_slots);
-    try writer.print("    %l{d}_packet_word = arith.index_cast %l{d}_packet : index to i64\n    %l{d}_relative = arith.muli %l{d}_packet_word, %l{d}_width : i64\n    %l{d}_index = arith.addi %l{d}_relative, %l{d}_first : i64\n", .{ n, n, n, n, n, n, n, n });
+    try writer.print("    %l{d}_relative = arith.muli %l{d}_packet, %l{d}_width : i64\n    %l{d}_index = arith.addi %l{d}_relative, %l{d}_first : i64\n", .{ n, n, n, n, n, n });
     const internal = try gpa.alloc(bool, f.insts.len);
     defer gpa.free(internal);
     @memset(internal, false);
@@ -704,17 +704,16 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try openPacketCommit(&operations, n, failed.?);
         for (pending.items) |entry| try storePacket(writer, n, region.accesses[entry.access], entry.store, width, mask_type);
         try writer.writeAll("      scf.yield\n    }\n");
-        try writer.print("    %l{0d}_next = arith.addi %l{0d}_packet, %l{0d}_one : index\n", .{n});
-        try writer.print("    %l{0d}_committed = arith.select %l{0d}_valid, %l{0d}_next, %l{0d}_packet : index\n", .{n});
-        try writer.print("    scf.yield %l{0d}_committed, %l{0d}_valid : index, i1\n    }}\n", .{n});
-        try writer.print("    %l{0d}_resume_word = arith.index_cast %l{0d}_resume#0 : index to i64\n", .{n});
-        try writer.print("    %l{0d}_processed = arith.muli %l{0d}_resume_word, %l{0d}_width : i64\n", .{n});
+        try writer.print("    %l{0d}_next = arith.addi %l{0d}_packet, %l{0d}_one : i64\n", .{n});
+        try writer.print("    %l{0d}_committed = arith.select %l{0d}_valid, %l{0d}_next, %l{0d}_packet : i64\n", .{n});
+        try writer.print("    scf.yield %l{0d}_committed, %l{0d}_valid : i64, i1\n    }}\n", .{n});
+        try writer.print("    %l{0d}_processed = arith.muli %l{0d}_resume#0, %l{0d}_width : i64\n", .{n});
         try writer.print("    %l{0d}_cleanup = arith.addi %l{0d}_processed, %l{0d}_first : i64\n", .{n});
     } else {
         try writer.writeAll("      scf.yield\n    }\n");
         if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
         if (region.runtime_bound != null or borrowed_count != null) {
-            try writer.print("    %l{0d}_cleanup = arith.muli %l{0d}_packet_count, %l{0d}_width : i64\n", .{n});
+            try writer.print("    %l{0d}_cleanup = arith.muli %l{0d}_packets, %l{0d}_width : i64\n", .{n});
         } else {
             const cleanup = region.first + packets * width;
             try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });

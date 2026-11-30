@@ -36,3 +36,6 @@ actual selected operation, exact semantic extent or first-invalid-lane rule.
   $ sed '/^  func.func.*add_i16.*simd/,/^  }$/ { /_packets = arith.constant/s/constant [0-9][0-9]*/constant 999999/; }' lowered > wrong-tail
   $ reject_integer wrong-tail wrong-Int16-semantic-extent
   wrong-Int16-semantic-extent rejected
+  $ sed -E '/_processed = arith.muli/s/(_resume#0, %l[0-9]+)_width/\1_one/' lowered > wrong-resume
+  $ reject_integer wrong-resume replay-cursor-not-scaled-by-packet-width
+  replay-cursor-not-scaled-by-packet-width rejected

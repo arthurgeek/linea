@@ -598,7 +598,6 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
             .parameter => |parameter| bounded: {
                 const upper = checkedRuntimeLimit(f, cfg, proof.preheader, parameter) orelse
                     return refused(&report, .unsupported_induction, branch.cond);
-                if (upper > std.math.maxInt(i32)) return refused(&report, .unsupported_induction, branch.cond);
                 runtime_bound = parameter;
                 break :bounded upper;
             },
