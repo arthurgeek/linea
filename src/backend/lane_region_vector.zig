@@ -308,6 +308,49 @@ fn openPacketCommit(operations: *vector.Operations, header: u32, failed: vector.
     try operations.w.print("    %l{0d}_valid = arith.xori %l{0d}_failed, %l{0d}_true : i1\n    scf.if %l{0d}_valid {{\n", .{header});
 }
 
+const StagedValue = struct {
+    value: vector.Value,
+    /// Null means every lane has a value.
+    mask: ?vector.Value,
+};
+
+fn accessType(buffer: *[40]u8, width: u32, value: vector.Value, bytes: u64) std.Io.Writer.Error![]const u8 {
+    var writer = std.Io.Writer.fixed(buffer);
+    try writer.print("vector<{d}x{c}{d}>", .{
+        width, if (value.ty.isFloat()) @as(u8, 'f') else 'i', bytes * 8,
+    });
+    return writer.buffered();
+}
+
+fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: StagedValue, width: u32, mask_type: []const u8) std.Io.Writer.Error!void {
+    var buffer: [40]u8 = undefined;
+    const ty = try accessType(&buffer, width, stored.value, access.bytes);
+    if (stored.mask) |mask| {
+        try w.print("    llvm.intr.masked.store {s}, %l{d}_pointer{d}, {s} {{alignment = {d} : i32}} : {s}, {s} into !llvm.ptr\n", .{ stored.value.text(), header, access.instruction.index(), mask.text(), access.bytes, ty, mask_type });
+    } else {
+        try w.print("    llvm.store {s}, %l{d}_pointer{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ stored.value.text(), header, access.instruction.index(), access.bytes, ty });
+    }
+}
+
+fn selectStored(operations: *vector.Operations, mask: vector.Value, written: vector.Value, prior: vector.Value, storage_type: []const u8, mask_type: []const u8) std.Io.Writer.Error!vector.Value {
+    const result = operations.fresh(written.ty, .varying);
+    try operations.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ result.text(), mask.text(), written.text(), prior.text(), mask_type, storage_type });
+    return result;
+}
+
+fn stageStore(gpa: Allocator, operations: *vector.Operations, cells: *std.AutoHashMapUnmanaged(regions.Access.Cell, StagedValue), cell: regions.Access.Cell, store: StagedValue, storage_type: []const u8, mask_type: []const u8) vector.ComputationError!void {
+    const entry = try cells.getOrPut(gpa, cell);
+    if (entry.found_existing and store.mask != null) {
+        const prior = entry.value_ptr.*;
+        entry.value_ptr.* = .{
+            .value = try selectStored(operations, store.mask.?, store.value, prior.value, storage_type, mask_type),
+            .mask = if (prior.mask) |mask| try combineMask(operations, "ori", store.mask.?, mask) else null,
+        };
+    } else {
+        entry.value_ptr.* = store;
+    }
+}
+
 pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, block: mir.BlockId) (Allocator.Error || std.Io.Writer.Error)!void {
     const region = selection.report.outcome.accepted;
     std.debug.assert(region.entry.? == block);
@@ -405,18 +448,17 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     }
     var failed: ?Value = null;
     var next_check: usize = 0;
-    var committing = false;
+    const PendingStore = struct { access: usize, store: StagedValue };
+    var pending: std.ArrayList(PendingStore) = .empty;
+    defer pending.deinit(gpa);
+    var cells: std.AutoHashMapUnmanaged(regions.Access.Cell, StagedValue) = .empty;
+    defer cells.deinit(gpa);
     for (region.blocks) |body| {
         const active = if (region.conditional) masks[body.index()] else null;
         for (f.instsOf(body)) |id| {
             if (accesses[id.index()]) |ordinal| {
                 const access = region.accesses[ordinal];
                 if (!access.writes and region.roles[id.index()] == null) continue;
-                if (access.writes and replay and !committing) {
-                    std.debug.assert(next_check == region.checked.len);
-                    try openPacketCommit(&operations, n, failed.?);
-                    committing = true;
-                }
                 const projection = f.fieldAddrOf(access.address);
                 try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), access.offset });
                 try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
@@ -431,12 +473,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 var value_buffer: [40]u8 = undefined;
                 const value_type = operations.valueType(&value_buffer, result);
                 var storage_buffer: [40]u8 = undefined;
-                var storage_writer = std.Io.Writer.fixed(&storage_buffer);
                 const needs_conversion = result.ty == .bool_ or (result.ty.integerInfo() != null and access.bytes < 8);
-                const storage_type = if (needs_conversion) ty: {
-                    try storage_writer.print("vector<{d}xi{d}>", .{ width, access.bytes * 8 });
-                    break :ty storage_writer.buffered();
-                } else value_type;
+                const storage_type = try accessType(&storage_buffer, width, result, access.bytes);
                 const mask = if (access.guarded) active.? else null;
                 if (access.writes) {
                     const value = try operations.promote(values[f.binaryOf(id).rhs.index()].?, .varying);
@@ -446,20 +484,36 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ temporary_store.text(), conversion, value.text(), value_type, storage_type });
                         break :converted temporary_store;
                     } else value;
-                    if (mask) |guard| {
-                        try writer.print("    llvm.intr.masked.store {s}, %l{d}_pointer{d}, {s} {{alignment = {d} : i32}} : {s}, {s} into !llvm.ptr\n", .{ stored.text(), n, id.index(), guard.text(), access.bytes, storage_type, mask_type });
+                    const store: StagedValue = .{ .value = stored, .mask = mask };
+                    if (replay) {
+                        // Verified unit-stride, aligned accesses to the same
+                        // array can overlap in one iteration only at one cell.
+                        try pending.append(gpa, .{ .access = ordinal, .store = store });
+                        try stageStore(gpa, &operations, &cells, access.cell(), store, storage_type, mask_type);
                     } else {
-                        try writer.print("    llvm.store {s}, %l{d}_pointer{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ stored.text(), n, id.index(), access.bytes, storage_type });
+                        try storePacket(writer, n, access, store, width, mask_type);
                     }
                 } else {
-                    const loaded = if (needs_conversion) operations.fresh(result.ty, .varying) else result;
-                    if (mask) |guard| {
-                        const passthrough = operations.fresh(result.ty, .varying);
-                        try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
-                        try writer.print("    {s} = llvm.intr.masked.load %l{d}_pointer{d}, {s}, {s} {{alignment = {d} : i32}} : (!llvm.ptr, {s}, {s}) -> {s}\n", .{ loaded.text(), n, id.index(), guard.text(), passthrough.text(), access.bytes, mask_type, storage_type, storage_type });
-                    } else {
-                        try writer.print("    {s} = llvm.load %l{d}_pointer{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{ loaded.text(), n, id.index(), access.bytes, storage_type });
-                    }
+                    const forwarded = cells.get(access.cell());
+                    const loaded = read: {
+                        var memory_mask = mask;
+                        if (forwarded) |prior| {
+                            const written = prior.mask orelse break :read prior.value;
+                            const uncovered = try combineMask(&operations, "xori", written, all.?);
+                            memory_mask = if (mask) |guard| try combineMask(&operations, "andi", guard, uncovered) else uncovered;
+                        }
+                        const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, .varying) else result;
+                        if (memory_mask) |guard| {
+                            const passthrough = operations.fresh(result.ty, .varying);
+                            try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
+                            try writer.print("    {s} = llvm.intr.masked.load %l{d}_pointer{d}, {s}, {s} {{alignment = {d} : i32}} : (!llvm.ptr, {s}, {s}) -> {s}\n", .{ source.text(), n, id.index(), guard.text(), passthrough.text(), access.bytes, mask_type, storage_type, storage_type });
+                        } else {
+                            try writer.print("    {s} = llvm.load %l{d}_pointer{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{ source.text(), n, id.index(), access.bytes, storage_type });
+                        }
+                        if (forwarded) |prior|
+                            break :read try selectStored(&operations, prior.mask.?, prior.value, source, storage_type, mask_type);
+                        break :read source;
+                    };
                     if (result.ty == .bool_) {
                         // A Bool in storage uses a byte. Match scalar loading's
                         // normalization of any nonzero byte to true.
@@ -469,7 +523,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         const conversion = if (result.ty.integerInfo().?.signed) "extsi" else "extui";
                         try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ result.text(), conversion, loaded.text(), storage_type, value_type });
                     }
-                    values[id.index()] = result;
+                    values[id.index()] = if (needs_conversion) result else loaded;
                 }
                 continue;
             }
@@ -589,7 +643,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     }
     if (replay) {
         std.debug.assert(next_check == region.checked.len);
-        if (!committing) try openPacketCommit(&operations, n, failed.?);
+        try openPacketCommit(&operations, n, failed.?);
+        for (pending.items) |entry| try storePacket(writer, n, region.accesses[entry.access], entry.store, width, mask_type);
         try writer.writeAll("      scf.yield\n    }\n");
         try writer.print("    %l{0d}_next = arith.addi %l{0d}_packet, %l{0d}_one : index\n", .{n});
         try writer.print("    %l{0d}_committed = arith.select %l{0d}_valid, %l{0d}_next, %l{0d}_packet : index\n", .{n});

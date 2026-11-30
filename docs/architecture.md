@@ -2580,11 +2580,14 @@ collection share the slice rooted at stores, branch predicates and checks.
 
 For integer addition, subtraction and multiplication, packet arithmetic uses
 widened words for narrower integers and LLVM overflow operations for 64-bit
-integers. Admission proves that all potentially failing checks execute before
-any array store. Each full packet reduces its active overflow masks before
-committing stores. If a packet fails, its cursor still names its first
-iteration, so the scalar loop reports the failure at the original operation
-in iteration order. Earlier valid packets stay committed.
+integers. A packet with potentially failing operations stages its array
+stores. Later reads of the same cell forward the latest staged value for
+each lane and read memory only for lanes with no staged value. The dependence
+proof forbids memory conflicts across iterations. The packet commits stores
+in region order once every active lane passes its checks. If a packet fails,
+its cursor still names its first iteration, so the scalar loop reports the
+failure at the original operation in iteration order. Earlier valid packets
+stay committed.
 
 Integer division and remainder substitute a safe divisor in lanes with a
 zero divisor or a signed minimum divided by minus one. The packet records

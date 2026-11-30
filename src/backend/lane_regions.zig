@@ -16,6 +16,7 @@ pub const Sequential = union(enum) {
 };
 pub const Access = struct {
     pub const Origin = enum { fresh_local, readonly_parameter };
+    pub const Cell = struct { storage: mir.LocalId, offset: i128 };
     instruction: mir.InstId,
     address: mir.InstId,
     storage: mir.LocalId,
@@ -26,6 +27,10 @@ pub const Access = struct {
     extent: u64,
     writes: bool,
     guarded: bool,
+
+    pub fn cell(self: Access) Cell {
+        return .{ .storage = self.storage, .offset = self.offset };
+    }
 };
 pub const Region = struct {
     entry: ?mir.BlockId = null,
@@ -538,7 +543,6 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     var requests: std.ArrayList(lanes.Request) = .empty;
     var conditions: std.ArrayList(mir.InstId) = .empty;
     var checked: std.ArrayList(mir.InstId) = .empty;
-    var array_store_seen = false;
     const roles = try temporary.alloc(?lanes.Role, f.insts.len);
     @memset(roles, null);
     const loads = try retained.alloc(?mir.InstId, f.insts.len);
@@ -621,7 +625,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         (f.tagOf(check.value) == .div or f.tagOf(check.value) == .rem) and
                         packetCheck(f, id);
                     if (!prepared.safeCheck(id) and !division_result) {
-                        if (array_store_seen or !packetCheck(f, id)) return refused(&report, .unsupported_operation, id);
+                        if (!packetCheck(f, id)) return refused(&report, .unsupported_operation, id);
                         try checked.append(retained, id);
                     }
                     roles[id.index()] = roles[check.value.index()] orelse return refused(&report, .unsupported_operation, id);
@@ -633,7 +637,6 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 .field_addr => {},
                 .load_indirect, .store_indirect => {
                     const writes = f.tagOf(id) == .store_indirect;
-                    array_store_seen = array_store_seen or writes;
                     const address = if (writes) f.binaryOf(id).lhs else f.unaryOf(id);
                     if (f.tagOf(address) != .field_addr) return refused(&report, .unsupported_access, id);
                     const projection = f.fieldAddrOf(address);
@@ -682,7 +685,6 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         return refused(&report, .unsupported_operation, id);
                     if (f.tagOf(id) == .div or f.tagOf(id) == .rem) {
                         if (f.typeOf(id).integerInfo()) |integer| if (integer.signed) {
-                            if (array_store_seen) return refused(&report, .unsupported_operation, id);
                             try checked.append(retained, id);
                         };
                     }
