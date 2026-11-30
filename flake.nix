@@ -170,7 +170,7 @@
             # takes LLVM IR as an input language -- so no assembler of our own
             # appears here.
             pkgs.llvmPackages.mlir
-            # Target-selected forced-loop vectorization, including -O0.
+            # LLVM target queries and post-lowering optimization tools.
             pkgs.llvmPackages.llvm
             targetPlanner
             pkgs.vulkan-headers

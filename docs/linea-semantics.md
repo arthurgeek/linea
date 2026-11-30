@@ -2763,7 +2763,8 @@ sequential computation, remainder handling and target legalization remain
 permitted; failure to lower is not evidence of a sequential dependency.
 For example, a read-only scan that uses each observation to decide whether
 to return can preserve the first matching index or first reported failure
-through scalar execution.
+through scalar execution. The compiler must account for the effects of the
+scan's predicate helpers, including helpers called transitively.
 
 After the compiler has constructed an explicit vector implementation, it may
 check borrowed memory extents and overlap at runtime. If those checks establish

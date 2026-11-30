@@ -2489,14 +2489,6 @@ from entry edges. Lane region analysis establishes the legality of explicit
 SIMD. The target backend legalizes the resulting vector IR and selects
 instructions.
 
-An ordered early exit can keep a scan in scalar MIR when a numerical element
-feeds its predicate and the loop publishes no element results. Scalar
-predicate helpers use the numerical-body proof with uniform parameters.
-Aggregate predicate helpers need an effect proof over every reachable callee.
-The proof admits writes confined to private aggregate storage and preserves
-scalar checks. Unproved effects receive a diagnostic at the predicate call
-with the selected path to the blocking operation.
-
 For builtin numeric array lending walks, lowering indexes each active qualified
 element's exact managed address to its owning loop frame. The shared indirect
 read and write paths mark a request when the qualified place is accessed.
@@ -2568,16 +2560,21 @@ only memory effects are reading and replacing each element of the same private
 array at the same affine address. Its call must consume that read, and the
 store must consume the call result. The packet loop calls the lifted leaf
 once per stage for each full packet. The original scalar loop handles the tail
-and still executes the full composition for each remaining element. All other
-admitted regions use the ordinary packet schedule with the lifted call graph.
+and still executes the full composition for each remaining element. The
+current scheduling heuristic requires at least 32 stages and at least that
+many full packets. All other admitted regions use the ordinary packet
+schedule with the lifted call graph.
 
 Lane region analysis can retain a diagnostic-free scalar observation when an
 array element feeds a branch that returns early. It traces the return
 predicates through MIR values and local snapshots, accounts for calls and
 predicate argument storage, and rules out array writes. Scalar predicate calls
-must have a known target and pass the transitive numerical body proof. The
-decision preserves the first observable return. It stays separate from refusal
-to lower a data-parallel computation.
+must have a known target and pass the transitive numerical-body proof with
+uniform parameters. Aggregate-returning predicates require an effect proof
+over every reachable helper. The proof admits writes confined to private
+aggregate storage and preserves scalar checks. An unproved effect produces a
+diagnostic at the predicate call, with the selected path to the blocking
+operation. The ordered traversal preserves the first observable return.
 
 A loop can also retain scalar order when its only store supplies the next
 iteration's read and the read feeds the store's value. The proof checks
@@ -2829,10 +2826,10 @@ the shared Tool enumeration owns command spelling and outcome-cache stamps.
 Admitted source-loop regions carry explicit vector loads, operations and
 stores before dialect conversion. LLVM can optimize this vector IR at the
 selected `cc` optimization level. Standard-library mask comparisons and
-selection use the same region lowering as user-written loops. The dedicated array
-arithmetic emitter uses scalar SCF loops with vectorization metadata, which
-the ordinary LLVM optimization pipeline can consume. Requested and ordinary
-source-loop tests can also build with both LLVM vectorizers disabled.
+selection use the same region lowering as user-written loops. Whole-array
+arithmetic enters that lowering through ordinary counted MIR. The GPU backend
+uses its independent device profile on the same verified MIR. Requested and
+ordinary source-loop tests can also build with both LLVM vectorizers disabled.
 The source-loop Transform schedule exposes recorded ordinary callback
 calls at `-O2` and `-O3`. Its annotations identify producer-selected sites
 for inlining and carry no purity or independence guarantee.
