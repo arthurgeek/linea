@@ -63,10 +63,12 @@ pub enum RenderMode {
 }
 
 pub enum Event {
+    Idle,
     Quit,
     Resize,
     Reset,
     Zoom(Float32, Float32, Bool),
+    Pan(Float32, Float32),
     Select(RenderMode),
 }
 
@@ -112,7 +114,7 @@ impl Window {
         .Ok(())
     }
 
-    pub fn wait(inout self: Self) -> Result[Event, WindowError] {
+    pub fn next(inout self: Self) -> Result[Event, WindowError] {
         var x = UInt32(0)
         var y = UInt32(0)
         match mandelbrot_sdl_event(self.handle, &x, &y) {
@@ -124,6 +126,8 @@ impl Window {
             5 => .Ok(.Select(.Cpu)),
             6 => .Ok(.Select(.Vulkan)),
             7 => .Ok(.Select(.Simd)),
+            8 => .Ok(.Pan(Float32.from_bits(x), Float32.from_bits(y))),
+            9 => .Ok(.Idle),
             _ => .Err(.PresentationFailed),
         }
     }

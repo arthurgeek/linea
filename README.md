@@ -14,11 +14,13 @@ with Vulkan compute for GPU execution. Linea is unreleased and changes without n
 ## Showcase: GPU Mandelbrot in an SDL window
 
 The [Mandelbrot example](examples/mandelbrot/) renders at the SDL3 window's
-pixel size, including on HiDPI displays. Scroll over any point to zoom.
-Press **1** for four CPU workers, **2** for Vulkan, or **3** for four CPU
-workers with explicit SIMD. The overlay shows the active mode and render FPS.
-The renderer and benchmarks share one ordinary escape-count function. SIMD
-lanes and GPU invocations can exit the loop at different iterations. Linea
+pixel size, including on HiDPI displays. Scroll over any point to zoom and
+drag to pan. Press **1** for four CPU workers, **2** for Vulkan, or **3** for four CPU
+workers with explicit SIMD. The overlay measures how many newly computed
+full-resolution frames the selected mode presents per second.
+The window's CPU and GPU modes share one ordinary escape-color function.
+The escape-count benchmark uses the same recurrence. SIMD lanes and GPU
+invocations can exit the loop at different iterations. Linea
 compiles the shader and the ordinary functions it calls to SPIR-V.
 
 ![Mandelbrot rendered by the Linea Vulkan compute shader in an SDL3 window](examples/mandelbrot/mandelbrot.png)
@@ -30,7 +32,7 @@ nix develop -c linea run -O3 examples/mandelbrot
 Add `-- --simd` to start the window in CPU SIMD mode. Use `-- --simd --headless`
 to render and verify one image on an SDL memory surface.
 
-The shared [escape function](examples/mandelbrot/fractal/fractal.lin) uses
+The [escape-count function](examples/mandelbrot/fractal/fractal.lin) uses
 mutable local values and an ordinary early exit.
 
 ```linea
@@ -61,7 +63,7 @@ pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
 
 The [windowed application](examples/mandelbrot/main.lin) calls the ordinary
 `shade` function across two device-resident coordinate grids. `shade` calls
-`escape_rounds` and chooses a color on the GPU. The application downloads the
+`escape_color` and chooses a color on the GPU. The application downloads the
 result, unpacks it to RGBA, and passes borrowed bytes through the example's
 [SDL3 C binding](examples/mandelbrot/sdl/sdl.lin). The `defer let` bindings settle
 the owned device and host buffers.

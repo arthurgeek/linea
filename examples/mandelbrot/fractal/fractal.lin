@@ -26,6 +26,37 @@ pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
     rounds
 }
 
+pub fn escape_color(real: Float32, imaginary: Float32) -> Float32 {
+    var zr = Float32(0.0)
+    var zi = Float32(0.0)
+    var rounds = Float32(0.0)
+
+    // Iterate z = z² + c until z leaves the radius-two disk.
+    while rounds < round_limit() {
+        let zr_squared = zr * zr
+        let zi_squared = zi * zi
+        if zr_squared + zi_squared > 4.0 {
+            break
+        }
+
+        zi = 2.0 * zr * zi + imaginary
+        zr = zr_squared - zi_squared + real
+        rounds += 1.0
+    }
+    if rounds == round_limit() {
+        return -1.0
+    }
+    // A rational approximation to the fractional escape count. Near
+    // the escape radius it approaches one additional round.
+    let squared = zr * zr + zi * zi
+    let magnitude = if squared > 128.0 {
+        128.0
+    } else {
+        squared
+    }
+    rounds + (16.0 - magnitude) / (magnitude + 8.0)
+}
+
 pub fn escape_row[let count: UInt64](real: [Float32; count], imaginary: Float32) -> [Float32; count] {
     var row: [Float32; count] = mem.filled(0.0)
     for column in UInt64(0)..count {
@@ -112,6 +143,14 @@ impl Viewport {
         self.imaginary_at_fraction((Float32(row) + 0.5) / Float32(height))
     }
 
+    pub fn pan(self: Self, dx: Float32, dy: Float32, aspect: Float32) -> Self {
+        Viewport {
+            center_real = self.center_real - dx * aspect * self.span,
+            center_imaginary = self.center_imaginary + dy * self.span,
+            span = self.span,
+        }
+    }
+
     pub fn zoom(self: Self, x: Float32, y: Float32, aspect: Float32, inward: Bool) -> Self {
         let proposed = if inward {
             self.span * 0.8
@@ -133,4 +172,20 @@ impl Viewport {
             span = span,
         }
     }
+}
+
+test "dragging moves the original point by the cursor displacement" {
+    let before = Viewport.initial()
+    let after = before.pan(0.25, 0.125, 1.5)
+    let real_error = before.real_at_fraction(0.25, 1.5) - after.real_at_fraction(0.5, 1.5)
+    let imaginary_error = before.imaginary_at_fraction(0.375) - after.imaginary_at_fraction(0.5)
+    testing.assert(real_error < 0.000001 && real_error > -0.000001, "dragging moved a point by the wrong horizontal distance")?
+    testing.assert(imaginary_error < 0.000001 && imaginary_error > -0.000001, "dragging moved a point by the wrong vertical distance")?
+}
+
+test "escape color varies between points escaping in the same round" {
+    let left = escape_color(2.5, 0.0)
+    let right = escape_color(3.0, 0.0)
+    testing.assert(escape_rounds(2.5, 0.0) == escape_rounds(3.0, 0.0) && left > right, "the escape radius did not subdivide the color band")?
+    testing.assert_eq(escape_color(0.0, 0.0), Float32(-1.0), "the interior marker changed")?
 }

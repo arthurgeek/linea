@@ -31,40 +31,36 @@ fn rgb(red: Float32, green: Float32, blue: Float32) -> Float32 {
 }
 
 fn shade(real: Float32, imaginary: Float32) -> Float32 {
-    palette(fractal.escape_rounds(real, imaginary))
+    palette(fractal.escape_color(real, imaginary))
 }
 
-// Each escape count advances along the gradient. Channel steps are integral
-// so the packed RGB word still fits exactly in the shader's Float32 result.
-fn palette(rounds: Float32) -> Float32 {
-    if rounds == fractal.round_limit() {
+fn channel(value: Float32) -> Float32 {
+    // Nearest integer for a channel in [0, 255], using the Float32 spacing
+    // at 3 * 2^22. This keeps packed RGB exact on the device.
+    (12582912.0 + value) - 12582912.0
+}
+
+fn palette(escape: Float32) -> Float32 {
+    if escape < 0.0 {
         return rgb(9.0, 7.0, 28.0)
     }
-    if rounds <= 1.0 {
-        return rgb(16.0, 0.0, 43.0)
+    if escape <= 5.0 {
+        return rgb(channel(10.0 + 16.0 * escape), channel(4.0 + 6.0 * escape), channel(33.0 + 25.0 * escape))
     }
-    if rounds <= 5.0 {
-        let step = rounds - 2.0
-        return rgb(26.0 + 16.0 * step, 8.0 * step, 57.0 + 32.0 * step)
+    if escape <= 11.0 {
+        let t = escape - 5.0
+        return rgb(channel(90.0 + 22.0 * t), channel(34.0 + 19.0 * t), channel(158.0 + 14.0 * t))
     }
-    if rounds <= 8.0 {
-        let step = rounds - 6.0
-        return rgb(99.0 + 29.0 * step, 42.0 + 18.0 * step, 170.0 + 25.0 * step)
+    if escape <= 23.0 {
+        let t = escape - 11.0
+        return rgb(channel(222.0 + 2.5 * t), channel(148.0 + 3.0 * t), channel(242.0 - 4.0 * t))
     }
-    if rounds <= 13.0 {
-        let step = rounds - 9.0
-        return rgb(172.0 + 13.0 * step, 90.0 + 20.0 * step, 228.0 + 6.0 * step)
+    if escape <= 36.0 {
+        let t = (escape - 23.0) / 13.0
+        return rgb(channel(252.0 + 3.0 * t), channel(184.0 + 25.0 * t), channel(194.0 - 91.0 * t))
     }
-    if rounds <= 21.0 {
-        let step = rounds - 14.0
-        return rgb(227.0 + 4.0 * step, 172.0 + step, 249.0 - 6.0 * step)
-    }
-    if rounds <= 34.0 {
-        let step = rounds - 22.0
-        return rgb(255.0, 181.0 + 2.0 * step, 198.0 - 8.0 * step)
-    }
-    let step = rounds - 35.0
-    rgb(255.0, 209.0 + step, 104.0 + 3.0 * step)
+    let t = escape - 36.0
+    rgb(255.0, channel(209.0 + t), channel(103.0 + 3.0 * t))
 }
 
 fn rgba_byte(color: Float32, channel: UInt64) -> UInt8 {
@@ -182,30 +178,42 @@ fn show_window(initial_mode: sdl.RenderMode) -> Result[(), DemoError] {
         io.eprintln("Vulkan unavailable. Using CPU SIMD.")
         mode = .Simd
     }
-    while true {
+    var running = true
+    while running {
         let (width, height, supersample) = &window.begin_frame()?
-        if width != 0 && height != 0 {
+        while true {
+            match &window.next()? {
+                Idle => break,
+                Quit => {
+                    running = false
+                    break
+                },
+                Resize => {},
+                Reset => {
+                    view = fractal.Viewport.initial()
+                },
+                Zoom(x, y, inward) => {
+                    if width != 0 && height != 0 {
+                        view = view.zoom(x, y, Float32(width) / Float32(height), inward)
+                    }
+                },
+                Pan(dx, dy) => {
+                    if width != 0 && height != 0 {
+                        view = view.pan(dx, dy, Float32(width) / Float32(height))
+                    }
+                },
+                Select(selected) => {
+                    if selected == .Vulkan && device.is_err() {
+                        io.eprintln("Vulkan unavailable. Keeping the current renderer.")
+                    } else {
+                        mode = selected
+                    }
+                },
+            }
+        }
+        if running && width != 0 && height != 0 {
             defer let pixels = window_pixels(view, width, height, supersample, mode, device)?
             &window.draw(pixels.as_slice(), width, height, mode)?
-        }
-        match &window.wait()? {
-            Quit => break,
-            Resize => {},
-            Reset => {
-                view = fractal.Viewport.initial()
-            },
-            Zoom(x, y, inward) => {
-                if width != 0 && height != 0 {
-                    view = view.zoom(x, y, Float32(width) / Float32(height), inward)
-                }
-            },
-            Select(selected) => {
-                if selected == .Vulkan && device.is_err() {
-                    io.eprintln("Vulkan unavailable. Keeping the current renderer.")
-                } else {
-                    mode = selected
-                }
-            },
         }
     }
     .Ok(())
@@ -272,7 +280,7 @@ test "the GPU shader selects the expected colors" {
     }
     let real = [Float32(0.0), 3.0, 1.0]
     let imaginary = [Float32(0.0), 0.0, 0.0]
-    let expected: [UInt8; 12] = [9, 7, 28, 255, 16, 0, 43, 255, 42, 8, 89, 255]
+    let expected: [UInt8; 12] = [9, 7, 28, 255, 33, 12, 68, 255, 54, 20, 101, 255]
     defer let x = device.upload(real.as_slice(), [UInt64(3)]).unwrap()
     defer let y = device.upload(imaginary.as_slice(), [UInt64(3)]).unwrap()
     defer let image = x.zip_with(y, shade).unwrap()

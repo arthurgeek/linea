@@ -237,3 +237,46 @@ test "Mandelbrot GPU matches the CPU frame bit for bit" {
     }
     .Ok(())
 }
+
+// The drawable used for the application comparison is the initial window on
+// a 2x display. Render its complete RGBA frame without SDL presentation.
+let drawable_width: UInt64 = 1920
+
+let drawable_height: UInt64 = 1536
+
+fn bench_window_cpu(simd: Bool) -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let view = bench.black_box(fractal.Viewport.initial())
+    bench.try_iter(
+        [view, simd] |_iteration| -> Result[(), mem.Oom] {
+            defer let pixels = bench.black_box(cpu_pixels(view, drawable_width, drawable_height, simd)?)
+            .Ok(())
+        },
+    )
+}
+
+bench "Mandelbrot window four workers (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    bench_window_cpu(false)
+}
+
+bench "Mandelbrot window four workers + SIMD (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    bench_window_cpu(true)
+}
+
+@derive(Display, Release, From[gpu.GpuError], From[bench.SampleError[DemoError]])
+enum WindowBenchmarkError {
+    Device(gpu.GpuError),
+    Sampling(bench.SampleError[DemoError]),
+}
+
+bench "Mandelbrot window Vulkan (1920 x 1536)" -> Result[bench.Measurement, WindowBenchmarkError] {
+    let view = bench.black_box(fractal.Viewport.initial())
+    defer let device = gpu.Device.open()?
+    .Ok(
+        bench.try_iter(
+            [view, device] |_iteration| -> Result[(), DemoError] {
+                defer let pixels = bench.black_box(gpu_pixels(device, view, drawable_width, drawable_height)?)
+                .Ok(())
+            },
+        )?,
+    )
+}

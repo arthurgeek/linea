@@ -3,16 +3,18 @@
 One ordinary Linea function computes the escape count for every point. The
 window renders at the drawable's physical pixel size and recomputes the
 viewport when resized. Standard-density windows average four subpixel samples
-per pixel. HiDPI windows sample every physical pixel. Different escape counts
-get distinct shades.
+per pixel. HiDPI windows sample every physical pixel. The palette interpolates
+colors using the distance beyond the escape radius.
 
-- Scroll to zoom at the cursor. Press **R** to reset the view.
+- Scroll to zoom at the cursor, then drag with the left button to pan.
+  Press **R** to reset the view.
 - Press **1** for four CPU workers, **2** for Vulkan, or **3** for four CPU
   workers with explicit SIMD. The viewport stays in place when you switch.
 - Press **Escape** or close the window to quit.
 
-The overlay reports the mode and the rate implied by the last frame's
-compute and upload time. The window only computes a new frame when needed.
+The overlay shows the active mode, the measured rate of newly computed
+full-resolution frames presented to SDL, and the last frame's generation
+and presentation time. The loop pauses while the window is minimized.
 
 The development shell supplies SDL3 and the Vulkan tools. From the repository
 root with a built Linea compiler, run:
