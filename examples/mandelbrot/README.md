@@ -30,10 +30,13 @@ nix develop -c linea test examples/mandelbrot
 nix develop -c linea test examples/mandelbrot/sdl
 ```
 
-The benchmarks compute the same 640 × 360 escape-count frame with one CPU
-thread, four CPU workers, explicit CPU SIMD, resident GPU computation, and
-GPU computation with readback. The SIMD case stores its output in one
-contiguous buffer. The other CPU cases allocate rows separately.
+The benchmarks compute the same 640 × 360 escape-count frame. The ordinary
+and SIMD contiguous CPU cases use the same renderer and storage. Their
+callers differ only in the real-axis qualification. The matching four-worker
+cases map rows across tasks and store fixed-size rows in one vector. They also
+differ only in the real-axis qualification.
+The original one-thread and four-worker CPU cases allocate each row separately.
+The GPU cases measure device-resident output and output with readback.
 
 ```sh
 nix develop -c linea bench -O3 examples/mandelbrot

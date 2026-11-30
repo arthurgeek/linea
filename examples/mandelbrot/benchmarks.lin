@@ -62,7 +62,7 @@ bench "Mandelbrot CPU four workers" -> Result[bench.Measurement, bench.SampleErr
     bench_cpu(.Threads(4))
 }
 
-fn render_cpu_simd(real: RealAxis, imaginary: [Float32; frame_height]) -> Result[mem.Vec[Float32], mem.Oom] {
+fn render_cpu_contiguous(real: RealAxis, imaginary: [Float32; frame_height]) -> Result[mem.Vec[Float32], mem.Oom] {
     var output = mem.Vec.filled(frame_pixels, Float32(0.0))?
     for y in UInt64(0)..frame_height {
         let row = fractal.escape_row(real, imaginary[y])
@@ -73,15 +73,67 @@ fn render_cpu_simd(real: RealAxis, imaginary: [Float32; frame_height]) -> Result
     .Ok(output)
 }
 
-bench "Mandelbrot CPU SIMD" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
-    let (real, imaginary) = bench.black_box(frame_axes())
-    let requested: @simd [Float32; frame_width] = real
+fn bench_cpu_contiguous(real: RealAxis, imaginary: [Float32; frame_height]) -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
     bench.try_iter(
-        [requested, imaginary] |_iteration| -> Result[(), mem.Oom] {
-            defer let output = bench.black_box(render_cpu_simd(requested, imaginary)?)
+        [real, imaginary] |_iteration| -> Result[(), mem.Oom] {
+            defer let output = bench.black_box(render_cpu_contiguous(real, imaginary)?)
             .Ok(())
         },
     )
+}
+
+bench "Mandelbrot CPU contiguous" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let (real, imaginary) = bench.black_box(frame_axes())
+    bench_cpu_contiguous(real, imaginary)
+}
+
+bench "Mandelbrot CPU SIMD" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let (real, imaginary) = bench.black_box(frame_axes())
+    let requested: @simd [Float32; frame_width] = real
+    bench_cpu_contiguous(requested, imaginary)
+}
+
+struct FrameRow {
+    counts: RealAxis,
+}
+
+impl Release for FrameRow {
+    fn release(sink self: Self) {
+        let FrameRow { counts: _ } = self
+    }
+}
+
+fn render_cpu_parallel_rows(real: RealAxis, imaginary: [Float32; frame_height]) -> Result[mem.Vec[FrameRow], mem.Oom] {
+    let rows = mem.Vec.from_fn(frame_height, |index| index)?
+    .Ok(
+        task.map(
+            .Threads(4),
+            rows,
+            [sink real = copy(real), sink imaginary = copy(imaginary)] |sink y| {
+                FrameRow { counts = fractal.escape_row(real, imaginary[y]) }
+            },
+        ),
+    )
+}
+
+fn bench_cpu_parallel_rows(real: RealAxis, imaginary: [Float32; frame_height]) -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    bench.try_iter(
+        [real, imaginary] |_iteration| -> Result[(), mem.Oom] {
+            defer let output = bench.black_box(render_cpu_parallel_rows(real, imaginary)?)
+            .Ok(())
+        },
+    )
+}
+
+bench "Mandelbrot CPU four workers contiguous rows" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let (real, imaginary) = bench.black_box(frame_axes())
+    bench_cpu_parallel_rows(real, imaginary)
+}
+
+bench "Mandelbrot CPU four workers + SIMD" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let (real, imaginary) = bench.black_box(frame_axes())
+    let requested: @simd [Float32; frame_width] = real
+    bench_cpu_parallel_rows(requested, imaginary)
 }
 
 @derive(Display, Release, From[mem.Oom], From[gpu.GpuError], From[bench.SampleError[gpu.GpuError]])
@@ -137,12 +189,23 @@ test "Mandelbrot CPU SIMD matches the entire ordinary frame bit for bit" {
     let (real, imaginary) = frame_axes()
     let requested: @simd [Float32; frame_width] = copy(real)
     defer let expected = render_cpu(.Sequential, real, imaginary).unwrap()
-    defer let packed = render_cpu_simd(requested, imaginary).unwrap()
+    defer let plain = render_cpu_contiguous(real, imaginary).unwrap()
+    defer let packed = render_cpu_contiguous(requested, imaginary).unwrap()
+    defer let parallel_plain = render_cpu_parallel_rows(real, imaginary).unwrap()
+    defer let parallel = render_cpu_parallel_rows(requested, imaginary).unwrap()
     testing.assert_eq(expected.length(), frame_height, "ordinary frame row count")?
+    testing.assert_eq(plain.length(), frame_pixels, "ordinary contiguous frame size")?
     testing.assert_eq(packed.length(), frame_pixels, "SIMD frame size")?
+    testing.assert_eq(parallel_plain.length(), frame_height, "ordinary parallel frame row count")?
+    testing.assert_eq(parallel.length(), frame_height, "parallel SIMD frame row count")?
     for y in UInt64(0)..frame_height {
         for x in UInt64(0)..frame_width {
-            testing.assert_eq(packed[y * frame_width + x].to_bits(), expected[y][x].to_bits(), "SIMD pixel escape count differs")?
+            let index = y * frame_width + x
+            let want = expected[y][x].to_bits()
+            testing.assert_eq(plain[index].to_bits(), want, "ordinary contiguous pixel escape count differs")?
+            testing.assert_eq(packed[index].to_bits(), want, "SIMD pixel escape count differs")?
+            testing.assert_eq(parallel_plain[y].counts[x].to_bits(), want, "ordinary parallel pixel escape count differs")?
+            testing.assert_eq(parallel[y].counts[x].to_bits(), want, "parallel SIMD pixel escape count differs")?
         }
     }
 }
