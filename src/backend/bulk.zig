@@ -325,6 +325,8 @@ pub const Candidate = struct {
     ambiguous: bool = false,
 };
 
+/// Scalar schedules apply to ordinary functions. Explicit requests use the
+/// verified lane planner, which can reuse the composition proof.
 /// One module callgraph scan records only actual function-address operands.
 /// Unknown runtime callers retain the guarded ordinary path. Competing known
 /// targets deterministically disable the optimization rather than choosing by
@@ -338,7 +340,7 @@ pub const Index = struct {
         errdefer result.deinit(gpa);
         for (module.functions, 0..) |*f, i| {
             const id = mir.FunctionId.at(@intCast(i));
-            if (module.isExternal(id)) continue;
+            if (module.isExternal(id) or f.loop_requests.len != 0) continue;
             if (arrayMap(module, f)) |shape| try result.maps.put(gpa, id, .{ .shape = shape });
         }
         try result.collectDynamic(gpa, module);
@@ -377,7 +379,7 @@ pub const Index = struct {
         defer proofs.deinit();
         for (module.functions, 0..) |*f, ordinal| {
             const function = mir.FunctionId.at(@intCast(ordinal));
-            if (module.isExternal(function)) continue;
+            if (module.isExternal(function) or f.loop_requests.len != 0) continue;
             const walk = (try dynamic.discover(gpa, module, function)) orelse continue;
             try walks.append(gpa, walk);
             try proofs.collectCursor(f.callOf(walk.next).func, f.typeOf(walk.callback), walk.payload_offset);

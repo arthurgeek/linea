@@ -2468,8 +2468,9 @@ The metadata supplies no hardware width, aliasing assumption, dependence proof
 or bounds witness. It cannot erase a check or widen GPU admission. Verification
 checks block references, jump destinations and unique latches; the storage
 verifier reuses its existing dominator index to distinguish reachable backedges
-from entry edges. The target backend remains responsible for vectorization
-legality and instruction selection.
+from entry edges. Lane region analysis establishes the legality of explicit
+SIMD. The target backend legalizes the resulting vector IR and selects
+instructions.
 
 For builtin numeric array lending walks, lowering indexes each active qualified
 element's exact managed address to its owning loop frame. The shared indirect
@@ -2520,12 +2521,13 @@ the proof. Fixed-array mapping additionally requires the complete private
 snapshot, exact same-index read/write walk and returned storage pattern.
 No source declaration spelling participates in recognition.
 
-For a unique known callback, emission guards its actual function address and
-retains the original MIR implementation as fallback for other callbacks. The
-fast helper takes a full private input snapshot, applies source-counted stages
-to same-index elements, then copies the completed result outward. This preserves
-arbitrary caller input/output overlap. The scalar bulk helper carries source
-stage and lane bounds in SCF, with no chosen hardware width.
+For an ordinary function with a unique known callback, emission guards its
+actual function address and retains the original MIR implementation as fallback
+for other callbacks. The fast helper takes a full private input snapshot,
+applies source-counted stages to same-index elements, then copies the completed
+result outward. This preserves arbitrary caller input/output overlap.
+The scalar bulk helper carries source stage and lane bounds in SCF, with no
+chosen hardware width.
 Before accepting a leaf family, a module-owned work table counts its source
 instructions, locals and blocks and the copies requested by all eligible maps.
 All maps in that family qualify together only when added leaf-copy work is

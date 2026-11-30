@@ -12955,29 +12955,14 @@ test "simd source lending loops retain actual qualified element accesses" {
     try testing.expectEqual(@as(usize, 1), observed);
 }
 
-test "bulk array map proof serves ordinary and requested source without source name matching" {
+test "scalar bulk array map optimization is restricted to ordinary source" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     var sink = Sink.init(gpa);
-    const source =
-        \\import std.iter
-        \\import std.num
-        \\use iter.Sequence
-        \\use num.Mappable
-        \\fn stage(value: Float32) -> Float32 { value * 0.75 + (value * value) * 0.125 }
-        \\fn compute(value: Float32) -> Float32 { stage(stage(stage(value))) }
-        \\fn transform(values: [Float32; 17]) -> [Float32; 17] { values.map(compute) }
-        \\fn main() -> UInt8 {
-        \\ let values: [Float32; 17] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-        \\ let requested: @simd [Float32; 17] = copy(values)
-        \\ let plain = transform(values)
-        \\ let packed = transform(requested)
-        \\ if plain[0].to_bits() == packed[0].to_bits() { 0 } else { 1 }
-        \\}
-    ;
+    const source = try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/array_bulk_chain/main.lin");
     var table: FileTable = .empty;
     var names: Interner = .empty;
     const program = try prefix.loadFromMemory(gpa, &table, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .program, .borrow);
@@ -12995,7 +12980,7 @@ test "bulk array map proof serves ordinary and requested source without source n
     defer gpa.free(summaries);
     var candidates = try bulk.Index.init(gpa, &module);
     defer candidates.deinit(gpa);
-    try testing.expectEqual(@as(u32, 2), candidates.maps.count());
+    try testing.expectEqual(@as(u32, 1), candidates.maps.count());
     var candidate_iterator = candidates.maps.valueIterator();
     while (candidate_iterator.next()) |candidate| {
         try testing.expect(!candidate.ambiguous);
@@ -13026,7 +13011,6 @@ test "bulk array map proof serves ordinary and requested source without source n
         var stage_definitions: usize = 0;
         var generated_definitions: usize = 0;
         var optimized: usize = 0;
-        var requested_calls: usize = 0;
         var definitions = std.mem.splitSequence(u8, emitted.written(), "\n  func.func ");
         while (definitions.next()) |definition| {
             const header_end = std.mem.indexOfScalar(u8, definition, '\n') orelse continue;
@@ -13042,12 +13026,11 @@ test "bulk array map proof serves ordinary and requested source without source n
             try testing.expectEqual(@as(usize, 2), std.mem.count(u8, definition, "scf.for "));
             try testing.expect(std.mem.indexOf(u8, definition, "vector<") == null);
             optimized += std.mem.count(u8, definition, "linea.inline_optimized");
-            requested_calls += std.mem.count(u8, definition, "always_inline");
         }
-        try testing.expectEqual(@as(usize, 2), stage_definitions);
-        try testing.expectEqual(@as(usize, 4), generated_definitions);
+        try testing.expectEqual(@as(usize, 1), stage_definitions);
+        try testing.expectEqual(@as(usize, 2), generated_definitions);
         try testing.expectEqual(@as(usize, 1), optimized);
-        try testing.expectEqual(@as(usize, 1), requested_calls);
+        try testing.expect(std.mem.indexOf(u8, emitted.written(), "llvm.loop_annotation<vectorize") == null);
         if (sanitize == null) {
             const io = testing.io;
             const tools = @import("toolchain.zig");
@@ -13063,7 +13046,7 @@ test "bulk array map proof serves ordinary and requested source without source n
                 return error.BulkStageCodegenFailed;
             }
             const llvm = try std.Io.Dir.cwd().readFileAlloc(io, llvm_path, gpa, .unlimited);
-            try testing.expect(std.mem.indexOf(u8, llvm, "fmul <") != null);
+            try testing.expect(std.mem.indexOf(u8, llvm, "fmul <") == null);
             try testing.expect(std.mem.indexOf(u8, llvm, "llvm.fma") == null);
         }
     }
@@ -13089,11 +13072,10 @@ test "bulk array map proof serves ordinary and requested source without source n
     while (planned.next()) |entry| {
         const id = entry.key_ptr.*;
         const plan = plans.get(id) orelse continue;
-        const ordinal: u32 = if (module.functionOf(id).loop_requests.len == 0) 0 else 1;
-        try mlir.BulkTest.entries(&bridged.writer, &module, id, ordinal, plan);
+        try mlir.BulkTest.entries(&bridged.writer, &module, id, plan);
         bridges += 1;
     }
-    try testing.expectEqual(@as(usize, 2), bridges);
+    try testing.expectEqual(@as(usize, 1), bridges);
     try bridged.writer.writeAll("}\n");
     var native_tmp = testing.tmpDir(.{});
     defer native_tmp.cleanup();

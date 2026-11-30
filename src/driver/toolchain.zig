@@ -499,7 +499,7 @@ fn buildWithVectorization(gpa: std.mem.Allocator, io: std.Io, opts: Options, vec
 }
 
 /// Internal qualification control: explicit vector lowering must work without
-/// either automatic vectorizer, including the requested-loop preparation pass.
+/// LLVM's loop and SLP vectorizers.
 /// This does not add a public compilation mode or alter production defaults.
 pub fn buildWithoutAutomaticVectorizers(gpa: std.mem.Allocator, io: std.Io, opts: Options) !?Failure {
     return buildWithVectorization(gpa, io, opts, .disabled);

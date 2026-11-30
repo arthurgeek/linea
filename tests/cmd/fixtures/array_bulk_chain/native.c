@@ -11,14 +11,11 @@
 #endif
 
 typedef void (*Kernel)(float *, const float *);
-extern void bulk_fast0(float *, const float *);
-extern void bulk_fast1(float *, const float *);
-extern void bulk_original0(float *, const float *);
-extern void bulk_original1(float *, const float *);
+extern void bulk_fast(float *, const float *);
+extern void bulk_original(float *, const float *);
 typedef float (*Callback)(float);
 typedef void (*GuardedKernel)(float *, const float *, Callback);
-extern void bulk_guarded0(float *, const float *, Callback);
-extern void bulk_guarded1(float *, const float *, Callback);
+extern void bulk_guarded(float *, const float *, Callback);
 
 enum { lanes = 17 };
 static const uint32_t input[lanes] = {
@@ -65,7 +62,7 @@ static int unknown_callback(GuardedKernel kernel, int shift) {
 /* A helper that ignores the callback must fail the same witness. */
 static void forced_stages(float *out, const float *in, Callback callback) {
     (void)callback;
-    bulk_fast0(out, in);
+    bulk_fast(out, in);
 }
 
 static int overlap(Kernel kernel, int shift) {
@@ -134,8 +131,7 @@ int main(void) {
     (void)sizeof(float_must_have_ieee32_storage);
     long queried = sysconf(_SC_PAGESIZE);
     if (queried <= 0 || (size_t)queried <= sizeof input + 16) return 2;
-    const Kernel kernels[] = { bulk_fast0, bulk_fast1,
-                               bulk_original0, bulk_original1 };
+    const Kernel kernels[] = { bulk_fast, bulk_original };
     for (size_t k = 0; k < sizeof kernels / sizeof kernels[0]; ++k) {
         for (int shift = -1; shift <= 1; ++shift) {
             if (!overlap(kernels[k], shift)) {
@@ -148,7 +144,7 @@ int main(void) {
             return 1;
         }
     }
-    const GuardedKernel wrappers[] = { bulk_guarded0, bulk_guarded1 };
+    const GuardedKernel wrappers[] = { bulk_guarded };
     for (size_t k = 0; k < sizeof wrappers / sizeof wrappers[0]; ++k) {
         for (int shift = -1; shift <= 1; ++shift) {
             if (!unknown_callback(wrappers[k], shift)) {

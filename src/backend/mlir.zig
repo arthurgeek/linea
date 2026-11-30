@@ -1625,7 +1625,6 @@ fn emitBulkWrapper(w: *std.Io.Writer, module: *const Module, f: *const Mir, id: 
 fn emitBulkStages(w: *std.Io.Writer, module: *const Module, f: *const Mir, id: FunctionId, map: *const SourceMap, path: []const u8, file_symbol: u32, options: Options, link_symbols: []const []const u8, plan: @import("bulk.zig").Plan, sources: ?*const EmissionSources) std.Io.Writer.Error!void {
     const element = computationType(module.representationOf(plan.shape.element).computation);
     const layout = module.layoutOf(f.return_type);
-    const requested = f.loop_requests.len != 0;
     var e: FunctionEmitter = .{ .w = w, .mir = f, .map = map, .path = path, .file_symbol = file_symbol, .sources = sources, .module = module, .indirect = true, .link_symbols = link_symbols, .options = options };
     const span = e.sourceAt(plan.shape.invocation);
     try w.writeAll("  func.func private @");
@@ -1638,7 +1637,7 @@ fn emitBulkStages(w: *std.Io.Writer, module: *const Module, f: *const Mir, id: F
     try w.writeAll("    \"llvm.intr.memcpy\"(%bulk_workspace, %input, %bulk_bytes) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()\n");
     const Counted = @import("loops.zig").Counted;
     const stages: Counted = .{ .id = plan.shape.invocation, .region = .at(0), .count = plan.chain.repetitions };
-    const lanes: Counted = .{ .id = plan.shape.invocation, .region = .at(1), .count = plan.shape.lanes, .vectorize = requested };
+    const lanes: Counted = .{ .id = plan.shape.invocation, .region = .at(1), .count = plan.shape.lanes };
     try stages.begin(w);
     try lanes.begin(w);
     try w.writeAll("      %bulk_index = arith.index_cast ");
@@ -1647,8 +1646,7 @@ fn emitBulkStages(w: *std.Io.Writer, module: *const Module, f: *const Mir, id: F
     try w.print("      %bulk_address = llvm.getelementptr %bulk_workspace[%bulk_index] : (!llvm.ptr, i64) -> !llvm.ptr, {s}\n      %bulk_value = llvm.load %bulk_address : !llvm.ptr -> {s}\n      %bulk_next = func.call @", .{ element, element });
     try writeDisplayedSymbol(w, module, plan.chain.leaf, options.display_names);
     try w.writeAll("(%bulk_value)");
-    const inline_policy: @import("loops.zig").CallInlining = if (requested) .requested else .optimized;
-    try inline_policy.write(w);
+    try @import("loops.zig").writeOrdinaryInlining(w);
     try w.print(" : ({s}) -> {s}", .{ element, element });
     try e.here(span);
     try w.print("      llvm.store %bulk_next, %bulk_address : {s}, !llvm.ptr\n", .{element});
@@ -1714,9 +1712,9 @@ fn emitFunctionBody(
     defer if (structured) |*plan| plan.deinit(gpa);
     const runtime_callbacks = try runtimeCallbacks(gpa, module, mir);
     defer gpa.free(runtime_callbacks);
-    var requested_calls: std.AutoHashMapUnmanaged(InstId, @import("loops.zig").CallInlining) = .empty;
+    var requested_calls: std.AutoHashMapUnmanaged(InstId, void) = .empty;
     defer requested_calls.deinit(gpa);
-    for (mir.loop_calls) |member| try requested_calls.put(gpa, member.call, .optimized);
+    for (mir.loop_calls) |member| try requested_calls.put(gpa, member.call, {});
     var e: FunctionEmitter = .{
         .w = w,
         .mir = mir,
@@ -2151,9 +2149,9 @@ const FunctionEmitter = struct {
     /// Which of this function's callback addresses the runtime alone
     /// receives, from `runtimeCallbacks`.
     runtime_callbacks: []const bool = &.{},
-    /// Borrowed function-local index, allocated only for retained source hints.
+    /// Borrowed function-local index, allocated only for retained loop calls.
     /// Exact producer-selected unary value calls; never a callee attribute.
-    requested_calls: std.AutoHashMapUnmanaged(InstId, @import("loops.zig").CallInlining) = .empty,
+    requested_calls: std.AutoHashMapUnmanaged(InstId, void) = .empty,
     options: Options = .{},
     dynamic_plan: ?@import("bulk.zig").DynamicPlan = null,
     metering: bool = false,
@@ -2185,7 +2183,7 @@ const FunctionEmitter = struct {
     }
 
     fn callsiteInlining(self: *const FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
-        if (self.requested_calls.get(id)) |policy| try policy.write(self.w);
+        if (self.requested_calls.contains(id)) try @import("loops.zig").writeOrdinaryInlining(self.w);
     }
 
     fn dynamicSymbol(self: *FunctionEmitter, id: FunctionId) std.Io.Writer.Error!void {
@@ -2278,10 +2276,8 @@ const FunctionEmitter = struct {
         const c = plan.candidate;
         const element = computationType(self.module.representationOf(c.append.element).computation);
         const Counted = @import("loops.zig").Counted;
-        var requested = false;
-        for (self.mir.loop_requests) |request| requested = requested or request.header == c.walk.header;
         const stages: Counted = .{ .id = c.walk.callback, .region = .at(2), .count = plan.chain.repetitions };
-        const lanes: Counted = .{ .id = c.walk.callback, .region = .at(3), .count = 0, .runtime_count = "%db_count", .vectorize = requested };
+        const lanes: Counted = .{ .id = c.walk.callback, .region = .at(3), .count = 0, .runtime_count = "%db_count" };
         try self.w.writeAll("    scf.if %db_fast {\n    %db_output_pointer = llvm.inttoptr %db_output : i64 to !llvm.ptr\n");
         try stages.begin(self.w);
         try lanes.begin(self.w);
@@ -2291,8 +2287,7 @@ const FunctionEmitter = struct {
         try self.w.print("      %db_address = llvm.getelementptr %db_output_pointer[%db_index] : (!llvm.ptr, i64) -> !llvm.ptr, {s}\n      %db_previous = llvm.load %db_address : !llvm.ptr -> {s}\n      %db_next = func.call @", .{ element, element });
         try self.dynamicSymbol(plan.chain.leaf);
         try self.w.writeAll("(%db_previous)");
-        const policy: @import("loops.zig").CallInlining = if (requested) .requested else .optimized;
-        try policy.write(self.w);
+        try @import("loops.zig").writeOrdinaryInlining(self.w);
         try self.w.print(" : ({s}) -> {s}", .{ element, element });
         try self.here(if (self.options.locations) self.sourceAt(c.walk.callback) else Span.empty);
         try self.w.print("      llvm.store %db_next, %db_address : {s}, !llvm.ptr\n", .{element});
@@ -5127,22 +5122,22 @@ test "checked storage pointers retain byte offsets and canonical operand aliases
 /// Test-only ABI bridges call the exact generated and original bodies. Their
 /// names do not participate in production selection or optimization.
 pub const BulkTest = if (@import("builtin").is_test) struct {
-    pub fn entries(w: *std.Io.Writer, module: *const Module, id: FunctionId, ordinal: u32, plan: @import("bulk.zig").Plan) std.Io.Writer.Error!void {
+    pub fn entries(w: *std.Io.Writer, module: *const Module, id: FunctionId, plan: @import("bulk.zig").Plan) std.Io.Writer.Error!void {
         const options: Options = .{};
         const element = computationType(module.representationOf(plan.shape.element).computation);
-        try w.print("  func.func @bulk_fast{d}(%out: !llvm.ptr, %input: !llvm.ptr)", .{ordinal});
+        try w.writeAll("  func.func @bulk_fast(%out: !llvm.ptr, %input: !llvm.ptr)");
         try writeDefinitionAttributes(w, .unit, options, .external);
         try w.writeAll("    func.call @");
         try writeDerivedSymbol(w, module, id, options, .stages);
         try w.writeAll("(%out, %input) : (!llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }\n");
-        try w.print("  func.func @bulk_original{d}(%out: !llvm.ptr, %input: !llvm.ptr)", .{ordinal});
+        try w.writeAll("  func.func @bulk_original(%out: !llvm.ptr, %input: !llvm.ptr)");
         try writeDefinitionAttributes(w, .unit, options, .external);
         try w.writeAll("    %function = func.constant @");
         try writeDisplayedSymbol(w, module, plan.target, null);
         try w.print(" : ({s}) -> {s}\n    %pointer = builtin.unrealized_conversion_cast %function : ({s}) -> {s} to !llvm.ptr\n    func.call @", .{ element, element, element, element });
         try writeDerivedSymbol(w, module, id, options, .fallback);
         try w.writeAll("(%out, %input, %pointer) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }\n");
-        try w.print("  func.func @bulk_guarded{d}(%out: !llvm.ptr, %input: !llvm.ptr, %callback: !llvm.ptr)", .{ordinal});
+        try w.writeAll("  func.func @bulk_guarded(%out: !llvm.ptr, %input: !llvm.ptr, %callback: !llvm.ptr)");
         try writeDefinitionAttributes(w, .unit, options, .external);
         try w.writeAll("    func.call @");
         try writeDisplayedSymbol(w, module, id, null);
