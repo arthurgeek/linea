@@ -1634,8 +1634,11 @@ pub fn instantiateCases(
             _ = try internRoot(&out, program, resolution.entry, &.{});
         } else {
             const publishes = program.kind == .library;
+            // A named module without an entry is checked for its own bodies.
+            // Calls from those bodies discover any instantiations in imports.
+            const primary_only = publishes or program.source.named_module;
             for (program.modules, 0..) |_, module_index| {
-                if (publishes and ModuleId.from(module_index) != program.source.primary) continue;
+                if (primary_only and ModuleId.from(module_index) != program.source.primary) continue;
                 for (program.declsOf(ModuleId.from(module_index))) |d| {
                     if (publishes and !program.ast.declIsExport(d)) continue;
                     if (program.ast.declTag(d) != .function) continue;

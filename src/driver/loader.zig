@@ -13296,6 +13296,50 @@ test "vec push capacity fast path precedes the growth call" {
     try testing.expectEqual(@as(usize, 1), pushes);
 }
 
+test "named module discovery retains its own functions and reached imports only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var table: FileTable = .empty;
+    var names: Interner = .empty;
+    const files: []const InMemoryFile = &.{
+        .{ .path = "project/linea.json", .text = "{}" },
+        .{ .path = "project/main.lin", .text = "fn main() -> UInt8 { 1 }" },
+        .{ .path = "project/selected/main.lin", .text =
+        \\import helper
+        \\pub fn selected() -> UInt8 { helper.reached() }
+        \\fn _private() -> UInt8 { 2 }
+        },
+        .{ .path = "project/helper/main.lin", .text =
+        \\pub fn reached() -> UInt8 { 3 }
+        \\pub fn unrelated() -> @simd [UInt8; 2] { [1, 2] }
+        },
+    };
+    const program = try loadInputs(gpa, .{ .memory = .borrow }, &table, &sink, &names, "project", "project/selected", files, .program, false, null);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    try testing.expectEqual(DeclId.none, semantics.res.entry);
+    var instances = try instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    const ast = &semantics.expanded.ast;
+    var selected = false;
+    var private = false;
+    var reached = false;
+    for (instances.table().instances) |instance| {
+        if (instance.key.body != .declaration) continue;
+        const name = ast.tokenText(ast.declName(instance.key.body.declaration));
+        try testing.expect(!std.mem.eql(u8, name, "unrelated"));
+        selected = selected or std.mem.eql(u8, name, "selected");
+        private = private or std.mem.eql(u8, name, "_private");
+        reached = reached or std.mem.eql(u8, name, "reached");
+    }
+    try testing.expect(selected and private and reached);
+    try testing.expect(instances.table().representation_graph == null);
+}
+
 test "ordinary request absence avoids topology and keeps the selected callee" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
