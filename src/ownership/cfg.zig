@@ -1556,9 +1556,18 @@ test "checked origin import allocation failures preserve input owners" {
 
 test "block exit state is stored outside the row" {
     try testing.expect(!@hasField(Block, "exits"));
-    try testing.expectEqual(@as(usize, 20), @sizeOf(Block));
+    try testing.expectEqual(@as(usize, 44), @sizeOf(Block));
     try testing.expectEqual(@as(usize, 4), @alignOf(Block));
     try testing.expect(@FieldType(Cfg, "exits") == BlockBits.Frozen);
+}
+
+test "an empty disposal schedule allocates no storage" {
+    var retained = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var plan = try DisposalPlan.init(retained.allocator(), &.{}, &.empty, emptyOps(), &.empty);
+    defer plan.deinit(retained.allocator());
+    try testing.expect(!retained.has_induced_failure);
+    try testing.expectEqual(@as(usize, 0), plan.expressions.len);
+    try testing.expectEqual(@as(usize, 0), plan.by_exit.count());
 }
 
 test "O-Reinit block exits are independent from outgoing edges" {

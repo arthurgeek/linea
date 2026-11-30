@@ -1423,26 +1423,42 @@ pub const Mir = struct {
     /// Instruction references in a verified payload. Caller storage holds the
     /// fixed references in operand order. Variadic arguments remain in MIR.
     pub fn operandRefs(self: *const Mir, id: InstId, scratch: *[6]InstId) struct { fixed: []const InstId, args: []const InstId = &.{} } {
-        const fixed: []const InstId = switch (self.tagOf(id).payload()) {
-            .unary => &.{self.unaryOf(id)},
+        const len: usize = switch (self.tagOf(id).payload()) {
+            .unary => ref: {
+                scratch[0] = self.unaryOf(id);
+                break :ref 1;
+            },
             .binary, .field => pair: {
                 const pair = self.binaryOf(id);
-                break :pair &.{ pair.lhs, pair.rhs };
+                scratch[0..2].* = .{ pair.lhs, pair.rhs };
+                break :pair 2;
             },
             .float_math => pair: {
                 const math = self.floatMathOf(id);
-                break :pair &.{ math.lhs, math.rhs };
+                scratch[0..2].* = .{ math.lhs, math.rhs };
+                break :pair 2;
             },
-            .store => &.{self.storeOf(id).value},
-            .check => &.{self.checkOf(id).value},
-            .branch => &.{self.branchOf(id).cond},
+            .store => ref: {
+                scratch[0] = self.storeOf(id).value;
+                break :ref 1;
+            },
+            .check => ref: {
+                scratch[0] = self.checkOf(id).value;
+                break :ref 1;
+            },
+            .branch => ref: {
+                scratch[0] = self.branchOf(id).cond;
+                break :ref 1;
+            },
             .trap => refs: {
                 const trap = self.trapOf(id);
-                break :refs &.{ trap.message, trap.location };
+                scratch[0..2].* = .{ trap.message, trap.location };
+                break :refs 2;
             },
             .raw_access => refs: {
                 const raw = self.rawAccessOf(id);
-                break :refs &.{ raw.address, raw.length, raw.value, raw.overflow_check, raw.bounds_check, raw.alignment_check };
+                scratch.* = .{ raw.address, raw.length, raw.value, raw.overflow_check, raw.bounds_check, raw.alignment_check };
+                break :refs scratch.len;
             },
             .call => return .{ .fixed = &.{}, .args = self.callOf(id).args },
             .indirect_call => {
@@ -1450,10 +1466,9 @@ pub const Mir = struct {
                 scratch[0] = call.callee;
                 return .{ .fixed = scratch[0..1], .args = call.args };
             },
-            .constant, .bytes, .site, .static, .local, .function, .target => &.{},
+            .constant, .bytes, .site, .static, .local, .function, .target => 0,
         };
-        @memcpy(scratch[0..fixed.len], fixed);
-        return .{ .fixed = scratch[0..fixed.len] };
+        return .{ .fixed = scratch[0..len] };
     }
 
     pub const RawAddress = struct {
@@ -1969,6 +1984,73 @@ test "no instruction payload variant exceeds its widest scalar value" {
     inline for (@typeInfo(Inst.Data).@"union".fields) |field| {
         try testing.expect(@sizeOf(field.type) <= @sizeOf(i128));
     }
+}
+
+test "operand references cover every MIR payload in order" {
+    var builder = Mir.Builder.init(testing.allocator);
+    defer builder.deinit();
+    const entry = try builder.addBlock();
+    const a = try builder.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = .empty, .data = .{ .constant = 1 } });
+    const b = try builder.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = .empty, .data = .{ .constant = 2 } });
+    const slot = try builder.addLocal(.u64, .value);
+    const Case = struct {
+        id: InstId,
+        fixed: []const InstId = &.{},
+        args: []const InstId = &.{},
+    };
+    var cases: std.ArrayList(Case) = .empty;
+    defer cases.deinit(testing.allocator);
+
+    const fixed = [_]struct { tag: Inst.Tag, data: Inst.Data, refs: []const InstId = &.{} }{
+        .{ .tag = .constant, .data = .{ .constant = 0 } },
+        .{ .tag = .bytes_addr, .data = .{ .bytes = 1 } },
+        .{ .tag = .source_site, .data = .{ .site = .line } },
+        .{ .tag = .static_addr, .data = .{ .static = 1 } },
+        .{ .tag = .load, .data = .{ .local = slot } },
+        .{ .tag = .store, .data = .{ .store = .{ .local = slot, .value = b } }, .refs = &.{b} },
+        .{ .tag = .observe, .data = .{ .unary = b }, .refs = &.{b} },
+        .{ .tag = .add, .data = .{ .binary = .{ .lhs = b, .rhs = a } }, .refs = &.{ b, a } },
+        .{ .tag = .field_addr, .data = .{ .field = .{ .base = a, .offset = b } }, .refs = &.{ a, b } },
+        .{ .tag = .float_math, .data = .{ .float_math = .{ .operation = .sqrt, .lhs = b } }, .refs = &.{ b, .none } },
+        .{ .tag = .check, .data = .{ .check = .{ .value = a, .kind = .overflow } }, .refs = &.{a} },
+        .{ .tag = .function_addr, .data = .{ .function = .at(1) } },
+        .{ .tag = .jump, .data = .{ .target = entry } },
+        .{ .tag = .branch, .data = .{ .branch = .{ .cond = a, .then_block = entry, .else_block = entry } }, .refs = &.{a} },
+        .{ .tag = .trap, .data = .{ .trap = .{ .kind = .overflow, .location = b } }, .refs = &.{ .none, b } },
+    };
+    for (fixed) |case| {
+        const inst: Inst = .{ .tag = case.tag, .ty = .u64, .span = .empty, .data = case.data };
+        const id = if (case.tag.isTerminator())
+            try builder.setTerminator(try builder.addBlock(), inst)
+        else
+            try builder.addInst(entry, inst);
+        try cases.append(testing.allocator, .{ .id = id, .fixed = case.refs });
+    }
+    const raw = try builder.addRawAccess(entry, .load_raw, .u8, .empty, .{
+        .address = a,
+        .length = b,
+        .overflow_check = b,
+        .bounds_check = a,
+    });
+    try cases.append(testing.allocator, .{ .id = raw, .fixed = &.{ a, b, .none, b, a, .none } });
+    const call = try builder.addCall(entry, .value, .u64, .empty, .at(0), &.{ b, a });
+    try cases.append(testing.allocator, .{ .id = call, .args = &.{ b, a } });
+    const indirect = try builder.addIndirectCall(entry, .value, .u64, .empty, raw, &.{ a, b });
+    try cases.append(testing.allocator, .{ .id = indirect, .fixed = &.{raw}, .args = &.{ a, b } });
+    _ = try builder.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = .empty, .data = .{ .unary = indirect } });
+    var mir = try builder.finish(entry, .from(0));
+    defer mir.deinit(testing.allocator);
+
+    var covered: std.EnumSet(Inst.Payload) = .initEmpty();
+    for (cases.items) |case| {
+        var scratch: [6]InstId = undefined;
+        const operands = mir.operandRefs(case.id, &scratch);
+        try testing.expectEqualSlices(InstId, case.fixed, operands.fixed);
+        try testing.expectEqualSlices(InstId, case.args, operands.args);
+        if (case.fixed.len != 0) try testing.expect(&operands.fixed[0] == &scratch[0]);
+        covered.insert(mir.tagOf(case.id).payload());
+    }
+    try testing.expectEqual(@typeInfo(Inst.Payload).@"enum".fields.len, covered.count());
 }
 
 test "a builder located at a site gives every instruction that site" {

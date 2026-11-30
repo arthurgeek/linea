@@ -3480,6 +3480,10 @@ test "nested loops record bounded operation and declaration depths" {
 }
 
 test "deferred and exit loop depths compose within the bounded domain" {
+    return try @import("../support/stack.zig").run(checkComposedLoopDepth, .{});
+}
+
+fn checkComposedLoopDepth() !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const scratch = arena.allocator();

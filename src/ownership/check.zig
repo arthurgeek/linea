@@ -5005,7 +5005,7 @@ test "ownership hands off ordered schedules including expressions with no tracke
     try testing.expectEqual(@as(usize, 0), plan.schedulesAt(ast.declBody(resolved.resolution.entry)).len);
 }
 
-test "ownership scratch does not allocate an empty retained plan" {
+test "ownership scratch and retained value flow report allocation failures" {
     var frontend = std.heap.ArenaAllocator.init(testing.allocator);
     defer frontend.deinit();
     const a = frontend.allocator();
@@ -5019,19 +5019,22 @@ test "ownership scratch does not allocate an empty retained plan" {
     try testing.expect(!sink.hasErrors());
 
     var retained = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    var plan = try check(retained.allocator(), testing.allocator, &resolved.expanded, &resolved.resolution, &typing, &sink);
-    defer plan.deinit(retained.allocator());
+    var plan = try check(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &typing, &sink);
+    defer plan.deinit(testing.allocator);
     try testing.expect(!sink.hasErrors());
-    try testing.expectEqual(@as(usize, 0), retained.allocated_bytes);
     try testing.expectEqual(@as(usize, 0), plan.expressions.len);
     try testing.expectEqual(@as(usize, 0), plan.by_exit.count());
+    try testing.expect(plan.value_flow.bodies.len != 0);
 
     for (0..2) |cut| {
         var scratch = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = cut });
         try testing.expectError(error.OutOfMemory, check(retained.allocator(), scratch.allocator(), &resolved.expanded, &resolved.resolution, &typing, &sink));
         try testing.expectEqual(scratch.allocated_bytes, scratch.freed_bytes);
-        try testing.expectEqual(@as(usize, 0), retained.allocated_bytes);
+        try testing.expect(!retained.has_induced_failure);
     }
+    try testing.expectError(error.OutOfMemory, check(retained.allocator(), testing.allocator, &resolved.expanded, &resolved.resolution, &typing, &sink));
+    try testing.expect(retained.has_induced_failure);
+    try testing.expectEqual(retained.allocated_bytes, retained.freed_bytes);
 }
 
 test "ownership scratch can be released before plans and diagnostics are read" {
