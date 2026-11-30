@@ -16,6 +16,12 @@ in_condition && /scf[.]condition\(/ {
     }
     in_condition = 0
 }
+/^    %loop_over_budget = arith[.]cmpi ugt, %loop_cost, %lane_budget : i64$/ {
+    if (mutation == "reset") {
+        print "    %test_full_budget = arith.constant 16384 : i64"
+        sub(/, %lane_budget :/, ", %test_full_budget :")
+    }
+}
 /^    %div_remaining = arith[.]subi %div_body3, %div_one : i64$/ {
     steps++
     print
