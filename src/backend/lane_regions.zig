@@ -448,6 +448,8 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
     if (!lanes.scalarValue(element)) return null;
     const layout = module.layoutOf(element);
     const bytes = layout.size;
+    // The verified scalar alignment check tests the byte offset. A scaled
+    // index is aligned to the element layout once its multiplication fits.
     if (bytes == 0 or bytes % layout.alignment != 0) return null;
     const extent = checkedScale(f, parts.byte_extent, bytes, checks) orelse return null;
     const offset = checkedScale(f, parts.byte_offset, bytes, checks) orelse return null;
@@ -664,9 +666,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     var address_checks: AddressChecks = .{};
     var borrowed: std.AutoHashMapUnmanaged(mir.InstId, BorrowedAccess) = .empty;
     var borrowed_control: std.AutoHashMapUnmanaged(mir.InstId, void) = .empty;
-    // Collect witnesses in execution order within each block. Witnesses
-    // carried from a previous block are rejected by the ownership check below.
+    // Only checks earlier in this block can witness a borrowed access.
     for (blocks.items) |block| {
+        address_checks.indices.clearRetainingCapacity();
+        address_checks.overflow.clearRetainingCapacity();
         for (f.instsOf(block)) |id| {
             const address = switch (f.tagOf(id)) {
                 .check => {

@@ -29,3 +29,20 @@ share the budget: they fit individually but exceed it together.
   $ sed 's/Float32(0[.]0), 2/Float32(1.0), 2/; s/9223372036854775807/8193/' packed.lin > replay-success.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 replay-success.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 replay-success.lin
+
+Observe both reservations, the lack of a commit and the scalar restart
+index in the executable. A fresh budget, an early commit or a skipped
+packet must each fail the same oracle.
+
+  $ linea emit-mlir replay-success.lin > replay.mlir
+  $ for mutation in baseline budget commit resume; do
+  >     awk -v mutation="$mutation" -f "$fixture_dir/counted_replay.awk" replay.mlir > observed.mlir || exit 1
+  >     mlir-opt observed.mlir --convert-scf-to-cf --convert-vector-to-llvm --convert-arith-to-llvm --convert-cf-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts -o observed.llvm || exit 1
+  >     mlir-translate --mlir-to-llvmir observed.llvm -o observed.ll || exit 1
+  >     expected=91; test "$mutation" != baseline || expected=0
+  >     for opt in 0 3; do
+  >         cc ${LINEA_SANITIZE:+-fsanitize=$LINEA_SANITIZE} "-O$opt" -fno-vectorize -fno-slp-vectorize -Wno-override-module -std=c99 -Wall -Wextra -Werror -pedantic "$fixture_dir/counted_replay.c" -x ir observed.ll -x none "$LINEA_RUNTIME" -lpthread -lm -o observed > build.log 2>&1 || { cat build.log; exit 1; }
+  >         status=0; ./observed || status=$?
+  >         test "$status" = "$expected" || exit 1
+  >     done
+  > done

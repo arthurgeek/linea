@@ -325,6 +325,8 @@ const Prepared = union(enum) { plan: FunctionPlan, refused: Refusal };
 
 fn privateAddress(module: *const mir.Module, f: *const mir.Mir, start: mir.InstId) bool {
     var id = start;
+    // Follow inline field projections. Loading an address from a private
+    // field gives no provenance for the storage reached through that address.
     while (f.tagOf(id) == .field_addr) id = f.fieldAddrOf(id).base;
     if (f.tagOf(id) != .addr_of) return false;
     const slot = f.localOf(id);
@@ -371,8 +373,10 @@ fn confinedObservationInstruction(module: *const mir.Module, f: *const mir.Mir, 
 
 /// Ordered scans retain the original scalar calls and checks. Prove that
 /// every reachable helper confines its writes to private storage and calls
-/// only bodies whose effects this same walk accounts for. Visit each callee
-/// once, including mutually recursive bodies.
+/// only bodies whose effects this same walk accounts for. A MIR call produces
+/// a fresh result, and placing that result in a caller's existing storage is
+/// a separate store or copy. ABI tail forwarding only forwards a return slot.
+/// This lets us visit each callee once, including mutually recursive bodies.
 pub fn proveObservationEffects(gpa: Allocator, scratch: Allocator, module: *const mir.Module, owner: mir.FunctionId, aggregate_calls: []const mir.InstId, known: KnownCalls) Allocator.Error!?ObservationFailure {
     var visited: std.AutoHashMapUnmanaged(mir.FunctionId, void) = .empty;
     defer visited.deinit(scratch);
