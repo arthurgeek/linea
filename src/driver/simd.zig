@@ -187,6 +187,8 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
         },
         .reply => |reply| {
             defer reply.deinit();
+            var chains: ?[]?@import("../backend/bulk.zig").Chain = null;
+            defer if (chains) |summaries| gpa.free(summaries);
             for (costs.items, selections.items) |cost, *selection| {
                 const answer = reply.value.ready.get(cost.id).?;
                 if (answer.outcome == .refused) {
@@ -210,7 +212,12 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                         try refuse(sink, module, selection.function, selection.report.outcome.accepted.position, label);
                     }
                     result.ready = false;
-                } else selection.width = answer.outcome.plan.vf;
+                } else {
+                    selection.width = answer.outcome.plan.vf;
+                    if (selection.report.functions == null) continue;
+                    if (chains == null) chains = try @import("../backend/bulk.zig").chains(gpa, module);
+                    selection.stages = vectors.Stages.plan(module, selection.*, chains.?);
+                }
             }
         },
     }

@@ -1,0 +1,55 @@
+import std.bench
+import std.mem
+
+fn step(x: Float32) -> Float32 {
+    x * 0.75 + (x * x) * 0.125
+}
+
+fn twice(x: Float32) -> Float32 {
+    step(step(x))
+}
+
+fn four(x: Float32) -> Float32 {
+    twice(twice(x))
+}
+
+fn eight(x: Float32) -> Float32 {
+    four(four(x))
+}
+
+fn sixteen(x: Float32) -> Float32 {
+    eight(eight(x))
+}
+
+fn compute(x: Float32) -> Float32 {
+    sixteen(sixteen(x))
+}
+
+fn transform[let n: UInt64](input: [Float32; n]) -> [Float32; n] {
+    var output = copy(input)
+    for inout value in output {
+        let old = value
+        let next = compute(old)
+        value = next
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    var input: [Float32; 1025] = mem.filled(2.0)
+    input[0] = -2.0
+    input[1] = Float32.from_bits(2143289345)
+    input[1024] = -0.5
+    let values = bench.black_box(input)
+    let requested: @simd [Float32; 1025] = values
+    let output = transform(requested)
+    if output[0].to_bits() == 3097652694 &&
+        output[1].to_bits() == 2143289344 &&
+        output[512].to_bits() == 1073741824 &&
+        output[1024].to_bits() == 3088853574
+    {
+        0
+    } else {
+        1
+    }
+}

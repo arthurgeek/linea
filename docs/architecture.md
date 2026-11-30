@@ -2515,9 +2515,8 @@ For a unique known callback, emission guards its actual function address and
 retains the original MIR implementation as fallback for other callbacks. The
 fast helper takes a full private input snapshot, applies source-counted stages
 to same-index elements, then copies the completed result outward. This preserves
-arbitrary caller input/output overlap. Ordinary and explicitly requested arrays
-share the proof and schedule; only vectorization and callsite inlining intent
-differ. SCF carries source stage/lane bounds, with no chosen hardware width.
+arbitrary caller input/output overlap. The scalar bulk helper carries source
+stage and lane bounds in SCF, with no chosen hardware width.
 Before accepting a leaf family, a module-owned work table counts its source
 instructions, locals and blocks and the copies requested by all eligible maps.
 All maps in that family qualify together only when added leaf-copy work is
@@ -2526,6 +2525,15 @@ incremental forced inlining linear and independent of discovery order, with no
 hardware width or arbitrary instruction budget. The helper uses the shared
 stack-probe and sanitizer attributes. Neither loop
 metadata nor linear ownership alone supplies the purity or overlap proof.
+
+Explicit loop regions can use the same composition proof after lane admission
+and target width selection. A deep recurrence can run stage-major when its
+only memory effects are reading and replacing each element of the same private
+array at the same affine address. Its call must consume that read, and the
+store must consume the call result. The packet loop calls the lifted leaf
+once per stage for each full packet. The original scalar loop handles the tail
+and still executes the full composition for each remaining element. All other
+admitted regions use the ordinary packet schedule with the lifted call graph.
 
 An internal aggregate call in final return position can write directly into the
 caller's fresh return destination when its exact type agrees. The emitter

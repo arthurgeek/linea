@@ -2,11 +2,72 @@
 const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const regions = @import("lane_regions.zig");
+const lanes = @import("lane_functions.zig");
+const bulk = @import("bulk.zig");
 const Allocator = std.mem.Allocator;
 
 /// Call-scoped input: the immutable MIR and region reports outlive emission.
 /// Target planning supplies the shape; this representation chooses no width.
-pub const Selection = struct { function: mir.FunctionId, report: *const regions.Report, width: u32 };
+pub const Selection = struct {
+    function: mir.FunctionId,
+    report: *const regions.Report,
+    width: u32,
+    stages: ?Stages = null,
+};
+
+pub const Stages = struct {
+    leaf: lanes.RecipeId,
+    count: u64,
+
+    /// The existing composition proof may change the schedule of an
+    /// admitted region when its only memory effects are elements updated
+    /// by this composition. An independent source and destination would
+    /// need a different first pass.
+    pub fn plan(module: *const mir.Module, selection: Selection, chains: []const ?bulk.Chain) ?Stages {
+        const root = recurrenceRoot(module, selection) orelse return null;
+        const functions = &selection.report.functions.?;
+        const chain = chains[functions.recipes[root.index()].function.index()] orelse return null;
+        // Repeated sweeps add memory traffic. Restrict the initial policy to
+        // deep compositions with enough packets to hide the leaf's latency.
+        const packets = selection.report.outcome.accepted.count / selection.width;
+        if (chain.repetitions < 32 or packets < chain.repetitions) return null;
+        var leaf = root;
+        while (functions.recipes[leaf.index()].function != chain.leaf) {
+            const recipe = functions.recipes[leaf.index()];
+            const plan_row = functions.plans[recipe.plan.index()];
+            const first_call = plan_row.selected_calls[0];
+            leaf = functions.calls[recipe.call_ids[first_call.instruction.index()].?.index()].callee;
+        }
+        const recipe = functions.recipes[leaf.index()];
+        if (recipe.parameters.len != 1 or recipe.parameters[0] != .varying or recipe.result != .varying) return null;
+        return .{ .leaf = leaf, .count = chain.repetitions };
+    }
+};
+
+fn snapshot(f: *const mir.Mir, region: regions.Region, start: mir.InstId) mir.InstId {
+    var id = start;
+    while (f.tagOf(id) == .load) id = region.loads[id.index()] orelse break;
+    return id;
+}
+
+fn recurrenceRoot(module: *const mir.Module, selection: Selection) ?lanes.RecipeId {
+    const region = selection.report.outcome.accepted;
+    if (region.accesses.len != 2 or region.calls.len != 1) return null;
+    const read, const write = .{ region.accesses[0], region.accesses[1] };
+    if (read.writes or !write.writes or read.origin != .fresh_local or write.origin != .fresh_local or
+        read.storage != write.storage or read.offset != write.offset or read.stride != write.stride or
+        read.bytes != write.bytes) return null;
+    const f = module.functionOf(selection.function);
+    const call = region.calls[0];
+    if (snapshot(f, region, f.binaryOf(write.instruction).rhs) != call) return null;
+    const args = if (f.tagOf(call) == .call) f.callOf(call).args else f.indirectCallOf(call).args;
+    if (args.len != 1 or snapshot(f, region, args[0]) != read.instruction) return null;
+    const functions = selection.report.functions orelse return null;
+    const root = functions.roots[0];
+    const recipe = functions.recipes[root.index()];
+    if (recipe.parameters.len != 1 or recipe.parameters[0] != .varying or recipe.result != .varying) return null;
+    return root;
+}
 
 /// Sparse module index, constructed once rather than scanning every requested
 /// region for every function. Linked rows preserve each function's input order.
@@ -189,6 +250,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     };
     try writer.print("    %l{d}_zero = arith.constant 0 : index\n    %l{d}_packets = arith.constant {d} : index\n    %l{d}_one = arith.constant 1 : index\n", .{ n, n, packets, n });
     try writer.print("    %l{d}_width = arith.constant {d} : i64\n    %l{d}_first = arith.constant {d} : i64\n", .{ n, width, n, @as(i64, @bitCast(region.first)) });
+    if (selection.stages) |stages| {
+        try writer.print("    %l{d}_stages = arith.constant {d} : index\n", .{ n, stages.count });
+        try writer.print("    scf.for %l{d}_stage = %l{d}_zero to %l{d}_stages step %l{d}_one {{\n", .{ n, n, n, n });
+    }
     try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one {{\n", .{ n, n, n, n });
     try writer.print("    %l{d}_packet_word = arith.index_cast %l{d}_packet : index to i64\n    %l{d}_relative = arith.muli %l{d}_packet_word, %l{d}_width : i64\n    %l{d}_index = arith.addi %l{d}_relative, %l{d}_first : i64\n", .{ n, n, n, n, n, n, n, n });
     const internal = try gpa.alloc(bool, f.insts.len);
@@ -256,7 +321,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 .load => values[id.index()] = values[region.loads[id.index()].?.index()].?,
                 .call, .call_indirect => {
                     const functions = &selection.report.functions.?;
-                    const root = roots[id.index()].?;
+                    const root = if (selection.stages) |stages| stages.leaf else roots[id.index()].?;
                     const callee = functions.recipes[root.index()];
                     const arguments = if (f.tagOf(id) == .call) f.callOf(id).args else f.indirectCallOf(id).args;
                     const supplied = try gpa.alloc(Value, arguments.len);
@@ -296,6 +361,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         }
     }
     try writer.writeAll("      scf.yield\n    }\n");
+    if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
     const cleanup = region.first + packets * width;
     try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });
     const value = Value.named("%l{d}_cleanup", .{n}, .u64, .uniform);
