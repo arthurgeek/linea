@@ -32,16 +32,32 @@ share the budget: they fit individually but exceed it together.
 
 Observe both reservations, the lack of a commit and the scalar restart
 index in the executable. A fresh budget, an early commit or a skipped
-packet must each fail the same oracle.
+packet must each fail the same oracle. Zero rounds and two exact
+half-budget reservations can commit every complete packet. In the nested
+case, the outer loop reserves two iterations before entering. Its first
+inner call leaves 8,190 iterations, so the second one requests replay.
 
-  $ linea emit-mlir replay-success.lin > replay.mlir
-  $ for mutation in baseline budget commit resume; do
-  >     awk -v mutation="$mutation" -f "$fixture_dir/counted_replay.awk" replay.mlir > observed.mlir || exit 1
+  $ for case in baseline budget commit resume zero exact nested carry; do
+  >     nested=0
+  >     case "$case" in
+  >         zero)   rounds=0;    mutation=baseline ;;
+  >         exact)  rounds=8192; mutation=baseline ;;
+  >         nested) rounds=8192; mutation=baseline; nested=1 ;;
+  >         carry)  rounds=8192; mutation=carry; nested=1 ;;
+  >         *)      rounds=8193; mutation="$case" ;;
+  >     esac
+  >     if test "$nested" = 1; then
+  >         cp "$fixture_dir/nested_counted_replay.lin" observed.lin
+  >     else
+  >         sed "s/8193/$rounds/" replay-success.lin > observed.lin
+  >     fi
+  >     linea emit-mlir observed.lin > replay.mlir || exit 1
+  >     awk -v mutation="$mutation" -v nested="$nested" -f "$fixture_dir/counted_replay.awk" replay.mlir > observed.mlir || exit 1
   >     mlir-opt observed.mlir --convert-scf-to-cf --convert-vector-to-llvm --convert-arith-to-llvm --convert-cf-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts -o observed.llvm || exit 1
   >     mlir-translate --mlir-to-llvmir observed.llvm -o observed.ll || exit 1
   >     expected=91; test "$mutation" != baseline || expected=0
   >     for opt in 0 3; do
-  >         cc ${LINEA_SANITIZE:+-fsanitize=$LINEA_SANITIZE} "-O$opt" -fno-vectorize -fno-slp-vectorize -Wno-override-module -std=c99 -Wall -Wextra -Werror -pedantic "$fixture_dir/counted_replay.c" -x ir observed.ll -x none "$LINEA_RUNTIME" -lpthread -lm -o observed > build.log 2>&1 || { cat build.log; exit 1; }
+  >         cc ${LINEA_SANITIZE:+-fsanitize=$LINEA_SANITIZE} "-O$opt" -DTEST_ROUNDS="$rounds" -DTEST_NESTED="$nested" -fno-vectorize -fno-slp-vectorize -Wno-override-module -std=c99 -Wall -Wextra -Werror -pedantic "$fixture_dir/counted_replay.c" -x ir observed.ll -x none "$LINEA_RUNTIME" -lpthread -lm -o observed > build.log 2>&1 || { cat build.log; exit 1; }
   >         status=0; ./observed || status=$?
   >         test "$status" = "$expected" || exit 1
   >     done
