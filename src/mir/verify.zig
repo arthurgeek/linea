@@ -1804,16 +1804,15 @@ const Function = struct {
             return self.badRawAccess(id);
         }
 
-        if (mir.tagOf(raw.address) != .add or mir.typeOf(raw.address) != .u64) return self.badRawAccess(id);
-        const address = mir.binaryOf(raw.address);
-        if (!self.precedes(address.lhs, raw.address) or !self.precedes(address.rhs, raw.address)) return self.badRawAccess(id);
+        const address = mir.rawAddressOf(raw) orelse return self.badRawAccess(id);
+        if (!self.precedes(address.base, raw.address) or !self.precedes(address.byte_offset, raw.address)) return self.badRawAccess(id);
 
         if (mir.tagOf(raw.overflow_check) != .check or mir.typeOf(raw.overflow_check) != .u64) return self.badRawAccess(id);
         const overflow = mir.checkOf(raw.overflow_check);
         if (overflow.kind != .overflow or mir.tagOf(overflow.value) != .add or
             !self.precedes(overflow.value, raw.overflow_check)) return self.badRawAccess(id);
         const end = mir.binaryOf(overflow.value);
-        if (end.lhs != address.rhs or mir.tagOf(end.rhs) != .constant or
+        if (end.lhs != address.byte_offset or mir.tagOf(end.rhs) != .constant or
             mir.typeOf(end.rhs) != .u64 or mir.constantOf(end.rhs) != width or
             !self.precedes(end.lhs, overflow.value) or !self.precedes(end.rhs, overflow.value))
         {
@@ -1825,8 +1824,7 @@ const Function = struct {
         if (bounds.kind != .index_out_of_bounds or mir.tagOf(bounds.value) != .cmp_le or
             !self.precedes(bounds.value, raw.bounds_check)) return self.badRawAccess(id);
         const fits = mir.binaryOf(bounds.value);
-        if (raw.length == .none or fits.lhs != overflow.value or fits.rhs != raw.length or
-            mir.typeOf(raw.length) != .u64 or
+        if (fits.lhs != overflow.value or fits.rhs != address.byte_extent or
             !self.precedes(fits.lhs, bounds.value) or !self.precedes(fits.rhs, bounds.value)) return self.badRawAccess(id);
 
         if (alignment_bytes > 1) {
@@ -1842,7 +1840,7 @@ const Function = struct {
                 return self.badRawAccess(id);
             }
             const remainder = mir.binaryOf(aligned.lhs);
-            if (remainder.lhs != address.rhs or mir.tagOf(remainder.rhs) != .constant or
+            if (remainder.lhs != address.byte_offset or mir.tagOf(remainder.rhs) != .constant or
                 mir.typeOf(remainder.rhs) != .u64 or mir.constantOf(remainder.rhs) != alignment_bytes or
                 !self.precedes(remainder.lhs, aligned.lhs) or !self.precedes(remainder.rhs, aligned.lhs)) return self.badRawAccess(id);
         }

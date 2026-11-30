@@ -387,12 +387,11 @@ pub fn cursorShape(gpa: std.mem.Allocator, module: *const mir.Module, function: 
             .storage_addr => {
                 if (block != some_block or f.typeOf(id) != element or address != .none) return null;
                 address = id;
-                const raw = f.rawAccessOf(id);
-                const pair = f.binaryOf(raw.address);
-                base = places.read(pair.lhs) orelse return null;
-                extent = places.read(raw.length) orelse return null;
+                const storage = f.rawAddressOf(f.rawAccessOf(id)) orelse return null;
+                base = places.read(storage.base) orelse return null;
+                extent = places.read(storage.byte_extent) orelse return null;
                 if (!parameter(base.?, 0) or !parameter(extent.?, 0) or base.?.ty != .u64 or extent.?.ty != .u64) return null;
-                const scaled = places.scalar.scalar(pair.rhs);
+                const scaled = places.scalar.scalar(storage.byte_offset);
                 if (scaled == .none or f.tagOf(scaled) != .mul) return null;
                 const multiply = f.binaryOf(scaled);
                 const index = places.read(multiply.lhs) orelse return null;
@@ -688,12 +687,11 @@ fn appendShapeUsing(gpa: std.mem.Allocator, module: *const mir.Module, function:
         .storage_addr => {
             if (address != .none or f.typeOf(id) != element) return null;
             address = id;
-            const raw = f.rawAccessOf(id);
-            const at = f.binaryOf(raw.address);
-            base = places.read(at.lhs) orelse return null;
-            extent = places.read(raw.length) orelse return null;
+            const storage = f.rawAddressOf(f.rawAccessOf(id)) orelse return null;
+            base = places.read(storage.base) orelse return null;
+            extent = places.read(storage.byte_extent) orelse return null;
             if (!parameter(base.?, 0) or !parameter(extent.?, 0) or extent.?.ty != .u64 or base.?.ty != .u64 or extent.?.byte_offset != capacity_offset) return null;
-            const offset = places.scalar.scalar(at.rhs);
+            const offset = places.scalar.scalar(storage.byte_offset);
             if (offset == .none or f.tagOf(offset) != .mul) return null;
             const multiplication = f.binaryOf(offset);
             const position = places.read(multiplication.lhs) orelse return null;
@@ -729,7 +727,8 @@ fn appendShapeUsing(gpa: std.mem.Allocator, module: *const mir.Module, function:
     // guard operands/order; the field relationships above tie them to this
     // destination, count and byte extent. No element value enters these checks.
     const raw = f.rawAccessOf(address);
-    const scaled_check = f.binaryOf(raw.address).rhs;
+    const storage = f.rawAddressOf(raw) orelse return null;
+    const scaled_check = storage.byte_offset;
     const prefix_check = f.binaryOf(increment).rhs;
     if (f.tagOf(scaled_check) != .check or f.checkOf(scaled_check).kind != .overflow or
         f.checkOf(scaled_check).value != places.scalar.scalar(scaled_check) or
@@ -1560,11 +1559,9 @@ fn reservePrivacyUsing(gpa: std.mem.Allocator, module: *const mir.Module, candid
                 if (stored.lhs.index() >= ordinal or stored.rhs.index() >= ordinal or tainted[stored.rhs.index()] or
                     privateAt(places, candidate, stored.rhs) or receiverAt(places, stored.rhs) or receiverAt(places, stored.lhs)) return false;
                 if (f.tagOf(stored.lhs) == .storage_addr) {
-                    const raw = f.rawAccessOf(stored.lhs);
-                    if (f.tagOf(raw.address) != .add) return false;
-                    const address = f.binaryOf(raw.address);
-                    const base = places.read(address.lhs) orelse return false;
-                    const extent = places.read(raw.length) orelse return false;
+                    const address = f.rawAddressOf(f.rawAccessOf(stored.lhs)) orelse return false;
+                    const base = places.read(address.base) orelse return false;
+                    const extent = places.read(address.byte_extent) orelse return false;
                     if (!newStorageField(base, candidate, candidate.transfer.output_base) or
                         !newStorageField(extent, candidate, candidate.transfer.output_extent)) return false;
                 } else {

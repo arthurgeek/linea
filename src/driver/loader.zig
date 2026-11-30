@@ -14079,15 +14079,15 @@ test "dynamic numeric source walk retains canonical topology" {
                 for (reserve_function.insts.items(.tag), 0..) |kind, index| {
                     if (kind != .storage_addr) continue;
                     const instruction = mir.InstId.at(@intCast(index));
-                    const raw = reserve_function.rawAccessOf(instruction);
-                    const base = reserve_function.binaryOf(raw.address).lhs;
+                    const address = reserve_function.rawAddressOf(reserve_function.rawAccessOf(instruction)).?;
+                    const base = address.base;
                     try testing.expectEqual(mir.Inst.Tag.load_indirect, reserve_function.tagOf(base));
                     const base_field = reserve_function.unaryOf(base);
                     const owner = reserve_function.fieldAddrOf(base_field).base;
                     try testing.expectEqual(mir.Inst.Tag.addr_of, reserve_function.tagOf(owner));
                     if (reserve_function.localOf(owner) == reserve.storage) {
                         destination_address = instruction;
-                    } else old_length = raw.length;
+                    } else old_length = address.byte_extent;
                 }
                 try testing.expect(destination_address != .none and old_length != .none);
                 const raw = reserve_function.rawAccessOf(destination_address);

@@ -1420,6 +1420,23 @@ pub const Mir = struct {
         };
     }
 
+    pub const RawAddress = struct {
+        base: InstId,
+        byte_offset: InstId,
+        byte_extent: InstId,
+    };
+
+    /// Decode the address described by a raw access. Verification separately
+    /// establishes the order, storage provenance and exact checking predicates.
+    pub fn rawAddressOf(self: *const Mir, raw: Inst.RawAccess) ?RawAddress {
+        if (raw.address.index() >= self.insts.len or raw.length.index() >= self.insts.len) return null;
+        if (self.tagOf(raw.address) != .add or self.typeOf(raw.address) != .u64 or self.typeOf(raw.length) != .u64) return null;
+        const operands = self.binaryOf(raw.address);
+        if (operands.lhs.index() >= self.insts.len or operands.rhs.index() >= self.insts.len) return null;
+        if (self.typeOf(operands.lhs) != .u64 or self.typeOf(operands.rhs) != .u64) return null;
+        return .{ .base = operands.lhs, .byte_offset = operands.rhs, .byte_extent = raw.length };
+    }
+
     pub fn rawAccessDataInRange(self: *const Mir, i: InstId) bool {
         self.expectPayload(i, .raw_access);
         const at = self.insts.items(.data)[i.index()].raw_access.index();

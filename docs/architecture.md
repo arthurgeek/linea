@@ -2226,8 +2226,11 @@ accesses and typed addresses share the same checked
 address routine, with independent byte extent and alignment arguments. The
 `storage_addr` instruction records the element `TypeId`, a managed-address
 result role, and the explicit overflow, bounds, and alignment checks in its
-`RawAccess` payload. Existing indirect loads and stores handle scalar values;
-aggregate moves copy into independent destination storage. The library decides
+`RawAccess` payload. The MIR address query exposes the exact base, byte offset,
+and byte extent to the verifier, storage analyses, and emitter. Verification
+checks the recorded predicates and their order. Indirect loads and stores
+handle scalar values. Aggregate moves copy into independent destination
+storage. The library decides
 which slots are live and when ownership moves between them.
 
 A lending walk evaluates its head once. Its traversal initializer receives

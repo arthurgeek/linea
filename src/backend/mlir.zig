@@ -2972,15 +2972,15 @@ const FunctionEmitter = struct {
     /// every bounds witness before emission. A non-inbounds byte GEP retains
     /// the pointer relationship without introducing an arithmetic promise.
     fn rawPointer(self: *FunctionEmitter, id: InstId, prefix: []const u8) std.Io.Writer.Error!void {
-        const address = self.mir.binaryOf(self.mir.rawAccessOf(id).address);
+        const address = self.mir.rawAddressOf(self.mir.rawAccessOf(id)).?;
         const n = id.index();
         const span = self.mir.spanOf(id);
         try self.w.print("    %ib{d} = llvm.inttoptr ", .{n});
-        try self.writeValue(address.lhs);
+        try self.writeValue(address.base);
         try self.w.writeAll(" : i64 to !llvm.ptr");
         try self.here(span);
         try self.w.print("    %{s}{d} = llvm.getelementptr %ib{d}[", .{ prefix, n, n });
-        try self.writeValue(address.rhs);
+        try self.writeValue(address.byte_offset);
         try self.w.writeAll("] : (!llvm.ptr, i64) -> !llvm.ptr, i8");
         try self.here(span);
     }

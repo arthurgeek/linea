@@ -95,7 +95,7 @@ const Builder = struct {
         return switch (self.f.tagOf(id)) {
             .addr_of => self.f.localOf(id),
             .field_addr => self.localRoot(self.f.fieldAddrOf(id).base),
-            .storage_addr => self.localRoot(self.f.binaryOf(self.f.rawAccessOf(id).address).lhs),
+            .storage_addr => self.localRoot((self.f.rawAddressOf(self.f.rawAccessOf(id)) orelse return null).base),
             .address_bits => self.localRoot(self.f.unaryOf(id)),
             else => null,
         };
