@@ -24,6 +24,7 @@ pub const Stages = struct {
     /// by this composition. An independent source and destination would
     /// need a different first pass.
     pub fn plan(module: *const mir.Module, selection: Selection, chains: []const ?bulk.Chain) ?Stages {
+        if (selection.report.outcome.accepted.conditional) return null;
         const root = recurrenceRoot(module, selection) orelse return null;
         const functions = &selection.report.functions.?;
         const chain = chains[functions.recipes[root.index()].function.index()] orelse return null;
@@ -152,6 +153,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
         // all-scalar cleanup merely because it chose an over-wide shape.
         if (region.count >= 2 and selection.width > region.count) return .{ .row = row, .reason = .shape };
         for (region.accesses) |access| {
+            if (access.guarded and !region.conditional) return .{ .row = row, .reason = .access };
             if (access.instruction.index() >= f.insts.len or access.address.index() >= f.insts.len or access.storage.index() >= f.locals.len) return .{ .row = row, .reason = .access };
             const storage_type = module.types.get(f.locals[access.storage.index()]);
             if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
@@ -186,12 +188,24 @@ pub fn emitClones(gpa: Allocator, writer: *std.Io.Writer, module: *const mir.Mod
     }
 }
 
+const vector = @import("lane_vector.zig");
+
+fn combineMask(operations: *vector.Operations, op: []const u8, lhs: vector.Value, rhs: vector.Value) std.Io.Writer.Error!vector.Value {
+    const result = operations.fresh(.bool_, .varying);
+    var buffer: [40]u8 = undefined;
+    try operations.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), op, lhs.text(), rhs.text(), operations.valueType(&buffer, result) });
+    return result;
+}
+
+fn addIncomingMask(operations: *vector.Operations, destination: *?vector.Value, mask: vector.Value) std.Io.Writer.Error!void {
+    destination.* = if (destination.*) |prior| try combineMask(operations, "ori", prior, mask) else mask;
+}
+
 pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, block: mir.BlockId) (Allocator.Error || std.Io.Writer.Error)!void {
     const region = selection.report.outcome.accepted;
     std.debug.assert(region.entry.? == block);
     const f = context.mir;
     const writer = context.w;
-    const vector = @import("lane_vector.zig");
     const Value = vector.Value;
     const n = region.header.index();
     const width = selection.width;
@@ -255,8 +269,19 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         std.debug.assert(f.tagOf(id) == .constant);
         values[ordinal] = Value.named("%v{d}", .{ordinal}, f.typeOf(id), .uniform);
     };
+    const masks = try gpa.alloc(?Value, if (region.conditional) f.blockCount() else 0);
+    defer gpa.free(masks);
+    @memset(masks, null);
+    var mask_buffer: [40]u8 = undefined;
+    const all = if (region.conditional) operations.fresh(.bool_, .varying) else null;
+    const mask_type = if (all) |mask| operations.valueType(&mask_buffer, mask) else "";
+    if (all) |mask| {
+        try writer.print("    {s} = arith.constant dense<true> : {s}\n", .{ mask.text(), mask_type });
+        masks[region.header.index()] = mask;
+    }
     var index_vector: ?Value = null;
     for (region.blocks) |body| {
+        const active = if (region.conditional) masks[body.index()] else null;
         for (f.instsOf(body)) |id| {
             if (accesses[id.index()]) |ordinal| {
                 const access = region.accesses[ordinal];
@@ -281,6 +306,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     try storage_writer.print("vector<{d}xi{d}>", .{ width, access.bytes * 8 });
                     break :ty storage_writer.buffered();
                 } else value_type;
+                const mask = if (access.guarded) active.? else null;
                 if (access.writes) {
                     const value = try operations.promote(values[f.binaryOf(id).rhs.index()].?, .varying);
                     const stored = if (needs_conversion) converted: {
@@ -289,10 +315,20 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ temporary_store.text(), conversion, value.text(), value_type, storage_type });
                         break :converted temporary_store;
                     } else value;
-                    try writer.print("    llvm.store {s}, %l{d}_pointer{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ stored.text(), n, id.index(), access.bytes, storage_type });
+                    if (mask) |guard| {
+                        try writer.print("    llvm.intr.masked.store {s}, %l{d}_pointer{d}, {s} {{alignment = {d} : i32}} : {s}, {s} into !llvm.ptr\n", .{ stored.text(), n, id.index(), guard.text(), access.bytes, storage_type, mask_type });
+                    } else {
+                        try writer.print("    llvm.store {s}, %l{d}_pointer{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ stored.text(), n, id.index(), access.bytes, storage_type });
+                    }
                 } else {
                     const loaded = if (needs_conversion) operations.fresh(result.ty, .varying) else result;
-                    try writer.print("    {s} = llvm.load %l{d}_pointer{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{ loaded.text(), n, id.index(), access.bytes, storage_type });
+                    if (mask) |guard| {
+                        const passthrough = operations.fresh(result.ty, .varying);
+                        try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
+                        try writer.print("    {s} = llvm.intr.masked.load %l{d}_pointer{d}, {s}, {s} {{alignment = {d} : i32}} : (!llvm.ptr, {s}, {s}) -> {s}\n", .{ loaded.text(), n, id.index(), guard.text(), passthrough.text(), access.bytes, mask_type, storage_type, storage_type });
+                    } else {
+                        try writer.print("    {s} = llvm.load %l{d}_pointer{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{ loaded.text(), n, id.index(), access.bytes, storage_type });
+                    }
                     if (result.ty == .bool_) {
                         // A Bool in storage uses a byte. Match scalar loading's
                         // normalization of any nonzero byte to true.
@@ -371,6 +407,24 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     values[id.index()] = result;
                 },
             }
+        }
+        if (!region.conditional) continue;
+        const terminal = f.terminatorOf(body);
+        const incoming = active.?;
+        if (body == region.header or f.tagOf(terminal) == .jump) {
+            for (f.successorsOf(terminal)) |successor| {
+                const next = successor orelse continue;
+                if (next != region.exit and next != region.header)
+                    try addIncomingMask(&operations, &masks[next.index()], incoming);
+            }
+        } else {
+            const branch = f.branchOf(terminal);
+            const condition = try operations.promote(values[branch.cond.index()].?, .varying);
+            const inverse = try combineMask(&operations, "xori", condition, all.?);
+            const accepted = try combineMask(&operations, "andi", incoming, condition);
+            const rejected = try combineMask(&operations, "andi", incoming, inverse);
+            try addIncomingMask(&operations, &masks[branch.then_block.index()], accepted);
+            try addIncomingMask(&operations, &masks[branch.else_block.index()], rejected);
         }
     }
     try writer.writeAll("      scf.yield\n    }\n");

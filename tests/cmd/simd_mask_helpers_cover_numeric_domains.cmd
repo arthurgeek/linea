@@ -18,9 +18,9 @@ Bool byte conversion, ordinary controls and exact logical extents.
   $ sed '/^  func.func.*equal\[Float32,5\].*simd/,/^  }$/s/arith.extui/arith.extsi/' lowered > wrong-mask-storage
   $ reject_mask wrong-mask-storage wrong-Bool-storage-width
   wrong-Bool-storage-width rejected
-  $ sed '/^  func.func.*select\[Float64,3\].*simd/,/^  }$/s/ {loop_annotation = #llvm.loop_annotation<vectorize = <disable = false>>}//' lowered > tensor-mask-selection
-  $ reject_mask tensor-mask-selection tensor-is-not-vector-selection
-  tensor-is-not-vector-selection rejected
+  $ sed '/^  func.func.*select\[Float64,3\].*simd/,/^  }$/ { /llvm.intr.masked.store/d; }' lowered > missing-masked-store
+  $ reject_mask missing-masked-store missing-masked-selection
+  missing-masked-selection rejected
   $ sed -E '/func.call/s/equal\[Float32,5\]\$[0-9]+simd\[[01]*\][^"]*/equal[Float32,5]/' lowered > wrong-mask-target
   $ reject_mask wrong-mask-target wrong-mask-source-call-target
   wrong-mask-source-call-target rejected

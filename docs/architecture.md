@@ -2572,6 +2572,13 @@ normalized bytes. Packed loads normalize Boolean bytes and widen stored
 integers according to their signedness. The store-value slice is shared by
 vector emission and numerical cost collection after effects have been checked.
 
+Conditional regions propagate active lanes along CFG edges and combine them
+at joins. A block that dominates the latch executes for every full packet
+lane. Other blocks use masked array accesses, with defined zero results for
+inactive loads. Admission still proves each access's bounds and dependencies
+and rejects unproved effects. A unique loop-local store that dominates a load
+can provide the snapshot across blocks.
+
 An internal aggregate call in final return position can write directly into the
 caller's fresh return destination when its exact type agrees. The emitter
 recognizes either a direct return or a final copy into an owned result slot
@@ -2746,9 +2753,8 @@ Admitted source-loop regions carry explicit vector loads, operations and
 stores before dialect conversion. LLVM can optimize this vector IR at the
 selected `cc` optimization level. Standard-library mask comparisons use the
 same region lowering as user-written comparisons. The dedicated array
-arithmetic and mask selection emitters use scalar SCF loops with
-vectorization metadata, which the
-ordinary LLVM optimization pipeline can consume. Requested and ordinary
+arithmetic emitter uses scalar SCF loops with vectorization metadata, which
+the ordinary LLVM optimization pipeline can consume. Requested and ordinary
 source-loop tests can also build with both LLVM vectorizers disabled.
 The source-loop Transform schedule exposes recorded ordinary callback
 calls at `-O2` and `-O3`. Its annotations identify producer-selected sites

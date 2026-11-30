@@ -51,9 +51,9 @@ kind=="equal" && n==1 && /llvm.store .* : i8, !llvm.ptr/ {
 }
 END {
  for(f in definitions) if(width(f)==1) {
-  add[f]=wf_count(f,"addf","f32",1);equal[f]=wf_count(f,"cmpf:oeq","f32",0);select[f]=wf_count(f,"select","f32",1)
-  byte[f]=wf_count(f,"extui","i1 to i8",0);decoded[f]=wf_count(f,"cmpi:ne","i8",1)
-  floats[f]=wf_count(f,"load","f32",1); scalar_floats[f]=wf_count(f,"load","f32",0);bools[f]=wf_count(f,"load","i8",1)
+  add[f]=wf_count(f,"addf","f32",1);equal[f]=wf_count(f,"cmpf:oeq","f32",0);select[f]=wf_count(f,"store","f32",0)
+  byte[f]=wf_count(f,"extui","i1 to i8",0);decoded[f]=wf_count(f,"cmpi:ne","i8",0)
+  floats[f]=wf_count(f,"load","f32",1); scalar_floats[f]=wf_count(f,"load","f32",0);bools[f]=wf_count(f,"load","i8",0)
   wf_require(f,"addf","f32",1,1);wf_require(f,"cmpf","f32",1,1);wf_require(f,"select","f32",1,1)
  }
 
@@ -62,9 +62,9 @@ END {
     if(calls["twice",1]!=3 || calls["equal",1]!=3 || calls["select",1]!=4) fail("missing one-lane source calls")
     if(definitions[a]!=1 || add[a]!=1 || floats[a]!=2) fail("direct requested one-lane arithmetic missing")
     if(definitions[e]!=1 || equal[e]!=1 || scalar_floats[e]!=2 || one_mask_store[e]!=1) fail("direct requested one-lane Bool comparison missing")
-    if(definitions[s]!=1 || select[s]!=1 || floats[s]!=2 || bools[s]!=1 || decoded[s]!=1) fail("direct requested one-lane Bool selection missing")
+    if(definitions[s]!=1 || select[s]!=1 || scalar_floats[s]!=1 || bools[s]<1 || decoded[s]<1) fail("direct requested one-lane Bool selection missing")
     if(mode!="direct" && (targets["twice",1,2]!=a || targets["equal",1,2]!=e || targets["select",1,2]!=s)) fail("managed one-lane request was lost before the selected consumer")
-    if(add[targets["twice",1,1]] || select[targets["select",1,1]]) fail("ordinary controls unexpectedly use vector operations")
+    if(add[targets["twice",1,1]]) fail("ordinary controls unexpectedly use vector operations")
     if(failed) exit 1
     if(!emit_wrappers) print mode=="direct" ? "direct zero fallback and exact one-lane arithmetic/Bool source mechanism verified" : "zero fallback and direct/managed one-lane arithmetic/Bool requests preserve exact extents"
 }

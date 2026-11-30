@@ -25,6 +25,7 @@ pub const Access = struct {
     bytes: u64,
     extent: u64,
     writes: bool,
+    guarded: bool,
 };
 pub const Region = struct {
     entry: ?mir.BlockId = null,
@@ -41,9 +42,10 @@ pub const Region = struct {
     payloads: []const mir.InstId = &.{},
     blocks: []const mir.BlockId,
     accesses: []const Access,
+    conditional: bool,
     /// Roots in functions refer to these exact numerical call instructions.
     calls: []const mir.InstId,
-    /// Exact same-block named snapshots used by the vector consumer.
+    /// Exact named snapshots used by the vector consumer.
     loads: []const ?mir.InstId,
     /// Roles are retained for the numerical values required by stores.
     roles: []const ?lanes.Role,
@@ -62,6 +64,7 @@ pub const Report = struct {
     }
 };
 const Linear = struct { offset: i128, stride: i128 };
+const LoopStore = union(enum) { none, one: mir.InstId, multiple };
 const Prepared = struct {
     f: *const mir.Mir,
     cfg: *const flow.Facts,
@@ -177,12 +180,13 @@ fn refused(report: *Report, reason: Reason, instruction: mir.InstId) Report {
     return report.*;
 }
 
-/// Mark only value dependencies of the proved stores. The region proof
+/// Mark lane predicates and value dependencies of the proved stores. The region proof
 /// independently accounts for checks and effects before this slice is used.
-fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, loads: []const ?mir.InstId, live: []bool) Allocator.Error!void {
+fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, conditions: []const mir.InstId, loads: []const ?mir.InstId, live: []bool) Allocator.Error!void {
     @memset(live, false);
     var work: std.ArrayList(mir.InstId) = .empty;
     defer work.deinit(gpa);
+    try work.appendSlice(gpa, conditions);
     for (accesses) |access| if (access.writes) try work.append(gpa, f.binaryOf(access.instruction).rhs);
     while (work.pop()) |id| {
         if (live[id.index()]) continue;
@@ -305,8 +309,11 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
         const tag = f.tagOf(id);
         if (tag == .load_indirect) {
             const address = f.unaryOf(id);
-            if (f.tagOf(address) == .field_addr and module.types.numericArrayInfo(f.typeOf(f.fieldAddrOf(address).base)) != null)
-                element_observed = true;
+            if (f.tagOf(address) == .field_addr) {
+                const base_type = f.typeOf(f.fieldAddrOf(address).base);
+                const shape = module.types.get(base_type);
+                if (shape == .array and lanes.scalarValue(shape.array.element)) element_observed = true;
+            }
         }
         switch (tag.payload()) {
             .unary => try work.append(gpa, f.unaryOf(id)),
@@ -500,13 +507,14 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     var accesses: std.ArrayList(Access) = .empty;
     var calls: std.ArrayList(mir.InstId) = .empty;
     var requests: std.ArrayList(lanes.Request) = .empty;
+    var conditions: std.ArrayList(mir.InstId) = .empty;
     const roles = try temporary.alloc(?lanes.Role, f.insts.len);
     @memset(roles, null);
     const loads = try retained.alloc(?mir.InstId, f.insts.len);
     @memset(loads, null);
     var prepared: Prepared = .{ .f = f, .cfg = cfg, .inside = inside, .block_of = block_of, .counter = counter, .first = first, .limit = limit, .expressions = expressions, .visited = visited, .aliases = loads, .positions = positions };
-    const written_locals = try temporary.alloc(bool, f.locals.len);
-    @memset(written_locals, false);
+    const loop_stores = try temporary.alloc(LoopStore, f.locals.len);
+    @memset(loop_stores, .none);
     var definitions = try local_values.BlockDefinitions.init(temporary, f.locals.len);
     defer definitions.deinit(temporary);
     const exposed = try temporary.alloc(bool, f.locals.len);
@@ -514,7 +522,8 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     for (cfg.reversePostorder()) |block| for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
         .addr_of => exposed[f.localOf(id).index()] = true,
         .store => if (inside[block.index()]) {
-            written_locals[f.storeOf(id).local.index()] = true;
+            const store = &loop_stores[f.storeOf(id).local.index()];
+            store.* = if (store.* == .none) .{ .one = id } else .multiple;
         },
         else => {},
     };
@@ -551,10 +560,15 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         roles[id.index()] = .varying;
                     } else {
                         if (exposed[local.index()]) return refused(&report, .unsupported_access, id);
-                        if (definitions.get(block, local)) |definition| {
+                        const store = loop_stores[local.index()];
+                        const dominating = if (store == .one and block_of[store.one.index()] != block and cfg.dominates(block_of[store.one.index()], block))
+                            f.storeOf(store.one).value
+                        else
+                            null;
+                        if (definitions.get(block, local) orelse dominating) |definition| {
                             roles[id.index()] = roles[definition.index()] orelse return refused(&report, .unsupported_operation, id);
                             loads[id.index()] = definition;
-                        } else if (!written_locals[local.index()] and f.slotRoleOf(local) == .value and lanes.scalarValue(f.typeOf(id))) {
+                        } else if (cfg.dominates(block, latch) and store == .none and f.slotRoleOf(local) == .value and lanes.scalarValue(f.typeOf(id))) {
                             // Verified MIR guarantees initialization at the
                             // source load. The loop cannot write this slot
                             // through a named store or an exposed address.
@@ -597,7 +611,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     const bytes = module.layoutOf(f.typeOf(id)).size;
                     const expression = prepared.linear(projection.offset) orelse return refused(&report, .unsupported_access, projection.offset);
                     if (bytes > extent or !prepared.bounded(expression, extent - bytes)) return refused(&report, .unsupported_access, id);
-                    try accesses.append(retained, .{ .instruction = id, .address = address, .storage = storage, .origin = origin, .offset = expression.offset, .stride = expression.stride, .bytes = bytes, .extent = extent, .writes = writes });
+                    try accesses.append(retained, .{ .instruction = id, .address = address, .storage = storage, .origin = origin, .offset = expression.offset, .stride = expression.stride, .bytes = bytes, .extent = extent, .writes = writes, .guarded = !cfg.dominates(block, latch) });
                     if (!writes) roles[id.index()] = .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
                 },
                 .call, .call_indirect => {
@@ -634,14 +648,26 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 else => return refused(&report, .unsupported_operation, id),
             }
         }
-        if (inside[block.index()] and block != header and f.tagOf(f.terminatorOf(block)) != .jump) return refused(&report, .unsupported_control, f.terminatorOf(block));
+        if (inside[block.index()] and block != header) {
+            const terminal = f.terminatorOf(block);
+            switch (f.tagOf(terminal)) {
+                .jump => {},
+                .branch => {
+                    const condition = f.branchOf(terminal).cond;
+                    if (f.typeOf(condition) != .bool_ or roles[condition.index()] == null)
+                        return refused(&report, .unsupported_control, terminal);
+                    try conditions.append(temporary, condition);
+                },
+                else => return refused(&report, .unsupported_control, terminal),
+            }
+        }
     }
     // A scalar temporary used after the loop needs an explicit live-out plan;
     // a per-iteration value cannot silently disappear during packet lowering.
     for (cfg.reversePostorder()) |block| if (!inside[block.index()]) {
         for (f.instsOf(block)) |id| if (f.tagOf(id) == .load) {
             const local = f.localOf(id);
-            if (local != counter and written_locals[local.index()]) return refused(&report, .unsupported_control, id);
+            if (local != counter and loop_stores[local.index()] != .none) return refused(&report, .unsupported_control, id);
         };
     };
     var writes: usize = 0;
@@ -654,11 +680,11 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         if (a.storage != b.storage) continue;
         const dependency = affine.analyze(limit - first, .{ .offset = a.offset, .stride = a.stride, .bytes = a.bytes, .writes = a.writes }, .{ .offset = b.offset, .stride = b.stride, .bytes = b.bytes, .writes = b.writes });
         if (dependency == .independent) continue;
-        if (dependency != .conflict or writes != 1 or calls.items.len != 0) return refused(&report, .dependency, b.instruction);
+        if (dependency != .conflict or writes != 1 or calls.items.len != 0 or conditions.items.len != 0) return refused(&report, .dependency, b.instruction);
         const proved = recurrence(a, b, dependency.conflict) orelse return refused(&report, .dependency, b.instruction);
         if (live == null) {
             live = try temporary.alloc(bool, f.insts.len);
-            try storedValues(temporary, f, accesses.items, loads, live.?);
+            try storedValues(temporary, f, accesses.items, conditions.items, loads, live.?);
         }
         if (!live.?[proved.recurrence.read.index()]) return refused(&report, .dependency, b.instruction);
         sequential = proved;
@@ -673,11 +699,11 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     }
     if (live == null) {
         live = try temporary.alloc(bool, f.insts.len);
-        try storedValues(temporary, f, accesses.items, loads, live.?);
+        try storedValues(temporary, f, accesses.items, conditions.items, loads, live.?);
     }
     for (roles, live.?) |*role, needed| {
         if (!needed) role.* = null;
     }
-    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .header = header, .latch = latch, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .initialize = initialize, .step = step, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
+    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .header = header, .latch = latch, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .initialize = initialize, .step = step, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
     return report;
 }

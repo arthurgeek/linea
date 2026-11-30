@@ -1309,8 +1309,7 @@ fn lowerFunction(
 
     const body = source.body;
     const span = if (instance.body == .constructor) ast.exprSpan(instance.body.constructor.expr) else if (body == ExprId.none) ast.tokenSpan(ast.declName(d)) else ast.exprSpan(body);
-    const mask_result = if (instance.body == .declaration) try l.maskSelectBody(d, param_types, span) else null;
-    const result = if (mask_result) |value| value else if (instance.body == .constructor) blk: {
+    const result = if (instance.body == .constructor) blk: {
         const parameter = mono.pool.callableParams(mono.pool.get(b.signature).callable)[0];
         const payload = try l.loadLocal(LocalId.at(0), parameter.ty, span);
         if (parameter.ty == .never) break :blk payload;
@@ -1564,33 +1563,6 @@ const Lowerer = struct {
     fn representationMode(self: *const Lowerer, id: ExprId) bool {
         if (!self.hasRepresentationFacts()) return false;
         return self.mono.instances.modeAt(self.instance_id, id, self.placement);
-    }
-
-    /// Selection still requires its checked conditional memory operation.
-    fn maskSelectBody(self: *Lowerer, declaration: DeclId, params: []const TypeId, span: Span) !?InstId {
-        if (self.typing.raw_accesses.array_masks.operationOf(declaration) != .select) return null;
-        const graph = self.mono.instances.representation_graph orelse return null;
-        const facts = self.mono.instances.factsFor(self.instance_id) orelse return null;
-        var requested = false;
-        for (facts.parameters.items) |fact| requested = requested or graph.qualified(fact);
-        if (!requested) return null;
-        const numeric = params[1];
-        const shape = self.types().numericArrayInfo(numeric) orelse return null;
-        const bindings = self.res.parametersOf(declaration);
-        const left = try self.bindingValue(bindings[1], numeric, span);
-        const right = try self.bindingValue(bindings[2], numeric, span);
-        const mask = try self.bindingValue(bindings[0], params[0], span);
-        const destination = try self.baseFor(self.answers, span, null);
-        _ = try self.b.addMask(self.block, self.answers, span, .{
-            .operation = .select,
-            .destination = destination,
-            .lhs = left,
-            .rhs = right,
-            .mask = mask,
-            .element = shape.element,
-            .lanes = shape.lanes,
-        });
-        return destination;
     }
 
     fn emit(self: *Lowerer, tag: Inst.Tag, ty: TypeId, span: Span, data: Inst.Data) !InstId {
@@ -2310,18 +2282,23 @@ const Lowerer = struct {
         self.requested_lends.deinit(self.gpa);
     }
 
-    /// Read the sealed request for an indexed numeric array operand. Copy
+    /// Read the sealed request for an indexed numeric or Boolean array operand. Copy
     /// and grouping preserve the same value's request; no callee or spelling
     /// is interpreted here.
-    fn requestedNumericElement(self: *Lowerer, expression: ExprId) !?TypeId {
+    fn requestedLaneElement(self: *Lowerer, expression: ExprId) !?TypeId {
         var place = self.ast.withoutGroups(expression);
         while (self.ast.exprTag(place) == .copy_)
             place = self.ast.withoutGroups(self.ast.unaryOperand(place));
         if (self.ast.exprTag(place) != .index) return null;
         const receiver = self.ast.withoutGroups(self.ast.binary(place).lhs);
         if (!self.representationMode(receiver)) return null;
-        const info = self.types().numericArrayInfo(try self.typeAt(receiver)) orelse return null;
-        return info.element;
+        const shape = switch (self.types().get(try self.typeAt(receiver))) {
+            .array => |array| array,
+            else => return null,
+        };
+        const count = self.types().arrayCount(shape.length) orelse return null;
+        if (count == 0) return null;
+        return if (shape.element == .bool_ or shape.element.isFloat() or shape.element.integerInfo() != null) shape.element else null;
     }
 
     /// Retain intent at the indexed access, before dependence or vector
@@ -2330,7 +2307,7 @@ const Lowerer = struct {
     /// is evidence that the source request disappeared.
     fn requestLoopForElement(self: *Lowerer, expression: ExprId) !void {
         if (self.loops.items.len == 0 or !self.hasRepresentationFacts()) return;
-        if (try self.requestedNumericElement(expression) != null)
+        if (try self.requestedLaneElement(expression) != null)
             self.loops.items[self.loops.items.len - 1].requested = true;
     }
 

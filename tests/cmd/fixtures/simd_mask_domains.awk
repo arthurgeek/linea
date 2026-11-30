@@ -50,12 +50,10 @@ END {
         vector[k]++
         element_type=element[k]
         if(op[k]=="select") {
-            if(wf_count(name,"select",element_type,1)!=1 || wf_count(name,"cmpi:ne","i8",1)!=1 || wf_count(name,"load","i8",1)!=(element_type=="i8"?3:1)) fail("missing logical selection/Bool-byte condition in " name)
-            wf_require(name,"select",element_type,count[k],1);wf_require(name,"cmpi","i8",count[k],1)
+            mp_require_selection(name, element_type, count[k])
         } else {
             mp_require(name, predicate[k], element_type, count[k])
         }
-        if (op[k] == "select" && wf_count(name, "store", element_type, 1) != 1) fail("missing exact logical output store in " name)
 
     }
     for (k in wanted) {
