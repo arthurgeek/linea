@@ -350,6 +350,34 @@ fn stageStore(gpa: Allocator, operations: *vector.Operations, cells: *std.AutoHa
     }
 }
 
+/// An admitted loop can overwrite a private entry store before any read.
+/// Replaying the first packet on failure still reaches the same first store
+/// on every completing path. The MIR store continues to mark the new lifetime.
+pub fn overwrittenEntryStore(f: *const mir.Mir, selection: *const Selection, block: mir.BlockId) ?mir.InstId {
+    const region = selection.report.outcome.accepted;
+    if (region.entry != block or region.first != 0 or region.count < selection.width or selection.stages != null) return null;
+    const counter = region.counter orelse return null;
+    const instructions = f.instsOf(block);
+    if (instructions.len < 3) return null;
+    const reset = instructions[instructions.len - 1];
+    const zero = instructions[instructions.len - 2];
+    const store = instructions[instructions.len - 3];
+    if (f.tagOf(reset) != .store or f.storeOf(reset).local != counter or f.storeOf(reset).value != zero or
+        f.tagOf(zero) != .constant or f.constantOf(zero) != 0 or f.tagOf(store) != .store_indirect) return null;
+    const address = f.binaryOf(store).lhs;
+    if (f.tagOf(address) != .field_addr) return null;
+    const field = f.fieldAddrOf(address);
+    if (f.tagOf(field.base) != .addr_of or f.tagOf(field.offset) != .constant or f.constantOf(field.offset) != 0) return null;
+    const local = f.localOf(field.base);
+    var overwritten = false;
+    for (region.accesses) |access| {
+        if (access.storage != local) continue;
+        if (access.origin != .fresh_local or !access.writes) return null;
+        if (!access.guarded and access.offset == 0 and f.typeOf(access.instruction) == f.typeOf(store)) overwritten = true;
+    }
+    return if (overwritten) store else null;
+}
+
 pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, block: mir.BlockId) (Allocator.Error || std.Io.Writer.Error)!void {
     const region = selection.report.outcome.accepted;
     std.debug.assert(region.entry.? == block);

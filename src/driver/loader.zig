@@ -3979,10 +3979,7 @@ fn expectClosedBehaviorFixture(text: []const u8, counts: []const ClosedBehaviorC
             if (origin.decl == .none or ast.fileOf(ast.declName(origin.decl)) != source_file) continue;
             if (!std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), expected.name)) continue;
             bodies += 1;
-            for (function.insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                vector_bodies += 1;
-                break;
-            };
+            if (requestedArrayLoopCount(function) != 0) vector_bodies += 1;
         }
         if (bodies != expected.bodies or vector_bodies != expected.vector_bodies) std.debug.print("{s}: bodies={d}, vector_bodies={d}\n", .{ expected.name, bodies, vector_bodies });
         try testing.expectEqual(expected.bodies, bodies);
@@ -4495,8 +4492,7 @@ fn expectSelectedSchemaObservers(module: anytype, ast: anytype, requested: bool)
                 if (target_origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(target_origin.decl)), "evolve")) continue;
                 try testing.expect(!evolved);
                 evolved = true;
-                var requested_body = false;
-                for (module.functions[target].insts.items(.tag)) |tag| requested_body = requested_body or tag == .simd_arithmetic;
+                const requested_body = requestedArrayLoopCount(module.functions[target]) != 0;
                 try testing.expectEqual(expected, requested_body);
             }
             try testing.expect(evolved);
@@ -8749,24 +8745,11 @@ test "a nested library module's public traits are passed on by the module enclos
 }
 
 test "simd MIR verifier independently refuses corrupted lane facts and destination roles" {
-    var prefix = try LibraryPrefix.init(testing.allocator);
-    defer prefix.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     var sink: Sink = .init(gpa);
-    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
-        \\fn main() -> UInt8 {
-        \\    let left: @simd [Float32; 3] = [1.0, 2.0, 3.0]
-        \\    let right: [Float32; 3] = [4.0, 5.0, 6.0]
-        \\    let result = left + right
-        \\    UInt8(result[0])
-        \\}
-    );
-    defer semantics.deinit(gpa);
-    try testing.expect(!sink.hasErrors());
-    var module = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.TestUnexpectedResult;
-    defer module.deinit(gpa);
+    var module = (try @import("../mir/simd_test.zig").make(gpa, .add, .f32, 3)).module;
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
     var found = false;
     for (module.functions) |*function| {
@@ -8810,6 +8793,17 @@ test "simd MIR verifier independently refuses corrupted lane facts and destinati
         }
     }
     try testing.expect(found);
+}
+
+fn requestedArrayLoopCount(function: anytype) usize {
+    var count: usize = 0;
+    for (function.loop_requests) |request| {
+        for (function.index_loops) |loop| if (request.header == loop.header) {
+            count += 1;
+            break;
+        };
+    }
+    return count;
 }
 
 test "simd qualifiers preserve unchanged ordinary arithmetic bodies" {
@@ -8859,10 +8853,7 @@ test "simd qualifiers preserve unchanged ordinary arithmetic bodies" {
         const signature = module.types.get(function.signature).callable;
         const parameter = module.types.callableParams(signature)[0].ty;
         try testing.expect(module.types.get(parameter) == .array);
-        var vector_arithmetic = false;
-        for (function.insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector_arithmetic = true;
-        };
+        const vector_arithmetic = requestedArrayLoopCount(function) != 0;
         try testing.expectEqual(parameter, function.return_type);
         try testing.expect(!modes[@intFromBool(vector_arithmetic)]);
         modes[@intFromBool(vector_arithmetic)] = true;
@@ -8978,10 +8969,7 @@ test "simd flow joins definitions and loop backedges without tainting a strong o
     try testing.expect(found);
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
-    var vectors: usize = 0;
-    for (module.functions[selected.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vectors += 1;
-    };
+    const vectors = requestedArrayLoopCount(module.functions[selected.index()]);
     try testing.expectEqual(@as(usize, 3), vectors);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
 }
@@ -9030,10 +9018,7 @@ test "simd requests survive unchanged generic black box transport" {
     try testing.expect(found);
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
-    var vectors: usize = 0;
-    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vectors += 1;
-    };
+    const vectors = requestedArrayLoopCount(module.functions[main_instance.index()]);
     try testing.expectEqual(@as(usize, 1), vectors);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
 }
@@ -9092,10 +9077,7 @@ test "simd returned components preserve independent generic argument positions" 
     for (seen) |present| try testing.expect(present);
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
-    var vectors: usize = 0;
-    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vectors += 1;
-    };
+    const vectors = requestedArrayLoopCount(module.functions[main_instance.index()]);
     try testing.expectEqual(@as(usize, 2), vectors);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
 }
@@ -9164,10 +9146,7 @@ test "simd component inputs specialize unchanged ordinary tuple parameters indep
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
     for (targets, 0..) |target, ordinal| {
-        var vectors: usize = 0;
-        for (module.functions[target.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vectors += 1;
-        };
+        const vectors = requestedArrayLoopCount(module.functions[target.index()]);
         try testing.expectEqual(@as(usize, if (ordinal == 2) 0 else 1), vectors);
     }
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
@@ -9224,10 +9203,7 @@ test "simd canonical mask summaries preserve mask-only selection requests" {
     for (seen) |present| try testing.expect(present);
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
-    var vectors: usize = 0;
-    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vectors += 1;
-    };
+    const vectors = requestedArrayLoopCount(module.functions[main_instance.index()]);
     try testing.expectEqual(@as(usize, 1), vectors);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
 }
@@ -9318,10 +9294,7 @@ test "simd record field versions preserve construction and strong overwrite inde
     for (seen) |present| try testing.expect(present);
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
-    var vectors: usize = 0;
-    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vectors += 1;
-    };
+    const vectors = requestedArrayLoopCount(module.functions[main_instance.index()]);
     try testing.expectEqual(@as(usize, 2), vectors);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
 }
@@ -9405,10 +9378,7 @@ test "simd inout record and projected field effects preserve strong versions" {
     try testing.expect(correct);
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
-    var vectors: usize = 0;
-    for (module.functions[main_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vectors += 1;
-    };
+    const vectors = requestedArrayLoopCount(module.functions[main_instance.index()]);
     try testing.expectEqual(@as(usize, 3), vectors);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
 }
@@ -9490,10 +9460,7 @@ test "simd final publication keeps only reachable selected call contexts" {
         seen_call = true;
     }
     try testing.expect(seen_call);
-    var vectors: usize = 0;
-    for (module.functions[selected.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vectors += 1;
-    };
+    const vectors = requestedArrayLoopCount(module.functions[selected.index()]);
     try testing.expectEqual(@as(usize, 1), vectors);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
     try testing.expectEqual(@as(usize, 1), published);
@@ -9553,10 +9520,7 @@ test "simd publication retains function addresses and foreign callbacks" {
         if (tag == .function_addr) {
             const target = data.function;
             if (!std.mem.eql(u8, ast.tokenText(ast.declName(module.origins[target.index()].decl)), "publication_address")) continue;
-            var vectors: usize = 0;
-            for (module.functions[target.index()].insts.items(.tag)) |operation| if (operation == .simd_arithmetic) {
-                vectors += 1;
-            };
+            const vectors = requestedArrayLoopCount(module.functions[target.index()]);
             try testing.expectEqual(@as(usize, 0), vectors);
             ordinary_address = true;
         }
@@ -9610,10 +9574,7 @@ test "simd final demand avoids pending return context signatures" {
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
-    var vector_ops: usize = 0;
-    for (module.functions[merge_instance.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vector_ops += 1;
-    };
+    const vector_ops = requestedArrayLoopCount(module.functions[merge_instance.index()]);
     try testing.expectEqual(@as(usize, 1), vector_ops);
     // Three real signatures: early(Q), late(Q), merge(Q,Q). A pending late
     // result must not create merge(Q,P) before the same dependency settles.
@@ -9680,10 +9641,7 @@ test "simd recursive request context keys preserve parameter order under source 
                 const signature: usize = if (first_mode) 1 else if (second_mode) 2 else 0;
                 try testing.expect(!signatures[side][signature]);
                 signatures[side][signature] = true;
-                var vectors: usize = 0;
-                for (module.functions[ordinal].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                    vectors += 1;
-                };
+                const vectors = requestedArrayLoopCount(module.functions[ordinal]);
                 try testing.expectEqual(@as(usize, @intFromBool(if (side == 0) first_mode else second_mode)), vectors);
                 var calls = table.factsFor(.at(@intCast(ordinal))).?.calls.valueIterator();
                 var recursive_calls: usize = 0;
@@ -9742,10 +9700,7 @@ test "simd written binding requests survive plain overwrite while inherited requ
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
-    var vectors: usize = 0;
-    for (module.functions[selected.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vectors += 1;
-    };
+    const vectors = requestedArrayLoopCount(module.functions[selected.index()]);
     try testing.expectEqual(@as(usize, 3), vectors);
     const ast = &semantics.expanded.ast;
     const names = [_][]const u8{ "pinned_before", "inherited_before", "pinned_after", "inherited_after" };
@@ -9806,10 +9761,7 @@ test "simd executed defer placements select their own reaching request contexts"
         const callee = instruction.call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         if (vector) vector_calls += 1 else scalar_calls += 1;
     };
     try testing.expectEqual(@as(usize, 1), scalar_calls);
@@ -9988,10 +9940,7 @@ test "simd checked capture effects preserve strong writeback modes" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -10041,10 +9990,7 @@ test "simd nested generic type uses retain independent requested fields" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -10162,10 +10108,7 @@ test "simd explicit generic calls and constructors retain type use requests" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -10370,10 +10313,7 @@ test "simd managed element type uses retain selected contexts and original stora
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "double_and_observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -10428,10 +10368,7 @@ test "simd defaulted type arguments request results without a runtime actual" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -10499,10 +10436,7 @@ test "simd selected trait bodies retain authored type argument owner mapping" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         actual[calls] = vector;
         calls += 1;
@@ -10553,10 +10487,7 @@ test "simd recursive erased types retain distinct request environments on one pa
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -10610,10 +10541,7 @@ test "simd recursive places preserve independent value origins under identical t
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -10676,7 +10604,7 @@ test "simd indexed ancestry has output sized work on ordinary source" {
             const observed: Observation = .{ .bytes = counted.allocated_bytes, .values = work.values, .queries = work.ancestry_queries };
             var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
             defer module.deinit(gpa);
-            for (module.functions) |function| for (function.insts.items(.tag)) |tag| try testing.expect(tag != .simd_arithmetic);
+            for (module.functions) |function| try testing.expectEqual(@as(usize, 0), requestedArrayLoopCount(function));
             try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
             return observed;
         }
@@ -10777,10 +10705,7 @@ test "simd recursive call selector residuals preserve successive place origins" 
     for (expected, 0..) |mode, step| {
         if (step == 2) opaque_entry = selected;
         const function = module.functions[selected];
-        var vector = false;
-        for (function.insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(function) != 0;
         errdefer std.debug.print("recursive request step {d}, expected={any}, actual={any}\n", .{ step, mode, vector });
         try testing.expectEqual(mode, vector);
         var successor: ?usize = null;
@@ -10858,10 +10783,7 @@ test "simd recursive constructor profiles discard unobserved growing suffixes" {
     for (expected, 0..) |mode, step| {
         if (step == 2) opaque_entry = selected;
         const function = module.functions[selected];
-        var vector = false;
-        for (function.insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(function) != 0;
         try testing.expectEqual(mode, vector);
         var successor: ?usize = null;
         for (function.call_sites) |site| {
@@ -10933,10 +10855,7 @@ test "simd associated source results preserve canonical selected provenance" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -10983,10 +10902,7 @@ test "simd associated phantom implementation arguments preserve type provenance"
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11033,10 +10949,7 @@ test "simd associated equal erased swapped implementation arguments stay positio
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11083,10 +10996,7 @@ test "simd associated generic trait argument keys stay positional" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11151,10 +11061,7 @@ test "simd associated receiver source requests reach trait Self results" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11221,10 +11128,7 @@ test "simd associated postfix receiver requests reach trait Self results" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11290,10 +11194,7 @@ test "simd associated generic receiver aliases compose accepted argument recipes
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11400,10 +11301,7 @@ test "simd associated inherited admissions preserve argument recipes" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11457,10 +11355,7 @@ test "simd associated inherited diamonds preserve equal erased swapped arguments
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11517,10 +11412,7 @@ test "simd associated inherited equal keys retain a requested alternate contribu
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11585,10 +11477,7 @@ test "simd associated inherited lexical owner resolves nested type selections" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11651,10 +11540,7 @@ test "simd associated selected implementation resolves nested type selections" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11718,10 +11604,7 @@ test "simd associated generic alias resolves its own logical parameters" {
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11783,10 +11666,7 @@ test "simd associated aliases retain canonical array arguments without reconstru
         const callee = function.insts.items(.data)[site.call.index()].call.func;
         const origin = module.origins[callee.index()];
         if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-        var vector = false;
-        for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         try testing.expect(calls < expected.len);
         try testing.expectEqual(expected[calls], vector);
         calls += 1;
@@ -11927,7 +11807,7 @@ test "simd explicit generic function values preserve their already selected type
             const origin = module.origins[callee.index()];
             if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "twice")) continue;
             operations += 1;
-            for (module.functions[callee.index()].insts.items(.tag)) |tag| vector = vector or tag == .simd_arithmetic;
+            vector = vector or requestedArrayLoopCount(module.functions[callee.index()]) != 0;
         }
         try testing.expectEqual(@as(usize, 1), operations);
         try testing.expectEqual(wanted, vector);
@@ -12012,10 +11892,7 @@ test "simd recursive constructor copies preserve ordered request input bindings"
     for (expected, 0..) |mode, step| {
         if (step == 2) opaque_entry = selected;
         const function = module.functions[selected];
-        var vector = false;
-        for (function.insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(function) != 0;
         errdefer std.debug.print("recursive request step {d}, expected={any}, actual={any}\n", .{ step, mode, vector });
         try testing.expectEqual(mode, vector);
         var successor: ?usize = null;
@@ -12094,10 +11971,7 @@ test "simd dynamic constructor cycles keep external entry request profiles disti
     for (expected, 0..) |mode, step| {
         if (step == 2) opaque_entry = selected;
         const function = module.functions[selected];
-        var vector = false;
-        for (function.insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            vector = true;
-        };
+        const vector = requestedArrayLoopCount(function) != 0;
         try testing.expectEqual(mode, vector);
         var successor: ?usize = null;
         for (function.call_sites) |site| {
@@ -12210,8 +12084,7 @@ test "simd implementing method inherited Self retains bound trait argument reque
             }
             at = found orelse return error.ExpectedCanonicalMethodChain;
         }
-        var vector = false;
-        for (module.functions[at.index()].insts.items(.tag)) |tag| vector = vector or tag == .simd_arithmetic;
+        const vector = requestedArrayLoopCount(module.functions[at.index()]) != 0;
         try testing.expectEqual(wanted, vector);
     }
 }
@@ -12440,8 +12313,7 @@ test "simd provided method inherited Self retains bound trait argument requests"
             }
             at = found orelse return error.ExpectedCanonicalMethodChain;
         }
-        var vector = false;
-        for (module.functions[at.index()].insts.items(.tag)) |tag| vector = vector or tag == .simd_arithmetic;
+        const vector = requestedArrayLoopCount(module.functions[at.index()]) != 0;
         try testing.expectEqual(wanted, vector);
     }
 }
@@ -12546,7 +12418,7 @@ test "slow: simd fixed schema suffix work is indexed across independent owners" 
         try testing.expectEqual(@as(usize, 0), instances.builder.request_contexts_created);
         var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
         defer module.deinit(gpa);
-        for (module.functions) |function| for (function.insts.items(.tag)) |tag| try testing.expect(tag != .simd_arithmetic);
+        for (module.functions) |function| try testing.expectEqual(@as(usize, 0), requestedArrayLoopCount(function));
         try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
     }
     errdefer std.debug.print("fixed-schema source seed steps: {any}\n", .{observed});
@@ -13534,7 +13406,7 @@ test "ordinary request absence avoids topology and keeps the selected callee" {
     const ast = &semantics.expanded.ast;
     var selected: usize = 0;
     for (module.functions) |function| {
-        for (function.insts.items(.tag)) |tag| try testing.expect(tag != .simd_arithmetic);
+        try testing.expectEqual(@as(usize, 0), requestedArrayLoopCount(function));
         for (function.call_sites) |site| {
             const callee = function.insts.items(.data)[site.call.index()].call.func;
             const origin = module.origins[callee.index()];
@@ -13678,10 +13550,7 @@ test "slow: representation source presence keeps reached locals closures and val
             const target = function.insts.items(.data)[site.call.index()].call.func;
             const origin = module.origins[target.index()];
             if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "inspect")) continue;
-            var requested = false;
-            for (module.functions[target.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                requested = true;
-            };
+            const requested = requestedArrayLoopCount(module.functions[target.index()]) != 0;
             try testing.expect(requested);
             selected += 1;
         };
@@ -13783,7 +13652,7 @@ test "slow: ordinary request targets preserve placed provided values erasure con
             // These source fixtures are ordinary in both availability modes.
             for (module.functions) |function| {
                 try testing.expectEqual(@as(usize, 0), function.loop_requests.len);
-                for (function.insts.items(.tag)) |tag| try testing.expect(tag != .simd_arithmetic);
+                try testing.expectEqual(@as(usize, 0), requestedArrayLoopCount(function));
             }
             fingerprints[mode] = try Fingerprint.collect(gpa, &module);
             try testing.expect(fingerprints[mode].len != 0);
@@ -13854,10 +13723,7 @@ test "representation source presence distinguishes inferred value defaults and t
             const target = function.insts.items(.data)[site.call.index()].call.func;
             const origin = module.origins[target.index()];
             if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "inspect")) continue;
-            var requested = false;
-            for (module.functions[target.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                requested = true;
-            };
+            const requested = requestedArrayLoopCount(module.functions[target.index()]) != 0;
             try testing.expect(selected < observed[control].len);
             observed[control][selected] = requested;
             selected += 1;
@@ -15095,10 +14961,7 @@ test "simd borrowed aggregate call domains preserve independent known place prof
             const callee = function.insts.items(.data)[site.call.index()].call.func;
             const origin = module.origins[callee.index()];
             if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "observe")) continue;
-            var vector = false;
-            for (module.functions[callee.index()].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                vector = true;
-            };
+            const vector = requestedArrayLoopCount(module.functions[callee.index()]) != 0;
             if (inspect) {
                 try testing.expect(calls < expected.len);
                 try testing.expectEqual(expected[calls], vector);
@@ -15188,10 +15051,7 @@ test "slow: simd recursive call profiles retain requested nodes beyond shared pl
         var opaque_entry: ?usize = null;
         for (0..depth + 2) |step| {
             const function = module.functions[selected];
-            var vector = false;
-            for (function.insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                vector = true;
-            };
+            const vector = requestedArrayLoopCount(function) != 0;
             errdefer std.debug.print("request prefix depth={d} reverse={any} step={d}\n", .{ depth, reverse, step });
             try testing.expectEqual(step == depth, vector);
             if (step == depth + 1) opaque_entry = selected;
@@ -15265,10 +15125,7 @@ test "simd productive recursive construction preserves observed requested suffix
         fn checkPrefix(checked: anytype, syntax: anytype, entry: usize, expected: []const bool) !void {
             var selected = entry;
             for (expected, 0..) |wanted, step| {
-                var vector = false;
-                for (checked.functions[selected].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                    vector = true;
-                };
+                const vector = requestedArrayLoopCount(checked.functions[selected]) != 0;
                 errdefer std.debug.print("productive profile step={d} expected={any} actual={any}\n", .{ step, wanted, vector });
                 try testing.expectEqual(wanted, vector);
                 selected = try call(checked, syntax, selected, "walk");
@@ -15436,10 +15293,7 @@ test "simd mutual recursive request productions preserve swapped input namespace
                 fn checkPrefix(checked: anytype, syntax: anytype, entry: usize, requested_at: ?usize, count: usize) !void {
                     var selected = entry;
                     for (0..count) |step| {
-                        var vector = false;
-                        for (checked.functions[selected].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                            vector = true;
-                        };
+                        const vector = requestedArrayLoopCount(checked.functions[selected]) != 0;
                         const expected = if (requested_at) |at| step == at else false;
                         errdefer std.debug.print("mutual request step={d} expected={any} actual={any}\n", .{ step, expected, vector });
                         try testing.expectEqual(expected, vector);
@@ -15538,10 +15392,7 @@ test "simd recursive production bindings preserve shifted type request environme
         fn checkPrefix(checked: anytype, syntax: anytype, entry: usize, expected: []const bool) !void {
             var selected = entry;
             for (expected, 0..) |wanted, step| {
-                var vector = false;
-                for (checked.functions[selected].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                    vector = true;
-                };
+                const vector = requestedArrayLoopCount(checked.functions[selected]) != 0;
                 errdefer std.debug.print("type request shift step={d} expected={any} actual={any}\n", .{ step, wanted, vector });
                 try testing.expectEqual(wanted, vector);
                 selected = try call(checked, syntax, selected, "walk");
@@ -15711,10 +15562,7 @@ test "simd known task map callbacks retain managed element request inputs" {
     }
     var selected = called.keyIterator();
     while (selected.next()) |target| {
-        var vector = false;
-        for (module.functions[target.*].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[target.*]) != 0;
         if (vector) requested += 1 else ordinary += 1;
     }
     errdefer std.debug.print("known map evolve called ordinary={d}, requested={d}\n", .{ ordinary, requested });
@@ -15759,9 +15607,7 @@ test "simd known task map callbacks retain managed element request inputs" {
             if (selected_origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(selected_origin.decl)), "evolve")) continue;
             try testing.expect(!found);
             found = true;
-            for (module.functions[target].insts.items(.tag)) |tag| {
-                if (tag == .simd_arithmetic) vector = true;
-            }
+            vector = vector or requestedArrayLoopCount(module.functions[target]) != 0;
         }
         try testing.expect(found);
         std.debug.print("known map worker={d} requested={any} vector={any}\n", .{ ordinal, wanted, vector });
@@ -15833,10 +15679,7 @@ test "simd checked variant payload binders preserve written and carried requests
         if (!wanted and !std.mem.eql(u8, name, "plain")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "inspect");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("variant caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -15906,10 +15749,7 @@ test "simd checked record pattern binders preserve written and carried requests"
         if (!wanted and !std.mem.eql(u8, name, "plain")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "inspect");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("record pattern caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -15985,10 +15825,7 @@ test "simd typed slot writes retain requested arrays in ordinary containers" {
         if (!wanted and !std.mem.eql(u8, name, "plain")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "consume");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("stored array caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -16109,10 +15946,7 @@ test "simd inferred nominal type arguments retain declared element requests" {
         if (!wanted and !std.mem.eql(u8, name, "plain")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "consume");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("inferred schema caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -16177,10 +16011,7 @@ test "simd recovered closure captures retain value request inputs" {
         if (!wanted and !std.mem.eql(u8, name, "plain")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "inspect");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("recovered capture caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -16257,9 +16088,7 @@ test "simd requested kept task protocol exports the actual checked store and loa
         for (module.functions[ordinal].call_sites) |site| {
             const target = module.functions[ordinal].insts.items(.data)[site.call.index()].call.func.index();
             if (module.origins[target].body != .closure) continue;
-            for (module.functions[target].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                requested_entries += 1;
-            };
+            requested_entries += requestedArrayLoopCount(module.functions[target]);
         }
     }
     try testing.expect(requested_entries != 0);
@@ -16352,10 +16181,7 @@ test "simd known task entry profiles preserve independent capture contexts" {
         }
         try testing.expect(closure != null);
         const selected = try Inspect.call(&module, ast, closure.?, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         std.debug.print("known entry caller={s} entry={d} closure={d} evolve={d} expected={any} actual={any}\n", .{ name, entry.?, closure.?, selected, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -16457,10 +16283,7 @@ test "simd closures retain lexical type requests without runtime captures" {
             const is_body = selected_origin.body.closure == requested_closure;
             try testing.expect(is_body or selected_origin.body.closure == control_closure);
             const selected = try Inspect.call(&module, ast, closure, "evolve");
-            var vector = false;
-            for (module.functions[selected].insts.items(.tag)) |tag| {
-                if (tag == .simd_arithmetic) vector = true;
-            }
+            const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
             std.debug.print("lexical closure caller={s} body={any} expected={any} actual={any}\n", .{ name, is_body, wanted and is_body, vector });
             try testing.expectEqual(wanted and is_body, vector);
             calls += 1;
@@ -16540,10 +16363,7 @@ test "simd same type callbacks preserve positional capture request profiles" {
             if (module.origins[callback].body != .closure) continue;
             try testing.expect(calls < 2);
             const selected = try Inspect.call(&module, ast, callback, "evolve");
-            var vector = false;
-            for (module.functions[selected].insts.items(.tag)) |tag| {
-                if (tag == .simd_arithmetic) vector = true;
-            }
+            const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
             std.debug.print("duo={d} expected={any} position={d} vector={any}\n", .{ ordinal, expected, calls, vector });
             try testing.expectEqual(expected[calls], vector);
             calls += 1;
@@ -16656,10 +16476,7 @@ test "simd closures retain lexical type requests with retained capture initializ
             const is_body = selected_origin.body.closure == requested_closure;
             try testing.expect(is_body or selected_origin.body.closure == control_closure);
             const selected = try Inspect.call(&module, ast, closure, "evolve");
-            var vector = false;
-            for (module.functions[selected].insts.items(.tag)) |tag| {
-                if (tag == .simd_arithmetic) vector = true;
-            }
+            const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
             std.debug.print("lexical closure caller={s} body={any} expected={any} actual={any}\n", .{ name, is_body, wanted and is_body, vector });
             try testing.expectEqual(wanted and is_body, vector);
             calls += 1;
@@ -16739,10 +16556,7 @@ test "simd repeated generic nominal schemas preserve independent value positions
             const target = module.origins[selected];
             if (target.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(target.decl)), "evolve")) continue;
             try testing.expect(calls < 2);
-            var vector = false;
-            for (module.functions[selected].insts.items(.tag)) |tag| {
-                if (tag == .simd_arithmetic) vector = true;
-            }
+            const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
             std.debug.print("nominal duo={d} expected={any} position={d} vector={any}\n", .{ ordinal, expected, calls, vector });
             try testing.expectEqual(expected[calls], vector);
             calls += 1;
@@ -16832,10 +16646,7 @@ test "simd implicit nominal constructions retain inferred schema hints" {
         if (!wanted and !std.mem.eql(u8, name, "plain") and !std.mem.eql(u8, name, "ordinary_after")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "inspect_tag");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("inferred schema caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -16961,10 +16772,7 @@ test "simd same erased callable signatures preserve closed lexical type requests
         }
         try testing.expect(closure != null);
         const selected = try Inspect.call(&module, ast, closure.?, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("inferred schema caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -17154,10 +16962,7 @@ test "simd nested implicit nominal constructions preserve schema requests" {
         if (!wanted and !std.mem.startsWith(u8, name, "plain_") and !std.mem.startsWith(u8, name, "after_")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "inspect_tag");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("inferred schema caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -17285,10 +17090,7 @@ test "simd nested component construction contexts preserve schema requests" {
         if (!wanted and !std.mem.startsWith(u8, name, "plain_") and !std.mem.startsWith(u8, name, "after_")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "inspect_tag");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("inferred schema caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -17413,10 +17215,7 @@ test "simd contextual argument constructions preserve nested schema requests" {
         if (!wanted and !std.mem.startsWith(u8, name, "plain_") and !std.mem.startsWith(u8, name, "after_")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "inspect_tag");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("inferred schema caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -17509,10 +17308,7 @@ test "simd contextual payload constructions preserve nested schema requests" {
         if (!wanted and !std.mem.startsWith(u8, name, "plain_") and !std.mem.startsWith(u8, name, "after_")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "inspect_tag");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("inferred schema caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -17591,10 +17387,7 @@ test "simd contextual default argument constructions preserve nested schema requ
         if (!wanted and !std.mem.startsWith(u8, name, "plain_") and !std.mem.startsWith(u8, name, "after_")) continue;
         const through = try Inspect.call(&module, ast, ordinal, "inspect_tag");
         const selected = try Inspect.call(&module, ast, through, "evolve");
-        var vector = false;
-        for (module.functions[selected].insts.items(.tag)) |tag| {
-            if (tag == .simd_arithmetic) vector = true;
-        }
+        const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
         errdefer std.debug.print("inferred schema caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
         try testing.expectEqual(wanted, vector);
         observed += 1;
@@ -17672,10 +17465,7 @@ test "simd shared schema runtime hop has bounded projection work" {
             for (module.functions[ordinal].call_sites) |site| {
                 const target = module.functions[ordinal].insts.items(.data)[site.call.index()].call.func.index();
                 if (module.origins[target].decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(module.origins[target].decl)), "evolve")) continue;
-                var vector = false;
-                for (module.functions[target].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                    vector = true;
-                };
+                const vector = requestedArrayLoopCount(module.functions[target]) != 0;
                 if (vector) vector_count += 1 else ordinary += 1;
                 seen = true;
             }
@@ -17839,10 +17629,7 @@ test "simd schema recipe closure preserves reversed caller discovery" {
             for (module.functions[ordinal].call_sites) |site| {
                 const target = module.functions[ordinal].insts.items(.data)[site.call.index()].call.func.index();
                 if (module.origins[target].decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(module.origins[target].decl)), "evolve")) continue;
-                var vector = false;
-                for (module.functions[target].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                    vector = true;
-                };
+                const vector = requestedArrayLoopCount(module.functions[target]) != 0;
                 if (vector) vector_count += 1 else ordinary += 1;
                 seen = true;
             }
@@ -18010,10 +17797,7 @@ test "simd dense schema destinations share the same source equations" {
             for (module.functions[selected.?].call_sites) |site| {
                 const target = module.functions[selected.?].insts.items(.data)[site.call.index()].call.func.index();
                 if (module.origins[target].decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(module.origins[target].decl)), "evolve")) continue;
-                var vector = false;
-                for (module.functions[target].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                    vector = true;
-                };
+                const vector = requestedArrayLoopCount(module.functions[target]) != 0;
                 errdefer std.debug.print("dense schema caller={s} position={d} vector={any}\n", .{ name, position, vector });
                 try testing.expectEqual(requested and position + 1 == width, vector);
                 position += 1;
@@ -18217,10 +18001,7 @@ test "simd contextual lambda construction results preserve plain requested plain
                 if (std.mem.eql(u8, name, "plain") or std.mem.eql(u8, name, "after")) expected = false;
             }
             const wanted = expected orelse return error.UnexpectedContextualClosure;
-            var requested_arithmetic = false;
-            for (module.functions[callee].insts.items(.tag)) |body_tag| {
-                if (body_tag == .simd_arithmetic) requested_arithmetic = true;
-            }
+            const requested_arithmetic = requestedArrayLoopCount(module.functions[callee]) != 0;
             std.debug.print("contextual callable closure={d}: expected={any} actual={any}\n", .{ selected.body.closure.index(), wanted, requested_arithmetic });
             try testing.expectEqual(wanted, requested_arithmetic);
             observed += 1;
@@ -18368,10 +18149,7 @@ test "simd erased entry targets preserve independent closures and caller order" 
             }
             try testing.expect(closure != null);
             const selected = try Inspect.call(&module, ast, closure.?, if (other) "evolve_other" else "evolve");
-            var vector = false;
-            for (module.functions[selected].insts.items(.tag)) |tag| {
-                if (tag == .simd_arithmetic) vector = true;
-            }
+            const vector = requestedArrayLoopCount(module.functions[selected]) != 0;
             errdefer std.debug.print("inferred schema caller={s} expected={any} actual={any}\n", .{ name, wanted, vector });
             try testing.expectEqual(wanted, vector);
             observed += 1;
@@ -18506,8 +18284,7 @@ test "simd erased entry lexical requests keep runtime array parameters independe
             const origin_ = module.origins[target];
             if (origin_.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin_.decl)), "evolve")) continue;
             calls += 1;
-            var requested_body = false;
-            for (module.functions[target].insts.items(.tag)) |tag| requested_body = requested_body or tag == .simd_arithmetic;
+            const requested_body = requestedArrayLoopCount(module.functions[target]) != 0;
             requested_calls += @intFromBool(requested_body);
         }
         try testing.expectEqual(@as(usize, 2), calls);
@@ -18579,10 +18356,7 @@ test "simd generic call creation scopes preserve contextual callable result requ
                 if (std.mem.eql(u8, name, "first") or std.mem.eql(u8, name, "last")) expected = false;
             }
             const wanted = expected orelse return error.UnexpectedContextualClosure;
-            var requested_arithmetic = false;
-            for (module.functions[callee].insts.items(.tag)) |body_tag| {
-                if (body_tag == .simd_arithmetic) requested_arithmetic = true;
-            }
+            const requested_arithmetic = requestedArrayLoopCount(module.functions[callee]) != 0;
             std.debug.print("contextual callable closure={d}: expected={any} actual={any}\n", .{ selected.body.closure.index(), wanted, requested_arithmetic });
             try testing.expectEqual(wanted, requested_arithmetic);
             observed += 1;
@@ -18662,8 +18436,7 @@ test "simd inferred call creation scopes preserve positional callback result req
                 try testing.expect(position < 2);
                 try testing.expect(!seen[position]);
                 seen[position] = true;
-                var requested = false;
-                for (module.functions[target].insts.items(.tag)) |operation| requested = requested or operation == .simd_arithmetic;
+                const requested = requestedArrayLoopCount(module.functions[target]) != 0;
                 std.debug.print("creator positional bridge={d} slot={d}: expected={any} actual={any}\n", .{ observed, position, expected[observed][position], requested });
                 try testing.expectEqual(expected[observed][position], requested);
                 selected_count += 1;
@@ -18734,10 +18507,7 @@ test "simd generic callable bound construction contexts preserve selected closur
         for (helper.call_sites) |site| {
             const target = helper.insts.items(.data)[site.call.index()].call.func.index();
             if (module.origins[target].body != .closure) continue;
-            var requested_arithmetic = false;
-            for (module.functions[target].insts.items(.tag)) |tag| {
-                if (tag == .simd_arithmetic) requested_arithmetic = true;
-            }
+            const requested_arithmetic = requestedArrayLoopCount(module.functions[target]) != 0;
             std.debug.print("bound callable caller={s}: expected={any} actual={any}\n", .{ name, wanted, requested_arithmetic });
             try testing.expectEqual(wanted, requested_arithmetic);
             closures += 1;
@@ -18928,8 +18698,7 @@ test "simd runtime hop preserves independent input positions under reversed disc
                 if (!Inspect.named(&module, ast, target, "observe")) continue;
                 try testing.expect(position < expected.len);
                 const evolve = try Inspect.uniqueCall(&module, ast, target, "evolve");
-                var vectorized = false;
-                for (module.functions[evolve].insts.items(.tag)) |operation| vectorized = vectorized or operation == .simd_arithmetic;
+                const vectorized = requestedArrayLoopCount(module.functions[evolve]) != 0;
                 std.debug.print("runtime positional reverse={any} caller={s} slot={d} expected={any} actual={any}\n", .{ reverse, name, position, expected[position], vectorized });
                 try testing.expectEqual(expected[position], vectorized);
                 position += 1;
@@ -19125,8 +18894,7 @@ test "simd projected callable constraints preserve actual contextual closure mod
             try testing.expect(position < expected.len);
             try testing.expect(!seen[position]);
             seen[position] = true;
-            var vectorized = false;
-            for (module.functions[target].insts.items(.tag)) |operation| vectorized = vectorized or operation == .simd_arithmetic;
+            const vectorized = requestedArrayLoopCount(module.functions[target]) != 0;
             std.debug.print("projected callable slot={d} expected={any} actual={any}\n", .{ position, expected[position], vectorized });
             try testing.expectEqual(expected[position], vectorized);
             observed += 1;
@@ -19228,8 +18996,7 @@ test "simd mixed whole and nested formal schemas preserve independent request ro
                 if (!Inspect.named(&module, ast, target, "observe")) continue;
                 try testing.expect(position < expected.len);
                 const evolve = try Inspect.uniqueCall(&module, ast, target, "evolve");
-                var vectorized = false;
-                for (module.functions[evolve].insts.items(.tag)) |operation| vectorized = vectorized or operation == .simd_arithmetic;
+                const vectorized = requestedArrayLoopCount(module.functions[evolve]) != 0;
                 std.debug.print("runtime positional reverse={any} caller={s} slot={d} expected={any} actual={any}\n", .{ reverse, name, position, expected[position], vectorized });
                 try testing.expectEqual(expected[position], vectorized);
                 position += 1;
@@ -19317,8 +19084,7 @@ test "simd projected callable bounds preserve written associated result requests
             try testing.expect(position < expected.len);
             try testing.expect(!seen[position]);
             seen[position] = true;
-            var vectorized = false;
-            for (module.functions[target].insts.items(.tag)) |operation| vectorized = vectorized or operation == .simd_arithmetic;
+            const vectorized = requestedArrayLoopCount(module.functions[target]) != 0;
             std.debug.print("projected callable slot={d} expected={any} actual={any}\n", .{ position, expected[position], vectorized });
             try testing.expectEqual(expected[position], vectorized);
             observed += 1;
@@ -19393,8 +19159,7 @@ test "simd parent callable constraints retain selected implementation argument r
             try testing.expect(position < expected.len);
             try testing.expect(!seen[position]);
             seen[position] = true;
-            var vectorized = false;
-            for (module.functions[target].insts.items(.tag)) |operation| vectorized = vectorized or operation == .simd_arithmetic;
+            const vectorized = requestedArrayLoopCount(module.functions[target]) != 0;
             std.debug.print("projected callable slot={d} expected={any} actual={any}\n", .{ position, expected[position], vectorized });
             try testing.expectEqual(expected[position], vectorized);
             observed += 1;
@@ -19481,9 +19246,7 @@ test "slow: simd contextual callable creation scopes release every failed alloca
             defer module.deinit(refusing_resize.allocator());
             try testing.expect(try @import("../mir/verify.zig").verify(refusing_resize.allocator(), &module, diagnostics));
             var packed_instructions: usize = 0;
-            for (module.functions) |function| for (function.insts.items(.tag)) |tag| {
-                packed_instructions += @intFromBool(tag == .simd_arithmetic);
-            };
+            for (module.functions) |function| packed_instructions += requestedArrayLoopCount(function);
             try testing.expectEqual(@as(usize, 2), packed_instructions);
             return .{ .digest = digest.final(), .instances = retained.instances.len, .requested_creators = requested_creators };
         }
@@ -19683,8 +19446,7 @@ test "simd provided callable bound supplies the receiver Self request context" {
                     try testing.expect(position < expected.len);
                     try testing.expect(!seen[position]);
                     seen[position] = true;
-                    var vectorized = false;
-                    for (callee_body.insts.items(.tag)) |operation| vectorized = vectorized or operation == .simd_arithmetic;
+                    const vectorized = requestedArrayLoopCount(callee_body) != 0;
                     std.debug.print("provided Self slot={d} expected={any} actual={any}\n", .{ position, expected[position], vectorized });
                     try testing.expectEqual(expected[position], vectorized);
                     observed += 1;
@@ -19817,10 +19579,7 @@ test "simd task entry environments preserve same F positional captures" {
             }
             try testing.expect(closure != null);
             try testing.expectEqual(@as(usize, 1), try Graph.calls(&module, ast, closure.?, "evolve", &one));
-            var requested = false;
-            for (module.functions[one[0]].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                requested = true;
-            };
+            const requested = requestedArrayLoopCount(module.functions[one[0]]) != 0;
             std.debug.print("task duo caller={s} position={d} expected={any} actual={any}\n", .{ name, position, wanted, requested });
             try testing.expectEqual(wanted, requested);
             observed += 1;
@@ -19947,10 +19706,7 @@ test "slow: simd kept body source certificates refuse mismatched bytes and unkno
         const ast = &semantics.expanded.ast;
         for (module.origins, 0..) |origin, ordinal| {
             if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "evolve")) continue;
-            var requested = false;
-            for (module.functions[ordinal].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-                requested = true;
-            };
+            const requested = requestedArrayLoopCount(module.functions[ordinal]) != 0;
             if (requested) leaf += 1;
         }
         try testing.expectEqual(case.requested, leaf != 0);
@@ -20031,14 +19787,9 @@ test "slow: simd kept task transport releases every selected allocation failure"
                     try testing.expectEqual(@as(u32, 3), module.functions[ordinal].param_count);
                     entries += 1;
                 }
-                var packed_count: usize = 0;
-                for (module.functions[ordinal].insts.items(.tag)) |tag| {
-                    std.hash.autoHash(&digest, tag);
-                    if (tag == .simd_arithmetic) {
-                        requested = true;
-                        packed_count += 1;
-                    }
-                }
+                const packed_count = requestedArrayLoopCount(module.functions[ordinal]);
+                requested = requested or packed_count != 0;
+                for (module.functions[ordinal].insts.items(.tag)) |tag| std.hash.autoHash(&digest, tag);
                 for (module.functions[ordinal].call_sites) |site| {
                     const target = module.functions[ordinal].insts.items(.data)[site.call.index()].call.func;
                     std.hash.autoHash(&digest, target);
@@ -20128,10 +19879,7 @@ fn typedStorageCall(checked: anytype, syntax: anytype, caller: usize, wanted: []
 
 fn expectTypedStorageElementMode(checked: anytype, syntax: anytype, consumer: usize, requested: bool) !void {
     const selected = try typedStorageCall(checked, syntax, consumer, "evolve");
-    var vector = false;
-    for (checked.functions[selected].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-        vector = true;
-    };
+    const vector = requestedArrayLoopCount(checked.functions[selected]) != 0;
     errdefer std.debug.print("stored array consumer={d} expected={any} actual={any}\n", .{ consumer, requested, vector });
     try testing.expectEqual(requested, vector);
 }
@@ -20498,8 +20246,7 @@ test "request shape shared formal projection work grows with actual call edges" 
             const target = function.insts.items(.data)[site.call.index()].call.func;
             const origin = module.origins[target.index()];
             if (origin.decl == .none or !std.mem.eql(u8, semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl)), "inspect")) continue;
-            var has_packed = false;
-            for (module.functionOf(target).insts.items(.tag)) |tag| has_packed = has_packed or tag == .simd_arithmetic;
+            const has_packed = requestedArrayLoopCount(module.functionOf(target)) != 0;
             if (has_packed) requested += 1 else ordinary += 1;
         };
         try testing.expectEqual(count, ordinary);

@@ -1,80 +1,126 @@
-# Input1 is the finite expected source body/type table; input2 is emitted MLIR.
-# Calls are plain/Q pairs in source order, including repeated floating edge cases.
+# Check the two call targets for each source shape. Follow SSA uses backwards
+# from vector stores so unrelated arithmetic cannot satisfy a missing result.
 function symbol(line) { sub(/^.*@"/, "", line); sub(/".*$/, "", line); return line }
-function base(name) { sub(/[$]21simd\[[01]+\]$/, "", name); return name }
+function base(name) { sub(/[$].*$/, "", name); return name }
 function fail(message) { print "SIMD source arithmetic: " message > "/dev/stderr"; failed = 1 }
+function shape(name,    text) { text = name; sub(/^.*(chain_|wide_)/, "", text); return text }
+function value(text) { sub(/,$/, "", text); return text }
+function reach(fn, id,    key,i) {
+    key = fn SUBSEP id
+    if (key in live) return
+    live[key] = 1
+    if (!(key in op)) return
+    if (op[key] ~ /^arith[.]/ || op[key] == "llvm.extractvalue" || op[key] ~ /with[.]overflow/) {
+        live_op[fn,op[key]]++
+        if (op[key] ~ /^arith[.](addf|subf|mulf|divf)$/) live_float[fn,id] = 1
+        for (i = 1; i <= edges[key]; ++i) reach(fn,child[key,i])
+    }
+}
+function verify(caller, row,    p,q,i,n,expect) {
+    n = calls[caller,row]
+    p = targets[caller,row,1]; q = targets[caller,row,2]
+    if (n < 2 || n % 2 || bodies[p] != 1 || bodies[q] != 1 || p == q || p ~ /21simd/ || q !~ /21simd/) {
+        fail(row " lacks paired source bodies/calls"); return
+    }
+    for (i = 1; i <= n; ++i)
+        if (targets[caller,row,i] != (i % 2 ? p : q)) fail(row " source call cohort changed")
+    if (vectors[p] || !plain[p]) fail(row " lacks ordinary scalar arithmetic")
+    if (!loads[q] || !stores[q] || snapshot[q] != 1 || !tail[q]) fail(row " lacks vector memory, scalar cleanup or exact result snapshot")
+    if (!packet_loops[q]) fail(row " lacks expected packet computations")
+    if (!(row in chain) && (loads[q] != arity[row]-1 || stores[q] != 1)) fail(row " changes array argument or result accesses")
+    expect = operation[row]
+    if (!(row in chain) && !live_op[q,expect] && !live_op[q,overflow[row]]) fail(row " vector store does not use " expect)
+    if ((row in chain) && (!live_op[q,"arith.addf"] || !live_op[q,"arith.mulf"])) fail(row " loses a live vector chain operation")
+    if (checked[row] && (unguarded[q] || !reduced[q] || !replay[q])) fail(row " loses checked packet commit or scalar replay")
+}
 NR == FNR {
-    if ($0 ~ /^#/ || NF == 0) next
-    if (NF != 11 || $1 in opcode) { fail("invalid or duplicate expectation row"); next }
+    if ($0 ~ /^#/ || !NF) next
+    if (NF != 11 || $1 in operation) { fail("invalid or duplicate expectation row"); next }
     order[++rows] = $1
-    opcode[$1] = "arith." $2; compute[$1] = $3; storage[$1] = $4
-    count[$1] = $5; canonical[$1] = $7
-    guards[$1] = $8; arity[$1] = $9; signedness[$1] = $10; scalar_opcode[$1] = "arith." $11
+    operation[$1] = "arith." $2; storage[$1] = $4
+    count[$1] = $5; checked[$1] = $8 != "none"; arity[$1] = $9
+    scalar[$1] = "arith." $11
+    if ($8 == "overflow") overflow[$1] = "\"llvm.intr." $10 substr($2,1,3) ".with.overflow\""
     next
 }
 /^  func.func .*@".*[{]$/ {
-    current = symbol($0); row = base(current)
-    if (row in opcode) {
-        functions[current]++; definitions[row]++
+    current = symbol($0); row = base(current); prefix = ""; guarding = 0
+    if (row ~ /^lin[.]arithmetic;chain_f(32|64)\[[0-9]+\]$/) {
+        sizing = shape(row); storage[row] = substr(sizing,1,3); count[row] = substr(sizing,5)+0
+        chain[row] = 1; arity[row] = 3
+    }
+    if (row in arity) {
+        bodies[current]++
         header = $0
         if (gsub(/!llvm[.]ptr/, "", header) != arity[row]) fail(row " changed array ABI")
     }
 }
-current == "lin.;main" && /func.call @"lin[.]arithmetic;/ {
-    target = symbol($0); called = base(target)
-    if (!(called in opcode)) { fail("unexpected arithmetic call " target); next }
-    call_header = $0
-    if (gsub(/!llvm[.]ptr/, "", call_header) != arity[called]) fail(called " changed call ABI")
-    n = ++calls[called]
-    targets[called, n] = target
+/func.call @"lin[.]arithmetic;/ {
+    target = symbol($0); callee = base(target)
+    if (current == "lin.;main" && callee in operation || row ~ /^lin[.];wide_f(32|64)\[/ && callee ~ /;chain_/) {
+        if (row != "lin.;main" && shape(callee) != shape(row)) fail(row " calls wrong chain shape")
+        targets[row,callee,++calls[row,callee]] = target
+        if (row != "lin.;main") callers[callee] = row
+        header = $0
+        if (gsub(/!llvm[.]ptr/, "", header) != (callee in arity ? arity[callee] : 3)) fail(callee " changed call ABI")
+    }
 }
-current in functions {
-    if($0 ~ /tensor<|vector<|fastmath|reassoc|contract|arith[.]fma/) fail(row " changed strict width-free lowering")
-    if(current ~ /[$]21simd/) {
-        if($0 ~ /scf.for /) phase[current]++
-        if($0 ~ /func.call @linea_trap/) {if(phase[current]!=1)fail(row " trap after validation phase");trapped[current]++}
-        if($0 ~ /^[ \t]*llvm[.]store / && $0 !~ /: !llvm[.]ptr,/ && guards[row]!="none" && (phase[current]!=2 || !trapped[current])) fail(row " publishes before complete validation")
-        if(phase[current]==1 && guards[row]=="overflow" && $3==opcode[row] && !wf_index[current,$1] && wf_type($0)!=compute[row]) fail(row " wrong widened validation arithmetic")
-        if($3=="arith.andi") ands[current]++
-        if($0 ~ /iter_args[(]/) carried[current]++
-        if($3=="arith.minui") reduced[current]++
-        if($0 ~ /scf.yield.*: i1/) reduced[current]++
-        if($0 ~ /"llvm[.]intr[.]memcpy"[(]%sret,/) {
-            text=$0;sub(/^.*"llvm[.]intr[.]memcpy"[(]/,"",text);sub(/[)].*$/,"",text);split(text,args,",");gsub(/^[ \t]+|[ \t]+$/,"",args[3])
-            if(wf_constant[current,args[3]]!=count[row]*substr(storage[row],2)/8)fail(row " changes complete result extent")
-            if(guards[row]!="none" && (phase[current]!=2 || !trapped[current]))fail(row " copies before guards")
-            copies[current]++
+current in bodies {
+    bits = substr(storage[row],2)+0; bytes = bits / 8
+    if ($0 ~ /tensor<|fastmath|arith[.]fma|llvm[.]intr[.]fma/) fail(row " changes arithmetic representation or semantics")
+    if ($0 ~ /vector</) vectors[current]++
+    instruction = $3; sub(/[(].*$/, "", instruction)
+    if (index($0, "vector<") == 0 && (instruction == scalar[row] || instruction == overflow[row] && overflow[row] != "" || (row in chain && $3 == "arith.mulf"))) plain[current]++
+    if ($3 == "arith.constant" && $4 ~ /^[0-9]+$/) constant[current,$1] = $4+0
+    if ($1 ~ /_packets$/ && $3 == "arith.constant") {
+        prefix = $1; sub(/_packets$/, "", prefix)
+        packets = $4+0; packet_loops[current]++
+    }
+    if (prefix != "" && $1 == prefix "_width" && $3 == "arith.constant") {
+        width = $4+0
+        if (width < 2 || packets != int(count[row]/width)) fail(row " has invalid packet extent")
+        vector = "vector<" width "x" storage[row] ">"
+    }
+    if ($0 ~ / = arith[.]cmpi ult, / && constant[current,$6] == count[row]) tail[current] = 1
+    if ($0 ~ / = vector[.]reduction <or>,/) reduced[current]++
+    if ($1 == "scf.if" && prefix != "" && $2 == prefix "_valid") guarding = 1
+    if ($1 == "}" && NF == 1) guarding = 0
+    if (prefix != "" && $1 == prefix "_processed" && $3 == "arith.muli") replay[current]++
+    if (index($0, "vector<") != 0 && ($3 == "llvm.load" || $1 == "llvm.store")) {
+        if (!index($0, vector) || !index($0, "alignment = " bytes " : i64")) fail(row " changes vector memory type or scalar alignment")
+        if ($3 == "llvm.load") loads[current]++
+        else {
+            stores[current]++
+            if (checked[row] && !guarding) unguarded[current] = 1
+            reach(current,value($2))
         }
+    }
+    if ($2 == "=" && (index($0,"vector<") || $3 == "llvm.extractvalue")) {
+        key = current SUBSEP $1
+        op[key] = $3; sub(/[(].*$/, "", op[key])
+        operands = $0; sub(/^[^=]*= /,"",operands); sub(/ : .*$/, "", operands)
+        while (match(operands, /%[[:alnum:]_]+/)) {
+            child[key,++edges[key]] = substr(operands,RSTART,RLENGTH)
+            operands = substr(operands,RSTART+RLENGTH)
+        }
+        if ($3 == "arith.cmpf" && $4 == "uno," && value($5) == $6) nan[current,$1] = $6
+        if ($3 == "arith.constant" && ($4 == "dense<0x7FC00000>" || $4 == "dense<0x7FF8000000000000>")) quiet[current,$1] = 1
+        if ($3 == "arith.select" && nan[current,value($4)] == $6 && quiet[current,value($5)]) canonical[current,$6] = 1
+    }
+    if ($0 ~ /"llvm[.]intr[.]memcpy"\(%sret,/) {
+        argument = $0; sub(/^[^(]*\(/,"",argument); sub(/\).*/,"",argument); split(argument,parts,", ")
+        if (constant[current,parts[3]] == count[row]*bytes) snapshot[current]++
     }
 }
 /^  }$/ { current = ""; row = "" }
 END {
-    if (rows != 116) fail("expected116 native/tail body rows")
-    for (i = 1; i <= rows; ++i) {
-        r = order[i]
-        if (definitions[r] != 2 || calls[r] < 2 || calls[r] % 2) { fail(r " lacks paired source bodies/calls"); continue }
-        p = targets[r, 1]; q = targets[r, 2]
-        if (p == q || functions[p] != 1 || functions[q] != 1) fail(r " shares source call targets")
-        for (j = 1; j <= calls[r]; ++j)
-            if (targets[r, j] != (j % 2 ? p : q)) fail(r " source call cohort changed")
-        operation=opcode[r];sub(/^arith[.]/,"",operation)
-        plain_operation=scalar_opcode[r];sub(/^arith[.]/,"",plain_operation)
-        # Ordinary integer lowering may use overflow intrinsics; its actual
-        # selected body must retain ordinary scalar arithmetic or checks.
-        if(wf_count(p,plain_operation,storage[r] ~ /^f/ ? storage[r] : "*",0)<1)fail(r " plain body lacks scalar operation")
-        if(phase[q]!=(guards[r]=="none"?1:2) || copies[q]!=1)fail(r " lacks exact scalar logical phases/final snapshot")
-        if(wf_count(q,operation,storage[r],1)!=1)fail(r " lacks exact narrow logical operation")
-        wf_require(q,operation,storage[r],count[r],1)
-        expected_reads=(arity[r]-1)*(guards[r]=="none"?1:2)
-        if(wf_count(q,"load",storage[r],1)!=expected_reads || wf_count(q,"store",storage[r],1)!=1)fail(r " changes logical storage accesses")
-        if(guards[r]!="none") {
-            if(!carried[q] || !reduced[q] || !trapped[q] || wf_guards[q]!=trapped[q])fail(r " lacks complete validation reduction/guards")
-            if(guards[r]=="division" && signedness[r]=="s" && !ands[q])fail(r " loses combined signed overflow guard")
-            if(guards[r]=="division" && reduced[q]!=(signedness[r]=="s"?2:1))fail(r " loses first-invalid-lane ordering")
-        }
-
-    }
+    if (rows != 116) fail("expected 116 arithmetic shapes")
+    for (i = 1; i <= rows; ++i) verify("lin.;main",order[i])
+    chains = 0
+    for (name in chain) { ++chains; verify(callers[name],name) }
+    if (chains != 8) fail("expected eight source chain shapes")
+    for (key in live_float) if (!canonical[key]) fail("live vector arithmetic loses canonical NaN in " key)
     if (failed) exit 1
-    print "116 source arithmetic shapes select ordinary/plain and width-free requested bodies"
-    print "logical extents, scalar alignment, strict NaNs and ordered integer guard IR verified"
+    print "116 arithmetic shapes and eight float chains select distinct scalar and vector bodies"
+    print "packet extents, scalar alignment, strict NaNs, checked commits and result snapshots verified"
 }

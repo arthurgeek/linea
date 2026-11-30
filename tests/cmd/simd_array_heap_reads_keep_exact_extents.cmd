@@ -1,18 +1,18 @@
 Heap-backed SIMD arrays retain exact byte extents at a guard page. Raw inspection
-asserts exact logical loops; separate post-vectorization checks require actual
+checks packet extents and cleanup; separate native checks require actual
 packed arithmetic. Native executions exercise both unoptimized
 and optimized loads against the checked allocator's protected boundary.
 
   $ linea emit-mlir "$LINEA_ROOT"/tests/simd/vector_odd_width_guard_ending.lin > lowered
-  $ awk -f "$LINEA_ROOT/tests/cmd/fixtures/simd_logical_loops.awk" -f "$LINEA_ROOT"/tests/cmd/fixtures/simd_array_guard_width.awk lowered
+  $ awk -f "$LINEA_ROOT"/tests/cmd/fixtures/simd_array_guard_width.awk lowered
   Float32 uses exactly three elements with scalar alignment
   Float64 uses exactly three elements with scalar alignment
   $ mlir-opt lowered -o /dev/null
   $ linea run --check-storage -O0 "$LINEA_ROOT"/tests/simd/vector_odd_width_guard_ending.lin
   $ linea run --check-storage -O3 "$LINEA_ROOT"/tests/simd/vector_odd_width_guard_ending.lin
   $ checker="$LINEA_ROOT/tests/cmd/fixtures/simd_array_guard_width.awk"
-  $ reject() { if awk -f "$LINEA_ROOT/tests/cmd/fixtures/simd_logical_loops.awk" -f "$checker" "$1" > actual 2>&1; then cat actual; echo "checker accepted $2"; return 1; fi; echo "$2 rejected"; }
-  $ sed '/_limit = arith.constant 3 : index/s/3 : index/4 : index/' lowered > rounded-width
+  $ reject() { if awk -f "$checker" "$1" > actual 2>&1; then cat actual; echo "checker accepted $2"; return 1; fi; echo "$2 rejected"; }
+  $ sed '/_packets = arith.constant 1 : index/s/1 : index/2 : index/' lowered > rounded-width
   $ reject rounded-width rounded-read-width
   rounded-read-width rejected
   $ sed '/arith.addf/s/arith.addf/arith.mulf/' lowered > wrong-operation
@@ -22,8 +22,8 @@ and optimized loads against the checked allocator's protected boundary.
   $ reject wrong-alignment hardware-alignment-on-scalar-storage
   hardware-alignment-on-scalar-storage rejected
 
-Packed arithmetic is checked after production vectorization, independently of
-raw loop annotations. The source main may inline into its generated entry.
+Packed arithmetic is checked after target legalization, independently of
+the raw packet representation. The source main may inline into its generated entry.
 
   $ native_checker="$LINEA_ROOT/tests/cmd/fixtures/simd_guarded_native.awk"; target=$(uname -m)
   $ case "$(uname -s):$target" in Darwin:arm64|Darwin:x86_64|Linux:aarch64|Linux:x86_64) ;; *) echo "unsupported native qualification target: $(uname -s):$target"; exit 1;; esac

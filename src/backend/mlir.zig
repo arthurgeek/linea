@@ -1891,7 +1891,10 @@ fn emitFunctionBody(
             continue;
         }
         if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.normal_exit) try e.dynamicStages(plan);
+        const lanes_at_entry = if (options.region_index) |index| index.at(id, b) else null;
+        const overwritten = if (lanes_at_entry) |selection| @import("lane_region_vector.zig").overwrittenEntryStore(mir, selection, b) else null;
         for (mir.instsOf(b)) |inst_id| {
+            if (overwritten == inst_id) continue;
             if (e.dynamic_plan) |plan| {
                 if (inst_id == plan.candidate.walk.callback) {
                     try e.dynamicCallback(plan);
@@ -1914,7 +1917,7 @@ fn emitFunctionBody(
             continue;
         }
         if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.entry_predecessor) try e.dynamicGuard(plan);
-        if (options.region_index) |index| if (index.at(id, b)) |selection| try @import("lane_region_vector.zig").emitEntry(gpa, &e, selection, b);
+        if (lanes_at_entry) |selection| try @import("lane_region_vector.zig").emitEntry(gpa, &e, selection, b);
         // Every block has one: `Mir.Builder.finish` refuses to produce a
         // function where one does not.
         try e.inst(mir.terminatorOf(b));

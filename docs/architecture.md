@@ -237,17 +237,14 @@ The shared numerical-array shape query validates only the builtin element type
 and concrete positive length needed by a selected vector operation; it does not
 request SIMD by itself.
 
-A checked SIMD MIR memory operation records the operator, shape, input roles and
-independent destination in the function's side array, preserving the ordinary
-instruction payload size. The verifier rechecks shape and typed read/write
-extents; storage analysis initializes the complete independent result. The host
-backend emits exact scalar semantic loops in SCF with width-unspecified
-vectorization requests. The production target toolchain selects vector widths
-and interleaving; emission fixes neither. Checked integer operations validate
-lanes before computing results, retaining the first invalid lane's failure kind
-and guarding unsafe division. Counted loops carry validation reductions in SSA,
-without operation-local counter allocations. Public array storage keeps its
-scalar alignment, and every access remains within the logical extent.
+Whole-array numerical expressions lower to counted MIR loops with ordinary
+scalar operations, exact storage extents and a fresh result. A qualified
+operand retains a loop execution request. The generated induction witness and
+lane analysis establish the indexed accesses and independence needed for
+explicit vector packets. Checked packets delay their stores until every lane
+succeeds. A failing packet resumes the scalar loop at its first element to
+report the original failure. The scalar loop also handles the remainder.
+Array storage keeps its scalar alignment and the ordinary array ABI.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns

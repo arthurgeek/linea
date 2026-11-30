@@ -24,7 +24,12 @@ pub const Plan = struct {
         const owners = try gpa.alloc(mir.IndexLoopId, f.insts.len);
         defer gpa.free(owners);
         @memset(owners, .none);
+        const requested = try gpa.alloc(bool, f.blockCount());
+        defer gpa.free(requested);
+        @memset(requested, false);
+        for (f.loop_requests) |request| requested[request.header.index()] = true;
         for (f.index_loops, 0..) |loop, ordinal| {
+            if (requested[loop.header.index()]) continue;
             // Until the pipeline carries explicit index-width information,
             // require a bound valid for both 32-bit and 64-bit signed index.
             // Larger counts retain the original UInt64 CFG, not a source limit.

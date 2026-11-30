@@ -1846,12 +1846,10 @@ const Lowerer = struct {
                 }
                 const v = try self.expr(operand);
                 if (try self.typeAt(operand) == .never) break :blk v;
-                if (self.types().numericArrayInfo(ty) != null and self.representationMode(id))
-                    break :blk self.simdArithmetic(.negate, self.opSpan(id), ty, v, .none);
                 if (self.types().matrixInfo(ty) != null)
                     break :blk self.matrixArithmetic(.negate, self.opSpan(id), ty, span, v, .none);
                 if (self.types().get(ty) == .array)
-                    break :blk self.arrayArithmetic(.negate, self.opSpan(id), ty, span, v, .none);
+                    break :blk self.arrayArithmetic(.negate, self.opSpan(id), ty, span, v, .none, self.representationMode(id));
                 break :blk self.negateValue(v, ty, self.opSpan(id), span);
             },
 
@@ -4727,7 +4725,7 @@ const Lowerer = struct {
             self.types().matrixInfo(self.b.insts.items(.ty)[operand.index()]) != null)
             return self.matrixArithmetic(op, checked_at, ty, span, lhs, operand);
         if (self.types().get(ty) == .array)
-            return self.arrayArithmetic(op, checked_at, ty, span, lhs, operand);
+            return self.arrayArithmetic(op, checked_at, ty, span, lhs, operand, false);
         var rhs = operand;
 
         // The divisor is tested before the division rather than after, because
@@ -4760,32 +4758,8 @@ const Lowerer = struct {
 
     fn sourceArithmetic(self: *Lowerer, id: ExprId, op: syntax_node.Expr.Tag, at: Span, ty: TypeId, span: Span, lhs: InstId, rhs: InstId) !InstId {
         if (self.types().numericArrayInfo(ty) != null and self.representationMode(id))
-            return self.simdArithmetic(op, at, ty, lhs, rhs);
+            return self.arrayArithmetic(op, at, ty, span, lhs, rhs, true);
         return self.arithmetic(op, at, ty, span, lhs, rhs);
-    }
-
-    fn simdArithmetic(self: *Lowerer, op: syntax_node.Expr.Tag, at: Span, ty: TypeId, lhs: InstId, rhs: InstId) !InstId {
-        const info = self.types().numericArrayInfo(ty).?;
-        const destination = try self.baseFor(ty, at, null);
-        _ = try self.b.addSimd(self.block, ty, self.b.located_at orelse at, .{
-            .operation = switch (op) {
-                .add => .add,
-                .sub => .sub,
-                .mul => .mul,
-                .div => .div,
-                .rem => .rem,
-                .negate => .neg,
-                else => unreachable,
-            },
-            .destination = destination,
-            .lhs = lhs,
-            .rhs = rhs,
-            .element = info.element,
-            .lanes = info.lanes,
-            .lhs_scalar = self.b.insts.items(.ty)[lhs.index()] == info.element,
-            .rhs_scalar = rhs != .none and self.b.insts.items(.ty)[rhs.index()] == info.element,
-        });
-        return destination;
     }
 
     fn negateValue(self: *Lowerer, value: InstId, ty: TypeId, checked_at: Span, span: Span) !InstId {
@@ -4979,6 +4953,7 @@ const Lowerer = struct {
         span: Span,
         lhs: InstId,
         rhs: InstId,
+        requested: bool,
     ) std.mem.Allocator.Error!InstId {
         const array = self.types().get(ty).array;
         const base = try self.baseFor(ty, span, null);
@@ -4988,6 +4963,22 @@ const Lowerer = struct {
         // the loop's zero-iteration edge cannot retain its previous move.
         if (count == 0) return base;
         const zero = try self.emit(.constant, .u64, span, .{ .constant = 0 });
+        if (requested) {
+            const left = try self.arrayLoopInput(lhs, span);
+            const right = if (rhs == .none) null else try self.arrayLoopInput(rhs, span);
+            // Begin the lifetime of this private result before the loop's
+            // syntactic zero-iteration edge. Every lane is then computed by
+            // the same checked loop, including the first lane of a packet.
+            const first = try self.emit(.field_addr, array.element, span, .{ .field = .{ .base = base, .offset = zero } });
+            try self.writeThrough(first, array.element, try self.emit(.constant, array.element, span, .{ .constant = 0 }), span);
+            const loop = try self.numericLoop(count, span);
+            const stride = try self.emit(.constant, .u64, span, .{ .constant = self.types().strideOf(array.element) });
+            const offset = try self.numericIndex(.mul, loop.position, stride, span);
+            try self.arrayArithmeticLane(op, checked_at, array.element, span, try self.arrayLoopValue(left, span), if (right) |operand| try self.arrayLoopValue(operand, span) else .none, base, offset);
+            try self.b.loop_requests.append(self.gpa, .{ .header = loop.header, .latch = self.block });
+            try self.endNumericLoop(loop, span);
+            return base;
+        }
         try self.arrayArithmeticLane(op, checked_at, array.element, span, lhs, rhs, base, zero);
         if (count == 1) return base;
         const loop = try self.numericLoop(count - 1, span);
@@ -4998,6 +4989,30 @@ const Lowerer = struct {
         try self.arrayArithmeticLane(op, checked_at, array.element, span, lhs, rhs, base, offset);
         try self.endNumericLoop(loop, span);
         return base;
+    }
+
+    const ArrayLoopInput = union(enum) { value: InstId, slot: struct { local: LocalId, ty: TypeId } };
+
+    fn arrayLoopInput(self: *Lowerer, value: InstId, span: Span) !ArrayLoopInput {
+        const ty = self.b.insts.items(.ty)[value.index()];
+        const tag = self.b.insts.items(.tag)[value.index()];
+        if (self.types().get(ty) == .array) {
+            if (tag == .addr_of or (tag == .load and self.b.insts.items(.data)[value.index()].local.index() < self.b.param_count)) return .{ .value = value };
+            const snapshot = try self.baseFor(ty, span, null);
+            _ = try self.emit(.copy_value, ty, span, .{ .binary = .{ .lhs = snapshot, .rhs = value } });
+            return .{ .value = snapshot };
+        }
+        if (tag == .constant) return .{ .value = value };
+        const local = try self.b.addLocal(ty, .value);
+        try self.storeLocal(local, ty, span, value);
+        return .{ .slot = .{ .local = local, .ty = ty } };
+    }
+
+    fn arrayLoopValue(self: *Lowerer, input: ArrayLoopInput, span: Span) !InstId {
+        return switch (input) {
+            .value => |value| value,
+            .slot => |slot| self.loadLocal(slot.local, slot.ty, span),
+        };
     }
 
     fn arrayArithmeticLane(
