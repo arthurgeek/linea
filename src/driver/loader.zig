@@ -21970,7 +21970,7 @@ fn checkUserIndexedLoop(proof_only: bool) !void {
             }
             const certificate = induction.outcome.accepted;
             try testing.expectEqual(@as(u64, 0), certificate.first);
-            try testing.expectEqual(@as(u64, 5), certificate.limit);
+            try testing.expectEqual(@as(u64, 5), certificate.limit.known);
             try testing.expectEqual(edge.to, certificate.header);
             try testing.expectEqual(edge.from, certificate.latch);
             try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.call, function.tagOf(certificate.next));
@@ -22145,6 +22145,7 @@ test "lane regions read array parameters into fresh destinations" {
 
 const InductionExpected = union(enum) {
     accepted: struct { first: u64, limit: u64, transitive_check: bool = false },
+    runtime_accepted,
     refused: @import("../backend/lane_induction.zig").Reason,
 };
 const InductionEvidence = enum { none, implicit_cast, write_only, aggregate_write };
@@ -22155,6 +22156,10 @@ test "lane induction certifies renamed iterator helpers from retained scalar rel
 
 test "lane induction certifies empty iteration without active payload or checks" {
     try checkInductionFixture("iterator_empty", &.{"probe"}, .{ .accepted = .{ .first = 0, .limit = 0 } }, .none);
+}
+
+test "lane induction certifies a runtime UInt64 iterator bound" {
+    try checkInductionFixture("iterator_runtime_bound", &.{"compute"}, .runtime_accepted, .none);
 }
 
 test "lane induction guards unreachable transitive implicit conversions" {
@@ -22254,12 +22259,18 @@ fn checkInductionFixture(fixture: []const u8, function_names: []const []const u8
         var report = try induction.analyze(testing.allocator, &module, owner, &cfg, .{ .header = edge.to, .latch = edge.from });
         defer report.deinit();
         switch (expected) {
+            .runtime_accepted => {
+                if (report.outcome == .refused) std.debug.print("runtime induction refused: {s}\n", .{@tagName(report.outcome.refused.reason)});
+                try testing.expect(report.outcome == .accepted);
+                try testing.expectEqual(@as(u64, 0), report.outcome.accepted.first);
+                try testing.expectEqual(induction.Limit{ .parameter = .at(1) }, report.outcome.accepted.limit);
+            },
             .accepted => |bounds| {
                 if (report.outcome == .refused) std.debug.print("induction {s}/{s}: {s} at f{d}/i{d}\n", .{ fixture, name, @tagName(report.outcome.refused.reason), report.outcome.refused.site.function.index(), report.outcome.refused.site.instruction.index() });
                 try testing.expect(report.outcome == .accepted);
                 const certificate = report.outcome.accepted;
                 try testing.expectEqual(bounds.first, certificate.first);
-                try testing.expectEqual(bounds.limit, certificate.limit);
+                try testing.expectEqual(induction.Limit{ .known = bounds.limit }, certificate.limit);
                 try testing.expectEqual(call, certificate.next);
                 try testing.expectEqual(edge.to, certificate.header);
                 try testing.expectEqual(edge.from, certificate.latch);

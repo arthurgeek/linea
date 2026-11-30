@@ -7,6 +7,7 @@ const transfer = @import("state_transfer.zig");
 
 pub const Interval = struct { min: i128, max: i128 };
 pub const Binding = struct { location: transfer.LocationId, value: Interval };
+pub const InitialOrder = struct { left: transfer.LocationId, right: transfer.LocationId, order: std.math.Order };
 const GuardKey = struct { id: transfer.GuardId, context: transfer.ContextId };
 
 pub const Evaluation = struct {
@@ -17,6 +18,8 @@ pub const Evaluation = struct {
     bindings: std.AutoHashMapUnmanaged(transfer.LocationId, Interval) = .empty,
     values: std.AutoHashMapUnmanaged(transfer.View, ?Interval) = .empty,
     guards: std.AutoHashMapUnmanaged(GuardKey, transfer.Truth) = .empty,
+    /// A caller-proved relation between initial fields, set before queries.
+    initial_order: ?InitialOrder = null,
 
     pub fn init(allocator: std.mem.Allocator, module: *const mir.Module, report: *const transfer.Report, bindings: []const Binding) !Evaluation {
         var self: Evaluation = .{ .allocator = allocator, .module = module, .report = report, .query = try transfer.Query.init(allocator, report, &.{}) };
@@ -68,7 +71,12 @@ pub const Evaluation = struct {
                         const high = @subWithOverflow(@as(i128, 0), operand.min);
                         break :scalar if (low[1] == 0 and high[1] == 0) .{ .min = low[0], .max = high[0] } else null;
                     },
-                    .add, .sub, .mul, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => break :scalar operation(body.tagOf(instruction), try self.operandValue(view, 0) orelse break :scalar null, try self.operandValue(view, 1) orelse break :scalar null),
+                    .add, .sub, .mul => break :scalar operation(body.tagOf(instruction), try self.operandValue(view, 0) orelse break :scalar null, try self.operandValue(view, 1) orelse break :scalar null),
+                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                        const tag = body.tagOf(instruction);
+                        if (try self.relatedComparison(view, tag)) |comparison| break :scalar comparison;
+                        break :scalar operation(tag, try self.operandValue(view, 0) orelse break :scalar null, try self.operandValue(view, 1) orelse break :scalar null);
+                    },
                     else => break :scalar null,
                 }
             },
@@ -98,6 +106,35 @@ pub const Evaluation = struct {
     fn operandValue(self: *Evaluation, view: transfer.View, index: usize) std.mem.Allocator.Error!?Interval {
         const child = try self.query.operand(view, index) orelse return null;
         return self.value(child);
+    }
+    fn relatedComparison(self: *Evaluation, view: transfer.View, tag: mir.Inst.Tag) std.mem.Allocator.Error!?Interval {
+        const relation = self.initial_order orelse return null;
+        const left = try self.query.operand(view, 0) orelse return null;
+        const right = try self.query.operand(view, 1) orelse return null;
+        if (left.context != .root or right.context != .root) return null;
+        const a = self.report.nodes[@intFromEnum(left.node)].value;
+        const b = self.report.nodes[@intFromEnum(right.node)].value;
+        if (a != .initial or b != .initial) return null;
+        const order = if (transfer.sameLocation(self.module, self.report, a.initial, relation.left) and transfer.sameLocation(self.module, self.report, b.initial, relation.right))
+            relation.order
+        else if (transfer.sameLocation(self.module, self.report, a.initial, relation.right) and transfer.sameLocation(self.module, self.report, b.initial, relation.left))
+            switch (relation.order) {
+                .lt => std.math.Order.gt,
+                .gt => std.math.Order.lt,
+                .eq => std.math.Order.eq,
+            }
+        else
+            return null;
+        const word: i128 = @intFromBool(switch (tag) {
+            .cmp_eq => order == .eq,
+            .cmp_ne => order != .eq,
+            .cmp_lt => order == .lt,
+            .cmp_le => order != .gt,
+            .cmp_gt => order == .gt,
+            .cmp_ge => order != .lt,
+            else => unreachable,
+        });
+        return .{ .min = word, .max = word };
     }
     pub fn guard(self: *Evaluation, id: transfer.GuardId, context: transfer.ContextId) std.mem.Allocator.Error!transfer.Truth {
         const key: GuardKey = .{ .id = id, .context = context };

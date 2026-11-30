@@ -2548,6 +2548,11 @@ storage identity, exact contiguous cells, dependence direction and the
 store's value dependencies. Other overlaps still require a vector plan
 that accounts for them.
 
+The iterator proof can retain a stable incoming UInt64 parameter as an
+exclusive upper bound. It proves the active and terminal transitions using
+the cursor's relation to that bound and checks the operations reached in
+both states. The runtime count alone supplies no array bounds proof.
+
 The region can also use initialized floating-point, integer and Boolean slots
 that the loop cannot write and whose addresses are never exposed. Their loads
 reuse scalar storage rules and run once before the packet loop. Lifted helpers

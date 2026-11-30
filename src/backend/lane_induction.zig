@@ -13,13 +13,14 @@ const Allocator = std.mem.Allocator;
 pub const Reason = enum { unsupported_control, unsupported_state, unknown_initial, unknown_transition, unproved_check };
 pub const Refusal = struct { reason: Reason, site: transfer.Site, call_chain: []const transfer.Site = &.{} };
 pub const State = struct { local: mir.LocalId, root_type: types.TypeId, offset: u32, ty: types.TypeId, path: []const transfer.Projection };
+pub const Limit = union(enum) { known: u64, parameter: mir.LocalId };
 pub const Certificate = struct {
     preheader: mir.BlockId,
     header: mir.BlockId,
     latch: mir.BlockId,
     exit: mir.BlockId,
     first: u64,
-    limit: u64,
+    limit: Limit,
     next: mir.InstId,
     payload: mir.InstId,
     payloads: []const mir.InstId,
@@ -43,7 +44,11 @@ pub const Report = struct {
 const Error = Allocator.Error || error{Refused};
 const Address = struct { root: mir.InstId, offset: u32 = 0, variant: mir.Inst.Variant = .none };
 const Form = struct { coefficient: i128, offset: i128 };
-const Initial = struct { location: transfer.LocationId, projection: transfer.ResultProjection, value: i128 };
+const Initial = struct {
+    location: transfer.LocationId,
+    projection: transfer.ResultProjection,
+    value: union(enum) { constant: i128, parameter: mir.LocalId },
+};
 
 const Builder = struct {
     allocator: Allocator,
@@ -301,6 +306,12 @@ fn scalarSingleton(evaluation: *intervals.Evaluation, value: transfer.NodeId, ex
     const interval = try evaluation.value(.{ .node = value }) orelse return false;
     return interval.min == expected and interval.max == expected;
 }
+fn retainsInitial(evaluation: *intervals.Evaluation, value: transfer.NodeId, location: transfer.LocationId) Allocator.Error!bool {
+    const view = try evaluation.query.resolveView(.{ .node = value });
+    const resolved = evaluation.report.nodes[@intFromEnum(view.node)].value;
+    return view.context == .root and resolved == .initial and
+        transfer.sameLocation(evaluation.module, evaluation.report, resolved.initial, location);
+}
 fn returnedTag(report: *const transfer.Report, returned: transfer.Returned) ?transfer.NodeId {
     var result: ?transfer.NodeId = null;
     for (returned.result_fields) |field| {
@@ -317,23 +328,37 @@ fn returnedTag(report: *const transfer.Report, returned: transfer.Returned) ?tra
     }
     return result;
 }
-fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const Initial, cursor: usize, bound: usize, header: anytype) Error!struct { first: u64, limit: u64, checked: []const transfer.Site } {
-    const first = std.math.cast(u64, initials[cursor].value) orelse return b.fail(.unknown_initial, header.call);
-    const limit = std.math.cast(u64, initials[bound].value) orelse return b.fail(.unknown_initial, header.call);
-    if (first > limit) return b.fail(.unknown_transition, header.call);
+fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const Initial, cursor: usize, bound: usize, header: anytype) Error!struct { first: u64, limit: Limit, checked: []const transfer.Site } {
+    if (initials[cursor].value != .constant) return b.fail(.unknown_initial, header.call);
+    const first = std.math.cast(u64, initials[cursor].value.constant) orelse return b.fail(.unknown_initial, header.call);
+    const limit: Limit = switch (initials[bound].value) {
+        .constant => |constant| .{ .known = std.math.cast(u64, constant) orelse return b.fail(.unknown_initial, header.call) },
+        .parameter => |parameter| .{ .parameter = parameter },
+    };
+    // The proof covers every runtime value of an unsigned bound. Starting
+    // past it could execute a descending walk, which has a different proof.
+    if (first > (if (limit == .known) limit.known else 0)) return b.fail(.unknown_transition, header.call);
     const summary = schema.summaries[@intFromEnum(schema.outcome.accepted)];
     var checked: std.ArrayList(transfer.Site) = .empty;
     var sites: std.AutoHashMapUnmanaged(transfer.Site, void) = .empty;
     const payload_address = b.address(b.f.unaryOf(header.payload)).?;
     for ([_]bool{ true, false }) |active| {
-        if (active and first == limit) continue;
+        if (active and limit == .known and first == limit.known) continue;
         const bindings = try b.allocator.alloc(intervals.Binding, initials.len);
-        for (initials, bindings, 0..) |initial, *binding, index| binding.* = .{
-            .location = initial.location,
-            .value = if (index == cursor) (if (active) .{ .min = first, .max = limit - 1 } else .{ .min = limit, .max = limit }) else .{ .min = initial.value, .max = initial.value },
-        };
+        const maximum = if (limit == .known) limit.known else std.math.maxInt(u64);
+        for (initials, bindings, 0..) |initial, *binding, index| {
+            const interval: intervals.Interval = if (index == cursor) interval: {
+                if (active) break :interval .{ .min = first, .max = maximum - 1 };
+                break :interval .{ .min = if (limit == .known) maximum else 0, .max = maximum };
+            } else switch (initial.value) {
+                .constant => |value| .{ .min = value, .max = value },
+                .parameter => if (index == bound) .{ .min = if (active) 1 else 0, .max = maximum } else return b.fail(.unknown_initial, header.call),
+            };
+            binding.* = .{ .location = initial.location, .value = interval };
+        }
         var evaluation = try evaluate(b, schema, bindings, header.call);
         defer evaluation.deinit();
+        if (limit == .parameter) evaluation.initial_order = .{ .left = initials[cursor].location, .right = initials[bound].location, .order = if (active) .lt else .eq };
         var relations: Relations = .{ .allocator = b.allocator, .evaluation = &evaluation, .cursor = initials[cursor].location, .stats = &b.report.stats };
         var returns: usize = 0;
         for (summary.returns) |returned| {
@@ -369,7 +394,9 @@ fn proveCandidate(b: *Builder, schema: *const transfer.Report, initials: []const
                     if (index == cursor and active) {
                         const form = try relations.form(.{ .node = field.value }) orelse return b.fail(.unknown_transition, header.call);
                         if (form.coefficient != 1 or form.offset != 1) return b.fail(.unknown_transition, header.call);
-                    } else if (!try scalarSingleton(&evaluation, field.value, if (index == cursor) limit else initial.value)) return b.fail(.unknown_transition, header.call);
+                    } else if (limit == .parameter and (index == cursor or index == bound)) {
+                        if (!try retainsInitial(&evaluation, field.value, initial.location)) return b.fail(.unknown_transition, header.call);
+                    } else if (!try scalarSingleton(&evaluation, field.value, if (index == cursor) limit.known else initial.value.constant)) return b.fail(.unknown_transition, header.call);
                 }
                 if (!found) return b.fail(.unknown_transition, header.call);
             }
@@ -499,9 +526,18 @@ fn produce(b: *Builder) Error!void {
     defer initial_evaluation.deinit();
     const initials = try b.allocator.alloc(Initial, fields.items.len);
     for (fields.items, prefix.points[0].fields, projections, initials) |id, field, projection, *initial| {
-        const value = try initial_evaluation.value(.{ .node = field.value }) orelse return b.fail(.unknown_initial, state_address);
-        if (value.min != value.max) return b.fail(.unknown_initial, state_address);
-        initial.* = .{ .location = id, .projection = projection, .value = value.min };
+        const input: transfer.View = .{ .node = field.value };
+        const value = try initial_evaluation.value(input);
+        initial.* = .{ .location = id, .projection = projection, .value = if (value) |interval| constant: {
+            if (interval.min != interval.max) return b.fail(.unknown_initial, state_address);
+            break :constant .{ .constant = interval.min };
+        } else parameter: {
+            const view = try initial_evaluation.query.resolveView(input);
+            const node = prefix.nodes[@intFromEnum(view.node)];
+            if (view.context != .root or node.ty != .u64 or node.value != .parameter or node.value.parameter.function != b.owner)
+                return b.fail(.unknown_initial, state_address);
+            break :parameter .{ .parameter = node.value.parameter.local };
+        } };
     }
     var numerical_refusal: ?Refusal = null;
     for (initials, 0..) |cursor, cursor_index| {

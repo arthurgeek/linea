@@ -399,7 +399,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         report.induction = try induction.analyze(gpa, module, owner, cfg, request);
         if (report.induction.?.outcome == .refused) return refused(&report, .unsupported_induction, branch.cond);
         const proof = report.induction.?.outcome.accepted;
-        limit = proof.limit;
+        limit = switch (proof.limit) {
+            .known => |known_limit| known_limit,
+            .parameter => return refused(&report, .unsupported_induction, branch.cond),
+        };
         position = proof.payload;
         exit = proof.exit;
     }

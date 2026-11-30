@@ -673,6 +673,7 @@ const Body = struct {
     prefix_memory_loads: ?[]bool = null,
     prefix_definitions: ?local_values.BlockDefinitions = null,
     prefix_exposed: []const bool = &.{},
+    prefix_parameter_written: []const bool = &.{},
     prefix_domains: std.AutoHashMapUnmanaged(TypeId, std.ArrayList(ResultProjection)) = .empty,
     prefix_seen: std.AutoHashMapUnmanaged(mir.InstId, void) = .empty,
     const ReturnPoint = struct { site: Site, guard: GuardId, memory: MemoryId, scalar: ?NodeId = null, address: ?LocationId = null };
@@ -1064,11 +1065,18 @@ const Body = struct {
         body.prefix_definitions = try local_values.BlockDefinitions.init(engine.scratch, f.locals.len);
         const exposed = try engine.scratch.alloc(bool, f.locals.len);
         @memset(exposed, false);
+        const parameter_written = try engine.scratch.alloc(bool, f.param_count);
+        @memset(parameter_written, false);
         for (0..f.insts.len) |i| {
             const instruction: mir.InstId = .at(@intCast(i));
             if (f.tagOf(instruction) == .addr_of) exposed[f.localOf(instruction).index()] = true;
+            if (f.tagOf(instruction) == .store) {
+                const local = f.storeOf(instruction).local;
+                if (local.index() < parameter_written.len) parameter_written[local.index()] = true;
+            }
         }
         body.prefix_exposed = exposed;
+        body.prefix_parameter_written = parameter_written;
         const boundary: Site = .{ .function = function, .instruction = if (requests.len == 0) .none else requests[0].before };
         body.memories.items[0] = .{ .boundary = boundary };
         var seen: std.HashMapUnmanaged(ResultProjection, void, ProjectionContext, 80) = .empty;
@@ -1103,7 +1111,13 @@ const Body = struct {
                 .load => {
                     const local = self.f.localOf(instruction);
                     if (!self.prefix_exposed[local.index()]) {
-                        if (self.prefix_definitions.?.get(request.block, local)) |known| self.prefix_loads.?[instruction.index()] = .{ .instruction = known };
+                        if (self.prefix_definitions.?.get(request.block, local)) |known| {
+                            self.prefix_loads.?[instruction.index()] = .{ .instruction = known };
+                        } else if (local.index() < self.prefix_parameter_written.len and self.f.slotRoleOf(local) == .value and
+                            (request.block == self.f.entry or !self.prefix_parameter_written[local.index()]))
+                        {
+                            self.prefix_loads.?[instruction.index()] = .{ .parameter = local };
+                        }
                     } else self.prefix_memory_loads.?[instruction.index()] = true;
                 },
                 .call, .call_indirect, .store_raw, .benchmark_barrier => current = try self.memory(.{ .pending_call = .{ .prior = current, .instruction = instruction } }),

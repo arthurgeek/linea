@@ -1,0 +1,29 @@
+import std.bench
+import std.mem
+
+fn compute(value: Float32, rounds: UInt64) -> Float32 {
+    var x = value
+    for _i in UInt64(0)..rounds {
+        x = x * 0.75 + (x * x) * 0.125
+    }
+    x
+}
+
+fn transform(values: [Float32; 5], rounds: UInt64) -> [Float32; 5] {
+    var output: [Float32; 5] = mem.filled(0.0)
+    for index in UInt64(0)..5 {
+        output[index] = compute(values[index], rounds)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: [Float32; 5] = bench.black_box([Float32(2.0), -2.0, 0.0, 0.5, 2.0])
+    let rounds = bench.black_box(UInt64(32))
+    let output = transform(values, rounds)
+    if output[0] == 2.0 {
+        0
+    } else {
+        1
+    }
+}
