@@ -1,9 +1,9 @@
 # Follow actual source calls. Zero contexts may be shared; no vector<0> exists.
 function symbol(line) { sub(/^.*@"/, "", line); sub(/".*$/, "", line); return line }
 function family(name) {
-    if (name ~ /^lin[.]array_kernel;twice\[[01]\]([$]21simd\[[01]+\])?$/) return "twice"
-    if (name ~ /^lin[.]std[.]simd;equal\[Float32,[01]\]([$]21simd\[[01]+\])?$/) return "equal"
-    if (name ~ /^lin[.]std[.]simd;select\[Float32,[01]\]([$]21simd\[[01]+\])?$/) return "select"
+    if (name ~ /^lin[.]array_kernel;twice\[[01]\]([$][^ ]*)?$/) return "twice"
+    if (name ~ /^lin[.]std[.]simd;equal\[Float32,[01]\]([$][^ ]*)?$/) return "equal"
+    if (name ~ /^lin[.]std[.]simd;select\[Float32,[01]\]([$][^ ]*)?$/) return "select"
     return ""
 }
 function width(name) { return name ~ /twice\[0\]|\[Float32,0\]/ ? 0 : 1 }
@@ -25,6 +25,13 @@ current=="lin.;main" && /func.call @"/ {
     target=symbol($0); f=family(target); w=width(target)
     if(f) targets[f,w,++calls[f,w]]=target
 }
+kind=="equal" && n==1 && / = arith.cmpf oeq, .* : f32/ { one_comparison[current] = $1 }
+kind=="equal" && n==1 && / = arith.extui .* : i1 to i8/ {
+    if ($4 == one_comparison[current]) one_mask_byte[current] = $1
+}
+kind=="equal" && n==1 && /llvm.store .* : i8, !llvm.ptr/ {
+    if ($2 == (one_mask_byte[current] ",")) one_mask_store[current]++
+}
 /vector<0x|tensor</ { fail("invalid zero/one vector representation") }
 /^  }$/ { current=""; kind="" }
 {
@@ -44,9 +51,9 @@ current=="lin.;main" && /func.call @"/ {
 }
 END {
  for(f in definitions) if(width(f)==1) {
-  add[f]=wf_count(f,"addf","f32",1);equal[f]=wf_count(f,"cmpf:oeq","f32",1);select[f]=wf_count(f,"select","f32",1)
-  byte[f]=wf_count(f,"extui","i1 to i8",1);decoded[f]=wf_count(f,"cmpi:ne","i8",1)
-  floats[f]=wf_count(f,"load","f32",1);bools[f]=wf_count(f,"load","i8",1)
+  add[f]=wf_count(f,"addf","f32",1);equal[f]=wf_count(f,"cmpf:oeq","f32",0);select[f]=wf_count(f,"select","f32",1)
+  byte[f]=wf_count(f,"extui","i1 to i8",0);decoded[f]=wf_count(f,"cmpi:ne","i8",1)
+  floats[f]=wf_count(f,"load","f32",1); scalar_floats[f]=wf_count(f,"load","f32",0);bools[f]=wf_count(f,"load","i8",1)
   wf_require(f,"addf","f32",1,1);wf_require(f,"cmpf","f32",1,1);wf_require(f,"select","f32",1,1)
  }
 
@@ -54,10 +61,10 @@ END {
     a=targets["twice",1,3]; e=targets["equal",1,3]; s=targets["select",1,4]
     if(calls["twice",1]!=3 || calls["equal",1]!=3 || calls["select",1]!=4) fail("missing one-lane source calls")
     if(definitions[a]!=1 || add[a]!=1 || floats[a]!=2) fail("direct requested one-lane arithmetic missing")
-    if(definitions[e]!=1 || equal[e]!=1 || floats[e]!=2 || byte[e]!=1) fail("direct requested one-lane Bool comparison missing")
+    if(definitions[e]!=1 || equal[e]!=1 || scalar_floats[e]!=2 || one_mask_store[e]!=1) fail("direct requested one-lane Bool comparison missing")
     if(definitions[s]!=1 || select[s]!=1 || floats[s]!=2 || bools[s]!=1 || decoded[s]!=1) fail("direct requested one-lane Bool selection missing")
     if(mode!="direct" && (targets["twice",1,2]!=a || targets["equal",1,2]!=e || targets["select",1,2]!=s)) fail("managed one-lane request was lost before the selected consumer")
-    if(add[targets["twice",1,1]] || equal[targets["equal",1,1]] || select[targets["select",1,1]]) fail("ordinary controls unexpectedly use vector operations")
+    if(add[targets["twice",1,1]] || select[targets["select",1,1]]) fail("ordinary controls unexpectedly use vector operations")
     if(failed) exit 1
     if(!emit_wrappers) print mode=="direct" ? "direct zero fallback and exact one-lane arithmetic/Bool source mechanism verified" : "zero fallback and direct/managed one-lane arithmetic/Bool requests preserve exact extents"
 }

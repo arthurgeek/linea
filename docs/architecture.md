@@ -2744,8 +2744,10 @@ and link it with the runtime. Device image preparation also runs `spirv-val`;
 the shared Tool enumeration owns command spelling and outcome-cache stamps.
 Admitted source-loop regions carry explicit vector loads, operations and
 stores before dialect conversion. LLVM can optimize this vector IR at the
-selected `cc` optimization level. The dedicated array arithmetic and mask
-emitters still use scalar SCF loops with vectorization metadata, which the
+selected `cc` optimization level. Standard-library mask comparisons use the
+same region lowering as user-written comparisons. The dedicated array
+arithmetic and mask selection emitters use scalar SCF loops with
+vectorization metadata, which the
 ordinary LLVM optimization pipeline can consume. Requested and ordinary
 source-loop tests can also build with both LLVM vectorizers disabled.
 The source-loop Transform schedule exposes recorded ordinary callback

@@ -3,12 +3,12 @@ function symbol(line) { sub(/^.*@"/, "", line); sub(/".*$/, "", line); return li
 function fail(message) { print "SIMD mask domains: " message > "/dev/stderr"; failed = 1 }
 function root_caller(name) { return name == "lin.;floating_bits" || name ~ /^lin[.];exercise\[/ }
 function helper(name, text, fields, arity) {
-    if (name !~ /^lin[.]std[.]simd;(equal|less|less_equal|select)\[(UInt8|Int8|UInt16|Int16|UInt32|Int32|UInt64|Int64|Float32|Float64),[0-9]+\]([$]21simd\[[01]+\])?$/) return 0
+    if (name !~ /^lin[.]std[.]simd;(equal|less|less_equal|select)\[(UInt8|Int8|UInt16|Int16|UInt32|Int32|UInt64|Int64|Float32|Float64),[0-9]+\]([$][^ ]*)?$/) return 0
     text = name; sub(/^lin[.]std[.]simd;/, "", text); sub(/[$].*$/, "", text)
     operation = text; sub(/\[.*$/, "", operation)
     sub(/^[^[]*\[/, "", text); sub(/\]$/, "", text); split(text, fields, ",")
     key = operation SUBSEP fields[1] SUBSEP fields[2]
-    qualified = name ~ /[$]21simd\[[01]+\]$/
+    qualified = name ~ /[$][0-9]+simd\[/
     return 1
 }
 FNR == NR {
@@ -42,18 +42,20 @@ END {
         # Only actual source-call targets contribute to this acceptance gate.
         if (referenced[name] < 1) continue
         if (bodies[name] != 1) { fail("helper body is duplicated: " name); continue }
-        if (!requested[name]) { plain[k]++; continue }
+        if (!requested[name]) {
+            plain[k]++
+            if (mp_writes[name]) fail("ordinary control contains a packed mask store in " name)
+            continue
+        }
         vector[k]++
         element_type=element[k]
         if(op[k]=="select") {
             if(wf_count(name,"select",element_type,1)!=1 || wf_count(name,"cmpi:ne","i8",1)!=1 || wf_count(name,"load","i8",1)!=(element_type=="i8"?3:1)) fail("missing logical selection/Bool-byte condition in " name)
             wf_require(name,"select",element_type,count[k],1);wf_require(name,"cmpi","i8",count[k],1)
         } else {
-            compare_op=element_type ~ /^f/ ? "cmpf" : "cmpi"
-            if(wf_count(name,compare_op ":" predicate[k],element_type,1)!=1 || wf_count(name,"extui","i1 to i8",1)!=1) fail("missing exact comparison/Bool-byte output in " name)
-            wf_require(name,compare_op,element_type,count[k],1)
+            mp_require(name, predicate[k], element_type, count[k])
         }
-        if(wf_count(name,"store",op[k]=="select"?element_type:"i8",1)!=1) fail("missing exact logical output store in " name)
+        if (op[k] == "select" && wf_count(name, "store", element_type, 1) != 1) fail("missing exact logical output store in " name)
 
     }
     for (k in wanted) {
@@ -64,5 +66,5 @@ END {
     if (rows < 1) fail("no operation/type/count expectations")
     if (failed) exit 1
     print "numeric mask helper operation/type/count rows checked: " rows
-    print "plain source controls and exact width-free logical predicates retained"
+    print "plain source controls and packed predicates retain exact extents"
 }

@@ -1309,7 +1309,7 @@ fn lowerFunction(
 
     const body = source.body;
     const span = if (instance.body == .constructor) ast.exprSpan(instance.body.constructor.expr) else if (body == ExprId.none) ast.tokenSpan(ast.declName(d)) else ast.exprSpan(body);
-    const mask_result = if (instance.body == .declaration) try l.maskHelperBody(d, param_types, span) else null;
+    const mask_result = if (instance.body == .declaration) try l.maskSelectBody(d, param_types, span) else null;
     const result = if (mask_result) |value| value else if (instance.body == .constructor) blk: {
         const parameter = mono.pool.callableParams(mono.pool.get(b.signature).callable)[0];
         const payload = try l.loadLocal(LocalId.at(0), parameter.ty, span);
@@ -1566,32 +1566,23 @@ const Lowerer = struct {
         return self.mono.instances.modeAt(self.instance_id, id, self.placement);
     }
 
-    /// Specialize one certified ordinary helper instance. Qualification is a
-    /// lowering request; unsupported elements and empty arrays keep the same
-    /// checked source body and all ordinary call/storage conventions.
-    fn maskHelperBody(self: *Lowerer, declaration: DeclId, params: []const TypeId, span: Span) !?InstId {
-        const mask_operation = self.typing.raw_accesses.array_masks.operationOf(declaration) orelse return null;
+    /// Selection still requires its checked conditional memory operation.
+    fn maskSelectBody(self: *Lowerer, declaration: DeclId, params: []const TypeId, span: Span) !?InstId {
+        if (self.typing.raw_accesses.array_masks.operationOf(declaration) != .select) return null;
         const graph = self.mono.instances.representation_graph orelse return null;
         const facts = self.mono.instances.factsFor(self.instance_id) orelse return null;
         var requested = false;
         for (facts.parameters.items) |fact| requested = requested or graph.qualified(fact);
         if (!requested) return null;
-        const selecting = mask_operation == .select;
-        const data_index: usize = if (selecting) 1 else 0;
-        const numeric = params[data_index];
+        const numeric = params[1];
         const shape = self.types().numericArrayInfo(numeric) orelse return null;
         const bindings = self.res.parametersOf(declaration);
-        const left = try self.bindingValue(bindings[data_index], numeric, span);
-        const right = try self.bindingValue(bindings[data_index + 1], numeric, span);
-        const mask = if (selecting) try self.bindingValue(bindings[0], params[0], span) else InstId.none;
+        const left = try self.bindingValue(bindings[1], numeric, span);
+        const right = try self.bindingValue(bindings[2], numeric, span);
+        const mask = try self.bindingValue(bindings[0], params[0], span);
         const destination = try self.baseFor(self.answers, span, null);
         _ = try self.b.addMask(self.block, self.answers, span, .{
-            .operation = switch (mask_operation) {
-                .eq => .eq,
-                .lt => .lt,
-                .le => .le,
-                .select => .select,
-            },
+            .operation = .select,
             .destination = destination,
             .lhs = left,
             .rhs = right,
