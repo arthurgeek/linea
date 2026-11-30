@@ -10,6 +10,7 @@ define i32 @main() {
   %output = inttoptr i64 %output_address to ptr
   %value = load <4 x float>, ptr %source, align 4
   store <4 x float> %value, ptr %temporary, align 16
-  store <4 x float> %value, ptr %output, align 4
+  %saved = load <4 x float>, ptr %temporary, align 16
+  store <4 x float> %saved, ptr %output, align 4
   ret i32 0
 }

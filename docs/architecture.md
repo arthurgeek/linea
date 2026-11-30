@@ -2574,12 +2574,14 @@ Region analysis uses that upper bound for array extent and dependence proofs.
 Emission uses the actual runtime count to execute full packets and resumes
 the verified scalar iterator at the first remaining element.
 
-A checked borrowed read pairs the address and length fields of one incoming
-read-only descriptor with a zero-based contiguous access. Its runtime guard
-checks that the descriptor's byte extent is representable and that the
-requested prefix fits. A failed guard leaves the iterator at its original
-entry, so scalar execution reports the first source failure. Packet writes
-target private arrays, which cannot overlap the incoming borrowed storage.
+A checked borrowed access pairs the address and length fields of an incoming
+descriptor with a zero-based contiguous access. The runtime guard checks that
+the descriptor extent is representable in bytes and that the requested prefix
+fits. Writes require an incoming mutable descriptor. Before packet execution,
+each borrowed write range must be disjoint from other incoming data ranges and
+from all borrowed descriptor metadata. Accesses through the same descriptor
+use the affine dependence proof. A failed guard leaves the iterator at its
+original entry, preserving scalar access and failure order.
 
 A lifted numerical helper can use that certificate for a counted loop with a
 single body block and a lane-uniform bound. Local snapshots cut the certified
