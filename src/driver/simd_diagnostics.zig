@@ -39,7 +39,7 @@ fn helperExplanation(reason: lanes.Reason) Explanation {
         .unsupported_operation => .{ .label = "this helper operation has no supported lowering across SIMD lanes" },
         .trapping_operation => .{ .label = "cannot preserve this operation's failure behavior across SIMD lanes" },
         .recursive_call => .{ .label = "cannot lift a recursive helper across SIMD lanes", .help = "use a nonrecursive numerical helper, or remove `@simd`" },
-        .cyclic_control_flow => .{ .label = "cannot prove this helper loop has a uniform counted range", .help = "give the inner loop a counted range that is the same for every lane, or remove `@simd`" },
+        .cyclic_control_flow => .{ .label = "cannot prove how lanes enter and repeat this helper loop", .help = "use one loop with a shared entry and one path back to its condition, or remove `@simd`" },
         .varying_loop_control => .{ .label = "this inner loop's bound can differ by lane", .help = "use a single bound shared by all iterations of the outer loop, or remove `@simd`" },
         .missing_definition => .{ .label = "cannot establish the scalar value that reaches this operation" },
         .incompatible_target => .{ .label = "the selected helper does not match the call's scalar signature" },

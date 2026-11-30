@@ -50,6 +50,9 @@ fn emitIn(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, 
     if (width < 2 or !std.math.isPowerOfTwo(width)) return error.InvalidShape;
     if (report.outcome != .accepted) return error.RefusedRecipe;
     if (unsupported(module, report) != null) return error.UnsupportedRecipe;
+    if (!bounded) for (report.plans) |plan| {
+        if (plan.divergent != null) return error.UnsupportedRecipe;
+    };
     for (report.recipes, 0..) |*recipe, ordinal| {
         var function = try Function.init(gpa, w, module, report, recipe, width, namespace, bounded);
         defer function.deinit();
@@ -870,6 +873,96 @@ const Function = struct {
         }
     }
 
+    fn divergentValue(prefix: []const u8, index: usize, value: Value) Value {
+        return Value.named("%div_{s}{d}", .{ prefix, index }, value.ty, value.role);
+    }
+
+    fn runDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop) Error!void {
+        try self.beginBlock(self.f.entry);
+        for (self.f.instsOf(self.f.entry)) |id| try self.instruction(id);
+        const carried = self.plan.block_joins[self.plan.join_offsets[loop.header.index()]..self.plan.join_offsets[loop.header.index() + 1]];
+        const first_join = 4;
+        const state = try self.gpa.alloc(Value, first_join + carried.len);
+        defer self.gpa.free(state);
+        var operations = self.primitiveEmitter();
+        state[0] = self.active.?;
+        state[1] = try operations.constantZero(self.f.return_type, .varying);
+        state[2] = try self.failureMask();
+        state[3] = self.budget.?;
+        for (carried, state[first_join..]) |id, *initial| {
+            const join = self.plan.joins[id.index()];
+            std.debug.assert(join.end == join.start + 2 and self.plan.incoming[join.start].predecessor == self.f.entry);
+            initial.* = try self.promote(self.source(self.plan.incoming[join.start].value), .varying);
+        }
+        const zero = try operations.constantZero(.u64, .uniform);
+        try self.w.writeAll("    %div_one = arith.constant 1 : i64\n");
+        try self.w.writeAll("    %div_true = arith.constant true\n");
+        try self.w.print("    %div_result:{d} = scf.while (", .{state.len});
+        for (state, 0..) |value, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            try self.w.print("{s} = {s}", .{ divergentValue("test", i, value).text(), value.text() });
+        }
+        try self.w.writeAll(") : (");
+        try self.writeCarries(state, true);
+        try self.w.writeAll(") -> (");
+        try self.writeCarries(state, true);
+        try self.w.writeAll(") {\n");
+        const active = try operations.anyLane(divergentValue("test", 0, state[0]));
+        const failed = try operations.anyLane(divergentValue("test", 2, state[2]));
+        const ok = try self.boolean("xori", failed, Value.named("%div_true", .{}, .bool_, .uniform));
+        const remaining = self.fresh(.bool_, .uniform);
+        try self.w.print("      {s} = arith.cmpi ne, %div_test3, {s} : i64\n", .{ remaining.text(), zero.text() });
+        const entered = try self.boolean("andi", try self.boolean("andi", active, ok), remaining);
+        try self.w.print("      scf.condition({s}) ", .{entered.text()});
+        for (state, 0..) |value, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            try self.w.writeAll(divergentValue("test", i, value).text());
+        }
+        try self.w.writeAll(" : ");
+        try self.writeCarries(state, true);
+        try self.w.writeAll("\n    } do {\n    ^bb0(");
+        for (state, 0..) |value, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.print("{s}: {s}", .{ divergentValue("body", i, value).text(), self.valueType(&buffer, value) });
+        }
+        try self.w.writeAll("):\n");
+        self.active = divergentValue("body", 0, state[0]);
+        self.masks[loop.header.index()] = self.active;
+        self.result = divergentValue("body", 1, state[1]);
+        self.failed = divergentValue("body", 2, state[2]);
+        try self.w.writeAll("    %div_remaining = arith.subi %div_body3, %div_one : i64\n");
+        self.budget = Value.named("%div_remaining", .{}, .u64, .uniform);
+        for (carried, state[first_join..], first_join..) |id, value, i|
+            self.joins[id.index()] = divergentValue("body", i, value);
+        for (self.plan.blocks[1..]) |block| {
+            if (block != loop.header) try self.beginBlock(block);
+            for (self.f.instsOf(block)) |id| try self.instruction(id);
+            try self.endBlock(block);
+        }
+        state[0] = self.edge(loop.latch, loop.header);
+        state[1] = self.result.?;
+        state[2] = self.failed.?;
+        state[3] = self.budget.?;
+        for (carried, state[first_join..]) |id, *next| {
+            const join = self.plan.joins[id.index()];
+            const back = self.plan.incoming[join.end - 1];
+            std.debug.assert(back.predecessor == loop.latch);
+            next.* = try self.promote(self.source(back.value), .varying);
+        }
+        try self.w.writeAll("      scf.yield ");
+        try self.writeCarries(state, false);
+        try self.w.writeAll(" : ");
+        try self.writeCarries(state, true);
+        try self.w.writeAll("\n    }\n");
+        self.result = Value.named("%div_result#1", .{}, self.f.return_type, .varying);
+        self.failed = Value.named("%div_result#2", .{}, .bool_, .varying);
+        self.budget = Value.named("%div_result#3", .{}, .u64, .uniform);
+        const exhausted = self.fresh(.bool_, .uniform);
+        try self.w.print("    {s} = arith.cmpi eq, %div_result#3, {s} : i64\n", .{ exhausted.text(), zero.text() });
+        try recordFailure(&operations, &self.failed, Value.named("%div_result#0", .{}, .bool_, .varying), exhausted);
+    }
+
     fn run(self: *Function, id: lanes.RecipeId) Error!void {
         try self.w.writeAll("  func.func private ");
         try writeScopedSymbol(self.w, id, self.width, self.namespace);
@@ -897,6 +990,8 @@ const Function = struct {
         try self.w.writeAll(" attributes {llvm.linkage = #llvm.linkage<internal>} {\n");
         if (self.plan.counted) |loop| {
             try self.runCounted(loop);
+        } else if (self.plan.divergent) |loop| {
+            try self.runDivergent(loop);
         } else {
             for (self.plan.blocks) |block| {
                 try self.beginBlock(block);

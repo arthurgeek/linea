@@ -1,4 +1,4 @@
-// Compute color on the GPU and present the completed image in SDL.
+// Compute color on the GPU or CPU SIMD and present the image in SDL.
 import fractal
 import sdl
 import std.env
@@ -66,18 +66,7 @@ fn rgba_byte(color: Float32, channel: UInt64) -> UInt8 {
     }
 }
 
-fn main() -> Result[UInt8, DemoError] {
-    let argument = env.args().at(1)
-    if argument == .Some("--ascii") {
-        return .Ok(show_ascii()?)
-    }
-    let presentation: sdl.Presentation = if argument == .Some("--headless") {
-        .Headless
-    } else if argument == .Some("--once") {
-        .Once
-    } else {
-        .Window
-    }
+fn gpu_pixels() -> Result[mem.Vec[UInt8], DemoError] {
     defer let device = gpu.Device.open()?
     defer let real_grid = mem.Vec.from_fn(pixel_count, |index| fractal.real_at(index % width, width))?
     defer let imaginary_grid = mem.Vec.from_fn(pixel_count, |index| fractal.imaginary_at(index / width, height))?
@@ -85,7 +74,53 @@ fn main() -> Result[UInt8, DemoError] {
     defer let imaginary = device.upload(imaginary_grid.as_slice(), [height, width])?
     defer let image = real.zip_with(imaginary, shade)?
     defer let colors = gpu.download(image)?
-    defer let pixels = mem.Vec.from_fn(pixel_count * 4, [colors] |index| rgba_byte(colors[index / 4], index % 4))?
+    .Ok(mem.Vec.from_fn(pixel_count * 4, [colors] |index| rgba_byte(colors[index / 4], index % 4))?)
+}
+
+fn shade_row(real: [Float32; width], imaginary: Float32) -> [Float32; width] {
+    var colors: [Float32; width] = mem.filled(0.0)
+    for x in UInt64(0)..width {
+        colors[x] = shade(real[x], imaginary)
+    }
+    colors
+}
+
+fn simd_pixels() -> Result[mem.Vec[UInt8], DemoError] {
+    var real: [Float32; width] = mem.filled(0.0)
+    for x in UInt64(0)..width {
+        real[x] = fractal.real_at(x, width)
+    }
+    let requested: @simd [Float32; width] = real
+    var pixels = mem.Vec.filled(pixel_count * 4, UInt8(0))?
+    for y in UInt64(0)..height {
+        let row = shade_row(requested, fractal.imaginary_at(y, height))
+        for x in UInt64(0)..width {
+            let color = row[x]
+            let first = (y * width + x) * 4
+            pixels[first] = rgba_byte(color, 0)
+            pixels[first + 1] = rgba_byte(color, 1)
+            pixels[first + 2] = rgba_byte(color, 2)
+            pixels[first + 3] = rgba_byte(color, 3)
+        }
+    }
+    .Ok(pixels)
+}
+
+fn main() -> Result[UInt8, DemoError] {
+    let argument = env.args().at(1)
+    if argument == .Some("--ascii") {
+        return .Ok(show_ascii()?)
+    }
+    let simd = argument == .Some("--simd")
+    let display = if simd { env.args().at(2) } else { argument }
+    let presentation: sdl.Presentation = if display == .Some("--headless") {
+        .Headless
+    } else if display == .Some("--once") {
+        .Once
+    } else {
+        .Window
+    }
+    defer let pixels = if simd { simd_pixels()? } else { gpu_pixels()? }
     sdl.show_rgba(pixels.as_slice(), width, height, presentation)?
     .Ok(0)
 }

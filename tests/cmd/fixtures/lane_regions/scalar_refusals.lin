@@ -41,7 +41,11 @@ fn recursive(value: Float32) -> Float32 {
 fn loop_leaf(value: Float32) -> Float32 {
     var current = value
     while current > 0.0 {
-        current = current - 1.0
+        var remaining = current
+        while remaining > 1.0 {
+            remaining -= 1.0
+        }
+        current = remaining - 1.0
     }
     current
 }

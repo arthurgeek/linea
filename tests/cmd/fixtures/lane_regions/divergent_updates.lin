@@ -1,0 +1,33 @@
+import std.bench
+import std.mem
+
+fn walk(start: Float32) -> Float32 {
+    var remaining = start
+    var total = Float32(0.0)
+    while remaining > 0.0 {
+        if remaining > 2.0 {
+            total += 1.0
+        } else {
+            total += 2.0
+        }
+        remaining -= 1.0
+    }
+    total
+}
+
+fn transform(values: [Float32; 7]) -> [Float32; 7] {
+    var result: [Float32; 7] = mem.filled(0.0)
+    for index in UInt64(0)..7 {
+        result[index] = walk(values[index])
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    let short: @simd [Float32; 7] = bench.black_box([Float32(2.0), 1.0, 0.0, 3.0, 4.0, 1.5, -1.0])
+    if transform(short) != [Float32(4.0), 2.0, 0.0, 5.0, 6.0, 4.0, 0.0] {
+        return 1
+    }
+    let long: @simd [Float32; 7] = bench.black_box([Float32(17000.0), 1.0, 0.0, 3.0, 4.0, 1.5, -1.0])
+    if transform(long) == [Float32(17002.0), 2.0, 0.0, 5.0, 6.0, 4.0, 0.0] { 0 } else { 2 }
+}

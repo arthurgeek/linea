@@ -15,6 +15,11 @@ Add `-- --once` to present one frame and exit, or `-- --headless` to render
 the GPU frame into an SDL memory surface and verify the result without a
 display. Use `-- --ascii` to draw the terminal view on the CPU.
 
+Use `-- --simd` to compute the same colors with explicit CPU SIMD. The CPU
+path can also present one frame with `-- --simd --once` or render to an SDL
+memory surface with `-- --simd --headless`. Both modes use the same ordinary
+escape function, including its per-pixel early exit.
+
 The test suites work on headless machines. The SDL library test presents and
 checks a known RGBA image in memory without requiring a GPU. The application
 tests cover the CPU escape function, coordinates and RGB packing. The shader

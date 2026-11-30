@@ -1,5 +1,6 @@
 // The escape calculation and coordinate grid are independent of SDL.
 import std.testing
+import std.mem
 
 pub fn round_limit() -> Float32 {
     64.0
@@ -23,6 +24,20 @@ pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
         rounds += 1.0
     }
     rounds
+}
+
+pub fn escape_row[let count: UInt64](real: [Float32; count], imaginary: Float32) -> [Float32; count] {
+    var row: [Float32; count] = mem.filled(0.0)
+    for column in UInt64(0)..count {
+        row[column] = escape_rounds(real[column], imaginary)
+    }
+    row
+}
+
+test "SIMD Mandelbrot lanes leave the loop at different iterations" {
+    let real: @simd [Float32; 7] = [3.0, 0.0, 2.0, 1.0, -2.0, -3.0, 0.0]
+    let expected: [Float32; 7] = [1.0, 64.0, 2.0, 3.0, 64.0, 1.0, 64.0]
+    testing.assert_eq(escape_row(real, 0.0), expected, "escape round differs")?
 }
 
 pub fn real_at(column: UInt64, columns: UInt64) -> Float32 {

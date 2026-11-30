@@ -111,6 +111,19 @@ test "Mandelbrot CPU workers preserve every pixel and its position" {
     }
 }
 
+test "Mandelbrot CPU SIMD matches the entire ordinary frame bit for bit" {
+    let (real, imaginary) = frame_axes()
+    let requested: @simd [Float32; frame_width] = copy(real)
+    defer let expected = render_cpu(.Sequential, real, imaginary).unwrap()
+    testing.assert_eq(expected.length(), frame_height, "ordinary frame row count")?
+    for y in UInt64(0)..frame_height {
+        let row = fractal.escape_row(requested, imaginary[y])
+        for x in UInt64(0)..frame_width {
+            testing.assert_eq(row[x].to_bits(), expected[y][x].to_bits(), "SIMD pixel escape count differs")?
+        }
+    }
+}
+
 test "Mandelbrot GPU matches the CPU frame bit for bit" {
     defer let device = match gpu.Device.open() {
         Ok(value) => value,

@@ -50,7 +50,13 @@ pub const Snapshot = struct {
     }
 };
 pub const Outcome = union(enum) { accepted: Snapshot, refused: Refusal };
-pub const Loop = struct { header: mir.BlockId, latch: mir.BlockId };
+pub const Loop = struct {
+    header: mir.BlockId,
+    latch: mir.BlockId,
+    // A stepped counted loop supplies its assignments in the latch. A
+    // masked loop can carry definitions from branches earlier in the body.
+    join_writes: bool = false,
+};
 
 /// Constant-time named definitions during a forward walk through a block.
 /// This describes scalar slots only: callers must separately exclude exposed
@@ -84,8 +90,8 @@ pub fn analyze(retained: Allocator, scratch: Allocator, function: *const mir.Mir
     return analyzeWithLoop(retained, scratch, function, flow, null);
 }
 
-/// A straight-line latch supplies all loop-carried assignments. The caller
-/// proves this is the only body block and the header executes no named stores.
+/// Cut one verified backedge. The caller supplies either a straight-line
+/// counted body or a masked loop whose header has one outside predecessor.
 pub fn analyzeWithLoop(retained: Allocator, scratch: Allocator, function: *const mir.Mir, flow: *const control_flow.Facts, loop: ?Loop) Allocator.Error!Outcome {
     if (!flow.acyclic()) for (flow.reversePostorder()) |block| {
         const terminal = function.terminatorOf(block);
@@ -105,6 +111,10 @@ pub fn analyzeWithLoop(retained: Allocator, scratch: Allocator, function: *const
     const exposed = try scratch.alloc(bool, function.locals.len);
     defer scratch.free(exposed);
     @memset(exposed, false);
+    const writes = try scratch.alloc(bool, if (loop != null and loop.?.join_writes) function.locals.len else 0);
+    defer scratch.free(writes);
+    @memset(writes, false);
+    builder.loop_writes = writes;
     for (order) |block| for (function.instsOf(block)) |id| if (function.tagOf(id) == .addr_of) {
         exposed[function.localOf(id).index()] = true;
     };
@@ -112,7 +122,11 @@ pub fn analyzeWithLoop(retained: Allocator, scratch: Allocator, function: *const
     // address. Those slots belong to the memory-version consumer throughout.
     for (order) |block| for (function.instsOf(block)) |id| if (function.tagOf(id) == .store) {
         const store = function.storeOf(id);
-        if (!exposed[store.local.index()]) try builder.stores.put(scratch, .{ .block = block, .local = store.local }, store.value);
+        if (!exposed[store.local.index()]) {
+            try builder.stores.put(scratch, .{ .block = block, .local = store.local }, store.value);
+            if (writes.len != 0 and flow.dominates(loop.?.header, block))
+                writes[store.local.index()] = true;
+        }
     };
     const loads = try retained.alloc(?SourceValue, function.insts.len);
     result.loads = loads;
@@ -139,6 +153,23 @@ pub fn analyzeWithLoop(retained: Allocator, scratch: Allocator, function: *const
             if (!exposed[store.local.index()]) last.put(block, store.local, store.value);
         },
         else => {},
+    };
+    if (loop) |cut| if (cut.join_writes) {
+        // All header joins already have their initial definitions. Resolve
+        // the backedge now that queries through the body can refer to them.
+        var ordinal: usize = 0;
+        while (ordinal < builder.joins.items.len) : (ordinal += 1) {
+            const join = builder.joins.items[ordinal];
+            if (join.block != cut.header) continue;
+            const prior: SourceValue = if (builder.stores.get(.{ .block = cut.latch, .local = join.local })) |value|
+                .{ .instruction = value }
+            else
+                (try builder.entry(cut.latch, join.local)) orelse return .{ .refused = .{
+                    .reason = .missing_definition,
+                    .instruction = function.terminatorOf(cut.latch),
+                } };
+            builder.incoming.items[join.end - 1].value = prior;
+        }
     };
     result.joins = try retained.dupe(Join, builder.joins.items);
     result.incoming = try retained.dupe(Incoming, builder.incoming.items);
@@ -178,6 +209,7 @@ const Builder = struct {
     incoming: std.ArrayList(Incoming) = .empty,
     stats: *Stats,
     loop: ?Loop,
+    loop_writes: []const bool = &.{},
 
     fn deinit(self: *Builder) void {
         self.stores.deinit(self.gpa);
@@ -234,10 +266,15 @@ const Builder = struct {
                     if (!std.meta.eql(prior, value)) same = false;
                 } else first = value;
             }
-            const carried = if (self.loop) |loop| if (current.block == loop.header)
-                self.stores.get(.{ .block = loop.latch, .local = current.local })
+            const header = self.loop != null and current.block == self.loop.?.header;
+            const carried: ?SourceValue = if (!header)
+                null
+            else if (self.loop.?.join_writes)
+                if (self.loop_writes[current.local.index()]) .{ .join = .at(self.joins.items.len) } else null
+            else if (self.stores.get(.{ .block = self.loop.?.latch, .local = current.local })) |step|
+                .{ .instruction = step }
             else
-                null else null;
+                null;
             const value: SourceValue = if (same and carried == null) first.? else make: {
                 const start: u32 = @intCast(self.incoming.items.len);
                 predecessors = self.flow.predecessors(current.block);
@@ -245,7 +282,7 @@ const Builder = struct {
                     self.stats.predecessor_visits += 1;
                     try self.incoming.append(self.gpa, .{ .predecessor = predecessor, .value = self.exit(predecessor, current.local) });
                 }
-                if (carried) |step| try self.incoming.append(self.gpa, .{ .predecessor = self.loop.?.latch, .value = .{ .instruction = step } });
+                if (carried) |step| try self.incoming.append(self.gpa, .{ .predecessor = self.loop.?.latch, .value = step });
                 const id: JoinId = .at(self.joins.items.len);
                 try self.joins.append(self.gpa, .{ .block = current.block, .local = current.local, .start = start, .end = @intCast(self.incoming.items.len) });
                 break :make .{ .join = id };

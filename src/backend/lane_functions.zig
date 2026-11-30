@@ -93,6 +93,7 @@ pub const FunctionPlan = struct {
     selected_calls: []const CallSite,
     targets: []const mir.FunctionId,
     counted: ?CountedLoop = null,
+    divergent: ?local_values.Loop = null,
     may_fail: bool = false,
     may_iterate: bool = false,
 
@@ -590,16 +591,22 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
     const scratch = scratch_arena.allocator();
     var order = flow.reversePostorder();
     var counted: ?CountedLoop = null;
+    var divergent: ?local_values.Loop = null;
     if (!flow.acyclic()) {
         const omitted = try gpa.alloc(bool, f.insts.len);
         @memset(omitted, false);
-        const proof = (try countedLoop(gpa, scratch, module, function, &flow, omitted)) orelse return .{ .refused = refusal(.cyclic_control_flow, function, f.terminatorOf(flow.cycle_edge.?.from)) };
-        counted = proof.loop;
-        order = proof.order;
+        if (try countedLoop(gpa, scratch, module, function, &flow, omitted)) |proof| {
+            counted = proof.loop;
+            order = proof.order;
+        } else {
+            divergent = divergentLoop(f, &flow) orelse return .{ .refused = refusal(.cyclic_control_flow, function, f.terminatorOf(flow.cycle_edge.?.from)) };
+        }
     }
     // Classify effects before scalar reaching queries; address-based valid
     // MIR is outside this proof rather than an undefined scalar definition.
-    var may_fail = false;
+    // Divergent work needs a bounded packet even if its arithmetic cannot
+    // fail. A slow or infinite lane must not delay an earlier scalar effect.
+    var may_fail = divergent != null;
     for (order) |block| {
         for (f.instsOf(block)) |id| {
             if (counted) |loop| if (loop.omitted[id.index()]) continue;
@@ -609,13 +616,14 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
         const terminator = f.terminatorOf(block);
         if (operationReason(module, f, terminator)) |reason| return .{ .refused = refusal(reason, function, terminator) };
     }
-    const normalized = try local_values.analyzeWithLoop(gpa, scratch, f, &flow, if (counted) |loop| .{ .header = loop.header, .latch = loop.latch } else null);
+    const cut: ?local_values.Loop = if (counted) |loop| .{ .header = loop.header, .latch = loop.latch } else divergent;
+    const normalized = try local_values.analyzeWithLoop(gpa, scratch, f, &flow, cut);
     if (normalized == .refused) return .{ .refused = refusal(switch (normalized.refused.reason) {
         .cyclic_control_flow => .cyclic_control_flow,
         .missing_definition => .missing_definition,
     }, function, normalized.refused.instruction) };
     const snapshots = normalized.accepted;
-    if (counted) |loop| for (snapshots.joins) |join| {
+    if (cut) |loop| for (snapshots.joins) |join| {
         if (join.block == loop.header and !scalarValue(f.locals[join.local.index()]))
             return .{ .refused = refusal(.unsupported_abi, function, f.terminatorOf(loop.header)) };
     };
@@ -640,7 +648,22 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
         try calls.append(gpa, .{ .function = function, .instruction = id, .target = target });
     };
     stats.functions += 1;
-    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .targets = targets, .counted = counted, .may_fail = may_fail, .may_iterate = counted != null } };
+    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .targets = targets, .counted = counted, .divergent = divergent, .may_fail = may_fail, .may_iterate = cut != null } };
+}
+
+/// Entry supplies the initial state; one dominated latch supplies the next
+/// active lanes. Snapshot analysis verifies that cutting this edge leaves a
+/// DAG, including any exit paths that deliver each lane's result.
+fn divergentLoop(f: *const mir.Mir, flow: *const control_flow.Facts) ?local_values.Loop {
+    const edge = flow.cycle_edge.?;
+    const entry = f.terminatorOf(f.entry);
+    const order = flow.reversePostorder();
+    if (order.len < 2 or order[1] != edge.to or !flow.dominates(edge.to, edge.from) or
+        f.tagOf(entry) != .jump or f.targetOf(entry) != edge.to) return null;
+    var predecessors = flow.predecessors(edge.to);
+    while (predecessors.next()) |predecessor|
+        if (predecessor != f.entry and predecessor != edge.from) return null;
+    return .{ .header = edge.to, .latch = edge.from, .join_writes = true };
 }
 
 const State = enum { active, done };
@@ -678,7 +701,7 @@ const Graph = struct {
     /// Schedule from the ready frontier of the DAG. Non-iterating blocks
     /// can accumulate failures before independent iterative branches run.
     fn scheduleCheckedBranches(self: *Graph, plan: *FunctionPlan) !void {
-        if (plan.counted != null or plan.blocks.len < 3 or !plan.may_fail or !plan.may_iterate) return;
+        if (plan.counted != null or plan.divergent != null or plan.blocks.len < 3 or !plan.may_fail or !plan.may_iterate) return;
         const f = self.module.functionOf(plan.function);
         const iterative = try self.scratch.alloc(bool, f.blockCount());
         defer self.scratch.free(iterative);
@@ -802,8 +825,10 @@ const Contexts = struct {
         @memset(call_ids, null);
         @memset(controls, .uniform);
         @memset(joins, .uniform);
+        const divergent = self.graph.plans.items[plan.index()].divergent;
+        if (divergent) |loop| controls[loop.header.index()] = .varying;
         const id: RecipeId = .at(self.rows.items.len);
-        try self.rows.append(self.gpa, .{ .function = function, .plan = plan, .parameters = owned, .instructions = instructions, .call_ids = call_ids, .controls = controls, .joins = joins });
+        try self.rows.append(self.gpa, .{ .function = function, .plan = plan, .parameters = owned, .instructions = instructions, .call_ids = call_ids, .controls = controls, .joins = joins, .result = if (divergent != null) .varying else .uniform });
         try self.index.put(self.gpa, .{ .function = function, .parameters = owned }, id);
         return id;
     }
@@ -826,12 +851,13 @@ const Contexts = struct {
             const block = plan.blocks[self.rows.items[id.index()].block];
             if (!self.rows.items[id.index()].started) {
                 const row = &self.rows.items[id.index()];
-                const at_header = if (plan.counted) |loop| loop.header == block else false;
-                if (at_header and plan.counted.?.limit == .parameter and row.parameters[plan.counted.?.limit.parameter.index()] == .varying)
+                const counted_header = if (plan.counted) |loop| loop.header == block else false;
+                const divergent_header = if (plan.divergent) |loop| loop.header == block else false;
+                if (counted_header and plan.counted.?.limit == .parameter and row.parameters[plan.counted.?.limit.parameter.index()] == .varying)
                     return refusal(.varying_loop_control, plan.function, f.terminatorOf(block));
                 for (plan.block_joins[plan.join_offsets[block.index()]..plan.join_offsets[block.index() + 1]]) |join_id| {
                     const join = plan.joins[join_id.index()];
-                    var role: Role = if (at_header) .varying else row.controls[block.index()];
+                    var role: Role = if (counted_header or divergent_header) .varying else row.controls[block.index()];
                     for (plan.incoming[join.start..join.end]) |input| role = joined(role, sourceRole(row, input.value));
                     row.joins[join_id.index()] = role;
                 }
