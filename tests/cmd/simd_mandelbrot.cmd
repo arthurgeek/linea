@@ -19,3 +19,13 @@ short row with a tail, a complete frame and the CPU SDL path.
   >     linea run --check-storage "-O$opt" "$fixtures/divergent_updates.lin" || exit 1
   > done
   $ linea run -O3 "$example" -- --simd --headless
+
+The benchmark measures the full escape-count frame. Its CPU SIMD entry
+uses the same masked recurrence.
+
+  $ linea dump-mlir --benchmarks "$example" > bench.mlir
+  $ grep -Eq '%div_result:[0-9]+ = scf.while' bench.mlir
+  $ linea bench -O3 --filter 'Mandelbrot CPU SIMD' "$example" > bench.log
+  $ grep -q '^bench Mandelbrot CPU SIMD \.\.\. ' bench.log
+  $ tail -n 1 bench.log
+  1 measured, 0 failed

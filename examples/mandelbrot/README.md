@@ -30,8 +30,10 @@ nix develop -c linea test examples/mandelbrot
 nix develop -c linea test examples/mandelbrot/sdl
 ```
 
-The benchmarks use the same escape function to compare one CPU thread, four
-CPU workers, resident GPU computation and GPU computation with readback.
+The benchmarks compute the same 640 × 360 escape-count frame with one CPU
+thread, four CPU workers, explicit CPU SIMD, resident GPU computation, and
+GPU computation with readback. The SIMD case stores its output in one
+contiguous buffer. The other CPU cases allocate rows separately.
 
 ```sh
 nix develop -c linea bench -O3 examples/mandelbrot
