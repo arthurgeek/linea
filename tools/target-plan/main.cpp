@@ -101,6 +101,7 @@ static bool supported(StringRef op, bool fp) {
   if (castOpcode(op)) return fp;
   if (op == "load" || op == "store" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
+  if (!fp && (op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
   return fp && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
 }
 static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
@@ -126,6 +127,10 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
     } else {
       unsigned opcode = op.name == "add" ? Instruction::Add : op.name == "sub" ? Instruction::Sub : Instruction::Mul;
       if (op.fp) opcode = op.name == "add" ? Instruction::FAdd : op.name == "sub" ? Instruction::FSub : op.name == "mul" ? Instruction::FMul : op.name == "neg" ? Instruction::FNeg : Instruction::FDiv;
+      else if (op.name == "sdiv") opcode = Instruction::SDiv;
+      else if (op.name == "udiv") opcode = Instruction::UDiv;
+      else if (op.name == "srem") opcode = Instruction::SRem;
+      else if (op.name == "urem") opcode = Instruction::URem;
       c = tti.getArithmeticInstrCost(opcode, ty, TargetTransformInfo::TCK_RecipThroughput);
     }
     result.add(c);

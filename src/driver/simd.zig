@@ -84,11 +84,18 @@ const Costs = struct {
         const tag = f.tagOf(id);
         const ty = f.typeOf(id);
         switch (tag) {
-            .add, .sub, .mul, .div => if (ty.floatBits()) |bits| {
+            .add, .sub, .mul => if (ty.floatBits()) |bits| {
                 try self.add(@tagName(tag), .float, bits, null, null);
                 try self.canonical(bits);
             } else if (ty.integerInfo() != null) {
                 try self.add(@tagName(tag), .integer, 64, null, null);
+            },
+            .div, .rem => if (ty.integerInfo()) |integer| {
+                const name = if (tag == .div) (if (integer.signed) "sdiv" else "udiv") else (if (integer.signed) "srem" else "urem");
+                try self.add(name, .integer, 64, null, null);
+            } else if (ty.floatBits()) |bits| {
+                try self.add("div", .float, bits, null, null);
+                try self.canonical(bits);
             },
             .neg => if (ty.floatBits()) |bits| try self.add("neg", .float, bits, null, null),
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
@@ -168,6 +175,17 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 if (region.roles[id.index()] != null) try body.instruction(function, id);
             };
             for (region.checked) |id| {
+                if (function.tagOf(id) != .check) {
+                    try body.add("sle", .integer, 64, null, null);
+                    try body.add("eq", .integer, 64, null, null);
+                    try body.add("select", .integer, 64, null, null);
+                    continue;
+                }
+                if (function.checkOf(id).kind == .division_by_zero) {
+                    try body.add("eq", .integer, 64, null, null);
+                    try body.add("select", .integer, 64, null, null);
+                    continue;
+                }
                 const integer = function.typeOf(id).integerInfo().?;
                 if (integer.bits == 64) continue;
                 try body.add(if (integer.signed) "sgt" else "ugt", .integer, 64, null, null);

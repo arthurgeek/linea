@@ -43,7 +43,7 @@ pub const Region = struct {
     blocks: []const mir.BlockId,
     accesses: []const Access,
     conditional: bool,
-    /// Ordered checks which can fail. The whole packet is checked before
+    /// Ordered operations which can fail. The whole packet is checked before
     /// the first array store so the original loop can replay an invalid packet.
     checked: []const mir.InstId = &.{},
     /// Roots in functions refer to these exact numerical call instructions.
@@ -214,11 +214,25 @@ fn integerArithmetic(f: *const mir.Mir, id: mir.InstId) bool {
     const ty = f.typeOf(id);
     if (ty.integerInfo() == null) return false;
     switch (f.tagOf(id)) {
-        .add, .sub, .mul => {},
+        .add, .sub, .mul, .div, .rem => {},
         else => return false,
     }
     const pair = f.binaryOf(id);
-    return f.typeOf(pair.lhs) == ty and f.typeOf(pair.rhs) == ty;
+    if (f.typeOf(pair.lhs) != ty or f.typeOf(pair.rhs) != ty) return false;
+    return switch (f.tagOf(id)) {
+        .div, .rem => f.tagOf(pair.rhs) == .check and f.checkOf(pair.rhs).kind == .division_by_zero,
+        else => true,
+    };
+}
+
+fn packetCheck(f: *const mir.Mir, id: mir.InstId) bool {
+    const check = f.checkOf(id);
+    if (f.typeOf(id) != f.typeOf(check.value) or f.typeOf(id).integerInfo() == null) return false;
+    return switch (check.kind) {
+        .division_by_zero => true,
+        .overflow => integerArithmetic(f, check.value),
+        else => false,
+    };
 }
 
 fn recurrence(a: Access, b: Access, overlap: affine.Witness) ?Sequential {
@@ -601,9 +615,13 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 },
                 .check => {
                     const check = f.checkOf(id);
-                    if (!prepared.safeCheck(id)) {
-                        if (array_store_seen or check.kind != .overflow or f.typeOf(id) != f.typeOf(check.value) or
-                            !integerArithmetic(f, check.value)) return refused(&report, .unsupported_operation, id);
+                    // The division itself checks the signed minimum pair.
+                    // All other quotients and remainders fit their input type.
+                    const division_result = check.kind == .overflow and
+                        (f.tagOf(check.value) == .div or f.tagOf(check.value) == .rem) and
+                        packetCheck(f, id);
+                    if (!prepared.safeCheck(id) and !division_result) {
+                        if (array_store_seen or !packetCheck(f, id)) return refused(&report, .unsupported_operation, id);
                         try checked.append(retained, id);
                     }
                     roles[id.index()] = roles[check.value.index()] orelse return refused(&report, .unsupported_operation, id);
@@ -654,12 +672,20 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     // callback result. The callback's actual proof follows.
                     roles[id.index()] = .varying;
                 },
-                .add, .sub, .mul, .div, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                     const pair = f.binaryOf(id);
                     const lhs = roles[pair.lhs.index()] orelse return refused(&report, .unsupported_operation, id);
                     const rhs = roles[pair.rhs.index()] orelse return refused(&report, .unsupported_operation, id);
+                    if (f.tagOf(id) == .rem and f.typeOf(id).isFloat())
+                        return refused(&report, .unsupported_operation, id);
                     if (!f.typeOf(id).isFloat() and f.typeOf(id) != .bool_ and !integerArithmetic(f, id))
                         return refused(&report, .unsupported_operation, id);
+                    if (f.tagOf(id) == .div or f.tagOf(id) == .rem) {
+                        if (f.typeOf(id).integerInfo()) |integer| if (integer.signed) {
+                            if (array_store_seen) return refused(&report, .unsupported_operation, id);
+                            try checked.append(retained, id);
+                        };
+                    }
                     roles[id.index()] = if (lhs == .varying or rhs == .varying) .varying else .uniform;
                 },
                 .neg, .float_extend, .float_truncate, .int_to_float => {

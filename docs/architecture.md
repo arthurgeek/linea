@@ -2586,6 +2586,10 @@ committing stores. If a packet fails, its cursor still names its first
 iteration, so the scalar loop reports the failure at the original operation
 in iteration order. Earlier valid packets stay committed.
 
+Integer division and remainder substitute a safe divisor in lanes with a
+zero divisor or a signed minimum divided by minus one. The packet records
+failures from active lanes only, and replays before committing any stores.
+
 Conditional regions propagate active lanes along CFG edges and combine them
 at joins. A block that dominates the latch executes for every full packet
 lane. Other blocks use masked array accesses, with defined zero results for
