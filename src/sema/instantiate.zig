@@ -1615,6 +1615,36 @@ pub fn instantiateCases(
     purpose: Purpose,
     cases: []const Resolution.Test,
 ) !Instantiation {
+    return instantiateWithReceipts(gpa, program, resolution, typing, disposals, sink, purpose, cases, if (@import("builtin").is_test) null else {});
+}
+
+const ReceiptAllocator = if (@import("builtin").is_test) ?std.mem.Allocator else void;
+
+pub const Test = if (@import("builtin").is_test) struct {
+    pub fn instantiateWithReceiptAllocator(
+        gpa: std.mem.Allocator,
+        program: *const ExpandedProgram,
+        resolution: *const Resolution,
+        typing: *const Typing,
+        disposals: *const DisposalPlan,
+        sink: *Sink,
+        receipt_allocator: std.mem.Allocator,
+    ) !Instantiation {
+        return instantiateWithReceipts(gpa, program, resolution, typing, disposals, sink, .program, resolution.tests, receipt_allocator);
+    }
+} else struct {};
+
+fn instantiateWithReceipts(
+    gpa: std.mem.Allocator,
+    program: *const ExpandedProgram,
+    resolution: *const Resolution,
+    typing: *const Typing,
+    disposals: *const DisposalPlan,
+    sink: *Sink,
+    purpose: Purpose,
+    cases: []const Resolution.Test,
+    receipt_allocator: ReceiptAllocator,
+) !Instantiation {
     var out: Instantiation = .{
         .builder = TableBuilder.init(gpa),
         .pool = try Typing.Builder.reopen(gpa, typing),
@@ -1689,7 +1719,7 @@ pub fn instantiateCases(
         }
     }
 
-    try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out);
+    try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
 
     // Type sizes require the complete pool. Missing implementations were
     // reported at their call sites during instance discovery.
@@ -2872,6 +2902,7 @@ const RequestFlow = struct {
     call_type_inputs: std.AutoHashMapUnmanaged(CallTypeInputKey, RequestValues.ValueId) = .empty,
     calls: std.ArrayList(Call) = .empty,
     kept_receipts: std.ArrayList(KeptReceipt) = .empty,
+    receipt_allocator: ReceiptAllocator = if (@import("builtin").is_test) null else {},
     schema_steps: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     schema_source_edges: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     schema_paths: std.ArrayList(SchemaPath) = .empty,
@@ -3650,7 +3681,11 @@ const RequestFlow = struct {
             call.schema_arguments.deinit(self.gpa);
         }
         self.calls.deinit(self.gpa);
-        self.kept_receipts.deinit(self.gpa);
+        self.kept_receipts.deinit(self.receiptAllocator());
+    }
+
+    fn receiptAllocator(self: *const RequestFlow) std.mem.Allocator {
+        return if (@import("builtin").is_test) self.receipt_allocator orelse self.gpa else self.gpa;
     }
 
     fn graph(self: *RequestFlow) *RepresentationFacts.Graph {
@@ -4795,7 +4830,7 @@ fn representationSourcesMayBeReached(program: *const ExpandedProgram, resolution
     return false;
 }
 
-fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, disposals: *const DisposalPlan, sink: *Sink, out: *Instantiation) !void {
+fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, disposals: *const DisposalPlan, sink: *Sink, out: *Instantiation, receipt_allocator: ReceiptAllocator) !void {
     if (!representationSourcesMayBeReached(program, resolution, typing, &out.builder)) {
         // Logical discovery already owns the ordinary call/reference/release
         // targets. Publish those rows without constructing request topology.
@@ -4805,7 +4840,7 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
     }
     std.debug.assert(out.builder.representation_graph == null);
     out.builder.representation_graph = RepresentationFacts.Graph.init(gpa);
-    var flow: RequestFlow = .{ .gpa = gpa, .program = program, .resolution = resolution, .typing = typing, .disposals = disposals, .sink = sink, .out = out };
+    var flow: RequestFlow = .{ .gpa = gpa, .program = program, .resolution = resolution, .typing = typing, .disposals = disposals, .sink = sink, .out = out, .receipt_allocator = receipt_allocator };
     defer flow.deinit();
     const logical_count = out.builder.instances.items.len;
     for (0..logical_count) |ordinal| try RequestBody.build(&flow, .at(@intCast(ordinal)));
@@ -6254,7 +6289,7 @@ const RequestBody = struct {
             const raw_call = flow.typing.call_index.callOf(flow.typing, ast.withoutGroups(normal.args[outer])) orelse continue;
             if (raw_call.target != .declared or raw_call.target.declared != flow.typing.raw_accesses.address_raw or raw_call.args.len != 1) continue;
             const address = self.expressionFact(raw_call.args[0]) orelse continue;
-            try flow.kept_receipts.append(flow.gpa, .{ .caller = self.owner, .callback = arguments[ordinal], .address = address, .address_parameter = inner });
+            try flow.kept_receipts.append(flow.receiptAllocator(), .{ .caller = self.owner, .callback = arguments[ordinal], .address = address, .address_parameter = inner });
         }
     }
 

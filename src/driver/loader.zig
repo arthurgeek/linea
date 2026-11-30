@@ -4513,7 +4513,7 @@ const kept_body_role_frontier_source =
 
 const KeptTransportSiteTrace = struct {
     const Stage = enum { discovery, lower, verify };
-    const Kind = enum { unrelated, protocol, receipt };
+    const Kind = enum { unrelated, protocol };
     const Frame = struct { kind: Kind = .unrelated, name: []const u8 = "", file: []const u8 = "", line: u64 = 0 };
     const Record = struct {
         index: usize,
@@ -4525,7 +4525,7 @@ const KeptTransportSiteTrace = struct {
         count: usize,
         complete: bool,
     };
-    const Ranges = struct { protocol_first: usize, protocol_last: usize, receipt_first: usize, receipt_last: usize };
+    const Ranges = struct { protocol_first: usize, protocol_last: usize };
     ranges: ?Ranges = null,
     image: ?[]const u8 = null,
     inner: testing.FailingAllocator,
@@ -4577,19 +4577,13 @@ const KeptTransportSiteTrace = struct {
             const source = @embedFile("../sema/instantiate.zig");
             const protocol_start = std.mem.indexOf(u8, source, "const RequestKeptProtocols = struct {").?;
             const protocol_end = protocol_start + std.mem.indexOf(u8, source[protocol_start..], "\n};\n").?;
-            const receipt_start = std.mem.indexOf(u8, source, "    fn keptCallbacks(self: *RequestBody").?;
-            const receipt_end = receipt_start + std.mem.indexOf(u8, source[receipt_start + 1 ..], "\n    fn ").? + 1;
             const protocol_first = std.mem.count(u8, source[0..protocol_start], "\n") + 1;
             const protocol_last = std.mem.count(u8, source[0..protocol_end], "\n") + 1;
-            const receipt_first = std.mem.count(u8, source[0..receipt_start], "\n") + 1;
-            const receipt_last = std.mem.count(u8, source[0..receipt_end], "\n") + 1;
-            self.ranges = .{ .protocol_first = protocol_first, .protocol_last = protocol_last, .receipt_first = receipt_first, .receipt_last = receipt_last };
+            self.ranges = .{ .protocol_first = protocol_first, .protocol_last = protocol_last };
         }
         const range = self.ranges.?;
         return if (location.line >= range.protocol_first and location.line <= range.protocol_last)
             .protocol
-        else if (location.line >= range.receipt_first and location.line < range.receipt_last)
-            .receipt
         else
             .unrelated;
     }
@@ -12346,13 +12340,18 @@ test "slow: simd fixed schema suffix work is indexed across independent owners" 
         if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
         try testing.expect(!sink.hasErrors());
         try testing.expect(semantics.reused_library);
-        var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+        // Exercise schema work with representation-source availability
+        // unknown. An ordinary program with a complete absence proof skips
+        // the solver before this fixture's schema graph is constructed.
+        var full = semantics.typing;
+        full.representation_source_owners = null;
+        var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &full, &semantics.disposals, &sink, .program);
         defer instances.deinit();
         try testing.expect(!sink.hasErrors());
         const work = instances.builder.request_work;
         steps.* = work.view_seed_steps;
         try testing.expectEqual(@as(usize, 0), instances.builder.request_contexts_created);
-        var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+        var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &full, &instances, &semantics.disposals, &sink, .program);
         defer module.deinit(gpa);
         for (module.functions) |function| try testing.expectEqual(@as(usize, 0), requestedArrayLoopCount(function));
         try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
@@ -13209,14 +13208,19 @@ test "slow: bulk source growth treats shared leaf families symmetrically and own
         for (0..scenario.operations) |i| {
             if (i == 0) try source.writer.writeAll("let v0 = value * value\n") else try source.writer.print("let v{d} = v{d} * value\n", .{ i, i - 1 });
         }
-        try source.writer.print("v{d}\n}}\nfn compute(value: Float32) -> Float32 {{ leaf(leaf(value)) }}\nfn transform(values: [Float32; 17]) -> [Float32; 17] {{ values.map(compute) }}\nfn main() -> UInt8 {{\nlet values: [Float32; 17] = [", .{scenario.operations - 1});
+        try source.writer.print("v{d}\n}}\nfn compute(value: Float32) -> Float32 {{ leaf(leaf(value)) }}\nfn transform(values: [Float32; 17]) -> [Float32; 17] {{ values.map(compute) }}\n", .{scenario.operations - 1});
+        if (scenario.maps == 2)
+            try source.writer.writeAll("fn transform_other(values: [Float32; 19]) -> [Float32; 19] { values.map(compute) }\n");
+        try source.writer.writeAll("fn main() -> UInt8 {\nlet values: [Float32; 17] = [");
         for (0..17) |i| try source.writer.writeAll(if (i == 0) "1.0" else ", 1.0");
         try source.writer.writeAll("]\n");
         if (scenario.maps == 1) {
             try source.writer.writeAll("let first = transform(values)\nif first[0] > 0.0 { 0 } else { 1 }\n}\n");
         } else {
-            try source.writer.writeAll("let requested: @simd [Float32; 17] = copy(values)\n");
-            try source.writer.writeAll(if (scenario.reversed) "let second = transform(requested)\nlet first = transform(values)\n" else "let first = transform(values)\nlet second = transform(requested)\n");
+            try source.writer.writeAll("let other: [Float32; 19] = [");
+            for (0..19) |i| try source.writer.writeAll(if (i == 0) "1.0" else ", 1.0");
+            try source.writer.writeAll("]\n");
+            try source.writer.writeAll(if (scenario.reversed) "let second = transform_other(other)\nlet first = transform(values)\n" else "let first = transform(values)\nlet second = transform_other(other)\n");
             try source.writer.writeAll("if first[0] == second[0] { 0 } else { 1 }\n}\n");
         }
         var sink = Sink.init(gpa);
@@ -13229,12 +13233,13 @@ test "slow: bulk source growth treats shared leaf families symmetrically and own
         try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
         var plans = try @import("../backend/bulk.zig").Plans.init(gpa, &module);
         defer plans.deinit(gpa);
-        try testing.expectEqual(scenario.maps, plans.index.maps.count());
         var selected: usize = 0;
         var entries = plans.index.maps.keyIterator();
         while (entries.next()) |id| if (plans.get(id.*) != null) {
             selected += 1;
         };
+        errdefer std.debug.print("bulk source growth case {d}: {d} mappers, {d} selected\n", .{ ordinal, plans.index.maps.count(), selected });
+        try testing.expectEqual(scenario.maps, plans.index.maps.count());
         try testing.expectEqual(scenario.wanted, selected);
         if (ordinal == 0) {
             var measured: AssociatedAllocationPeak = .{ .backing = testing.allocator };
@@ -19708,11 +19713,15 @@ test "slow: simd kept task transport releases every selected allocation failure"
     try testing.expect(!diagnostics.hasErrors());
     const Probe = struct {
         const Outcome = struct { functions: usize, entries: usize, requested_evolve: usize, digest: u64 };
-        fn run(gpa: std.mem.Allocator, checked: *const Semantics, trace: ?*KeptTransportSiteTrace) !Outcome {
+        fn run(gpa: std.mem.Allocator, checked: *const Semantics, trace: ?*KeptTransportSiteTrace, receipt_allocator: ?std.mem.Allocator) !Outcome {
             var sink_arena = std.heap.ArenaAllocator.init(gpa);
             defer sink_arena.deinit();
             var probe_sink = Sink.init(sink_arena.allocator());
-            var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &checked.expanded, &checked.res, &checked.typing, &checked.disposals, &probe_sink, .program);
+            const discovery = @import("../sema/instantiate.zig");
+            var instances = if (receipt_allocator) |allocator|
+                try discovery.Test.instantiateWithReceiptAllocator(gpa, &checked.expanded, &checked.res, &checked.typing, &checked.disposals, &probe_sink, allocator)
+            else
+                try discovery.instantiate(gpa, &checked.expanded, &checked.res, &checked.typing, &checked.disposals, &probe_sink, .program);
             defer instances.deinit();
             try testing.expect(!probe_sink.hasErrors());
             const table = instances.table();
@@ -19763,6 +19772,10 @@ test "slow: simd kept task transport releases every selected allocation failure"
             try testing.expectEqual(@as(usize, 1), requested_evolve);
             return .{ .functions = module.functions.len, .entries = entries, .requested_evolve = requested_evolve, .digest = digest.final() };
         }
+
+        fn failReceipt(gpa: std.mem.Allocator, checked: *const Semantics) !void {
+            _ = try run(testing.allocator, checked, null, gpa);
+        }
     };
     // Trace metadata and debug-symbol text are outside the measured allocator.
     // The subject backing retains safety, without successful-allocation traces.
@@ -19772,26 +19785,31 @@ test "slow: simd kept task transport releases every selected allocation failure"
     defer if (backing.deinit() != .ok) @panic("task allocation trace backing leaked");
     var trace: KeptTransportSiteTrace = .{ .inner = testing.FailingAllocator.init(backing.allocator(), .{ .resize_fail_index = 0 }), .metadata = metadata_arena.allocator() };
     defer trace.deinit();
-    const expected = try Probe.run(trace.allocator(), &semantics, &trace);
+    const expected = try Probe.run(trace.allocator(), &semantics, &trace, null);
     try testing.expectEqual(trace.inner.allocated_bytes, trace.inner.freed_bytes);
     try testing.expectEqual(@as(usize, 0), trace.live.count());
     try testing.expectEqual(trace.inner.alloc_index, trace.records.items.len);
     try testing.expect(trace.requested_key != null and trace.first_lower != null);
     var selected: usize = 0;
     var protocols: usize = 0;
-    var receipts: usize = 0;
     for (trace.records.items) |record| {
         const owner = try trace.owner(&record);
         const key = record.index == trace.requested_key.?;
         const lower = record.index == trace.first_lower.?;
         if (owner.kind == .unrelated and !key and !lower) continue;
         protocols += @intFromBool(owner.kind == .protocol);
-        receipts += @intFromBool(owner.kind == .receipt);
         selected += 1;
         std.debug.print("task allocation selected index={d} bytes={d} stage={s} kind={s} requested_key={any} posttransfer_lower={any} owner={s} source={s}:{d} caller=0x{x}\n", .{ record.index, record.len, @tagName(record.stage), @tagName(owner.kind), key, lower, owner.name, owner.file, owner.line, record.caller });
     }
-    try testing.expect(protocols != 0 and receipts != 0);
-    std.debug.print("task allocation selected failures prepared: total={d} selected={d} protocol={d} receipt={d} requested_key={d} posttransfer_lower={d} cumulative={d} freed={d}\n", .{ trace.records.items.len, selected, protocols, receipts, trace.requested_key.?, trace.first_lower.?, trace.inner.allocated_bytes, trace.inner.freed_bytes });
+    try testing.expect(protocols != 0);
+    // Receipt allocations have a dedicated probe because optimized stacks
+    // cannot consistently attribute an allocation to the receipt append.
+    var receipt_probe = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+    try testing.expectEqualDeep(expected, try Probe.run(testing.allocator, &semantics, null, receipt_probe.allocator()));
+    try testing.expect(receipt_probe.alloc_index != 0);
+    try testing.expectEqual(receipt_probe.allocated_bytes, receipt_probe.freed_bytes);
+    try testing.checkAllAllocationFailures(testing.allocator, Probe.failReceipt, .{&semantics});
+    std.debug.print("task allocation selected failures prepared: total={d} selected={d} protocol={d} receipt={d} requested_key={d} posttransfer_lower={d} cumulative={d} freed={d}\n", .{ trace.records.items.len, selected, protocols, receipt_probe.alloc_index, trace.requested_key.?, trace.first_lower.?, trace.inner.allocated_bytes, trace.inner.freed_bytes });
     var attempts: usize = 0;
     var recovered: usize = 0;
     for (trace.records.items) |record| {
@@ -19800,7 +19818,7 @@ test "slow: simd kept task transport releases every selected allocation failure"
         const lower = record.index == trace.first_lower.?;
         if (owner.kind == .unrelated and !key and !lower) continue;
         var failing = testing.FailingAllocator.init(backing.allocator(), .{ .fail_index = record.index, .resize_fail_index = 0 });
-        if (Probe.run(failing.allocator(), &semantics, null)) |actual| {
+        if (Probe.run(failing.allocator(), &semantics, null, null)) |actual| {
             try testing.expectEqualDeep(expected, actual);
             recovered += 1;
         } else |err| {
@@ -19818,7 +19836,7 @@ test "slow: simd kept task transport releases every selected allocation failure"
     }
     try testing.expectEqual(selected, attempts);
     var control = testing.FailingAllocator.init(backing.allocator(), .{ .resize_fail_index = 0 });
-    const actual = try Probe.run(control.allocator(), &semantics, null);
+    const actual = try Probe.run(control.allocator(), &semantics, null, null);
     try testing.expectEqualDeep(expected, actual);
     try testing.expect(!control.has_induced_failure);
     try testing.expectEqual(trace.records.items.len, control.alloc_index);
