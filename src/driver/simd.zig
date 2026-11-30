@@ -97,7 +97,10 @@ const Costs = struct {
                 try self.add("div", .float, bits, null, null);
                 try self.canonical(bits);
             },
-            .neg => if (ty.floatBits()) |bits| try self.add("neg", .float, bits, null, null),
+            .neg => if (ty.floatBits()) |bits|
+                try self.add("neg", .float, bits, null, null)
+            else if (ty.integerInfo() != null)
+                try self.add("sub", .integer, 64, null, null),
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                 const operand = f.typeOf(f.binaryOf(id).lhs);
                 if (operand.floatBits()) |bits| {
@@ -187,9 +190,14 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     continue;
                 }
                 const integer = function.typeOf(id).integerInfo().?;
-                if (integer.bits == 64) continue;
-                try body.add(if (integer.signed) "sgt" else "ugt", .integer, 64, null, null);
-                if (integer.signed) try body.add("slt", .integer, 64, null, null);
+                const check = function.checkOf(id);
+                if (integer.bits == 64) {
+                    if (check.kind == .conversion_out_of_range) try body.add("slt", .integer, 64, null, null);
+                    continue;
+                }
+                const signed = integer.signed and function.typeOf(check.value).integerInfo().?.signed;
+                try body.add(if (signed) "sgt" else "ugt", .integer, 64, null, null);
+                if (signed) try body.add("slt", .integer, 64, null, null);
             }
             if (report.functions) |functions| for (functions.recipes) |recipe| {
                 const callee = module.functionOf(recipe.function);

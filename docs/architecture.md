@@ -2578,8 +2578,8 @@ normalized bytes. Packed loads normalize Boolean bytes and widen stored
 integers according to their signedness. Vector emission and numerical cost
 collection share the slice rooted at stores, branch predicates and checks.
 
-For integer addition, subtraction and multiplication, packet arithmetic uses
-widened words for narrower integers and LLVM overflow operations for 64-bit
+For integer addition, subtraction, multiplication and negation, packet
+arithmetic uses widened words for narrower integers and LLVM overflow operations for 64-bit
 integers. A packet with potentially failing operations stages its array
 stores. Later reads of the same cell forward the latest staged value for
 each lane and read memory only for lanes with no staged value. The dependence
@@ -2592,6 +2592,8 @@ stay committed.
 Integer division and remainder substitute a safe divisor in lanes with a
 zero divisor or a signed minimum divided by minus one. The packet records
 failures from active lanes only, and replays before committing any stores.
+Integer conversions test the source's widened word against the target range
+and carry the target's signedness into subsequent lane computations.
 
 Conditional regions propagate active lanes along CFG edges and combine them
 at joins. A block that dominates every backedge executes for every full

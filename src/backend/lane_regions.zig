@@ -137,6 +137,11 @@ const Prepared = struct {
     /// been established for every source iteration, independent of packet width.
     fn safeCheck(self: *Prepared, id: mir.InstId) bool {
         const check = self.f.checkOf(id);
+        if (check.kind == .conversion_out_of_range) {
+            const target = self.f.typeOf(id).integerInfo() orelse return false;
+            const source = self.f.typeOf(check.value).integerInfo() orelse return false;
+            if (target.bits == 64 and (source.signed == target.signed or (target.signed and source.bits < 64))) return true;
+        }
         return switch (check.kind) {
             .overflow, .conversion_out_of_range => self.f.typeOf(id) == .u64 and self.bounded(self.linear(check.value) orelse return false, std.math.maxInt(u64)),
             .index_out_of_bounds => self.f.typeOf(id) == .bool_ and self.truePredicate(check.value),
@@ -216,6 +221,7 @@ fn integerArithmetic(f: *const mir.Mir, id: mir.InstId) bool {
     const ty = f.typeOf(id);
     if (ty.integerInfo() == null) return false;
     switch (f.tagOf(id)) {
+        .neg => return f.typeOf(f.unaryOf(id)) == ty,
         .add, .sub, .mul, .div, .rem => {},
         else => return false,
     }
@@ -229,7 +235,9 @@ fn integerArithmetic(f: *const mir.Mir, id: mir.InstId) bool {
 
 fn packetCheck(f: *const mir.Mir, id: mir.InstId) bool {
     const check = f.checkOf(id);
-    if (f.typeOf(id) != f.typeOf(check.value) or f.typeOf(id).integerInfo() == null) return false;
+    if (f.typeOf(id).integerInfo() == null) return false;
+    if (check.kind == .conversion_out_of_range) return f.typeOf(check.value).integerInfo() != null;
+    if (f.typeOf(id) != f.typeOf(check.value)) return false;
     return switch (check.kind) {
         .division_by_zero => true,
         .overflow => integerArithmetic(f, check.value),
@@ -705,7 +713,8 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     roles[id.index()] = if (lhs == .varying or rhs == .varying) .varying else .uniform;
                 },
                 .neg, .float_extend, .float_truncate, .int_to_float => {
-                    if (!f.typeOf(id).isFloat()) return refused(&report, .unsupported_operation, id);
+                    if (!f.typeOf(id).isFloat() and !(f.tagOf(id) == .neg and integerArithmetic(f, id)))
+                        return refused(&report, .unsupported_operation, id);
                     roles[id.index()] = roles[f.unaryOf(id).index()] orelse return refused(&report, .unsupported_operation, id);
                 },
                 else => return refused(&report, .unsupported_operation, id),

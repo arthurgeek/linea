@@ -5,6 +5,7 @@ const regions = @import("lane_regions.zig");
 const lanes = @import("lane_functions.zig");
 const bulk = @import("bulk.zig");
 const Allocator = std.mem.Allocator;
+const TypeId = @import("../sema/types.zig").TypeId;
 
 /// Call-scoped input: the immutable MIR and region reports outlive emission.
 /// Target planning supplies the shape; this representation chooses no width.
@@ -208,23 +209,21 @@ fn recordFailure(operations: *vector.Operations, failed: *?vector.Value, active:
     try addIncomingMask(operations, failed, failure);
 }
 
-fn rangeFailure(operations: *vector.Operations, raw: vector.Value) vector.ComputationError!vector.Value {
-    const integer = raw.ty.integerInfo().?;
-    std.debug.assert(integer.bits <= 32);
-    const bounds = @import("../sema/types.zig").TypeId.boundsOf(integer.signed, integer.bits);
-    const value = try operations.promote(raw, .varying);
+fn rangeFailure(operations: *vector.Operations, raw: vector.Value, target: TypeId) vector.ComputationError!vector.Value {
+    const integer = target.integerInfo().?;
+    // Full-width arithmetic has separate overflow flags. A remaining
+    // full-width conversion fails when the sign bit changes its meaning.
+    if (integer.bits == 64)
+        return integerCompare(operations, "slt", raw, try integerConstant(operations, raw, 0));
+    const bounds = TypeId.boundsOf(integer.signed, integer.bits);
+    const signed = integer.signed and raw.ty.integerInfo().?.signed;
+    const high = try integerCompare(operations, if (signed) "sgt" else "ugt", raw, try integerConstant(operations, raw, @intCast(bounds.max)));
+    if (!signed) return high;
+    const low = try integerCompare(operations, "slt", raw, try integerConstant(operations, raw, @intCast(bounds.min)));
+    const failure = operations.fresh(.bool_, raw.role);
     var buffer: [40]u8 = undefined;
-    const ty = operations.valueType(&buffer, value);
-    const max = operations.fresh(value.ty, .varying);
-    const high = operations.fresh(.bool_, .varying);
-    try operations.w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ max.text(), bounds.max, ty });
-    try operations.w.print("    {s} = arith.cmpi {s}, {s}, {s} : {s}\n", .{ high.text(), if (integer.signed) "sgt" else "ugt", value.text(), max.text(), ty });
-    if (!integer.signed) return high;
-    const min = operations.fresh(value.ty, .varying);
-    const low = operations.fresh(.bool_, .varying);
-    try operations.w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ min.text(), bounds.min, ty });
-    try operations.w.print("    {s} = arith.cmpi slt, {s}, {s} : {s}\n", .{ low.text(), value.text(), min.text(), ty });
-    return combineMask(operations, "ori", high, low);
+    try operations.w.print("    {s} = arith.ori {s}, {s} : {s}\n", .{ failure.text(), high.text(), low.text(), operations.valueType(&buffer, failure) });
+    return failure;
 }
 
 fn fullWidthFailure(operations: *vector.Operations, tag: mir.Inst.Tag, value: vector.Value, operands: [2]?vector.Value) vector.ComputationError!vector.Value {
@@ -552,8 +551,9 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 .check => {
                     const operand = f.checkOf(id).value;
                     values[id.index()] = values[operand.index()].?;
+                    values[id.index()].?.ty = result.ty;
                     if (next_check < region.checked.len and region.checked[next_check] == id) {
-                        const raw = values[id.index()].?;
+                        const raw = values[operand.index()].?;
                         const bad = if (f.checkOf(id).kind == .division_by_zero) check_zero: {
                             const zero = try integerConstant(&operations, raw, 0);
                             const is_zero = try integerCompare(&operations, "eq", raw, zero);
@@ -562,7 +562,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         } else if (arithmetic_failures.get(operand)) |flag|
                             flag.?
                         else
-                            try rangeFailure(&operations, raw);
+                            try rangeFailure(&operations, raw, result.ty);
                         try recordFailure(&operations, &failed, active, bad);
                         next_check += 1;
                     }
@@ -612,6 +612,14 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             std.debug.assert(region.checked[next_check] == id);
                             try recordFailure(&operations, &failed, active, bad);
                             next_check += 1;
+                        }
+                    } else if (tag == .neg and result.ty.integerInfo() != null) {
+                        const zero = try integerConstant(&operations, result, 0);
+                        if (failure) |flag| {
+                            flag.* = try fullWidthFailure(&operations, .sub, result, .{ zero, operands[0] });
+                        } else {
+                            var buffer: [40]u8 = undefined;
+                            try writer.print("    {s} = arith.subi {s}, {s} : {s}\n", .{ result.text(), zero.text(), operands[0].?.text(), operations.valueType(&buffer, result) });
                         }
                     } else if (failure) |flag| {
                         flag.* = try fullWidthFailure(&operations, tag, result, operands);
