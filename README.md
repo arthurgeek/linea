@@ -14,11 +14,12 @@ with Vulkan compute for GPU execution. Linea is unreleased and changes without n
 ## Showcase: GPU Mandelbrot in an SDL window
 
 The [Mandelbrot example](examples/mandelbrot/) draws a 640 × 512 image in a
-resizable SDL3 window. One ordinary Linea function computes escape counts on a
-single CPU thread, across concurrent CPU workers, across explicit CPU SIMD
-lanes, across workers using SIMD, and in a Vulkan compute shader. SIMD lanes
-and GPU invocations can exit the loop at different iterations. Linea compiles
-the shader and the ordinary functions it calls to SPIR-V.
+resizable SDL3 window using Vulkan or CPU SIMD. The renderer and benchmarks
+share one ordinary escape-count function. Benchmarks exercise single-threaded
+CPU execution, concurrent CPU workers, CPU SIMD, concurrent workers using
+SIMD, and Vulkan. SIMD lanes and GPU invocations can exit the loop at different
+iterations. Linea compiles the shader and the ordinary functions it calls to
+SPIR-V.
 
 ![Mandelbrot rendered by the Linea Vulkan compute shader in an SDL3 window](examples/mandelbrot/mandelbrot.png)
 
@@ -74,9 +75,9 @@ Mandelbrot was measured at `-O3` on an Apple M1 Pro with macOS 27.0
 and Vulkan through MoltenVK on November 30, 2026 (checkout `b254c228`).
 Other local test jobs were stopped before the run. Each sample generates a
 640 × 360 escape-count frame with up to 64 rounds per pixel and includes
-output allocation and release. The GPU cases reuse
-uploaded coordinates and wait for computation to complete. The readback case
-also allocates host output and downloads the result. Coloring and window
+output allocation and release. The GPU cases reuse uploaded coordinates and
+wait for computation to complete. The readback case also allocates host output
+and downloads the result. Coloring and window
 presentation are outside the measurements.
 
 | Execution | Reported (ms) | Min (ms) | P90 (ms) |
