@@ -79,6 +79,15 @@ bench "GPU resident" -> Result[bench.Measurement, BenchmarkError] {
     )
 }
 
+fn has_expected_bits(values: [Float32; 5], expected: [UInt32; 5]) -> Bool {
+    for index in UInt64(0)..5 {
+        if values[index].to_bits() != expected[index] {
+            return false
+        }
+    }
+    true
+}
+
 test "CPU ordinary and SIMD use the same computation" {
     let values: [Float32; 5] = bench.black_box([-2.0, -0.5, 0.0, 0.5, 2.0])
     let requested: @simd [Float32; 5] = copy(values)
@@ -86,10 +95,8 @@ test "CPU ordinary and SIMD use the same computation" {
     let packed = requested.map(compute)
     // Reference words independently rounded after every scalar operation.
     let expected: [UInt32; 5] = [3097652694, 3088853574, 0, 949631515, 1073741824]
-    for index in UInt64(0)..5 {
-        testing.assert_eq(ordinary[index].to_bits(), expected[index], "ordinary result")?
-        testing.assert_eq(packed[index].to_bits(), expected[index], "SIMD result")?
-    }
+    testing.assert(has_expected_bits(ordinary, expected), "ordinary result")?
+    testing.assert(has_expected_bits(packed, expected), "SIMD result")?
 }
 
 test "CPU parallel uses the same computation" {

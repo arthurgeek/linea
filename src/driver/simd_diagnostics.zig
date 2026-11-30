@@ -24,6 +24,10 @@ fn regionExplanation(reason: regions.Reason) Explanation {
         .opaque_call => helperExplanation(.opaque_call),
         .dependency => .{ .label = "cannot prove that these iterations access storage independently", .help = "make each iteration read and write independent elements, or remove `@simd`" },
         .numerical => .{ .label = "cannot lift this numerical helper across SIMD lanes" },
+        .observation_effect => .{
+            .label = "cannot prove this ordered observation helper is free of external effects",
+            .help = "use a predicate helper that only reads input and writes private storage, or remove `@simd` for this scan",
+        },
     };
 }
 
@@ -151,11 +155,16 @@ pub const Reporter = struct {
             explanation = helperExplanation(failure.reason);
             chain = failure.call_chain;
         };
+        if (report.observation_failure) |failure| {
+            const leaf = self.location(.{ .function = failure.function, .instruction = failure.instruction });
+            if (!leaf.isNowhere()) blocking = leaf;
+            chain = failure.call_chain;
+        }
         var labels: std.ArrayList(Diagnostic.Label) = .empty;
         const application = !std.meta.eql(request, at);
-        const primary = if (application) request else blocking;
+        const primary = if (application) request else if (refused.reason == .observation_effect) at else blocking;
         try self.label(&labels, primary, if (application) "SIMD is requested for this call" else explanation.label, .primary);
-        try self.label(&labels, blocking, explanation.label, .secondary);
+        try self.label(&labels, blocking, if (refused.reason == .observation_effect) "the predicate's effect is unproved at this operation" else explanation.label, .secondary);
         try self.label(&labels, at, "the requested region reaches the blocking operation here", .secondary);
         for (chain) |edge| try self.label(&labels, self.location(.{ .function = edge.function, .instruction = edge.instruction }), "the SIMD computation calls this helper", .secondary);
         try self.emit(unsupported, .t_simd_execution, labels, explanation.help);

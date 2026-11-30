@@ -17,9 +17,9 @@ test "array arithmetic leaves its inputs available" {
     let packed_moved = advance(packed, packed_velocity, 2.0)
     testing.assert_eq(position[0], 2.0, "position remains unchanged")?
     testing.assert_eq(moved[0], 4.0, "movement uses the scalar time")?
-    for lane in UInt64(0)..3 {
-        testing.assert_eq(packed_moved[lane].to_bits(), moved[lane].to_bits(), "SIMD movement changed a component")?
-    }
+    let packed_bits = [packed_moved[0].to_bits(), packed_moved[1].to_bits(), packed_moved[2].to_bits()]
+    let ordinary_bits = [moved[0].to_bits(), moved[1].to_bits(), moved[2].to_bits()]
+    testing.assert_eq(packed_bits, ordinary_bits, "SIMD movement changed a component")?
 }
 
 fn main() -> Result[UInt8, io.IoError] {

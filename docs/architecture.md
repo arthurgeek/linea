@@ -2489,6 +2489,14 @@ from entry edges. Lane region analysis establishes the legality of explicit
 SIMD. The target backend legalizes the resulting vector IR and selects
 instructions.
 
+An ordered early exit can keep a scan in scalar MIR when a numerical element
+feeds its predicate and the loop publishes no element results. Scalar
+predicate helpers use the numerical-body proof with uniform parameters.
+Aggregate predicate helpers need an effect proof over every reachable callee.
+The proof admits writes confined to private aggregate storage and preserves
+scalar checks. Unproved effects receive a diagnostic at the predicate call
+with the selected path to the blocking operation.
+
 For builtin numeric array lending walks, lowering indexes each active qualified
 element's exact managed address to its owning loop frame. The shared indirect
 read and write paths mark a request when the qualified place is accessed.

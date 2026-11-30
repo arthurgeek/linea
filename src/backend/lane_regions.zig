@@ -8,7 +8,7 @@ const local_values = @import("../mir/local_values.zig");
 const affine = @import("../support/affine_accesses.zig");
 const induction = @import("lane_induction.zig");
 const Allocator = std.mem.Allocator;
-pub const Reason = enum { unsupported_induction, unsupported_access, unsupported_control, unsupported_operation, opaque_call, dependency, numerical };
+pub const Reason = enum { unsupported_induction, unsupported_access, unsupported_control, unsupported_operation, opaque_call, dependency, numerical, observation_effect };
 pub const Refusal = struct { reason: Reason, instruction: mir.InstId };
 pub const Sequential = union(enum) {
     observation,
@@ -81,6 +81,7 @@ pub const Report = struct {
     function: mir.FunctionId,
     outcome: union(enum) { accepted: Region, sequential: Sequential, refused: Refusal },
     functions: ?lanes.Report = null,
+    observation_failure: ?lanes.ObservationFailure = null,
     induction: ?induction.Report = null,
     arena: std.heap.ArenaAllocator,
     pub fn deinit(self: *Report) void {
@@ -290,21 +291,13 @@ const ObservationDefinitions = struct {
     }
 };
 
-fn callTarget(module: *const mir.Module, owner: mir.FunctionId, id: mir.InstId, known: lanes.KnownCalls) ?mir.FunctionId {
-    const f = module.functionOf(owner);
-    if (f.tagOf(id) == .call) return f.callOf(id).func;
-    const resolve = known.resolve orelse return null;
-    const callee = resolve(known.context, owner, id) orelse return null;
-    if (callee == .none or callee.index() >= module.functions.len) return null;
-    if (f.typeOf(f.indirectCallOf(id).callee) != module.functionOf(callee).signature) return null;
-    return callee;
-}
+const ObservationCalls = struct { scalar: []const mir.InstId, aggregate: []const mir.InstId };
 
 /// An array read feeds the choice of which iteration returns. Keep the
 /// observation in order only when the loop publishes no element results and
 /// its calls serve the exit decisions or certified iterator bookkeeping.
-/// Return the scalar predicate calls whose bodies still need a proof.
-fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.Mir, cfg: *const flow.Facts, header: mir.BlockId, exit: mir.BlockId, inside: []const bool, block_of: []const mir.BlockId, iterator_control: []const mir.InstId) Allocator.Error!?[]const mir.InstId {
+/// Return the predicate calls whose bodies still need a proof.
+fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.Mir, cfg: *const flow.Facts, header: mir.BlockId, exit: mir.BlockId, inside: []const bool, block_of: []const mir.BlockId, iterator_control: []const mir.InstId) Allocator.Error!?ObservationCalls {
     var work: std.ArrayList(mir.InstId) = .empty;
     defer work.deinit(gpa);
     for (cfg.reversePostorder()) |block| {
@@ -377,7 +370,8 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
     }
     if (!element_observed) return null;
 
-    var predicates: std.ArrayList(mir.InstId) = .empty;
+    var scalar: std.ArrayList(mir.InstId) = .empty;
+    var aggregate: std.ArrayList(mir.InstId) = .empty;
     const control = try gpa.alloc(bool, f.insts.len);
     @memset(control, false);
     for (iterator_control) |id| control[id.index()] = true;
@@ -388,17 +382,8 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
             switch (f.tagOf(id)) {
                 .call, .call_indirect => {
                     if (!observed[id.index()]) return null;
-                    if (lanes.scalarValue(f.typeOf(id))) {
-                        try predicates.append(gpa, id);
-                        continue;
-                    }
-                    if (f.tagOf(id) != .call) return null;
-                    const target = f.callOf(id).func;
-                    if (module.isExternal(target)) return null;
-                    const signature = module.types.get(module.functionOf(target).signature).callable;
-                    for (module.types.callableParams(signature)) |parameter| {
-                        if (parameter.convention != .read and parameter.convention != .sink) return null;
-                    }
+                    const calls = if (lanes.scalarValue(f.typeOf(id))) &scalar else &aggregate;
+                    try calls.append(gpa, id);
                 },
                 .store_indirect => {
                     // For example, a string argument constructed for a
@@ -417,7 +402,7 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
             }
         }
     }
-    return try predicates.toOwnedSlice(gpa);
+    return .{ .scalar = try scalar.toOwnedSlice(gpa), .aggregate = try aggregate.toOwnedSlice(gpa) };
 }
 
 const IndexBound = struct { index: mir.InstId, length: mir.InstId };
@@ -610,10 +595,14 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 if (!inside[next.index()] and !(block == header and next == exit)) {
                     const iterator_control = if (report.induction) |proof| proof.outcome.accepted.control else &.{};
                     if (try orderedObservation(temporary, module, f, cfg, header, exit, inside, block_of, iterator_control)) |predicates| {
-                        if (predicates.len != 0) {
-                            const requests = try temporary.alloc(lanes.Request, predicates.len);
-                            for (requests, predicates) |*predicate, id| {
-                                const target = callTarget(module, owner, id, known) orelse return refused(&report, .opaque_call, id);
+                        if (try lanes.proveObservationEffects(retained, temporary, module, owner, predicates.aggregate, known)) |failure| {
+                            report.observation_failure = failure;
+                            return refused(&report, .observation_effect, failure.root);
+                        }
+                        if (predicates.scalar.len != 0) {
+                            const requests = try temporary.alloc(lanes.Request, predicates.scalar.len);
+                            for (requests, predicates.scalar) |*predicate, id| {
+                                const target = lanes.knownTarget(module, owner, id, known) orelse return refused(&report, .opaque_call, id);
                                 // This observation executes in scalar order. Prove its helpers
                                 // have supported bodies without requiring cross-lane control.
                                 const parameters = try temporary.alloc(lanes.Role, module.functionOf(target).param_count);
@@ -622,7 +611,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                             }
                             report.functions = try lanes.analyzeMany(gpa, module, requests, known);
                             if (report.functions.?.outcome == .refused)
-                                return refused(&report, .numerical, predicates[report.functions.?.failed_request.?.index()]);
+                                return refused(&report, .numerical, predicates.scalar[report.functions.?.failed_request.?.index()]);
                             report.functions.?.deinit();
                             report.functions = null;
                         }
@@ -862,7 +851,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     if (!writes) roles[id.index()] = .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
                 },
                 .call, .call_indirect => {
-                    const target = callTarget(module, owner, id, known) orelse return refused(&report, .opaque_call, id);
+                    const target = lanes.knownTarget(module, owner, id, known) orelse return refused(&report, .opaque_call, id);
                     const arguments = if (f.tagOf(id) == .call) f.callOf(id).args else f.indirectCallOf(id).args;
                     const parameters = try temporary.alloc(lanes.Role, arguments.len);
                     for (arguments, parameters) |argument, *role| role.* = roles[argument.index()] orelse return refused(&report, .unsupported_operation, argument);

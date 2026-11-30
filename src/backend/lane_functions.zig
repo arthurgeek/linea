@@ -223,6 +223,17 @@ pub const KnownCalls = struct {
     resolve: ?*const fn (?*const anyopaque, mir.FunctionId, mir.InstId) ?mir.FunctionId = null,
 };
 
+pub fn knownTarget(module: *const mir.Module, owner: mir.FunctionId, id: mir.InstId, known: KnownCalls) ?mir.FunctionId {
+    const f = module.functionOf(owner);
+    if (f.tagOf(id) == .call) return f.callOf(id).func;
+    std.debug.assert(f.tagOf(id) == .call_indirect);
+    const resolve = known.resolve orelse return null;
+    const callee = resolve(known.context, owner, id) orelse return null;
+    if (callee == .none or callee.index() >= module.functions.len) return null;
+    if (f.typeOf(f.indirectCallOf(id).callee) != module.functionOf(callee).signature) return null;
+    return callee;
+}
+
 pub fn scalarValue(ty: TypeId) bool {
     return ty.isFloat() or ty.integerInfo() != null or ty == .bool_;
 }
@@ -318,6 +329,87 @@ fn privateAddress(module: *const mir.Module, f: *const mir.Mir, start: mir.InstI
     if (f.tagOf(id) != .addr_of) return false;
     const slot = f.localOf(id);
     return slot.index() >= f.param_count and f.slotRoleOf(slot) == .value and module.layoutOf(f.locals[slot.index()]).isAggregate();
+}
+
+pub const ObservationFailure = struct {
+    root: mir.InstId,
+    function: mir.FunctionId,
+    instruction: mir.InstId,
+    call_chain: []const CallSite = &.{},
+};
+
+const ObservationCall = struct {
+    incoming: CallSite,
+    parent: ?usize = null,
+
+    fn fail(gpa: Allocator, calls: []const ObservationCall, current: usize, instruction: mir.InstId) !ObservationFailure {
+        var edges: std.ArrayList(CallSite) = .empty;
+        const function = calls[current].incoming.target;
+        var index = current;
+        while (calls[index].parent) |parent| : (index = parent)
+            try edges.append(gpa, calls[index].incoming);
+        std.mem.reverse(CallSite, edges.items);
+        return .{
+            .root = calls[index].incoming.instruction,
+            .function = function,
+            .instruction = instruction,
+            .call_chain = try edges.toOwnedSlice(gpa),
+        };
+    }
+};
+
+fn confinedObservationInstruction(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId) bool {
+    return switch (f.tagOf(id)) {
+        // Named stores modify a frame slot. A write through an address
+        // instead needs to prove the origin of the destination storage.
+        .store_indirect, .copy_value, .move_value => privateAddress(module, f, f.binaryOf(id).lhs),
+        .store_raw, .benchmark_barrier, .trap, .call_noreturn, .call_indirect_noreturn => false,
+        .call, .call_indirect => unreachable,
+        .constant, .bytes_addr, .source_site, .static_addr, .address_bits, .load, .store, .addr_of, .borrow, .observe, .load_indirect, .load_raw, .storage_addr, .field_addr, .add, .sub, .mul, .div, .rem, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast, .float_math, .check, .function_addr, .foreign_function_addr, .ret, .jump, .branch => true,
+    };
+}
+
+/// Ordered scans retain the original scalar calls and checks. Prove that
+/// every reachable helper confines its writes to private storage and calls
+/// only bodies whose effects this same walk accounts for. Visit each callee
+/// once, including mutually recursive bodies.
+pub fn proveObservationEffects(gpa: Allocator, scratch: Allocator, module: *const mir.Module, owner: mir.FunctionId, aggregate_calls: []const mir.InstId, known: KnownCalls) Allocator.Error!?ObservationFailure {
+    var visited: std.AutoHashMapUnmanaged(mir.FunctionId, void) = .empty;
+    defer visited.deinit(scratch);
+    var pending: std.ArrayList(ObservationCall) = .empty;
+    defer pending.deinit(scratch);
+    for (aggregate_calls) |id| {
+        const target = knownTarget(module, owner, id, known) orelse return .{ .root = id, .function = owner, .instruction = id };
+        if (module.isExternal(target)) return .{ .root = id, .function = owner, .instruction = id };
+        if (!(try visited.getOrPut(scratch, target)).found_existing)
+            try pending.append(scratch, .{ .incoming = .{ .function = owner, .instruction = id, .target = target } });
+    }
+
+    var cursor: usize = 0;
+    while (cursor < pending.items.len) : (cursor += 1) {
+        const function = pending.items[cursor].incoming.target;
+        const f = module.functionOf(function);
+        var cfg = try control_flow.analyze(scratch, f);
+        defer cfg.deinit(scratch);
+        for (cfg.reversePostorder()) |block| {
+            for (f.instsOf(block)) |id| {
+                switch (f.tagOf(id)) {
+                    .call, .call_indirect => {
+                        const target = knownTarget(module, function, id, known) orelse return try ObservationCall.fail(gpa, pending.items, cursor, id);
+                        if (module.isExternal(target)) return try ObservationCall.fail(gpa, pending.items, cursor, id);
+                        if (!(try visited.getOrPut(scratch, target)).found_existing)
+                            try pending.append(scratch, .{ .incoming = .{ .function = function, .instruction = id, .target = target }, .parent = cursor });
+                    },
+                    else => if (!confinedObservationInstruction(module, f, id))
+                        return try ObservationCall.fail(gpa, pending.items, cursor, id),
+                }
+            }
+            const terminal = f.terminatorOf(block);
+            if (!confinedObservationInstruction(module, f, terminal))
+                return try ObservationCall.fail(gpa, pending.items, cursor, terminal);
+        }
+    }
+    return null;
 }
 
 /// Removing the iterator initialization requires more than a recurrence
