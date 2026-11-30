@@ -171,6 +171,48 @@ fn refused(report: *Report, reason: Reason, instruction: mir.InstId) Report {
     return report.*;
 }
 
+const ObservationSlot = struct { block: mir.BlockId, local: mir.LocalId };
+
+/// Trace the named stores that can reach an entry within this iteration.
+/// A header entry belongs to the previous iteration, so it ends this proof.
+/// Memoization covers the actual (block, slot) queries across all predicates.
+const ObservationDefinitions = struct {
+    stores: std.AutoHashMapUnmanaged(ObservationSlot, mir.InstId) = .empty,
+    seen: std.AutoHashMapUnmanaged(ObservationSlot, void) = .empty,
+    pending: std.ArrayList(ObservationSlot) = .empty,
+
+    fn reaching(self: *ObservationDefinitions, gpa: Allocator, f: *const mir.Mir, cfg: *const flow.Facts, header: mir.BlockId, inside: []const bool, point: ObservationSlot, work: *std.ArrayList(mir.InstId)) Allocator.Error!void {
+        try self.pending.append(gpa, point);
+        while (self.pending.pop()) |entry| {
+            if (entry.block == header or (try self.seen.getOrPut(gpa, entry)).found_existing) continue;
+            const dominator = cfg.immediateDominator(entry.block).?;
+            const term = f.terminatorOf(dominator);
+            const selects = if (inside[dominator.index()] and dominator != header and f.tagOf(term) == .branch) f.branchOf(term) else null;
+            var arms: [2]?mir.InstId = .{ null, null };
+            var predecessors = cfg.predecessors(entry.block);
+            while (predecessors.next()) |predecessor| {
+                if (!inside[predecessor.index()]) continue;
+                const source: ObservationSlot = .{ .block = predecessor, .local = entry.local };
+                if (self.stores.get(source)) |value| {
+                    try work.append(gpa, value);
+                    if (selects) |branch| {
+                        if (cfg.dominates(branch.then_block, predecessor)) arms[0] = value;
+                        if (cfg.dominates(branch.else_block, predecessor)) arms[1] = value;
+                    }
+                } else {
+                    try self.pending.append(gpa, source);
+                }
+            }
+            // A dominating fork can select distinct reaching stores even
+            // if one arm supplies only a constant, as in short-circuit OR.
+            if (arms[0]) |left| if (arms[1]) |right| {
+                const equal_constants = f.tagOf(left) == .constant and f.tagOf(right) == .constant and f.constantOf(left) == f.constantOf(right);
+                if (left != right and !equal_constants) try work.append(gpa, selects.?.cond);
+            };
+        }
+    }
+};
+
 /// An array read feeds the choice of which iteration returns. Keep the
 /// observation in order only when the loop publishes no element results and
 /// its calls serve the exit decisions or certified iterator bookkeeping.
@@ -190,15 +232,23 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
 
     const snapshots = try gpa.alloc(?mir.InstId, f.insts.len);
     @memset(snapshots, null);
+    const exposed = try gpa.alloc(bool, f.locals.len);
+    @memset(exposed, false);
+    for (cfg.reversePostorder()) |block| for (f.instsOf(block)) |id| {
+        if (f.tagOf(id) == .addr_of) exposed[f.localOf(id).index()] = true;
+    };
     var definitions = try local_values.BlockDefinitions.init(gpa, f.locals.len);
     defer definitions.deinit(gpa);
+    var entries: ObservationDefinitions = .{};
     for (cfg.reversePostorder()) |block| {
         if (!inside[block.index()]) continue;
         for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
             .load => snapshots[id.index()] = definitions.get(block, f.localOf(id)),
             .store => {
                 const store = f.storeOf(id);
+                if (exposed[store.local.index()]) continue;
                 definitions.put(block, store.local, store.value);
+                try entries.stores.put(gpa, .{ .block = block, .local = store.local }, store.value);
             },
             else => {},
         };
@@ -224,7 +274,12 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
             .field => try work.append(gpa, f.fieldAddrOf(id).base),
             .call => try work.appendSlice(gpa, f.callOf(id).args),
             .check => try work.append(gpa, f.checkOf(id).value),
-            .local => if (snapshots[id.index()]) |value| try work.append(gpa, value),
+            .local => if (tag == .load and !exposed[f.localOf(id).index()]) {
+                if (snapshots[id.index()]) |value|
+                    try work.append(gpa, value)
+                else
+                    try entries.reaching(gpa, f, cfg, header, inside, .{ .block = block_of[id.index()], .local = f.localOf(id) }, &work);
+            },
             else => {},
         }
     }
