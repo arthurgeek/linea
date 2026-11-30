@@ -2556,9 +2556,9 @@ Lane region analysis can retain a diagnostic-free scalar observation when an
 array element feeds a branch that returns early. It traces the return
 predicates through MIR values and local snapshots, accounts for calls and
 predicate argument storage, and rules out array writes. Scalar predicate calls
-must also pass the transitive numerical body proof. The decision preserves
-the first observable return. It stays separate from refusal to lower a
-data-parallel computation.
+must have a known target and pass the transitive numerical body proof. The
+decision preserves the first observable return. It stays separate from refusal
+to lower a data-parallel computation.
 
 A loop can also retain scalar order when its only store supplies the next
 iteration's read and the read feeds the store's value. The proof checks

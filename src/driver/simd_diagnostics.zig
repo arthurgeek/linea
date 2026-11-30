@@ -21,6 +21,7 @@ fn regionExplanation(reason: regions.Reason) Explanation {
         .unsupported_access => .{ .label = "cannot prove this memory access stays within independent array elements", .help = "index the array with the loop counter, or remove `@simd` for this computation" },
         .unsupported_control => .{ .label = "cannot preserve this control flow across SIMD lanes" },
         .unsupported_operation => .{ .label = "this operation has no supported lowering across SIMD lanes" },
+        .opaque_call => helperExplanation(.opaque_call),
         .dependency => .{ .label = "cannot prove that these iterations access storage independently", .help = "make each iteration read and write independent elements, or remove `@simd`" },
         .numerical => .{ .label = "cannot lift this numerical helper across SIMD lanes" },
     };
