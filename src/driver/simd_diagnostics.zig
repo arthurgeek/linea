@@ -17,7 +17,7 @@ const Explanation = struct { label: []const u8, help: []const u8 = standard_opt_
 
 fn regionExplanation(reason: regions.Reason) Explanation {
     return switch (reason) {
-        .unsupported_induction => .{ .label = "cannot prove the loop's iteration range and step", .help = "use a counted range with a fixed array extent and a step of one, or remove `@simd`" },
+        .unsupported_induction => .{ .label = "cannot prove the loop's iteration range and step", .help = "use a counted range with a step of one and a fixed bound, or bind the incoming count to the array extent with `where requires(count <= N)`" },
         .unsupported_access => .{ .label = "cannot prove this memory access stays within independent array elements", .help = "index the array with the loop counter, or remove `@simd` for this computation" },
         .unsupported_control => .{ .label = "cannot preserve this control flow across SIMD lanes" },
         .unsupported_operation => .{ .label = "this operation has no supported lowering across SIMD lanes" },

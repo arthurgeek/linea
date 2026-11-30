@@ -35,7 +35,9 @@ pub const Access = struct {
 pub const Region = struct {
     entry: ?mir.BlockId = null,
     first: u64,
+    /// Exact count for a fixed loop, upper bound for a runtime loop.
     count: u64,
+    runtime_bound: ?mir.LocalId = null,
     header: mir.BlockId,
     exit: mir.BlockId,
     counter: ?mir.LocalId,
@@ -390,6 +392,33 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
     return true;
 }
 
+/// A dominating scalar precondition bounds the exact input captured by the
+/// iterator. A mutable or exposed parameter slot cannot witness that bound.
+fn checkedRuntimeLimit(f: *const mir.Mir, cfg: *const flow.Facts, preheader: mir.BlockId, parameter: mir.LocalId) ?u64 {
+    if (parameter.index() >= f.param_count or f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value) return null;
+    for (f.insts.items(.tag), 0..) |tag, ordinal| {
+        const id: mir.InstId = .at(@intCast(ordinal));
+        if ((tag == .store and f.storeOf(id).local == parameter) or
+            (tag == .addr_of and f.localOf(id) == parameter)) return null;
+    }
+    var bound: ?u64 = null;
+    var current = preheader;
+    while (true) : (current = cfg.immediateDominator(current).?) {
+        for (f.instsOf(current)) |id| {
+            if (f.tagOf(id) != .check) continue;
+            const check = f.checkOf(id);
+            if (check.kind != .precondition_failed or f.tagOf(check.value) != .cmp_le) continue;
+            const predicate = f.binaryOf(check.value);
+            if (f.tagOf(predicate.lhs) != .load or f.localOf(predicate.lhs) != parameter or
+                f.tagOf(predicate.rhs) != .constant or f.typeOf(predicate.rhs) != .u64) continue;
+            const maximum = std.math.cast(u64, f.constantOf(predicate.rhs)) orelse continue;
+            bound = @min(bound orelse maximum, maximum);
+        }
+        if (current == f.entry) break;
+    }
+    return bound;
+}
+
 /// One query owns function-sized temporary indexes and region-sized retained
 /// output. Natural-loop predecessor closure is O(blocks+edges); instruction
 /// indexing/validation is O(instructions). Dependence checks are O(accesses²),
@@ -411,6 +440,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     if (f.tagOf(branch_id) != .branch) return refused(&report, .unsupported_induction, branch_id);
     const branch = f.branchOf(branch_id);
     var limit: u64 = undefined;
+    var runtime_bound: ?mir.LocalId = null;
     var counter: ?mir.LocalId = null;
     var position: mir.InstId = .none;
     var exit = branch.else_block;
@@ -427,7 +457,13 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         const proof = report.induction.?.outcome.accepted;
         limit = switch (proof.limit) {
             .known => |known_limit| known_limit,
-            .parameter => return refused(&report, .unsupported_induction, branch.cond),
+            .parameter => |parameter| bounded: {
+                const upper = checkedRuntimeLimit(f, cfg, proof.preheader, parameter) orelse
+                    return refused(&report, .unsupported_induction, branch.cond);
+                if (upper > std.math.maxInt(i32)) return refused(&report, .unsupported_induction, branch.cond);
+                runtime_bound = parameter;
+                break :bounded upper;
+            },
         };
         position = proof.payload;
         exit = proof.exit;
@@ -755,6 +791,6 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     for (roles, live.?) |*role, needed| {
         if (!needed) role.* = null;
     }
-    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .header = header, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .checked = try checked.toOwnedSlice(retained), .checked_calls = checked_calls.items.len != 0, .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
+    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .runtime_bound = runtime_bound, .header = header, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .checked = try checked.toOwnedSlice(retained), .checked_calls = checked_calls.items.len != 0, .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
     return report;
 }

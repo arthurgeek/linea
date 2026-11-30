@@ -25,13 +25,14 @@ pub const Stages = struct {
     /// by this composition. An independent source and destination would
     /// need a different first pass.
     pub fn plan(module: *const mir.Module, selection: Selection, chains: []const ?bulk.Chain) ?Stages {
-        if (selection.report.outcome.accepted.conditional or selection.report.outcome.accepted.requiresReplay()) return null;
+        const region = selection.report.outcome.accepted;
+        if (region.runtime_bound != null or region.conditional or region.requiresReplay()) return null;
         const root = recurrenceRoot(module, selection) orelse return null;
         const functions = &selection.report.functions.?;
         const chain = chains[functions.recipes[root.index()].function.index()] orelse return null;
         // Repeated sweeps add memory traffic. Restrict the initial policy to
         // deep compositions with enough packets to hide the leaf's latency.
-        const packets = selection.report.outcome.accepted.count / selection.width;
+        const packets = region.count / selection.width;
         if (chain.repetitions < 32 or packets < chain.repetitions) return null;
         var leaf = root;
         while (functions.recipes[leaf.index()].function != chain.leaf) {
@@ -151,6 +152,13 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
         if (region.state_counter) |state| {
             if (state.local.index() >= f.locals.len or f.locals[state.local.index()] != state.root_type or state.ty != .u64 or f.slotRoleOf(state.local) != .value or @as(u64, state.offset) + 8 > module.layoutOf(state.root_type).size) return .{ .row = row, .reason = .entry };
         } else if (region.counter == null) return .{ .row = row, .reason = .entry };
+        if (region.runtime_bound) |parameter| {
+            const proof = selection.report.induction orelse return .{ .row = row, .reason = .entry };
+            if (proof.outcome != .accepted or proof.outcome.accepted.limit != .parameter or
+                proof.outcome.accepted.limit.parameter != parameter or parameter.index() >= f.param_count or
+                f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value or region.first != 0 or
+                region.count > std.math.maxInt(i32) or selection.stages != null) return .{ .row = row, .reason = .shape };
+        }
         // A target plan cannot replace nontrivial explicit SIMD with an
         // all-scalar cleanup merely because it chose an over-wide shape.
         if (region.count >= 2 and selection.width > region.count) return .{ .row = row, .reason = .shape };
@@ -246,7 +254,8 @@ fn stageStore(gpa: Allocator, operations: *vector.Operations, cells: *std.AutoHa
 /// on every completing path. The MIR store continues to mark the new lifetime.
 pub fn overwrittenEntryStore(f: *const mir.Mir, selection: *const Selection, block: mir.BlockId) ?mir.InstId {
     const region = selection.report.outcome.accepted;
-    if (region.entry != block or region.first != 0 or region.count < selection.width or selection.stages != null) return null;
+    if (region.entry != block or region.first != 0 or region.runtime_bound != null or
+        region.count < selection.width or selection.stages != null) return null;
     const counter = region.counter orelse return null;
     const instructions = f.instsOf(block);
     if (instructions.len < 3) return null;
@@ -267,6 +276,22 @@ pub fn overwrittenEntryStore(f: *const mir.Mir, selection: *const Selection, blo
         if (!access.guarded and access.offset == 0 and f.typeOf(access.instruction) == f.typeOf(store)) overwritten = true;
     }
     return if (overwritten) store else null;
+}
+
+fn bindUniforms(context: anytype, region: regions.Region, values: []?vector.Value, loaded_slots: []bool) std.Io.Writer.Error!void {
+    const f = context.mir;
+    const n = region.header.index();
+    for (region.blocks) |body| for (f.instsOf(body)) |id| {
+        if (f.tagOf(id) != .load or region.roles[id.index()] != .uniform or
+            region.loads[id.index()] != null or !lanes.scalarValue(f.typeOf(id))) continue;
+        const local = f.localOf(id);
+        const uniform = vector.Value.named("%l{d}_uniform{d}", .{ n, local.index() }, f.typeOf(id), .uniform);
+        if (!loaded_slots[local.index()]) {
+            try context.loadLoopUniform(id, local, uniform.text());
+            loaded_slots[local.index()] = true;
+        }
+        values[id.index()] = uniform;
+    };
 }
 
 pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, block: mir.BlockId) (Allocator.Error || std.Io.Writer.Error)!void {
@@ -306,19 +331,15 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         loaded_slots[access.storage.index()] = true;
         try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
     };
-    for (region.blocks) |body| for (f.instsOf(body)) |id| {
-        if (f.tagOf(id) != .load or region.roles[id.index()] != .uniform or
-            region.loads[id.index()] != null or !lanes.scalarValue(f.typeOf(id))) continue;
-        const local = f.localOf(id);
-        const uniform = Value.named("%l{d}_uniform{d}", .{ n, local.index() }, f.typeOf(id), .uniform);
-        if (!loaded_slots[local.index()]) {
-            try context.loadLoopUniform(id, local, uniform.text());
-            loaded_slots[local.index()] = true;
-        }
-        values[id.index()] = uniform;
-    };
-    try writer.print("    %l{d}_zero = arith.constant 0 : index\n    %l{d}_packets = arith.constant {d} : index\n    %l{d}_one = arith.constant 1 : index\n", .{ n, n, packets, n });
+    if (region.runtime_bound == null) try bindUniforms(context, region, values, loaded_slots);
+    try writer.print("    %l{d}_zero = arith.constant 0 : index\n    %l{d}_one = arith.constant 1 : index\n", .{ n, n });
     try writer.print("    %l{d}_width = arith.constant {d} : i64\n    %l{d}_first = arith.constant {d} : i64\n", .{ n, width, n, @as(i64, @bitCast(region.first)) });
+    if (region.runtime_bound) |parameter| {
+        try writer.print("    %l{d}_packet_count = arith.divui %a{d}, %l{d}_width : i64\n", .{ n, parameter.index(), n });
+        try writer.print("    %l{0d}_packets = arith.index_cast %l{0d}_packet_count : i64 to index\n", .{n});
+    } else {
+        try writer.print("    %l{d}_packets = arith.constant {d} : index\n", .{ n, packets });
+    }
     if (selection.stages) |stages| {
         try writer.print("    %l{d}_stages = arith.constant {d} : index\n", .{ n, stages.count });
         try writer.print("    scf.for %l{d}_stage = %l{d}_zero to %l{d}_stages step %l{d}_one {{\n", .{ n, n, n, n });
@@ -332,6 +353,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("      scf.condition(%l{0d}_keep_going) %l{0d}_cursor, %l{0d}_ready : index, i1\n    }} do {{\n", .{n});
         try writer.print("    ^bb0(%l{0d}_packet: index, %l{0d}_prior: i1):\n", .{n});
     } else try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one {{\n", .{ n, n, n, n });
+    if (region.runtime_bound != null) try bindUniforms(context, region, values, loaded_slots);
     try writer.print("    %l{d}_packet_word = arith.index_cast %l{d}_packet : index to i64\n    %l{d}_relative = arith.muli %l{d}_packet_word, %l{d}_width : i64\n    %l{d}_index = arith.addi %l{d}_relative, %l{d}_first : i64\n", .{ n, n, n, n, n, n, n, n });
     const internal = try gpa.alloc(bool, f.insts.len);
     defer gpa.free(internal);
@@ -549,8 +571,12 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     } else {
         try writer.writeAll("      scf.yield\n    }\n");
         if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
-        const cleanup = region.first + packets * width;
-        try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });
+        if (region.runtime_bound != null) {
+            try writer.print("    %l{0d}_cleanup = arith.muli %l{0d}_packet_count, %l{0d}_width : i64\n", .{n});
+        } else {
+            const cleanup = region.first + packets * width;
+            try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });
+        }
     }
     const value = Value.named("%l{d}_cleanup", .{n}, .u64, .uniform);
     if (region.state_counter) |state| {

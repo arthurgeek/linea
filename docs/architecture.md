@@ -2562,7 +2562,11 @@ that accounts for them.
 The iterator proof can retain a stable incoming UInt64 parameter as an
 exclusive upper bound. It proves the active and terminal transitions using
 the cursor's relation to that bound and checks the operations reached in
-both states. The runtime count alone supplies no array bounds proof.
+both states. A dominating checked precondition can bound the runtime count
+when it refers to the same immutable incoming parameter. Region analysis
+uses that upper bound for array extent and dependence proofs. Emission uses
+the actual runtime count to execute full packets and resumes the verified
+scalar iterator at the first remaining element.
 
 A lifted numerical helper can use that certificate for a counted loop with a
 single body block and a lane-uniform bound. Local snapshots cut the certified
