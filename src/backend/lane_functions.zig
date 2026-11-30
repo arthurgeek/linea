@@ -579,6 +579,43 @@ const Graph = struct {
         answer.call_chain = try chain.toOwnedSlice(self.gpa);
         return answer;
     }
+    /// Schedule from the ready frontier of the DAG. Non-iterating blocks
+    /// can accumulate failures before independent iterative branches run.
+    fn scheduleCheckedBranches(self: *Graph, plan: *FunctionPlan) !void {
+        if (plan.counted != null or plan.blocks.len < 3 or !plan.may_fail or !plan.may_iterate) return;
+        const f = self.module.functionOf(plan.function);
+        const iterative = try self.scratch.alloc(bool, f.blockCount());
+        defer self.scratch.free(iterative);
+        @memset(iterative, false);
+        for (plan.blocks) |block| for (f.instsOf(block)) |id| {
+            const callee = plan.targets[id.index()];
+            if (callee != .none and self.plans.items[self.index.get(callee).?.index()].may_iterate) {
+                iterative[block.index()] = true;
+                break;
+            }
+        };
+        const pending = try self.scratch.alloc(usize, f.blockCount());
+        defer self.scratch.free(pending);
+        @memset(pending, 0);
+        for (plan.blocks) |block| for (f.successorsOf(f.terminatorOf(block))) |edge| {
+            if (edge) |to| pending[to.index()] += 1;
+        };
+        var ready: [2]std.ArrayList(mir.BlockId) = .{ .empty, .empty };
+        defer for (&ready) |*queue| queue.deinit(self.scratch);
+        try ready[@intFromBool(iterative[f.entry.index()])].append(self.scratch, f.entry);
+        const order = try self.gpa.alloc(mir.BlockId, plan.blocks.len);
+        for (order) |*row| {
+            const block = ready[0].pop() orelse ready[1].pop().?;
+            row.* = block;
+            for (f.successorsOf(f.terminatorOf(block))) |edge| if (edge) |to| {
+                pending[to.index()] -= 1;
+                if (pending[to.index()] == 0)
+                    try ready[@intFromBool(iterative[to.index()])].append(self.scratch, to);
+            };
+        }
+        plan.blocks = order;
+    }
+
     fn prove(self: *Graph, root: mir.FunctionId) !?Refusal {
         if (self.index.get(root)) |id| {
             // Requests are processed serially; a previous successful root
@@ -603,6 +640,7 @@ const Graph = struct {
                     plan.may_fail = plan.may_fail or callee.may_fail;
                     plan.may_iterate = plan.may_iterate or callee.may_iterate;
                 }
+                try self.scheduleCheckedBranches(plan);
                 self.states.items[id.index()] = .done;
                 _ = stack.pop();
                 continue;

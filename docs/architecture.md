@@ -251,6 +251,9 @@ that can fail takes an active-lane mask and returns a failure mask with its
 result. Callers carry failures through the call graph to packet replay.
 Checked counted helpers stop as soon as an active lane fails, and a packet
 awaiting replay skips later calls that could start another counted loop.
+In an acyclic helper, ready blocks without counted calls run before other
+ready blocks. This lets independent checks trigger replay before a long
+counted branch while preserving dependencies between blocks.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns
