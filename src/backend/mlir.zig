@@ -1710,9 +1710,7 @@ fn emitFunctionBody(
     // owns, handed in as a leading pointer. Asked of the module because the
     // call sites ask the same routine, so the two sides cannot disagree.
     const indirect = module.returnsIndirectly(id);
-    var recipe = try @import("simd.zig").Recipe.of(gpa, module, mir);
-    defer if (recipe) |*plan| plan.deinit(gpa);
-    var structured = if (recipe == null) try @import("structured.zig").Plan.of(gpa, mir) else null;
+    var structured = try @import("structured.zig").Plan.of(gpa, mir);
     defer if (structured) |*plan| plan.deinit(gpa);
     const runtime_callbacks = try runtimeCallbacks(gpa, module, mir);
     defer gpa.free(runtime_callbacks);
@@ -1767,7 +1765,6 @@ fn emitFunctionBody(
     // earning nothing.
     for (0..mir.locals.len) |i| {
         const local = mir_mod.LocalId.at(@intCast(i));
-        if (recipe) |plan| if (plan.elides(local)) continue;
         const representation = module.slotRepresentationOf(mir, local);
         const extent = module.slotExtentOf(mir, local);
         const alignment = module.slotAlignmentOf(mir, local);
@@ -1881,15 +1878,6 @@ fn emitFunctionBody(
         const tail = e.tailReturn(b);
         e.return_call = if (tail) |returned| returned.call else .none;
         try w.print("  ^b{d}:\n", .{i});
-        if (recipe) |*plan| {
-            // The proof excludes all observable memory effects and escapes.
-            // Hoist only incoming storage loads and floating constants; local
-            // addresses have no emitted value and intermediate slots vanished.
-            for (mir.instsOf(b)) |inst_id| if (mir.tagOf(inst_id) != .simd_arithmetic) try e.inst(inst_id);
-            try @import("simd.zig").emitRecipe(&e, plan);
-            try e.inst(mir.terminatorOf(b));
-            continue;
-        }
         if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.normal_exit) try e.dynamicStages(plan);
         const lanes_at_entry = if (options.region_index) |index| index.at(id, b) else null;
         const overwritten = if (lanes_at_entry) |selection| @import("lane_region_vector.zig").overwrittenEntryStore(mir, selection, b) else null;
@@ -2504,7 +2492,6 @@ const FunctionEmitter = struct {
                 }
             },
 
-            .simd_arithmetic => try @import("simd.zig").emit(self, id),
             .add => try self.binaryArith(id, "addi", "addf"),
             .sub => try self.binaryArith(id, "subi", "subf"),
             .mul => try self.multiply(id),
@@ -5063,118 +5050,6 @@ test "CPU-only compiler gates only certified device acquisition" {
     }
 }
 
-test "simd floating standalone loops retain semantic counts and bounded text" {
-    for ([_]TypeId{ .f32, .f64 }) |element| {
-        const chunk: u32 = 128 / @as(u32, element.floatBits().?);
-        for ([_]u32{ chunk * 8 + 1, chunk * 9 + 1, chunk * 10 + 1, chunk * 11 + 1, 4097 }) |lanes| {
-            var arena = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena.deinit();
-            const gpa = arena.allocator();
-            const fixture = try @import("../mir/simd_test.zig").make(gpa, .mul, element, lanes);
-            const f = &fixture.module.functions[0];
-            var sink = Sink.init(gpa);
-            try testing.expect(try verify(gpa, &fixture.module, &sink));
-            const source: source_mod.Source = .{ .path = "interleave.lin", .text = "multiply" };
-            var map = try SourceMap.init(gpa, &source);
-            defer map.deinit();
-            var out: std.Io.Writer.Allocating = .init(gpa);
-            var emitter: FunctionEmitter = .{ .link_symbols = &.{"multiply"}, .w = &out.writer, .mir = f, .module = &fixture.module, .map = &map, .path = source.path, .indirect = true };
-            try emitter.inst(fixture.operation);
-            const text = out.written();
-            // Semantic lane count is retained; target vectorization chooses
-            // physical packets after this width-unspecified loop is emitted.
-            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "arith.mulf"));
-            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "arith.cmpf uno"));
-            try testing.expect(std.mem.indexOf(u8, text, "scf.for") != null);
-            try testing.expect(std.mem.indexOf(u8, text, "vector<") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "fastmath") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "alignment = 16") == null);
-            var count_buffer: [64]u8 = undefined;
-            const count = try std.fmt.bufPrint(&count_buffer, "arith.constant {d} : index", .{lanes});
-            try testing.expect(std.mem.indexOf(u8, text, count) != null);
-            try testing.expect(text.len < 14000);
-        }
-    }
-}
-
-const RecipeCase = enum { connected, observed, overwritten };
-
-fn recipeFixture(gpa: std.mem.Allocator, element: TypeId, lanes: u32, scenario: RecipeCase) !Module {
-    var pool = try types_mod.Typing.Builder.init(gpa);
-    defer pool.deinit();
-    const array = try pool.arrayOfLength(element, try pool.lengthOf(lanes));
-    const signature = try pool.internCallable(&.{
-        .{ .spelling = "left", .ty = array, .convention = .read, .default = .absent },
-        .{ .spelling = "right", .ty = array, .convention = .read, .default = .absent },
-    }, array, &.{}, .read);
-    try pool.setExprCount(0);
-    const types = try pool.finish(.empty);
-    const layouts = try gpa.alloc(types_mod.Layout, types.pool.len);
-    for (layouts, 0..) |*layout, i| layout.* = types.layoutOf(TypeId.at(@intCast(i)));
-    var builder = Mir.Builder.init(gpa);
-    defer builder.deinit();
-    builder.signature = signature;
-    builder.return_type = array;
-    builder.param_count = 2;
-    const block = try builder.addBlock();
-    const left = try builder.addLocal(array, .managed_address);
-    const right = try builder.addLocal(array, .managed_address);
-    const temporary = try builder.addLocal(array, .value);
-    const result = if (scenario == .overwritten) temporary else try builder.addLocal(array, .value);
-    const a = try builder.addInst(block, .{ .tag = .load, .result_role = .managed_address, .ty = array, .span = Span.empty, .data = .{ .local = left } });
-    const b = try builder.addInst(block, .{ .tag = .load, .result_role = .managed_address, .ty = array, .span = Span.empty, .data = .{ .local = right } });
-    const mid = try builder.addInst(block, .{ .tag = .addr_of, .result_role = .managed_address, .ty = array, .span = Span.empty, .data = .{ .local = temporary } });
-    const out = try builder.addInst(block, .{ .tag = .addr_of, .result_role = .managed_address, .ty = array, .span = Span.empty, .data = .{ .local = result } });
-    _ = try builder.addSimd(block, array, Span.empty, .{ .operation = .mul, .destination = mid, .lhs = a, .rhs = b, .element = element, .lanes = lanes });
-    if (scenario == .observed) _ = try builder.addInst(block, .{ .tag = .benchmark_barrier, .ty = .unit, .span = Span.empty, .data = .{ .unary = mid } });
-    _ = try builder.addSimd(block, array, Span.empty, .{ .operation = .add, .destination = out, .lhs = if (scenario == .overwritten) a else mid, .rhs = if (scenario == .overwritten) b else a, .element = element, .lanes = lanes });
-    _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = out } });
-    return .{
-        .functions = try gpa.dupe(Mir, &.{try builder.finish(block, .from(0))}),
-        .external = &.{false},
-        .bytes = &.{},
-        .names = try gpa.dupe([]const u8, &.{"recipe"}),
-        .origins = &.{},
-        .types = types,
-        .layouts = layouts,
-        .representations = try mir_mod.deriveRepresentations(gpa, &types, layouts),
-        .entry = .none,
-    };
-}
-
-test "simd float recipes share lane SSA only for unobserved single-write chains" {
-    for ([_]TypeId{ .f32, .f64 }) |element| {
-        for (std.enums.values(RecipeCase)) |scenario| {
-            var arena = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena.deinit();
-            const gpa = arena.allocator();
-            const module = try recipeFixture(gpa, element, if (element == .f32) 17 else 9, scenario);
-            var table: FileTable = .{};
-            _ = try table.add(gpa, .{ .path = "recipe.lin", .text = "unobserved connected float operations" });
-            var sink = Sink.init(gpa);
-            var output: std.Io.Writer.Allocating = .init(gpa);
-            const accepted = try emit(gpa, &output.writer, &module, &table, &sink, .{ .locations = false });
-            if (!accepted) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
-            try testing.expect(accepted);
-            const text = output.written();
-            try testing.expectEqual(@as(usize, if (scenario == .connected) 1 else 2), std.mem.count(u8, text, "scf.for"));
-            if (scenario != .connected) {
-                try testing.expect(std.mem.indexOf(u8, text, "%s2 = llvm.alloca") != null);
-                continue;
-            }
-            // The intermediate has no identity-observing use and is carried
-            // solely as shared lane SSA. The final private array and return copy
-            // remain, including when the external result overlaps an input.
-            try testing.expect(std.mem.indexOf(u8, text, "%s2 = llvm.alloca") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "llvm.getelementptr %s2[") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "%s3 = llvm.alloca") != null);
-            try testing.expect(std.mem.indexOf(u8, text, "\"llvm.intr.memcpy\"(%sret, %s3,") != null);
-            try testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "arith.cmpf uno"));
-            try testing.expect(std.mem.indexOf(u8, text, "fastmath") == null);
-        }
-    }
-}
-
 test "native symbol bindings reuse canonical C aliases for extern declarations" {
     const gpa = testing.allocator;
     // This view consumes identity tables only; no external MIR body is read.
@@ -5247,57 +5122,6 @@ test "checked storage pointers retain byte offsets and canonical operand aliases
         try testing.expect(std.mem.indexOf(u8, out.written(), raw_name) != null);
         try testing.expect(std.mem.indexOf(u8, out.written(), "getelementptr inbounds") == null);
     }
-}
-
-test "simd width-free float recipes retain explicit vectorization intent" {
-    for ([_]TypeId{ .f32, .f64 }) |element| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const gpa = arena.allocator();
-        const module = try recipeFixture(gpa, element, 33, .connected);
-        var table: FileTable = .{};
-        _ = try table.add(gpa, .{ .path = "requested.lin", .text = "unchanged ordinary array arithmetic" });
-        var sink = Sink.init(gpa);
-        var output: std.Io.Writer.Allocating = .init(gpa);
-        try testing.expect(try emit(gpa, &output.writer, &module, &table, &sink, .{ .locations = false }));
-        const text = output.written();
-        try testing.expect(std.mem.indexOf(u8, text, "#llvm.loop_annotation<vectorize = <disable = false>>") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "vector<") == null);
-        try testing.expect(std.mem.indexOf(u8, text, "fastmath") == null);
-        try testing.expect(std.mem.indexOf(u8, text, "llvm.alloca") != null);
-        try testing.expect(std.mem.indexOf(u8, text, "llvm.intr.memcpy") != null);
-    }
-}
-
-test "simd standalone arithmetic uses width-free semantic loops" {
-    const elements = [_]TypeId{ .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .f32, .f64 };
-    for (elements) |element| for ([_]mir_mod.Inst.Simd.Operation{ .add, .sub, .mul, .div, .rem, .neg }) |operation| {
-        if (element.isFloat() and operation == .rem) continue;
-        for ([_]u32{ 1, 129 }) |lanes| {
-            var arena = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena.deinit();
-            const gpa = arena.allocator();
-            const fixture = try @import("../mir/simd_test.zig").make(gpa, operation, element, lanes);
-            var sink = Sink.init(gpa);
-            try testing.expect(try verify(gpa, &fixture.module, &sink));
-            const source: source_mod.Source = .{ .path = "standalone.lin", .text = "standalone numeric operation" };
-            var table: FileTable = .{};
-            _ = try table.add(gpa, source);
-            var output: std.Io.Writer.Allocating = .init(gpa);
-            try testing.expect(try emit(gpa, &output.writer, &fixture.module, &table, &sink, .{ .locations = false }));
-            const text = output.written();
-            try testing.expect(std.mem.indexOf(u8, text, "vector<") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "_flag = llvm.alloca") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "_zero_index = llvm.alloca") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "_overflow_index = llvm.alloca") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "scf.for") != null);
-            try testing.expect(std.mem.indexOf(u8, text, "vectorize = <disable = false>") != null);
-            try testing.expect(std.mem.indexOf(u8, text, "vectorize_width") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "fastmath") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "noalias") == null);
-            try testing.expect(std.mem.indexOf(u8, text, "inbounds") == null);
-        }
-    };
 }
 
 /// Test-only ABI bridges call the exact generated and original bodies. Their

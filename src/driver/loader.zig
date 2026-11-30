@@ -8744,57 +8744,6 @@ test "a nested library module's public traits are passed on by the module enclos
     }
 }
 
-test "simd MIR verifier independently refuses corrupted lane facts and destination roles" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const gpa = arena.allocator();
-    var sink: Sink = .init(gpa);
-    var module = (try @import("../mir/simd_test.zig").make(gpa, .add, .f32, 3)).module;
-    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
-    var found = false;
-    for (module.functions) |*function| {
-        for (function.insts.items(.tag), 0..) |tag, i| {
-            if (tag != .simd_arithmetic) continue;
-            const id: @import("../mir/mir.zig").InstId = @enumFromInt(@as(u32, @intCast(i)));
-            const at = function.insts.items(.data)[i].simd.index();
-            const saved = function.simdOf(id);
-            const extra = @constCast(function.extra);
-            for (0..6) |mutation| {
-                var corrupted = saved;
-                switch (mutation) {
-                    0 => corrupted.element = .bool_,
-                    1 => corrupted.lanes += 1,
-                    2 => corrupted.destination = saved.lhs,
-                    3 => corrupted.lhs_scalar = true,
-                    4 => corrupted.rhs = .none,
-                    5 => corrupted.operation = .rem,
-                    else => unreachable,
-                }
-                @memcpy(extra[at..][0..@TypeOf(saved).extra_len], &corrupted.encode());
-                var refused: Sink = .init(gpa);
-                try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &module, &refused));
-                try testing.expect(refused.hasErrors());
-                @memcpy(extra[at..][0..@TypeOf(saved).extra_len], &saved.encode());
-            }
-            for ([_]usize{ 5, 6 }) |field| {
-                extra[at + field] = @enumFromInt(99);
-                var refused: Sink = .init(gpa);
-                try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &module, &refused));
-                try testing.expect(refused.hasErrors());
-                @memcpy(extra[at..][0..@TypeOf(saved).extra_len], &saved.encode());
-            }
-            const saved_index = function.insts.items(.data)[i].simd;
-            function.insts.items(.data)[i].simd = @enumFromInt(@as(u32, @intCast(function.extra.len)));
-            var refused: Sink = .init(gpa);
-            try testing.expect(!try @import("../mir/verify.zig").verify(gpa, &module, &refused));
-            try testing.expect(refused.hasErrors());
-            function.insts.items(.data)[i].simd = saved_index;
-            found = true;
-        }
-    }
-    try testing.expect(found);
-}
-
 fn requestedArrayLoopCount(function: anytype) usize {
     var count: usize = 0;
     for (function.loop_requests) |request| {

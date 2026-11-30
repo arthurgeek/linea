@@ -204,9 +204,6 @@ pub const Inst = struct {
 
         // Arithmetic.
 
-        /// Checked lane arithmetic reads typed operands and initializes an
-        /// independent inline SIMD destination. It produces no scalar value.
-        simd_arithmetic,
         add,
         sub,
         mul,
@@ -303,7 +300,6 @@ pub const Inst = struct {
                 .load_raw, .store_raw, .storage_addr => .raw_access,
                 .store_indirect, .copy_value, .move_value => .binary,
                 .field_addr => .field,
-                .simd_arithmetic => .simd,
                 .store => .store,
                 .add, .sub, .mul, .div, .rem => .binary,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => .binary,
@@ -322,7 +318,7 @@ pub const Inst = struct {
         }
     };
 
-    pub const Payload = enum { simd, constant, bytes, site, static, local, store, unary, binary, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
+    pub const Payload = enum { constant, bytes, site, static, local, store, unary, binary, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
 
     /// Which member of a value's type a `field_addr` selects: a field's or a
     /// tuple component's index, a variant payload's position, or the index of
@@ -403,30 +399,6 @@ pub const Inst = struct {
     pub const Call = struct { func: FunctionId, args: ExtraIndex };
     pub const IndirectCall = struct { callee: InstId, args: ExtraIndex };
 
-    /// A checked operation over one certified lane shape and independent storage.
-    /// Stored out of line to preserve the ordinary instruction payload size.
-    pub const Simd = struct {
-        pub const Operation = enum(u32) { add, sub, mul, div, rem, neg };
-        pub const extra_len = 7;
-        operation: Operation,
-        destination: InstId,
-        lhs: InstId,
-        rhs: InstId = .none,
-        element: TypeId,
-        lanes: u32,
-        lhs_scalar: bool = false,
-        rhs_scalar: bool = false,
-
-        pub fn encode(self: Simd) [extra_len]InstId {
-            return .{ self.destination, self.lhs, self.rhs, @enumFromInt(@intFromEnum(self.element)), @enumFromInt(self.lanes), @enumFromInt(@intFromEnum(self.operation)), @enumFromInt(@as(u32, @intFromBool(self.lhs_scalar)) | (@as(u32, @intFromBool(self.rhs_scalar)) << 1)) };
-        }
-
-        fn decode(fields: *const [extra_len]InstId) Simd {
-            const flags = @intFromEnum(fields[6]);
-            return .{ .destination = fields[0], .lhs = fields[1], .rhs = fields[2], .element = @enumFromInt(@intFromEnum(fields[3])), .lanes = @intFromEnum(fields[4]), .operation = @enumFromInt(@intFromEnum(fields[5])), .lhs_scalar = flags & 1 != 0, .rhs_scalar = flags & 2 != 0 };
-        }
-    };
-
     /// Discriminated by `tag`, and read only through `Mir`'s accessors.
     pub const Data = union {
         /// Wide enough for `UInt64`'s maximum as well as `Int64`'s minimum, matching
@@ -436,7 +408,6 @@ pub const Inst = struct {
         store: struct { local: LocalId, value: InstId },
         unary: InstId,
         binary: struct { lhs: InstId, rhs: InstId },
-        simd: ExtraIndex,
         field: FieldAddr,
         float_math: FloatMath,
         raw_access: ExtraIndex,
@@ -1460,20 +1431,6 @@ pub const Mir = struct {
         return self.insts.items(.data)[i.index()].check;
     }
 
-    pub fn simdOf(self: *const Mir, i: InstId) Inst.Simd {
-        self.expectPayload(i, .simd);
-        const at = self.insts.items(.data)[i.index()].simd.index();
-        return Inst.Simd.decode(self.extra[at..][0..Inst.Simd.extra_len]);
-    }
-
-    pub fn simdDataInRange(self: *const Mir, i: InstId) bool {
-        self.expectPayload(i, .simd);
-        const at = self.insts.items(.data)[i.index()].simd.index();
-        if (at > self.extra.len or self.extra.len - at < Inst.Simd.extra_len) return false;
-        const fields = self.extra[at..][0..Inst.Simd.extra_len];
-        return @intFromEnum(fields[5]) <= @intFromEnum(Inst.Simd.Operation.neg) and @intFromEnum(fields[6]) < 4;
-    }
-
     pub fn targetOf(self: *const Mir, i: InstId) BlockId {
         self.expectPayload(i, .target);
         return self.insts.items(.data)[i.index()].target;
@@ -1525,7 +1482,6 @@ pub const Mir = struct {
             .field_addr,
             .copy_value,
             .move_value,
-            .simd_arithmetic,
             .add,
             .sub,
             .mul,
@@ -1661,7 +1617,7 @@ pub const Mir = struct {
             std.debug.assert(!inst.tag.isTerminator());
             var recorded = inst;
             recorded.result_role = switch (inst.tag) {
-                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .simd_arithmetic => .none,
+                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier => .none,
                 else => inst.result_role,
             };
             return self.push(recorded, b.index());
@@ -1790,12 +1746,6 @@ pub const Mir = struct {
                 .span = span,
                 .data = .{ .indirect_call = .{ .callee = callee, .args = ExtraIndex.at(start) } },
             });
-        }
-
-        pub fn addSimd(self: *Builder, b: BlockId, ty: TypeId, span: Span, operation: Inst.Simd) !InstId {
-            const start: u32 = @intCast(self.extra.items.len);
-            try self.extra.appendSlice(self.gpa, &operation.encode());
-            return self.addInst(b, .{ .tag = .simd_arithmetic, .ty = ty, .span = span, .data = .{ .simd = ExtraIndex.at(start) } });
         }
 
         pub fn addRawAccess(

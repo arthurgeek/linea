@@ -29,14 +29,14 @@ static Word numeric(double value) {
     return (Word)value;
 #endif
 }
-extern void test_add(void *, const void *, const void *, const void *);
-extern void test_sub(void *, const void *, const void *, const void *);
-extern void test_mul(void *, const void *, const void *, const void *);
-extern void test_div(void *, const void *, const void *, const void *);
+extern void test_add(void *, const void *, const void *);
+extern void test_sub(void *, const void *, const void *);
+extern void test_mul(void *, const void *, const void *);
+extern void test_div(void *, const void *, const void *);
 #if !FLOAT_WORD
-extern void test_rem(void *, const void *, const void *, const void *);
+extern void test_rem(void *, const void *, const void *);
 #endif
-typedef void (*Kernel)(void *, const void *, const void *, const void *);
+typedef void (*Kernel)(void *, const void *, const void *);
 typedef struct { unsigned char *map, *data; size_t page; } Region;
 static Region guarded(size_t bytes) {
     long page = sysconf(_SC_PAGESIZE);
@@ -67,7 +67,7 @@ static Word floating_reference(Word left, Word right, size_t op) {
 static int failure_kind(Kernel kernel, unsigned char *destination, const unsigned char *a, const unsigned char *b, const char *expected) {
     int channel[2]; if (pipe(channel)) return 20;
     pid_t child = fork(); if (child < 0) { close(channel[0]); close(channel[1]); return 21; }
-    if (child == 0) { if (dup2(channel[1],2) < 0) _Exit(94); close(channel[0]); close(channel[1]); kernel(destination,a,b,NULL); _Exit(95); }
+    if (child == 0) { if (dup2(channel[1],2) < 0) _Exit(94); close(channel[0]); close(channel[1]); kernel(destination,a,b); _Exit(95); }
     close(channel[1]); char text[1024]; size_t used=0; int failure=0;
     for (;;) { ssize_t got=read(channel[0],text+used,sizeof(text)-used-1); if (got < 0) { if (errno==EINTR) continue; failure=22; break; } if (!got) break; used+=(size_t)got; if (used==sizeof(text)-1) { failure=23; break; } }
     close(channel[0]); text[used]=0;
@@ -87,7 +87,7 @@ int main(void) {
     for (size_t op = 0; op < sizeof(kernels)/sizeof(kernels[0]); ++op) {
         for (size_t i = 0; i < LANES; ++i) { put(a.data,i,numeric(3)); put(b.data,i,numeric(2)); }
         memset(out.data, 0x55, LANES * sizeof(Word));
-        kernels[op](out.data,a.data,b.data,NULL);
+        kernels[op](out.data,a.data,b.data);
         for (size_t i = 0; i < LANES; ++i) if (get(out.data,i) != expected[op] || get(a.data,i) != numeric(3) || get(b.data,i) != numeric(2)) return 1;
         /* Exact and shifted outward ABI aliasing must retain input snapshots. */
         for (int shift = -1; shift <= 1; ++shift) {
@@ -95,7 +95,7 @@ int main(void) {
             if (!shared) return 2;
             for (size_t i = 0; i < LANES + 2; ++i) shared[i] = numeric(3);
             Word *input = shared + 1, *destination = input + shift;
-            kernels[op](destination,input,b.data,NULL);
+            kernels[op](destination,input,b.data);
             for (size_t i = 0; i < LANES; ++i) if (destination[i] != expected[op]) return 3;
             free(shared);
         }
@@ -108,7 +108,7 @@ int main(void) {
 #endif
     for (size_t i=0;i<LANES;++i) { put(a.data,i,special[i%7]);put(b.data,i,special[(i+2)%7]); }
     for (size_t op=0;op<4;++op) {
-        kernels[op](out.data,a.data,b.data,NULL);
+        kernels[op](out.data,a.data,b.data);
         for (size_t i=0;i<LANES;++i) {
             Word left=special[i%7],right=special[(i+2)%7];
             if (get(out.data,i)!=floating_reference(left,right,op) || get(a.data,i)!=left || get(b.data,i)!=right) return 10;
@@ -127,7 +127,7 @@ int main(void) {
 #endif
     put(a.data,LANES-1,maximum);
     pid_t child = fork(); if (child < 0) return 5;
-    if (child == 0) { int null = open("/dev/null",O_WRONLY); if (null < 0 || dup2(null,2) < 0) _Exit(92); close(null); test_add(published,a.data,b.data,NULL); _Exit(93); }
+    if (child == 0) { int null = open("/dev/null",O_WRONLY); if (null < 0 || dup2(null,2) < 0) _Exit(92); close(null); test_add(published,a.data,b.data); _Exit(93); }
     int status; if (waitpid(child,&status,0) != child || !WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) return 6;
     for (size_t i = 0; i < LANES * sizeof(Word); ++i) if (published[i] != 0x55) return 7;
 #if SIGNED_WORD

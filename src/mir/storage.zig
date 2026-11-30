@@ -1882,14 +1882,6 @@ pub const Phase = struct {
                 const stored = try self.storedAt(p.rhs, self.accessOf(dst, mir.typeOf(id)));
                 try self.writeFrom(id, p.lhs, dst, mir.typeOf(id), stored.deps, stored.marks);
             },
-            .simd_arithmetic => {
-                const operation = mir.simdOf(id);
-                if (operation.lhs_scalar) try self.useValue(id, operation.lhs) else try self.use(id, operation.lhs, self.base[operation.lhs.index()], mir.typeOf(id), false);
-                if (operation.rhs != .none) {
-                    if (operation.rhs_scalar) try self.useValue(id, operation.rhs) else try self.use(id, operation.rhs, self.base[operation.rhs.index()], mir.typeOf(id), false);
-                }
-                try self.writeFrom(id, operation.destination, self.base[operation.destination.index()], mir.typeOf(id), empty_set, empty_set);
-            },
             .copy_value, .move_value => {
                 const p = mir.binaryOf(id);
                 const ty = mir.typeOf(id);

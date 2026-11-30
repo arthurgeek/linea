@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const runtime_symbols = @import("../support/runtime_symbols.zig");
-const slow_tests = @import("../support/slow_tests.zig");
 
 /// The programs a build runs, in the order it runs them.
 ///
@@ -1462,72 +1461,6 @@ test "ordinary call policy preserves relative PATH tool identity" {
     try testing.expectEqualStrings("expected-parent-tool", failure.output);
 }
 
-test "slow: simd standalone arithmetic preserves guard tails snapshots and publication" {
-    try slow_tests.skipUnlessRun();
-    const io = testing.io;
-    for ([_]@import("../sema/types.zig").TypeId{ .i8, .u8, .i16, .u16, .i32, .u32, .i64, .u64, .f32, .f64 }) |element| {
-        for ([_]u32{ 1, 129 }) |lanes| {
-            var arena = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const mir = @import("../mir/mir.zig");
-            const operations: []const mir.Inst.Simd.Operation = if (element.isFloat()) &.{ .add, .sub, .mul, .div } else &.{ .add, .sub, .mul, .div, .rem };
-            var module: mir.Module = undefined;
-            const functions = try a.alloc(mir.Mir, operations.len);
-            const names = try a.alloc([]const u8, operations.len);
-            for (operations, 0..) |op, index| {
-                const fixture = try @import("../mir/simd_test.zig").make(a, op, element, lanes);
-                if (index == 0) module = fixture.module;
-                const f = &fixture.module.functions[0];
-                functions[index] = f.*;
-                names[index] = try std.fmt.allocPrint(a, "guard_{s}", .{@tagName(op)});
-            }
-            module.functions = functions;
-            module.names = names;
-            const external = try a.alloc(bool, operations.len);
-            @memset(external, false);
-            module.external = external;
-            var table: @import("../support/source.zig").FileTable = .{};
-            _ = try table.add(a, .{ .path = "integer-guard.lin", .text = "integer guard proof" });
-            var sink = @import("../diagnostics/sink.zig").Sink.init(a);
-            var emitted: std.Io.Writer.Allocating = .init(a);
-            try testing.expect(try @import("../backend/mlir.zig").emit(a, &emitted.writer, &module, &table, &sink, .{ .locations = false }));
-            try testing.expect(std.mem.endsWith(u8, emitted.written(), "}\n"));
-            emitted.writer.end -= 2;
-            for (operations) |op| {
-                try emitted.writer.print("  func.func @test_{0s}(%dst: !llvm.ptr, %a: !llvm.ptr, %b: !llvm.ptr, %unused: !llvm.ptr) {{\n    func.call @\"lin.guard_{0s}\"(%dst, %a, %b) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }}\n", .{@tagName(op)});
-            }
-            try emitted.writer.writeAll("}\n");
-            var tmp = testing.tmpDir(.{});
-            defer tmp.cleanup();
-            const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
-            const output = try std.fs.path.join(a, &.{ directory, "integer-guard" });
-            const native = try std.fs.path.join(a, &.{ directory, "guard.c" });
-            const mid = try Intermediates.of(a, output);
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = emitted.written() });
-            const bits = element.floatBits() orelse element.integerInfo().?.bits;
-            const signed = if (element.integerInfo()) |info| info.signed else false;
-            const c = try std.fmt.allocPrint(a, "#define LANES {d}\n#define WORD_BITS {d}\n#define SIGNED_WORD {d}\n#define FLOAT_WORD {d}\n{s}", .{ lanes, bits, @intFromBool(signed), @intFromBool(element.isFloat()), @embedFile("testdata/simd_arithmetic_guard.c") });
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = native, .data = c });
-            for ([_][]const u8{ "0", "3" }) |opt| {
-                if (try build(a, io, .{ .mid = mid, .out_path = output, .runtime_path = @import("runtime_test_options").checked_runtime, .opt = opt, .native = &.{native} })) |failure| {
-                    std.debug.print("integer guard {s}x{d} O{s}: {s}: {s}\n", .{ @tagName(element), lanes, opt, failure.tool.command(), failure.output });
-                    return error.IntegerGuardBuildFailed;
-                }
-                const result = try std.process.run(a, io, .{ .argv = &.{output} });
-                switch (result.term) {
-                    .exited => |code| {
-                        if (code != 0) std.debug.print("integer guard {s}x{d} O{s}: status{d}: {s}\n", .{ @tagName(element), lanes, opt, code, result.stderr });
-                        try testing.expectEqual(@as(u8, 0), code);
-                    },
-                    else => return error.IntegerGuardExecutionFailed,
-                }
-                try testing.expectEqual(@as(usize, 0), result.stdout.len);
-                try testing.expectEqual(@as(usize, 0), result.stderr.len);
-            }
-        }
-    }
-}
 test "explicit vector qualification excludes both automatic vectorizers" {
     if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return error.UnsupportedNativeQualificationTarget;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

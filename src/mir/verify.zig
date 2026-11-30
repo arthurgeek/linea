@@ -1135,7 +1135,6 @@ const Function = struct {
         const mir = self.mir;
 
         switch (mir.tagOf(id).payload()) {
-            .simd => if (!try self.simdArithmetic(id)) return false,
             .constant => {},
             .trap => {
                 const trap = mir.trapOf(id);
@@ -1504,7 +1503,6 @@ const Function = struct {
 
             // These either transport values, produce managed addresses or no
             // value, or enforce their own non-pointer computation class above.
-            .simd_arithmetic,
             .load,
             .store,
             .load_raw,
@@ -1532,57 +1530,6 @@ const Function = struct {
             .branch,
             .trap,
             => {},
-        }
-        return true;
-    }
-
-    fn simdArithmetic(self: *Function, id: InstId) std.mem.Allocator.Error!bool {
-        const mir = self.mir;
-        if (!mir.simdDataInRange(id)) {
-            try self.reportInstruction(id, "%{d} SIMD arithmetic metadata is out of range", .{id.index()});
-            return false;
-        }
-        const shape = self.module.types.numericArrayInfo(mir.typeOf(id)) orelse {
-            try self.reportInstruction(id, "%{d} SIMD arithmetic requires a concrete builtin numeric array", .{id.index()});
-            return false;
-        };
-        const operation = mir.simdOf(id);
-        if (operation.element != shape.element or operation.lanes != shape.lanes or
-            (operation.operation == .rem and shape.element.isFloat()) or
-            (operation.operation == .neg and (operation.lhs_scalar or operation.rhs_scalar)) or
-            (operation.lhs_scalar and operation.rhs_scalar) or
-            (operation.operation == .neg and operation.rhs != .none) or
-            (operation.operation != .neg and operation.rhs == .none))
-        {
-            try self.reportInstruction(id, "%{d} SIMD arithmetic has inconsistent operation metadata", .{id.index()});
-            return false;
-        }
-        if (!try self.simdDestination(id, operation.destination) or !try self.operandInRange(id, operation.lhs)) return false;
-        const inputs = [_]InstId{ operation.lhs, operation.rhs };
-        const scalars = [_]bool{ operation.lhs_scalar, operation.rhs_scalar };
-        for (inputs, scalars) |operand, scalar| {
-            if (operand == .none) continue;
-            if (!try self.operandInRange(id, operand)) return false;
-            const expected_type = if (scalar) shape.element else mir.typeOf(id);
-            const expected_role: mir_mod.ResultRole = if (scalar) .value else .managed_address;
-            if (mir.typeOf(operand) != expected_type or mir.resultRoleOf(operand) != expected_role) {
-                try self.reportInstruction(id, "%{d} SIMD arithmetic operand has incompatible lane storage", .{id.index()});
-                return false;
-            }
-        }
-        return true;
-    }
-
-    fn simdDestination(self: *Function, id: InstId, destination: InstId) !bool {
-        const mir = self.mir;
-        if (!try self.operandInRange(id, destination)) return false;
-        if (mir.tagOf(destination) == .addr_of and !try self.localInRange(id, mir.localOf(destination))) return false;
-        if (mir.typeOf(destination) != mir.typeOf(id) or mir.resultRoleOf(destination) != .managed_address or
-            mir.tagOf(destination) != .addr_of or mir.localOf(destination).index() < mir.param_count or
-            mir.slotRoleOf(mir.localOf(destination)) != .value or mir.locals[mir.localOf(destination).index()] != mir.typeOf(id))
-        {
-            try self.reportInstruction(id, "%{d} SIMD destination is not its complete independent storage", .{id.index()});
-            return false;
         }
         return true;
     }
@@ -1622,13 +1569,6 @@ const Function = struct {
                 .store => blk: {
                     single[0] = mir.storeOf(user).value;
                     break :blk single[0..1];
-                },
-                .simd => blk: {
-                    const operation = mir.simdOf(user);
-                    single[0] = operation.destination;
-                    single[1] = operation.lhs;
-                    single[2] = operation.rhs;
-                    break :blk single[0..if (operation.rhs == .none) @as(usize, 2) else 3];
                 },
                 .float_math => blk: {
                     const math = mir.floatMathOf(user);
@@ -2157,7 +2097,6 @@ const Function = struct {
                 .store_raw,
                 .copy_value,
                 .move_value,
-                .simd_arithmetic,
                 .benchmark_barrier,
                 .call_noreturn,
                 .call_indirect_noreturn,
@@ -2365,22 +2304,6 @@ const Function = struct {
                 },
                 .load_raw => try self.moves(id, mir.typeOf(id), "reads"),
                 .store_raw => try self.moves(id, mir.typeOf(id), "writes"),
-                .simd_arithmetic => {
-                    const operation = mir.simdOf(id);
-                    const destination = places[operation.destination.index()];
-                    for ([_]InstId{ operation.lhs, operation.rhs }) |operand| {
-                        if (operand == .none) continue;
-                        const source = places[operand.index()];
-                        if (destination == .slot and source == .slot and destination.slot.local == source.slot.local) {
-                            try self.reportInstruction(id, "%{d} SIMD arithmetic overwrites an input instead of independent storage", .{id.index()});
-                            continue;
-                        }
-                    }
-                    try self.writable(id, destination, "initializes SIMD storage");
-                    try self.through(id, places[operation.destination.index()], mir.typeOf(id), "initializes SIMD storage");
-                    if (!operation.lhs_scalar) try self.through(id, places[operation.lhs.index()], mir.typeOf(id), "reads SIMD storage");
-                    if (operation.rhs != .none and !operation.rhs_scalar) try self.through(id, places[operation.rhs.index()], mir.typeOf(id), "reads SIMD storage");
-                },
                 .copy_value, .move_value => {
                     const p = mir.binaryOf(id);
                     try self.writable(id, places[p.lhs.index()], "copies into");

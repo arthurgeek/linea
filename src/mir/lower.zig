@@ -1572,7 +1572,6 @@ const Lowerer = struct {
             .store_raw,
             .copy_value,
             .move_value,
-            .simd_arithmetic,
             .benchmark_barrier,
             .call_noreturn,
             .call_indirect_noreturn,
