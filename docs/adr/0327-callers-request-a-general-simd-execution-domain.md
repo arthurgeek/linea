@@ -32,6 +32,13 @@ vector execution inside an unavailable body. An opaque or effectful callback
 inside requested numerical work must have a proved vector-compatible
 implementation or be diagnosed.
 
+A proved vector implementation may guard runtime memory conditions such as
+borrowed extents and overlap. A guard must establish the bounds and
+independence needed by that vector implementation. If it fails, the original
+scalar traversal preserves access and failure order. When the guard passes,
+complete packets execute explicitly and the remainder follows scalar semantics.
+A failed compile-time admission still requires a diagnostic.
+
 Admission follows resolved semantics, retained execution requests, dataflow,
 memory provenance and dependencies, control flow, and available function bodies.
 No library name, declaration identity, signature, fixed local/block count or

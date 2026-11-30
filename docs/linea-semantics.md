@@ -2765,6 +2765,12 @@ For example, a read-only scan that uses each observation to decide whether
 to return can preserve the first matching index or first reported failure
 through scalar execution.
 
+After the compiler has constructed an explicit vector implementation, it may
+check borrowed memory extents and overlap at runtime. If those checks establish
+bounds and independence, complete packets execute as vectors. Otherwise the
+original scalar traversal preserves its access and failure order. A compiler
+that cannot construct the vector implementation must still diagnose the request.
+
 The qualifier does not change typing, inference, constant folding, indexing,
 swizzles, ownership, trait selection or settlement. The existing array rules
 above determine which operations are valid, including empty arrays, nonnumeric

@@ -6345,8 +6345,11 @@ const RequestBody = struct {
                 try self.join(existing, result);
             }
         }
-        if (normal.target == .array_view) {
-            // The checked conversion retains the same array storage in its result.
+        if (normal.target == .array_view or
+            (normal.target == .declared and normal.target.declared == flow.typing.raw_accesses.subspan))
+        {
+            // A checked view retains the source storage. Offsets and lengths do
+            // not carry element execution intent into the resulting descriptor.
             try flow.graph().connect(arguments.items[0], result);
             return;
         }

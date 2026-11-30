@@ -169,10 +169,11 @@ equations; constructor fields use their checked ordinals. A borrowed value keeps
 its checked target and its own request seeds separately, so copying a requested
 view does not promote the owner's storage. These equations do not reuse the
 older component graph's ancestor backreferences as value identities.
-The checked array-to-slice conversion preserves runtime element execution
-intent in the descriptor's value facts. Ordinary calls carry those facts
-through slice parameters. Only an actual checked scalar element access
-requests a loop, and backend admission still proves memory and control.
+The checked array-to-slice conversion and subspan primitive preserve runtime
+element execution intent in the descriptor's value facts. Ordinary calls carry
+those facts through slice parameters and returned payloads. An actual checked
+scalar element access can request a loop, and backend admission still proves
+memory and control.
 
 Complete source-view queries read the current instance's input signature and
 the canonical written type-use schema. Taking a function address supplies type
