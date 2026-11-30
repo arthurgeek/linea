@@ -5414,7 +5414,16 @@ const Lowerer = struct {
         // implementation's path. Operand divergence is handled first because
         // no implementation lookup or path runs after control stops.
         if (self.calls.projectionOf(self.typing, id)) |found| {
-            return self.projectedAddress(id, found, span);
+            const address = try self.projectedAddress(id, found, span);
+            if (self.loops.items.len != 0 and address != .none and
+                self.b.insts.items(.tag)[address.index()] == .storage_addr and
+                self.representationMode(self.ast.withoutGroups(b.lhs)))
+            {
+                const element = self.b.insts.items(.ty)[address.index()];
+                if (element == .bool_ or element.isFloat() or element.integerInfo() != null)
+                    self.loops.items[self.loops.items.len - 1].requested = true;
+            }
+            return address;
         }
 
         const result_ty = try self.typeAt(id);

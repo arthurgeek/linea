@@ -3854,6 +3854,15 @@ fn carriesArray(typing: anytype, ty: TypeId) bool {
     };
 }
 
+/// Runtime value intent can also travel with a checked element descriptor.
+/// Written representation requests still apply only to array type uses.
+fn carriesLaneStorage(flow: *RequestFlow, ty: TypeId) bool {
+    const view = flow.out.pool.view();
+    if (carriesArray(&view, ty)) return true;
+    const element = RequestValues.checkedViewElement(flow, RequestValues.ordinaryType(flow, ty)) orelse return false;
+    return laneScalar(element);
+}
+
 fn laneScalar(ty: TypeId) bool {
     return ty == .bool_ or ty.isFloat() or ty.integerInfo() != null;
 }
@@ -3985,15 +3994,17 @@ const RequestSummaries = struct {
         const values = &self.flow.values;
         const view = self.flow.out.pool.view();
         const ty = values.typeOf(root);
-        // Scalar ports summarize operand dependence through ordinary calls. Only
-        // array modes enter the source representation specialization key.
-        if (carriesArray(&view, ty) or (input == .value and laneScalar(ty)))
+        // Scalar ports summarize operand dependence through ordinary calls.
+        // Array and checked-view modes can specialize runtime storage access.
+        if (if (input == .value) laneScalar(ty) or carriesLaneStorage(self.flow, ty) else carriesArray(&view, ty))
             try self.addPort(input, &.{}, values.rootFact(root));
         var walk = try RequestValues.Walk.init(self.gpa, values, root);
         defer walk.deinit();
         while (try walk.next()) |entry| {
             if (input == .schema and self.flow.out.builder.schema_inputs.ports.items[input.schema.index()].arguments_only and (entry.path.len == 0 or entry.path[0] != .type_argument)) continue;
-            if (carriesArray(&view, values.typeOf(entry.value))) try self.addPort(input, entry.path, values.rootFact(entry.value));
+            const child_type = values.typeOf(entry.value);
+            if (if (input == .value) carriesLaneStorage(self.flow, child_type) else carriesArray(&view, child_type))
+                try self.addPort(input, entry.path, values.rootFact(entry.value));
         }
     }
 
@@ -4583,8 +4594,7 @@ const RequestSummaries = struct {
                 var any = false;
                 for (call.arguments, modes) |argument, *requested| {
                     const value = flow.values.by_fact.get(argument).?;
-                    const view = flow.out.pool.view();
-                    requested.* = carriesArray(&view, flow.values.typeOf(value)) and try self.mode(&substitution, argument);
+                    requested.* = carriesLaneStorage(flow, flow.values.typeOf(value)) and try self.mode(&substitution, argument);
                     any = any or requested.*;
                 }
                 target_key.representations = if (any) modes else &.{};
@@ -5786,6 +5796,8 @@ const RequestBody = struct {
                     } else {
                         flow.views.unsupported(result);
                     }
+                    if (laneScalar(ty) and RequestValues.checkedViewElement(flow, RequestValues.ordinaryType(flow, left_type)) != null)
+                        try flow.graph().connect(left, result);
                     if (flow.values.by_fact.get(left)) |receiver| {
                         const selected = if (flow.typing.call_index.projectionOf(flow.typing, id)) |found|
                             try self.projectedValue(receiver, found)
@@ -6332,6 +6344,11 @@ const RequestBody = struct {
                 flow.views.select(result, arguments.items[0], .element);
                 try self.join(existing, result);
             }
+        }
+        if (normal.target == .array_view) {
+            // The checked conversion retains the same array storage in its result.
+            try flow.graph().connect(arguments.items[0], result);
+            return;
         }
         try self.keptCallbacks(normal, arguments.items);
         if (normal.target == .closure_recovery) {
@@ -7825,6 +7842,11 @@ const RequestValues = struct {
         const view = flow.out.pool.view();
         if (view.get(ty) == .array) return view.get(ty).array.element;
         if (view.ownedParts(ty).stored) |stored| return stored;
+        return checkedViewElement(flow, ty);
+    }
+
+    fn checkedViewElement(flow: *RequestFlow, ty: TypeId) ?TypeId {
+        const view = flow.out.pool.view();
         const declaration = view.declOfType(ty) orelse return null;
         // Role identity belongs to checked semantic metadata. The open
         // pool's view carries only the subset needed for layout/ownership.
@@ -9471,8 +9493,7 @@ const RequestViewContext = struct {
             };
         };
         if (path == .root) {
-            const view = flow.out.pool.view();
-            if (!carriesArray(&view, ty)) return false;
+            if (!carriesLaneStorage(flow, ty)) return false;
             return key.representations.len != 0 and key.representations[parameter];
         }
         // No runtime request tags cross an opaque entry. Its fixed written
