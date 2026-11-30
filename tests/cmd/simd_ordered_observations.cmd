@@ -8,3 +8,11 @@ does not waive the SIMD request.
   $ grep -q '1 passed, 0 failed' test.log
   $ linea dump-mlir "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/early_write.lin" > early.mlir 2> early.stderr; test "$?" -eq 1
   $ grep -q 'T-SimdExecution' early.stderr
+
+A helper that performs I/O is diagnosed even when its numerical result
+determines which iteration returns first.
+
+  $ linea dump-mlir "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/ordered_effectful_predicate.lin" > effectful.mlir 2> effectful.stderr; test "$?" -eq 1
+  $ grep -q 'T-SimdExecution' effectful.stderr
+  $ grep -Fq 'negative(values[index])' effectful.stderr
+  $ grep -Fq 'observe(value)' effectful.stderr

@@ -281,7 +281,8 @@ const ObservationDefinitions = struct {
 /// An array read feeds the choice of which iteration returns. Keep the
 /// observation in order only when the loop publishes no element results and
 /// its calls serve the exit decisions or certified iterator bookkeeping.
-fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.Mir, cfg: *const flow.Facts, header: mir.BlockId, exit: mir.BlockId, inside: []const bool, block_of: []const mir.BlockId, iterator_control: []const mir.InstId) Allocator.Error!bool {
+/// Return the scalar predicate calls whose bodies still need a proof.
+fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.Mir, cfg: *const flow.Facts, header: mir.BlockId, exit: mir.BlockId, inside: []const bool, block_of: []const mir.BlockId, iterator_control: []const mir.InstId) Allocator.Error!?[]const mir.InstId {
     var work: std.ArrayList(mir.InstId) = .empty;
     defer work.deinit(gpa);
     for (cfg.reversePostorder()) |block| {
@@ -289,11 +290,11 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
         const term = f.terminatorOf(block);
         for (f.successorsOf(term)) |successor| if (successor) |next| {
             if (inside[next.index()] or (block == header and next == exit)) continue;
-            if (f.tagOf(term) != .branch or f.tagOf(f.terminatorOf(next)) != .ret) return false;
+            if (f.tagOf(term) != .branch or f.tagOf(f.terminatorOf(next)) != .ret) return null;
             try work.append(gpa, f.branchOf(term).cond);
         };
     }
-    if (work.items.len == 0) return false;
+    if (work.items.len == 0) return null;
 
     const snapshots = try gpa.alloc(?mir.InstId, f.insts.len);
     @memset(snapshots, null);
@@ -351,8 +352,9 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
             else => {},
         }
     }
-    if (!element_observed) return false;
+    if (!element_observed) return null;
 
+    var predicates: std.ArrayList(mir.InstId) = .empty;
     const control = try gpa.alloc(bool, f.insts.len);
     @memset(control, false);
     for (iterator_control) |id| control[id.index()] = true;
@@ -362,12 +364,16 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
             if (control[id.index()]) continue;
             switch (f.tagOf(id)) {
                 .call => {
-                    if (!observed[id.index()]) return false;
+                    if (!observed[id.index()]) return null;
                     const target = f.callOf(id).func;
-                    if (module.isExternal(target)) return false;
+                    if (lanes.scalarValue(f.typeOf(id))) {
+                        try predicates.append(gpa, id);
+                        continue;
+                    }
+                    if (module.isExternal(target)) return null;
                     const signature = module.types.get(module.functionOf(target).signature).callable;
                     for (module.types.callableParams(signature)) |parameter| {
-                        if (parameter.convention != .read and parameter.convention != .sink) return false;
+                        if (parameter.convention != .read and parameter.convention != .sink) return null;
                     }
                 },
                 .store_indirect => {
@@ -376,18 +382,18 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
                     // addresses are never private predicate temporaries.
                     var address = f.binaryOf(id).lhs;
                     while (f.tagOf(address) == .field_addr) {
-                        if (module.types.get(f.typeOf(address)) == .array) return false;
+                        if (module.types.get(f.typeOf(address)) == .array) return null;
                         address = f.fieldAddrOf(address).base;
                     }
                     if (f.tagOf(address) != .addr_of or !observed[address.index()] or module.types.get(f.typeOf(address)) == .array or
-                        f.slotRoleOf(f.localOf(address)) != .value) return false;
+                        f.slotRoleOf(f.localOf(address)) != .value) return null;
                 },
-                .call_indirect, .load_raw, .store_raw, .copy_value, .move_value, .benchmark_barrier => return false,
+                .call_indirect, .load_raw, .store_raw, .copy_value, .move_value, .benchmark_barrier => return null,
                 else => {},
             }
         }
     }
-    return true;
+    return try predicates.toOwnedSlice(gpa);
 }
 
 const IndexBound = struct { index: mir.InstId, length: mir.InstId };
@@ -642,7 +648,23 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
             for (f.successorsOf(f.terminatorOf(block))) |successor| if (successor) |next| {
                 if (!inside[next.index()] and !(block == header and next == exit)) {
                     const iterator_control = if (report.induction) |proof| proof.outcome.accepted.control else &.{};
-                    if (try orderedObservation(temporary, module, f, cfg, header, exit, inside, block_of, iterator_control)) {
+                    if (try orderedObservation(temporary, module, f, cfg, header, exit, inside, block_of, iterator_control)) |predicates| {
+                        if (predicates.len != 0) {
+                            const requests = try temporary.alloc(lanes.Request, predicates.len);
+                            for (requests, predicates) |*predicate, id| {
+                                const target = f.callOf(id).func;
+                                // This observation executes in scalar order. Prove its helpers
+                                // have supported bodies without requiring cross-lane control.
+                                const parameters = try temporary.alloc(lanes.Role, module.functionOf(target).param_count);
+                                @memset(parameters, .uniform);
+                                predicate.* = .{ .function = target, .parameters = parameters };
+                            }
+                            report.functions = try lanes.analyzeMany(gpa, module, requests, known);
+                            if (report.functions.?.outcome == .refused)
+                                return refused(&report, .numerical, predicates[report.functions.?.failed_request.?.index()]);
+                            report.functions.?.deinit();
+                            report.functions = null;
+                        }
                         report.outcome = .{ .sequential = .observation };
                         return report;
                     }

@@ -2555,7 +2555,8 @@ admitted regions use the ordinary packet schedule with the lifted call graph.
 Lane region analysis can retain a diagnostic-free scalar observation when an
 array element feeds a branch that returns early. It traces the return
 predicates through MIR values and local snapshots, accounts for calls and
-predicate argument storage, and rules out array writes. The decision preserves
+predicate argument storage, and rules out array writes. Scalar predicate calls
+must also pass the transitive numerical body proof. The decision preserves
 the first observable return. It stays separate from refusal to lower a
 data-parallel computation.
 
