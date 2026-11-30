@@ -2535,6 +2535,13 @@ once per stage for each full packet. The original scalar loop handles the tail
 and still executes the full composition for each remaining element. All other
 admitted regions use the ordinary packet schedule with the lifted call graph.
 
+Lane region analysis can retain a diagnostic-free scalar observation when an
+array element feeds a branch that returns early. It traces the return
+predicates through MIR values and local snapshots, accounts for calls and
+predicate argument storage, and rules out array writes. The decision preserves
+the first observable return. It stays separate from refusal to lower a
+data-parallel computation.
+
 An internal aggregate call in final return position can write directly into the
 caller's fresh return destination when its exact type agrees. The emitter
 recognizes either a direct return or a final copy into an owned result slot

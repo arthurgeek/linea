@@ -1,0 +1,20 @@
+import std.bench
+import std.testing
+
+fn first_negative(values: [Float32; 5]) -> UInt8 {
+    for index in UInt64(0)..5 {
+        if values[index] < 0.0 {
+            return UInt8(index)
+        }
+    }
+    5
+}
+
+test "an ordered scan returns the first index and preserves assertion order" {
+    let values: @simd [Float32; 5] = bench.black_box([Float32(3.0), -4.0, -5.0, 1.0, 0.0])
+    testing.assert_eq(first_negative(values), UInt8(1), "first negative index")?
+    let expected: [Float32; 2] = [3.0, -4.0]
+    for index in UInt64(0)..2 {
+        testing.assert_eq(values[index].to_bits(), expected[index].to_bits(), "ordered observation")?
+    }
+}

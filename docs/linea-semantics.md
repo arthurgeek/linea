@@ -2757,6 +2757,9 @@ be lowered while preserving their scalar semantics, compilation diagnoses the
 blocking operation. Ordinary scalar bookkeeping, genuinely
 sequential computation, remainder handling and target legalization remain
 permitted; failure to lower is not evidence of a sequential dependency.
+For example, a read-only scan that uses each observation to decide whether
+to return can preserve the first matching index or first reported failure
+through scalar execution.
 
 The qualifier does not change typing, inference, constant folding, indexing,
 swizzles, ownership, trait selection or settlement. The existing array rules

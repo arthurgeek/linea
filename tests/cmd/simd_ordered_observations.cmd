@@ -1,0 +1,10 @@
+Reading a qualified array to decide which iteration returns first is an
+ordered observation. An early return in a loop that writes element results
+does not waive the SIMD request.
+
+  $ linea test -O0 "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/ordered_scan.lin" > test.log
+  $ grep -q '1 passed, 0 failed' test.log
+  $ linea test -O3 "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/ordered_scan.lin" > test.log
+  $ grep -q '1 passed, 0 failed' test.log
+  $ linea dump-mlir "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/early_write.lin" > early.mlir 2> early.stderr; test "$?" -eq 1
+  $ grep -q 'T-SimdExecution' early.stderr

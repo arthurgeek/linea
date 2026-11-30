@@ -45,7 +45,7 @@ pub const Region = struct {
 };
 pub const Report = struct {
     function: mir.FunctionId,
-    outcome: union(enum) { accepted: Region, refused: Refusal },
+    outcome: union(enum) { accepted: Region, ordered_observation, refused: Refusal },
     functions: ?lanes.Report = null,
     induction: ?induction.Report = null,
     arena: std.heap.ArenaAllocator,
@@ -171,6 +171,102 @@ fn refused(report: *Report, reason: Reason, instruction: mir.InstId) Report {
     return report.*;
 }
 
+/// An array read feeds the choice of which iteration returns. Keep the
+/// observation in order only when the loop publishes no element results and
+/// its calls serve the exit decisions or certified iterator bookkeeping.
+fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.Mir, cfg: *const flow.Facts, header: mir.BlockId, exit: mir.BlockId, inside: []const bool, block_of: []const mir.BlockId, iterator_control: []const mir.InstId) Allocator.Error!bool {
+    var work: std.ArrayList(mir.InstId) = .empty;
+    defer work.deinit(gpa);
+    for (cfg.reversePostorder()) |block| {
+        if (!inside[block.index()]) continue;
+        const term = f.terminatorOf(block);
+        for (f.successorsOf(term)) |successor| if (successor) |next| {
+            if (inside[next.index()] or (block == header and next == exit)) continue;
+            if (f.tagOf(term) != .branch or f.tagOf(f.terminatorOf(next)) != .ret) return false;
+            try work.append(gpa, f.branchOf(term).cond);
+        };
+    }
+    if (work.items.len == 0) return false;
+
+    const snapshots = try gpa.alloc(?mir.InstId, f.insts.len);
+    @memset(snapshots, null);
+    var definitions = try local_values.BlockDefinitions.init(gpa, f.locals.len);
+    defer definitions.deinit(gpa);
+    for (cfg.reversePostorder()) |block| {
+        if (!inside[block.index()]) continue;
+        for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
+            .load => snapshots[id.index()] = definitions.get(block, f.localOf(id)),
+            .store => {
+                const store = f.storeOf(id);
+                definitions.put(block, store.local, store.value);
+            },
+            else => {},
+        };
+    }
+    const observed = try gpa.alloc(bool, f.insts.len);
+    @memset(observed, false);
+    var element_observed = false;
+    while (work.pop()) |id| {
+        if (id == .none or observed[id.index()] or !inside[block_of[id.index()].index()]) continue;
+        observed[id.index()] = true;
+        const tag = f.tagOf(id);
+        if (tag == .load_indirect) {
+            const address = f.unaryOf(id);
+            if (f.tagOf(address) == .field_addr and module.types.numericArrayInfo(f.typeOf(f.fieldAddrOf(address).base)) != null)
+                element_observed = true;
+        }
+        switch (tag.payload()) {
+            .unary => try work.append(gpa, f.unaryOf(id)),
+            .binary => {
+                const operands = f.binaryOf(id);
+                try work.appendSlice(gpa, &.{ operands.lhs, operands.rhs });
+            },
+            .field => try work.append(gpa, f.fieldAddrOf(id).base),
+            .call => try work.appendSlice(gpa, f.callOf(id).args),
+            .check => try work.append(gpa, f.checkOf(id).value),
+            .local => if (snapshots[id.index()]) |value| try work.append(gpa, value),
+            else => {},
+        }
+    }
+    if (!element_observed) return false;
+
+    const control = try gpa.alloc(bool, f.insts.len);
+    @memset(control, false);
+    for (iterator_control) |id| control[id.index()] = true;
+    for (cfg.reversePostorder()) |block| {
+        if (!inside[block.index()]) continue;
+        for (f.instsOf(block)) |id| {
+            if (control[id.index()]) continue;
+            switch (f.tagOf(id)) {
+                .call => {
+                    if (!observed[id.index()]) return false;
+                    const target = f.callOf(id).func;
+                    if (module.isExternal(target)) return false;
+                    const signature = module.types.get(module.functionOf(target).signature).callable;
+                    for (module.types.callableParams(signature)) |parameter| {
+                        if (parameter.convention != .read and parameter.convention != .sink) return false;
+                    }
+                },
+                .store_indirect => {
+                    // For example, a string argument constructed for a
+                    // checked observation. Array elements and unknown
+                    // addresses are never private predicate temporaries.
+                    var address = f.binaryOf(id).lhs;
+                    while (f.tagOf(address) == .field_addr) {
+                        if (module.types.get(f.typeOf(address)) == .array) return false;
+                        address = f.fieldAddrOf(address).base;
+                    }
+                    if (f.tagOf(address) != .addr_of or !observed[address.index()] or module.types.get(f.typeOf(address)) == .array or
+                        f.slotRoleOf(f.localOf(address)) != .value) return false;
+                },
+                .call_indirect, .load_raw, .store_raw, .copy_value, .move_value, .simd_arithmetic, .simd_mask, .benchmark_barrier => return false,
+                else => {},
+            }
+        }
+    }
+    return true;
+}
+
 /// One query owns function-sized temporary indexes and region-sized retained
 /// output. Natural-loop predecessor closure is O(blocks+edges); instruction
 /// indexing/validation is O(instructions). Dependence checks are O(accesses²),
@@ -252,7 +348,14 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         if (inside[block.index()]) {
             try blocks.append(retained, block);
             for (f.successorsOf(f.terminatorOf(block))) |successor| if (successor) |next| {
-                if (!inside[next.index()] and !(block == header and next == exit)) return refused(&report, .unsupported_control, f.terminatorOf(block));
+                if (!inside[next.index()] and !(block == header and next == exit)) {
+                    const iterator_control = if (report.induction) |proof| proof.outcome.accepted.control else &.{};
+                    if (try orderedObservation(temporary, module, f, cfg, header, exit, inside, block_of, iterator_control)) {
+                        report.outcome = .ordered_observation;
+                        return report;
+                    }
+                    return refused(&report, .unsupported_control, f.terminatorOf(block));
+                }
                 if (next == header and block != latch) return refused(&report, .unsupported_control, f.terminatorOf(block));
                 if (next != header and inside[next.index()] and cfg.rpo_index[next.index()] <= cfg.rpo_index[block.index()]) return refused(&report, .unsupported_control, f.terminatorOf(block));
             };
