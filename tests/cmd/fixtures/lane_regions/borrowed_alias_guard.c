@@ -52,6 +52,41 @@ static void compare_update(const char *name, unsigned destination, unsigned sour
     require(memcmp(data, expected, sizeof data) == 0, name);
 }
 
+static void compare_small_ranges(void) {
+    float data[capacity], expected[capacity];
+    const Borrow separate_dst = {address(data), active};
+    const Borrow separate_src = {address(data + active), active + 1};
+    Borrow dst = separate_dst;
+    unsigned width = 1;
+    while (width <= active && test_borrowed_packets(&dst, &separate_src, width) == 0)
+        ++width;
+    require(width >= 2 && width <= active, "determine the compiled packet width");
+
+    for (unsigned read = 0; read < 8; ++read)
+        for (unsigned write = 0; write < 8; ++write)
+            for (unsigned read_len = 0; read_len <= 9; ++read_len)
+                for (unsigned write_len = 0; write_len <= 9; ++write_len)
+                    for (unsigned count = 0; count <= 9; ++count) {
+                        const Borrow src = {address(data + read), read_len};
+                        dst = (Borrow){address(data + write), write_len};
+                        const int fits = count == 0 || (count + 1 <= read_len && count <= write_len);
+                        const int overlaps = write < read + 1 + count && read + 1 < write + count;
+                        const uint64_t packets = fits && !overlaps ? count / width : 0;
+                        require(test_borrowed_packets(&dst, &src, count) == packets,
+                                "small-range guard disagrees with the interval oracle");
+                        if (!fits)
+                            continue;
+                        for (unsigned i = 0; i < capacity; ++i)
+                            data[i] = expected[i] = (float)(i + 1);
+                        for (unsigned i = 0; i < count; ++i)
+                            expected[write + i] = expected[read + i + 1] * 2.0f;
+                        entered_packets = 0;
+                        test_borrowed_update(&dst, &src, count);
+                        require(entered_packets == packets, "small-range packet count");
+                        require(memcmp(data, expected, sizeof data) == 0, "small-range backing storage");
+                    }
+}
+
 __attribute__((constructor)) static void check_borrowed_guards(void) {
     compare_update("disjoint active ranges in one allocation", 22, 0, 1);
     compare_update("adjacent destination after shifted source", 18, 0, 1);
@@ -94,4 +129,5 @@ __attribute__((constructor)) static void check_borrowed_guards(void) {
     entered_packets = 0;
     test_borrowed_update(&view, &slice, 0);
     require(entered_packets == 0, "empty range enters no packets");
+    compare_small_ranges();
 }

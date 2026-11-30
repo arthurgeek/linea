@@ -24,11 +24,12 @@ fn forward(source: mem.Slice[Float32]) -> mem.Slice[Float32] where carries(sourc
 fn main() -> UInt8 {
     let ordinary: [Float32; 17] = bench.black_box([Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0])
     let requested: @simd [Float32; 17] = copy(ordinary)
-    let start = bench.black_box(UInt64(1))
+    let offsets: @simd [UInt64; 1] = bench.black_box([UInt64(1)])
+    let start = offsets[0]
     let end = bench.black_box(UInt64(13))
     let slice = requested.as_slice().subspan(start: start, count: 16).unwrap()
     let sources: Sources = .{
-        ordinary = ordinary.as_slice().subspan(start: start, count: 16).unwrap(),
+        ordinary = ordinary.as_slice().subspan(start: start, count: requested.as_slice().length() - 1).unwrap(),
         requested = slice,
     }
     let plain = through(forward(sources.ordinary), end)

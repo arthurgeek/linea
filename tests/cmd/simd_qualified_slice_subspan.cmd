@@ -2,6 +2,8 @@ A checked subspan narrows the borrow while retaining its source element
 request. The ordinary Option wrapper and consumer interfaces carry that
 request through returned slices and separate fields of one value. Only the
 field carrying the qualified borrow selects a packed consumer.
+Reading a qualified array for the offset and a qualified slice for its
+length does not qualify the ordinary field.
 
   $ source="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/qualified_slice_subspan.lin"
   $ linea dump-mlir --function=collect "$source" > selected.mlir
@@ -11,6 +13,10 @@ field carrying the qualified borrow selects a packed consumer.
   $ mkdir no-vectorizers; cp "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/no_vectorizers_cc.sh" no-vectorizers/cc; chmod +x no-vectorizers/cc
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 "$source"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$source"
+  $ sed '/let requested: @simd/s/@simd //' "$source" > metadata.lin
+  $ linea dump-mlir --function=collect metadata.lin > metadata.mlir
+  $ grep -Fq '@source.collect(' metadata.mlir
+  $ if grep -Fq 'vector<' metadata.mlir; then echo 'the subspan offset qualified ordinary storage'; exit 1; fi
 
 The backing array still holds the element past the subspan. Both modes must
 report the subspan's bounds failure.
