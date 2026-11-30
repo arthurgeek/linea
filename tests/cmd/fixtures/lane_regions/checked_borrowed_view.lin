@@ -1,0 +1,26 @@
+import std.bench
+import std.mem
+
+fn update(inout destination: mem.View[Int32], values: [Int32; 33], end: UInt64)
+where requires(end <= 33) {
+    if end < 3 { return }
+    for i in UInt64(3)..end {
+        destination[i - 2] = values[i] + 1
+        destination[i - 2] = 120 / destination[i - 2]
+    }
+}
+
+fn main() -> UInt8 {
+    var values = bench.black_box(mem.filled[Int32, 33](3))
+    let end = bench.black_box(UInt64(32))
+    defer var destination: mem.Vec[Int32] = mem.Vec.filled(34, Int32(-1)).unwrap()
+    var write = inout [values, end] |inout _left: mem.View[Int32], inout right: mem.View[Int32]| {
+        let requested: @simd [Int32; 33] = copy(values)
+        update(&right, requested, end)
+    }
+    &destination.split(1, &write)
+    for i in UInt64(0)..34 {
+        if destination[i] != (if i >= 2 && i + 1 < end { 30 } else { -1 }) { return 1 }
+    }
+    0
+}
