@@ -1948,6 +1948,8 @@ const ScalarAccess = struct {
     temp: []const u8,
     /// The prefix of the zero a Boolean load compares its byte against.
     zero: []const u8 = "",
+    /// An SSA name supplied by an enclosing region, with its leading '%'.
+    name: ?[]const u8 = null,
     address: Operand,
 
     const Operand = union(enum) {
@@ -2022,7 +2024,14 @@ const ScalarAccess = struct {
         }
     }
 
-    /// Loads the value at the address into `%v{n}`.
+    fn loadResult(self: ScalarAccess) std.Io.Writer.Error!void {
+        if (self.name) |name|
+            try self.w.print("    {s}", .{name})
+        else
+            try self.w.print("    %v{d}", .{self.n});
+    }
+
+    /// Loads the value at the address into the selected SSA destination.
     fn load(self: ScalarAccess, storage: mir_mod.StorageRepresentation, what: []const u8) std.Io.Writer.Error!void {
         switch (storage) {
             .integer => |integer| if (integer.bits < 64) {
@@ -2031,12 +2040,14 @@ const ScalarAccess = struct {
                 try self.operand(self.address);
                 try self.w.print(" : !llvm.ptr -> {s}", .{t});
                 try self.end();
-                try self.w.print("    %v{d} = arith.{s} %{s}{d} : {s} to {s}", .{
-                    self.n, if (integer.signedness == .signed) "extsi" else "extui", self.temp, self.n, t, int_type,
+                try self.loadResult();
+                try self.w.print(" = arith.{s} %{s}{d} : {s} to {s}", .{
+                    if (integer.signedness == .signed) "extsi" else "extui", self.temp, self.n, t, int_type,
                 });
                 try self.end();
             } else {
-                try self.w.print("    %v{d} = llvm.load ", .{self.n});
+                try self.loadResult();
+                try self.w.writeAll(" = llvm.load ");
                 try self.operand(self.address);
                 try self.w.print(" : !llvm.ptr -> {s}", .{int_type});
                 try self.end();
@@ -2048,11 +2059,13 @@ const ScalarAccess = struct {
                 try self.end();
                 try self.w.print("    %{s}{d} = arith.constant 0 : i8", .{ self.zero, self.n });
                 try self.end();
-                try self.w.print("    %v{d} = arith.cmpi ne, %{s}{d}, %{s}{d} : i8", .{ self.n, self.temp, self.n, self.zero, self.n });
+                try self.loadResult();
+                try self.w.print(" = arith.cmpi ne, %{s}{d}, %{s}{d} : i8", .{ self.temp, self.n, self.zero, self.n });
                 try self.end();
             },
             .float, .enum_tag, .unit, .code_pointer, .data_pointer => {
-                try self.w.print("    %v{d} = llvm.load ", .{self.n});
+                try self.loadResult();
+                try self.w.writeAll(" = llvm.load ");
                 try self.operand(self.address);
                 try self.w.print(" : !llvm.ptr -> {s}", .{storageType(storage)});
                 try self.end();
@@ -2397,6 +2410,12 @@ const FunctionEmitter = struct {
         try schedule.end(self.w);
         try self.w.print("    cf.br ^b{d}", .{loop.exit.index()});
         try self.here(self.sourceAt(self.mir.terminatorOf(preheader)));
+    }
+
+    pub fn loadLoopUniform(self: *FunctionEmitter, id: InstId, local: mir_mod.LocalId, name: []const u8) std.Io.Writer.Error!void {
+        const storage = self.module.slotRepresentationOf(self.mir, local).storage;
+        const access: ScalarAccess = .{ .w = self.w, .n = id.index(), .temp = "uniform_word", .zero = "uniform_zero", .name = name, .address = .{ .slot = local.index() } };
+        try access.load(storage, "a uniform loop input");
     }
 
     /// The packet loop advances only the private UInt64 control slot. The

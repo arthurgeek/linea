@@ -550,7 +550,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         if (definitions.get(block, local)) |definition| {
                             roles[id.index()] = roles[definition.index()] orelse return refused(&report, .unsupported_operation, id);
                             loads[id.index()] = definition;
-                        } else if (!written_locals[local.index()] and f.slotRoleOf(local) == .value and f.typeOf(id).isFloat()) {
+                        } else if (!written_locals[local.index()] and f.slotRoleOf(local) == .value and lanes.scalarValue(f.typeOf(id))) {
                             // Verified MIR guarantees initialization at the
                             // source load. The loop cannot write this slot
                             // through a named store or an exposed address.

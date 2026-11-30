@@ -230,12 +230,11 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     };
     for (region.blocks) |body| for (f.instsOf(body)) |id| {
         if (!live[id.index()] or f.tagOf(id) != .load or region.roles[id.index()] != .uniform or
-            region.loads[id.index()] != null or !f.typeOf(id).isFloat()) continue;
+            region.loads[id.index()] != null or !lanes.scalarValue(f.typeOf(id))) continue;
         const local = f.localOf(id);
         const uniform = Value.named("%l{d}_uniform{d}", .{ n, local.index() }, f.typeOf(id), .uniform);
         if (!loaded_slots[local.index()]) {
-            var buffer: [40]u8 = undefined;
-            try writer.print("    {s} = llvm.load %s{d} : !llvm.ptr -> {s}\n", .{ uniform.text(), local.index(), operations.valueType(&buffer, uniform) });
+            try context.loadLoopUniform(id, local, uniform.text());
             loaded_slots[local.index()] = true;
         }
         values[id.index()] = uniform;

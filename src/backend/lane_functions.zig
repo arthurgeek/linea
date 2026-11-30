@@ -206,8 +206,11 @@ pub const KnownCalls = struct {
     resolve: ?*const fn (?*const anyopaque, mir.FunctionId, mir.InstId) ?mir.FunctionId = null,
 };
 
+pub fn scalarValue(ty: TypeId) bool {
+    return ty.isFloat() or ty.integerInfo() != null or ty == .bool_;
+}
 fn scalar(module: *const mir.Module, ty: TypeId) bool {
-    return ty.isFloat() or ty.integerInfo() != null or ty == .bool_ or ty == .unit or module.types.get(ty) == .callable;
+    return scalarValue(ty) or ty == .unit or module.types.get(ty) == .callable;
 }
 fn abi(module: *const mir.Module, f: *const mir.Mir) bool {
     const signature = switch (module.types.get(f.signature)) {
@@ -219,7 +222,7 @@ fn abi(module: *const mir.Module, f: *const mir.Mir) bool {
         module.types.erased(signature.result) != f.return_type or module.returnsByAddress(signature.result)) return false;
     for (module.types.callableParams(signature), 0..) |parameter, i| {
         const ty = module.types.erased(parameter.ty);
-        if ((!ty.isFloat() and ty != .bool_ and module.types.get(ty) != .callable) or
+        if ((!scalarValue(ty) and module.types.get(ty) != .callable) or
             parameter.stable_address or (parameter.convention != .read and parameter.convention != .sink) or
             module.parameterByAddress(parameter) or f.slotRoleOf(.at(@intCast(i))) != .value or f.locals[i] != ty) return false;
     }

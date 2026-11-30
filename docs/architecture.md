@@ -2548,10 +2548,11 @@ storage identity, exact contiguous cells, dependence direction and the
 store's value dependencies. Other overlaps still require a vector plan
 that accounts for them.
 
-The region can also use initialized scalar floating-point slots that the loop
-cannot write and whose addresses are never exposed. Their loads stay uniform
-and run once before the packet loop. Lifted helpers receive those arguments
-as scalars and broadcast them at operations that need a value in each lane.
+The region can also use initialized floating-point, integer and Boolean slots
+that the loop cannot write and whose addresses are never exposed. Their loads
+reuse scalar storage rules and run once before the packet loop. Lifted helpers
+receive those arguments as scalars and broadcast them at operations that need
+a value in each lane.
 
 An internal aggregate call in final return position can write directly into the
 caller's fresh return destination when its exact type agrees. The emitter

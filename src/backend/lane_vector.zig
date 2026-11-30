@@ -62,25 +62,21 @@ fn emitIn(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, 
 pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?CapabilityRefusal {
     for (report.recipes, 0..) |recipe, ordinal| {
         const f = module.functionOf(recipe.function);
-        for (f.locals[0..f.param_count]) |ty| if (!numeric(ty)) return .{ .recipe = .at(ordinal), .source = .{ .reason = .unsupported_abi, .function = recipe.function, .instruction = .none } };
+        for (f.locals[0..f.param_count]) |ty| if (!lanes.scalarValue(ty)) return .{ .recipe = .at(ordinal), .source = .{ .reason = .unsupported_abi, .function = recipe.function, .instruction = .none } };
         for (report.plans[recipe.plan.index()].blocks) |block| for (f.instsOf(block)) |id| {
             const supported = switch (f.tagOf(id)) {
-                .load => numeric(f.typeOf(id)),
-                .constant => numeric(f.typeOf(id)) or f.typeOf(id) == .unit,
+                .load => lanes.scalarValue(f.typeOf(id)),
+                .constant => lanes.scalarValue(f.typeOf(id)) or f.typeOf(id) == .unit,
                 .store, .call, .call_indirect => true,
                 .add, .sub, .mul, .div, .neg => f.typeOf(id).isFloat(),
                 .int_to_float, .float_extend, .float_truncate => true,
-                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => numeric(f.typeOf(f.binaryOf(id).lhs)),
+                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => lanes.scalarValue(f.typeOf(f.binaryOf(id).lhs)),
                 else => false,
             };
             if (!supported) return .{ .recipe = .at(ordinal), .source = .{ .reason = .unsupported_operation, .function = recipe.function, .instruction = id } };
         };
     }
     return null;
-}
-
-fn numeric(ty: TypeId) bool {
-    return ty.isFloat() or ty == .bool_ or ty.integerInfo() != null;
 }
 
 /// Names alias already computed snapshots; a MIR local never implies a stack
@@ -192,8 +188,14 @@ pub const Operations = struct {
                 if (!result.ty.isFloat()) {
                     // The region producer proves these UInt64 affine operations stay
                     // in range. General checked integer helpers are admitted separately.
-                    std.debug.assert(result.ty == .u64 and (tag == .add or tag == .mul));
-                    try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), if (tag == .add) "addi" else "muli", a.text(), b.text(), ty });
+                    std.debug.assert(result.ty == .u64);
+                    const operation = switch (tag) {
+                        .add => "addi",
+                        .sub => "subi",
+                        .mul => "muli",
+                        else => unreachable,
+                    };
+                    try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), operation, a.text(), b.text(), ty });
                     return;
                 }
                 const raw = self.fresh(result.ty, role);
