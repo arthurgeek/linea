@@ -126,20 +126,8 @@ const Builder = struct {
         if (!self.cfg.dominates(header, latch)) return self.fail(.unsupported_control, self.f.terminatorOf(header));
         const back = self.f.terminatorOf(latch);
         if (self.f.tagOf(back) != .jump or self.f.targetOf(back) != header) return self.fail(.unsupported_control, back);
-        self.inside[header.index()] = true;
-        self.inside[latch.index()] = true;
-        var pending: std.ArrayList(mir.BlockId) = .empty;
-        if (latch != header) try pending.append(self.allocator, latch);
-        while (pending.pop()) |block| {
-            var predecessors = self.cfg.predecessors(block);
-            while (predecessors.next()) |previous| {
-                if (!self.cfg.dominates(header, previous)) return self.fail(.unsupported_control, self.f.terminatorOf(previous));
-                if (!self.inside[previous.index()]) {
-                    self.inside[previous.index()] = true;
-                    try pending.append(self.allocator, previous);
-                }
-            }
-        }
+        if (try self.cfg.markNaturalLoop(self.allocator, header, self.inside)) |previous|
+            return self.fail(.unsupported_control, self.f.terminatorOf(previous));
         const terminal = self.f.terminatorOf(header);
         if (self.f.tagOf(terminal) != .branch) return self.fail(.unsupported_control, terminal);
         const branch = self.f.branchOf(terminal);

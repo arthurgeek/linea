@@ -2594,9 +2594,11 @@ zero divisor or a signed minimum divided by minus one. The packet records
 failures from active lanes only, and replays before committing any stores.
 
 Conditional regions propagate active lanes along CFG edges and combine them
-at joins. A block that dominates the latch executes for every full packet
-lane. Other blocks use masked array accesses, with defined zero results for
-inactive loads. Admission still proves each access's bounds and dependencies
+at joins. A block that dominates every backedge executes for every full
+packet lane. A lane that reaches a backedge finishes its current iteration,
+including when it reaches an early `continue`. Other blocks use masked array
+accesses, with defined zero results for inactive loads. Admission still
+proves each access's bounds and dependencies
 and rejects unproved effects. A unique loop-local store that dominates a load
 can provide the snapshot across blocks.
 

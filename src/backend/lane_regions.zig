@@ -37,12 +37,9 @@ pub const Region = struct {
     first: u64,
     count: u64,
     header: mir.BlockId,
-    latch: mir.BlockId,
     exit: mir.BlockId,
     counter: ?mir.LocalId,
     position: mir.InstId,
-    initialize: mir.InstId,
-    step: mir.InstId,
     state_counter: ?induction.State = null,
     payloads: []const mir.InstId = &.{},
     blocks: []const mir.BlockId,
@@ -449,41 +446,51 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         exit = proof.exit;
     }
     const inside = try temporary.alloc(bool, f.blocks.len);
-    @memset(inside, false);
-    inside[header.index()] = true;
-    var pending: std.ArrayList(mir.BlockId) = .empty;
-    if (latch != header) {
-        inside[latch.index()] = true;
-        try pending.append(temporary, latch);
-    }
-    while (pending.pop()) |block| {
-        var predecessors = cfg.predecessors(block);
-        while (predecessors.next()) |previous| {
-            if (!cfg.dominates(header, previous)) return refused(&report, .unsupported_control, f.terminatorOf(previous));
-            if (!inside[previous.index()]) {
-                inside[previous.index()] = true;
-                try pending.append(temporary, previous);
-            }
-        }
-    }
+    if (try cfg.markNaturalLoop(temporary, header, inside)) |previous|
+        return refused(&report, .unsupported_control, f.terminatorOf(previous));
     if (inside[exit.index()] or (!inside[branch.then_block.index()] and !inside[branch.else_block.index()])) return refused(&report, .unsupported_control, branch_id);
     var incoming = cfg.predecessors(header);
     var entry: ?mir.BlockId = null;
+    const Backedge = enum { none, pending, stepped };
+    const backedges = try temporary.alloc(Backedge, f.blocks.len);
+    @memset(backedges, .none);
+    const dominated_latches = try temporary.alloc(u32, f.blocks.len);
+    @memset(dominated_latches, 0);
+    var latch_count: u32 = 0;
     while (incoming.next()) |predecessor| {
-        if (inside[predecessor.index()]) continue;
+        if (inside[predecessor.index()]) {
+            if (backedges[predecessor.index()] == .none) {
+                const terminal = f.terminatorOf(predecessor);
+                if (counter != null and f.tagOf(terminal) != .jump)
+                    return refused(&report, .unsupported_induction, terminal);
+                backedges[predecessor.index()] = .pending;
+                dominated_latches[predecessor.index()] = 1;
+                latch_count += 1;
+            }
+            continue;
+        }
         if (entry != null and entry.? != predecessor) return refused(&report, .unsupported_control, f.terminatorOf(predecessor));
         entry = predecessor;
     }
     const preheader = entry orelse return refused(&report, .unsupported_control, branch_id);
     const entry_jump = f.terminatorOf(preheader);
     if (f.tagOf(entry_jump) != .jump or f.targetOf(entry_jump) != header) return refused(&report, .unsupported_control, entry_jump);
+    // Accumulate all backedges through the dominator tree in one reverse
+    // walk. A block executes on every iteration only if it dominates all
+    // latches, including paths that continue before the ordinary latch.
+    var reverse_order = std.mem.reverseIterator(cfg.reversePostorder());
+    while (reverse_order.next()) |block| {
+        if (!inside[block.index()] or block == header) continue;
+        const parent = cfg.immediateDominator(block).?;
+        dominated_latches[parent.index()] += dominated_latches[block.index()];
+    }
     const block_of = try temporary.alloc(mir.BlockId, f.insts.len);
     for (cfg.reversePostorder()) |block| {
         for (f.instsOf(block)) |id| block_of[id.index()] = block;
         block_of[f.terminatorOf(block).index()] = block;
     }
     var initialize: mir.InstId = .none;
-    var step: mir.InstId = .none;
+    var stepped: u32 = 0;
     var first: u64 = 0;
     var blocks: std.ArrayList(mir.BlockId) = .empty;
     for (cfg.reversePostorder()) |block| {
@@ -498,7 +505,6 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     }
                     return refused(&report, .unsupported_control, f.terminatorOf(block));
                 }
-                if (next == header and block != latch) return refused(&report, .unsupported_control, f.terminatorOf(block));
                 if (next != header and inside[next.index()] and cfg.rpo_index[next.index()] <= cfg.rpo_index[block.index()]) return refused(&report, .unsupported_control, f.terminatorOf(block));
             };
         }
@@ -508,10 +514,16 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
             if (f.tagOf(id) != .store or f.storeOf(id).local != counter) continue;
             const value = f.storeOf(id).value;
             if (inside[block.index()]) {
-                if (step != .none or block != latch or f.tagOf(value) != .add) return refused(&report, .unsupported_induction, id);
-                const pair = f.binaryOf(value);
+                const addition = if (f.tagOf(value) == .check and f.checkOf(value).kind == .overflow and f.typeOf(value) == .u64)
+                    f.checkOf(value).value
+                else
+                    value;
+                if (backedges[block.index()] != .pending or f.tagOf(addition) != .add or f.typeOf(addition) != .u64)
+                    return refused(&report, .unsupported_induction, id);
+                const pair = f.binaryOf(addition);
                 if (f.tagOf(pair.lhs) != .load or f.localOf(pair.lhs) != counter or f.tagOf(pair.rhs) != .constant or f.constantOf(pair.rhs) != 1) return refused(&report, .unsupported_induction, value);
-                step = id;
+                backedges[block.index()] = .stepped;
+                stepped += 1;
             } else {
                 if (initialize != .none or !cfg.dominates(block, header) or f.tagOf(value) != .constant) return refused(&report, .unsupported_induction, id);
                 first = std.math.cast(u64, f.constantOf(value)) orelse return refused(&report, .unsupported_induction, value);
@@ -523,7 +535,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         if (proof.outcome.accepted.preheader != preheader) return refused(&report, .unsupported_induction, entry_jump);
         first = proof.outcome.accepted.first;
     } else {
-        if (initialize == .none or step == .none or first > limit) return refused(&report, .unsupported_induction, branch_id);
+        if (initialize == .none or stepped != latch_count or first > limit) return refused(&report, .unsupported_induction, branch_id);
         if (!try resetsBeforeEntry(temporary, f, block_of[initialize.index()], preheader, exit)) return refused(&report, .unsupported_induction, initialize);
     }
     const positions = try temporary.alloc(bool, f.insts.len);
@@ -603,7 +615,9 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         if (definitions.get(block, local) orelse dominating) |definition| {
                             roles[id.index()] = roles[definition.index()] orelse return refused(&report, .unsupported_operation, id);
                             loads[id.index()] = definition;
-                        } else if (cfg.dominates(block, latch) and store == .none and f.slotRoleOf(local) == .value and lanes.scalarValue(f.typeOf(id))) {
+                        } else if ((local.index() < f.param_count or dominated_latches[block.index()] == latch_count) and
+                            store == .none and f.slotRoleOf(local) == .value and lanes.scalarValue(f.typeOf(id)))
+                        {
                             // Verified MIR guarantees initialization at the
                             // source load. The loop cannot write this slot
                             // through a named store or an exposed address.
@@ -655,7 +669,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     const bytes = module.layoutOf(f.typeOf(id)).size;
                     const expression = prepared.linear(projection.offset) orelse return refused(&report, .unsupported_access, projection.offset);
                     if (bytes > extent or !prepared.bounded(expression, extent - bytes)) return refused(&report, .unsupported_access, id);
-                    try accesses.append(retained, .{ .instruction = id, .address = address, .storage = storage, .origin = origin, .offset = expression.offset, .stride = expression.stride, .bytes = bytes, .extent = extent, .writes = writes, .guarded = !cfg.dominates(block, latch) });
+                    try accesses.append(retained, .{ .instruction = id, .address = address, .storage = storage, .origin = origin, .offset = expression.offset, .stride = expression.stride, .bytes = bytes, .extent = extent, .writes = writes, .guarded = dominated_latches[block.index()] != latch_count });
                     if (!writes) roles[id.index()] = .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
                 },
                 .call, .call_indirect => {
@@ -753,6 +767,6 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     for (roles, live.?) |*role, needed| {
         if (!needed) role.* = null;
     }
-    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .header = header, .latch = latch, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .initialize = initialize, .step = step, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .checked = try checked.toOwnedSlice(retained), .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
+    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .header = header, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .checked = try checked.toOwnedSlice(retained), .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
     return report;
 }

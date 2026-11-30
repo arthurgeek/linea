@@ -637,8 +637,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             const inverse = try combineMask(&operations, "xori", condition, all.?);
             const accepted = try combineMask(&operations, "andi", incoming, condition);
             const rejected = try combineMask(&operations, "andi", incoming, inverse);
-            try addIncomingMask(&operations, &masks[branch.then_block.index()], accepted);
-            try addIncomingMask(&operations, &masks[branch.else_block.index()], rejected);
+            if (branch.then_block != region.header)
+                try addIncomingMask(&operations, &masks[branch.then_block.index()], accepted);
+            if (branch.else_block != region.header)
+                try addIncomingMask(&operations, &masks[branch.else_block.index()], rejected);
         }
     }
     if (replay) {

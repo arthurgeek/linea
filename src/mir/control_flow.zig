@@ -61,6 +61,34 @@ pub const Facts = struct {
     pub fn predecessors(self: *const Facts, block: BlockId) Predecessors {
         return .{ .next_edge = if (self.reachable(block)) self.pred_first[block.index()] else none, .links = self.pred_next, .blocks = self.pred_block };
     }
+
+    /// Marks the union of natural loops for all reachable backedges to the
+    /// header. Returns an incoming block that bypasses header dominance.
+    pub fn markNaturalLoop(self: *const Facts, gpa: std.mem.Allocator, header: BlockId, inside: []bool) !?BlockId {
+        @memset(inside, false);
+        inside[header.index()] = true;
+        var pending: std.ArrayList(BlockId) = .empty;
+        defer pending.deinit(gpa);
+        var incoming = self.predecessors(header);
+        while (incoming.next()) |previous| {
+            if (!inside[previous.index()] and self.dominates(header, previous)) {
+                inside[previous.index()] = true;
+                try pending.append(gpa, previous);
+            }
+        }
+        while (pending.pop()) |block| {
+            var predecessors_of_block = self.predecessors(block);
+            while (predecessors_of_block.next()) |previous| {
+                if (!self.dominates(header, previous)) return previous;
+                if (!inside[previous.index()]) {
+                    inside[previous.index()] = true;
+                    try pending.append(gpa, previous);
+                }
+            }
+        }
+        return null;
+    }
+
     pub const Children = struct {
         next_block: u32,
         links: []const u32,
