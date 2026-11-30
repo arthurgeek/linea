@@ -2774,10 +2774,11 @@ bounds and independence, complete packets execute as vectors. Otherwise the
 original scalar traversal preserves its access and failure order. A compiler
 that cannot construct the vector implementation must still diagnose the request.
 When a lifted loop has a lane-dependent exit, each lane preserves its own
-iteration order, state and exit result. A packet may replay in scalar order
-when the compiler's bound on speculative loop work would be exceeded. Replay
-starts at the first uncommitted element and retains the original success and
-failure behavior.
+iteration order, state and exit result. A packet can stage writes until its
+checks succeed. A checked failure or exhaustion of the speculative loop budget
+discards the staged writes and replays from the first uncommitted element in
+scalar order. Replay retains the original success and failure behavior
+([ADR 0327](adr/0327-callers-request-a-general-simd-execution-domain.md)).
 
 The qualifier does not change typing, inference, constant folding, indexing,
 swizzles, ownership, trait selection or settlement. The existing array rules
@@ -2806,9 +2807,10 @@ selects vector widths from the compilation target separately from source
 qualification. Admitted computations become vector operations before automatic
 vectorization; the target backend legalizes those operations and exact tails.
 It never rounds a three-element object's access up to four elements. Checked
-integer intermediates use twice the scalar width; the target may legalize these
-operations into multiple instructions. Physical vector register alignment does
-not change the array's public storage alignment.
+integer intermediates retain enough information to detect the original scalar
+operation's overflow. The backend may use widened arithmetic, overflow-reporting
+operations or equivalent legal instructions. Physical vector register alignment
+does not change the array's public storage alignment.
 
 A numeric array selects components with one to four letters from `xyzw` or
 `rgba`; the two naming families cannot mix in one selection. The letters

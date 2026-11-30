@@ -1,6 +1,6 @@
 Qualified callers construct vector entries for ordinary user-authored indexed
 loops, including scalar temporaries and transitive helpers. Inspection occurs
-before LLVM's automatic or forced vectorization preparation.
+before LLVM's automatic vectorization.
 
   $ linea dump-mlir --function=transform "$LINEA_ROOT/tests/codegen/simd_user_indexed_loop.lin" > indexed.mlir
   $ awk -v source=transform -v expected=2 -f "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/packed_entries.awk" indexed.mlir
