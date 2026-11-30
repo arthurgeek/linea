@@ -1,8 +1,18 @@
 # Mandelbrot in an SDL window
 
-An ordinary Linea function computes the escape count and selects the RGB color
-for each pixel on a Vulkan device. The result is downloaded, unpacked to RGBA,
-and shown in a resizable SDL window. Close the window or press Escape to quit.
+One ordinary Linea function computes the escape count for every point. The
+window renders at the drawable's physical pixel size and recomputes the
+viewport when resized. Standard-density windows average four subpixel samples
+per pixel. HiDPI windows sample every physical pixel. Different escape counts
+get distinct shades.
+
+- Scroll to zoom at the cursor. Press **R** to reset the view.
+- Press **1** for four CPU workers, **2** for Vulkan, or **3** for four CPU
+  workers with explicit SIMD. The viewport stays in place when you switch.
+- Press **Escape** or close the window to quit.
+
+The overlay reports the mode and the rate implied by the last frame's
+compute and upload time. The window only computes a new frame when needed.
 
 The development shell supplies SDL3 and the Vulkan tools. From the repository
 root with a built Linea compiler, run:
@@ -15,10 +25,11 @@ Add `-- --once` to present one frame and exit, or `-- --headless` to render
 the GPU frame into an SDL memory surface and verify the result without a
 display. Use `-- --ascii` to draw the terminal view on the CPU.
 
-Use `-- --simd` to compute the same colors with explicit CPU SIMD. The CPU
+Use `-- --simd` to start with the four-worker CPU SIMD renderer. The CPU
 path can also present one frame with `-- --simd --once` or render to an SDL
 memory surface with `-- --simd --headless`. Both modes use the same ordinary
-escape function, including its per-pixel early exit.
+escape function, including its per-pixel early exit. If Vulkan is unavailable,
+the interactive window starts in CPU SIMD mode.
 
 The test suites work on headless machines. The SDL library test presents and
 checks a known RGBA image in memory without requiring a GPU. The application

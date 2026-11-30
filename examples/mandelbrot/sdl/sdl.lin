@@ -12,7 +12,6 @@ pub enum WindowError {
 
 @copyable
 pub enum Presentation {
-    Window,
     Once,
     Headless,
 }
@@ -26,7 +25,6 @@ pub fn show_rgba(pixels: mem.Slice[UInt8], width: UInt64, height: UInt64, presen
     }
 
     let mode: UInt8 = match presentation {
-        Window => 0,
         Once => 1,
         Headless => 2,
     }
@@ -46,4 +44,94 @@ test "the SDL wrapper rejects a short frame before visiting SDL" {
 test "SDL renders the exact RGBA bytes without a display" {
     let pixels: [UInt8; 16] = [1, 2, 3, 4, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
     testing.assert_eq(show_rgba(pixels.as_slice(), 2, 2, .Headless), .Ok(()), "SDL changed the frame")?
+}
+
+// The standalone application's main thread owns the SDL lifecycle.
+@(opaque, linear)
+type WindowHandle = UInt64
+
+@(opaque, linear)
+struct Window {
+    handle: WindowHandle,
+}
+
+@(copyable, derive(Equatable))
+pub enum RenderMode {
+    Cpu,
+    Vulkan,
+    Simd,
+}
+
+pub enum Event {
+    Quit,
+    Resize,
+    Reset,
+    Zoom(Float32, Float32, Bool),
+    Select(RenderMode),
+}
+
+extern fn mandelbrot_sdl_open(inout handle: UInt64) -> Int32
+
+extern fn mandelbrot_sdl_close(sink handle: WindowHandle) -> Int32
+
+extern fn mandelbrot_sdl_begin(handle: WindowHandle, inout width: UInt64, inout height: UInt64, inout supersample: UInt8) -> Int32
+
+extern fn mandelbrot_sdl_draw(handle: WindowHandle, pixels: ffi.Bytes, length: UInt64, width: UInt64, height: UInt64, mode: UInt8) -> Int32
+
+extern fn mandelbrot_sdl_event(handle: WindowHandle, inout x: UInt32, inout y: UInt32) -> Int32
+
+impl Window {
+    pub fn open() -> Result[Window, WindowError] {
+        var handle = UInt64(0)
+        match mandelbrot_sdl_open(&handle) {
+            0 => .Ok(Window { handle = WindowHandle(handle) }),
+            1 => .Err(.Unavailable),
+            _ => .Err(.PresentationFailed),
+        }
+    }
+
+    pub fn begin_frame(inout self: Self) -> Result[(UInt64, UInt64, Bool), WindowError] {
+        var width = UInt64(0)
+        var height = UInt64(0)
+        var supersample = UInt8(0)
+        if mandelbrot_sdl_begin(self.handle, &width, &height, &supersample) != 0 {
+            return .Err(.PresentationFailed)
+        }
+        .Ok((width, height, supersample != 0))
+    }
+
+    pub fn draw(inout self: Self, pixels: mem.Slice[UInt8], width: UInt64, height: UInt64, mode: RenderMode) -> Result[(), WindowError] {
+        let code: UInt8 = match mode {
+            Cpu => 0,
+            Vulkan => 1,
+            Simd => 2,
+        }
+        if mandelbrot_sdl_draw(self.handle, ffi.bytes_of(pixels), pixels.length(), width, height, code) != 0 {
+            return .Err(.PresentationFailed)
+        }
+        .Ok(())
+    }
+
+    pub fn wait(inout self: Self) -> Result[Event, WindowError] {
+        var x = UInt32(0)
+        var y = UInt32(0)
+        match mandelbrot_sdl_event(self.handle, &x, &y) {
+            0 => .Ok(.Quit),
+            1 => .Ok(.Resize),
+            2 => .Ok(.Reset),
+            3 => .Ok(.Zoom(Float32.from_bits(x), Float32.from_bits(y), true)),
+            4 => .Ok(.Zoom(Float32.from_bits(x), Float32.from_bits(y), false)),
+            5 => .Ok(.Select(.Cpu)),
+            6 => .Ok(.Select(.Vulkan)),
+            7 => .Ok(.Select(.Simd)),
+            _ => .Err(.PresentationFailed),
+        }
+    }
+}
+
+impl Release for Window {
+    fn release(sink self: Self) {
+        let Window { handle } = self
+        let _ = mandelbrot_sdl_close(handle)
+    }
 }

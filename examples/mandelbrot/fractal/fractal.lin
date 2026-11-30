@@ -66,3 +66,71 @@ test "the grid covers the viewport in screen order" {
     testing.assert_eq(imaginary_at(1, 3), Float32(0.0), "the middle row is on the real axis")?
     testing.assert_eq(imaginary_at(2, 3), Float32(-1.2), "the last row is on the bottom edge")?
 }
+
+test "resizing keeps equal real and imaginary pixel spacing" {
+    let view = Viewport.initial()
+    let real_step = view.real(3, 8, 4) - view.real(2, 8, 4)
+    let imaginary_step = view.imaginary(1, 4) - view.imaginary(2, 4)
+    testing.assert(real_step - imaginary_step < 0.000001 && imaginary_step - real_step < 0.000001, "the resized view stretches the fractal")?
+}
+
+test "off-center zoom keeps the same point under the cursor" {
+    let view = Viewport.initial()
+    let zoomed = view.zoom(0.75, 0.125, 2.0, true)
+    let real_error = zoomed.real_at_fraction(0.75, 2.0) - view.real_at_fraction(0.75, 2.0)
+    let imaginary_error = zoomed.imaginary_at_fraction(0.125) - view.imaginary_at_fraction(0.125)
+    testing.assert(real_error < 0.000001 && real_error > -0.000001, "the real cursor coordinate moved")?
+    testing.assert(imaginary_error < 0.000001 && imaginary_error > -0.000001, "the imaginary cursor coordinate moved")?
+    testing.assert(zoomed.real_at_fraction(0.0, 2.0) > view.real_at_fraction(0.0, 2.0), "the visible interval did not shrink")?
+}
+
+@copyable
+pub struct Viewport {
+    center_real: Float32,
+    center_imaginary: Float32,
+    span: Float32,
+}
+
+impl Viewport {
+    pub fn initial() -> Self {
+        Viewport { center_real = -0.65, center_imaginary = 0.0, span = 2.4 }
+    }
+
+    fn real_at_fraction(self: Self, x: Float32, aspect: Float32) -> Float32 {
+        self.center_real + (x - 0.5) * aspect * self.span
+    }
+
+    fn imaginary_at_fraction(self: Self, y: Float32) -> Float32 {
+        self.center_imaginary + (0.5 - y) * self.span
+    }
+
+    pub fn real(self: Self, column: UInt64, width: UInt64, height: UInt64) -> Float32 {
+        self.real_at_fraction((Float32(column) + 0.5) / Float32(width), Float32(width) / Float32(height))
+    }
+
+    pub fn imaginary(self: Self, row: UInt64, height: UInt64) -> Float32 {
+        self.imaginary_at_fraction((Float32(row) + 0.5) / Float32(height))
+    }
+
+    pub fn zoom(self: Self, x: Float32, y: Float32, aspect: Float32, inward: Bool) -> Self {
+        let proposed = if inward {
+            self.span * 0.8
+        } else {
+            self.span / 0.8
+        }
+        // The finite range keeps ordinary Float32 coordinates useful.
+        let span = if proposed < 0.002 {
+            0.002
+        } else if proposed > 12.0 {
+            12.0
+        } else {
+            proposed
+        }
+        let change = self.span - span
+        Viewport {
+            center_real = self.center_real + (x - 0.5) * aspect * change,
+            center_imaginary = self.center_imaginary + (0.5 - y) * change,
+            span = span,
+        }
+    }
+}

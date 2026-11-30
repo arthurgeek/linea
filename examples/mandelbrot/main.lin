@@ -1,17 +1,20 @@
-// Compute color on the GPU or CPU SIMD and present the image in SDL.
+// Compute color on the CPU or GPU and present the image in SDL.
 import fractal
 import sdl
 import std.env
 import std.gpu
 import std.io
 import std.mem
+import std.task
 import std.testing
 
 let width: UInt64 = 640
 
 let height: UInt64 = 512
 
-let pixel_count: UInt64 = width * height
+let tile_width: UInt64 = 128
+
+alias RealTile = [Float32; tile_width]
 
 @derive(Display, Release, From[mem.Oom], From[gpu.GpuError], From[io.IoError], From[sdl.WindowError])
 enum DemoError {
@@ -28,32 +31,40 @@ fn rgb(red: Float32, green: Float32, blue: Float32) -> Float32 {
 }
 
 fn shade(real: Float32, imaginary: Float32) -> Float32 {
-    let rounds = fractal.escape_rounds(real, imaginary)
+    palette(fractal.escape_rounds(real, imaginary))
+}
+
+// Each escape count advances along the gradient. Channel steps are integral
+// so the packed RGB word still fits exactly in the shader's Float32 result.
+fn palette(rounds: Float32) -> Float32 {
     if rounds == fractal.round_limit() {
         return rgb(9.0, 7.0, 28.0)
     }
     if rounds <= 1.0 {
         return rgb(16.0, 0.0, 43.0)
     }
-    if rounds <= 3.0 {
-        return rgb(36.0, 0.0, 70.0)
-    }
     if rounds <= 5.0 {
-        return rgb(90.0, 24.0, 154.0)
+        let step = rounds - 2.0
+        return rgb(26.0 + 16.0 * step, 8.0 * step, 57.0 + 32.0 * step)
     }
     if rounds <= 8.0 {
-        return rgb(157.0, 78.0, 221.0)
+        let step = rounds - 6.0
+        return rgb(99.0 + 29.0 * step, 42.0 + 18.0 * step, 170.0 + 25.0 * step)
     }
     if rounds <= 13.0 {
-        return rgb(224.0, 170.0, 255.0)
+        let step = rounds - 9.0
+        return rgb(172.0 + 13.0 * step, 90.0 + 20.0 * step, 228.0 + 6.0 * step)
     }
     if rounds <= 21.0 {
-        return rgb(255.0, 175.0, 204.0)
+        let step = rounds - 14.0
+        return rgb(227.0 + 4.0 * step, 172.0 + step, 249.0 - 6.0 * step)
     }
     if rounds <= 34.0 {
-        return rgb(255.0, 209.0, 102.0)
+        let step = rounds - 22.0
+        return rgb(255.0, 181.0 + 2.0 * step, 198.0 - 8.0 * step)
     }
-    rgb(255.0, 237.0, 184.0)
+    let step = rounds - 35.0
+    rgb(255.0, 209.0 + step, 104.0 + 3.0 * step)
 }
 
 fn rgba_byte(color: Float32, channel: UInt64) -> UInt8 {
@@ -66,10 +77,10 @@ fn rgba_byte(color: Float32, channel: UInt64) -> UInt8 {
     }
 }
 
-fn gpu_pixels() -> Result[mem.Vec[UInt8], DemoError] {
-    defer let device = gpu.Device.open()?
-    defer let real_grid = mem.Vec.from_fn(pixel_count, |index| fractal.real_at(index % width, width))?
-    defer let imaginary_grid = mem.Vec.from_fn(pixel_count, |index| fractal.imaginary_at(index / width, height))?
+fn gpu_pixels(device: gpu.Device, view: fractal.Viewport, width: UInt64, height: UInt64) -> Result[mem.Vec[UInt8], DemoError] {
+    let pixel_count = width * height
+    defer let real_grid = mem.Vec.from_fn(pixel_count, [view, width, height] |index| view.real(index % width, width, height))?
+    defer let imaginary_grid = mem.Vec.from_fn(pixel_count, [view, width, height] |index| view.imaginary(index / width, height))?
     defer let real = device.upload(real_grid.as_slice(), [height, width])?
     defer let imaginary = device.upload(imaginary_grid.as_slice(), [height, width])?
     defer let image = real.zip_with(imaginary, shade)?
@@ -77,33 +88,127 @@ fn gpu_pixels() -> Result[mem.Vec[UInt8], DemoError] {
     .Ok(mem.Vec.from_fn(pixel_count * 4, [colors] |index| rgba_byte(colors[index / 4], index % 4))?)
 }
 
-fn shade_row(real: [Float32; width], imaginary: Float32) -> [Float32; width] {
-    var colors: [Float32; width] = mem.filled(0.0)
-    for x in UInt64(0)..width {
+fn shade_tile(real: RealTile, imaginary: Float32) -> RealTile {
+    var colors: RealTile = mem.filled(0.0)
+    for x in UInt64(0)..tile_width {
         colors[x] = shade(real[x], imaginary)
     }
     colors
 }
 
-fn simd_pixels() -> Result[mem.Vec[UInt8], DemoError] {
-    var real: [Float32; width] = mem.filled(0.0)
-    for x in UInt64(0)..width {
-        real[x] = fractal.real_at(x, width)
+struct ColorTile {
+    colors: RealTile,
+}
+
+impl Release for ColorTile {
+    fn release(sink self: Self) {
+        let ColorTile { colors: _ } = self
     }
-    let requested: @simd [Float32; width] = real
-    var pixels = mem.Vec.filled(pixel_count * 4, UInt8(0))?
-    for y in UInt64(0)..height {
-        let row = shade_row(requested, fractal.imaginary_at(y, height))
-        for x in UInt64(0)..width {
-            let color = row[x]
-            let first = (y * width + x) * 4
-            pixels[first] = rgba_byte(color, 0)
-            pixels[first + 1] = rgba_byte(color, 1)
-            pixels[first + 2] = rgba_byte(color, 2)
-            pixels[first + 3] = rgba_byte(color, 3)
+}
+
+fn cpu_pixels(view: fractal.Viewport, width: UInt64, height: UInt64, simd: Bool) -> Result[mem.Vec[UInt8], mem.Oom] {
+    let tiles_per_row = (width + tile_width - 1) / tile_width
+    let work = mem.Vec.from_fn(tiles_per_row * height, |index| index)?
+    defer let tiles = task.map(
+        .Threads(4),
+        work,
+        [sink view = copy(view), sink width = width, sink height = height, sink simd = simd, sink tiles_per_row = tiles_per_row] |sink index| {
+            let first_column = (index % tiles_per_row) * tile_width
+            let ordinate = view.imaginary(index / tiles_per_row, height)
+            var real: RealTile = mem.filled(0.0)
+            for x in UInt64(0)..tile_width {
+                let column = first_column + x
+                if column < width {
+                    real[x] = view.real(column, width, height)
+                }
+            }
+            if simd {
+                let requested: @simd [Float32; tile_width] = real
+                return ColorTile { colors = shade_tile(requested, ordinate) }
+            }
+            ColorTile { colors = shade_tile(real, ordinate) }
+        },
+    )
+    mem.Vec.from_fn(
+        width * height * 4,
+        [tiles, width, tiles_per_row] |index| {
+            let pixel = index / 4
+            let column = pixel % width
+            let tile = pixel / width * tiles_per_row + column / tile_width
+            rgba_byte(tiles[tile].colors[column % tile_width], index % 4)
+        },
+    )
+}
+
+fn render_pixels(view: fractal.Viewport, width: UInt64, height: UInt64, mode: sdl.RenderMode, device: Result[gpu.Device, gpu.GpuError]) -> Result[mem.Vec[UInt8], DemoError] {
+    match mode {
+        Cpu => .Ok(cpu_pixels(view, width, height, false)?),
+        Vulkan => match read device {
+            Ok(available) => gpu_pixels(available, view, width, height),
+            Err(error) => .Err(.Device(copy(error))),
+        },
+        Simd => .Ok(cpu_pixels(view, width, height, true)?),
+    }
+}
+
+fn downsample(samples: mem.Slice[UInt8], width: UInt64, height: UInt64) -> Result[mem.Vec[UInt8], mem.Oom] {
+    let pitch = width * 8
+    mem.Vec.from_fn(
+        width * height * 4,
+        [samples, width, pitch] |byte| {
+            let pixel = byte / 4
+            let top_left = (pixel / width) * 2 * pitch + (pixel % width) * 8 + byte % 4
+            let bottom_left = top_left + pitch
+            let sum = UInt32(samples[top_left]) + UInt32(samples[top_left + 4]) + UInt32(samples[bottom_left]) + UInt32(samples[bottom_left + 4])
+            UInt8((sum + 2) / 4)
+        },
+    )
+}
+
+fn window_pixels(view: fractal.Viewport, width: UInt64, height: UInt64, supersample: Bool, mode: sdl.RenderMode, device: Result[gpu.Device, gpu.GpuError]) -> Result[mem.Vec[UInt8], DemoError] {
+    if supersample {
+        defer let samples = render_pixels(view, width * 2, height * 2, mode, device)?
+        return .Ok(downsample(samples.as_slice(), width, height)?)
+    }
+    render_pixels(view, width, height, mode, device)
+}
+
+fn show_window(initial_mode: sdl.RenderMode) -> Result[(), DemoError] {
+    defer var window = sdl.Window.open()?
+    var view = fractal.Viewport.initial()
+    defer let device = gpu.Device.open()
+    var mode = initial_mode
+    if mode == .Vulkan && device.is_err() {
+        io.eprintln("Vulkan unavailable. Using CPU SIMD.")
+        mode = .Simd
+    }
+    while true {
+        let (width, height, supersample) = &window.begin_frame()?
+        if width != 0 && height != 0 {
+            defer let pixels = window_pixels(view, width, height, supersample, mode, device)?
+            &window.draw(pixels.as_slice(), width, height, mode)?
+        }
+        match &window.wait()? {
+            Quit => break,
+            Resize => {},
+            Reset => {
+                view = fractal.Viewport.initial()
+            },
+            Zoom(x, y, inward) => {
+                if width != 0 && height != 0 {
+                    view = view.zoom(x, y, Float32(width) / Float32(height), inward)
+                }
+            },
+            Select(selected) => {
+                if selected == .Vulkan && device.is_err() {
+                    io.eprintln("Vulkan unavailable. Keeping the current renderer.")
+                } else {
+                    mode = selected
+                }
+            },
         }
     }
-    .Ok(pixels)
+    .Ok(())
 }
 
 fn main() -> Result[UInt8, DemoError] {
@@ -117,20 +222,40 @@ fn main() -> Result[UInt8, DemoError] {
     } else {
         argument
     }
+    let mode: sdl.RenderMode = if simd {
+        .Simd
+    } else {
+        .Vulkan
+    }
     let presentation: sdl.Presentation = if display == .Some("--headless") {
         .Headless
     } else if display == .Some("--once") {
         .Once
     } else {
-        .Window
+        show_window(mode)?
+        return .Ok(0)
     }
-    defer let pixels = if simd {
-        simd_pixels()?
+    defer let device = if simd {
+        .Err(gpu.GpuError.Unavailable)
     } else {
-        gpu_pixels()?
+        gpu.Device.open()
     }
+    defer let pixels = window_pixels(fractal.Viewport.initial(), width, height, true, mode, device)?
     sdl.show_rgba(pixels.as_slice(), width, height, presentation)?
     .Ok(0)
+}
+
+test "ordinary CPU and SIMD render the same zoomed frame including partial tiles" {
+    let width = UInt64(131)
+    let height = UInt64(47)
+    let view = fractal.Viewport.initial().zoom(0.42, 0.67, Float32(width) / Float32(height), true)
+    defer let scalar = cpu_pixels(view, width, height, false).unwrap()
+    defer let packed = cpu_pixels(view, width, height, true).unwrap()
+    testing.assert_eq(packed.length(), width * height * 4, "the resized pixel buffer has the wrong length")?
+    for index in UInt64(0)..packed.length() {
+        testing.assert_eq(packed[index], scalar[index], "SIMD changed an RGBA byte")?
+    }
+    .Ok(())
 }
 
 test "packed colors unpack into RGBA byte order" {
@@ -147,7 +272,7 @@ test "the GPU shader selects the expected colors" {
     }
     let real = [Float32(0.0), 3.0, 1.0]
     let imaginary = [Float32(0.0), 0.0, 0.0]
-    let expected: [UInt8; 12] = [9, 7, 28, 255, 16, 0, 43, 255, 36, 0, 70, 255]
+    let expected: [UInt8; 12] = [9, 7, 28, 255, 16, 0, 43, 255, 42, 8, 89, 255]
     defer let x = device.upload(real.as_slice(), [UInt64(3)]).unwrap()
     defer let y = device.upload(imaginary.as_slice(), [UInt64(3)]).unwrap()
     defer let image = x.zip_with(y, shade).unwrap()
@@ -155,6 +280,61 @@ test "the GPU shader selects the expected colors" {
     testing.assert_eq(colors.length(), UInt64(3), "GPU pixel count")?
     for index in UInt64(0)..expected.length() {
         testing.assert_eq(rgba_byte(colors[index / 4], index % 4), expected[index], "GPU color or RGBA channel differs")?
+    }
+    .Ok(())
+}
+
+test "supersampling averages the four subpixels of each output channel" {
+    let samples: [UInt8; 32] = [
+        0,
+        0,
+        0,
+        255,
+        0,
+        8,
+        0,
+        255,
+        128,
+        32,
+        16,
+        255,
+        128,
+        32,
+        16,
+        255,
+        0,
+        16,
+        0,
+        255,
+        255,
+        24,
+        0,
+        255,
+        128,
+        32,
+        16,
+        255,
+        128,
+        32,
+        16,
+        255,
+    ]
+    let expected: [UInt8; 8] = [64, 12, 0, 255, 128, 32, 16, 255]
+    defer let filtered = downsample(samples.as_slice(), 2, 1).unwrap()
+    testing.assert_eq(filtered.length(), expected.length(), "the filtered extent changed")?
+    for index in UInt64(0)..expected.length() {
+        testing.assert_eq(filtered[index], expected[index], "the filter selected the wrong subpixels")?
+    }
+    .Ok(())
+}
+
+test "distinct escape counts have distinct palette colors" {
+    for rounds in UInt64(1)..64 {
+        let color = palette(Float32(rounds))
+        testing.assert(color >= 0.0 && color <= 16777215.0, "the palette exceeds packed RGB")?
+        for previous in UInt64(1)..rounds {
+            testing.assert(color != palette(Float32(previous)), "two escape counts use the same color")?
+        }
     }
     .Ok(())
 }

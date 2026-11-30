@@ -13,13 +13,13 @@ with Vulkan compute for GPU execution. Linea is unreleased and changes without n
 
 ## Showcase: GPU Mandelbrot in an SDL window
 
-The [Mandelbrot example](examples/mandelbrot/) draws a 640 × 512 image in a
-resizable SDL3 window using Vulkan or CPU SIMD. The renderer and benchmarks
-share one ordinary escape-count function. Benchmarks exercise single-threaded
-CPU execution, concurrent CPU workers, CPU SIMD, concurrent workers using
-SIMD, and Vulkan. SIMD lanes and GPU invocations can exit the loop at different
-iterations. Linea compiles the shader and the ordinary functions it calls to
-SPIR-V.
+The [Mandelbrot example](examples/mandelbrot/) renders at the SDL3 window's
+pixel size, including on HiDPI displays. Scroll over any point to zoom.
+Press **1** for four CPU workers, **2** for Vulkan, or **3** for four CPU
+workers with explicit SIMD. The overlay shows the active mode and render FPS.
+The renderer and benchmarks share one ordinary escape-count function. SIMD
+lanes and GPU invocations can exit the loop at different iterations. Linea
+compiles the shader and the ordinary functions it calls to SPIR-V.
 
 ![Mandelbrot rendered by the Linea Vulkan compute shader in an SDL3 window](examples/mandelbrot/mandelbrot.png)
 
@@ -27,8 +27,8 @@ SPIR-V.
 nix develop -c linea run -O3 examples/mandelbrot
 ```
 
-Add `-- --simd` to render with CPU SIMD, or `-- --simd --headless` to
-render and verify the image on an SDL memory surface.
+Add `-- --simd` to start the window in CPU SIMD mode. Use `-- --simd --headless`
+to render and verify one image on an SDL memory surface.
 
 The shared [escape function](examples/mandelbrot/fractal/fractal.lin) uses
 mutable local values and an ordinary early exit.
@@ -76,8 +76,8 @@ and Vulkan through MoltenVK on November 30, 2026 (checkout `b254c228`).
 Other local test jobs were stopped before the run. Each sample generates a
 640 × 360 escape-count frame with up to 64 rounds per pixel and includes
 output allocation and release. The GPU cases reuse uploaded coordinates and
-wait for computation to complete. The readback case also allocates host output
-and downloads the result. Coloring and window
+wait for computation to complete. The readback case
+also allocates host output and downloads the result. Coloring and window
 presentation are outside the measurements.
 
 | Execution | Reported (ms) | Min (ms) | P90 (ms) |
