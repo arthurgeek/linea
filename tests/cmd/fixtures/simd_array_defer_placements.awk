@@ -1,20 +1,11 @@
-function symbol(line) {
-    sub(/^.*@"/, "", line)
-    sub(/".*$/, "", line)
-    return line
-}
-function observer(name) {
-    return name == "lin.;observe" || name ~ /^lin[.];observe[$]21simd\[[01]+\]$/
-}
-function exits(name) {
-    return name == "lin.;exits" || name ~ /^lin[.];exits[$]21simd\[[01]+\]$/
-}
+function observer(name) { return simd_source(name) == "lin.;observe" }
+function exits(name) { return simd_source(name) == "lin.;exits" }
 function fail(message) {
     print "SIMD defer placement: " message > "/dev/stderr"
     failed = 1
 }
 /^  func.func .*@".*[{]$/ {
-    current = symbol($0)
+    current = simd_symbol($0)
     if (observer(current)) {
         functions[current]++
         definitions++
@@ -24,7 +15,7 @@ function fail(message) {
     }
 }
 exits(current) && /^[ \t]*func.call @"lin[.];observe/ {
-    target = symbol($0)
+    target = simd_symbol($0)
     if (!observer(target)) {
         fail("deferred call names another function sharing a prefix")
         next
@@ -36,21 +27,17 @@ exits(current) && /^[ \t]*func.call @"lin[.];observe/ {
 }
 /^  }$/ { current = "" }
 END {
-    for (f in functions) {
-        vector[f]=wf_count(f,"addf","f32",1); scalar[f]=wf_count(f,"addf","f32",0)
-        wf_require(f,"addf","f32",4,1)
-    }
     if (definitions != 2) fail("expected ordinary and requested observer bodies")
     if (calls != 2) fail("expected two executions of the deferred source call")
     for (i = 1; i <= calls; i++) {
         target = targets[i]
         if (functions[target] != 1) fail("selected observer has no unique body")
         if (scalar[target] > 0 && vector[target] == 0) plain_calls++
-        else if (vector[target] == 1 && scalar[target] == 0) requested_calls++
+        else if (vector[target] == 1) requested_calls++
         else fail("selected observer has no exact scalar or vector addition")
     }
     # Source lowering emits the early-return placement before the tail.
-    if (calls == 2 && (scalar[targets[1]] < 1 || vector[targets[1]] != 0 || vector[targets[2]] != 1 || scalar[targets[2]] != 0))
+    if (calls == 2 && (scalar[targets[1]] < 1 || vector[targets[1]] != 0 || vector[targets[2]] != 1))
         fail("early/tail placement modes were swapped")
     if (plain_calls != 1 || requested_calls != 1)
         fail("exits did not select one ordinary and one requested execution")

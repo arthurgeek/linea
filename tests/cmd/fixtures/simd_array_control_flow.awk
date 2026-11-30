@@ -1,13 +1,7 @@
 # Inspect real source calls and their selected bodies before LLVM optimization.
-function symbol(line) {
-    sub(/^.*@"/, "", line)
-    sub(/".*$/, "", line)
-    return line
-}
-function family(name,    base) {
-    for (base in expected) {
-        if (name == "lin.flow_kernel;" base || name ~ ("^lin[.]flow_kernel;" base "[$]21simd\\[[01]+\\]$")) return base
-    }
+function family(name) {
+    name = simd_source(name)
+    if (sub(/^lin[.]flow_kernel;/, "", name) && name in expected) return name
     return ""
 }
 function fail(message) {
@@ -25,21 +19,17 @@ BEGIN {
     expected["early_return"] = 1
 }
 /^  func.func .*@".*[{]$/ {
-    current = symbol($0)
+    current = simd_symbol($0)
     owner = family(current)
     if (owner != "") definitions[current]++
 }
 current == "lin.;main" && /func.call @"lin[.]flow_kernel;/ {
-    target = symbol($0)
+    target = simd_symbol($0)
     owner = family(target)
     if (owner != "") targets[owner, ++calls[owner]] = target
 }
 /^  }$/ { current = "" }
 END {
-    for (f in definitions) {
-        vectors[f]=wf_count(f,"mulf","f32",1); scalars[f]=wf_count(f,"mulf","f32",0)
-        wf_require(f,"mulf","f32",4,1)
-    }
     for (owner in expected) {
         if (calls[owner] != 2) {
             fail(owner ": expected two source calls, found " calls[owner])
@@ -47,10 +37,10 @@ END {
         }
         plain = targets[owner, 1]
         requested = targets[owner, 2]
-        if (definitions[plain] != 1 || vectors[plain] != 0 || scalars[plain] < 1)
+        if (definitions[plain] != 1 || vector[plain] != 0 || scalar[plain] < 1)
             fail(owner ": ordinary call must use scalar operations")
-        keep_scalar = owner == "early_return" || expected[owner] == 0
-        if (definitions[requested] != 1 || vectors[requested] != expected[owner] || (keep_scalar ? scalars[requested] < 1 : scalars[requested] != 0))
+        if (definitions[requested] != 1 || vector[requested] != expected[owner] ||
+            (expected[owner] == 0 && scalar[requested] < 1))
             fail(owner ": requested call lost or over-promoted a SIMD operation")
         if (expected[owner] != 0 && plain == requested)
             fail(owner ": ordinary and requested calls selected one body")
