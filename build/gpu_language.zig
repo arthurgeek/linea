@@ -54,6 +54,11 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     }
     const benchmark = hardwareTests(b, compiler, runtime, "examples/benchmark_execution", "GPU", &.{"GPU uses the same computation"});
     step.dependOn(&benchmark.step);
+    const mandelbrot = hardwareTests(b, compiler, runtime, "examples/mandelbrot", "GPU", &.{
+        "Mandelbrot GPU matches the CPU frame bit for bit",
+        "the GPU shader selects the expected colors",
+    });
+    step.dependOn(&mandelbrot.step);
     const pipeline = hardwareTests(b, compiler, runtime, "examples/tensor_pipeline.lin", "GPU", &.{
         "GPU pipeline matches the complete host algorithm",
         "GPU arena pipeline preserves the result across reset epochs",
