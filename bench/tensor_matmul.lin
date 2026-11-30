@@ -97,6 +97,11 @@ fn measure(rows: UInt64, inner: UInt64, columns: UInt64) -> Result[bench.Measure
     )
 }
 
+fn main() -> Result[UInt8, testing.Failure] {
+    check_generated(3, 7, 9)?
+    .Ok(0)
+}
+
 bench "tensor CPU matmul alloc compute release 3x7 by 7x9" -> Result[bench.Measurement, MatmulError] {
     measure(3, 7, 9)
 }

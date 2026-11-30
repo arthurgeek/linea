@@ -216,6 +216,12 @@ fn check_search[let count: UInt64](cases: [SearchCase; count]) -> Result[(), tes
     .Ok(())
 }
 
+fn main() -> Result[UInt8, testing.Failure] {
+    check_fold(fold_fixtures())?
+    check_search(search_fixtures())?
+    .Ok(0)
+}
+
 test "fold fixtures agree with independent byte equality and known answers" {
     check_fold(fold_fixtures())?
     check_fold(fold_utf8_fixtures())?

@@ -21152,7 +21152,7 @@ fn checkLaneVectorScopes(gpa: std.mem.Allocator, module: *const @import("../mir/
     defer output.deinit();
     try output.writer.writeAll("module {\n");
     for ([_]@import("../mir/mir.zig").FunctionId{ first, second }) |owner| {
-        try vectors.emitScoped(gpa, &output.writer, module, report, 4, .{ .function = owner, .header = module.functionOf(owner).entry });
+        try vectors.emitScoped(gpa, &output.writer, module, report, 4, .{ .function = owner, .header = module.functionOf(owner).entry }, false);
         const prefix = try std.fmt.allocPrint(gpa, "@linea.lanes.f{d}.b{d}.", .{ owner.index(), module.functionOf(owner).entry.index() });
         defer gpa.free(prefix);
         try testing.expect(std.mem.indexOf(u8, output.written(), prefix) != null);
