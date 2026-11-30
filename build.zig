@@ -1,6 +1,37 @@
 const std = @import("std");
 const test_roots = @import("build/test_roots.zig");
 
+fn installTargetPlanner(step: *std.Build.Step, _: std.Build.Step.MakeOptions) !void {
+    const install: *std.Build.Step.InstallFile = @fieldParentPtr("step", step);
+    const b = step.owner;
+    try step.singleUnchangingWatchInput(install.source);
+    const source_path = install.source.getPath3(b, step);
+    const destination = b.getInstallPath(install.dir, install.dest_rel_path);
+    const cwd: std.Io.Dir = .cwd();
+    const io = b.graph.io;
+    // Nix normalizes timestamps, so different planner binaries can share
+    // every attribute that the regular install step compares.
+    const expected = try source_path.root_dir.handle.readFileAlloc(io, source_path.sub_path, b.allocator, .unlimited);
+    defer b.allocator.free(expected);
+    const previous = cwd.readFileAlloc(io, destination, b.allocator, .limited(expected.len + 1)) catch |err| switch (err) {
+        error.FileNotFound, error.StreamTooLong => null,
+        else => return err,
+    };
+    if (previous) |contents| {
+        defer b.allocator.free(contents);
+        if (std.mem.eql(u8, expected, contents)) {
+            const source_stat = try source_path.root_dir.handle.statFile(io, source_path.sub_path, .{});
+            const destination_stat = try cwd.statFile(io, destination, .{});
+            if (source_stat.permissions == destination_stat.permissions) {
+                step.result_cached = true;
+                return;
+            }
+        }
+    }
+    source_path.root_dir.handle.copyFile(source_path.sub_path, cwd, destination, io, .{ .make_path = true }) catch |err|
+        return step.fail("unable to install target planner from '{f}' to '{s}': {t}", .{ source_path, destination, err });
+}
+
 // Copy the pinned provider unchanged: Zig forbids sharing its source files
 // between the standard-library module and this integer-only entry point.
 // Returns the copy of `convert_slow.zig`, the provider's root.
@@ -2555,7 +2586,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     const target_planner = b.graph.environ_map.get("LINEA_TARGET_PLAN") orelse
         @panic("LINEA_TARGET_PLAN is not set: build inside `nix develop`");
-    b.getInstallStep().dependOn(&b.addInstallFile(.{ .cwd_relative = target_planner }, "bin/linea-target-plan").step);
+    const install_planner = b.addInstallFile(.{ .cwd_relative = target_planner }, "bin/linea-target-plan");
+    install_planner.step.makeFn = installTargetPlanner;
+    b.getInstallStep().dependOn(&install_planner.step);
     const gpu_tests = b.step("test-gpu", "Verify production GPU shaders, runtime and Linea tensor programs");
     if (gpu_checks) |checks| {
         gpu_tests.dependOn(@import("build/gpu_language.zig").add(b, exe.getEmittedBin(), checked_runtime_archive));
