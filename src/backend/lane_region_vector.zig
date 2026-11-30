@@ -25,7 +25,7 @@ pub const Stages = struct {
     /// by this composition. An independent source and destination would
     /// need a different first pass.
     pub fn plan(module: *const mir.Module, selection: Selection, chains: []const ?bulk.Chain) ?Stages {
-        if (selection.report.outcome.accepted.conditional or selection.report.outcome.accepted.checked.len != 0) return null;
+        if (selection.report.outcome.accepted.conditional or selection.report.outcome.accepted.requiresReplay()) return null;
         const root = recurrenceRoot(module, selection) orelse return null;
         const functions = &selection.report.functions.?;
         const chain = chains[functions.recipes[root.index()].function.index()] orelse return null;
@@ -143,7 +143,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
         if (selection.width < 2 or !std.math.isPowerOfTwo(selection.width)) return .{ .row = row, .reason = .shape };
         if (selection.function.index() >= module.functions.len or selection.report.function != selection.function or selection.report.outcome != .accepted) return .{ .row = row, .reason = .source };
         const region = selection.report.outcome.accepted;
-        if (region.checked.len != 0 and selection.stages != null) return .{ .row = row, .reason = .shape };
+        if (region.requiresReplay() and selection.stages != null) return .{ .row = row, .reason = .shape };
         const f = module.functionOf(selection.function);
         if (region.entry == null or region.entry.?.index() >= f.blocks.len or region.header.index() >= f.blocks.len or region.roles.len != f.insts.len or region.loads.len != f.insts.len) return .{ .row = row, .reason = .entry };
         const jump = f.terminatorOf(region.entry.?);
@@ -192,115 +192,6 @@ pub fn emitClones(gpa: Allocator, writer: *std.Io.Writer, module: *const mir.Mod
 
 const vector = @import("lane_vector.zig");
 
-fn combineMask(operations: *vector.Operations, op: []const u8, lhs: vector.Value, rhs: vector.Value) std.Io.Writer.Error!vector.Value {
-    const result = operations.fresh(.bool_, .varying);
-    var buffer: [40]u8 = undefined;
-    try operations.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), op, lhs.text(), rhs.text(), operations.valueType(&buffer, result) });
-    return result;
-}
-
-fn addIncomingMask(operations: *vector.Operations, destination: *?vector.Value, mask: vector.Value) std.Io.Writer.Error!void {
-    destination.* = if (destination.*) |prior| try combineMask(operations, "ori", prior, mask) else mask;
-}
-
-fn recordFailure(operations: *vector.Operations, failed: *?vector.Value, active: ?vector.Value, bad: vector.Value) vector.ComputationError!void {
-    const lanes_bad = try operations.promote(bad, .varying);
-    const failure = if (active) |mask| try combineMask(operations, "andi", mask, lanes_bad) else lanes_bad;
-    try addIncomingMask(operations, failed, failure);
-}
-
-fn rangeFailure(operations: *vector.Operations, raw: vector.Value, target: TypeId) vector.ComputationError!vector.Value {
-    const integer = target.integerInfo().?;
-    // Full-width arithmetic has separate overflow flags. A remaining
-    // full-width conversion fails when the sign bit changes its meaning.
-    if (integer.bits == 64)
-        return integerCompare(operations, "slt", raw, try integerConstant(operations, raw, 0));
-    const bounds = TypeId.boundsOf(integer.signed, integer.bits);
-    const signed = integer.signed and raw.ty.integerInfo().?.signed;
-    const high = try integerCompare(operations, if (signed) "sgt" else "ugt", raw, try integerConstant(operations, raw, @intCast(bounds.max)));
-    if (!signed) return high;
-    const low = try integerCompare(operations, "slt", raw, try integerConstant(operations, raw, @intCast(bounds.min)));
-    const failure = operations.fresh(.bool_, raw.role);
-    var buffer: [40]u8 = undefined;
-    try operations.w.print("    {s} = arith.ori {s}, {s} : {s}\n", .{ failure.text(), high.text(), low.text(), operations.valueType(&buffer, failure) });
-    return failure;
-}
-
-fn fullWidthFailure(operations: *vector.Operations, tag: mir.Inst.Tag, value: vector.Value, operands: [2]?vector.Value) vector.ComputationError!vector.Value {
-    // The LLVM overflow operations produce a wrapped value and a failure bit
-    // for each lane. The packet still decides whether any failure was active.
-    const lhs = try operations.promote(operands[0].?, value.role);
-    const rhs = try operations.promote(operands[1].?, value.role);
-    const flag = operations.fresh(.bool_, value.role);
-    const aggregate = operations.fresh(value.ty, value.role);
-    var value_buffer: [40]u8 = undefined;
-    var mask_buffer: [40]u8 = undefined;
-    const ty = operations.valueType(&value_buffer, value);
-    const mask = operations.valueType(&mask_buffer, flag);
-    try operations.w.print("    {s} = \"llvm.intr.{s}{s}.with.overflow\"({s}, {s}) : ({s}, {s}) -> !llvm.struct<({s}, {s})>\n", .{
-        aggregate.text(), if (value.ty.integerInfo().?.signed) "s" else "u", @tagName(tag), lhs.text(), rhs.text(), ty, ty, ty, mask,
-    });
-    try operations.w.print("    {s} = llvm.extractvalue {s}[0] : !llvm.struct<({s}, {s})>\n", .{ value.text(), aggregate.text(), ty, mask });
-    try operations.w.print("    {s} = llvm.extractvalue {s}[1] : !llvm.struct<({s}, {s})>\n", .{ flag.text(), aggregate.text(), ty, mask });
-    return flag;
-}
-
-fn integerConstant(operations: *vector.Operations, like: vector.Value, number: i64) std.Io.Writer.Error!vector.Value {
-    const result = operations.fresh(like.ty, like.role);
-    var buffer: [40]u8 = undefined;
-    const ty = operations.valueType(&buffer, result);
-    if (result.role == .varying)
-        try operations.w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ result.text(), number, ty })
-    else
-        try operations.w.print("    {s} = arith.constant {d} : {s}\n", .{ result.text(), number, ty });
-    return result;
-}
-
-fn integerCompare(operations: *vector.Operations, predicate: []const u8, lhs: vector.Value, rhs: vector.Value) std.Io.Writer.Error!vector.Value {
-    const result = operations.fresh(.bool_, lhs.role);
-    var buffer: [40]u8 = undefined;
-    try operations.w.print("    {s} = arith.cmpi {s}, {s}, {s} : {s}\n", .{ result.text(), predicate, lhs.text(), rhs.text(), operations.valueType(&buffer, lhs) });
-    return result;
-}
-
-fn safeDivisor(operations: *vector.Operations, divisor: vector.Value, bad: vector.Value) std.Io.Writer.Error!vector.Value {
-    const result = operations.fresh(divisor.ty, divisor.role);
-    const one = try integerConstant(operations, divisor, 1);
-    var buffer: [40]u8 = undefined;
-    const ty = operations.valueType(&buffer, divisor);
-    var predicate_buffer: [40]u8 = undefined;
-    if (bad.role == .varying)
-        try operations.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ result.text(), bad.text(), one.text(), divisor.text(), operations.valueType(&predicate_buffer, bad), ty })
-    else
-        try operations.w.print("    {s} = arith.select {s}, {s}, {s} : {s}\n", .{ result.text(), bad.text(), one.text(), divisor.text(), ty });
-    return result;
-}
-
-fn integerDivision(operations: *vector.Operations, tag: mir.Inst.Tag, result: vector.Value, operands: [2]?vector.Value) vector.ComputationError!?vector.Value {
-    const integer = result.ty.integerInfo().?;
-    const lhs = try operations.promote(operands[0].?, result.role);
-    var divisor = try operations.promote(operands[1].?, result.role);
-    var failure: ?vector.Value = null;
-    if (integer.signed) {
-        const minimum: i64 = @intCast(@import("../sema/types.zig").TypeId.boundsOf(true, integer.bits).min);
-        // The widened minimum can reach this instruction after an earlier
-        // overflow in the same lane. The lower bound covers it as well.
-        const min_value = try integerConstant(operations, lhs, minimum);
-        const minus_one = try integerConstant(operations, divisor, -1);
-        const low = try integerCompare(operations, "sle", lhs, min_value);
-        const negative_unit = try integerCompare(operations, "eq", divisor, minus_one);
-        const overflow = operations.fresh(.bool_, result.role);
-        var mask_buffer: [40]u8 = undefined;
-        try operations.w.print("    {s} = arith.andi {s}, {s} : {s}\n", .{ overflow.text(), low.text(), negative_unit.text(), operations.valueType(&mask_buffer, overflow) });
-        failure = overflow;
-        divisor = try safeDivisor(operations, divisor, overflow);
-    }
-    const op = if (tag == .div) (if (integer.signed) "divsi" else "divui") else (if (integer.signed) "remsi" else "remui");
-    var buffer: [40]u8 = undefined;
-    try operations.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), op, lhs.text(), divisor.text(), operations.valueType(&buffer, result) });
-    return failure;
-}
-
 fn openPacketCommit(operations: *vector.Operations, header: u32, failed: vector.Value) std.Io.Writer.Error!void {
     var buffer: [40]u8 = undefined;
     try operations.w.print("    %l{d}_failed = vector.reduction <or>, {s} : {s} into i1\n", .{ header, failed.text(), operations.valueType(&buffer, failed) });
@@ -343,7 +234,7 @@ fn stageStore(gpa: Allocator, operations: *vector.Operations, cells: *std.AutoHa
         const prior = entry.value_ptr.*;
         entry.value_ptr.* = .{
             .value = try selectStored(operations, store.mask.?, store.value, prior.value, storage_type, mask_type),
-            .mask = if (prior.mask) |mask| try combineMask(operations, "ori", store.mask.?, mask) else null,
+            .mask = if (prior.mask) |mask| try vector.combineMask(operations, "ori", store.mask.?, mask) else null,
         };
     } else {
         entry.value_ptr.* = store;
@@ -432,7 +323,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("    %l{d}_stages = arith.constant {d} : index\n", .{ n, stages.count });
         try writer.print("    scf.for %l{d}_stage = %l{d}_zero to %l{d}_stages step %l{d}_one {{\n", .{ n, n, n, n });
     }
-    const replay = region.checked.len != 0;
+    const replay = region.requiresReplay();
     if (replay) {
         try writer.print("    %l{0d}_true = arith.constant true\n", .{n});
         try writer.print("    %l{0d}_resume:2 = scf.while (%l{0d}_cursor = %l{0d}_zero, %l{0d}_ready = %l{0d}_true) : (index, i1) -> (index, i1) {{\n", .{n});
@@ -526,8 +417,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                         var memory_mask = mask;
                         if (forwarded) |prior| {
                             const written = prior.mask orelse break :read prior.value;
-                            const uncovered = try combineMask(&operations, "xori", written, all.?);
-                            memory_mask = if (mask) |guard| try combineMask(&operations, "andi", guard, uncovered) else uncovered;
+                            const uncovered = try vector.combineMask(&operations, "xori", written, all.?);
+                            memory_mask = if (mask) |guard| try vector.combineMask(&operations, "andi", guard, uncovered) else uncovered;
                         }
                         const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, .varying) else result;
                         if (memory_mask) |guard| {
@@ -581,17 +472,11 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     values[id.index()] = values[operand.index()].?;
                     values[id.index()].?.ty = result.ty;
                     if (next_check < region.checked.len and region.checked[next_check] == id) {
+                        const check = f.checkOf(id);
                         const raw = values[operand.index()].?;
-                        const bad = if (f.checkOf(id).kind == .division_by_zero) check_zero: {
-                            const zero = try integerConstant(&operations, raw, 0);
-                            const is_zero = try integerCompare(&operations, "eq", raw, zero);
-                            values[id.index()] = try safeDivisor(&operations, raw, is_zero);
-                            break :check_zero is_zero;
-                        } else if (arithmetic_failures.get(operand)) |flag|
-                            flag.?
-                        else
-                            try rangeFailure(&operations, raw, result.ty);
-                        try recordFailure(&operations, &failed, active, bad);
+                        const tested = try vector.checkedValue(&operations, check.kind, raw, result.ty, if (arithmetic_failures.get(operand)) |flag| flag.? else null);
+                        values[id.index()] = tested.value;
+                        try vector.recordFailure(&operations, &failed, active, tested.failure);
                         next_check += 1;
                     }
                 },
@@ -607,22 +492,9 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     defer gpa.free(supplied);
                     for (arguments, supplied, callee.parameters) |argument, *value, role| value.* = try operations.promote(values[argument.index()].?, role);
                     const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), callee.result);
-                    try writer.print("    {s} = func.call ", .{answer.text()});
-                    try vector.writeScopedSymbol(writer, root, width, .{ .function = selection.function, .header = region.header });
-                    try writer.writeByte('(');
-                    for (supplied, 0..) |value, i| {
-                        if (i != 0) try writer.writeAll(", ");
-                        try writer.writeAll(value.text());
-                    }
-                    try writer.writeAll(") : (");
-                    for (supplied, 0..) |value, i| {
-                        if (i != 0) try writer.writeAll(", ");
-                        var buffer: [40]u8 = undefined;
-                        try writer.writeAll(operations.valueType(&buffer, value));
-                    }
-                    var buffer: [40]u8 = undefined;
-                    try writer.print(") -> {s}\n", .{operations.valueType(&buffer, answer)});
-                    values[id.index()] = answer;
+                    const invoked = try operations.call(root, .{ .function = selection.function, .header = region.header }, answer, supplied, &functions.plans[callee.plan.index()], active, failed);
+                    values[id.index()] = invoked.value;
+                    if (invoked.failure) |failure| try vector.recordFailure(&operations, &failed, active, failure);
                 },
                 else => {
                     const operands: [2]?Value = switch (f.tagOf(id)) {
@@ -633,26 +505,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             break :blk .{ values[pair.lhs.index()].?, values[pair.rhs.index()].? };
                         },
                     };
-                    const tag = f.tagOf(id);
-                    const failure = arithmetic_failures.getPtr(id);
-                    if ((tag == .div or tag == .rem) and result.ty.integerInfo() != null) {
-                        if (try integerDivision(&operations, tag, result, operands)) |bad| {
-                            std.debug.assert(region.checked[next_check] == id);
-                            try recordFailure(&operations, &failed, active, bad);
-                            next_check += 1;
-                        }
-                    } else if (tag == .neg and result.ty.integerInfo() != null) {
-                        const zero = try integerConstant(&operations, result, 0);
-                        if (failure) |flag| {
-                            flag.* = try fullWidthFailure(&operations, .sub, result, .{ zero, operands[0] });
-                        } else {
-                            var buffer: [40]u8 = undefined;
-                            try writer.print("    {s} = arith.subi {s}, {s} : {s}\n", .{ result.text(), zero.text(), operands[0].?.text(), operations.valueType(&buffer, result) });
-                        }
-                    } else if (failure) |flag| {
-                        flag.* = try fullWidthFailure(&operations, tag, result, operands);
-                    } else {
-                        try operations.write(f, id, result, operands);
+                    if (try vector.computation(&operations, f, id, result, operands, arithmetic_failures.getPtr(id))) |failure| {
+                        std.debug.assert(region.checked[next_check] == id);
+                        try vector.recordFailure(&operations, &failed, active, failure);
+                        next_check += 1;
                     }
                     values[id.index()] = result;
                 },
@@ -665,18 +521,18 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             for (f.successorsOf(terminal)) |successor| {
                 const next = successor orelse continue;
                 if (next != region.exit and next != region.header)
-                    try addIncomingMask(&operations, &masks[next.index()], incoming);
+                    try vector.addIncomingMask(&operations, &masks[next.index()], incoming);
             }
         } else {
             const branch = f.branchOf(terminal);
             const condition = try operations.promote(values[branch.cond.index()].?, .varying);
-            const inverse = try combineMask(&operations, "xori", condition, all.?);
-            const accepted = try combineMask(&operations, "andi", incoming, condition);
-            const rejected = try combineMask(&operations, "andi", incoming, inverse);
+            const inverse = try vector.combineMask(&operations, "xori", condition, all.?);
+            const accepted = try vector.combineMask(&operations, "andi", incoming, condition);
+            const rejected = try vector.combineMask(&operations, "andi", incoming, inverse);
             if (branch.then_block != region.header)
-                try addIncomingMask(&operations, &masks[branch.then_block.index()], accepted);
+                try vector.addIncomingMask(&operations, &masks[branch.then_block.index()], accepted);
             if (branch.else_block != region.header)
-                try addIncomingMask(&operations, &masks[branch.else_block.index()], rejected);
+                try vector.addIncomingMask(&operations, &masks[branch.else_block.index()], rejected);
         }
     }
     if (replay) {

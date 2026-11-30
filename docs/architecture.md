@@ -246,6 +246,12 @@ succeeds. A failing packet resumes the scalar loop at its first element to
 report the original failure. The scalar loop also handles the remainder.
 Array storage keeps its scalar alignment and the ordinary array ABI.
 
+Lifted numerical functions share the packet's checked arithmetic. A function
+that can fail takes an active-lane mask and returns a failure mask with its
+result. Callers carry failures through the call graph to packet replay.
+Checked counted helpers stop as soon as an active lane fails, and a packet
+awaiting replay skips later calls that could start another counted loop.
+
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns
 element, dimensions and storage order. Typing and MIR lowering consume that

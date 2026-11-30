@@ -48,12 +48,18 @@ pub const Region = struct {
     /// Ordered operations which can fail. The whole packet is checked before
     /// the first array store so the original loop can replay an invalid packet.
     checked: []const mir.InstId = &.{},
+    checked_calls: bool = false,
+
     /// Roots in functions refer to these exact numerical call instructions.
     calls: []const mir.InstId,
     /// Exact named snapshots used by the vector consumer.
     loads: []const ?mir.InstId,
     /// Roles are retained for the numerical values required by stores.
     roles: []const ?lanes.Role,
+
+    pub fn requiresReplay(self: Region) bool {
+        return self.checked.len != 0 or self.checked_calls;
+    }
 };
 pub const Report = struct {
     function: mir.FunctionId,
@@ -192,12 +198,13 @@ fn refused(report: *Report, reason: Reason, instruction: mir.InstId) Report {
 
 /// Mark lane predicates and value dependencies of the proved stores. The region proof
 /// independently accounts for checks and effects before this slice is used.
-fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, conditions: []const mir.InstId, checked: []const mir.InstId, loads: []const ?mir.InstId, live: []bool) Allocator.Error!void {
+fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, conditions: []const mir.InstId, checked: []const mir.InstId, checked_calls: []const mir.InstId, loads: []const ?mir.InstId, live: []bool) Allocator.Error!void {
     @memset(live, false);
     var work: std.ArrayList(mir.InstId) = .empty;
     defer work.deinit(gpa);
     try work.appendSlice(gpa, conditions);
     try work.appendSlice(gpa, checked);
+    try work.appendSlice(gpa, checked_calls);
     for (accesses) |access| if (access.writes) try work.append(gpa, f.binaryOf(access.instruction).rhs);
     while (work.pop()) |id| {
         if (live[id.index()]) continue;
@@ -215,34 +222,6 @@ fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, con
             },
         }
     }
-}
-
-fn integerArithmetic(f: *const mir.Mir, id: mir.InstId) bool {
-    const ty = f.typeOf(id);
-    if (ty.integerInfo() == null) return false;
-    switch (f.tagOf(id)) {
-        .neg => return f.typeOf(f.unaryOf(id)) == ty,
-        .add, .sub, .mul, .div, .rem => {},
-        else => return false,
-    }
-    const pair = f.binaryOf(id);
-    if (f.typeOf(pair.lhs) != ty or f.typeOf(pair.rhs) != ty) return false;
-    return switch (f.tagOf(id)) {
-        .div, .rem => f.tagOf(pair.rhs) == .check and f.checkOf(pair.rhs).kind == .division_by_zero,
-        else => true,
-    };
-}
-
-fn packetCheck(f: *const mir.Mir, id: mir.InstId) bool {
-    const check = f.checkOf(id);
-    if (f.typeOf(id).integerInfo() == null) return false;
-    if (check.kind == .conversion_out_of_range) return f.typeOf(check.value).integerInfo() != null;
-    if (f.typeOf(id) != f.typeOf(check.value)) return false;
-    return switch (check.kind) {
-        .division_by_zero => true,
-        .overflow => integerArithmetic(f, check.value),
-        else => false,
-    };
 }
 
 fn recurrence(a: Access, b: Access, overlap: affine.Witness) ?Sequential {
@@ -643,11 +622,9 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     const check = f.checkOf(id);
                     // The division itself checks the signed minimum pair.
                     // All other quotients and remainders fit their input type.
-                    const division_result = check.kind == .overflow and
-                        (f.tagOf(check.value) == .div or f.tagOf(check.value) == .rem) and
-                        packetCheck(f, id);
+                    const division_result = lanes.redundantDivisionCheck(f, id);
                     if (!prepared.safeCheck(id) and !division_result) {
-                        if (!packetCheck(f, id)) return refused(&report, .unsupported_operation, id);
+                        if (!lanes.packetCheck(f, id)) return refused(&report, .unsupported_operation, id);
                         try checked.append(retained, id);
                     }
                     roles[id.index()] = roles[check.value.index()] orelse return refused(&report, .unsupported_operation, id);
@@ -703,17 +680,13 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     const rhs = roles[pair.rhs.index()] orelse return refused(&report, .unsupported_operation, id);
                     if (f.tagOf(id) == .rem and f.typeOf(id).isFloat())
                         return refused(&report, .unsupported_operation, id);
-                    if (!f.typeOf(id).isFloat() and f.typeOf(id) != .bool_ and !integerArithmetic(f, id))
+                    if (!f.typeOf(id).isFloat() and f.typeOf(id) != .bool_ and !lanes.integerArithmetic(f, id))
                         return refused(&report, .unsupported_operation, id);
-                    if (f.tagOf(id) == .div or f.tagOf(id) == .rem) {
-                        if (f.typeOf(id).integerInfo()) |integer| if (integer.signed) {
-                            try checked.append(retained, id);
-                        };
-                    }
+                    if (lanes.checkedDivision(f, id)) try checked.append(retained, id);
                     roles[id.index()] = if (lhs == .varying or rhs == .varying) .varying else .uniform;
                 },
                 .neg, .float_extend, .float_truncate, .int_to_float => {
-                    if (!f.typeOf(id).isFloat() and !(f.tagOf(id) == .neg and integerArithmetic(f, id)))
+                    if (!f.typeOf(id).isFloat() and !(f.tagOf(id) == .neg and lanes.integerArithmetic(f, id)))
                         return refused(&report, .unsupported_operation, id);
                     roles[id.index()] = roles[f.unaryOf(id).index()] orelse return refused(&report, .unsupported_operation, id);
                 },
@@ -756,7 +729,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         const proved = recurrence(a, b, dependency.conflict) orelse return refused(&report, .dependency, b.instruction);
         if (live == null) {
             live = try temporary.alloc(bool, f.insts.len);
-            try storedValues(temporary, f, accesses.items, conditions.items, checked.items, loads, live.?);
+            try storedValues(temporary, f, accesses.items, conditions.items, checked.items, &.{}, loads, live.?);
         }
         if (!live.?[proved.recurrence.read.index()]) return refused(&report, .dependency, b.instruction);
         sequential = proved;
@@ -765,17 +738,23 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         report.outcome = .{ .sequential = proved };
         return report;
     }
+    var checked_calls: std.ArrayList(mir.InstId) = .empty;
     if (requests.items.len != 0) {
         report.functions = try lanes.analyzeMany(gpa, module, requests.items, known);
-        if (report.functions.?.outcome == .refused) return refused(&report, .numerical, calls.items[report.functions.?.failed_request.?.index()]);
+        const functions = &report.functions.?;
+        if (functions.outcome == .refused) return refused(&report, .numerical, calls.items[functions.failed_request.?.index()]);
+        for (calls.items, functions.roots) |call, root| {
+            const plan = functions.recipes[root.index()].plan;
+            if (functions.plans[plan.index()].may_fail) try checked_calls.append(temporary, call);
+        }
     }
     if (live == null) {
         live = try temporary.alloc(bool, f.insts.len);
-        try storedValues(temporary, f, accesses.items, conditions.items, checked.items, loads, live.?);
+        try storedValues(temporary, f, accesses.items, conditions.items, checked.items, checked_calls.items, loads, live.?);
     }
     for (roles, live.?) |*role, needed| {
         if (!needed) role.* = null;
     }
-    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .header = header, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .checked = try checked.toOwnedSlice(retained), .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
+    report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .header = header, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .checked = try checked.toOwnedSlice(retained), .checked_calls = checked_calls.items.len != 0, .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
     return report;
 }

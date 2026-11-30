@@ -93,6 +93,8 @@ pub const FunctionPlan = struct {
     selected_calls: []const CallSite,
     targets: []const mir.FunctionId,
     counted: ?CountedLoop = null,
+    may_fail: bool = false,
+    may_iterate: bool = false,
 
     pub fn omits(self: *const FunctionPlan, instruction: mir.InstId) bool {
         return if (self.counted) |loop| loop.omitted[instruction.index()] else false;
@@ -233,7 +235,7 @@ fn abi(module: *const mir.Module, f: *const mir.Mir) bool {
         else => return false,
     };
     if (signature.invocation != .read or signature.param_count != f.param_count or
-        (!f.return_type.isFloat() and f.return_type != .bool_) or
+        !scalarValue(f.return_type) or
         module.types.erased(signature.result) != f.return_type or module.returnsByAddress(signature.result)) return false;
     for (module.types.callableParams(signature), 0..) |parameter, i| {
         const ty = module.types.erased(parameter.ty);
@@ -246,15 +248,55 @@ fn abi(module: *const mir.Module, f: *const mir.Mir) bool {
 fn refusal(reason: Reason, function: mir.FunctionId, instruction: mir.InstId) Refusal {
     return .{ .reason = reason, .function = function, .instruction = instruction };
 }
+pub fn integerArithmetic(f: *const mir.Mir, id: mir.InstId) bool {
+    const ty = f.typeOf(id);
+    if (ty.integerInfo() == null) return false;
+    switch (f.tagOf(id)) {
+        .neg => return f.typeOf(f.unaryOf(id)) == ty,
+        .add, .sub, .mul, .div, .rem => {},
+        else => return false,
+    }
+    const pair = f.binaryOf(id);
+    if (f.typeOf(pair.lhs) != ty or f.typeOf(pair.rhs) != ty) return false;
+    return switch (f.tagOf(id)) {
+        .div, .rem => f.tagOf(pair.rhs) == .check and f.checkOf(pair.rhs).kind == .division_by_zero,
+        else => true,
+    };
+}
+
+pub fn packetCheck(f: *const mir.Mir, id: mir.InstId) bool {
+    const check = f.checkOf(id);
+    if (f.typeOf(id).integerInfo() == null) return false;
+    if (check.kind == .conversion_out_of_range) return f.typeOf(check.value).integerInfo() != null;
+    if (f.typeOf(id) != f.typeOf(check.value)) return false;
+    return switch (check.kind) {
+        .division_by_zero => true,
+        .overflow => integerArithmetic(f, check.value),
+        else => false,
+    };
+}
+
+pub fn checkedDivision(f: *const mir.Mir, id: mir.InstId) bool {
+    const tag = f.tagOf(id);
+    return (tag == .div or tag == .rem) and (f.typeOf(id).integerInfo() orelse return false).signed;
+}
+
+pub fn redundantDivisionCheck(f: *const mir.Mir, id: mir.InstId) bool {
+    const check = f.checkOf(id);
+    const tag = f.tagOf(check.value);
+    return check.kind == .overflow and (tag == .div or tag == .rem) and packetCheck(f, id);
+}
+
 fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId) ?Reason {
     const ty = f.typeOf(id);
     return switch (f.tagOf(id)) {
         .load => if (f.slotRoleOf(f.localOf(id)) != .value or !scalar(module, ty)) .unsupported_memory else if (ty == .unit) .unsupported_operation else null,
         .store => if (f.slotRoleOf(f.storeOf(id).local) != .value or !scalar(module, ty)) .unsupported_memory else null,
         .constant => if (!scalar(module, ty)) .unsupported_operation else null,
-        .add, .sub, .mul, .div, .neg => if (!ty.isFloat()) .trapping_operation else null,
+        .add, .sub, .mul, .div, .rem, .neg => if ((ty.isFloat() and f.tagOf(id) != .rem) or integerArithmetic(f, id)) null else .trapping_operation,
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .float_extend, .float_truncate, .int_to_float, .bit_cast, .function_addr, .call, .call_indirect, .ret, .jump, .branch => null,
-        .check, .float_to_int, .trap, .call_noreturn, .call_indirect_noreturn => .trapping_operation,
+        .check => if (packetCheck(f, id)) null else .trapping_operation,
+        .float_to_int, .trap, .call_noreturn, .call_indirect_noreturn => .trapping_operation,
         .addr_of, .borrow, .observe, .load_indirect, .store_indirect, .load_raw, .store_raw, .storage_addr, .field_addr, .copy_value, .move_value, .benchmark_barrier, .address_bits => .unsupported_memory,
         else => .unsupported_operation,
     };
@@ -351,6 +393,7 @@ fn countedLoop(gpa: Allocator, scratch: Allocator, module: *const mir.Module, ow
             if (omitted[id.index()]) continue;
             const uses: []const mir.InstId = switch (f.tagOf(id).payload()) {
                 .unary => &.{f.unaryOf(id)},
+                .check => &.{f.checkOf(id).value},
                 .binary => &.{ f.binaryOf(id).lhs, f.binaryOf(id).rhs },
                 .store => &.{f.storeOf(id).value},
                 .call => f.callOf(id).args,
@@ -452,10 +495,12 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
     }
     // Classify effects before scalar reaching queries; address-based valid
     // MIR is outside this proof rather than an undefined scalar definition.
+    var may_fail = false;
     for (order) |block| {
         for (f.instsOf(block)) |id| {
             if (counted) |loop| if (loop.omitted[id.index()]) continue;
             if (operationReason(module, f, id)) |reason| return .{ .refused = refusal(reason, function, id) };
+            may_fail = may_fail or f.tagOf(id) == .check or checkedDivision(f, id);
         }
         const terminator = f.terminatorOf(block);
         if (operationReason(module, f, terminator)) |reason| return .{ .refused = refusal(reason, function, terminator) };
@@ -491,7 +536,7 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
         try calls.append(gpa, .{ .function = function, .instruction = id, .target = target });
     };
     stats.functions += 1;
-    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .targets = targets, .counted = counted } };
+    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .targets = targets, .counted = counted, .may_fail = may_fail, .may_iterate = counted != null } };
 }
 
 const State = enum { active, done };
@@ -543,6 +588,13 @@ const Graph = struct {
             const id = stack.items[at].plan;
             const calls = self.plans.items[id.index()].selected_calls;
             if (stack.items[at].next == calls.len) {
+                const plan = &self.plans.items[id.index()];
+                for (calls) |call| {
+                    const child = self.index.get(call.target).?;
+                    const callee = &self.plans.items[child.index()];
+                    plan.may_fail = plan.may_fail or callee.may_fail;
+                    plan.may_iterate = plan.may_iterate or callee.may_iterate;
+                }
                 self.states.items[id.index()] = .done;
                 _ = stack.pop();
                 continue;
@@ -675,11 +727,12 @@ const Contexts = struct {
                     row.instructions[inst.index()] = switch (tag) {
                         .constant, .function_addr, .store => .uniform,
                         .load => sourceRole(row, plan.loads[inst.index()].?),
-                        .add, .sub, .mul, .div, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => binary: {
+                        .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => binary: {
                             const pair = f.binaryOf(inst);
                             break :binary joined(row.instructions[pair.lhs.index()], row.instructions[pair.rhs.index()]);
                         },
                         .neg, .float_extend, .float_truncate, .int_to_float, .bit_cast => row.instructions[f.unaryOf(inst).index()],
+                        .check => row.instructions[f.checkOf(inst).value.index()],
                         else => unreachable,
                     };
                 }
