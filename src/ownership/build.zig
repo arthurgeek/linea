@@ -244,6 +244,7 @@ const Builder = struct {
     /// operations it produces carry both and the checker can tell a written
     /// consume from a placed one -- and say which placement it cancelled.
     placing: struct { schedule: ExprId = ExprId.none, exit: ExprId = ExprId.none } = .{},
+    guard: BlockId = .none,
     /// Expressions a `defer` scheduled, innermost scope last, so an exit knows
     /// what runs there. Carried the way `live` is and marked the same way: a
     /// scope records where its own run begins and walks back to it.
@@ -355,6 +356,7 @@ const Builder = struct {
             .ops = .{ .start = @intCast(self.ops.len), .end = @intCast(self.ops.len) },
             .edges = .{ .start = 0, .end = 0 },
             .at = at,
+            .guard = self.guard,
         });
         return id;
     }
@@ -2118,6 +2120,9 @@ const Builder = struct {
 
         const after = try self.newBlock(id);
         const from = self.at;
+        const outer = self.guard;
+        defer self.guard = outer;
+        self.enterGuard(from, c.cond);
 
         const then_block = try self.newBlock(c.then);
         self.at = from;
@@ -2155,6 +2160,9 @@ const Builder = struct {
 
         const after = try self.newBlock(id);
         const from = self.at;
+        const outer = self.guard;
+        defer self.guard = outer;
+        self.enterGuard(from, b.lhs);
 
         const taken = try self.newBlock(b.rhs);
         self.at = from;
@@ -2168,6 +2176,15 @@ const Builder = struct {
         try self.link(after);
 
         try self.resume_(after);
+    }
+
+    fn enterGuard(self: *Builder, from: BlockId, predicate: ExprId) void {
+        if (from == .none) return;
+        self.blocks.items[from.index()].predicate = .{
+            .expression = predicate,
+            .placement = if (self.placing.schedule == .none) null else .{ .schedule = self.placing.schedule, .exit = self.placing.exit },
+        };
+        self.guard = from;
     }
 
     /// `for x in xs { … }`: the sequence is taken once, then a loop whose

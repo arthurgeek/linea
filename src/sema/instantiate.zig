@@ -3854,6 +3854,10 @@ fn carriesArray(typing: anytype, ty: TypeId) bool {
     };
 }
 
+fn laneScalar(ty: TypeId) bool {
+    return ty == .bool_ or ty.isFloat() or ty.integerInfo() != null;
+}
+
 fn requestCreatorResult(pool: anytype, parent: TypeId) ?TypeId {
     return switch (pool.get(parent)) {
         .callable => |signature| signature.result,
@@ -3980,7 +3984,11 @@ const RequestSummaries = struct {
     fn collectPorts(self: *RequestSummaries, input: Input, root: RequestValues.ValueId) !void {
         const values = &self.flow.values;
         const view = self.flow.out.pool.view();
-        if (carriesArray(&view, values.typeOf(root))) try self.addPort(input, &.{}, values.rootFact(root));
+        const ty = values.typeOf(root);
+        // Scalar ports summarize operand dependence through ordinary calls. Only
+        // array modes enter the source representation specialization key.
+        if (carriesArray(&view, ty) or (input == .value and laneScalar(ty)))
+            try self.addPort(input, &.{}, values.rootFact(root));
         var walk = try RequestValues.Walk.init(self.gpa, values, root);
         defer walk.deinit();
         while (try walk.next()) |entry| {
@@ -5083,7 +5091,11 @@ const RequestBody = struct {
                         try self.noteExpression(event.expression, fact);
                         break :fresh fact;
                     };
-                    if (event.source != .none) try self.join(try self.expr(event.source), destination);
+                    if (event.source != .none) {
+                        try self.join(try self.expr(event.source), destination);
+                        if (self.flow.program.ast.exprTag(event.expression) == .conditional and (laneScalar(ty) or self.isArray(ty)))
+                            try self.execution.?.connectGuard(destination);
+                    }
                 } else _ = try self.expr(event.expression);
                 continue;
             }
@@ -5601,13 +5613,17 @@ const RequestBody = struct {
 
     fn writeRoot(self: *RequestBody, binding: BindingId, source: FactId, weak: bool) !void {
         const flow = self.flow;
-        const replacement = try flow.createValue(try self.through(flow.typing.bindingType(binding)), false);
+        const ty = try self.through(flow.typing.bindingType(binding));
+        const replacement = try flow.createValue(ty, false);
         if (weak) {
             if (self.execution) |execution| {
                 try self.join(try execution.read(binding), replacement);
             } else if (self.bindings.get(binding)) |previous| try self.join(previous.fact, replacement);
         }
         try self.join(source, replacement);
+        if (self.execution) |execution| {
+            if (laneScalar(ty) or self.isArray(ty)) try execution.connectGuard(replacement);
+        }
         try self.define(binding, replacement);
     }
 
@@ -5622,6 +5638,14 @@ const RequestBody = struct {
                 const selected = flow.typing.fieldSelection(ast.exprMain(at)) orelse return;
                 try path.append(flow.gpa, .{ .field = selected.field });
                 at = ast.unaryOperand(at);
+            },
+            .index => {
+                const receiver = ast.binary(at).lhs;
+                const ty = try self.through(flow.typing.exprType(receiver));
+                const aggregate = flow.out.pool.get(RequestValues.ordinaryType(flow, ty));
+                if (aggregate != .array or !laneScalar(aggregate.array.element)) return;
+                try path.append(flow.gpa, .element);
+                at = receiver;
             },
             .marked, .grouped, .dereference => at = ast.unaryOperand(at),
             .name_ref, .param_argument => break :root flow.resolution.targetOf(at),
@@ -5653,9 +5677,17 @@ const RequestBody = struct {
             const parent = parents.items[depth];
             const key = path.items[path.items.len - 1 - depth];
             const replacement = try flow.values.add(flow, flow.values.typeOf(parent), false);
-            try flow.values.linkBlocked(flow, parent, replacement, true, key);
-            const child = try flow.values.project(flow, replacement, key);
-            try flow.values.transport(flow, changed, child);
+            if (key == .element) {
+                // An indexed write changes one cell. The other cells retain
+                // their request and the stored scalar contributes its provenance.
+                try flow.values.transport(flow, parent, replacement);
+                try flow.graph().connect(flow.values.rootFact(changed), flow.values.rootFact(replacement));
+                if (self.execution) |execution| try execution.connectGuard(flow.values.rootFact(replacement));
+            } else {
+                try flow.values.linkBlocked(flow, parent, replacement, true, key);
+                const child = try flow.values.project(flow, replacement, key);
+                try flow.values.transport(flow, changed, child);
+            }
             changed = replacement;
         }
         try self.define(binding, flow.values.rootFact(changed));
@@ -5748,10 +5780,12 @@ const RequestBody = struct {
                 if (ast.exprTag(id) != .index) flow.views.physicalRecipe(result, .computation);
                 if (ast.exprTag(id) == .index) {
                     const left_type = try self.through(flow.typing.exprType(pair.lhs));
-                    if (flow.typing.call_index.projectionOf(flow.typing, id) == null and flow.out.pool.get(RequestValues.ordinaryType(flow, left_type)) == .array)
-                        flow.views.select(result, left, .element)
-                    else
+                    if (flow.typing.call_index.projectionOf(flow.typing, id) == null and flow.out.pool.get(RequestValues.ordinaryType(flow, left_type)) == .array) {
+                        flow.views.select(result, left, .element);
+                        if (laneScalar(ty)) try flow.graph().connect(left, result);
+                    } else {
                         flow.views.unsupported(result);
+                    }
                     if (flow.values.by_fact.get(left)) |receiver| {
                         const selected = if (flow.typing.call_index.projectionOf(flow.typing, id)) |found|
                             try self.projectedValue(receiver, found)
@@ -5763,6 +5797,9 @@ const RequestBody = struct {
                 if (array) {
                     try self.join(left, result);
                     try self.join(right, result);
+                } else if (ast.exprTag(id) != .index and laneScalar(ty)) {
+                    try flow.graph().connect(left, result);
+                    try flow.graph().connect(right, result);
                 }
             },
             .assign, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign => {
@@ -6319,19 +6356,6 @@ const RequestBody = struct {
             }
             return;
         }
-        // The shared certificate supplies the canonical operation identity.
-        // Only request metadata crosses this summary: ordinary array typing,
-        // ownership and runtime values continue through the existing pipeline.
-        if (normal.target == .declared) {
-            if (flow.typing.raw_accesses.array_masks.operationOf(normal.target.declared)) |operation| {
-                const arity: usize = switch (operation) {
-                    .eq, .lt, .le => 2,
-                    .select => 3,
-                };
-                std.debug.assert(arguments.items.len == arity);
-                for (arguments.items) |argument| try flow.graph().connect(argument, result);
-            }
-        }
         const logical = self.facts.calls.get(id) orelse return;
         if (self.placement != null)
             try self.placed_calls.put(flow.gpa, id, {})
@@ -6414,6 +6438,9 @@ const RequestExecution = struct {
     initial: RepresentationFacts.Definitions.Root = .empty,
     current: RepresentationFacts.Definitions.Root = .empty,
     region: BlockId = .none,
+    guard: BlockId = .none,
+    guards: std.AutoHashMapUnmanaged(BlockId, RepresentationFacts.FactId) = .empty,
+    pending_guards: std.ArrayList(BlockId) = .empty,
     block_visits: usize = 0,
     input_edges: usize = 0,
 
@@ -6511,6 +6538,8 @@ const RequestExecution = struct {
         gpa.free(self.exits);
         self.inputs.deinit(gpa);
         self.pending.deinit(gpa);
+        self.guards.deinit(gpa);
+        self.pending_guards.deinit(gpa);
     }
 
     fn local(self: *const RequestExecution, block: BlockId) usize {
@@ -6543,6 +6572,17 @@ const RequestExecution = struct {
         self.current = try self.definitions.put(self.current, binding, fact);
     }
 
+    fn connectGuard(self: *RequestExecution, destination: RepresentationFacts.FactId) !void {
+        if (self.guard == .none) return;
+        const flow = self.body.flow;
+        const entry = try self.guards.getOrPut(flow.gpa, self.guard);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = try flow.graph().add(false);
+            try self.pending_guards.append(flow.gpa, self.guard);
+        }
+        try flow.graph().connect(entry.value_ptr.*, destination);
+    }
+
     fn run(self: *RequestExecution) !void {
         const gpa = self.body.flow.gpa;
         var work: std.ArrayList(Work) = .empty;
@@ -6561,6 +6601,7 @@ const RequestExecution = struct {
             self.regions[at] = item.region;
             self.region = item.region;
             self.current = item.definitions;
+            self.guard = self.body.flow.disposals.value_flow.blocks[item.block.index()].guard;
             try self.body.executeBlock(item.block);
             self.exits[at] = self.current;
             const children = self.children[at];
@@ -6581,6 +6622,23 @@ const RequestExecution = struct {
                 const source = self.definitions.get(self.exits[at], key.binding) orelse try self.input(self.regions[at], key.binding);
                 try self.body.join(source, destination);
             }
+        }
+        // Resolve after all execution events so joins are free to run before
+        // their predecessor. Each needed predicate and its outer guard are
+        // connected once, even when many writes share the same condition.
+        cursor = 0;
+        const previous_placement = self.body.placement;
+        defer self.body.placement = previous_placement;
+        while (cursor < self.pending_guards.items.len) : (cursor += 1) {
+            const block = self.pending_guards.items[cursor];
+            const destination = self.guards.get(block).?;
+            const row = self.body.flow.disposals.value_flow.blocks[block.index()];
+            const predicate = row.predicate.?;
+            self.body.placement = predicate.placement;
+            if (self.body.expressionFact(predicate.expression)) |condition|
+                try self.body.flow.graph().connect(condition, destination);
+            self.guard = row.guard;
+            try self.connectGuard(destination);
         }
     }
 };
@@ -8164,6 +8222,7 @@ fn associatedAdmissionOwnership(backing: std.mem.Allocator) !void {
     const gpa = counted.allocator();
     var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.init(gpa) };
     defer out.deinit();
+    out.builder.representation_graph = RepresentationFacts.Graph.init(gpa);
     const array = try out.pool.arrayOf(.f32, 4);
     var typing = out.pool.view();
     const states = [_]types_mod.BoundAdmission{.{ .owner = .{ .declaration = .at(1) }, .representative = .none, .trait = .at(2), .args = &.{ array, array }, .through_growing = false }};
@@ -9786,9 +9845,6 @@ const RequestProfileBuilder = struct {
         std.debug.assert(ordinary == .ordinary);
         for (summaries.flow.calls.items, 0..) |call, ordinal| {
             const result = call.result orelse continue;
-            const target = summaries.flow.out.builder.instances.items[call.logical.index()].key;
-            // Certified mask operations already have their canonical request summary.
-            if (target.body == .declaration and summaries.flow.typing.raw_accesses.array_masks.operationOf(target.body.declaration) != null) continue;
             const view = summaries.flow.views.by_fact.get(result) orelse continue;
             std.debug.assert(!self.result_calls.contains(view));
             try self.result_calls.put(self.gpa, view, ordinal);

@@ -80,7 +80,13 @@ folding, ownership and trait selection use the ordinary array rules. Instance
 discovery settles argument, result and component requests before publishing the
 specialized call targets that MIR lowering consumes. Representation facts use
 the canonical array type and retain independent component requests for each
-concrete instance.
+concrete instance. Scalar values carry request dependencies through
+computations and ordinary calls. An indexed scalar store contributes the
+stored value's and its enclosing predicates' dependencies to its destination
+array while retaining the dependencies of other cells. The ownership walk
+retains the exact condition and its enclosing guard with the execution blocks.
+Instance discovery links each used guard once. Scalar dependencies participate
+in result summaries without becoming scalar-specialization keys.
 
 Callable transport facts over verified MIR connect direct-call arguments,
 parameter slots, local stores, callable returns and function addresses. A
@@ -2569,8 +2575,15 @@ a value in each lane.
 The region proof applies the same extent and dependence checks to Boolean and
 integer array cells. Boolean predicates use one SSA bit per lane and store
 normalized bytes. Packed loads normalize Boolean bytes and widen stored
-integers according to their signedness. The store-value slice is shared by
-vector emission and numerical cost collection after effects have been checked.
+integers according to their signedness. Vector emission and numerical cost
+collection share the slice rooted at stores, branch predicates and checks.
+
+For integer addition, subtraction and multiplication up to 32 bits, packet
+arithmetic uses widened words. Admission proves that all potentially failing
+checks execute before any array store. Each full packet reduces its overflow
+masks before committing stores. If a packet fails, its cursor still names the
+first iteration of that packet, so the scalar loop reports the failure at the
+original operation in iteration order. Earlier valid packets stay committed.
 
 Conditional regions propagate active lanes along CFG edges and combine them
 at joins. A block that dominates the latch executes for every full packet

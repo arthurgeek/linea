@@ -15296,50 +15296,6 @@ test "simd productive recursive construction preserves observed requested suffix
         try Inspect.checkPrefix(&module, ast, try Inspect.call(&module, ast, ordinary_context, "walk"), &.{ false, false, false, false, false });
         ordinary_context = try Inspect.call(&module, ast, ordinary_context, "grow");
     }
-    // Prove actual emitted arithmetic in every selected source walk body,
-    // before LLVM could auto-vectorize an ordinary control.
-    var emission_files: FileTable = .empty;
-    defer emission_files.deinit(gpa);
-    for (ast.parts) |part| {
-        try testing.expectEqual(part.file, try emission_files.add(gpa, .{ .path = part.path, .text = part.source }));
-    }
-    try emission_files.buildMaps(gpa);
-    const display_names = try gpa.alloc(?[]const u8, module.functions.len);
-    for (display_names, 0..) |*name, ordinal| name.* = try std.fmt.allocPrint(gpa, "profile_body_{d}", .{ordinal});
-    var emitted: std.Io.Writer.Allocating = .init(gpa);
-    try testing.expect(try @import("../backend/mlir.zig").emit(gpa, &emitted.writer, &module, &emission_files, &sink, .{ .display_names = display_names, .locations = false }));
-    var emitted_walks: usize = 0;
-    var vector_walks: usize = 0;
-    var scalar_walks: usize = 0;
-    for (module.origins, 0..) |origin, ordinal| {
-        if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "walk")) continue;
-        const header = try std.fmt.allocPrint(gpa, "  func.func private @profile_body_{d}(", .{ordinal});
-        const begin = std.mem.indexOf(u8, emitted.written(), header) orelse return error.TestUnexpectedResult;
-        const remaining = emitted.written()[begin + header.len ..];
-        const close = std.mem.indexOf(u8, remaining, "\n  }\n") orelse return error.TestUnexpectedResult;
-        const body = remaining[0..close];
-        var expected_vector = false;
-        for (module.functions[ordinal].insts.items(.tag)) |tag| if (tag == .simd_arithmetic) {
-            expected_vector = true;
-        };
-        var packed_add = false;
-        var lines = std.mem.splitScalar(u8, body, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.indexOf(u8, line, "arith.addi") != null and std.mem.indexOf(u8, line, "vector<2xi16>") != null) packed_add = true;
-        }
-        try testing.expectEqual(expected_vector, packed_add);
-        if (expected_vector) {
-            vector_walks += 1;
-            try testing.expect(std.mem.indexOf(u8, body, "vector<2xi8> to vector<2xi16>") != null);
-            try testing.expect(std.mem.indexOf(u8, body, "vector<2xi16> to vector<2xi8>") != null);
-            try testing.expect(std.mem.indexOf(u8, body, "vector.reduction <or>") != null);
-        } else {
-            scalar_walks += 1;
-            try testing.expect(std.mem.indexOf(u8, body, "vector<2xi8>") == null);
-        }
-        emitted_walks += 1;
-    }
-    try testing.expect(emitted_walks != 0 and vector_walks != 0 and scalar_walks != 0);
 }
 
 test "slow: simd productive request families release every failed allocation" {

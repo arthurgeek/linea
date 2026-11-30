@@ -309,10 +309,14 @@ pub const Block = struct {
     /// The construct this block belongs to, so a message about the block --
     /// a merge, which has no operation of its own -- has somewhere to point.
     at: ExprId = ExprId.none,
+    /// The innermost conditional whose arm contains this block.
+    guard: BlockId = .none,
+    predicate: ?Predicate = null,
 };
 
 /// One written deferred expression at the exit that runs it.
 pub const Placement = struct { schedule: ExprId, exit: ExprId };
+pub const Predicate = struct { expression: ExprId, placement: ?Placement };
 
 /// A value at the execution point the existing semantic walk chose. Numeric
 /// aggregates need this even when they carry no ownership dependencies.
@@ -506,7 +510,13 @@ pub const ValueFlow = struct {
         blocks: OpRange,
         writebacks: OpRange = .{ .start = 0, .end = 0 },
     };
-    pub const FlowBlock = struct { operations: OpRange, values: OpRange, edges: OpRange };
+    pub const FlowBlock = struct {
+        operations: OpRange,
+        values: OpRange,
+        edges: OpRange,
+        guard: BlockId = .none,
+        predicate: ?Predicate = null,
+    };
     pub const Operation = struct {
         tag: Op.Tag,
         /// The number of checker operations before this event, used only to
@@ -618,6 +628,8 @@ pub const ValueFlow = struct {
                 .operations = .{ .start = 0, .end = 0 },
                 .values = .{ .start = start, .end = start + count.* },
                 .edges = original.edges,
+                .guard = original.guard,
+                .predicate = original.predicate,
             };
             start += count.*;
             count.* = block.values.start;
@@ -729,7 +741,13 @@ pub const ValueFlow = struct {
         result.aliases = try AliasRoutes.imported(gpa, &cached.aliases, expressions, &fresh.aliases);
         const blocks = try gpa.alloc(FlowBlock, cached.blocks.len + fresh.blocks.len);
         result.blocks = blocks;
-        @memcpy(blocks[0..cached.blocks.len], cached.blocks);
+        for (cached.blocks, blocks[0..cached.blocks.len]) |old, *new| {
+            new.* = old;
+            if (old.predicate) |predicate| new.predicate = .{
+                .expression = try mappedExpression(expressions, predicate.expression),
+                .placement = try mappedPlacement(expressions, predicate.placement),
+            };
+        }
         const block_offset: u32 = @intCast(cached.blocks.len);
         const operation_offset: u32 = @intCast(cached.operations.len);
         const value_offset: u32 = @intCast(cached.values.len);
@@ -738,6 +756,8 @@ pub const ValueFlow = struct {
             .operations = .{ .start = old.operations.start + operation_offset, .end = old.operations.end + operation_offset },
             .values = .{ .start = old.values.start + value_offset, .end = old.values.end + value_offset },
             .edges = .{ .start = old.edges.start + edge_offset, .end = old.edges.end + edge_offset },
+            .guard = if (old.guard == .none) .none else .at(old.guard.index() + block_offset),
+            .predicate = old.predicate,
         };
         const edges = try gpa.alloc(BlockId, cached.edges.len + fresh.edges.len);
         result.edges = edges;
@@ -1452,8 +1472,17 @@ test "a place is whole only when nothing has been selected from it" {
 fn originImportFixture(gpa: std.mem.Allocator, owner: BindingId, temporary: ExprId) !ValueFlow {
     var result: ValueFlow = .empty;
     errdefer result.deinit(gpa);
-    result.blocks = try gpa.dupe(ValueFlow.FlowBlock, &.{.{ .operations = .{ .start = 0, .end = 3 }, .values = .{ .start = 0, .end = 1 }, .edges = .{ .start = 0, .end = 0 } }});
-    result.dominators = try gpa.dupe(BlockId, &.{.entry});
+    result.blocks = try gpa.dupe(ValueFlow.FlowBlock, &.{
+        .{
+            .operations = .{ .start = 0, .end = 3 },
+            .values = .{ .start = 0, .end = 1 },
+            .edges = .{ .start = 0, .end = 1 },
+            .predicate = .{ .expression = temporary, .placement = .{ .schedule = temporary, .exit = temporary } },
+        },
+        .{ .operations = .{ .start = 3, .end = 3 }, .values = .{ .start = 1, .end = 1 }, .edges = .{ .start = 1, .end = 1 }, .guard = .entry },
+    });
+    result.edges = try gpa.dupe(BlockId, &.{.at(1)});
+    result.dominators = try gpa.dupe(BlockId, &.{ .entry, .entry });
     result.values = try gpa.dupe(ValueEvent, &.{.{ .block = .entry, .after_ops = 1, .expression = temporary, .source = .none, .placement = null }});
     for (0..3) |ordinal| try result.operations.append(gpa, .{
         .tag = if (ordinal == 1) .value else .read,
@@ -1508,8 +1537,13 @@ fn exerciseOriginImport(gpa: std.mem.Allocator) !void {
     try testing.expectEqual(@as(?AliasRoutes.SetId, .empty), result.placeOriginsOf(.at(5)));
     try testing.expect(result.placeOriginsOf(.at(1)) == null);
     try testing.expect(result.valueOriginsOf(.at(2)) == null);
-    try testing.expectEqual(@as(u32, 3), result.blocks[1].operations.start);
-    try testing.expectEqual(@as(u32, 1), result.blocks[1].values.start);
+    try testing.expectEqual(@as(u32, 3), result.blocks[2].operations.start);
+    try testing.expectEqual(@as(u32, 1), result.blocks[2].values.start);
+    try testing.expectEqual(ExprId.at(11), result.blocks[0].predicate.?.expression);
+    try testing.expectEqual(ExprId.at(11), result.blocks[0].predicate.?.placement.?.exit);
+    try testing.expectEqual(BlockId.entry, result.blocks[1].guard);
+    try testing.expectEqual(ExprId.at(2), result.blocks[2].predicate.?.expression);
+    try testing.expectEqual(BlockId.at(2), result.blocks[3].guard);
 }
 
 test "checked origin imports relocate row namespaces and preserve absent versus empty" {

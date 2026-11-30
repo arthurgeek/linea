@@ -1,0 +1,42 @@
+import std.bench
+import std.mem
+import std.simd
+
+fn choose(
+    mask: [Bool; 4],
+    left: [Float32; 4],
+    right: [Float32; 4],
+) -> [Float32; 4] {
+    var output = copy(right)
+    for index in UInt64(0)..4 {
+        if mask[index] {
+            if left[index] != 0.0 {
+                output[index] = left[index]
+            }
+        }
+    }
+    output
+}
+
+fn double(values: [Float32; 4]) -> [Float32; 4] {
+    var output: [Float32; 4] = mem.filled(0.0)
+    for index in UInt64(0)..4 {
+        output[index] = values[index] * 2.0
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let mask: @simd [Bool; 4] = bench.black_box([true, false, true, false])
+    let ordinary_mask = bench.black_box([true, false, true, false])
+    let left = bench.black_box([Float32(1.0), 2.0, 3.0, 4.0])
+    let right = bench.black_box([Float32(-1.0), -2.0, -3.0, -4.0])
+    let user = double(choose(mask, left, right))
+    let library = double(simd.select(mask, left, right))
+    let ordinary = double(choose(ordinary_mask, left, right))
+    if user == library && ordinary == user && user == [2.0, -4.0, 6.0, -8.0] {
+        0
+    } else {
+        1
+    }
+}
