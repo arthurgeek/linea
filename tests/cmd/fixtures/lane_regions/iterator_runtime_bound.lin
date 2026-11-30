@@ -17,11 +17,20 @@ fn transform(values: [Float32; 5], rounds: UInt64) -> [Float32; 5] {
     output
 }
 
+fn read_prefix(values: mem.Slice[Float32], count: UInt64) -> Float32 {
+    var sum: Float32 = 0.0
+    for i in UInt64(0)..count {
+        sum += values[i]
+    }
+    sum
+}
+
 fn main() -> UInt8 {
     let values: [Float32; 5] = bench.black_box([Float32(2.0), -2.0, 0.0, 0.5, 2.0])
     let rounds = bench.black_box(UInt64(32))
+    let prefix = read_prefix(values.as_slice(), bench.black_box(UInt64(2)))
     let output = transform(values, rounds)
-    if output[0] == 2.0 {
+    if output[0] == 2.0 && prefix == 0.0 {
         0
     } else {
         1

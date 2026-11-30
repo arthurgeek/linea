@@ -21769,7 +21769,7 @@ const InductionExpected = union(enum) {
     runtime_accepted,
     refused: @import("../backend/lane_induction.zig").Reason,
 };
-const InductionEvidence = enum { none, implicit_cast, write_only, aggregate_write };
+const InductionEvidence = enum { none, implicit_cast, write_only, aggregate_write, storage_address };
 
 test "lane induction certifies renamed iterator helpers from retained scalar relations" {
     try checkInductionFixture("iterator_relations", &.{"renamed"}, .{ .accepted = .{ .first = 0, .limit = 5, .transitive_check = true } }, .none);
@@ -21781,6 +21781,10 @@ test "lane induction certifies empty iteration without active payload or checks"
 
 test "lane induction certifies a runtime UInt64 iterator bound" {
     try checkInductionFixture("iterator_runtime_bound", &.{"compute"}, .runtime_accepted, .none);
+}
+
+test "lane induction certifies runtime bounds with unrelated checked storage addresses" {
+    try checkInductionFixture("iterator_runtime_bound", &.{"read_prefix"}, .runtime_accepted, .storage_address);
 }
 
 test "lane induction guards unreachable transitive implicit conversions" {
@@ -21877,6 +21881,8 @@ fn checkInductionFixture(fixture: []const u8, function_names: []const []const u8
             }
             try testing.expect(aggregate_write);
         }
+        if (evidence == .storage_address)
+            try testing.expect(std.mem.indexOfScalar(mir.Inst.Tag, function.insts.items(.tag), .storage_addr) != null);
         var report = try induction.analyze(testing.allocator, &module, owner, &cfg, .{ .header = edge.to, .latch = edge.from });
         defer report.deinit();
         switch (expected) {

@@ -95,6 +95,8 @@ const Builder = struct {
         return switch (self.f.tagOf(id)) {
             .addr_of => self.f.localOf(id),
             .field_addr => self.localRoot(self.f.fieldAddrOf(id).base),
+            .storage_addr => self.localRoot(self.f.binaryOf(self.f.rawAccessOf(id).address).lhs),
+            .address_bits => self.localRoot(self.f.unaryOf(id)),
             else => null,
         };
     }
@@ -494,7 +496,8 @@ fn produce(b: *Builder) Error!void {
             .call => if (id != header.call) {
                 for (b.f.callOf(id).args) |argument| if (b.localRoot(argument) == state) return b.fail(.unsupported_state, id);
             },
-            .address_bits, .storage_addr, .borrow, .observe => if (b.localRoot(b.f.unaryOf(id)) == state) return b.fail(.unsupported_state, id),
+            .storage_addr => if (b.localRoot(id) == state) return b.fail(.unsupported_state, id),
+            .address_bits, .borrow, .observe => if (b.localRoot(b.f.unaryOf(id)) == state) return b.fail(.unsupported_state, id),
             .call_indirect => {
                 // Numerical legality proves the callee separately. Iterator
                 // independence asks whether this call can reach its state,
