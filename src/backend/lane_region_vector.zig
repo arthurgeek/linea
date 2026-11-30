@@ -165,6 +165,16 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
         for (region.accesses) |access| {
             if (access.guarded and !region.conditional) return .{ .row = row, .reason = .access };
             if (access.instruction.index() >= f.insts.len or access.address.index() >= f.insts.len or access.storage.index() >= f.locals.len) return .{ .row = row, .reason = .access };
+            if (access.borrowed) |fields| {
+                const size = module.layoutOf(f.locals[access.storage.index()]).size;
+                if (access.origin != .readonly_parameter or access.writes or access.guarded or access.offset != 0 or
+                    region.first != 0 or selection.stages != null or access.bytes == 0 or access.stride != access.bytes or
+                    module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or !lanes.scalarValue(f.typeOf(access.instruction)) or
+                    access.storage.index() >= f.param_count or size < 8 or fields.base_offset > size - 8 or fields.length_offset > size - 8 or
+                    f.slotRoleOf(access.storage) != .managed_address or f.tagOf(access.address) != .storage_addr or
+                    f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
+                continue;
+            }
             const storage_type = module.types.get(f.locals[access.storage.index()]);
             if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
             if (access.stride != access.bytes or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !lanes.scalarValue(f.typeOf(access.instruction))) return .{ .row = row, .reason = .access };
@@ -294,6 +304,60 @@ fn bindUniforms(context: anytype, region: regions.Region, values: []?vector.Valu
     };
 }
 
+/// A failed descriptor guard leaves the cursor untouched. The scalar loop
+/// keeps its original check and failure order in that case.
+fn guardedBorrowedCount(operations: *vector.Operations, region: regions.Region, header: u32) std.Io.Writer.Error!?vector.Value {
+    const w = operations.w;
+    var actual: ?vector.Value = null;
+    var all_fit: ?vector.Value = null;
+    for (region.accesses) |access| {
+        const fields = access.borrowed orelse continue;
+        const id = access.instruction.index();
+        if (actual == null) {
+            actual = if (region.runtime_bound) |parameter|
+                vector.Value.named("%a{d}", .{parameter.index()}, .u64, .uniform)
+            else constant: {
+                const count = operations.fresh(.u64, .uniform);
+                try w.print("    {s} = arith.constant {d} : i64\n", .{ count.text(), region.count });
+                break :constant count;
+            };
+        }
+        const descriptor = operations.fresh(.u64, .uniform);
+        const base_offset = operations.fresh(.u64, .uniform);
+        const length_offset = operations.fresh(.u64, .uniform);
+        const base_field = operations.fresh(.u64, .uniform);
+        const length_field = operations.fresh(.u64, .uniform);
+        const base = operations.fresh(.u64, .uniform);
+        const length = operations.fresh(.u64, .uniform);
+        const limit = operations.fresh(.u64, .uniform);
+        const extent_fits = operations.fresh(.bool_, .uniform);
+        const prefix_fits = operations.fresh(.bool_, .uniform);
+        const fits = vector.Value.named("%l{d}_slice_fits{d}", .{ header, id }, .bool_, .uniform);
+        try w.print("    {s} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ descriptor.text(), access.storage.index() });
+        try w.print("    {s} = arith.constant {d} : i64\n    {s} = arith.constant {d} : i64\n", .{ base_offset.text(), fields.base_offset, length_offset.text(), fields.length_offset });
+        try w.print("    {s} = llvm.getelementptr {s}[{s}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ base_field.text(), descriptor.text(), base_offset.text() });
+        try w.print("    {s} = llvm.getelementptr {s}[{s}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ length_field.text(), descriptor.text(), length_offset.text() });
+        try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ base.text(), base_field.text() });
+        try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ length.text(), length_field.text() });
+        try w.print("    %l{d}_slice_base{d} = llvm.inttoptr {s} : i64 to !llvm.ptr\n", .{ header, id, base.text() });
+        try w.print("    {s} = arith.constant {d} : i64\n", .{ limit.text(), @as(i64, @bitCast(std.math.maxInt(u64) / access.bytes)) });
+        try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ extent_fits.text(), length.text(), limit.text() });
+        try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ prefix_fits.text(), actual.?.text(), length.text() });
+        try w.print("    {s} = arith.andi {s}, {s} : i1\n", .{ fits.text(), extent_fits.text(), prefix_fits.text() });
+        all_fit = if (all_fit) |prior| both: {
+            const next = operations.fresh(.bool_, .uniform);
+            try w.print("    {s} = arith.andi {s}, {s} : i1\n", .{ next.text(), prior.text(), fits.text() });
+            break :both next;
+        } else fits;
+    }
+    const fits = all_fit orelse return null;
+    const zero = operations.fresh(.u64, .uniform);
+    const count = operations.fresh(.u64, .uniform);
+    try w.print("    {s} = arith.constant 0 : i64\n", .{zero.text()});
+    try w.print("    {s} = arith.select {s}, {s}, {s} : i64\n", .{ count.text(), fits.text(), actual.?.text(), zero.text() });
+    return count;
+}
+
 pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, block: mir.BlockId) (Allocator.Error || std.Io.Writer.Error)!void {
     const region = selection.report.outcome.accepted;
     std.debug.assert(region.entry.? == block);
@@ -327,14 +391,18 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     const loaded_slots = try gpa.alloc(bool, f.locals.len);
     defer gpa.free(loaded_slots);
     @memset(loaded_slots, false);
-    for (region.accesses) |access| if (access.origin == .readonly_parameter and !loaded_slots[access.storage.index()]) {
+    for (region.accesses) |access| if (access.origin == .readonly_parameter and access.borrowed == null and !loaded_slots[access.storage.index()]) {
         loaded_slots[access.storage.index()] = true;
         try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
     };
     if (region.runtime_bound == null) try bindUniforms(context, region, values, loaded_slots);
     try writer.print("    %l{d}_zero = arith.constant 0 : index\n    %l{d}_one = arith.constant 1 : index\n", .{ n, n });
     try writer.print("    %l{d}_width = arith.constant {d} : i64\n    %l{d}_first = arith.constant {d} : i64\n", .{ n, width, n, @as(i64, @bitCast(region.first)) });
-    if (region.runtime_bound) |parameter| {
+    const borrowed_count = try guardedBorrowedCount(&operations, region, n);
+    if (borrowed_count) |count| {
+        try writer.print("    %l{d}_packet_count = arith.divui {s}, %l{d}_width : i64\n", .{ n, count.text(), n });
+        try writer.print("    %l{0d}_packets = arith.index_cast %l{0d}_packet_count : i64 to index\n", .{n});
+    } else if (region.runtime_bound) |parameter| {
         try writer.print("    %l{d}_packet_count = arith.divui %a{d}, %l{d}_width : i64\n", .{ n, parameter.index(), n });
         try writer.print("    %l{0d}_packets = arith.index_cast %l{0d}_packet_count : i64 to index\n", .{n});
     } else {
@@ -399,14 +467,15 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             if (accesses[id.index()]) |ordinal| {
                 const access = region.accesses[ordinal];
                 if (!access.writes and region.roles[id.index()] == null) continue;
-                const projection = f.fieldAddrOf(access.address);
                 try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), access.offset });
                 try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
                 try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
-                if (access.origin == .readonly_parameter) {
+                if (access.borrowed != null) {
+                    try writer.print("%l{d}_slice_base{d}", .{ n, id.index() });
+                } else if (access.origin == .readonly_parameter) {
                     try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
                 } else {
-                    try context.writeValue(projection.base);
+                    try context.writeValue(f.fieldAddrOf(access.address).base);
                 }
                 try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
                 const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), .varying);
@@ -448,7 +517,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
                             try writer.print("    {s} = llvm.intr.masked.load %l{d}_pointer{d}, {s}, {s} {{alignment = {d} : i32}} : (!llvm.ptr, {s}, {s}) -> {s}\n", .{ source.text(), n, id.index(), guard.text(), passthrough.text(), access.bytes, mask_type, storage_type, storage_type });
                         } else {
-                            try writer.print("    {s} = llvm.load %l{d}_pointer{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{ source.text(), n, id.index(), access.bytes, storage_type });
+                            const alignment = if (access.borrowed != null) 1 else access.bytes;
+                            try writer.print("    {s} = llvm.load %l{d}_pointer{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{ source.text(), n, id.index(), alignment, storage_type });
                         }
                         if (forwarded) |prior|
                             break :read try selectStored(&operations, prior.mask.?, prior.value, source, storage_type, mask_type);
@@ -571,7 +641,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     } else {
         try writer.writeAll("      scf.yield\n    }\n");
         if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
-        if (region.runtime_bound != null) {
+        if (region.runtime_bound != null or borrowed_count != null) {
             try writer.print("    %l{0d}_cleanup = arith.muli %l{0d}_packet_count, %l{0d}_width : i64\n", .{n});
         } else {
             const cleanup = region.first + packets * width;

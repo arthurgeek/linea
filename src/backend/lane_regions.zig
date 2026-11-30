@@ -17,6 +17,8 @@ pub const Sequential = union(enum) {
 pub const Access = struct {
     pub const Origin = enum { fresh_local, readonly_parameter };
     pub const Cell = struct { storage: mir.LocalId, offset: i128 };
+    pub const Borrowed = struct { base_offset: u64, length_offset: u64 };
+    borrowed: ?Borrowed = null,
     instruction: mir.InstId,
     address: mir.InstId,
     storage: mir.LocalId,
@@ -388,6 +390,89 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
     return true;
 }
 
+const IndexBound = struct { index: mir.InstId, length: mir.InstId };
+const AddressChecks = struct {
+    indices: std.AutoHashMapUnmanaged(IndexBound, mir.InstId) = .empty,
+    overflow: std.AutoHashMapUnmanaged(mir.InstId, mir.InstId) = .empty,
+};
+
+const BorrowedRead = struct {
+    storage: mir.LocalId,
+    fields: Access.Borrowed,
+    index: mir.InstId,
+    control: [21]mir.InstId,
+};
+
+fn descriptorField(f: *const mir.Mir, id: mir.InstId) ?struct { local: mir.LocalId, offset: u64, address: mir.InstId, base: mir.InstId } {
+    if (f.tagOf(id) != .load_indirect or f.typeOf(id) != .u64) return null;
+    const address = f.unaryOf(id);
+    if (f.tagOf(address) != .field_addr) return null;
+    const field = f.fieldAddrOf(address);
+    if (field.variant != .none or f.tagOf(field.base) != .load or f.tagOf(field.offset) != .constant) return null;
+    const local = f.localOf(field.base);
+    if (local.index() >= f.param_count or f.slotRoleOf(local) != .managed_address) return null;
+    return .{ .local = local, .offset = std.math.cast(u64, f.constantOf(field.offset)) orelse return null, .address = address, .base = field.base };
+}
+
+fn checkedScale(f: *const mir.Mir, product: mir.InstId, bytes: u64, checks: *const AddressChecks) ?struct { check: mir.InstId, input: mir.InstId } {
+    const check = checks.overflow.get(product) orelse return null;
+    if (f.tagOf(product) != .mul) return null;
+    const pair = f.binaryOf(product);
+    if (f.tagOf(pair.rhs) != .constant or f.constantOf(pair.rhs) != bytes) return null;
+    return .{ .check = check, .input = pair.lhs };
+}
+
+/// The typed address has already been checked by the MIR verifier. Tie its
+/// length and base to fields of the same incoming read-only descriptor.
+fn borrowedRead(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, checks: *const AddressChecks) ?BorrowedRead {
+    const address = f.unaryOf(id);
+    const raw = f.rawAccessOf(address);
+    const parts = f.rawAddressOf(raw) orelse return null;
+    const element = f.typeOf(id);
+    if (!lanes.scalarValue(element)) return null;
+    const bytes = module.layoutOf(element).size;
+    if (bytes == 0) return null;
+    const extent = checkedScale(f, parts.byte_extent, bytes, checks) orelse return null;
+    const offset = checkedScale(f, parts.byte_offset, bytes, checks) orelse return null;
+    const base = descriptorField(f, parts.base) orelse return null;
+    const length = descriptorField(f, extent.input) orelse return null;
+    if (base.local != length.local or base.offset == length.offset) return null;
+    const signature = module.types.get(f.signature).callable;
+    if (module.types.callableParams(signature)[base.local.index()].convention != .read) return null;
+    const descriptor_size = module.layoutOf(f.locals[base.local.index()]).size;
+    if (descriptor_size < 8 or base.offset > descriptor_size - 8 or length.offset > descriptor_size - 8) return null;
+    const index_check = checks.indices.get(.{ .index = offset.input, .length = extent.input }) orelse return null;
+    const alignment = if (raw.alignment_check != .none) f.checkOf(raw.alignment_check).value else .none;
+    return .{
+        .storage = base.local,
+        .fields = .{ .base_offset = base.offset, .length_offset = length.offset },
+        .index = offset.input,
+        .control = .{
+            address,
+            raw.address,
+            raw.overflow_check,
+            f.checkOf(raw.overflow_check).value,
+            raw.bounds_check,
+            f.checkOf(raw.bounds_check).value,
+            raw.alignment_check,
+            alignment,
+            if (alignment != .none) f.binaryOf(alignment).lhs else .none,
+            parts.base,
+            base.address,
+            base.base,
+            extent.input,
+            length.address,
+            length.base,
+            parts.byte_extent,
+            extent.check,
+            parts.byte_offset,
+            offset.check,
+            index_check,
+            f.checkOf(index_check).value,
+        },
+    };
+}
+
 fn comparisonUpperBound(f: *const mir.Mir, condition: mir.InstId, parameter: mir.LocalId, holds: bool) ?u64 {
     const tag = f.tagOf(condition);
     switch (tag) {
@@ -601,6 +686,31 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         for (proof.outcome.accepted.payloads) |payload| positions[payload.index()] = true;
         for (proof.outcome.accepted.control) |instruction| control[instruction.index()] = true;
     }
+    var address_checks: AddressChecks = .{};
+    var borrowed: std.AutoHashMapUnmanaged(mir.InstId, BorrowedRead) = .empty;
+    for (blocks.items) |block| for (f.instsOf(block)) |id| {
+        if (f.tagOf(id) != .check) continue;
+        const check = f.checkOf(id);
+        if (check.kind == .overflow) {
+            try address_checks.overflow.put(temporary, check.value, id);
+        }
+        if (check.kind != .index_out_of_bounds or f.tagOf(check.value) != .cmp_lt) continue;
+        const pair = f.binaryOf(check.value);
+        try address_checks.indices.put(temporary, .{ .index = pair.lhs, .length = pair.rhs }, id);
+    };
+    for (blocks.items) |block| for (f.instsOf(block)) |id| {
+        if (f.tagOf(id) != .load_indirect or f.tagOf(f.unaryOf(id)) != .storage_addr) continue;
+        if (dominated_latches[block.index()] != latch_count or first != 0)
+            return refused(&report, .unsupported_access, id);
+        const proof = borrowedRead(module, f, id, &address_checks) orelse return refused(&report, .unsupported_access, id);
+        for (proof.control) |accounted| {
+            if (accounted == .none) continue;
+            if (block_of[accounted.index()] != block or positions[accounted.index()]) return refused(&report, .unsupported_access, id);
+            control[accounted.index()] = true;
+        }
+        try borrowed.put(temporary, id, proof);
+    };
+
     const expressions = try temporary.alloc(?Linear, f.insts.len);
     @memset(expressions, null);
     const visited = try temporary.alloc(bool, f.insts.len);
@@ -705,6 +815,15 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 .load_indirect, .store_indirect => {
                     const writes = f.tagOf(id) == .store_indirect;
                     const address = if (writes) f.binaryOf(id).lhs else f.unaryOf(id);
+                    if (!writes) if (borrowed.get(id)) |proof| {
+                        const expression = prepared.linear(proof.index) orelse return refused(&report, .unsupported_access, id);
+                        if (expression.offset != 0 or expression.stride != 1 or exposed[proof.storage.index()] or
+                            loop_stores[proof.storage.index()] != .none) return refused(&report, .unsupported_access, id);
+                        const bytes = module.layoutOf(f.typeOf(id)).size;
+                        try accesses.append(retained, .{ .instruction = id, .address = address, .storage = proof.storage, .origin = .readonly_parameter, .borrowed = proof.fields, .offset = 0, .stride = bytes, .bytes = bytes, .extent = 0, .writes = false, .guarded = false });
+                        roles[id.index()] = .varying;
+                        continue;
+                    };
                     if (f.tagOf(address) != .field_addr) return refused(&report, .unsupported_access, id);
                     const projection = f.fieldAddrOf(address);
                     const base_tag = f.tagOf(projection.base);
