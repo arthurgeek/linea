@@ -28,3 +28,12 @@ negation overflow. A wide unsigned input must also fit its signed target.
   >     sed "s/$name[.]lin/ordinary.lin/g" packed.err > normalized.err
   >     cmp ordinary.err normalized.err || exit 1
   > done
+
+A signed widening helper preserves negative values in the packed path.
+
+  $ widen="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/widen_integer_helper.lin"
+  $ linea dump-mlir --scope=all "$widen" > widen.mlir
+  $ awk -v source=transform -v expected=1 -f "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/packed_entries.awk" widen.mlir
+  $ ! grep -E '_has_packet|%lane_active' widen.mlir
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 "$widen"
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$widen"

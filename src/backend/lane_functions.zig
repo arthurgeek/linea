@@ -281,6 +281,14 @@ pub fn checkedDivision(f: *const mir.Mir, id: mir.InstId) bool {
     return (tag == .div or tag == .rem) and (f.typeOf(id).integerInfo() orelse return false).signed;
 }
 
+pub fn redundantConversionCheck(f: *const mir.Mir, id: mir.InstId) bool {
+    const check = f.checkOf(id);
+    if (check.kind != .conversion_out_of_range) return false;
+    const source = f.typeOf(check.value).bounds() orelse return false;
+    const target = f.typeOf(id).bounds() orelse return false;
+    return source.min >= target.min and source.max <= target.max;
+}
+
 pub fn redundantDivisionCheck(f: *const mir.Mir, id: mir.InstId) bool {
     const check = f.checkOf(id);
     const tag = f.tagOf(check.value);
@@ -500,7 +508,7 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
         for (f.instsOf(block)) |id| {
             if (counted) |loop| if (loop.omitted[id.index()]) continue;
             if (operationReason(module, f, id)) |reason| return .{ .refused = refusal(reason, function, id) };
-            may_fail = may_fail or f.tagOf(id) == .check or checkedDivision(f, id);
+            may_fail = may_fail or (f.tagOf(id) == .check and !redundantConversionCheck(f, id)) or checkedDivision(f, id);
         }
         const terminator = f.terminatorOf(block);
         if (operationReason(module, f, terminator)) |reason| return .{ .refused = refusal(reason, function, terminator) };

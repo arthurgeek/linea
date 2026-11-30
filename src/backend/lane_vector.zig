@@ -382,20 +382,25 @@ pub fn recordFailure(operations: *Operations, failed: *?Value, active: ?Value, b
     try addIncomingMask(operations, failed, failure);
 }
 
-fn rangeFailure(operations: *Operations, raw: Value, target: TypeId) ComputationError!Value {
-    const integer = target.integerInfo().?;
-    // Full-width arithmetic has separate overflow flags. A remaining
-    // full-width conversion fails when the sign bit changes its meaning.
-    if (integer.bits == 64)
-        return integerCompare(operations, "slt", raw, try integerConstant(operations, raw, 0));
-    const bounds = TypeId.boundsOf(integer.signed, integer.bits);
-    const signed = integer.signed and raw.ty.integerInfo().?.signed;
-    const high = try integerCompare(operations, if (signed) "sgt" else "ugt", raw, try integerConstant(operations, raw, @intCast(bounds.max)));
-    if (!signed) return high;
-    const low = try integerCompare(operations, "slt", raw, try integerConstant(operations, raw, @intCast(bounds.min)));
+fn rangeFailure(operations: *Operations, raw: Value, target: TypeId, kind: mir.TrapKind) ComputationError!Value {
+    const signed = raw.ty.integerInfo().?.signed;
+    const bounds = target.bounds().?;
+    // Overflow checks inspect the widened arithmetic result. Conversion
+    // checks inspect an already valid value of its declared source type.
+    const source_bounds = if (kind == .conversion_out_of_range) raw.ty.bounds().? else TypeId.boundsOf(signed, 64);
+    const low = if (source_bounds.min < bounds.min)
+        try integerCompare(operations, "slt", raw, try integerConstant(operations, raw, @intCast(bounds.min)))
+    else
+        null;
+    const high = if (source_bounds.max > bounds.max)
+        try integerCompare(operations, if (signed) "sgt" else "ugt", raw, try integerConstant(operations, raw, @intCast(bounds.max)))
+    else
+        null;
+    if (low == null) return high orelse operations.constantZero(.bool_, raw.role);
+    if (high == null) return low.?;
     const failure = operations.fresh(.bool_, raw.role);
     var buffer: [40]u8 = undefined;
-    try operations.w.print("    {s} = arith.ori {s}, {s} : {s}\n", .{ failure.text(), high.text(), low.text(), operations.valueType(&buffer, failure) });
+    try operations.w.print("    {s} = arith.ori {s}, {s} : {s}\n", .{ failure.text(), high.?.text(), low.?.text(), operations.valueType(&buffer, failure) });
     return failure;
 }
 
@@ -481,7 +486,7 @@ pub fn checkedValue(operations: *Operations, kind: mir.TrapKind, raw: Value, ty:
         const failure = try integerCompare(operations, "eq", raw, try integerConstant(operations, raw, 0));
         return .{ .value = try safeDivisor(operations, raw, failure), .failure = failure };
     }
-    return .{ .value = value, .failure = overflow orelse try rangeFailure(operations, raw, ty) };
+    return .{ .value = value, .failure = overflow orelse try rangeFailure(operations, raw, ty, kind) };
 }
 
 /// Primitive arithmetic shared by both the loop packet and lifted callees.
@@ -675,8 +680,9 @@ const Function = struct {
             .check => {
                 const check = self.f.checkOf(id);
                 const raw = self.values[check.value.index()].?;
-                if (lanes.redundantDivisionCheck(self.f, id)) {
+                if (lanes.redundantDivisionCheck(self.f, id) or lanes.redundantConversionCheck(self.f, id)) {
                     self.values[id.index()] = raw;
+                    self.values[id.index()].?.ty = result.ty;
                     return;
                 }
                 var operations = self.primitiveEmitter();

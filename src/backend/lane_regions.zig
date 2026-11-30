@@ -145,11 +145,7 @@ const Prepared = struct {
     /// been established for every source iteration, independent of packet width.
     fn safeCheck(self: *Prepared, id: mir.InstId) bool {
         const check = self.f.checkOf(id);
-        if (check.kind == .conversion_out_of_range) {
-            const target = self.f.typeOf(id).integerInfo() orelse return false;
-            const source = self.f.typeOf(check.value).integerInfo() orelse return false;
-            if (target.bits == 64 and (source.signed == target.signed or (target.signed and source.bits < 64))) return true;
-        }
+        if (lanes.redundantConversionCheck(self.f, id)) return true;
         return switch (check.kind) {
             .overflow, .conversion_out_of_range => self.f.typeOf(id) == .u64 and self.bounded(self.linear(check.value) orelse return false, std.math.maxInt(u64)),
             .index_out_of_bounds => self.f.typeOf(id) == .bool_ and self.truePredicate(check.value),
