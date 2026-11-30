@@ -2578,13 +2578,15 @@ full packets from the actual interval with 64-bit induction and resumes
 the verified scalar iterator at the first remaining element.
 
 A checked borrowed access pairs the address and length fields of an incoming
-descriptor with a zero-based contiguous access. The runtime guard checks that
-the descriptor extent is representable in bytes and that the requested prefix
-fits. Writes require an incoming mutable descriptor. Before packet execution,
-each borrowed write range must be disjoint from other incoming data ranges and
-from all borrowed descriptor metadata. Accesses through the same descriptor
-use the affine dependence proof. A failed guard leaves the iterator at its
-original entry, preserving scalar access and failure order.
+descriptor with a contiguous access. The runtime guard checks that the
+descriptor extent is representable in bytes, the exclusive loop end fits,
+and the address interval does not wrap. Writes require an incoming mutable
+descriptor. Before packet execution, each borrowed write interval must be
+disjoint from other incoming data ranges and from all borrowed descriptor
+metadata. Borrowed intervals start at the first element the loop touches.
+Accesses through the same descriptor use the affine dependence proof. A
+failed guard leaves the iterator at its original entry, preserving scalar
+access and failure order.
 
 A lifted numerical helper can use that certificate for a counted loop with a
 single body block and a lane-uniform bound. Local snapshots cut the certified

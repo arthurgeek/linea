@@ -1,0 +1,42 @@
+import std.bench
+import std.mem
+
+fn collect(source: mem.Slice[Float32], end: UInt64) -> [Float32; 17]
+where requires(end <= 17) {
+    var output: @simd [Float32; 17] = mem.filled(-1.0)
+    if end < 3 { return output }
+    for i in UInt64(3)..end {
+        output[i] = source[i] * 2.0
+    }
+    output
+}
+
+fn update(inout destination: mem.View[Float32], values: [Float32; 17], end: UInt64)
+where requires(end <= 17) {
+    if end < 3 { return }
+    for i in UInt64(3)..end {
+        destination[i] = values[i] + 1.0
+    }
+}
+
+fn main() -> UInt8 {
+    let data = bench.black_box([Float32(1.0), 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0])
+    let source = data.as_slice().subspan(start: 0, count: 17).unwrap()
+    for bound in UInt64(0)..18 {
+        let end = bench.black_box(bound)
+        let values = collect(source, end)
+        defer var destination: mem.Vec[Float32] = mem.Vec.filled(18, Float32(-1.0)).unwrap()
+        var write = inout [values, end] |inout _left: mem.View[Float32], inout right: mem.View[Float32]| {
+            let requested: @simd [Float32; 17] = copy(values)
+            update(&right, requested, end)
+        }
+        &destination.split(1, &write)
+        if destination[0] != -1.0 { return 1 }
+        for i in UInt64(0)..17 {
+            let active = i >= 3 && i < end
+            if values[i] != (if active { data[i] * 2.0 } else { -1.0 }) { return 2 }
+            if destination[i + 1] != (if active { data[i] * 2.0 + 1.0 } else { -1.0 }) { return 3 }
+        }
+    }
+    0
+}

@@ -678,7 +678,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
             else => continue,
         };
         if (f.tagOf(address) != .storage_addr) continue;
-        if (dominated_latches[block.index()] != latch_count or first != 0)
+        if (dominated_latches[block.index()] != latch_count)
             return refused(&report, .unsupported_access, id);
         const proof = borrowedAccess(module, f, id, &address_checks) orelse return refused(&report, .unsupported_access, id);
         for (proof.control) |accounted| {
