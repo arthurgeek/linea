@@ -11,3 +11,9 @@ prove a recurrence still need a vector plan or a diagnostic.
   $ sed -e 's/let previous =/let _previous =/' -e 's/= previous \* 0\.5/= 0.5/' "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/ordered_recurrence.lin" > unused.lin
   $ linea dump-mlir unused.lin > unused.mlir 2> unused.stderr; test "$?" -eq 1
   $ grep -q 'T-SimdExecution' unused.stderr
+
+A read used only by a checked operation cannot witness a stored recurrence.
+
+  $ linea dump-mlir "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/effect_only_recurrence.lin" > effect.mlir 2> effect.stderr; test "$?" -eq 1
+  $ grep -q 'T-SimdExecution' effect.stderr
+  $ grep -q 'access storage independently' effect.stderr

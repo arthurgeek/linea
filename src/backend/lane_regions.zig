@@ -754,7 +754,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     var writes: usize = 0;
     for (accesses.items) |access| writes += @intFromBool(access.writes);
     var sequential: ?Sequential = null;
-    var live: ?[]bool = null;
+    var store_dependencies: ?[]bool = null;
     for (accesses.items, 0..) |a, i| for (accesses.items[i..]) |b| {
         // All writes target fresh local storage. Distinct incoming parameters
         // may alias; their accesses are read-only and cannot conflict.
@@ -763,11 +763,13 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         if (dependency == .independent) continue;
         if (dependency != .conflict or writes != 1 or calls.items.len != 0 or conditions.items.len != 0) return refused(&report, .dependency, b.instruction);
         const proved = recurrence(a, b, dependency.conflict) orelse return refused(&report, .dependency, b.instruction);
-        if (live == null) {
-            live = try temporary.alloc(bool, f.insts.len);
-            try storedValues(temporary, f, accesses.items, conditions.items, checked.items, &.{}, loads, live.?);
+        if (store_dependencies == null) {
+            // The sole store must consume the read. A separate check or
+            // predicate can make the read live without proving a recurrence.
+            store_dependencies = try temporary.alloc(bool, f.insts.len);
+            try storedValues(temporary, f, accesses.items, &.{}, &.{}, &.{}, loads, store_dependencies.?);
         }
-        if (!live.?[proved.recurrence.read.index()]) return refused(&report, .dependency, b.instruction);
+        if (!store_dependencies.?[proved.recurrence.read.index()]) return refused(&report, .dependency, b.instruction);
         sequential = proved;
     };
     if (sequential) |proved| {
@@ -784,11 +786,9 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
             if (functions.plans[plan.index()].may_fail) try checked_calls.append(temporary, call);
         }
     }
-    if (live == null) {
-        live = try temporary.alloc(bool, f.insts.len);
-        try storedValues(temporary, f, accesses.items, conditions.items, checked.items, checked_calls.items, loads, live.?);
-    }
-    for (roles, live.?) |*role, needed| {
+    const live = try temporary.alloc(bool, f.insts.len);
+    try storedValues(temporary, f, accesses.items, conditions.items, checked.items, checked_calls.items, loads, live);
+    for (roles, live) |*role, needed| {
         if (!needed) role.* = null;
     }
     report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .runtime_bound = runtime_bound, .header = header, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .conditional = conditions.items.len != 0, .checked = try checked.toOwnedSlice(retained), .checked_calls = checked_calls.items.len != 0, .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
