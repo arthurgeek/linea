@@ -7,21 +7,93 @@ fn vector_math(value: Float32) -> Float32 {
     lanes.x + lanes.z
 }
 
-fn wide_input(value: Float32) -> [Float32; 17] {
-    [value, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, value]
+fn component_input(value: Float32, selected: Float32, component: Float32, other: Float32) -> Float32 {
+    if selected == component { value } else { other }
+}
+
+fn wide_input(value: Float32, component: Float32) -> [Float32; 17] {
+    [
+        component_input(value, component, 0.0, 20.0),
+        component_input(value, component, 1.0, 21.0),
+        component_input(value, component, 2.0, 22.0),
+        component_input(value, component, 3.0, 23.0),
+        component_input(value, component, 4.0, 24.0),
+        component_input(value, component, 5.0, 25.0),
+        component_input(value, component, 6.0, 26.0),
+        component_input(value, component, 7.0, 27.0),
+        component_input(value, component, 8.0, 28.0),
+        component_input(value, component, 9.0, 29.0),
+        component_input(value, component, 10.0, 30.0),
+        component_input(value, component, 11.0, 31.0),
+        component_input(value, component, 12.0, 32.0),
+        component_input(value, component, 13.0, 33.0),
+        component_input(value, component, 14.0, 34.0),
+        component_input(value, component, 15.0, 35.0),
+        component_input(value, component, 16.0, 36.0),
+    ]
 }
 
 fn negate_wide(values: [Float32; 17]) -> [Float32; 17] {
     -values
 }
 
-fn ordinary_wide(value: Float32) -> Float32 {
-    negate_wide(wide_input(value))[16]
+fn select_wide_component(lanes: [Float32; 17], component: Float32) -> Float32 {
+    if component == 0.0 { return lanes[0] }
+    if component == 1.0 { return lanes[1] }
+    if component == 2.0 { return lanes[2] }
+    if component == 3.0 { return lanes[3] }
+    if component == 4.0 { return lanes[4] }
+    if component == 5.0 { return lanes[5] }
+    if component == 6.0 { return lanes[6] }
+    if component == 7.0 { return lanes[7] }
+    if component == 8.0 { return lanes[8] }
+    if component == 9.0 { return lanes[9] }
+    if component == 10.0 { return lanes[10] }
+    if component == 11.0 { return lanes[11] }
+    if component == 12.0 { return lanes[12] }
+    if component == 13.0 { return lanes[13] }
+    if component == 14.0 { return lanes[14] }
+    if component == 15.0 { return lanes[15] }
+    lanes[16]
 }
 
-fn requested_wide(value: Float32) -> Float32 {
-    let values: @simd [Float32; 17] = wide_input(value)
-    negate_wide(values)[16]
+fn ordinary_wide(value: Float32, component: Float32) -> Float32 {
+    select_wide_component(negate_wide(wide_input(value, component)), component)
+}
+
+fn requested_wide(value: Float32, component: Float32) -> Float32 {
+    let values: @simd [Float32; 17] = wide_input(value, component)
+    select_wide_component(negate_wide(values), component)
+}
+
+fn wide_results(device: gpu.Device, body: fn(value: Float32, component: Float32) -> Float32) -> Bool {
+    let components: [Float32; 17] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+    ]
+    let source: [Float32; 17] = [
+        Float32.from_bits(2139095041), 0.0, -0.0,
+        Float32.from_bits(1), Float32.from_bits(2147483649),
+        Float32.from_bits(8388607), Float32.from_bits(2155872255),
+        Float32.from_bits(2139095040), Float32.from_bits(4286578688),
+        Float32.from_bits(2143289345), Float32.from_bits(4290772994),
+        1.0, -2.0, 3.0, -4.0, 5.0, -6.0,
+    ]
+    defer let input = device.upload(source.as_slice(), [UInt64(17)]).unwrap()
+    defer let selection = device.upload(components.as_slice(), [UInt64(17)]).unwrap()
+    defer let mapped = input.zip_with(selection, body).unwrap()
+    defer let host = gpu.download(mapped).unwrap()
+    // Independently specified words after flipping the sign of each input.
+    let expected: [UInt32; 17] = [
+        4286578689, 2147483648, 0, 2147483649, 1, 2155872255, 8388607,
+        4286578688, 2139095040, 4290772993, 2143289346,
+        3212836864, 1073741824, 3225419776, 1082130432, 3231711232, 1086324736,
+    ]
+    if host.length() != 17 { return false }
+    for i in UInt64(0)..17 {
+        if host[i].to_bits() != expected[i] { return false }
+    }
+    true
 }
 
 fn rearrange(value: Float32) -> Float32 {
@@ -157,10 +229,10 @@ fn main() -> UInt8 {
     if !vector {
         return 1
     }
-    if !matches_device(input, values, ordinary_wide).unwrap() {
+    if !wide_results(device, ordinary_wide) {
         return 10
     }
-    if !matches_device(input, values, requested_wide).unwrap() {
+    if !wide_results(device, requested_wide) {
         return 11
     }
     let shuffled = match matches_device(input, values, rearrange) {
