@@ -3,7 +3,7 @@ Native callers alias complete inputs and overlap either input by one element.
 Guard pages protect exact extents, and independent separately rounded references
 check every result bit, including signaling NaNs, zeros and subnormals.
 
-  $ linea emit-mlir "$LINEA_ROOT/examples/simd_arrays.lin" > single.mlir
+  $ linea emit-mlir "$LINEA_ROOT/tests/cmd/fixtures/simd_single_return.lin" > single.mlir
   $ linea emit-mlir "$LINEA_ROOT/tests/cmd/fixtures/simd_array_arithmetic" > chains.mlir
   $ extract="$LINEA_ROOT/tests/cmd/fixtures/simd_return_snapshots.awk"
   $ awk -f "$extract" single.mlir chains.mlir > snapshots.mlir

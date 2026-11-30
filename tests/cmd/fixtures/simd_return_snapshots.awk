@@ -1,9 +1,10 @@
 # Export actual emitted source bodies for a native ABI aliasing probe. No
 # instructions are synthesized. Only function visibility and linkage change.
 function selected(name) {
-    if (name ~ /^lin[.];twice([$]21simd\[1\])?$/) return "single"
-    if (name ~ /^lin[.]arithmetic;chain_f32\[33\]([$]21simd\[10\])?$/) return "chain32"
-    if (name ~ /^lin[.]arithmetic;chain_f64\[17\]([$]21simd\[10\])?$/) return "chain64"
+    sub(/[$]21profiles\[[0-9,]+\]$/, "", name)
+    if (name ~ /^lin[.];twice([$]2421simd\[1\])?$/) return "single"
+    if (name ~ /^lin[.]arithmetic;chain_f32\[33\]([$]2421simd\[10\])?$/) return "chain32"
+    if (name ~ /^lin[.]arithmetic;chain_f64\[17\]([$]2421simd\[10\])?$/) return "chain64"
     return ""
 }
 function finish(    i, line, fields, slot, rewritten) {
@@ -37,7 +38,7 @@ BEGIN { print "module {" }
     family = selected(name)
     active = family != ""
     if (!active) next
-    exported = family (index(name, "$") ? "_requested" : "_plain")
+    exported = family (index(name, "$2421simd[") ? "_requested" : "_plain")
     seen[exported]++
     count++
     length_ = 0
