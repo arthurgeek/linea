@@ -2553,6 +2553,13 @@ exclusive upper bound. It proves the active and terminal transitions using
 the cursor's relation to that bound and checks the operations reached in
 both states. The runtime count alone supplies no array bounds proof.
 
+A lifted numerical helper can use that certificate for a counted loop with a
+single body block and a lane-uniform bound. Local snapshots cut the certified
+backedge and record the initial and latch definitions of each carried value.
+The emitter lowers those joins to vector loop arguments and results. Suppressing
+the scalar iterator setup also requires a proof that its memory effects stay
+in private storage and that its calls have no outstanding checks.
+
 The region can also use initialized floating-point, integer and Boolean slots
 that the loop cannot write and whose addresses are never exposed. Their loads
 reuse scalar storage rules and run once before the packet loop. Lifted helpers

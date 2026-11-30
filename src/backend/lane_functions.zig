@@ -5,6 +5,8 @@ const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const control_flow = @import("../mir/control_flow.zig");
 const local_values = @import("../mir/local_values.zig");
+const induction = @import("lane_induction.zig");
+const transfer = @import("state_transfer.zig");
 const TypeId = @import("../sema/types.zig").TypeId;
 const Allocator = std.mem.Allocator;
 
@@ -58,7 +60,7 @@ pub const RequestId = enum(u32) {
 };
 pub const Request = struct { function: mir.FunctionId, parameters: []const Role };
 
-pub const Reason = enum { unsupported_operation, unsupported_abi, opaque_call, unsupported_memory, trapping_operation, recursive_call, cyclic_control_flow, missing_definition, incompatible_target };
+pub const Reason = enum { unsupported_operation, unsupported_abi, opaque_call, unsupported_memory, trapping_operation, recursive_call, cyclic_control_flow, varying_loop_control, missing_definition, incompatible_target };
 pub const CallSite = struct { function: mir.FunctionId, instruction: mir.InstId, target: mir.FunctionId };
 pub const Refusal = struct { reason: Reason, function: mir.FunctionId, instruction: mir.InstId, call_chain: []const CallSite = &.{} };
 /// A scalar snapshot, not a new numerical operation. Join IDs are local to
@@ -66,9 +68,17 @@ pub const Refusal = struct { reason: Reason, function: mir.FunctionId, instructi
 pub const SourceValue = local_values.SourceValue;
 pub const Incoming = local_values.Incoming;
 pub const Join = local_values.Join;
+pub const CountedLoop = struct {
+    header: mir.BlockId,
+    latch: mir.BlockId,
+    first: u64,
+    limit: induction.Limit,
+    payloads: []const mir.InstId,
+    omitted: []const bool,
+};
 pub const FunctionPlan = struct {
     function: mir.FunctionId,
-    /// Reachable acyclic blocks in topological order, not a shape template.
+    /// Reachable blocks in emission order, with the certified backedge cut.
     blocks: []const mir.BlockId,
     /// Shared reachable/predecessor/dominance facts, owned once per function.
     flow: control_flow.Facts,
@@ -82,6 +92,11 @@ pub const FunctionPlan = struct {
     block_joins: []const JoinId,
     selected_calls: []const CallSite,
     targets: []const mir.FunctionId,
+    counted: ?CountedLoop = null,
+
+    pub fn omits(self: *const FunctionPlan, instruction: mir.InstId) bool {
+        return if (self.counted) |loop| loop.omitted[instruction.index()] else false;
+    }
 };
 pub const Recipe = struct {
     function: mir.FunctionId,
@@ -247,6 +262,116 @@ fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId)
 
 const Prepared = union(enum) { plan: FunctionPlan, refused: Refusal };
 
+fn privateAddress(module: *const mir.Module, f: *const mir.Mir, start: mir.InstId) bool {
+    var id = start;
+    while (f.tagOf(id) == .field_addr) id = f.fieldAddrOf(id).base;
+    if (f.tagOf(id) != .addr_of) return false;
+    const slot = f.localOf(id);
+    return slot.index() >= f.param_count and f.slotRoleOf(slot) == .value and module.layoutOf(f.locals[slot.index()]).isAggregate();
+}
+
+/// Removing the iterator initialization requires more than a recurrence
+/// proof. Its remaining memory traffic must be confined to private aggregates
+/// and its calls must be free of incoming writes and outstanding checks.
+fn removableSetup(scratch: Allocator, module: *const mir.Module, owner: mir.FunctionId, id: mir.InstId) Allocator.Error!bool {
+    const f = module.functionOf(owner);
+    return switch (f.tagOf(id)) {
+        .addr_of, .field_addr => privateAddress(module, f, id),
+        .store_indirect, .copy_value, .move_value => privateAddress(module, f, f.binaryOf(id).lhs),
+        .check => blk: {
+            const operand = f.checkOf(id).value;
+            if (f.tagOf(operand) != .constant) break :blk false;
+            const value = f.constantOf(operand);
+            break :blk @import("state_intervals.zig").safeCheck(f, id, .{ .min = value, .max = value });
+        },
+        .call => blk: {
+            if (!module.layoutOf(f.typeOf(id)).isAggregate()) break :blk false;
+            var report = try transfer.analyze(scratch, module, .{ .caller = owner, .call = id });
+            defer report.deinit();
+            if (report.outcome != .accepted) break :blk false;
+            for (report.summaries) |summary| {
+                if (summary.writes.len != 0 or summary.obligations.len != 0) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn countedLoop(gpa: Allocator, scratch: Allocator, module: *const mir.Module, owner: mir.FunctionId, flow: *const control_flow.Facts, omitted: []bool) Allocator.Error!?struct { loop: CountedLoop, order: []const mir.BlockId } {
+    const edge = flow.cycle_edge orelse return null;
+    const f = module.functionOf(owner);
+    var report = try induction.analyze(scratch, module, owner, flow, .{ .header = edge.to, .latch = edge.from });
+    defer report.deinit();
+    if (report.outcome != .accepted) return null;
+    const proof = report.outcome.accepted;
+    if (proof.preheader != f.entry or proof.header == proof.latch) return null;
+    const branch = f.branchOf(f.terminatorOf(proof.header));
+    if (branch.then_block != proof.latch and branch.else_block != proof.latch) return null;
+    const order = try gpa.alloc(mir.BlockId, flow.reversePostorder().len);
+    if (order.len < 4) return null;
+    order[0..3].* = .{ proof.preheader, proof.header, proof.latch };
+    var exit = proof.exit;
+    for (order[3..], 3..) |*slot, i| {
+        if (exit == proof.preheader or exit == proof.header or exit == proof.latch) return null;
+        slot.* = exit;
+        const terminator = f.terminatorOf(exit);
+        if (i + 1 == order.len) {
+            if (f.tagOf(terminator) != .ret) return null;
+        } else {
+            if (f.tagOf(terminator) != .jump) return null;
+            const next = f.targetOf(terminator);
+            if (flow.rpo_index[next.index()] <= flow.rpo_index[exit.index()]) return null;
+            exit = next;
+        }
+    }
+    for (proof.control) |id| omitted[id.index()] = true;
+    const cursors = try scratch.alloc(bool, f.insts.len);
+    @memset(cursors, false);
+    for (proof.payloads) |id| {
+        cursors[id.index()] = true;
+        omitted[id.index()] = true;
+    }
+    for (f.instsOf(proof.preheader)) |id| {
+        if (try removableSetup(scratch, module, owner, id)) omitted[id.index()] = true;
+    }
+    for (f.instsOf(proof.header)) |id| if (!omitted[id.index()]) return null;
+    const loop: CountedLoop = .{
+        .header = proof.header,
+        .latch = proof.latch,
+        .first = proof.first,
+        .limit = proof.limit,
+        .payloads = try gpa.dupe(mir.InstId, proof.payloads),
+        .omitted = omitted,
+    };
+    // Values supplied by the omitted instructions cannot feed the numerical
+    // recipe, apart from the certified cursor payload.
+    for (order) |block| {
+        for (f.instsOf(block)) |id| {
+            if (omitted[id.index()]) continue;
+            const uses: []const mir.InstId = switch (f.tagOf(id).payload()) {
+                .unary => &.{f.unaryOf(id)},
+                .binary => &.{ f.binaryOf(id).lhs, f.binaryOf(id).rhs },
+                .store => &.{f.storeOf(id).value},
+                .call => f.callOf(id).args,
+                .indirect_call => args: {
+                    const call = f.indirectCallOf(id);
+                    if (omitted[call.callee.index()] and !cursors[call.callee.index()]) return null;
+                    break :args call.args;
+                },
+                else => &.{},
+            };
+            for (uses) |used| if (used != .none and omitted[used.index()] and !cursors[used.index()]) return null;
+        }
+        const terminal = f.terminatorOf(block);
+        if (f.tagOf(terminal) == .ret) {
+            const value = f.unaryOf(terminal);
+            if (value != .none and omitted[value.index()] and !cursors[value.index()]) return null;
+        }
+    }
+    return .{ .loop = loop, .order = order };
+}
+
 /// Callable carrier resolution shares retained scalar load/join definitions.
 /// Each source value is memoized once per function, including unknown answers.
 const Targets = struct {
@@ -313,24 +438,38 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
     if (module.external[function.index()]) return .{ .refused = refusal(.opaque_call, function, .none) };
     if (!abi(module, f)) return .{ .refused = refusal(.unsupported_abi, function, .none) };
     const flow = try control_flow.analyze(gpa, f);
-    if (!flow.acyclic()) return .{ .refused = refusal(.cyclic_control_flow, function, f.terminatorOf(flow.cycle_edge.?.from)) };
-    const order = flow.reversePostorder();
-    // Classify effects before scalar reaching queries; address-based valid
-    // MIR is outside this proof rather than an undefined scalar definition.
-    for (order) |block| {
-        for (f.instsOf(block)) |id| if (operationReason(module, f, id)) |reason| return .{ .refused = refusal(reason, function, id) };
-        const terminator = f.terminatorOf(block);
-        if (operationReason(module, f, terminator)) |reason| return .{ .refused = refusal(reason, function, terminator) };
-    }
     var scratch_arena = std.heap.ArenaAllocator.init(scratch_parent);
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
-    const normalized = try local_values.analyze(gpa, scratch, f, &flow);
+    var order = flow.reversePostorder();
+    var counted: ?CountedLoop = null;
+    if (!flow.acyclic()) {
+        const omitted = try gpa.alloc(bool, f.insts.len);
+        @memset(omitted, false);
+        const proof = (try countedLoop(gpa, scratch, module, function, &flow, omitted)) orelse return .{ .refused = refusal(.cyclic_control_flow, function, f.terminatorOf(flow.cycle_edge.?.from)) };
+        counted = proof.loop;
+        order = proof.order;
+    }
+    // Classify effects before scalar reaching queries; address-based valid
+    // MIR is outside this proof rather than an undefined scalar definition.
+    for (order) |block| {
+        for (f.instsOf(block)) |id| {
+            if (counted) |loop| if (loop.omitted[id.index()]) continue;
+            if (operationReason(module, f, id)) |reason| return .{ .refused = refusal(reason, function, id) };
+        }
+        const terminator = f.terminatorOf(block);
+        if (operationReason(module, f, terminator)) |reason| return .{ .refused = refusal(reason, function, terminator) };
+    }
+    const normalized = try local_values.analyzeWithLoop(gpa, scratch, f, &flow, if (counted) |loop| .{ .header = loop.header, .latch = loop.latch } else null);
     if (normalized == .refused) return .{ .refused = refusal(switch (normalized.refused.reason) {
         .cyclic_control_flow => .cyclic_control_flow,
         .missing_definition => .missing_definition,
     }, function, normalized.refused.instruction) };
     const snapshots = normalized.accepted;
+    if (counted) |loop| for (snapshots.joins) |join| {
+        if (join.block == loop.header and !scalarValue(f.locals[join.local.index()]))
+            return .{ .refused = refusal(.unsupported_abi, function, f.terminatorOf(loop.header)) };
+    };
     const loads = snapshots.loads;
     stats.reaching_queries += snapshots.stats.reaching_queries;
     stats.predecessor_visits += snapshots.stats.predecessor_visits;
@@ -339,6 +478,7 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
     @memset(targets, .none);
     var selected: Targets = .{ .gpa = scratch, .f = f, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming };
     for (order) |block| for (f.instsOf(block)) |id| {
+        if (counted) |loop| if (loop.omitted[id.index()]) continue;
         const tag = f.tagOf(id);
         if (tag != .call and tag != .call_indirect) continue;
         const target = if (tag == .call) f.callOf(id).func else pick: {
@@ -351,7 +491,7 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
         try calls.append(gpa, .{ .function = function, .instruction = id, .target = target });
     };
     stats.functions += 1;
-    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .targets = targets } };
+    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .targets = targets, .counted = counted } };
 }
 
 const State = enum { active, done };
@@ -480,8 +620,8 @@ const Contexts = struct {
             .join => |id| row.joins[id.index()],
         };
     }
-    fn evaluate(self: *Contexts, root: RecipeId, stats: *Stats) !void {
-        if (self.rows.items[root.index()].done) return;
+    fn evaluate(self: *Contexts, root: RecipeId, stats: *Stats) !?Refusal {
+        if (self.rows.items[root.index()].done) return null;
         var stack: std.ArrayList(RecipeId) = .empty;
         try stack.append(self.gpa, root);
         while (stack.items.len != 0) {
@@ -492,9 +632,12 @@ const Contexts = struct {
             const block = plan.blocks[self.rows.items[id.index()].block];
             if (!self.rows.items[id.index()].started) {
                 const row = &self.rows.items[id.index()];
+                const at_header = if (plan.counted) |loop| loop.header == block else false;
+                if (at_header and plan.counted.?.limit == .parameter and row.parameters[plan.counted.?.limit.parameter.index()] == .varying)
+                    return refusal(.varying_loop_control, plan.function, f.terminatorOf(block));
                 for (plan.block_joins[plan.join_offsets[block.index()]..plan.join_offsets[block.index() + 1]]) |join_id| {
                     const join = plan.joins[join_id.index()];
-                    var role = row.controls[block.index()];
+                    var role: Role = if (at_header) .varying else row.controls[block.index()];
                     for (plan.incoming[join.start..join.end]) |input| role = joined(role, sourceRole(row, input.value));
                     row.joins[join_id.index()] = role;
                 }
@@ -503,6 +646,10 @@ const Contexts = struct {
             const body = f.instsOf(block);
             if (self.rows.items[id.index()].instruction < body.len) {
                 const inst = body[self.rows.items[id.index()].instruction];
+                if (plan.omits(inst)) {
+                    self.rows.items[id.index()].instruction += 1;
+                    continue;
+                }
                 const tag = f.tagOf(inst);
                 if (tag == .call or tag == .call_indirect) {
                     if (self.rows.items[id.index()].awaiting) |callee| {
@@ -556,6 +703,7 @@ const Contexts = struct {
                 _ = stack.pop();
             }
         }
+        return null;
     }
 };
 
@@ -582,9 +730,10 @@ pub fn analyzeMany(parent: Allocator, module: *const mir.Module, requests: []con
     }
     var contexts: Contexts = .{ .gpa = gpa, .graph = &graph };
     const roots = try gpa.alloc(RecipeId, requests.len);
-    for (requests, roots) |request, *root| {
+    for (requests, roots, 0..) |request, *root, ordinal| {
         root.* = try contexts.intern(request.function, request.parameters);
-        try contexts.evaluate(root.*, &stats);
+        if (try contexts.evaluate(root.*, &stats)) |answer|
+            return .{ .arena = arena, .outcome = .{ .refused = answer }, .failed_request = .at(ordinal), .stats = stats };
     }
     const recipes = try gpa.alloc(Recipe, contexts.rows.items.len);
     for (contexts.rows.items, recipes) |row, *recipe| recipe.* = .{ .function = row.function, .plan = row.plan, .parameters = row.parameters, .instructions = row.instructions, .call_ids = row.call_ids, .block_controls = row.controls, .join_roles = row.joins, .result = row.result };

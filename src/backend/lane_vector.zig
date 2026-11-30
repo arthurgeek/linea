@@ -63,7 +63,9 @@ pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?Capa
     for (report.recipes, 0..) |recipe, ordinal| {
         const f = module.functionOf(recipe.function);
         for (f.locals[0..f.param_count]) |ty| if (!lanes.scalarValue(ty)) return .{ .recipe = .at(ordinal), .source = .{ .reason = .unsupported_abi, .function = recipe.function, .instruction = .none } };
-        for (report.plans[recipe.plan.index()].blocks) |block| for (f.instsOf(block)) |id| {
+        const plan = &report.plans[recipe.plan.index()];
+        for (plan.blocks) |block| for (f.instsOf(block)) |id| {
+            if (plan.omits(id)) continue;
             const supported = switch (f.tagOf(id)) {
                 .load => lanes.scalarValue(f.typeOf(id)),
                 .constant => lanes.scalarValue(f.typeOf(id)) or f.typeOf(id) == .unit,
@@ -376,6 +378,7 @@ const Function = struct {
         }
     }
     fn instruction(self: *Function, id: mir.InstId) Error!void {
+        if (self.plan.omits(id)) return;
         const tag = self.f.tagOf(id);
         // Statement bookkeeping can leave a Unit constant after a scalar
         // assignment. The lane proof forbids Unit loads, arguments and returns;
@@ -428,6 +431,72 @@ const Function = struct {
         }
         self.values[id.index()] = result;
     }
+    fn writeCarries(self: *Function, values: []const Value, types_only: bool) Error!void {
+        for (values, 0..) |value, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.writeAll(if (types_only) self.valueType(&buffer, value) else value.text());
+        }
+    }
+
+    fn runCounted(self: *Function, loop: lanes.CountedLoop) Error!void {
+        for (self.f.instsOf(self.f.entry)) |id| try self.instruction(id);
+        const carried = self.plan.block_joins[self.plan.join_offsets[loop.header.index()]..self.plan.join_offsets[loop.header.index() + 1]];
+        const state = try self.gpa.alloc(Value, carried.len);
+        defer self.gpa.free(state);
+        for (carried, state) |id, *initial| {
+            const join = self.plan.joins[id.index()];
+            const inputs = self.plan.incoming[join.start..join.end];
+            std.debug.assert(inputs.len == 2 and inputs[0].predecessor == self.f.entry and inputs[1].predecessor == loop.latch);
+            initial.* = try self.promote(self.source(inputs[0].value), self.recipe.join_roles[id.index()]);
+            self.joins[id.index()] = Value.named("%carry{d}", .{id.index()}, initial.ty, initial.role);
+        }
+        const cursor = Value.named("%loop_index", .{}, .u64, .uniform);
+        for (loop.payloads) |id| self.values[id.index()] = cursor;
+        const upper = switch (loop.limit) {
+            .known => |value| known: {
+                try self.w.print("    %loop_limit = arith.constant {d} : i64\n", .{@as(i64, @bitCast(value))});
+                break :known Value.named("%loop_limit", .{}, .u64, .uniform);
+            },
+            .parameter => |id| self.parameter(id),
+        };
+        try self.w.print("    %loop_first = arith.constant {d} : i64\n    %loop_one = arith.constant 1 : i64\n    ", .{@as(i64, @bitCast(loop.first))});
+        if (carried.len != 0) try self.w.print("%loop_result:{d} = ", .{carried.len});
+        try self.w.print("scf.for {s} = %loop_first to {s} step %loop_one", .{ cursor.text(), upper.text() });
+        if (carried.len != 0) {
+            try self.w.writeAll(" iter_args(");
+            for (carried, state, 0..) |id, initial, i| {
+                if (i != 0) try self.w.writeAll(", ");
+                try self.w.print("{s} = {s}", .{ self.joins[id.index()].?.text(), initial.text() });
+            }
+            try self.w.writeAll(") -> (");
+            try self.writeCarries(state, true);
+            try self.w.writeByte(')');
+        }
+        try self.w.writeAll(" : i64 {\n");
+        for (self.f.instsOf(loop.latch)) |id| try self.instruction(id);
+        for (carried, state) |id, *value| {
+            const join = self.plan.joins[id.index()];
+            value.* = try self.promote(self.source(self.plan.incoming[join.end - 1].value), value.role);
+        }
+        try self.w.writeAll("      scf.yield");
+        if (carried.len != 0) {
+            try self.w.writeByte(' ');
+            try self.writeCarries(state, false);
+            try self.w.writeAll(" : ");
+            try self.writeCarries(state, true);
+        }
+        try self.w.writeAll("\n    } {unsignedCmp}\n");
+        for (carried, state, 0..) |id, value, i|
+            self.joins[id.index()] = Value.named("%loop_result#{d}", .{i}, value.ty, value.role);
+        for (self.plan.blocks[3..]) |block| {
+            for (self.f.instsOf(block)) |id| try self.instruction(id);
+            const terminal = self.f.terminatorOf(block);
+            if (self.f.tagOf(terminal) == .ret)
+                self.result = try self.promote(self.values[self.f.unaryOf(terminal).index()].?, self.recipe.result);
+        }
+    }
+
     fn run(self: *Function, id: lanes.RecipeId) Error!void {
         try self.w.writeAll("  func.func private ");
         try writeScopedSymbol(self.w, id, self.width, self.namespace);
@@ -443,10 +512,14 @@ const Function = struct {
         // These variants are compiler-owned and every call is in this module.
         // MLIR private visibility alone becomes external LLVM linkage.
         try self.w.print(") -> {s} attributes {{llvm.linkage = #llvm.linkage<internal>}} {{\n", .{self.valueType(&buffer, result_type)});
-        for (self.plan.blocks) |block| {
-            try self.beginBlock(block);
-            for (self.f.instsOf(block)) |inst| try self.instruction(inst);
-            try self.endBlock(block);
+        if (self.plan.counted) |loop| {
+            try self.runCounted(loop);
+        } else {
+            for (self.plan.blocks) |block| {
+                try self.beginBlock(block);
+                for (self.f.instsOf(block)) |inst| try self.instruction(inst);
+                try self.endBlock(block);
+            }
         }
         try self.w.print("    func.return {s} : {s}\n  }}\n", .{ self.result.?.text(), self.valueType(&buffer, result_type) });
     }

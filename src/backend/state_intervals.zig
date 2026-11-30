@@ -176,7 +176,7 @@ pub const Evaluation = struct {
 fn merge(before: ?Interval, next: Interval) Interval {
     return if (before) |prior| .{ .min = @min(prior.min, next.min), .max = @max(prior.max, next.max) } else next;
 }
-fn safeCheck(body: *const mir.Mir, instruction: mir.InstId, operand: Interval) bool {
+pub fn safeCheck(body: *const mir.Mir, instruction: mir.InstId, operand: Interval) bool {
     return switch (body.checkOf(instruction).kind) {
         .overflow, .conversion_out_of_range => if (body.typeOf(instruction).bounds()) |bounds| operand.min >= bounds.min and operand.max <= bounds.max else false,
         .division_by_zero => operand.min > 0 or operand.max < 0,

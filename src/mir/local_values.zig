@@ -1,4 +1,4 @@
-//! Named-slot snapshots over one verified, acyclic scalar MIR function.
+//! Named-slot snapshots over verified scalar MIR.
 //! These add reaching joins, not memory versions: an address-exposed slot's
 //! load remains a memory question. A managed-address parameter snapshot names
 //! only its incoming pointer identity, never the contents of the pointed place.
@@ -50,6 +50,7 @@ pub const Snapshot = struct {
     }
 };
 pub const Outcome = union(enum) { accepted: Snapshot, refused: Refusal };
+pub const Loop = struct { header: mir.BlockId, latch: mir.BlockId };
 
 /// Constant-time named definitions during a forward walk through a block.
 /// This describes scalar slots only: callers must separately exclude exposed
@@ -80,12 +81,25 @@ pub const BlockDefinitions = struct {
 /// no result borrows scratch or the CFG. Missing named definitions are a located
 /// refusal, never a fabricated zero or an ordinary-value certificate.
 pub fn analyze(retained: Allocator, scratch: Allocator, function: *const mir.Mir, flow: *const control_flow.Facts) Allocator.Error!Outcome {
-    if (!flow.acyclic()) return .{ .refused = .{ .reason = .cyclic_control_flow, .instruction = function.terminatorOf(flow.cycle_edge.?.from) } };
+    return analyzeWithLoop(retained, scratch, function, flow, null);
+}
+
+/// A straight-line latch supplies all loop-carried assignments. The caller
+/// proves this is the only body block and the header executes no named stores.
+pub fn analyzeWithLoop(retained: Allocator, scratch: Allocator, function: *const mir.Mir, flow: *const control_flow.Facts, loop: ?Loop) Allocator.Error!Outcome {
+    if (!flow.acyclic()) for (flow.reversePostorder()) |block| {
+        const terminal = function.terminatorOf(block);
+        for (function.successorsOf(terminal)) |successor| if (successor) |next| {
+            if (loop) |carried| if (block == carried.latch and next == carried.header) continue;
+            if (flow.rpo_index[next.index()] <= flow.rpo_index[block.index()])
+                return .{ .refused = .{ .reason = .cyclic_control_flow, .instruction = terminal } };
+        };
+    };
     var result: Snapshot = .{};
     var published = false;
     defer if (!published) result.deinit(retained);
     var stats: Stats = .{};
-    var builder: Builder = .{ .gpa = scratch, .f = function, .flow = flow, .stats = &stats };
+    var builder: Builder = .{ .gpa = scratch, .f = function, .flow = flow, .stats = &stats, .loop = loop };
     defer builder.deinit();
     const order = flow.reversePostorder();
     const exposed = try scratch.alloc(bool, function.locals.len);
@@ -163,6 +177,7 @@ const Builder = struct {
     joins: std.ArrayList(Join) = .empty,
     incoming: std.ArrayList(Incoming) = .empty,
     stats: *Stats,
+    loop: ?Loop,
 
     fn deinit(self: *Builder) void {
         self.stores.deinit(self.gpa);
@@ -175,6 +190,13 @@ const Builder = struct {
     fn frame(self: *const Builder, key: Key) QueryFrame {
         return .{ .key = key, .predecessors = self.flow.predecessors(key.block) };
     }
+    fn nextPredecessor(self: *const Builder, block: mir.BlockId, predecessors: *control_flow.Facts.Predecessors) ?mir.BlockId {
+        while (predecessors.next()) |predecessor| {
+            if (self.loop) |loop| if (block == loop.header and predecessor == loop.latch) continue;
+            return predecessor;
+        }
+        return null;
+    }
     fn entry(self: *Builder, block: mir.BlockId, local: mir.LocalId) !?SourceValue {
         const key: Key = .{ .block = block, .local = local };
         if (self.answers.get(key)) |value| return value;
@@ -183,7 +205,7 @@ const Builder = struct {
             const at = self.queries.items.len - 1;
             const current = self.queries.items[at].key;
             if (self.queries.items[at].waiting == null)
-                self.queries.items[at].waiting = self.queries.items[at].predecessors.next();
+                self.queries.items[at].waiting = self.nextPredecessor(current.block, &self.queries.items[at].predecessors);
             if (self.queries.items[at].waiting) |predecessor| {
                 self.queries.items[at].seen = true;
                 self.stats.predecessor_visits += 1;
@@ -205,20 +227,25 @@ const Builder = struct {
             var first: ?SourceValue = null;
             var same = true;
             var predecessors = self.flow.predecessors(current.block);
-            while (predecessors.next()) |predecessor| {
+            while (self.nextPredecessor(current.block, &predecessors)) |predecessor| {
                 self.stats.predecessor_visits += 1;
                 const value = self.exit(predecessor, current.local);
                 if (first) |prior| {
                     if (!std.meta.eql(prior, value)) same = false;
                 } else first = value;
             }
-            const value: SourceValue = if (same) first.? else make: {
+            const carried = if (self.loop) |loop| if (current.block == loop.header)
+                self.stores.get(.{ .block = loop.latch, .local = current.local })
+            else
+                null else null;
+            const value: SourceValue = if (same and carried == null) first.? else make: {
                 const start: u32 = @intCast(self.incoming.items.len);
                 predecessors = self.flow.predecessors(current.block);
-                while (predecessors.next()) |predecessor| {
+                while (self.nextPredecessor(current.block, &predecessors)) |predecessor| {
                     self.stats.predecessor_visits += 1;
                     try self.incoming.append(self.gpa, .{ .predecessor = predecessor, .value = self.exit(predecessor, current.local) });
                 }
+                if (carried) |step| try self.incoming.append(self.gpa, .{ .predecessor = self.loop.?.latch, .value = .{ .instruction = step } });
                 const id: JoinId = .at(self.joins.items.len);
                 try self.joins.append(self.gpa, .{ .block = current.block, .local = current.local, .start = start, .end = @intCast(self.incoming.items.len) });
                 break :make .{ .join = id };

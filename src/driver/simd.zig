@@ -145,7 +145,10 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
             for (region.blocks) |block| for (function.instsOf(block)) |id| try body.instruction(function, id);
             if (report.functions) |functions| for (functions.recipes) |recipe| {
                 const callee = module.functionOf(recipe.function);
-                for (functions.plans[recipe.plan.index()].blocks) |block| for (callee.instsOf(block)) |id| try body.instruction(callee, id);
+                const plan = &functions.plans[recipe.plan.index()];
+                for (plan.blocks) |block| for (callee.instsOf(block)) |id| {
+                    if (!plan.omits(id)) try body.instruction(callee, id);
+                };
             };
             try costs.append(retained, .{ .id = @enumFromInt(costs.items.len), .count = region.count, .operations = try body.operations.toOwnedSlice(retained) });
             try selections.append(retained, .{ .function = owner, .report = report, .width = 0 });
