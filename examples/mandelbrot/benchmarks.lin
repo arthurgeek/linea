@@ -262,6 +262,29 @@ bench "Mandelbrot window four workers + SIMD (1920 x 1536)" -> Result[bench.Meas
     bench_window_cpu(true)
 }
 
+bench "Mandelbrot window retained output four workers + SIMD (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let view = bench.black_box(fractal.Viewport.initial())
+    defer let axes = frame_coordinates(view, drawable_width, drawable_height).map_err(
+        |sink error| -> bench.SampleError[mem.Oom] {
+            .Allocation(error)
+        },
+    )?
+    let colors = make_palette()
+    defer var output: mem.Vec[UInt8] = mem.Vec.new()
+    &output.reserve(drawable_width * drawable_height * 4).map_err(
+        |sink error| -> bench.SampleError[mem.Oom] {
+            .Allocation(error)
+        },
+    )?
+    bench.try_iter(
+        inout [inout output, axes, colors] |_iteration| -> Result[(), mem.Oom] {
+            write_cpu_pixels(&output, axes, colors, drawable_width, drawable_height, true, false)?
+            let _ = bench.black_box(output.as_slice())
+            .Ok(())
+        },
+    )
+}
+
 @derive(Display, Release, From[gpu.GpuError], From[bench.SampleError[DemoError]])
 enum WindowBenchmarkError {
     Device(gpu.GpuError),

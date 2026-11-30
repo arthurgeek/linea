@@ -4,10 +4,11 @@ short row with a tail, a complete frame and the CPU SDL path.
 
   $ example="$LINEA_ROOT/examples/mandelbrot"
   $ fixtures="$LINEA_ROOT/tests/cmd/fixtures/lane_regions"
-  $ linea emit-mlir "$example" > frame.mlir
+  $ linea dump-mlir --target=host --scope=all "$example" > frame.mlir
   $ grep -Eq '%div_result:[0-9]+ = scf.while' frame.mlir
   $ grep -Eq 'vector[.]reduction <or>, %div_test0 : vector<[0-9]+xi1>' frame.mlir
   $ grep -Eq 'scf.yield .*vector<[0-9]+xf32>' frame.mlir
+  $ awk -v window=1 -f "$fixtures/mandelbrot_benchmarks.awk" frame.mlir
   $ LINEA_REAL_CC=$(command -v cc); export LINEA_REAL_CC
   $ mkdir no-vectorizers; cp "$fixtures/no_vectorizers_cc.sh" no-vectorizers/cc; chmod +x no-vectorizers/cc
   $ export PATH="$PWD/no-vectorizers:$PATH"

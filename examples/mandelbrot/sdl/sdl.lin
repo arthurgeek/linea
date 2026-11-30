@@ -76,11 +76,18 @@ extern fn mandelbrot_sdl_open(inout handle: UInt64) -> Int32
 
 extern fn mandelbrot_sdl_close(sink handle: WindowHandle) -> Int32
 
-extern fn mandelbrot_sdl_begin(handle: WindowHandle, inout width: UInt64, inout height: UInt64, inout supersample: UInt8) -> Int32
+extern fn mandelbrot_sdl_dimensions(handle: WindowHandle, inout width: UInt64, inout height: UInt64) -> Int32
 
-extern fn mandelbrot_sdl_draw(handle: WindowHandle, pixels: ffi.Bytes, length: UInt64, width: UInt64, height: UInt64, mode: UInt8) -> Int32
+extern fn mandelbrot_sdl_draw(handle: WindowHandle, pixels: ffi.Bytes, length: UInt64, width: UInt64, height: UInt64, mode: UInt8, samples: UInt64, generation_ns: UInt64, flags: UInt8) -> Int32
 
-extern fn mandelbrot_sdl_event(handle: WindowHandle, inout x: UInt32, inout y: UInt32) -> Int32
+extern fn mandelbrot_sdl_event(handle: WindowHandle, inout x: UInt32, inout y: UInt32, wait_ms: UInt32) -> Int32
+
+pub struct FrameStats {
+    samples: UInt64,
+    generation_ns: UInt64,
+    supersample: Bool,
+    profile: Bool,
+}
 
 impl Window {
     pub fn open() -> Result[Window, WindowError] {
@@ -92,32 +99,41 @@ impl Window {
         }
     }
 
-    pub fn begin_frame(inout self: Self) -> Result[(UInt64, UInt64, Bool), WindowError] {
+    pub fn dimensions(inout self: Self) -> Result[(UInt64, UInt64), WindowError] {
         var width = UInt64(0)
         var height = UInt64(0)
-        var supersample = UInt8(0)
-        if mandelbrot_sdl_begin(self.handle, &width, &height, &supersample) != 0 {
+        if mandelbrot_sdl_dimensions(self.handle, &width, &height) != 0 {
             return .Err(.PresentationFailed)
         }
-        .Ok((width, height, supersample != 0))
+        .Ok((width, height))
     }
 
-    pub fn draw(inout self: Self, pixels: mem.Slice[UInt8], width: UInt64, height: UInt64, mode: RenderMode) -> Result[(), WindowError] {
+    pub fn draw(inout self: Self, pixels: mem.Slice[UInt8], width: UInt64, height: UInt64, mode: RenderMode, stats: FrameStats) -> Result[(), WindowError] {
         let code: UInt8 = match mode {
             Cpu => 0,
             Vulkan => 1,
             Simd => 2,
         }
-        if mandelbrot_sdl_draw(self.handle, ffi.bytes_of(pixels), pixels.length(), width, height, code) != 0 {
+        let supersample: UInt8 = if stats.supersample {
+            1
+        } else {
+            0
+        }
+        let profile: UInt8 = if stats.profile {
+            2
+        } else {
+            0
+        }
+        if mandelbrot_sdl_draw(self.handle, ffi.bytes_of(pixels), pixels.length(), width, height, code, stats.samples, stats.generation_ns, supersample + profile) != 0 {
             return .Err(.PresentationFailed)
         }
         .Ok(())
     }
 
-    pub fn next(inout self: Self) -> Result[Event, WindowError] {
+    pub fn next(inout self: Self, wait_ms: UInt32) -> Result[Event, WindowError] {
         var x = UInt32(0)
         var y = UInt32(0)
-        match mandelbrot_sdl_event(self.handle, &x, &y) {
+        match mandelbrot_sdl_event(self.handle, &x, &y, wait_ms) {
             0 => .Ok(.Quit),
             1 => .Ok(.Resize),
             2 => .Ok(.Reset),

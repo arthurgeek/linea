@@ -2,6 +2,7 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL_main.h>
 
+#include <inttypes.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -77,32 +78,37 @@ typedef struct {
     SDL_Window *window;
     SDL_Renderer *renderer;
     SDL_Texture *texture;
-    SDL_WindowID id;
-    uint64_t started_at;
-    uint64_t sample_at;
-    uint64_t frame_count;
     uint64_t texture_width;
     uint64_t texture_height;
+    SDL_WindowID id;
+    uint64_t sample_at;
+    uint64_t frame_count;
+    uint64_t last_frame_ns;
     double fps;
-    double frame_ms;
     uint8_t mode;
     bool watched;
     bool presenting;
     char overlay[96];
+    char sizes[128];
 } MandelbrotWindow;
 
 static bool draw_window(MandelbrotWindow *view) {
     if (!view->texture || view->presenting) return true;
+    int w, h;
+    if (!SDL_GetRenderOutputSize(view->renderer, &w, &h)) return false;
+    if ((uint64_t)w != view->texture_width || (uint64_t)h != view->texture_height) return true;
     view->presenting = true;
     const float density = SDL_GetWindowPixelDensity(view->window);
     const float scale = density > 1.0f ? density : 1.0f;
-    const float label_width = 12.0f + 8.0f * strlen(view->overlay);
-    bool ok = SDL_RenderTexture(view->renderer, view->texture, NULL, NULL) &&
+    const float label_width = 12.0f + 8.0f * SDL_max(strlen(view->overlay), strlen(view->sizes));
+    bool ok = SDL_SetRenderDrawColor(view->renderer, 9, 7, 28, 255) &&
+              SDL_RenderClear(view->renderer) &&
+              SDL_RenderTexture(view->renderer, view->texture, NULL, NULL) &&
               SDL_SetRenderScale(view->renderer, scale, scale) &&
-              SDL_SetRenderDrawColor(view->renderer, 9, 7, 28, 255) &&
-              SDL_RenderFillRect(view->renderer, &(SDL_FRect){ 8, 8, label_width, 22 }) &&
+              SDL_RenderFillRect(view->renderer, &(SDL_FRect){ 8, 8, label_width, 32 }) &&
               SDL_SetRenderDrawColor(view->renderer, 255, 255, 255, 255) &&
-              SDL_RenderDebugText(view->renderer, 14, 15, view->overlay);
+              SDL_RenderDebugText(view->renderer, 14, 15, view->overlay) &&
+              SDL_RenderDebugText(view->renderer, 14, 25, view->sizes);
     ok = SDL_SetRenderScale(view->renderer, 1.0f, 1.0f) && ok && SDL_RenderPresent(view->renderer);
     view->presenting = false;
     return ok;
@@ -156,64 +162,74 @@ int32_t mandelbrot_sdl_open(uint64_t *handle) {
     return 0;
 }
 
-int32_t mandelbrot_sdl_begin(uint64_t handle, uint64_t *width, uint64_t *height, uint8_t *supersample) {
+int32_t mandelbrot_sdl_dimensions(uint64_t handle, uint64_t *width, uint64_t *height) {
     MandelbrotWindow *view = (MandelbrotWindow *)(uintptr_t)handle;
     int w, h;
     if (!SDL_GetRenderOutputSize(view->renderer, &w, &h) || w < 0 || h < 0) return 2;
-    if (SDL_GetWindowFlags(view->window) & SDL_WINDOW_MINIMIZED) {
-        SDL_Delay(20);
-        w = h = 0;
-    }
-    view->started_at = SDL_GetTicksNS();
+    if (SDL_GetWindowFlags(view->window) & SDL_WINDOW_MINIMIZED) w = h = 0;
     *width = (uint64_t)w;
     *height = (uint64_t)h;
-    *supersample = SDL_GetWindowPixelDensity(view->window) < 1.5f;
     return 0;
 }
 
 int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t length,
-                            uint64_t width, uint64_t height, uint8_t mode) {
+                            uint64_t width, uint64_t height, uint8_t mode,
+                            uint64_t samples, uint64_t generation_ns, uint8_t flags) {
     static const char *modes[] = { "CPU", "Vulkan", "CPU SIMD" };
     MandelbrotWindow *view = (MandelbrotWindow *)(uintptr_t)handle;
     if (!pixels || !width || !height || width > INT_MAX / 4 || height > INT_MAX ||
         length != width * height * 4 || mode >= SDL_arraysize(modes)) return 2;
+    int drawable_width, drawable_height;
+    if (!SDL_GetRenderOutputSize(view->renderer, &drawable_width, &drawable_height)) return 2;
+    if (width != (uint64_t)drawable_width || height != (uint64_t)drawable_height) return 0;
 
-    // Keep the previous completed frame until a new texture is ready.
+    uint64_t upload_started = SDL_GetTicksNS();
     if (!view->texture || width != view->texture_width || height != view->texture_height) {
         SDL_Texture *texture = SDL_CreateTexture(view->renderer, SDL_PIXELFORMAT_RGBA32,
                                                 SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
         if (!texture) return 2;
         if (!SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE) ||
+            !SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR) ||
             !SDL_UpdateTexture(texture, NULL, pixels, (int)(width * 4))) {
             SDL_DestroyTexture(texture);
             return 2;
         }
-        SDL_Texture *previous = view->texture;
+        if (view->texture) SDL_DestroyTexture(view->texture);
         view->texture = texture;
         view->texture_width = width;
         view->texture_height = height;
-        if (previous) SDL_DestroyTexture(previous);
     } else if (!SDL_UpdateTexture(view->texture, NULL, pixels, (int)(width * 4))) {
         return 2;
     }
 
     uint64_t now = SDL_GetTicksNS();
-    if (!view->sample_at || view->mode != mode) {
+    uint64_t upload_ns = now - upload_started;
+    if (!view->sample_at || view->mode != mode || now - view->sample_at > 1000 * SDL_NS_PER_MS) {
         view->mode = mode;
-        view->sample_at = view->started_at;
+        view->sample_at = now;
         view->frame_count = 0;
-        view->fps = view->frame_ms = 0.0;
+        view->last_frame_ns = 0;
+        view->fps = 0.0;
     }
     if (now - view->sample_at >= 500 * SDL_NS_PER_MS) {
         view->fps = (double)view->frame_count * 1e9 / (double)(now - view->sample_at);
         view->sample_at = now;
         view->frame_count = 0;
     }
-    SDL_snprintf(view->overlay, sizeof(view->overlay), "%s | %.1f FPS | %.1f ms | 1 CPU  2 GPU  3 SIMD",
-                 modes[mode], view->fps, view->frame_ms);
+    SDL_snprintf(view->overlay, sizeof(view->overlay), "%s | %.1f FPS | %.1f ms render | %.1f ms last frame",
+                 modes[mode], view->fps, (double)generation_ns / 1e6, (double)view->last_frame_ns / 1e6);
+    SDL_snprintf(view->sizes, sizeof(view->sizes), "%" PRIu64 "x%" PRIu64 " render / %dx%d drawable | %" PRIu64 " samples%s",
+                 width, height, drawable_width, drawable_height,
+                 samples, flags & 1 ? " (4x SSAA)" : "");
+    uint64_t present_started = SDL_GetTicksNS();
     if (!draw_window(view)) return 2;
+    uint64_t present_ns = SDL_GetTicksNS() - present_started;
+    view->last_frame_ns = generation_ns + upload_ns + present_ns;
     view->frame_count++;
-    view->frame_ms = (double)(SDL_GetTicksNS() - view->started_at) / 1e6;
+    if (flags & 2) {
+        fprintf(stderr, "SDL profile ns: upload %" PRIu64 ", present %" PRIu64 ", total frame %" PRIu64 "\n",
+                upload_ns, present_ns, view->last_frame_ns);
+    }
     return 0;
 }
 
@@ -233,10 +249,11 @@ static int32_t pointer_event(MandelbrotWindow *view, float x, float y, bool posi
     return code;
 }
 
-int32_t mandelbrot_sdl_event(uint64_t handle, uint32_t *x, uint32_t *y) {
+int32_t mandelbrot_sdl_event(uint64_t handle, uint32_t *x, uint32_t *y, uint32_t wait_ms) {
     MandelbrotWindow *view = (MandelbrotWindow *)(uintptr_t)handle;
     SDL_Event event;
-    while (SDL_PollEvent(&event)) {
+    bool pending = wait_ms ? SDL_WaitEventTimeout(&event, (int)SDL_min(wait_ms, (uint32_t)INT_MAX)) : SDL_PollEvent(&event);
+    while (pending) {
         switch (event.type) {
         case SDL_EVENT_QUIT:
             return 0;
@@ -272,6 +289,7 @@ int32_t mandelbrot_sdl_event(uint64_t handle, uint32_t *x, uint32_t *y) {
             }
             break;
         }
+        pending = SDL_PollEvent(&event);
     }
     return 9;
 }

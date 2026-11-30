@@ -34,6 +34,28 @@ function check(name, expected, start, first, last, current, next_symbol, i, pack
     return 0
 }
 
+function find_callee(start, pattern, need_divergence, first, last, current, next_symbol, i) {
+    if (!defined[start])
+        return ""
+    ++walk
+    first = last = 1
+    queue[last] = start
+    visited[start] = walk
+    while (first <= last) {
+        current = queue[first++]
+        if (current ~ pattern && (!need_divergence || divergent[current]))
+            return current
+        for (i = 1; i <= edges[current]; ++i) {
+            next_symbol = target[current, i]
+            if (visited[next_symbol] != walk && defined[next_symbol]) {
+                visited[next_symbol] = walk
+                queue[++last] = next_symbol
+            }
+        }
+    }
+    return ""
+}
+
 /^  (func[.]func|llvm[.]func) / {
     owner = symbol($0)
     defined[owner] = 1
@@ -46,6 +68,14 @@ owner && / (func[.]call|llvm[.]call|llvm[.]mlir[.]addressof) @/ {
 owner && /%div_result:[0-9]+ = scf[.]while/ { divergent[owner] = 1 }
 
 END {
+    if (window) {
+        entry = find_callee("@source.main", "^@source[.]show_window([.]instance[0-9]+)?$", 0)
+        worker = find_callee(entry, "^@source[.]color_work([.]instance[0-9]+)?$", 0)
+        packed = find_callee(worker, "^@linea[.]lanes[.]", 1)
+        if (packed == "")
+            print "window worker does not reach the packed escape recurrence" > "/dev/stderr"
+        exit (packed == "")
+    }
     ok = check("Mandelbrot CPU contiguous", 0)
     ok = check("Mandelbrot CPU four workers contiguous rows", 0) && ok
     ok = check("Mandelbrot CPU SIMD", 1) && ok

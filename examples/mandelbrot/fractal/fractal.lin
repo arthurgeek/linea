@@ -115,7 +115,7 @@ test "off-center zoom keeps the same point under the cursor" {
     testing.assert(zoomed.real_at_fraction(0.0, 2.0) > view.real_at_fraction(0.0, 2.0), "the visible interval did not shrink")?
 }
 
-@copyable
+@(copyable, derive(Equatable))
 pub struct Viewport {
     center_real: Float32,
     center_imaginary: Float32,
