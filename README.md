@@ -64,17 +64,19 @@ defer let image = real.zip_with(imaginary, shade)?
 defer let colors = gpu.download(image)?
 ```
 
-One `-O3` run on an Apple M1 Pro measured these times for a 640 × 360
-escape-count frame. Each case includes output allocation and release. The
-GPU cases reuse uploaded coordinates and wait for computation to complete.
-Coloring and window presentation are outside the measurements.
+In this `-O3` baseline, resident GPU execution was **5.45× as fast** as one
+CPU thread on a 640 × 360 escape-count frame with up to 64 rounds per pixel.
+Each case includes output allocation and release. The GPU cases reuse uploaded
+coordinates and wait for computation to complete. The readback case also
+allocates host output and downloads the result. Coloring and window
+presentation are outside the measurements.
 
-| Execution | Time per frame |
-| --- | ---: |
-| CPU, one thread | 35.76 ms |
-| CPU, four workers | 17.07 ms |
-| GPU, device-resident output | 6.70 ms |
-| GPU, with readback | 10.34 ms |
+| Execution | Reported (ms) | Min (ms) | P90 (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, one thread | 35.895 | 35.557 | 36.904 | 1.00× |
+| CPU, four workers | 16.605 | 16.139 | 17.499 | 2.16× |
+| GPU, device-resident output | 6.589 | 4.996 | 9.955 | 5.45× |
+| GPU, with readback | 10.214 | 5.209 | 10.705 | 3.51× |
 
 ```sh
 nix develop -c linea bench -O3 examples/mandelbrot
