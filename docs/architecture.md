@@ -2542,6 +2542,12 @@ predicate argument storage, and rules out array writes. The decision preserves
 the first observable return. It stays separate from refusal to lower a
 data-parallel computation.
 
+A loop can also retain scalar order when its only store supplies the next
+iteration's read and the read feeds the store's value. The proof checks
+storage identity, exact contiguous cells, dependence direction and the
+store's value dependencies. Other overlaps still require a vector plan
+that accounts for them.
+
 The region can also use initialized scalar floating-point slots that the loop
 cannot write and whose addresses are never exposed. Their loads stay uniform
 and run once before the packet loop. Lifted helpers receive those arguments

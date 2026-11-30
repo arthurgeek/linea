@@ -126,7 +126,7 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 report.deinit();
                 return err;
             };
-            if (report.outcome == .ordered_observation) continue;
+            if (report.outcome == .sequential) continue;
             if (report.outcome == .refused) {
                 try refuseRegion(sink, module, report);
                 result.ready = false;

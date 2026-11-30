@@ -10,6 +10,10 @@ const induction = @import("lane_induction.zig");
 const Allocator = std.mem.Allocator;
 pub const Reason = enum { unsupported_induction, unsupported_access, unsupported_control, unsupported_operation, dependency, numerical };
 pub const Refusal = struct { reason: Reason, instruction: mir.InstId };
+pub const Sequential = union(enum) {
+    observation,
+    recurrence: struct { read: mir.InstId, write: mir.InstId },
+};
 pub const Access = struct {
     pub const Origin = enum { fresh_local, readonly_parameter };
     instruction: mir.InstId,
@@ -45,7 +49,7 @@ pub const Region = struct {
 };
 pub const Report = struct {
     function: mir.FunctionId,
-    outcome: union(enum) { accepted: Region, ordered_observation, refused: Refusal },
+    outcome: union(enum) { accepted: Region, sequential: Sequential, refused: Refusal },
     functions: ?lanes.Report = null,
     induction: ?induction.Report = null,
     arena: std.heap.ArenaAllocator,
@@ -90,14 +94,15 @@ const Prepared = struct {
             .constant => if (self.constant(id)) |c| .{ .offset = c, .stride = 0 } else null,
             .load => if (f.localOf(id) == self.counter and self.inside[self.block_of[id.index()].index()]) .{ .offset = 0, .stride = 1 } else if (self.aliases[id.index()]) |definition| self.linear(definition) else null,
             .check => if (self.safeCheck(id)) self.linear(f.checkOf(id).value) else null,
-            .add, .mul => blk: {
+            .add, .sub, .mul => blk: {
                 if (f.typeOf(id) != .u64) break :blk null;
                 const pair = f.binaryOf(id);
                 const a = self.linear(pair.lhs) orelse break :blk null;
                 const b = self.linear(pair.rhs) orelse break :blk null;
-                if (f.tagOf(id) == .add) {
-                    const offset = @addWithOverflow(a.offset, b.offset);
-                    const stride = @addWithOverflow(a.stride, b.stride);
+                if (f.tagOf(id) == .add or f.tagOf(id) == .sub) {
+                    const subtract = f.tagOf(id) == .sub;
+                    const offset = if (subtract) @subWithOverflow(a.offset, b.offset) else @addWithOverflow(a.offset, b.offset);
+                    const stride = if (subtract) @subWithOverflow(a.stride, b.stride) else @addWithOverflow(a.stride, b.stride);
                     if (offset[1] != 0 or stride[1] != 0) break :blk null;
                     break :blk .{ .offset = offset[0], .stride = stride[0] };
                 }
@@ -169,6 +174,43 @@ fn resetsBeforeEntry(gpa: Allocator, f: *const mir.Mir, initialize: mir.BlockId,
 fn refused(report: *Report, reason: Reason, instruction: mir.InstId) Report {
     report.outcome = .{ .refused = .{ .reason = reason, .instruction = instruction } };
     return report.*;
+}
+
+/// Mark only value dependencies of the proved stores. The region proof
+/// independently accounts for checks and effects before this slice is used.
+pub fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, loads: []const ?mir.InstId, live: []bool) Allocator.Error!void {
+    @memset(live, false);
+    var work: std.ArrayList(mir.InstId) = .empty;
+    defer work.deinit(gpa);
+    for (accesses) |access| if (access.writes) try work.append(gpa, f.binaryOf(access.instruction).rhs);
+    while (work.pop()) |id| {
+        if (live[id.index()]) continue;
+        live[id.index()] = true;
+        switch (f.tagOf(id)) {
+            .constant, .load_indirect => {},
+            .load => if (loads[id.index()]) |definition| try work.append(gpa, definition),
+            .neg, .int_to_float, .float_extend, .float_truncate => try work.append(gpa, f.unaryOf(id)),
+            .check => try work.append(gpa, f.checkOf(id).value),
+            .call => try work.appendSlice(gpa, f.callOf(id).args),
+            .call_indirect => try work.appendSlice(gpa, f.indirectCallOf(id).args),
+            else => {
+                const pair = f.binaryOf(id);
+                try work.appendSlice(gpa, &.{ pair.lhs, pair.rhs });
+            },
+        }
+    }
+}
+
+fn recurrence(a: Access, b: Access, overlap: affine.Witness) ?Sequential {
+    if (a.writes == b.writes) return null;
+    const read, const write = if (a.writes) .{ b, a } else .{ a, b };
+    const reading_iteration, const writing_iteration = if (a.writes) .{ overlap.second, overlap.first } else .{ overlap.first, overlap.second };
+    if (reading_iteration == 0 or reading_iteration - 1 != writing_iteration) return null;
+    // Equal contiguous cells that overlap are identical, so the single
+    // store supplies the next iteration's read for the whole steady state.
+    if (write.bytes != read.bytes or write.stride != write.bytes or read.stride != read.bytes) return null;
+    if (@rem(write.offset, write.bytes) != 0 or @rem(read.offset, read.bytes) != 0) return null;
+    return .{ .recurrence = .{ .read = read.instruction, .write = write.instruction } };
 }
 
 const ObservationSlot = struct { block: mir.BlockId, local: mir.LocalId };
@@ -406,7 +448,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 if (!inside[next.index()] and !(block == header and next == exit)) {
                     const iterator_control = if (report.induction) |proof| proof.outcome.accepted.control else &.{};
                     if (try orderedObservation(temporary, module, f, cfg, header, exit, inside, block_of, iterator_control)) {
-                        report.outcome = .ordered_observation;
+                        report.outcome = .{ .sequential = .observation };
                         return report;
                     }
                     return refused(&report, .unsupported_control, f.terminatorOf(block));
@@ -598,13 +640,29 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
             if (local != counter and written_locals[local.index()]) return refused(&report, .unsupported_control, id);
         };
     };
+    var writes: usize = 0;
+    for (accesses.items) |access| writes += @intFromBool(access.writes);
+    var sequential: ?Sequential = null;
+    var live: ?[]bool = null;
     for (accesses.items, 0..) |a, i| for (accesses.items[i..]) |b| {
         // All writes target fresh local storage. Distinct incoming parameters
         // may alias; their accesses are read-only and cannot conflict.
         if (a.storage != b.storage) continue;
         const dependency = affine.analyze(limit - first, .{ .offset = a.offset, .stride = a.stride, .bytes = a.bytes, .writes = a.writes }, .{ .offset = b.offset, .stride = b.stride, .bytes = b.bytes, .writes = b.writes });
-        if (dependency != .independent) return refused(&report, .dependency, b.instruction);
+        if (dependency == .independent) continue;
+        if (dependency != .conflict or writes != 1 or calls.items.len != 0) return refused(&report, .dependency, b.instruction);
+        const proved = recurrence(a, b, dependency.conflict) orelse return refused(&report, .dependency, b.instruction);
+        if (live == null) {
+            live = try temporary.alloc(bool, f.insts.len);
+            try storedValues(temporary, f, accesses.items, loads, live.?);
+        }
+        if (!live.?[proved.recurrence.read.index()]) return refused(&report, .dependency, b.instruction);
+        sequential = proved;
     };
+    if (sequential) |proved| {
+        report.outcome = .{ .sequential = proved };
+        return report;
+    }
     if (requests.items.len != 0) {
         report.functions = try lanes.analyzeMany(gpa, module, requests.items, known);
         if (report.functions.?.outcome == .refused) return refused(&report, .numerical, calls.items[report.functions.?.failed_request.?.index()]);

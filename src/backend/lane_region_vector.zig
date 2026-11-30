@@ -218,27 +218,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     // source control counters and dead pure expressions retain no lane values.
     const live = try gpa.alloc(bool, f.insts.len);
     defer gpa.free(live);
-    @memset(live, false);
-    var work: std.ArrayList(mir.InstId) = .empty;
-    defer work.deinit(gpa);
-    for (region.accesses) |access| if (access.writes) try work.append(gpa, f.binaryOf(access.instruction).rhs);
-    while (work.pop()) |id| {
-        if (live[id.index()]) continue;
-        live[id.index()] = true;
-        switch (f.tagOf(id)) {
-            .constant, .load_indirect => {},
-            .load => if (region.loads[id.index()]) |definition| try work.append(gpa, definition),
-            .neg, .int_to_float, .float_extend, .float_truncate => try work.append(gpa, f.unaryOf(id)),
-            .check => try work.append(gpa, f.checkOf(id).value),
-            .call => for (f.callOf(id).args) |argument| try work.append(gpa, argument),
-            .call_indirect => for (f.indirectCallOf(id).args) |argument| try work.append(gpa, argument),
-            else => {
-                const pair = f.binaryOf(id);
-                try work.append(gpa, pair.lhs);
-                try work.append(gpa, pair.rhs);
-            },
-        }
-    }
+    try regions.storedValues(gpa, f, region.accesses, region.loads, live);
     var temporary: u64 = 0;
     var operations: vector.Operations = .{ .w = writer, .width = width, .temporary = &temporary, .prefix = region.header };
     const loaded_slots = try gpa.alloc(bool, f.locals.len);
