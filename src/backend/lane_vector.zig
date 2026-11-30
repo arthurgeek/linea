@@ -726,26 +726,39 @@ const Function = struct {
         }
     }
 
-    fn beginCheckedCounted(self: *Function, upper: Value, carried: []const lanes.JoinId, state: []const Value) Error!void {
+    fn beginCounted(self: *Function, upper: Value, carried: []const lanes.JoinId, state: []const Value) Error!void {
         try self.w.print("    %loop_result:{d} = scf.while (%loop_cursor = %loop_first", .{state.len + 1});
         for (state, 0..) |initial, i| try self.w.print(", %loop_probe{d} = {s}", .{ i, initial.text() });
-        try self.w.writeAll(") : (i64, ");
-        try self.writeCarries(state, true);
-        try self.w.writeAll(") -> (i64, ");
-        try self.writeCarries(state, true);
+        try self.w.writeAll(") : (i64");
+        if (state.len != 0) {
+            try self.w.writeAll(", ");
+            try self.writeCarries(state, true);
+        }
+        try self.w.writeAll(") -> (i64");
+        if (state.len != 0) {
+            try self.w.writeAll(", ");
+            try self.writeCarries(state, true);
+        }
         try self.w.writeAll(") {\n");
-        var buffer: [40]u8 = undefined;
-        try self.w.print("      %loop_any_failure = vector.reduction <or>, %loop_probe{d} : {s} into i1\n", .{ carried.len, self.valueType(&buffer, state[carried.len]) });
         try self.w.print("      %loop_more = arith.cmpi ult, %loop_cursor, {s} : i64\n", .{upper.text()});
-        try self.w.writeAll("      %loop_no_failure = arith.cmpi eq, %loop_any_failure, %loop_false : i1\n      %loop_keep = arith.andi %loop_more, %loop_no_failure : i1\n      scf.condition(%loop_keep) %loop_cursor");
+        var buffer: [40]u8 = undefined;
+        if (self.plan.may_fail) {
+            try self.w.print("      %loop_any_failure = vector.reduction <or>, %loop_probe{d} : {s} into i1\n", .{ carried.len, self.valueType(&buffer, state[carried.len]) });
+            try self.w.writeAll("      %loop_false = arith.constant false\n      %loop_no_failure = arith.cmpi eq, %loop_any_failure, %loop_false : i1\n      %loop_keep = arith.andi %loop_more, %loop_no_failure : i1\n");
+        }
+        try self.w.print("      scf.condition({s}) %loop_cursor", .{if (self.plan.may_fail) "%loop_keep" else "%loop_more"});
         for (0..state.len) |i| try self.w.print(", %loop_probe{d}", .{i});
-        try self.w.writeAll(" : i64, ");
-        try self.writeCarries(state, true);
+        try self.w.writeAll(" : i64");
+        if (state.len != 0) {
+            try self.w.writeAll(", ");
+            try self.writeCarries(state, true);
+        }
         try self.w.writeAll("\n    } do {\n    ^bb0(%loop_index: i64");
         for (carried, state[0..carried.len]) |id, value| {
             try self.w.print(", {s}: {s}", .{ self.joins[id.index()].?.text(), self.valueType(&buffer, value) });
         }
-        try self.w.print(", %loop_failed: {s}):\n", .{self.valueType(&buffer, state[carried.len])});
+        if (self.plan.may_fail) try self.w.print(", %loop_failed: {s}", .{self.valueType(&buffer, state[carried.len])});
+        try self.w.writeAll("):\n");
     }
 
     fn runCounted(self: *Function, loop: lanes.CountedLoop) Error!void {
@@ -775,48 +788,27 @@ const Function = struct {
             .parameter => |id| self.parameter(id),
         };
         try self.w.print("    %loop_first = arith.constant {d} : i64\n    %loop_one = arith.constant 1 : i64\n", .{@as(i64, @bitCast(loop.first))});
-        if (self.plan.may_fail) {
-            try self.w.writeAll("    %loop_false = arith.constant false\n");
-            try self.beginCheckedCounted(upper, carried, state);
-        } else {
-            try self.w.writeAll("    ");
-            if (state.len != 0) try self.w.print("%loop_result:{d} = ", .{state.len});
-            try self.w.print("scf.for {s} = %loop_first to {s} step %loop_one", .{ cursor.text(), upper.text() });
-            if (state.len != 0) {
-                try self.w.writeAll(" iter_args(");
-                for (carried, numerical, 0..) |id, initial, i| {
-                    if (i != 0) try self.w.writeAll(", ");
-                    try self.w.print("{s} = {s}", .{ self.joins[id.index()].?.text(), initial.text() });
-                }
-                try self.w.writeAll(") -> (");
-                try self.writeCarries(state, true);
-                try self.w.writeByte(')');
-            }
-            try self.w.writeAll(" : i64 {\n");
-        }
+        try self.beginCounted(upper, carried, state);
         for (self.f.instsOf(loop.latch)) |id| try self.instruction(id);
         for (carried, numerical) |id, *value| {
             const join = self.plan.joins[id.index()];
             value.* = try self.promote(self.source(self.plan.incoming[join.end - 1].value), value.role);
         }
-        if (self.plan.may_fail) {
-            state[carried.len] = self.failed.?;
-            try self.w.writeAll("      %loop_next = arith.addi %loop_index, %loop_one : i64\n");
-        }
-        try self.w.writeAll("      scf.yield");
+        if (self.plan.may_fail) state[carried.len] = self.failed.?;
+        try self.w.writeAll("      %loop_next = arith.addi %loop_index, %loop_one : i64\n      scf.yield %loop_next");
         if (state.len != 0) {
-            try self.w.writeByte(' ');
-            if (self.plan.may_fail) try self.w.writeAll("%loop_next, ");
+            try self.w.writeAll(", ");
             try self.writeCarries(state, false);
-            try self.w.writeAll(" : ");
-            if (self.plan.may_fail) try self.w.writeAll("i64, ");
+        }
+        try self.w.writeAll(" : i64");
+        if (state.len != 0) {
+            try self.w.writeAll(", ");
             try self.writeCarries(state, true);
         }
-        try self.w.writeAll(if (self.plan.may_fail) "\n    }\n" else "\n    } {unsignedCmp}\n");
-        const first_result: usize = @intFromBool(self.plan.may_fail);
-        for (carried, numerical, 0..) |id, value, i|
-            self.joins[id.index()] = Value.named("%loop_result#{d}", .{first_result + i}, value.ty, value.role);
-        if (self.plan.may_fail) self.failed = Value.named("%loop_result#{d}", .{first_result + carried.len}, .bool_, .varying);
+        try self.w.writeAll("\n    }\n");
+        for (carried, numerical, 1..) |id, value, i|
+            self.joins[id.index()] = Value.named("%loop_result#{d}", .{i}, value.ty, value.role);
+        if (self.plan.may_fail) self.failed = Value.named("%loop_result#{d}", .{1 + carried.len}, .bool_, .varying);
         for (self.plan.blocks[3..]) |block| {
             for (self.f.instsOf(block)) |id| try self.instruction(id);
             const terminal = self.f.terminatorOf(block);
