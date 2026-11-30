@@ -24,7 +24,7 @@ pub const Stages = struct {
     /// by this composition. An independent source and destination would
     /// need a different first pass.
     pub fn plan(module: *const mir.Module, selection: Selection, chains: []const ?bulk.Chain) ?Stages {
-        if (selection.report.outcome.accepted.conditional) return null;
+        if (selection.report.outcome.accepted.conditional or selection.report.outcome.accepted.checked.len != 0) return null;
         const root = recurrenceRoot(module, selection) orelse return null;
         const functions = &selection.report.functions.?;
         const chain = chains[functions.recipes[root.index()].function.index()] orelse return null;
@@ -142,6 +142,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
         if (selection.width < 2 or !std.math.isPowerOfTwo(selection.width)) return .{ .row = row, .reason = .shape };
         if (selection.function.index() >= module.functions.len or selection.report.function != selection.function or selection.report.outcome != .accepted) return .{ .row = row, .reason = .source };
         const region = selection.report.outcome.accepted;
+        if (region.checked.len != 0 and selection.stages != null) return .{ .row = row, .reason = .shape };
         const f = module.functionOf(selection.function);
         if (region.entry == null or region.entry.?.index() >= f.blocks.len or region.header.index() >= f.blocks.len or region.roles.len != f.insts.len or region.loads.len != f.insts.len) return .{ .row = row, .reason = .entry };
         const jump = f.terminatorOf(region.entry.?);
@@ -201,6 +202,31 @@ fn addIncomingMask(operations: *vector.Operations, destination: *?vector.Value, 
     destination.* = if (destination.*) |prior| try combineMask(operations, "ori", prior, mask) else mask;
 }
 
+fn rangeFailure(operations: *vector.Operations, raw: vector.Value) vector.ComputationError!vector.Value {
+    const integer = raw.ty.integerInfo().?;
+    std.debug.assert(integer.bits <= 32);
+    const bounds = @import("../sema/types.zig").TypeId.boundsOf(integer.signed, integer.bits);
+    const value = try operations.promote(raw, .varying);
+    var buffer: [40]u8 = undefined;
+    const ty = operations.valueType(&buffer, value);
+    const max = operations.fresh(value.ty, .varying);
+    const high = operations.fresh(.bool_, .varying);
+    try operations.w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ max.text(), bounds.max, ty });
+    try operations.w.print("    {s} = arith.cmpi {s}, {s}, {s} : {s}\n", .{ high.text(), if (integer.signed) "sgt" else "ugt", value.text(), max.text(), ty });
+    if (!integer.signed) return high;
+    const min = operations.fresh(value.ty, .varying);
+    const low = operations.fresh(.bool_, .varying);
+    try operations.w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ min.text(), bounds.min, ty });
+    try operations.w.print("    {s} = arith.cmpi slt, {s}, {s} : {s}\n", .{ low.text(), value.text(), min.text(), ty });
+    return combineMask(operations, "ori", high, low);
+}
+
+fn openPacketCommit(operations: *vector.Operations, header: u32, failed: vector.Value) std.Io.Writer.Error!void {
+    var buffer: [40]u8 = undefined;
+    try operations.w.print("    %l{d}_failed = vector.reduction <or>, {s} : {s} into i1\n", .{ header, failed.text(), operations.valueType(&buffer, failed) });
+    try operations.w.print("    %l{0d}_valid = arith.xori %l{0d}_failed, %l{0d}_true : i1\n    scf.if %l{0d}_valid {{\n", .{header});
+}
+
 pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, block: mir.BlockId) (Allocator.Error || std.Io.Writer.Error)!void {
     const region = selection.report.outcome.accepted;
     std.debug.assert(region.entry.? == block);
@@ -228,8 +254,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     if (selection.report.functions) |functions| {
         for (region.calls, functions.roots) |call, root| roots[call.index()] = root;
     }
-    // Only numeric SSA feeding observable stores is emitted. Address offsets,
-    // source control counters and dead pure expressions retain no lane values.
+    // Lane SSA supplies observable stores, control and checks.
     var temporary: u64 = 0;
     var operations: vector.Operations = .{ .w = writer, .width = width, .temporary = &temporary, .prefix = region.header };
     const loaded_slots = try gpa.alloc(bool, f.locals.len);
@@ -256,7 +281,15 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("    %l{d}_stages = arith.constant {d} : index\n", .{ n, stages.count });
         try writer.print("    scf.for %l{d}_stage = %l{d}_zero to %l{d}_stages step %l{d}_one {{\n", .{ n, n, n, n });
     }
-    try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one {{\n", .{ n, n, n, n });
+    const replay = region.checked.len != 0;
+    if (replay) {
+        try writer.print("    %l{0d}_true = arith.constant true\n", .{n});
+        try writer.print("    %l{0d}_resume:2 = scf.while (%l{0d}_cursor = %l{0d}_zero, %l{0d}_ready = %l{0d}_true) : (index, i1) -> (index, i1) {{\n", .{n});
+        try writer.print("      %l{0d}_has_packet = arith.cmpi ult, %l{0d}_cursor, %l{0d}_packets : index\n", .{n});
+        try writer.print("      %l{0d}_keep_going = arith.andi %l{0d}_has_packet, %l{0d}_ready : i1\n", .{n});
+        try writer.print("      scf.condition(%l{0d}_keep_going) %l{0d}_cursor, %l{0d}_ready : index, i1\n    }} do {{\n", .{n});
+        try writer.print("    ^bb0(%l{0d}_packet: index, %l{0d}_prior: i1):\n", .{n});
+    } else try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one {{\n", .{ n, n, n, n });
     try writer.print("    %l{d}_packet_word = arith.index_cast %l{d}_packet : index to i64\n    %l{d}_relative = arith.muli %l{d}_packet_word, %l{d}_width : i64\n    %l{d}_index = arith.addi %l{d}_relative, %l{d}_first : i64\n", .{ n, n, n, n, n, n, n, n });
     const internal = try gpa.alloc(bool, f.insts.len);
     defer gpa.free(internal);
@@ -280,12 +313,20 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         masks[region.header.index()] = mask;
     }
     var index_vector: ?Value = null;
+    var failed: ?Value = null;
+    var next_check: usize = 0;
+    var committing = false;
     for (region.blocks) |body| {
         const active = if (region.conditional) masks[body.index()] else null;
         for (f.instsOf(body)) |id| {
             if (accesses[id.index()]) |ordinal| {
                 const access = region.accesses[ordinal];
                 if (!access.writes and region.roles[id.index()] == null) continue;
+                if (access.writes and replay and !committing) {
+                    std.debug.assert(next_check == region.checked.len);
+                    try openPacketCommit(&operations, n, failed.?);
+                    committing = true;
+                }
                 const projection = f.fieldAddrOf(access.address);
                 try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), access.offset });
                 try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
@@ -364,7 +405,16 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             }
             const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), region.roles[id.index()].?);
             switch (f.tagOf(id)) {
-                .check => values[id.index()] = values[f.checkOf(id).value.index()].?,
+                .check => {
+                    const raw = values[f.checkOf(id).value.index()].?;
+                    values[id.index()] = raw;
+                    if (next_check < region.checked.len and region.checked[next_check] == id) {
+                        const invalid_range = try rangeFailure(&operations, raw);
+                        const failure = if (active) |mask| try combineMask(&operations, "andi", mask, invalid_range) else invalid_range;
+                        try addIncomingMask(&operations, &failed, failure);
+                        next_check += 1;
+                    }
+                },
                 .load => if (region.loads[id.index()]) |definition| {
                     values[id.index()] = values[definition.index()].?;
                 } else std.debug.assert(values[id.index()] != null),
@@ -427,10 +477,22 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             try addIncomingMask(&operations, &masks[branch.else_block.index()], rejected);
         }
     }
-    try writer.writeAll("      scf.yield\n    }\n");
-    if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
-    const cleanup = region.first + packets * width;
-    try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });
+    if (replay) {
+        std.debug.assert(next_check == region.checked.len);
+        if (!committing) try openPacketCommit(&operations, n, failed.?);
+        try writer.writeAll("      scf.yield\n    }\n");
+        try writer.print("    %l{0d}_next = arith.addi %l{0d}_packet, %l{0d}_one : index\n", .{n});
+        try writer.print("    %l{0d}_committed = arith.select %l{0d}_valid, %l{0d}_next, %l{0d}_packet : index\n", .{n});
+        try writer.print("    scf.yield %l{0d}_committed, %l{0d}_valid : index, i1\n    }}\n", .{n});
+        try writer.print("    %l{0d}_resume_word = arith.index_cast %l{0d}_resume#0 : index to i64\n", .{n});
+        try writer.print("    %l{0d}_processed = arith.muli %l{0d}_resume_word, %l{0d}_width : i64\n", .{n});
+        try writer.print("    %l{0d}_cleanup = arith.addi %l{0d}_processed, %l{0d}_first : i64\n", .{n});
+    } else {
+        try writer.writeAll("      scf.yield\n    }\n");
+        if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
+        const cleanup = region.first + packets * width;
+        try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });
+    }
     const value = Value.named("%l{d}_cleanup", .{n}, .u64, .uniform);
     if (region.state_counter) |state| {
         try context.storeLoopState(state, region.header, value.text());

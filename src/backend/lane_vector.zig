@@ -201,9 +201,9 @@ pub const Operations = struct {
                 const a = try self.promote(operands[0].?, role);
                 const b = try self.promote(operands[1].?, role);
                 if (!result.ty.isFloat()) {
-                    // The region producer proves these UInt64 affine operations stay
-                    // in range. General checked integer helpers are admitted separately.
-                    std.debug.assert(result.ty == .u64);
+                    // The region proves affine arithmetic or checks the
+                    // widened result before committing the packet.
+                    std.debug.assert(result.ty.integerInfo() != null);
                     const operation = switch (tag) {
                         .add => "addi",
                         .sub => "subi",
