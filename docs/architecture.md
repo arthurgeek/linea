@@ -2578,12 +2578,13 @@ normalized bytes. Packed loads normalize Boolean bytes and widen stored
 integers according to their signedness. Vector emission and numerical cost
 collection share the slice rooted at stores, branch predicates and checks.
 
-For integer addition, subtraction and multiplication up to 32 bits, packet
-arithmetic uses widened words. Admission proves that all potentially failing
-checks execute before any array store. Each full packet reduces its overflow
-masks before committing stores. If a packet fails, its cursor still names the
-first iteration of that packet, so the scalar loop reports the failure at the
-original operation in iteration order. Earlier valid packets stay committed.
+For integer addition, subtraction and multiplication, packet arithmetic uses
+widened words for narrower integers and LLVM overflow operations for 64-bit
+integers. Admission proves that all potentially failing checks execute before
+any array store. Each full packet reduces its active overflow masks before
+committing stores. If a packet fails, its cursor still names its first
+iteration, so the scalar loop reports the failure at the original operation
+in iteration order. Earlier valid packets stay committed.
 
 Conditional regions propagate active lanes along CFG edges and combine them
 at joins. A block that dominates the latch executes for every full packet

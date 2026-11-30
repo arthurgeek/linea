@@ -221,6 +221,25 @@ fn rangeFailure(operations: *vector.Operations, raw: vector.Value) vector.Comput
     return combineMask(operations, "ori", high, low);
 }
 
+fn fullWidthFailure(operations: *vector.Operations, tag: mir.Inst.Tag, value: vector.Value, operands: [2]?vector.Value) vector.ComputationError!vector.Value {
+    // The LLVM overflow operations produce a wrapped value and a failure bit
+    // for each lane. The packet still decides whether any failure was active.
+    const lhs = try operations.promote(operands[0].?, value.role);
+    const rhs = try operations.promote(operands[1].?, value.role);
+    const flag = operations.fresh(.bool_, value.role);
+    const aggregate = operations.fresh(value.ty, value.role);
+    var value_buffer: [40]u8 = undefined;
+    var mask_buffer: [40]u8 = undefined;
+    const ty = operations.valueType(&value_buffer, value);
+    const mask = operations.valueType(&mask_buffer, flag);
+    try operations.w.print("    {s} = \"llvm.intr.{s}{s}.with.overflow\"({s}, {s}) : ({s}, {s}) -> !llvm.struct<({s}, {s})>\n", .{
+        aggregate.text(), if (value.ty.integerInfo().?.signed) "s" else "u", @tagName(tag), lhs.text(), rhs.text(), ty, ty, ty, mask,
+    });
+    try operations.w.print("    {s} = llvm.extractvalue {s}[0] : !llvm.struct<({s}, {s})>\n", .{ value.text(), aggregate.text(), ty, mask });
+    try operations.w.print("    {s} = llvm.extractvalue {s}[1] : !llvm.struct<({s}, {s})>\n", .{ flag.text(), aggregate.text(), ty, mask });
+    return flag;
+}
+
 fn openPacketCommit(operations: *vector.Operations, header: u32, failed: vector.Value) std.Io.Writer.Error!void {
     var buffer: [40]u8 = undefined;
     try operations.w.print("    %l{d}_failed = vector.reduction <or>, {s} : {s} into i1\n", .{ header, failed.text(), operations.valueType(&buffer, failed) });
@@ -313,6 +332,12 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         masks[region.header.index()] = mask;
     }
     var index_vector: ?Value = null;
+    var wide_failures: std.AutoHashMapUnmanaged(mir.InstId, ?Value) = .empty;
+    defer wide_failures.deinit(gpa);
+    for (region.checked) |check| {
+        if (f.typeOf(check).integerInfo().?.bits == 64)
+            try wide_failures.put(gpa, f.checkOf(check).value, null);
+    }
     var failed: ?Value = null;
     var next_check: usize = 0;
     var committing = false;
@@ -406,11 +431,14 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), region.roles[id.index()].?);
             switch (f.tagOf(id)) {
                 .check => {
-                    const raw = values[f.checkOf(id).value.index()].?;
-                    values[id.index()] = raw;
+                    const operand = f.checkOf(id).value;
+                    values[id.index()] = values[operand.index()].?;
                     if (next_check < region.checked.len and region.checked[next_check] == id) {
-                        const invalid_range = try rangeFailure(&operations, raw);
-                        const failure = if (active) |mask| try combineMask(&operations, "andi", mask, invalid_range) else invalid_range;
+                        const bad = if (wide_failures.get(operand)) |flag|
+                            try operations.promote(flag.?, .varying)
+                        else
+                            try rangeFailure(&operations, values[id.index()].?);
+                        const failure = if (active) |mask| try combineMask(&operations, "andi", mask, bad) else bad;
                         try addIncomingMask(&operations, &failed, failure);
                         next_check += 1;
                     }
@@ -453,7 +481,10 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             break :blk .{ values[pair.lhs.index()].?, values[pair.rhs.index()].? };
                         },
                     };
-                    try operations.write(f, id, result, operands);
+                    if (wide_failures.getPtr(id)) |flag|
+                        flag.* = try fullWidthFailure(&operations, f.tagOf(id), result, operands)
+                    else
+                        try operations.write(f, id, result, operands);
                     values[id.index()] = result;
                 },
             }

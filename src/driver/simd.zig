@@ -87,8 +87,8 @@ const Costs = struct {
             .add, .sub, .mul, .div => if (ty.floatBits()) |bits| {
                 try self.add(@tagName(tag), .float, bits, null, null);
                 try self.canonical(bits);
-            } else if (ty.integerInfo()) |integer| {
-                if (integer.bits <= 32) try self.add(@tagName(tag), .integer, 64, null, null);
+            } else if (ty.integerInfo() != null) {
+                try self.add(@tagName(tag), .integer, 64, null, null);
             },
             .neg => if (ty.floatBits()) |bits| try self.add("neg", .float, bits, null, null),
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
@@ -168,9 +168,10 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 if (region.roles[id.index()] != null) try body.instruction(function, id);
             };
             for (region.checked) |id| {
-                const signed = function.typeOf(id).integerInfo().?.signed;
-                try body.add(if (signed) "sgt" else "ugt", .integer, 64, null, null);
-                if (signed) try body.add("slt", .integer, 64, null, null);
+                const integer = function.typeOf(id).integerInfo().?;
+                if (integer.bits == 64) continue;
+                try body.add(if (integer.signed) "sgt" else "ugt", .integer, 64, null, null);
+                if (integer.signed) try body.add("slt", .integer, 64, null, null);
             }
             if (report.functions) |functions| for (functions.recipes) |recipe| {
                 const callee = module.functionOf(recipe.function);

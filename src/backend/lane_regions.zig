@@ -210,10 +210,9 @@ fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, con
     }
 }
 
-fn narrowIntegerArithmetic(f: *const mir.Mir, id: mir.InstId) bool {
+fn integerArithmetic(f: *const mir.Mir, id: mir.InstId) bool {
     const ty = f.typeOf(id);
-    const integer = ty.integerInfo() orelse return false;
-    if (integer.bits > 32) return false;
+    if (ty.integerInfo() == null) return false;
     switch (f.tagOf(id)) {
         .add, .sub, .mul => {},
         else => return false,
@@ -604,7 +603,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     const check = f.checkOf(id);
                     if (!prepared.safeCheck(id)) {
                         if (array_store_seen or check.kind != .overflow or f.typeOf(id) != f.typeOf(check.value) or
-                            !narrowIntegerArithmetic(f, check.value)) return refused(&report, .unsupported_operation, id);
+                            !integerArithmetic(f, check.value)) return refused(&report, .unsupported_operation, id);
                         try checked.append(retained, id);
                     }
                     roles[id.index()] = roles[check.value.index()] orelse return refused(&report, .unsupported_operation, id);
@@ -659,10 +658,8 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     const pair = f.binaryOf(id);
                     const lhs = roles[pair.lhs.index()] orelse return refused(&report, .unsupported_operation, id);
                     const rhs = roles[pair.rhs.index()] orelse return refused(&report, .unsupported_operation, id);
-                    if (f.typeOf(id) == .u64) {
-                        const expression = prepared.linear(id) orelse return refused(&report, .unsupported_operation, id);
-                        if (!prepared.bounded(expression, std.math.maxInt(u64))) return refused(&report, .unsupported_operation, id);
-                    } else if (!f.typeOf(id).isFloat() and f.typeOf(id) != .bool_ and !narrowIntegerArithmetic(f, id)) return refused(&report, .unsupported_operation, id);
+                    if (!f.typeOf(id).isFloat() and f.typeOf(id) != .bool_ and !integerArithmetic(f, id))
+                        return refused(&report, .unsupported_operation, id);
                     roles[id.index()] = if (lhs == .varying or rhs == .varying) .varying else .uniform;
                 },
                 .neg, .float_extend, .float_truncate, .int_to_float => {

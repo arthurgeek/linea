@@ -28,3 +28,18 @@ before overflow occurs.
   $ grep -q 'linea: integer overflow' unused.err
   $ sed 's/unused[.]lin/ordinary.lin/g' unused.err > normalized.err
   $ cmp ordinary.err normalized.err
+
+Signed and unsigned 64-bit lanes use overflow bits from the arithmetic.
+
+  $ sed -e 's/Int32/Int64/g' -e 's/let shifted = values\[index\] + 1/let shifted = values[index] + 2 - 1/' "$LINEA_ROOT/tests/codegen/simd_checked_source_loop.lin" > signed.lin
+  $ sed -e 's/Int32/UInt64/g' -e 's/let shifted = values\[index\] + 1/let shifted = values[index] + 2 - 1/' "$LINEA_ROOT/tests/codegen/simd_checked_source_loop.lin" > unsigned.lin
+  $ for sign in signed unsigned; do linea emit-mlir "$sign.lin" > "$sign.mlir" || exit 1; mlir-opt "$sign.mlir" -o /dev/null || exit 1; done
+  $ for op in add sub mul; do grep -q "llvm.intr.s$op.with.overflow.*vector<" signed.mlir || exit 1; grep -q "llvm.intr.u$op.with.overflow.*vector<" unsigned.mlir || exit 1; done
+  $ for sign in signed unsigned; do for opt in 0 3; do PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage "-O$opt" "$sign.lin" || exit 1; done; done
+  $ sed 's/Int64(1), 2,/Int64(100000000000000000), 9223372036854775807,/' signed.lin > wide-overflow.lin
+  $ sed 's/@simd //' wide-overflow.lin > ordinary.lin
+  $ if PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O3 wide-overflow.lin > wide-overflow.out 2> wide-overflow.err; exit "$?"' 2>/dev/null; then echo 'wide overflow was accepted'; exit 1; fi
+  $ if PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O3 ordinary.lin > ordinary.out 2> ordinary.err; exit "$?"' 2>/dev/null; then echo 'wide overflow was accepted'; exit 1; fi
+  $ grep -q 'linea: integer overflow' wide-overflow.err
+  $ sed 's/wide-overflow[.]lin/ordinary.lin/g' wide-overflow.err > normalized.err
+  $ cmp ordinary.err normalized.err
