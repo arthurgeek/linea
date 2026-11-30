@@ -1,0 +1,63 @@
+// Render the Mandelbrot set as ASCII in a terminal.
+import std.io
+import std.mem
+import std.testing
+
+let width: UInt64 = 72
+
+let height: UInt64 = 29
+
+let max_rounds: UInt32 = 64
+
+fn escape_rounds(real: Float64, imaginary: Float64) -> UInt32 {
+    var zr: Float64 = 0.0
+    var zi: Float64 = 0.0
+    var rounds: UInt32 = 0
+
+    // Iterate z = z² + c until z leaves the radius-two disk.
+    while rounds < max_rounds {
+        let zr_squared = zr * zr
+        let zi_squared = zi * zi
+        if zr_squared + zi_squared > 4.0 {
+            break
+        }
+
+        zi = 2.0 * zr * zi + imaginary
+        zr = zr_squared - zi_squared + real
+        rounds = rounds + 1
+    }
+    rounds
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let shades = ".:-=+*#%@".as_bytes()
+    var row: [UInt8; width] = mem.filled(0)
+
+    for y in UInt64(0)..height {
+        let imaginary = 1.2 - 2.4 * Float64(y) / Float64(height - 1)
+        for x in UInt64(0)..width {
+            let real = -2.15 + 3.0 * Float64(x) / Float64(width - 1)
+            let rounds = escape_rounds(real, imaginary)
+            let shade: UInt64 = if rounds == max_rounds {
+                8
+            } else if rounds < 8 {
+                UInt64(rounds - 1)
+            } else {
+                7
+            }
+            row[x] = shades[shade]
+        }
+
+        // Every palette entry is one ASCII byte, so the row is valid UTF-8.
+        io.println(Str.from_bytes(row.as_slice()).unwrap())?
+    }
+    .Ok(0)
+}
+
+test "Mandelbrot points escape on different rounds" {
+    testing.assert_eq(escape_rounds(0.0, 0.0), max_rounds, "the origin stays bounded")?
+    testing.assert_eq(escape_rounds(3.0, 0.0), UInt32(1), "3 escapes on the first round")?
+    testing.assert_eq(escape_rounds(2.0, 0.0), UInt32(2), "the escape radius is strict")?
+    testing.assert_eq(escape_rounds(1.0, 0.0), UInt32(3), "1 escapes on the third round")?
+    testing.assert_eq(escape_rounds(0.0, 2.0), UInt32(2), "the imaginary coordinate affects escape")?
+}
