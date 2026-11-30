@@ -682,6 +682,17 @@ and keep one canonical representation.
 Ask: would we design this into the compiler today? If not, and nothing current
 depends on it, remove it, within the change's scope.
 
+## Implementation languages
+
+- Prefer Linea for reusable project tools and test orchestration outside the compiler,
+  where practical.
+- Keep C callers and callees, ABI fixtures, and independent native references in
+  their original language.
+- Assess project-authored C++ implementation helpers separately before replacing
+  them, including the LLVM-facing parts of target planning.
+- Do not add project-authored Python code. Replace existing Python tools rather
+  than extending them.
+
 ## Zig 0.16 conventions
 
 The standard library changed substantially; do not write code against older
