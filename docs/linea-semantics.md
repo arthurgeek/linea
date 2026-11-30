@@ -2770,6 +2770,9 @@ check borrowed memory extents and overlap at runtime. If those checks establish
 bounds and independence, complete packets execute as vectors. Otherwise the
 original scalar traversal preserves its access and failure order. A compiler
 that cannot construct the vector implementation must still diagnose the request.
+A checked packet may also replay in scalar order when the compiler's bound on
+speculative counted work would be exceeded. Replay starts at the first
+uncommitted element and retains the original success and failure behavior.
 
 The qualifier does not change typing, inference, constant folding, indexing,
 swizzles, ownership, trait selection or settlement. The existing array rules

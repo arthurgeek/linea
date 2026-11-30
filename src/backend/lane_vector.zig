@@ -23,8 +23,8 @@ pub const CapabilityRefusal = struct {
 /// This identifies the source region, not an alternative admission rule.
 pub const Namespace = struct { function: mir.FunctionId, header: mir.BlockId };
 
-pub fn emitScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32, namespace: Namespace) Error!void {
-    return emitIn(gpa, w, module, report, width, namespace);
+pub fn emitScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32, namespace: Namespace, bounded: bool) Error!void {
+    return emitIn(gpa, w, module, report, width, namespace, bounded);
 }
 
 /// Internal clone identity is the admitted role context and selected shape.
@@ -43,15 +43,15 @@ pub fn writeScopedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, 
 /// ABI or replace a surrounding loop without an independent region proof.
 /// `width` is supplied by target planning, never chosen by this emitter.
 pub fn emit(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32) Error!void {
-    return emitIn(gpa, w, module, report, width, null);
+    return emitIn(gpa, w, module, report, width, null, false);
 }
 
-fn emitIn(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32, namespace: ?Namespace) Error!void {
+fn emitIn(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32, namespace: ?Namespace, bounded: bool) Error!void {
     if (width < 2 or !std.math.isPowerOfTwo(width)) return error.InvalidShape;
     if (report.outcome != .accepted) return error.RefusedRecipe;
     if (unsupported(module, report) != null) return error.UnsupportedRecipe;
     for (report.recipes, 0..) |*recipe, ordinal| {
-        var function = try Function.init(gpa, w, module, report, recipe, width, namespace);
+        var function = try Function.init(gpa, w, module, report, recipe, width, namespace, bounded);
         defer function.deinit();
         try function.run(.at(ordinal));
     }
@@ -105,7 +105,7 @@ pub const Value = struct {
     }
 };
 
-const CallResult = struct { value: Value, failure: ?Value };
+const CallResult = struct { value: Value, failure: ?Value, budget: ?Value = null };
 
 pub fn integerPredicate(tag: mir.Inst.Tag, ty: TypeId) []const u8 {
     const signed = if (ty.integerInfo()) |integer| integer.signed else false;
@@ -140,12 +140,12 @@ pub const Operations = struct {
         return if (role == .varying) .{ .vector = self.width } else .scalar;
     }
 
-    fn answerType(self: *const Operations, answer: Value, may_fail: bool) std.Io.Writer.Error!void {
+    fn answerType(self: *const Operations, answer: Value, may_fail: bool, bounded: bool) std.Io.Writer.Error!void {
         var buffer: [40]u8 = undefined;
         if (!may_fail) return self.w.writeAll(self.valueType(&buffer, answer));
         const mask: Value = .{ .len = 0, .ty = .bool_, .role = .varying };
         var mask_buffer: [40]u8 = undefined;
-        try self.w.print("({s}, {s})", .{ self.valueType(&buffer, answer), self.valueType(&mask_buffer, mask) });
+        try self.w.print("({s}, {s}{s})", .{ self.valueType(&buffer, answer), self.valueType(&mask_buffer, mask), if (bounded) ", i64" else "" });
     }
 
     fn constantZero(self: *Operations, ty: TypeId, role: lanes.Role) std.Io.Writer.Error!Value {
@@ -174,16 +174,18 @@ pub const Operations = struct {
         return any;
     }
 
-    fn results(answer: Value, may_fail: bool) CallResult {
-        return if (may_fail)
-            .{ .value = answer.callResult(0, answer.ty, answer.role), .failure = answer.callResult(1, .bool_, .varying) }
-        else
-            .{ .value = answer, .failure = null };
+    fn results(answer: Value, may_fail: bool, bounded: bool) CallResult {
+        return if (may_fail) .{
+            .value = answer.callResult(0, answer.ty, answer.role),
+            .failure = answer.callResult(1, .bool_, .varying),
+            .budget = if (bounded) answer.callResult(2, .u64, .uniform) else null,
+        } else .{ .value = answer, .failure = null };
     }
 
-    fn invoke(self: *Operations, recipe: lanes.RecipeId, scope: ?Namespace, answer: Value, args: []const Value, active: ?Value) std.Io.Writer.Error!CallResult {
+    fn invoke(self: *Operations, recipe: lanes.RecipeId, scope: ?Namespace, answer: Value, args: []const Value, active: ?Value, budget: ?Value) std.Io.Writer.Error!CallResult {
         const may_fail = active != null;
-        try self.w.print("    {s}{s} = func.call ", .{ answer.text(), if (may_fail) ":2" else "" });
+        const result_count: []const u8 = if (budget != null) ":3" else if (may_fail) ":2" else "";
+        try self.w.print("    {s}{s} = func.call ", .{ answer.text(), result_count });
         try writeScopedSymbol(self.w, recipe, self.width, scope);
         try self.w.writeByte('(');
         for (args, 0..) |arg, i| {
@@ -194,6 +196,7 @@ pub const Operations = struct {
             if (args.len != 0) try self.w.writeAll(", ");
             try self.w.writeAll(mask.text());
         }
+        if (budget) |remaining| try self.w.print(", {s}", .{remaining.text()});
         try self.w.writeAll(") : (");
         for (args, 0..) |arg, i| {
             if (i != 0) try self.w.writeAll(", ");
@@ -205,10 +208,11 @@ pub const Operations = struct {
             var buffer: [40]u8 = undefined;
             try self.w.writeAll(self.valueType(&buffer, mask));
         }
+        if (budget != null) try self.w.writeAll(", i64");
         try self.w.writeAll(") -> ");
-        try self.answerType(answer, may_fail);
+        try self.answerType(answer, may_fail, budget != null);
         try self.w.writeByte('\n');
-        return results(answer, may_fail);
+        return results(answer, may_fail, budget != null);
     }
 
     fn yieldAnswer(self: *Operations, returned: CallResult) std.Io.Writer.Error!void {
@@ -216,15 +220,18 @@ pub const Operations = struct {
         const ty = self.valueType(&buffer, returned.value);
         if (returned.failure) |failure| {
             var failed_buffer: [40]u8 = undefined;
-            try self.w.print("      scf.yield {s}, {s} : {s}, {s}\n", .{ returned.value.text(), failure.text(), ty, self.valueType(&failed_buffer, failure) });
-        } else {
-            try self.w.print("      scf.yield {s} : {s}\n", .{ returned.value.text(), ty });
-        }
+            const mask_type = self.valueType(&failed_buffer, failure);
+            if (returned.budget) |remaining| {
+                try self.w.print("      scf.yield {s}, {s}, {s} : {s}, {s}, i64\n", .{ returned.value.text(), failure.text(), remaining.text(), ty, mask_type });
+            } else try self.w.print("      scf.yield {s}, {s} : {s}, {s}\n", .{ returned.value.text(), failure.text(), ty, mask_type });
+        } else try self.w.print("      scf.yield {s} : {s}\n", .{ returned.value.text(), ty });
     }
 
-    pub fn call(self: *Operations, recipe: lanes.RecipeId, scope: ?Namespace, answer: Value, args: []const Value, plan: *const lanes.FunctionPlan, active: ?Value, prior_failure: ?Value) std.Io.Writer.Error!CallResult {
-        const incoming = if (plan.may_fail) active orelse try self.allLanes() else null;
-        if (!plan.may_iterate or (active == null and prior_failure == null)) return self.invoke(recipe, scope, answer, args, incoming);
+    pub fn call(self: *Operations, recipe: lanes.RecipeId, scope: ?Namespace, answer: Value, args: []const Value, plan: *const lanes.FunctionPlan, active: ?Value, prior_failure: ?Value, budget: ?Value) std.Io.Writer.Error!CallResult {
+        const remaining = if (plan.may_iterate) budget else null;
+        const may_fail = plan.may_fail or remaining != null;
+        const incoming = if (may_fail) active orelse try self.allLanes() else null;
+        if (!plan.may_iterate or (active == null and prior_failure == null)) return self.invoke(recipe, scope, answer, args, incoming, remaining);
 
         // A speculative scalar result can be a later loop bound. Stay out of
         // dynamic work once replay is certain, or when no lane takes the call.
@@ -240,17 +247,22 @@ pub const Operations = struct {
                 run = both;
             } else run = passed;
         }
-        try self.w.print("    {s}{s} = scf.if {s} -> ", .{ answer.text(), if (plan.may_fail) ":2" else "", run.?.text() });
-        if (!plan.may_fail) try self.w.writeByte('(');
-        try self.answerType(answer, plan.may_fail);
-        if (!plan.may_fail) try self.w.writeByte(')');
+        const result_count: []const u8 = if (remaining != null) ":3" else if (may_fail) ":2" else "";
+        try self.w.print("    {s}{s} = scf.if {s} -> ", .{ answer.text(), result_count, run.?.text() });
+        if (!may_fail) try self.w.writeByte('(');
+        try self.answerType(answer, may_fail, remaining != null);
+        if (!may_fail) try self.w.writeByte(')');
         try self.w.writeAll(" {\n");
         const inner = self.fresh(answer.ty, answer.role);
-        try self.yieldAnswer(try self.invoke(recipe, scope, inner, args, incoming));
+        try self.yieldAnswer(try self.invoke(recipe, scope, inner, args, incoming, remaining));
         try self.w.writeAll("    } else {\n");
-        try self.yieldAnswer(.{ .value = try self.constantZero(answer.ty, answer.role), .failure = if (plan.may_fail) try self.constantZero(.bool_, .varying) else null });
+        try self.yieldAnswer(.{
+            .value = try self.constantZero(answer.ty, answer.role),
+            .failure = if (may_fail) try self.constantZero(.bool_, .varying) else null,
+            .budget = remaining,
+        });
         try self.w.writeAll("    }\n");
-        return results(answer, plan.may_fail);
+        return results(answer, may_fail, remaining != null);
     }
 
     pub fn valueType(self: *const Operations, buffer: *[40]u8, value: Value) []const u8 {
@@ -534,13 +546,15 @@ const Function = struct {
     result: ?Value = null,
     active: ?Value = null,
     failed: ?Value = null,
+    budget: ?Value = null,
     arithmetic_failures: std.AutoHashMapUnmanaged(mir.InstId, ?Value) = .empty,
 
-    fn init(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, recipe: *const lanes.Recipe, width: u32, namespace: ?Namespace) !Function {
+    fn init(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, recipe: *const lanes.Recipe, width: u32, namespace: ?Namespace, bounded: bool) !Function {
         const f = module.functionOf(recipe.function);
         const plan = &report.plans[recipe.plan.index()];
         var result: Function = .{ .gpa = gpa, .w = w, .module = module, .report = report, .recipe = recipe, .plan = plan, .f = f, .width = width, .namespace = namespace, .values = &.{}, .joins = &.{}, .masks = &.{}, .true_edges = &.{}, .false_edges = &.{} };
         errdefer result.deinit();
+        if (bounded and plan.may_iterate) result.budget = Value.named("%lane_budget", .{}, .u64, .uniform);
         result.values = try gpa.alloc(?Value, f.insts.len);
         @memset(result.values, null);
         result.joins = try gpa.alloc(?Value, plan.joins.len);
@@ -561,6 +575,10 @@ const Function = struct {
         self.arithmetic_failures.deinit(self.gpa);
         inline for (.{ "values", "joins", "masks", "true_edges", "false_edges" }) |field| self.gpa.free(@field(self, field));
     }
+    fn mayReplay(self: *const Function) bool {
+        return self.plan.may_fail or self.budget != null;
+    }
+
     fn primitiveEmitter(self: *Function) Operations {
         return .{ .w = self.w, .width = self.width, .temporary = &self.temporary };
     }
@@ -621,7 +639,7 @@ const Function = struct {
     fn beginBlock(self: *Function, block: mir.BlockId) Error!void {
         if (block == self.f.entry) {
             var operations = self.primitiveEmitter();
-            self.masks[block.index()] = if (self.plan.may_fail) self.active.? else try operations.allLanes();
+            self.masks[block.index()] = if (self.mayReplay()) self.active.? else try operations.allLanes();
         } else {
             var predecessors = self.plan.flow.predecessors(block);
             var mask: ?Value = null;
@@ -631,7 +649,7 @@ const Function = struct {
             }
             self.masks[block.index()] = mask.?;
         }
-        self.active = if (block != self.f.entry or self.plan.may_fail) self.masks[block.index()] else null;
+        self.active = if (block != self.f.entry or self.mayReplay()) self.masks[block.index()] else null;
         for (self.plan.block_joins[self.plan.join_offsets[block.index()]..self.plan.join_offsets[block.index() + 1]]) |id| {
             const join = self.plan.joins[id.index()];
             const inputs = self.plan.incoming[join.start..join.end];
@@ -699,7 +717,8 @@ const Function = struct {
                 defer self.gpa.free(values);
                 for (arguments, values, callee.parameters) |arg, *value, desired| value.* = try self.promote(self.values[arg.index()].?, desired);
                 var operations = self.primitiveEmitter();
-                const answer = try operations.call(call.callee, self.namespace, result, values, &self.report.plans[callee.plan.index()], self.active, self.failed);
+                const answer = try operations.call(call.callee, self.namespace, result, values, &self.report.plans[callee.plan.index()], self.active, self.failed, self.budget);
+                if (answer.budget) |remaining| self.budget = remaining;
                 self.values[id.index()] = answer.value;
                 if (answer.failure) |failure| try recordFailure(&operations, &self.failed, self.active, failure);
                 return;
@@ -750,11 +769,11 @@ const Function = struct {
         try self.w.writeAll(") {\n");
         try self.w.print("      %loop_more = arith.cmpi ult, %loop_cursor, {s} : i64\n", .{upper.text()});
         var buffer: [40]u8 = undefined;
-        if (self.plan.may_fail) {
+        if (self.mayReplay()) {
             try self.w.print("      %loop_any_failure = vector.reduction <or>, %loop_probe{d} : {s} into i1\n", .{ carried.len, self.valueType(&buffer, state[carried.len]) });
             try self.w.writeAll("      %loop_false = arith.constant false\n      %loop_no_failure = arith.cmpi eq, %loop_any_failure, %loop_false : i1\n      %loop_keep = arith.andi %loop_more, %loop_no_failure : i1\n");
         }
-        try self.w.print("      scf.condition({s}) %loop_cursor", .{if (self.plan.may_fail) "%loop_keep" else "%loop_more"});
+        try self.w.print("      scf.condition({s}) %loop_cursor", .{if (self.mayReplay()) "%loop_keep" else "%loop_more"});
         for (0..state.len) |i| try self.w.print(", %loop_probe{d}", .{i});
         try self.w.writeAll(" : i64");
         if (state.len != 0) {
@@ -765,14 +784,33 @@ const Function = struct {
         for (carried, state[0..carried.len]) |id, value| {
             try self.w.print(", {s}: {s}", .{ self.joins[id.index()].?.text(), self.valueType(&buffer, value) });
         }
-        if (self.plan.may_fail) try self.w.print(", %loop_failed: {s}", .{self.valueType(&buffer, state[carried.len])});
+        if (self.mayReplay()) try self.w.print(", %loop_failed: {s}", .{self.valueType(&buffer, state[carried.len])});
+        if (self.budget != null) try self.w.writeAll(", %loop_budget: i64");
         try self.w.writeAll("):\n");
+    }
+
+    /// Reserve this loop's unsigned trip count before running any iterations.
+    /// A checked packet shares one remaining budget across every counted call.
+    /// Reservations are conservative when a check or a nested call stops early.
+    fn reserveCounted(self: *Function, upper: Value, remaining: Value) Error!void {
+        try self.w.print("    %loop_nonempty = arith.cmpi ult, %loop_first, {s} : i64\n", .{upper.text()});
+        try self.w.print("    %loop_masked_end = arith.select %loop_nonempty, {s}, %loop_first : i64\n", .{upper.text()});
+        try self.w.writeAll("    %loop_cost = arith.subi %loop_masked_end, %loop_first : i64\n");
+        try self.w.print("    %loop_over_budget = arith.cmpi ugt, %loop_cost, {s} : i64\n", .{remaining.text()});
+        try self.w.print("    %loop_reserve = arith.select %loop_over_budget, {s}, %loop_cost : i64\n", .{remaining.text()});
+        try self.w.print("    %loop_remainder = arith.subi {s}, %loop_reserve : i64\n", .{remaining.text()});
+        self.budget = Value.named("%loop_remainder", .{}, .u64, .uniform);
+        var operations = self.primitiveEmitter();
+        try recordFailure(&operations, &self.failed, self.active, Value.named("%loop_over_budget", .{}, .bool_, .uniform));
     }
 
     fn runCounted(self: *Function, loop: lanes.CountedLoop) Error!void {
         for (self.f.instsOf(self.f.entry)) |id| try self.instruction(id);
         const carried = self.plan.block_joins[self.plan.join_offsets[loop.header.index()]..self.plan.join_offsets[loop.header.index() + 1]];
-        const state = try self.gpa.alloc(Value, carried.len + @intFromBool(self.plan.may_fail));
+        const replay = self.mayReplay();
+        const bounded = self.budget != null;
+        const budget_index = carried.len + @as(usize, @intFromBool(replay));
+        const state = try self.gpa.alloc(Value, budget_index + @intFromBool(bounded));
         defer self.gpa.free(state);
         const numerical = state[0..carried.len];
         for (carried, numerical) |id, *initial| {
@@ -781,10 +819,6 @@ const Function = struct {
             std.debug.assert(inputs.len == 2 and inputs[0].predecessor == self.f.entry and inputs[1].predecessor == loop.latch);
             initial.* = try self.promote(self.source(inputs[0].value), self.recipe.join_roles[id.index()]);
             self.joins[id.index()] = Value.named("%carry{d}", .{id.index()}, initial.ty, initial.role);
-        }
-        if (self.plan.may_fail) {
-            state[carried.len] = try self.failureMask();
-            self.failed = Value.named("%loop_failed", .{}, .bool_, .varying);
         }
         const cursor = Value.named("%loop_index", .{}, .u64, .uniform);
         for (loop.payloads) |id| self.values[id.index()] = cursor;
@@ -796,13 +830,23 @@ const Function = struct {
             .parameter => |id| self.parameter(id),
         };
         try self.w.print("    %loop_first = arith.constant {d} : i64\n    %loop_one = arith.constant 1 : i64\n", .{@as(i64, @bitCast(loop.first))});
+        if (self.budget) |remaining| {
+            try self.reserveCounted(upper, remaining);
+            state[budget_index] = self.budget.?;
+        }
+        if (replay) {
+            state[carried.len] = try self.failureMask();
+            self.failed = Value.named("%loop_failed", .{}, .bool_, .varying);
+        }
+        if (bounded) self.budget = Value.named("%loop_budget", .{}, .u64, .uniform);
         try self.beginCounted(upper, carried, state);
         for (self.f.instsOf(loop.latch)) |id| try self.instruction(id);
         for (carried, numerical) |id, *value| {
             const join = self.plan.joins[id.index()];
             value.* = try self.promote(self.source(self.plan.incoming[join.end - 1].value), value.role);
         }
-        if (self.plan.may_fail) state[carried.len] = self.failed.?;
+        if (replay) state[carried.len] = self.failed.?;
+        if (bounded) state[budget_index] = self.budget.?;
         try self.w.writeAll("      %loop_next = arith.addi %loop_index, %loop_one : i64\n      scf.yield %loop_next");
         if (state.len != 0) {
             try self.w.writeAll(", ");
@@ -816,7 +860,8 @@ const Function = struct {
         try self.w.writeAll("\n    }\n");
         for (carried, numerical, 1..) |id, value, i|
             self.joins[id.index()] = Value.named("%loop_result#{d}", .{i}, value.ty, value.role);
-        if (self.plan.may_fail) self.failed = Value.named("%loop_result#{d}", .{1 + carried.len}, .bool_, .varying);
+        if (replay) self.failed = Value.named("%loop_result#{d}", .{1 + carried.len}, .bool_, .varying);
+        if (bounded) self.budget = Value.named("%loop_result#{d}", .{1 + budget_index}, .u64, .uniform);
         for (self.plan.blocks[3..]) |block| {
             for (self.f.instsOf(block)) |id| try self.instruction(id);
             const terminal = self.f.terminatorOf(block);
@@ -837,7 +882,7 @@ const Function = struct {
         }
         const result_type: Value = .{ .len = 0, .ty = self.f.return_type, .role = self.recipe.result };
         var operations = self.primitiveEmitter();
-        if (self.plan.may_fail) {
+        if (self.mayReplay()) {
             const active = Value.named("%lane_active", .{}, .bool_, .varying);
             self.active = active;
             if (self.f.param_count != 0) try self.w.writeAll(", ");
@@ -846,8 +891,9 @@ const Function = struct {
         }
         // These variants are compiler-owned and every call is in this module.
         // MLIR private visibility alone becomes external LLVM linkage.
+        if (self.budget) |budget| try self.w.print(", {s}: i64", .{budget.text()});
         try self.w.writeAll(") -> ");
-        try operations.answerType(result_type, self.plan.may_fail);
+        try operations.answerType(result_type, self.mayReplay(), self.budget != null);
         try self.w.writeAll(" attributes {llvm.linkage = #llvm.linkage<internal>} {\n");
         if (self.plan.counted) |loop| {
             try self.runCounted(loop);
@@ -859,10 +905,11 @@ const Function = struct {
             }
         }
         const answer = self.result.?;
-        var returned: [2]Value = undefined;
+        var returned: [3]Value = undefined;
         returned[0] = answer;
-        if (self.plan.may_fail) returned[1] = try self.failureMask();
-        const values = returned[0 .. 1 + @as(usize, @intFromBool(self.plan.may_fail))];
+        if (self.mayReplay()) returned[1] = try self.failureMask();
+        if (self.budget) |remaining| returned[2] = remaining;
+        const values = returned[0 .. 1 + @as(usize, @intFromBool(self.mayReplay())) + @as(usize, @intFromBool(self.budget != null))];
         try self.w.writeAll("    func.return ");
         try self.writeCarries(values, false);
         try self.w.writeAll(" : ");

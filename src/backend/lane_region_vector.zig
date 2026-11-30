@@ -207,7 +207,8 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
 
 pub fn emitClones(gpa: Allocator, writer: *std.Io.Writer, module: *const mir.Module, selection: *const Selection) (Allocator.Error || std.Io.Writer.Error)!void {
     if (selection.report.functions) |*functions| {
-        @import("lane_vector.zig").emitScoped(gpa, writer, module, functions, selection.width, .{ .function = selection.function, .header = selection.report.outcome.accepted.header }) catch |err| switch (err) {
+        const region = selection.report.outcome.accepted;
+        vector.emitScoped(gpa, writer, module, functions, selection.width, .{ .function = selection.function, .header = region.header }, region.requiresReplay()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WriteFailed => return error.WriteFailed,
             error.InvalidShape, error.RefusedRecipe, error.UnsupportedRecipe => @panic("compiler defect: a preflighted loop lost its vector helper admission"),
@@ -549,6 +550,18 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("    {s} = arith.constant dense<true> : {s}\n", .{ mask.text(), mask_type });
         masks[region.header.index()] = mask;
     }
+    // Cap counted work speculated before a checked packet can replay. This
+    // is a work bound shared by the call graph, independent of target width.
+    var budget: ?Value = null;
+    if (replay) if (selection.report.functions) |functions| {
+        for (functions.plans) |plan| {
+            if (!plan.may_iterate) continue;
+            const initial = operations.fresh(.u64, .uniform);
+            try writer.print("    {s} = arith.constant 16384 : i64\n", .{initial.text()});
+            budget = initial;
+            break;
+        }
+    };
     var index_vector: ?Value = null;
     var arithmetic_failures: std.AutoHashMapUnmanaged(mir.InstId, ?Value) = .empty;
     defer arithmetic_failures.deinit(gpa);
@@ -690,7 +703,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     defer gpa.free(supplied);
                     for (arguments, supplied, callee.parameters) |argument, *value, role| value.* = try operations.promote(values[argument.index()].?, role);
                     const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), callee.result);
-                    const invoked = try operations.call(root, .{ .function = selection.function, .header = region.header }, answer, supplied, &functions.plans[callee.plan.index()], active, failed);
+                    const invoked = try operations.call(root, .{ .function = selection.function, .header = region.header }, answer, supplied, &functions.plans[callee.plan.index()], active, failed, budget);
+                    if (invoked.budget) |remaining| budget = remaining;
                     values[id.index()] = invoked.value;
                     if (invoked.failure) |failure| try vector.recordFailure(&operations, &failed, active, failure);
                 },

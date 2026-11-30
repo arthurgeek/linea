@@ -37,7 +37,11 @@ borrowed extents and overlap. A guard must establish the bounds and
 independence needed by that vector implementation. If it fails, the original
 scalar traversal preserves access and failure order. When the guard passes,
 complete packets execute explicitly and the remainder follows scalar semantics.
-A failed compile-time admission still requires a diagnostic.
+Checked packets may bound speculative counted work before committing stores.
+When a helper would exceed that bound, the packet discards staged writes and
+resumes the original traversal at the start of the packet. Replay can complete
+successfully or report the original source failure. A failed compile-time
+admission still requires a diagnostic.
 
 Admission follows resolved semantics, retained execution requests, dataflow,
 memory provenance and dependencies, control flow, and available function bodies.

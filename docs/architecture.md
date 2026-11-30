@@ -256,6 +256,12 @@ that can fail takes an active-lane mask and returns a failure mask with its
 result. Callers carry failures through the call graph to packet replay.
 Checked counted helpers stop as soon as an active lane fails, and a packet
 awaiting replay skips later calls that could start another counted loop.
+Each checked packet shares a budget for lifted counted iterations. A counted
+helper reserves its unsigned trip count before entering its loop and threads
+the remaining budget through nested calls and loop carries. Exhaustion
+discards the packet's staged writes and resumes the original scalar traversal,
+which can either complete or report a source failure in iteration order.
+Unchecked packets need no such budget.
 In an acyclic helper, ready blocks without counted calls run before other
 ready blocks. This lets independent checks trigger replay before a long
 counted branch while preserving dependencies between blocks.
