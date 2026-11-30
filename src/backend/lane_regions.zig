@@ -30,6 +30,18 @@ pub const Access = struct {
     writes: bool,
     guarded: bool,
 
+    /// Recover the unit-stride element interval from the retained byte displacement.
+    pub fn firstBorrowedIndex(self: Access, first: u64, count: u64) ?u64 {
+        if (self.bytes == 0 or self.stride != self.bytes) return null;
+        const bytes: i128 = self.bytes;
+        if (@rem(self.offset, bytes) != 0) return null;
+        const shifted = @addWithOverflow(@as(i128, first), @divExact(self.offset, bytes));
+        if (shifted[1] != 0) return null;
+        const start = std.math.cast(u64, shifted[0]) orelse return null;
+        if (count > std.math.maxInt(u64) - start) return null;
+        return start;
+    }
+
     pub fn cell(self: Access) Cell {
         return .{ .storage = self.storage, .offset = self.offset };
     }
@@ -795,10 +807,14 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     const address = if (writes) f.binaryOf(id).lhs else f.unaryOf(id);
                     if (borrowed.get(id)) |proof| {
                         const expression = prepared.linear(proof.index) orelse return refused(&report, .unsupported_access, id);
-                        if (expression.offset != 0 or expression.stride != 1 or exposed[proof.storage.index()] or
+                        if (expression.stride != 1 or exposed[proof.storage.index()] or
                             loop_stores[proof.storage.index()] != .none) return refused(&report, .unsupported_access, id);
                         const bytes = module.layoutOf(f.typeOf(id)).size;
-                        try accesses.append(retained, .{ .instruction = id, .address = address, .storage = proof.storage, .origin = if (writes) .mutable_parameter else .readonly_parameter, .borrowed = proof.fields, .offset = 0, .stride = bytes, .bytes = bytes, .extent = 0, .writes = writes, .guarded = false });
+                        const displacement = @mulWithOverflow(expression.offset, @as(i128, bytes));
+                        if (displacement[1] != 0) return refused(&report, .unsupported_access, id);
+                        const access: Access = .{ .instruction = id, .address = address, .storage = proof.storage, .origin = if (writes) .mutable_parameter else .readonly_parameter, .borrowed = proof.fields, .offset = displacement[0], .stride = bytes, .bytes = bytes, .extent = 0, .writes = writes, .guarded = false };
+                        if (access.firstBorrowedIndex(first, limit - first) == null) return refused(&report, .unsupported_access, id);
+                        try accesses.append(retained, access);
                         if (!writes) roles[id.index()] = .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
                         continue;
                     }

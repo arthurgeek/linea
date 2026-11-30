@@ -171,8 +171,8 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             if (access.instruction.index() >= f.insts.len or access.address.index() >= f.insts.len or access.storage.index() >= f.locals.len) return .{ .row = row, .reason = .access };
             if (access.borrowed) |fields| {
                 const size = module.layoutOf(f.locals[access.storage.index()]).size;
-                if (access.origin != (if (access.writes) regions.Access.Origin.mutable_parameter else .readonly_parameter) or access.guarded or access.offset != 0 or
-                    selection.stages != null or access.bytes == 0 or access.stride != access.bytes or
+                if (access.origin != (if (access.writes) regions.Access.Origin.mutable_parameter else .readonly_parameter) or access.guarded or
+                    selection.stages != null or access.firstBorrowedIndex(region.first, region.count) == null or
                     module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or !lanes.scalarValue(f.typeOf(access.instruction)) or
                     access.storage.index() >= f.param_count or size < 8 or fields.descriptor_bytes != size or fields.base_offset > size - 8 or fields.length_offset > size - 8 or
                     f.slotRoleOf(access.storage) != .managed_address or f.tagOf(access.address) != .storage_addr) return .{ .row = row, .reason = .access };
@@ -377,6 +377,13 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
             interval = .{ .end = end, .count = count };
         }
         const actual = interval.?;
+        const first = access.firstBorrowedIndex(region.first, region.count).?;
+        const end = if (access.offset == 0) actual.end else end: {
+            const start = try guardConstant(operations, first);
+            const exclusive = operations.fresh(.u64, .uniform);
+            try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ exclusive.text(), start.text(), actual.count.text() });
+            break :end exclusive;
+        };
         const descriptor = operations.fresh(.u64, .uniform);
         const base_offset = operations.fresh(.u64, .uniform);
         const length_offset = operations.fresh(.u64, .uniform);
@@ -397,7 +404,7 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
         try w.print("    %l{d}_slice_base{d} = llvm.inttoptr {s} : i64 to !llvm.ptr\n", .{ header, id, base.text() });
         try w.print("    {s} = arith.constant {d} : i64\n", .{ limit.text(), @as(i64, @bitCast(std.math.maxInt(u64) / access.bytes)) });
         try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ extent_fits.text(), length.text(), limit.text() });
-        try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ end_fits.text(), actual.end.text(), length.text() });
+        try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ end_fits.text(), end.text(), length.text() });
         try w.print("    {s} = arith.andi {s}, {s} : i1\n", .{ fits.text(), extent_fits.text(), end_fits.text() });
         all_fit = try joinGuard(operations, all_fit, fits);
         // Reject a wrapped byte interval before using integer addresses for
@@ -407,16 +414,16 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
         const final_base = operations.fresh(.u64, .uniform);
         const no_wrap = operations.fresh(.bool_, .uniform);
         const max = try guardConstant(operations, std.math.maxInt(u64));
-        try w.print("    {s} = arith.muli {s}, {s} : i64\n", .{ end_bytes.text(), actual.end.text(), stride.text() });
+        try w.print("    {s} = arith.muli {s}, {s} : i64\n", .{ end_bytes.text(), end.text(), stride.text() });
         try w.print("    {s} = arith.subi {s}, {s} : i64\n", .{ final_base.text(), max.text(), end_bytes.text() });
         try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ no_wrap.text(), base.text(), final_base.text() });
         all_fit = try joinGuard(operations, all_fit, no_wrap);
         if (borrowed_writes) {
             const size = operations.fresh(.u64, .uniform);
             const descriptor_start = operations.fresh(.u64, .uniform);
-            const start = if (region.first == 0) base else start: {
+            const start = if (first == 0) base else start: {
                 const address = operations.fresh(.u64, .uniform);
-                const first_bytes = try guardConstant(operations, region.first *% access.bytes);
+                const first_bytes = try guardConstant(operations, first *% access.bytes);
                 try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ address.text(), base.text(), first_bytes.text() });
                 break :start address;
             };
@@ -565,7 +572,8 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             if (accesses[id.index()]) |ordinal| {
                 const access = region.accesses[ordinal];
                 if (!access.writes and region.roles[id.index()] == null) continue;
-                try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), access.offset });
+                // The guarded byte address uses the low word of the affine displacement.
+                try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), @as(i64, @truncate(access.offset)) });
                 try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
                 try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
                 if (access.borrowed != null) {
