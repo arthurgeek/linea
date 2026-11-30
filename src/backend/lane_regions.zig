@@ -388,7 +388,31 @@ fn orderedObservation(gpa: Allocator, module: *const mir.Module, f: *const mir.M
     return true;
 }
 
-/// A dominating scalar precondition bounds the exact input captured by the
+fn comparisonUpperBound(f: *const mir.Mir, condition: mir.InstId, parameter: mir.LocalId, holds: bool) ?u64 {
+    const tag = f.tagOf(condition);
+    switch (tag) {
+        .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {},
+        else => return null,
+    }
+    const operands = f.binaryOf(condition);
+    if (f.typeOf(operands.lhs) != .u64 or f.typeOf(operands.rhs) != .u64) return null;
+    const reversed = f.tagOf(operands.lhs) == .constant;
+    const load = if (reversed) operands.rhs else operands.lhs;
+    const constant = if (reversed) operands.lhs else operands.rhs;
+    if (f.tagOf(load) != .load or f.localOf(load) != parameter or f.tagOf(constant) != .constant) return null;
+
+    // Swapping operands flips the comparison direction. Taking the false
+    // edge also changes whether equality is included.
+    const less = tag == .cmp_lt or tag == .cmp_le;
+    if ((less != reversed) != holds) return null;
+    const inclusive = (tag == .cmp_le or tag == .cmp_ge) == holds;
+    const bound = std.math.cast(u64, f.constantOf(constant)) orelse return null;
+    if (inclusive) return bound;
+    if (bound == 0) return null;
+    return bound - 1;
+}
+
+/// A dominating check or control edge bounds the input captured by the
 /// iterator. A mutable or exposed parameter slot cannot witness that bound.
 fn checkedRuntimeLimit(f: *const mir.Mir, cfg: *const flow.Facts, preheader: mir.BlockId, parameter: mir.LocalId) ?u64 {
     if (parameter.index() >= f.param_count or f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value) return null;
@@ -399,18 +423,30 @@ fn checkedRuntimeLimit(f: *const mir.Mir, cfg: *const flow.Facts, preheader: mir
     }
     var bound: ?u64 = null;
     var current = preheader;
-    while (true) : (current = cfg.immediateDominator(current).?) {
+    var child: ?mir.BlockId = null;
+    while (true) {
         for (f.instsOf(current)) |id| {
             if (f.tagOf(id) != .check) continue;
             const check = f.checkOf(id);
-            if (check.kind != .precondition_failed or f.tagOf(check.value) != .cmp_le) continue;
-            const predicate = f.binaryOf(check.value);
-            if (f.tagOf(predicate.lhs) != .load or f.localOf(predicate.lhs) != parameter or
-                f.tagOf(predicate.rhs) != .constant or f.typeOf(predicate.rhs) != .u64) continue;
-            const maximum = std.math.cast(u64, f.constantOf(predicate.rhs)) orelse continue;
+            if (check.kind != .precondition_failed) continue;
+            const maximum = comparisonUpperBound(f, check.value, parameter, true) orelse continue;
             bound = @min(bound orelse maximum, maximum);
         }
+        if (child) |successor| {
+            const terminator = f.terminatorOf(current);
+            if (f.tagOf(terminator) == .branch) {
+                const branch = f.branchOf(terminator);
+                var incoming = cfg.predecessors(successor);
+                // A dominating block alone does not prove which edge was taken.
+                if (incoming.next() == current and incoming.next() == null) {
+                    if (comparisonUpperBound(f, branch.cond, parameter, branch.then_block == successor)) |maximum|
+                        bound = @min(bound orelse maximum, maximum);
+                }
+            }
+        }
         if (current == f.entry) break;
+        child = current;
+        current = cfg.immediateDominator(current).?;
     }
     return bound;
 }

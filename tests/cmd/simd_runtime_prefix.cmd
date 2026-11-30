@@ -13,3 +13,16 @@ executes full packets across the prefix and preserves the untouched suffix.
   $ linea dump-mlir unchecked.lin > unchecked.mlir 2> unchecked.stderr; test "$?" -eq 1
   $ grep -q 'T-SimdExecution' unchecked.stderr
   $ grep -Fq 'where requires(count <= N)' unchecked.stderr
+
+An ordinary branch can establish the same bound on the path to the loop.
+
+  $ awk '/^where requires/ { print "{"; print "    if 17 < active { panic(\"invalid prefix\") }"; next } { print }' "$source" > guarded.lin
+  $ linea dump-mlir --function=transform guarded.lin > guarded.mlir
+  $ awk -v source=transform -v expected=1 -v operation=arith.mulf -f "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/packed_entries.awk" guarded.mlir
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 guarded.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 guarded.lin
+  $ awk '/^where requires/ { print "{"; print "    if active >= 18 { return copy(values) }"; next } { print }' "$source" > early-return.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 early-return.lin
+  $ sed 's/panic("invalid prefix")/let _seen = bench.black_box(active)/' guarded.lin > rejoined.lin
+  $ linea dump-mlir rejoined.lin > rejoined.mlir 2> rejoined.stderr; test "$?" -eq 1
+  $ grep -q 'T-SimdExecution' rejoined.stderr
