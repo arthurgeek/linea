@@ -52,7 +52,7 @@ const mir = @import("../mir/mir.zig");
 const mlir_backend = @import("../backend/mlir.zig");
 fn emitMlir(gpa: std.mem.Allocator, io: std.Io, environ: std.process.Environ, writer: *std.Io.Writer, module: *const mir.Module, table: *FileTable, sink: *Sink, options: mlir_backend.Options) !?u8 {
     if (!try @import("../mir/verify.zig").verify(gpa, module, sink)) return exit_defect;
-    var preparation = try @import("simd.zig").prepare(gpa, io, environ, scratchDir(environ), module, sink);
+    var preparation = try @import("simd.zig").prepare(gpa, io, environ, scratchDir(environ), module, table, sink);
     defer preparation.deinit(gpa);
     if (!preparation.ready) return if (preparation.failure == .source) exit_diagnostics else exit_io;
     var selected = options;

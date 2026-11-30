@@ -696,19 +696,6 @@ fn loadInputs(
     };
 }
 
-/// The text the compiler carries for a file of the standard library, by its
-/// path relative to the library's root, or null where it carries none. The
-/// carried files are sorted by path, so one lookup is a binary search.
-fn carriedText(relative: []const u8) ?[]const u8 {
-    const prefix = library.prelude_dir ++ "/";
-    const at = std.sort.binarySearch(InMemoryFile, &library.files, relative, struct {
-        fn order(wanted: []const u8, file: InMemoryFile) std.math.Order {
-            return std.mem.order(u8, wanted, file.path[prefix.len..]);
-        }
-    }.order) orelse return null;
-    return library.files[at].text;
-}
-
 /// Whether the root's manifest among `files` names it the standard library.
 fn isStandard(gpa: std.mem.Allocator, files: []const InMemoryFile, root_dir: ?[]const u8) std.mem.Allocator.Error!bool {
     const declared = try declaredGiven(gpa, files, root_dir);
@@ -2329,7 +2316,7 @@ const Loader = struct {
             spelled[self.bound.len + 1 ..]
         else
             spelled;
-        if (carriedText(relative)) |text| if (std.mem.eql(u8, text, source.text)) return;
+        if (library.carriedText(relative)) |text| if (std.mem.eql(u8, text, source.text)) return;
         try self.sink.addErrorFmt(
             .m_standard,
             id,
@@ -4661,10 +4648,10 @@ test "a directory is compared in one spelling" {
 }
 
 test "the carried standard library is found by its relative paths" {
-    try testing.expect(carriedText("linea.json") != null);
-    try testing.expect(carriedText("mem/buffer.lin") != null);
-    try testing.expect(carriedText("mem/forged.lin") == null);
-    try testing.expect(carriedText("") == null);
+    try testing.expect(library.carriedText("linea.json") != null);
+    try testing.expect(library.carriedText("mem/buffer.lin") != null);
+    try testing.expect(library.carriedText("mem/forged.lin") == null);
+    try testing.expect(library.carriedText("") == null);
 }
 
 test "a directory lies within another however either is spelled" {

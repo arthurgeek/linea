@@ -2754,7 +2754,11 @@ is no separate vector wrapper, constructor, conversion or compatibility API.
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot
 be lowered while preserving their scalar semantics, compilation diagnoses the
-blocking operation. Ordinary scalar bookkeeping, genuinely
+blocking operation and provides a remedy. If a request reaches the standard
+library through a written application call, the report points to that call
+and identifies the blocking operation where applicable. When the target
+planner cannot supply a cost estimate, the driver reports a toolchain failure.
+Ordinary scalar bookkeeping, genuinely
 sequential computation, remainder handling and target legalization remain
 permitted; failure to lower is not evidence of a sequential dependency.
 For example, a read-only scan that uses each observation to decide whether

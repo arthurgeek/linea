@@ -35,38 +35,6 @@ pub const Preparation = struct {
     }
 };
 
-fn refuse(sink: *Sink, module: *const mir.Module, owner: mir.FunctionId, instruction: mir.InstId, reason: []const u8) !void {
-    const function = module.functionOf(owner);
-    const at = function.instructionLocation(if (instruction == .none) function.terminatorOf(function.entry) else instruction);
-    try sink.addError(.t_simd_execution, at.file, at.span, "cannot satisfy explicit SIMD execution request", reason);
-}
-
-fn refuseRegion(sink: *Sink, module: *const mir.Module, report: *const regions.Report) !void {
-    if (report.functions) |functions| if (functions.outcome == .refused) {
-        const failure = functions.outcome.refused;
-        const chain = failure.call_chain;
-        var owner = failure.function;
-        var instruction = failure.instruction;
-        if (instruction == .none and chain.len != 0) {
-            owner = chain[chain.len - 1].function;
-            instruction = chain[chain.len - 1].instruction;
-        }
-        if (instruction != .none and owner != .none) {
-            const labels = try sink.arena.alloc(@import("../diagnostics/diagnostic.zig").Label, chain.len + 1);
-            const at = module.functionOf(owner).instructionLocation(instruction);
-            labels[0] = .{ .file = at.file, .span = at.span, .message = @tagName(failure.reason) };
-            for (chain, labels[1..]) |edge, *label| {
-                const call = module.functionOf(edge.function).instructionLocation(edge.instruction);
-                label.* = .{ .file = call.file, .span = call.span, .style = .secondary, .message = "requested SIMD computation calls this function" };
-            }
-            try sink.add(.{ .severity = .err, .code = .t_simd_execution, .message = "cannot satisfy explicit SIMD execution request", .labels = labels, .notes = &.{"provide an available implementation that can execute across lanes, or use an ordinary array for this computation"} });
-            return;
-        }
-    };
-    const failure = report.outcome.refused;
-    try refuse(sink, module, report.function, failure.instruction, @tagName(failure.reason));
-}
-
 const Costs = struct {
     gpa: Allocator,
     operations: std.ArrayList(target.Operation) = .empty,
@@ -126,7 +94,7 @@ const Costs = struct {
 
 /// Every requested loop is admitted before target selection. A refused request
 /// cannot become a scalar vectorization hint or disappear during inspection.
-pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, temporary_directory: []const u8, module: *const mir.Module, sink: *Sink) !Preparation {
+pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, temporary_directory: []const u8, module: *const mir.Module, table: *const @import("../support/source.zig").FileTable, sink: *Sink) !Preparation {
     var result: Preparation = .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     errdefer result.deinit(gpa);
     const retained = result.arena.allocator();
@@ -138,6 +106,8 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
     if (!has_requests) return result;
     var callable_facts = try callables.analyze(gpa, module);
     defer callable_facts.deinit();
+    var diagnostic: @import("simd_diagnostics.zig").Reporter = .{ .module = module, .facts = &callable_facts, .table = table, .sink = sink, .arena = .init(gpa) };
+    defer diagnostic.deinit();
     const callable_context: CallableContext = .{ .facts = &callable_facts, .module = module };
     for (module.functions, 0..) |*function, ordinal| {
         if (function.loop_requests.len == 0 or module.external[ordinal]) continue;
@@ -157,7 +127,7 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
             };
             if (report.outcome == .sequential) continue;
             if (report.outcome == .refused) {
-                try refuseRegion(sink, module, report);
+                try diagnostic.region(report);
                 result.ready = false;
                 continue;
             }
@@ -165,7 +135,7 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
             // Empty work and a single scalar lane need no packed execution.
             if (region.count < 2) continue;
             if (region.accesses.len == 0) {
-                try refuse(sink, module, owner, function.terminatorOf(request.header), "requested region has no supported numerical memory operation");
+                try diagnostic.unsupportedMemory(owner, function.terminatorOf(request.header));
                 result.ready = false;
                 continue;
             }
@@ -264,12 +234,15 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                         });
                         result.failure = .tool;
                     } else {
-                        const label: []const u8 = switch (reason) {
-                            .no_fixed_vector_candidate => "the target reports no usable fixed-width vector shape",
-                            .invalid_vector_costs => "the target planner could not estimate the cost of any vector shape",
+                        const position = selection.report.outcome.accepted.position;
+                        switch (reason) {
+                            .no_fixed_vector_candidate => try diagnostic.targetWidth(selection.function, position),
+                            .invalid_vector_costs => {
+                                try diagnostic.targetCosts(selection.function, position);
+                                result.failure = .tool;
+                            },
                             .unsupported_operation => unreachable,
-                        };
-                        try refuse(sink, module, selection.function, selection.report.outcome.accepted.position, label);
+                        }
                     }
                     result.ready = false;
                 } else {
