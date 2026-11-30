@@ -2542,6 +2542,11 @@ predicate argument storage, and rules out array writes. The decision preserves
 the first observable return. It stays separate from refusal to lower a
 data-parallel computation.
 
+The region can also use initialized scalar floating-point slots that the loop
+cannot write and whose addresses are never exposed. Their loads stay uniform
+and run once before the packet loop. Lifted helpers receive those arguments
+as scalars and broadcast them at operations that need a value in each lane.
+
 An internal aggregate call in final return position can write directly into the
 caller's fresh return destination when its exact type agrees. The emitter
 recognizes either a direct return or a final copy into an owned result slot
@@ -2712,21 +2717,25 @@ SPIR-V is this backend's lowering rather than a new language representation.
 Runs `mlir-opt` and `mlir-translate` to produce LLVM IR and `cc` to compile
 and link it with the runtime. Device image preparation also runs `spirv-val`;
 the shared Tool enumeration owns command spelling and outcome-cache stamps.
-For width-independent numerical recipes, host emission retains scalar SCF loops
-with an explicit vectorization request. It chooses neither a hardware width nor
-an interleave count. After LLVM translation, a forced-loop preparation pipeline
-uses stock LLVM `opt`; the later `cc` optimization level remains independent.
-Source-loop preparation also exposes recorded callback calls. Requested calls
-carry call-site inlining intent at every level; ordinary calls receive it only
-at `-O2` and `-O3`, through a stock MLIR Transform schedule. These are exact
-producer-selected call sites, not blanket function attributes or purity proofs.
+Admitted source-loop regions carry explicit vector loads, operations and
+stores before dialect conversion. LLVM can optimize this vector IR at the
+selected `cc` optimization level. The dedicated array arithmetic and mask
+emitters still use scalar SCF loops with vectorization metadata, which the
+ordinary LLVM optimization pipeline can consume. Requested and ordinary
+source-loop tests can also build with both LLVM vectorizers disabled.
+The source-loop Transform schedule exposes recorded ordinary callback
+calls at `-O2` and `-O3`. Its annotations identify producer-selected sites
+for inlining and carry no purity or independence guarantee.
 The module header serializes the preparation choice so driver and conformance
 execution use the same artifact contract. Prefix aliases/comments are skipped
 as a stream; only the bounded module header is retained.
 
 `target_info.zig` reads the target triple, data layout and optional CPU/features
 from a fixed C probe compiled by the same production `cc`. LLVM receives those
-facts rather than a Linea host-architecture guess. The outcome cache stamps the
+facts through a target-planning helper that queries fixed vector widths and
+instruction costs. Lane admission is complete before the cost query. The
+current helper proposes a width and a single packet per iteration. The
+outcome cache stamps the
 optimizer, preparation code and canonical target facts; an unsuccessful target
 probe disables both reuse and publication. Probe and Transform inputs use
 exclusively created temporary files passed as regular stdin, preserving tool
@@ -2939,19 +2948,19 @@ conditionals to check their agreement. An HIR proposal must identify the problem
 it solves and show that it removes more machinery than its construction and
 source mapping add.
 
-### No optimiser
+### Optimisation
 
 LLVM optimises the generated code. `mlir-opt` runs dialect conversions and the
-selected call-site Transform policy; stock LLVM preparation establishes
-explicit SIMD before `cc` compiles at the selected optimisation level: `-O2` for
+selected call-site Transform policy. Admitted source loops already carry
+vector operations when `cc` compiles at the selected optimisation level: `-O2` for
 `linea build` and `-O0` for `linea run` and `linea test` when the CLI's `-O`
 names none (ADR 0256). The emitted IR carries no no-wrap
 flags, aliasing metadata or fast-math flags, so it grants none of the
 assumptions those annotations permit (ADR 0013: the compiler may not treat the
 absence of undefined behaviour as a premise for optimisation). Monomorphisation
 is required to materialise generic code; it is not an optional optimisation. A
-Linea optimiser would need a benchmark showing a transformation LLVM cannot
-derive from the emitted IR, such as eliminating a copy using ownership's
+new Linea optimisation would need a benchmark showing a transformation LLVM
+cannot derive from the emitted IR, such as eliminating a copy using ownership's
 last-use knowledge; improving the storage-oriented IR the emitter produces is
 separate work (ADR 0090).
 

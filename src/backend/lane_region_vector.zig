@@ -241,12 +241,24 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     }
     var temporary: u64 = 0;
     var operations: vector.Operations = .{ .w = writer, .width = width, .temporary = &temporary, .prefix = region.header };
-    const parameter_bases = try gpa.alloc(bool, f.locals.len);
-    defer gpa.free(parameter_bases);
-    @memset(parameter_bases, false);
-    for (region.accesses) |access| if (access.origin == .readonly_parameter and !parameter_bases[access.storage.index()]) {
-        parameter_bases[access.storage.index()] = true;
+    const loaded_slots = try gpa.alloc(bool, f.locals.len);
+    defer gpa.free(loaded_slots);
+    @memset(loaded_slots, false);
+    for (region.accesses) |access| if (access.origin == .readonly_parameter and !loaded_slots[access.storage.index()]) {
+        loaded_slots[access.storage.index()] = true;
         try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
+    };
+    for (region.blocks) |body| for (f.instsOf(body)) |id| {
+        if (!live[id.index()] or f.tagOf(id) != .load or region.roles[id.index()] != .uniform or
+            region.loads[id.index()] != null or !f.typeOf(id).isFloat()) continue;
+        const local = f.localOf(id);
+        const uniform = Value.named("%l{d}_uniform{d}", .{ n, local.index() }, f.typeOf(id), .uniform);
+        if (!loaded_slots[local.index()]) {
+            var buffer: [40]u8 = undefined;
+            try writer.print("    {s} = llvm.load %s{d} : !llvm.ptr -> {s}\n", .{ uniform.text(), local.index(), operations.valueType(&buffer, uniform) });
+            loaded_slots[local.index()] = true;
+        }
+        values[id.index()] = uniform;
     };
     try writer.print("    %l{d}_zero = arith.constant 0 : index\n    %l{d}_packets = arith.constant {d} : index\n    %l{d}_one = arith.constant 1 : index\n", .{ n, n, packets, n });
     try writer.print("    %l{d}_width = arith.constant {d} : i64\n    %l{d}_first = arith.constant {d} : i64\n", .{ n, width, n, @as(i64, @bitCast(region.first)) });
@@ -318,7 +330,9 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), region.roles[id.index()].?);
             switch (f.tagOf(id)) {
                 .check => values[id.index()] = values[f.checkOf(id).value.index()].?,
-                .load => values[id.index()] = values[region.loads[id.index()].?.index()].?,
+                .load => if (region.loads[id.index()]) |definition| {
+                    values[id.index()] = values[definition.index()].?;
+                } else std.debug.assert(values[id.index()] != null),
                 .call, .call_indirect => {
                     const functions = &selection.report.functions.?;
                     const root = if (selection.stages) |stages| stages.leaf else roots[id.index()].?;

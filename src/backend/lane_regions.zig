@@ -465,8 +465,12 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     defer definitions.deinit(temporary);
     const exposed = try temporary.alloc(bool, f.locals.len);
     @memset(exposed, false);
-    for (cfg.reversePostorder()) |block| for (f.instsOf(block)) |id| if (f.tagOf(id) == .addr_of) {
-        exposed[f.localOf(id).index()] = true;
+    for (cfg.reversePostorder()) |block| for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
+        .addr_of => exposed[f.localOf(id).index()] = true,
+        .store => if (inside[block.index()]) {
+            written_locals[f.storeOf(id).local.index()] = true;
+        },
+        else => {},
     };
     for (cfg.reversePostorder()) |block| {
         for (f.instsOf(block)) |id| {
@@ -501,9 +505,15 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         roles[id.index()] = .varying;
                     } else {
                         if (exposed[local.index()]) return refused(&report, .unsupported_access, id);
-                        const definition = definitions.get(block, local) orelse return refused(&report, .unsupported_operation, id);
-                        roles[id.index()] = roles[definition.index()] orelse return refused(&report, .unsupported_operation, id);
-                        loads[id.index()] = definition;
+                        if (definitions.get(block, local)) |definition| {
+                            roles[id.index()] = roles[definition.index()] orelse return refused(&report, .unsupported_operation, id);
+                            loads[id.index()] = definition;
+                        } else if (!written_locals[local.index()] and f.slotRoleOf(local) == .value and f.typeOf(id).isFloat()) {
+                            // Verified MIR guarantees initialization at the
+                            // source load. The loop cannot write this slot
+                            // through a named store or an exposed address.
+                            roles[id.index()] = .uniform;
+                        } else return refused(&report, .unsupported_operation, id);
                     }
                 },
                 .store => {
@@ -511,7 +521,6 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     if (store.local.index() < f.param_count and f.slotRoleOf(store.local) == .managed_address) return refused(&report, .unsupported_access, id);
                     if (store.local != counter and (exposed[store.local.index()] or roles[store.value.index()] == null)) return refused(&report, .unsupported_operation, id);
                     definitions.put(block, store.local, store.value);
-                    written_locals[store.local.index()] = true;
                 },
                 .check => {
                     if (!prepared.safeCheck(id)) return refused(&report, .unsupported_operation, id);
