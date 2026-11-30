@@ -2501,7 +2501,6 @@ const FunctionEmitter = struct {
                 }
             },
 
-            .simd_mask => try @import("simd.zig").emitMask(self, id),
             .simd_arithmetic => try @import("simd.zig").emit(self, id),
             .add => try self.binaryArith(id, "addi", "addf"),
             .sub => try self.binaryArith(id, "subi", "subf"),
@@ -5061,70 +5060,6 @@ test "CPU-only compiler gates only certified device acquisition" {
     }
 }
 
-test "simd mask host ABI writes Bool bytes and decodes bytes before exact select" {
-    for ([_]mir_mod.Inst.Mask.Operation{ .eq, .select }) |operation| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const gpa = arena.allocator();
-        const fixture = try @import("../mir/mask_test.zig").make(gpa, operation, .f32, 3);
-        const source: source_mod.Source = .{ .path = "mask.lin", .text = "mask" };
-        var map = try SourceMap.init(gpa, &source);
-        defer map.deinit();
-        var out: std.Io.Writer.Allocating = .init(gpa);
-        var emitter: FunctionEmitter = .{ .link_symbols = &.{"mask_kernel"}, .w = &out.writer, .mir = &fixture.module.functions[0], .module = &fixture.module, .map = &map, .path = source.path, .indirect = true };
-        try emitter.inst(fixture.operation);
-        if (operation == .eq) {
-            try testing.expect(std.mem.indexOf(u8, out.written(), "arith.extui") != null);
-            try testing.expect(std.mem.indexOf(u8, out.written(), "i1 to i8") != null);
-        } else {
-            try testing.expect(std.mem.indexOf(u8, out.written(), "!llvm.ptr -> i8") != null);
-            try testing.expect(std.mem.indexOf(u8, out.written(), "arith.cmpi ne") != null);
-            try testing.expect(std.mem.indexOf(u8, out.written(), "arith.select") != null);
-            try testing.expect(std.mem.indexOf(u8, out.written(), "arith.cmpf") == null);
-        }
-    }
-}
-
-test "simd mask comparisons keep scalar predicates and exact scalar alignment" {
-    const scalars = [_]TypeId{ .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .f32, .f64 };
-    for (scalars) |element| {
-        const width = element.floatBits() orelse element.integerInfo().?.bits;
-        for (std.enums.values(mir_mod.Inst.Mask.Operation)) |operation| {
-            var small: usize = 0;
-            for ([_]u32{ 2 * (128 / @as(u32, width)) + 1, 4097 }) |lanes| {
-                var arena = std.heap.ArenaAllocator.init(testing.allocator);
-                defer arena.deinit();
-                const gpa = arena.allocator();
-                const fixture = try @import("../mir/mask_test.zig").make(gpa, operation, element, lanes);
-                const source: source_mod.Source = .{ .path = "mask.lin", .text = "mask" };
-                var map = try SourceMap.init(gpa, &source);
-                defer map.deinit();
-                var out: std.Io.Writer.Allocating = .init(gpa);
-                var emitter: FunctionEmitter = .{ .link_symbols = &.{"mask_kernel"}, .w = &out.writer, .mir = &fixture.module.functions[0], .module = &fixture.module, .map = &map, .path = source.path, .indirect = true };
-                try emitter.inst(fixture.operation);
-                const text = out.written();
-                try testing.expect(std.mem.indexOf(u8, text, "alignment = 1 : i64") != null);
-                try testing.expect(std.mem.indexOf(u8, text, "alignment = 16 : i64") == null);
-                try testing.expect(std.mem.indexOf(u8, text, "vector<") == null);
-                try testing.expect(std.mem.indexOf(u8, text, "scf.for") != null);
-                if (operation != .select) {
-                    const expected = switch (operation) {
-                        .eq => if (element.isFloat()) "arith.cmpf oeq" else "arith.cmpi eq",
-                        .lt => if (element.isFloat()) "arith.cmpf olt" else if (element.integerInfo().?.signed) "arith.cmpi slt" else "arith.cmpi ult",
-                        .le => if (element.isFloat()) "arith.cmpf ole" else if (element.integerInfo().?.signed) "arith.cmpi sle" else "arith.cmpi ule",
-                        .select => unreachable,
-                    };
-                    try testing.expect(std.mem.indexOf(u8, text, expected) != null);
-                } else {
-                    try testing.expect(std.mem.indexOf(u8, text, "arith.select") != null);
-                    try testing.expect(std.mem.indexOf(u8, text, "arith.cmpf") == null);
-                }
-                if (small == 0) small = text.len else try testing.expect(text.len < small + 1024);
-            }
-        }
-    }
-}
-
 test "simd floating standalone loops retain semantic counts and bounded text" {
     for ([_]TypeId{ .f32, .f64 }) |element| {
         const chunk: u32 = 128 / @as(u32, element.floatBits().?);
@@ -5132,13 +5067,8 @@ test "simd floating standalone loops retain semantic counts and bounded text" {
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             const gpa = arena.allocator();
-            var fixture = try @import("../mir/mask_test.zig").make(gpa, .select, element, lanes);
+            const fixture = try @import("../mir/simd_test.zig").make(gpa, .mul, element, lanes);
             const f = &fixture.module.functions[0];
-            const start = f.insts.items(.data)[fixture.operation.index()].simd_mask;
-            const arithmetic: mir_mod.Inst.Simd = .{ .operation = .mul, .destination = fixture.destination, .lhs = fixture.left, .rhs = fixture.right, .element = element, .lanes = lanes };
-            @memcpy(@constCast(f.extra[start.index()..][0..mir_mod.Inst.Simd.extra_len]), &arithmetic.encode());
-            f.insts.items(.tag)[fixture.operation.index()] = .simd_arithmetic;
-            f.insts.items(.data)[fixture.operation.index()] = .{ .simd = start };
             var sink = Sink.init(gpa);
             try testing.expect(try verify(gpa, &fixture.module, &sink));
             const source: source_mod.Source = .{ .path = "interleave.lin", .text = "multiply" };
@@ -5336,43 +5266,6 @@ test "simd width-free float recipes retain explicit vectorization intent" {
     }
 }
 
-test "simd masks use width unspecified counted scalar loops" {
-    for ([_]TypeId{ .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .f32, .f64 }) |element| {
-        for (std.enums.values(mir_mod.Inst.Mask.Operation)) |operation| {
-            var small: usize = 0;
-            for ([_]u32{ 1, 4097 }) |lanes| {
-                var arena = std.heap.ArenaAllocator.init(testing.allocator);
-                defer arena.deinit();
-                const gpa = arena.allocator();
-                const fixture = try @import("../mir/mask_test.zig").make(gpa, operation, element, lanes);
-                const source: source_mod.Source = .{ .path = "mask-width-free.lin", .text = "mask" };
-                var map = try SourceMap.init(gpa, &source);
-                defer map.deinit();
-                var out: std.Io.Writer.Allocating = .init(gpa);
-                var emitter: FunctionEmitter = .{ .link_symbols = &.{"mask_kernel"}, .w = &out.writer, .mir = &fixture.module.functions[0], .module = &fixture.module, .map = &map, .path = source.path, .indirect = true };
-                try emitter.inst(fixture.operation);
-                const text = out.written();
-                try testing.expect(std.mem.indexOf(u8, text, "scf.for") != null);
-                try testing.expect(std.mem.indexOf(u8, text, "loop_annotation = #llvm.loop_annotation<vectorize = <disable = false>>") != null);
-                try testing.expect(std.mem.indexOf(u8, text, "vector<") == null);
-                try testing.expect(std.mem.indexOf(u8, text, "vectorize_width") == null);
-                try testing.expect(std.mem.indexOf(u8, text, "interleave_count") == null);
-                try testing.expect(std.mem.indexOf(u8, text, "noalias") == null);
-                try testing.expect(std.mem.indexOf(u8, text, "inbounds") == null);
-                try testing.expect(std.mem.indexOf(u8, text, "alignment = 1 : i64") != null);
-                if (operation == .select) {
-                    try testing.expect(std.mem.indexOf(u8, text, "!llvm.ptr -> i8") != null);
-                    try testing.expect(std.mem.indexOf(u8, text, "arith.cmpi ne") != null);
-                    try testing.expect(std.mem.indexOf(u8, text, "arith.select") != null);
-                } else {
-                    try testing.expect(std.mem.indexOf(u8, text, "i1 to i8") != null);
-                }
-                if (small == 0) small = text.len else try testing.expect(text.len < small + 64);
-            }
-        }
-    }
-}
-
 test "simd standalone arithmetic uses width-free semantic loops" {
     const elements = [_]TypeId{ .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .f32, .f64 };
     for (elements) |element| for ([_]mir_mod.Inst.Simd.Operation{ .add, .sub, .mul, .div, .rem, .neg }) |operation| {
@@ -5381,13 +5274,7 @@ test "simd standalone arithmetic uses width-free semantic loops" {
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             const gpa = arena.allocator();
-            var fixture = try @import("../mir/mask_test.zig").make(gpa, .select, element, lanes);
-            const function = &fixture.module.functions[0];
-            const start = function.insts.items(.data)[fixture.operation.index()].simd_mask;
-            const arithmetic: mir_mod.Inst.Simd = .{ .operation = operation, .destination = fixture.destination, .lhs = fixture.left, .rhs = if (operation == .neg) .none else fixture.right, .element = element, .lanes = lanes };
-            @memcpy(@constCast(function.extra[start.index()..][0..mir_mod.Inst.Simd.extra_len]), &arithmetic.encode());
-            function.insts.items(.tag)[fixture.operation.index()] = .simd_arithmetic;
-            function.insts.items(.data)[fixture.operation.index()] = .{ .simd = start };
+            const fixture = try @import("../mir/simd_test.zig").make(gpa, operation, element, lanes);
             var sink = Sink.init(gpa);
             try testing.expect(try verify(gpa, &fixture.module, &sink));
             const source: source_mod.Source = .{ .path = "standalone.lin", .text = "standalone numeric operation" };

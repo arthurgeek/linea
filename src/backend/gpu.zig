@@ -434,7 +434,6 @@ const Plan = struct {
                     } else if (!valueOfType(f, inst, f.locals[f.localOf(inst).index()]) or
                         (!scalar(ty) and indices.at(inst, inst) == null)) return null;
                 },
-                .simd_mask => return null,
                 .simd_arithmetic => if (!simdOperationFits(self.module, f, addresses, inst)) return null,
                 .neg => if (f.typeOf(inst) != .f32 or !valueOfType(f, f.unaryOf(inst), .f32)) return null,
                 .add, .sub, .mul, .div, .rem => {

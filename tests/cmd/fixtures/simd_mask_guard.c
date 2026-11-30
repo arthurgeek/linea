@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +40,7 @@ static Region guarded(size_t bytes) {
     return result;
 }
 
-int main(void) {
+static int check_guard(void) {
     Region left = guarded(LANES * sizeof(Word));
     Region right = guarded(LANES * sizeof(Word));
     Region mask = guarded(LANES);
@@ -114,4 +115,9 @@ int main(void) {
     for (size_t i = 0; i < sizeof(regions) / sizeof(regions[0]); ++i)
         if (munmap(regions[i].mapping, regions[i].page * 2)) return 5;
     return 0;
+}
+
+__attribute__((constructor)) static void check_masks(void) {
+    int status = check_guard();
+    if (status) exit(status);
 }

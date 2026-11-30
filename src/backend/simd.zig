@@ -157,12 +157,6 @@ fn RecipeEmitter(comptime Context: type) type {
     };
 }
 
-pub fn emitMask(context: anytype, id: mir.InstId) std.Io.Writer.Error!void {
-    _ = sourceSpan(context, id);
-    var emitter: MaskEmitter(@TypeOf(context.*)) = .{ .context = context, .number = id.index(), .operation = context.mir.maskOf(id) };
-    try emitter.run();
-}
-
 fn laneLoad(self: anytype, lanes: u32, part: u32, letter: u8, value: mir.InstId, width: u8, element: []const u8, offset: []const u8, scalar: bool) std.Io.Writer.Error!void {
     const n = self.number;
     const offset_number = self.offset_number orelse n;
@@ -183,61 +177,6 @@ fn laneStore(self: anytype, lanes: u32, part: u32, element: []const u8, width: u
     var type_buffer: [40]u8 = undefined;
     const ty = valueType(&type_buffer, lanes, element, scalar);
     try self.writer().print("    llvm.store %s{d}_{d}_{s}, %s{d}_{d}_destination {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ n, part, result, n, part, width / 8, ty });
-}
-
-fn MaskEmitter(comptime Context: type) type {
-    return struct {
-        context: *Context,
-        number: u32,
-        operation: mir.Inst.Mask,
-        offset_number: ?u32 = null,
-        const Self = @This();
-        fn writer(self: *Self) *std.Io.Writer {
-            return self.context.w;
-        }
-        fn bits(self: *const Self) u8 {
-            return laneBits(self.operation.element);
-        }
-        fn run(self: *Self) std.Io.Writer.Error!void {
-            const n = self.number;
-            const loop: @import("loops.zig").Counted = .{ .id = .at(n), .count = self.operation.lanes, .vectorize = true };
-            try loop.begin(self.writer());
-            // The shared scalar index addresses one Bool byte and one numeric
-            // element. No hardware width or widened access is chosen here.
-            try self.writer().print("    %s{d}_0_mask_offset = arith.index_cast ", .{n});
-            try loop.index(self.writer());
-            try self.writer().print(" : index to i64\n    %s{d}_0_bytes = arith.constant {d} : i64\n    %s{d}_0_offset = arith.muli %s{d}_0_mask_offset, %s{d}_0_bytes : i64\n", .{ n, self.bits() / 8, n, n, n });
-            try self.lane();
-            try loop.end(self.writer());
-        }
-        fn lane(self: *Self) std.Io.Writer.Error!void {
-            const n = self.number;
-            const width = self.bits();
-            var buffer: [16]u8 = undefined;
-            const element = laneType(&buffer, self.operation.element);
-            try laneLoad(self, 1, 0, 'a', self.operation.lhs, width, element, "", true);
-            try laneLoad(self, 1, 0, 'b', self.operation.rhs, width, element, "", true);
-            if (self.operation.operation == .select) {
-                try laneLoad(self, 1, 0, 'm', self.operation.mask, 8, "i8", "mask_", true);
-                try self.writer().print("    %s{d}_0_zero = arith.constant 0 : i8\n    %s{d}_0_condition = arith.cmpi ne, %s{d}_0_m, %s{d}_0_zero : i8\n", .{ n, n, n, n });
-                try self.writer().print("    %s{d}_0_result = arith.select %s{d}_0_condition, %s{d}_0_a, %s{d}_0_b : {s}\n", .{ n, n, n, n, element });
-                try laneStore(self, 1, 0, element, width, "result", "", true);
-            } else {
-                const float = self.operation.element.isFloat();
-                const signed = if (float) false else self.operation.element.integerInfo().?.signed;
-                const pred = switch (self.operation.operation) {
-                    .eq => if (float) "oeq" else "eq",
-                    .lt => if (float) "olt" else if (signed) "slt" else "ult",
-                    .le => if (float) "ole" else if (signed) "sle" else "ule",
-                    .select => unreachable,
-                };
-                try self.writer().print("    %s{d}_0_condition = arith.cmp{s} {s}, %s{d}_0_a, %s{d}_0_b : {s}\n", .{ n, if (float) @as([]const u8, "f") else "i", pred, n, n, element });
-                // The public scalar Bool ABI remains a normalized byte.
-                try self.writer().print("    %s{d}_0_maskbytes = arith.extui %s{d}_0_condition : i1 to i8\n", .{ n, n });
-                try laneStore(self, 1, 0, "i8", 8, "maskbytes", "mask_", true);
-            }
-        }
-    };
 }
 
 fn Emitter(comptime Context: type) type {

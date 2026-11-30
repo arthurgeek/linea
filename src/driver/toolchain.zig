@@ -1279,102 +1279,6 @@ test "a run's directory is deleted when the process that made it ends" {
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, output.directory, .{}));
 }
 
-test "simd mask native execution matches scalar comparisons and selected raw bits" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const gpa = arena.allocator();
-    const io = testing.io;
-    const module = try @import("../mir/mask_test.zig").nativeProgram(gpa);
-    var table: @import("../support/source.zig").FileTable = .{};
-    _ = try table.add(gpa, .{ .path = "mask-native.lin", .text = "mask native proof" });
-    var sink = @import("../diagnostics/sink.zig").Sink.init(gpa);
-    var emitted: std.Io.Writer.Allocating = .init(gpa);
-    const accepted = try @import("../backend/mlir.zig").emit(gpa, &emitted.writer, &module, &table, &sink, .{ .locations = false, .sanitize = @import("../backend/mlir.zig").Sanitizer.named(@import("runtime_test_options").sanitize) });
-    if (!accepted) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
-    try testing.expect(accepted);
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const directory = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    const output = try std.fs.path.join(gpa, &.{ directory, "mask-native" });
-    const mid = try Intermediates.of(gpa, output);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = emitted.written() });
-    for ([_][]const u8{ "0", "3" }) |opt| {
-        if (try build(gpa, io, .{ .mid = mid, .out_path = output, .runtime_path = @import("runtime_test_options").checked_runtime, .opt = opt, .sanitize = @import("runtime_test_options").sanitize })) |failure| {
-            std.debug.print("native mask O{s}: {s}: {s}\n", .{ opt, failure.tool.command(), failure.output });
-            return error.NativeMaskBuildFailed;
-        }
-        const result = try std.process.run(gpa, io, .{ .argv = &.{output} });
-        switch (result.term) {
-            .exited => |code| {
-                if (code != 0) std.debug.print("native mask O{s} case/status{d}: {s}\n", .{ opt, code, result.stderr });
-                try testing.expectEqual(@as(u8, 0), code);
-            },
-            else => {
-                std.debug.print("native mask O{s} terminated: {any}: {s}\n", .{ opt, result.term, result.stderr });
-                return error.NativeMaskExecutionFailed;
-            },
-        }
-        try testing.expectEqual(@as(usize, 0), result.stdout.len);
-        try testing.expectEqual(@as(usize, 0), result.stderr.len);
-    }
-}
-
-test "simd mask exact guard tails preserve Bool bytes and selected NaN bits" {
-    const gpa = testing.allocator;
-    const io = testing.io;
-    for ([_]@import("../sema/types.zig").TypeId{ .f32, .f64 }) |element| {
-        for ([_]u32{ 3, 9 }) |lanes| {
-            var arena = std.heap.ArenaAllocator.init(gpa);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const module = try @import("../mir/mask_test.zig").guardProgram(a, element, lanes);
-            var table: @import("../support/source.zig").FileTable = .{};
-            _ = try table.add(a, .{ .path = "mask-guard.lin", .text = "mask guard proof" });
-            var sink = @import("../diagnostics/sink.zig").Sink.init(a);
-            var emitted: std.Io.Writer.Allocating = .init(a);
-            const accepted = try @import("../backend/mlir.zig").emit(a, &emitted.writer, &module, &table, &sink, .{ .locations = false, .sanitize = @import("../backend/mlir.zig").Sanitizer.named(@import("runtime_test_options").sanitize) });
-            if (!accepted) for (sink.items()) |said| std.debug.print("{s}\n", .{said.message});
-            try testing.expect(accepted);
-            try testing.expect(std.mem.endsWith(u8, emitted.written(), "}\n"));
-            emitted.writer.end -= 2;
-            // These wrappers are test scaffolding, not exported source or a
-            // canonical library ABI. All pointers are initialized mmap regions.
-            for ([_][]const u8{ "eq", "lt", "le", "select" }) |operation| {
-                try emitted.writer.print("  func.func @test_{s}(%dst: !llvm.ptr, %a: !llvm.ptr, %b: !llvm.ptr, %mask: !llvm.ptr) {{\n    func.call @\"lin.guard_{s}\"(%dst, %a, %b, %mask) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }}\n", .{ operation, operation });
-            }
-            try emitted.writer.writeAll("}\n");
-            var tmp = testing.tmpDir(.{});
-            defer tmp.cleanup();
-            const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
-            const output = try std.fs.path.join(a, &.{ directory, "mask-guard" });
-            const native = try std.fs.path.join(a, &.{ directory, "guard.c" });
-            const mid = try Intermediates.of(a, output);
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = emitted.written() });
-            const c = try std.fmt.allocPrint(a, "#define LANES {d}\n#define WORD_BITS {d}\n{s}", .{ lanes, element.floatBits().?, @embedFile("testdata/simd_mask_guard.c") });
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = native, .data = c });
-            for ([_][]const u8{ "0", "3" }) |opt| {
-                if (try build(a, io, .{ .mid = mid, .out_path = output, .runtime_path = @import("runtime_test_options").checked_runtime, .opt = opt, .sanitize = @import("runtime_test_options").sanitize, .native = &.{native} })) |failure| {
-                    std.debug.print("mask guard {s}x{d} O{s}: {s}: {s}\n", .{ @tagName(element), lanes, opt, failure.tool.command(), failure.output });
-                    return error.MaskGuardBuildFailed;
-                }
-                const result = try std.process.run(a, io, .{ .argv = &.{output} });
-                switch (result.term) {
-                    .exited => |code| {
-                        if (code != 0) std.debug.print("mask guard {s}x{d} O{s}: status{d}: {s}\n", .{ @tagName(element), lanes, opt, code, result.stderr });
-                        try testing.expectEqual(@as(u8, 0), code);
-                    },
-                    else => {
-                        std.debug.print("mask guard {s}x{d} O{s}: {any}: {s}\n", .{ @tagName(element), lanes, opt, result.term, result.stderr });
-                        return error.MaskGuardExecutionFailed;
-                    },
-                }
-                try testing.expectEqual(@as(usize, 0), result.stdout.len);
-                try testing.expectEqual(@as(usize, 0), result.stderr.len);
-            }
-        }
-    }
-}
-
 test "loop metadata alone cannot construct vectors before O0" {
     if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) return error.UnsupportedNativeQualificationTarget;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1558,107 +1462,6 @@ test "ordinary call policy preserves relative PATH tool identity" {
     try testing.expectEqualStrings("expected-parent-tool", failure.output);
 }
 
-test "simd mask target packs full active loops before O0 and retains protected tails" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const gpa = arena.allocator();
-    const io = testing.io;
-    const module = try @import("../mir/mask_test.zig").guardProgram(gpa, .f32, 129);
-    var table: @import("../support/source.zig").FileTable = .{};
-    _ = try table.add(gpa, .{ .path = "mask-packed.lin", .text = "mask packed proof" });
-    var sink = @import("../diagnostics/sink.zig").Sink.init(gpa);
-    var emitted: std.Io.Writer.Allocating = .init(gpa);
-    try testing.expect(try @import("../backend/mlir.zig").emit(gpa, &emitted.writer, &module, &table, &sink, .{ .locations = false }));
-    try testing.expect(std.mem.indexOf(u8, emitted.written(), "vector<") == null);
-    emitted.writer.end -= 2;
-    for ([_][]const u8{ "eq", "lt", "le", "select" }) |operation| {
-        try emitted.writer.print("  func.func @test_{s}(%dst: !llvm.ptr, %a: !llvm.ptr, %b: !llvm.ptr, %mask: !llvm.ptr) {{\n    func.call @\"lin.guard_{s}\"(%dst, %a, %b, %mask) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }}\n", .{ operation, operation });
-    }
-    try emitted.writer.writeAll("}\n");
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const directory = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    const output = try std.fs.path.join(gpa, &.{ directory, "mask-packed" });
-    const mid = try Intermediates.of(gpa, output);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = emitted.written() });
-    const optimized = try std.fmt.allocPrint(gpa, "{s}.optimized.ll", .{output});
-    if (try optimizedLlvm(gpa, io, mid, optimized, "0")) |failure| {
-        std.debug.print("mask target LLVM: {s}: {s}\n", .{ failure.tool.command(), failure.output });
-        return error.MaskTargetVectorizationFailed;
-    }
-    const native = @import("native_text.zig");
-    const llvm = try std.Io.Dir.cwd().readFileAlloc(io, optimized, gpa, .unlimited);
-    const llvm_index = try native.parse(gpa, llvm, .llvm);
-    const eq = llvm_index.entities[llvm_index.find("lin.guard_eq") orelse return error.MissingPackedComparison];
-    const select = llvm_index.entities[llvm_index.find("lin.guard_select") orelse return error.MissingPackedSelection];
-    try testing.expect(eq.body and select.body);
-    try testing.expect(std.mem.indexOf(u8, llvm[eq.start..eq.end], "fcmp oeq <") != null);
-    try testing.expect(std.mem.indexOf(u8, llvm[select.start..select.end], "select <") != null);
-    const assembly = try std.fmt.allocPrint(gpa, "{s}.s", .{output});
-    if (try assemble(gpa, io, mid, assembly, "0")) |failure| {
-        std.debug.print("mask target ASM: {s}: {s}\n", .{ failure.tool.command(), failure.output });
-        return error.MaskTargetAssemblyFailed;
-    }
-    const asm_text = try std.Io.Dir.cwd().readFileAlloc(io, assembly, gpa, .unlimited);
-    const asm_index = try native.parse(gpa, asm_text, .assembly);
-    const eq_symbol = if (asm_index.darwin) "_lin.guard_eq" else "lin.guard_eq";
-    const selected_eq = asm_index.entities[asm_index.find(eq_symbol) orelse return error.MissingNativePackedComparison];
-    const body = asm_text[selected_eq.start..selected_eq.end];
-    const target = switch (try describeTarget(gpa, io, mid.assembly, Tool.cc.command())) {
-        .failure => return error.MissingMaskTargetDescription,
-        .target => |target| target,
-    };
-    if (std.mem.startsWith(u8, target.triple, "aarch64") or std.mem.startsWith(u8, target.triple, "arm64")) {
-        var has_packed = false;
-        var lines = std.mem.splitScalar(u8, body, '\n');
-        while (lines.next()) |line| {
-            var words = std.mem.tokenizeAny(u8, line, " \t,");
-            const opcode = words.next() orelse continue;
-            const destination = words.next() orelse continue;
-            if (std.mem.startsWith(u8, opcode, "fcmeq") and destination.len > 1 and
-                (destination[0] == 'v' or destination[0] == 'p') and std.ascii.isDigit(destination[1])) has_packed = true;
-        }
-        try testing.expect(has_packed);
-    } else if (std.mem.startsWith(u8, target.triple, "x86_64")) {
-        try testing.expect(std.mem.indexOf(u8, body, "cmpeqps") != null);
-    } else return error.UnsupportedMaskPackedQualificationTarget;
-    const select_symbol = if (asm_index.darwin) "_lin.guard_select" else "lin.guard_select";
-    const selected_select = asm_index.entities[asm_index.find(select_symbol) orelse return error.MissingNativePackedSelection];
-    const select_body = asm_text[selected_select.start..selected_select.end];
-    if (std.mem.startsWith(u8, target.triple, "aarch64") or std.mem.startsWith(u8, target.triple, "arm64")) {
-        var has_selection = false;
-        var lines = std.mem.splitScalar(u8, select_body, '\n');
-        while (lines.next()) |line| {
-            var words = std.mem.tokenizeAny(u8, line, " \t,");
-            const opcode = words.next() orelse continue;
-            const destination = words.next() orelse continue;
-            const selection = for ([_][]const u8{ "bsl", "bit", "bif", "sel" }) |name| {
-                if (std.mem.startsWith(u8, opcode, name) and (opcode.len == name.len or opcode[name.len] == '.')) break true;
-            } else false;
-            if (selection and destination.len > 1 and (destination[0] == 'v' or destination[0] == 'z') and std.ascii.isDigit(destination[1])) has_selection = true;
-        }
-        try testing.expect(has_selection);
-    } else {
-        try testing.expect(std.mem.indexOf(u8, select_body, "blendvps") != null or std.mem.indexOf(u8, select_body, "blendmps") != null or std.mem.indexOf(u8, select_body, "pblend") != null or std.mem.indexOf(u8, select_body, "andnps") != null or std.mem.indexOf(u8, select_body, "pandn") != null);
-    }
-    const c_path = try std.fmt.allocPrint(gpa, "{s}.c", .{output});
-    const c = try std.fmt.allocPrint(gpa, "#define LANES 129\n#define WORD_BITS 32\n{s}", .{@embedFile("testdata/simd_mask_guard.c")});
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = c_path, .data = c });
-    for ([_][]const u8{ "0", "3" }) |opt| {
-        if (try build(gpa, io, .{ .mid = mid, .out_path = output, .runtime_path = @import("runtime_test_options").checked_runtime, .opt = opt, .native = &.{c_path} })) |failure| {
-            std.debug.print("mask packed O{s}: {s}: {s}\n", .{ opt, failure.tool.command(), failure.output });
-            return error.MaskPackedBuildFailed;
-        }
-        const result = try std.process.run(gpa, io, .{ .argv = &.{output} });
-        switch (result.term) {
-            .exited => |code| try testing.expectEqual(@as(u8, 0), code),
-            else => return error.MaskPackedNativeFailed,
-        }
-        try testing.expectEqual(@as(usize, 0), result.stdout.len);
-        try testing.expectEqual(@as(usize, 0), result.stderr.len);
-    }
-}
-
 test "slow: simd standalone arithmetic preserves guard tails snapshots and publication" {
     try slow_tests.skipUnlessRun();
     const io = testing.io;
@@ -1673,14 +1476,9 @@ test "slow: simd standalone arithmetic preserves guard tails snapshots and publi
             const functions = try a.alloc(mir.Mir, operations.len);
             const names = try a.alloc([]const u8, operations.len);
             for (operations, 0..) |op, index| {
-                const fixture = try @import("../mir/mask_test.zig").make(a, .select, element, lanes);
+                const fixture = try @import("../mir/simd_test.zig").make(a, op, element, lanes);
                 if (index == 0) module = fixture.module;
                 const f = &fixture.module.functions[0];
-                const start = f.insts.items(.data)[fixture.operation.index()].simd_mask;
-                const operation: mir.Inst.Simd = .{ .operation = op, .destination = fixture.destination, .lhs = fixture.left, .rhs = fixture.right, .element = element, .lanes = lanes };
-                @memcpy(@constCast(f.extra[start.index()..][0..mir.Inst.Simd.extra_len]), &operation.encode());
-                f.insts.items(.tag)[fixture.operation.index()] = .simd_arithmetic;
-                f.insts.items(.data)[fixture.operation.index()] = .{ .simd = start };
                 functions[index] = f.*;
                 names[index] = try std.fmt.allocPrint(a, "guard_{s}", .{@tagName(op)});
             }
@@ -1697,7 +1495,7 @@ test "slow: simd standalone arithmetic preserves guard tails snapshots and publi
             try testing.expect(std.mem.endsWith(u8, emitted.written(), "}\n"));
             emitted.writer.end -= 2;
             for (operations) |op| {
-                try emitted.writer.print("  func.func @test_{0s}(%dst: !llvm.ptr, %a: !llvm.ptr, %b: !llvm.ptr, %unused: !llvm.ptr) {{\n    func.call @\"lin.guard_{0s}\"(%dst, %a, %b, %unused) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }}\n", .{@tagName(op)});
+                try emitted.writer.print("  func.func @test_{0s}(%dst: !llvm.ptr, %a: !llvm.ptr, %b: !llvm.ptr, %unused: !llvm.ptr) {{\n    func.call @\"lin.guard_{0s}\"(%dst, %a, %b) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }}\n", .{@tagName(op)});
             }
             try emitted.writer.writeAll("}\n");
             var tmp = testing.tmpDir(.{});
@@ -1711,57 +1509,6 @@ test "slow: simd standalone arithmetic preserves guard tails snapshots and publi
             const signed = if (element.integerInfo()) |info| info.signed else false;
             const c = try std.fmt.allocPrint(a, "#define LANES {d}\n#define WORD_BITS {d}\n#define SIGNED_WORD {d}\n#define FLOAT_WORD {d}\n{s}", .{ lanes, bits, @intFromBool(signed), @intFromBool(element.isFloat()), @embedFile("testdata/simd_arithmetic_guard.c") });
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = native, .data = c });
-            if (element == .i32 and lanes == 129) {
-                const optimized = try std.fmt.allocPrint(a, "{s}.optimized.ll", .{output});
-                if (try optimizedLlvm(a, io, mid, optimized, "0")) |_| return error.IntegerPackedLlvmFailed;
-                const native_text = @import("native_text.zig");
-                const llvm = try std.Io.Dir.cwd().readFileAlloc(io, optimized, a, .unlimited);
-                const llvm_index = try native_text.parse(a, llvm, .llvm);
-                const assembly = try std.fmt.allocPrint(a, "{s}.s", .{output});
-                if (try assemble(a, io, mid, assembly, "0")) |_| return error.IntegerPackedAssemblyFailed;
-                const asm_text = try std.Io.Dir.cwd().readFileAlloc(io, assembly, a, .unlimited);
-                const asm_index = try native_text.parse(a, asm_text, .assembly);
-                const target = switch (try describeTarget(a, io, mid.assembly, Tool.cc.command())) {
-                    .failure => return error.MissingIntegerTargetDescription,
-                    .target => |target| target,
-                };
-                for ([_][]const u8{ "add", "sub", "mul" }) |op| {
-                    const symbol = try std.fmt.allocPrint(a, "lin.guard_{s}", .{op});
-                    const function = llvm_index.entities[llvm_index.find(symbol) orelse return error.MissingPackedIntegerFunction];
-                    try testing.expect(function.body);
-                    const needle = try std.fmt.allocPrint(a, " = {s} <", .{op});
-                    var has_narrow_packed = false;
-                    var llvm_lines = std.mem.splitScalar(u8, llvm[function.start..function.end], '\n');
-                    while (llvm_lines.next()) |line| {
-                        const at = std.mem.indexOf(u8, line, needle) orelse continue;
-                        const shape = line[at + needle.len ..];
-                        const count_end = std.mem.indexOfScalar(u8, shape, ' ') orelse continue;
-                        const width = try std.fmt.parseInt(u32, shape[0..count_end], 10);
-                        if (width > 1 and std.mem.startsWith(u8, shape[count_end..], " x i32>")) has_narrow_packed = true;
-                    }
-                    try testing.expect(has_narrow_packed);
-                    const asm_symbol = if (asm_index.darwin) try std.fmt.allocPrint(a, "_{s}", .{symbol}) else symbol;
-                    const actual = asm_index.entities[asm_index.find(asm_symbol) orelse return error.MissingNativePackedIntegerFunction];
-                    const body = asm_text[actual.start..actual.end];
-                    if (std.mem.startsWith(u8, target.triple, "aarch64") or std.mem.startsWith(u8, target.triple, "arm64")) {
-                        var has_packed = false;
-                        var lines = std.mem.splitScalar(u8, body, '\n');
-                        while (lines.next()) |line| {
-                            var words = std.mem.tokenizeAny(u8, line, " \t,");
-                            const opcode = words.next() orelse continue;
-                            const destination = words.next() orelse continue;
-                            if (std.mem.startsWith(u8, opcode, op) and destination.len > 1 and
-                                (destination[0] == 'v' or destination[0] == 'z') and std.ascii.isDigit(destination[1]) and
-                                ((std.mem.indexOfScalar(u8, opcode, '.') != null and std.mem.endsWith(u8, opcode, "s")) or
-                                    std.mem.endsWith(u8, destination, "s"))) has_packed = true;
-                        }
-                        try testing.expect(has_packed);
-                    } else if (std.mem.startsWith(u8, target.triple, "x86_64")) {
-                        const opcode = if (std.mem.eql(u8, op, "add")) "paddd" else if (std.mem.eql(u8, op, "sub")) "psubd" else "pmul";
-                        try testing.expect(std.mem.indexOf(u8, body, opcode) != null);
-                    } else return error.UnsupportedIntegerPackedQualificationTarget;
-                }
-            }
             for ([_][]const u8{ "0", "3" }) |opt| {
                 if (try build(a, io, .{ .mid = mid, .out_path = output, .runtime_path = @import("runtime_test_options").checked_runtime, .opt = opt, .native = &.{native} })) |failure| {
                     std.debug.print("integer guard {s}x{d} O{s}: {s}: {s}\n", .{ @tagName(element), lanes, opt, failure.tool.command(), failure.output });

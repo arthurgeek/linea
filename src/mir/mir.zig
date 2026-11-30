@@ -207,7 +207,6 @@ pub const Inst = struct {
         /// Checked lane arithmetic reads typed operands and initializes an
         /// independent inline SIMD destination. It produces no scalar value.
         simd_arithmetic,
-        simd_mask,
         add,
         sub,
         mul,
@@ -305,7 +304,6 @@ pub const Inst = struct {
                 .store_indirect, .copy_value, .move_value => .binary,
                 .field_addr => .field,
                 .simd_arithmetic => .simd,
-                .simd_mask => .simd_mask,
                 .store => .store,
                 .add, .sub, .mul, .div, .rem => .binary,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => .binary,
@@ -324,7 +322,7 @@ pub const Inst = struct {
         }
     };
 
-    pub const Payload = enum { simd_mask, simd, constant, bytes, site, static, local, store, unary, binary, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
+    pub const Payload = enum { simd, constant, bytes, site, static, local, store, unary, binary, field, float_math, raw_access, check, call, function, indirect_call, target, branch, trap };
 
     /// Which member of a value's type a `field_addr` selects: a field's or a
     /// tuple component's index, a variant payload's position, or the index of
@@ -429,27 +427,6 @@ pub const Inst = struct {
         }
     };
 
-    /// Host-only comparison and bit-preserving selection over fixed lanes.
-    pub const Mask = struct {
-        pub const Operation = enum(u32) { eq, lt, le, select };
-        pub const extra_len = 7;
-        operation: Operation,
-        destination: InstId,
-        lhs: InstId,
-        rhs: InstId,
-        mask: InstId = .none,
-        element: TypeId,
-        lanes: u32,
-
-        pub fn encode(self: Mask) [extra_len]InstId {
-            return .{ self.destination, self.lhs, self.rhs, self.mask, @enumFromInt(@intFromEnum(self.element)), @enumFromInt(self.lanes), @enumFromInt(@intFromEnum(self.operation)) };
-        }
-
-        fn decode(fields: *const [extra_len]InstId) Mask {
-            return .{ .destination = fields[0], .lhs = fields[1], .rhs = fields[2], .mask = fields[3], .element = @enumFromInt(@intFromEnum(fields[4])), .lanes = @intFromEnum(fields[5]), .operation = @enumFromInt(@intFromEnum(fields[6])) };
-        }
-    };
-
     /// Discriminated by `tag`, and read only through `Mir`'s accessors.
     pub const Data = union {
         /// Wide enough for `UInt64`'s maximum as well as `Int64`'s minimum, matching
@@ -460,7 +437,6 @@ pub const Inst = struct {
         unary: InstId,
         binary: struct { lhs: InstId, rhs: InstId },
         simd: ExtraIndex,
-        simd_mask: ExtraIndex,
         field: FieldAddr,
         float_math: FloatMath,
         raw_access: ExtraIndex,
@@ -1498,19 +1474,6 @@ pub const Mir = struct {
         return @intFromEnum(fields[5]) <= @intFromEnum(Inst.Simd.Operation.neg) and @intFromEnum(fields[6]) < 4;
     }
 
-    pub fn maskOf(self: *const Mir, i: InstId) Inst.Mask {
-        self.expectPayload(i, .simd_mask);
-        const at = self.insts.items(.data)[i.index()].simd_mask.index();
-        return Inst.Mask.decode(self.extra[at..][0..Inst.Mask.extra_len]);
-    }
-
-    pub fn maskDataInRange(self: *const Mir, i: InstId) bool {
-        self.expectPayload(i, .simd_mask);
-        const at = self.insts.items(.data)[i.index()].simd_mask.index();
-        return at <= self.extra.len and self.extra.len - at >= Inst.Mask.extra_len and
-            @intFromEnum(self.extra[at + 6]) <= @intFromEnum(Inst.Mask.Operation.select);
-    }
-
     pub fn targetOf(self: *const Mir, i: InstId) BlockId {
         self.expectPayload(i, .target);
         return self.insts.items(.data)[i.index()].target;
@@ -1563,7 +1526,6 @@ pub const Mir = struct {
             .copy_value,
             .move_value,
             .simd_arithmetic,
-            .simd_mask,
             .add,
             .sub,
             .mul,
@@ -1699,7 +1661,7 @@ pub const Mir = struct {
             std.debug.assert(!inst.tag.isTerminator());
             var recorded = inst;
             recorded.result_role = switch (inst.tag) {
-                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .simd_arithmetic, .simd_mask => .none,
+                .store, .store_indirect, .store_raw, .copy_value, .move_value, .benchmark_barrier, .simd_arithmetic => .none,
                 else => inst.result_role,
             };
             return self.push(recorded, b.index());
@@ -1834,12 +1796,6 @@ pub const Mir = struct {
             const start: u32 = @intCast(self.extra.items.len);
             try self.extra.appendSlice(self.gpa, &operation.encode());
             return self.addInst(b, .{ .tag = .simd_arithmetic, .ty = ty, .span = span, .data = .{ .simd = ExtraIndex.at(start) } });
-        }
-
-        pub fn addMask(self: *Builder, b: BlockId, ty: TypeId, span: Span, operation: Inst.Mask) !InstId {
-            const start: u32 = @intCast(self.extra.items.len);
-            try self.extra.appendSlice(self.gpa, &operation.encode());
-            return self.addInst(b, .{ .tag = .simd_mask, .ty = ty, .span = span, .data = .{ .simd_mask = ExtraIndex.at(start) } });
         }
 
         pub fn addRawAccess(

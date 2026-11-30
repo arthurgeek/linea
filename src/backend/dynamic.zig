@@ -382,7 +382,6 @@ pub fn cursorShape(gpa: std.mem.Allocator, module: *const mir.Module, function: 
             .call_indirect_noreturn,
             .store_raw,
             .simd_arithmetic,
-            .simd_mask,
             .copy_value,
             .move_value,
             => return null,

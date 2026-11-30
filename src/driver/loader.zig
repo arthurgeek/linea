@@ -13534,7 +13534,7 @@ test "ordinary request absence avoids topology and keeps the selected callee" {
     const ast = &semantics.expanded.ast;
     var selected: usize = 0;
     for (module.functions) |function| {
-        for (function.insts.items(.tag)) |tag| try testing.expect(tag != .simd_arithmetic and tag != .simd_mask);
+        for (function.insts.items(.tag)) |tag| try testing.expect(tag != .simd_arithmetic);
         for (function.call_sites) |site| {
             const callee = function.insts.items(.data)[site.call.index()].call.func;
             const origin = module.origins[callee.index()];

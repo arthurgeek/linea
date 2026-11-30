@@ -30,7 +30,6 @@ pub fn witnessOf(tag: Inst.Tag) []const u8 {
         .load,
         .store,
         .simd_arithmetic,
-        .simd_mask,
         .add,
         .sub,
         .mul,
