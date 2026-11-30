@@ -7,7 +7,7 @@ requested, plain selection and the ordinary array ABI.
   $ source="$LINEA_ROOT/tests/cmd/fixtures/simd_associated_type_qualification"; checker="$LINEA_ROOT/tests/cmd/fixtures/simd_associated_type_qualification.awk"
   $ linea check "$source"
   $ linea emit-mlir "$source" > lowered
-  $ awk -f "$LINEA_ROOT/tests/cmd/fixtures/simd_logical_loops.awk" -f "$checker" lowered > mechanism.stdout 2> mechanism.stderr; status=$?; cat mechanism.stdout; cat mechanism.stderr; test "$status" = 0 && touch qualified
+  $ awk -v packed_op=addf -f "$LINEA_ROOT/tests/cmd/fixtures/simd_packed_float_stores.awk" -f "$checker" lowered > mechanism.stdout 2> mechanism.stderr; status=$?; cat mechanism.stdout; cat mechanism.stderr; test "$status" = 0 && touch qualified
   associated and Self result provenance selects plain/requested/plain unchanged consumers
   ordinary ABI, requested Float32 addition and canonical per-lane NaNs retained
   $ mlir-opt lowered -o /dev/null
@@ -18,8 +18,8 @@ Controls require the actual source mechanism to qualify first. They retain
 packed instructions elsewhere and verify each altered module before checking,
 so a global vector search cannot stand in for the selected source callee.
 
-  $ reject_assoc() { if awk -f "$LINEA_ROOT/tests/cmd/fixtures/simd_logical_loops.awk" -f "$checker" "$1" > actual 2>&1; then cat actual; echo "associated checker accepted $2"; return 1; fi; echo "$2 rejected"; }
-  $ if test -f qualified; then sed '/^  func.func.*@"lin[.];main"/,/^  }$/ { /func.call/s/array_kernel;twice[$]21simd\[1\]/array_kernel;twice/; }' lowered > wrong-target; mlir-opt wrong-target -o /dev/null && reject_assoc wrong-target wrong-selected-callee; else echo 'source mechanism not qualified; controls pending'; false; fi
+  $ reject_assoc() { if awk -v packed_op=addf -f "$LINEA_ROOT/tests/cmd/fixtures/simd_packed_float_stores.awk" -f "$checker" "$1" > actual 2>&1; then cat actual; echo "associated checker accepted $2"; return 1; fi; echo "$2 rejected"; }
+  $ if test -f qualified; then sed '/^  func.func.*@"lin[.];main"/,/^  }$/ { /func.call/s/array_kernel;twice[$]2421simd\[1\]/array_kernel;twice/; }' lowered > wrong-target; mlir-opt wrong-target -o /dev/null && reject_assoc wrong-target wrong-selected-callee; else echo 'source mechanism not qualified; controls pending'; false; fi
   wrong-selected-callee rejected
-  $ if test -f qualified; then sed 's/lin[.]array_kernel;twice[$]21simd\[1\]/lin.unrelated;packed/g' lowered > unrelated-packed; mlir-opt unrelated-packed -o /dev/null && reject_assoc unrelated-packed unrelated-packed-body; else echo 'source mechanism not qualified; controls pending'; false; fi
+  $ if test -f qualified; then sed 's/lin[.]array_kernel;twice[$]2421simd\[1\]/lin.unrelated;packed/g' lowered > unrelated-packed; mlir-opt unrelated-packed -o /dev/null && reject_assoc unrelated-packed unrelated-packed-body; else echo 'source mechanism not qualified; controls pending'; false; fi
   unrelated-packed-body rejected
