@@ -5081,13 +5081,14 @@ test "checked storage pointers retain byte offsets and canonical operand aliases
         const block = try builder.addBlock();
         const base = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 1024 } });
         const offset = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 4 } });
+        const extent = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
         // This is a rendering test of writeValue's existing transparent aliases;
         // checkedRawAccess separately verifies the complete bounds witnesses.
         const base_value = if (aliases) try builder.addInst(block, .{ .tag = .observe, .ty = .u64, .span = Span.empty, .data = .{ .unary = base } }) else base;
         const offset_value = if (aliases) try builder.addInst(block, .{ .tag = .observe, .ty = .u64, .span = Span.empty, .data = .{ .unary = offset } }) else offset;
         const address = try builder.addInst(block, .{ .tag = .add, .ty = .u64, .span = Span.empty, .data = .{ .binary = .{ .lhs = base_value, .rhs = offset_value } } });
-        const storage = try builder.addRawAccess(block, .storage_addr, .u8, Span.empty, .{ .address = address });
-        const loaded = try builder.addRawAccess(block, .load_raw, .u8, Span.empty, .{ .address = address });
+        const storage = try builder.addRawAccess(block, .storage_addr, .u8, Span.empty, .{ .address = address, .length = extent });
+        const loaded = try builder.addRawAccess(block, .load_raw, .u8, Span.empty, .{ .address = address, .length = extent });
         _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = loaded } });
         var mir = try builder.finish(block, .from(0));
         defer mir.deinit(gpa);
