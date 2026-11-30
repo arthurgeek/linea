@@ -626,7 +626,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     } else if (!f.typeOf(id).isFloat() and f.typeOf(id) != .bool_) return refused(&report, .unsupported_operation, id);
                     roles[id.index()] = if (lhs == .varying or rhs == .varying) .varying else .uniform;
                 },
-                .neg => {
+                .neg, .float_extend, .float_truncate, .int_to_float => {
                     if (!f.typeOf(id).isFloat()) return refused(&report, .unsupported_operation, id);
                     roles[id.index()] = roles[f.unaryOf(id).index()] orelse return refused(&report, .unsupported_operation, id);
                 },

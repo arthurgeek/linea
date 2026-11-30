@@ -7,14 +7,15 @@ const Allocator = std.mem.Allocator;
 pub const RegionId = enum(u32) { _ };
 pub const OperationId = enum(u32) { _ };
 pub const NumericKind = enum { float, integer };
-/// kind/bits describe homogeneous numeric OPERANDS. Comparisons produce Bool;
-/// this is not a result TypeId, executable SSA or semantic legality proof.
+/// Kind and width describe the numeric operands of comparisons and the destination
+/// of a conversion. A conversion also carries the source width.
 pub const Operation = struct {
     id: OperationId,
     name: []const u8,
     kind: NumericKind,
     bits: u16,
     alignment: ?u32 = null,
+    source_bits: ?u16 = null,
     dependencies: []const OperationId = &.{},
 };
 pub const Region = struct { id: RegionId, count: u64, operations: []const Operation };
@@ -74,6 +75,7 @@ pub fn writeRequest(gpa: Allocator, writer: *std.Io.Writer, request: Request) !v
             try writer.writeAll(",\"kind\":");
             try std.json.Stringify.value(operation.kind, .{}, writer);
             try writer.print(",\"bits\":{d}", .{operation.bits});
+            if (operation.source_bits) |bits| try writer.print(",\"source_bits\":{d}", .{bits});
             if (operation.alignment) |alignment| try writer.print(",\"alignment\":{d}", .{alignment});
             try writer.writeAll(",\"deps\":[");
             for (operation.dependencies, 0..) |dependency, at| {
@@ -134,7 +136,9 @@ pub fn parseResponse(gpa: Allocator, request: Request, exit_code: u8, text: []co
         if (seen[ordinal]) return error.InvalidResponse;
         seen[ordinal] = true;
         const input = request.regions[ordinal];
-        const cap = @min(fixed_bits / input.operations[0].bits, input.count);
+        var widest: u16 = 0;
+        for (input.operations) |operation| widest = @max(widest, operation.bits, operation.source_bits orelse 0);
+        const cap = @min(fixed_bits / widest, input.count);
         const row_status = try string(row, "status");
         if (std.mem.eql(u8, row_status, "refused")) {
             const reason = try string(row, "reason");
@@ -191,11 +195,20 @@ fn validateRequest(gpa: Allocator, request: Request) !void {
         if (entry.found_existing or region.operations.len == 0) return error.InvalidRequest;
         var operations: std.AutoHashMapUnmanaged(OperationId, void) = .empty;
         defer operations.deinit(gpa);
-        const first = region.operations[0];
         for (region.operations) |operation| {
-            if (operation.name.len == 0 or operation.kind != first.kind or operation.bits != first.bits or
+            if (operation.name.len == 0 or
                 (operation.kind == .float and operation.bits != 32 and operation.bits != 64) or
                 (operation.kind == .integer and operation.bits != 8 and operation.bits != 16 and operation.bits != 32 and operation.bits != 64)) return error.InvalidRequest;
+            const widening = std.mem.eql(u8, operation.name, "float_extend");
+            const narrowing = std.mem.eql(u8, operation.name, "float_truncate");
+            const int_cast = std.mem.eql(u8, operation.name, "sitofp") or std.mem.eql(u8, operation.name, "uitofp");
+            if (widening or narrowing or int_cast) {
+                const source = operation.source_bits orelse return error.InvalidRequest;
+                if (operation.kind != .float or
+                    (widening and (source != 32 or operation.bits != 64)) or
+                    (narrowing and (source != 64 or operation.bits != 32)) or
+                    (int_cast and source != 8 and source != 16 and source != 32 and source != 64)) return error.InvalidRequest;
+            } else if (operation.source_bits != null) return error.InvalidRequest;
             for (operation.dependencies) |dependency| if (!operations.contains(dependency)) return error.InvalidRequest;
             const known = try operations.getOrPut(gpa, operation.id);
             if (known.found_existing) return error.InvalidRequest;

@@ -1,5 +1,5 @@
 # Inspect source entries, rather than unrelated vector helper bodies.
-BEGIN { definitions = packed = 0 }
+BEGIN { if (operation == "") operation = "func.call"; definitions = packed = 0 }
 function finish() {
     if (!active) return
     definitions++
@@ -17,7 +17,7 @@ function finish() {
 }
 active && /llvm.load.*vector</ { loads++ }
 active && /llvm.store.*vector</ { stores++ }
-active && /func.call.*vector</ { calls++ }
+active && index($0, operation) && /vector</ { calls++ }
 END {
     finish()
     if (definitions != expected || packed != 1) {

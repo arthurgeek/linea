@@ -52,8 +52,8 @@ static uint32_t id(const Object &o, StringRef key) {
   require(n && *n >= 0 && uint64_t(*n) <= UINT32_MAX, "invalid_unsigned_id");
   return uint32_t(*n);
 }
-struct Op { uint32_t id; std::string name; unsigned alignment = 1; };
-struct Region { uint32_t id; uint64_t count; std::string kind; unsigned bits; std::vector<Op> ops; };
+struct Op { uint32_t id; std::string name; bool fp; unsigned bits; unsigned sourceBits = 0; unsigned alignment = 1; };
+struct Region { uint32_t id; uint64_t count; unsigned widest = 0; std::vector<Op> ops; };
 struct Cost {
   bool valid = true;
   int64_t value = 0;
@@ -69,31 +69,49 @@ struct Cost {
     return Object{{"status", "valid"}, {"value", value}};
   }
 };
-static bool supported(StringRef op, StringRef kind) {
+static unsigned castOpcode(StringRef op) {
+  if (op == "float_extend") return Instruction::FPExt;
+  if (op == "float_truncate") return Instruction::FPTrunc;
+  if (op == "sitofp") return Instruction::SIToFP;
+  if (op == "uitofp") return Instruction::UIToFP;
+  return 0;
+}
+static bool integerBits(unsigned bits) {
+  return bits == 8 || bits == 16 || bits == 32 || bits == 64;
+}
+static Type *numericType(LLVMContext &ctx, bool fp, unsigned bits, unsigned lanes) {
+  Type *scalar = fp ? (bits == 32 ? Type::getFloatTy(ctx) : Type::getDoubleTy(ctx)) : Type::getIntNTy(ctx, bits);
+  return lanes == 1 ? scalar : FixedVectorType::get(scalar, lanes);
+}
+static bool supported(StringRef op, bool fp) {
+  if (castOpcode(op)) return fp;
   if (op == "load" || op == "store" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
-  return kind == "float" && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
+  return fp && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
 }
 static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
-  Type *scalar = r.kind == "float" ? (r.bits == 32 ? Type::getFloatTy(ctx) : Type::getDoubleTy(ctx)) : Type::getIntNTy(ctx, r.bits);
-  Type *ty = lanes == 1 ? scalar : FixedVectorType::get(scalar, lanes);
   Type *predicate = Type::getInt1Ty(ctx);
   if (lanes != 1) predicate = FixedVectorType::get(predicate, lanes);
   Cost result;
   for (const auto &op : r.ops) {
+    Type *ty = numericType(ctx, op.fp, op.bits, lanes);
     InstructionCost c;
-    if (op.name == "load" || op.name == "store") {
+    if (const unsigned opcode = castOpcode(op.name)) {
+      const bool fromFloat = opcode == Instruction::FPExt || opcode == Instruction::FPTrunc;
+      c = tti.getCastInstrCost(opcode, ty, numericType(ctx, fromFloat, op.sourceBits, lanes),
+                               TargetTransformInfo::CastContextHint::None, TargetTransformInfo::TCK_RecipThroughput);
+    } else if (op.name == "load" || op.name == "store") {
       c = tti.getMemoryOpCost(op.name == "load" ? Instruction::Load : Instruction::Store, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput);
     } else if (op.name == "broadcast") {
       c = lanes == 1 ? InstructionCost(0) : tti.getShuffleCost(TargetTransformInfo::SK_Broadcast, cast<VectorType>(ty), cast<VectorType>(ty));
     } else if (op.name == "eq" || op.name == "ne" || op.name == "lt" || op.name == "le" || op.name == "gt" || op.name == "ge" || op.name == "uno" || op.name == "select") {
-      const bool fp = r.kind == "float";
+      const bool fp = op.fp;
       const unsigned opcode = op.name == "select" ? Instruction::Select : fp ? Instruction::FCmp : Instruction::ICmp;
       const auto pred = fp ? (op.name == "eq" ? CmpInst::FCMP_OEQ : op.name == "ne" ? CmpInst::FCMP_UNE : op.name == "le" ? CmpInst::FCMP_OLE : op.name == "gt" ? CmpInst::FCMP_OGT : op.name == "ge" ? CmpInst::FCMP_OGE : op.name == "uno" ? CmpInst::FCMP_UNO : CmpInst::FCMP_OLT) : (op.name == "eq" ? CmpInst::ICMP_EQ : CmpInst::ICMP_SLT);
       c = tti.getCmpSelInstrCost(opcode, ty, predicate, pred, TargetTransformInfo::TCK_RecipThroughput);
     } else {
       unsigned opcode = op.name == "add" ? Instruction::Add : op.name == "sub" ? Instruction::Sub : Instruction::Mul;
-      if (r.kind == "float") opcode = op.name == "add" ? Instruction::FAdd : op.name == "sub" ? Instruction::FSub : op.name == "mul" ? Instruction::FMul : op.name == "neg" ? Instruction::FNeg : Instruction::FDiv;
+      if (op.fp) opcode = op.name == "add" ? Instruction::FAdd : op.name == "sub" ? Instruction::FSub : op.name == "mul" ? Instruction::FMul : op.name == "neg" ? Instruction::FNeg : Instruction::FDiv;
       c = tti.getArithmeticInstrCost(opcode, ty, TargetTransformInfo::TCK_RecipThroughput);
     }
     result.add(c);
@@ -141,12 +159,19 @@ int main() {
     std::set<uint32_t> opIDs;
     for (const auto &itemOp : *ops) {
       const auto *o = itemOp.getAsObject();
-      require(o != nullptr, "invalid_operation"); keys(*o, {"id", "op", "kind", "bits", "alignment", "deps"});
+      require(o != nullptr, "invalid_operation"); keys(*o, {"id", "op", "kind", "bits", "source_bits", "alignment", "deps"});
       Op op; op.id = id(*o, "id"); op.name = string(*o, "op").str();
-      const auto kind = string(*o, "kind"); const auto bits = id(*o, "bits");
-      require((kind == "float" && (bits == 32 || bits == 64)) || (kind == "integer" && (bits == 8 || bits == 16 || bits == 32 || bits == 64)), "unsupported_protocol_type");
-      if (region.ops.empty()) { region.kind = kind.str(); region.bits = bits; }
-      require(region.kind == kind && region.bits == bits, "heterogeneous_region_not_in_v1");
+      const auto kind = string(*o, "kind");
+      op.fp = kind == "float";
+      op.bits = id(*o, "bits");
+      require((op.fp && (op.bits == 32 || op.bits == 64)) || (kind == "integer" && integerBits(op.bits)), "unsupported_protocol_type");
+      if (const unsigned opcode = castOpcode(op.name)) {
+        op.sourceBits = id(*o, "source_bits");
+        require(op.fp && (opcode == Instruction::FPExt ? op.sourceBits == 32 && op.bits == 64
+                         : opcode == Instruction::FPTrunc ? op.sourceBits == 64 && op.bits == 32
+                         : integerBits(op.sourceBits)), "invalid_cast_shape");
+      } else require(o->get("source_bits") == nullptr, "source_width_on_noncast_operation");
+      region.widest = std::max({region.widest, op.bits, op.sourceBits});
       const auto *deps = o->getArray("deps"); require(deps != nullptr, "missing_dependencies");
       for (const auto &d : *deps) {
         auto n = d.getAsInteger(); require(n && *n >= 0 && uint64_t(*n) <= UINT32_MAX && opIDs.count(uint32_t(*n)), "dependency_not_preceding_operation");
@@ -195,12 +220,12 @@ int main() {
   for (const auto &r : regions) {
     Object output{{"id", r.id}};
     const Op *unsupported = nullptr;
-    for (const auto &op : r.ops) if (!supported(op.name, r.kind)) { unsupported = &op; break; }
+    for (const auto &op : r.ops) if (!supported(op.name, op.fp)) { unsupported = &op; break; }
     if (unsupported) {
       output["status"] = "refused"; output["reason"] = "unsupported_operation"; output["operation_id"] = unsupported->id;
     } else {
       Array candidates; Cost best; unsigned bestVF = 0;
-      const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.bits, r.count);
+      const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.widest, r.count);
       for (unsigned vf = 2; vf <= cap; vf *= 2) {
         auto c = cost(r, vf, ctx, tti);
         candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()}, {"max_interleave", tti.getMaxInterleaveFactor(ElementCount::getFixed(vf))}});

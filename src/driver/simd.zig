@@ -70,26 +70,37 @@ fn refuseRegion(sink: *Sink, module: *const mir.Module, report: *const regions.R
 const Costs = struct {
     gpa: Allocator,
     operations: std.ArrayList(target.Operation) = .empty,
-    bits: u16,
 
-    fn add(self: *Costs, name: []const u8, alignment: ?u32) !void {
-        try self.operations.append(self.gpa, .{ .id = @enumFromInt(self.operations.items.len), .name = name, .kind = .float, .bits = self.bits, .alignment = alignment });
+    fn add(self: *Costs, name: []const u8, bits: u16, alignment: ?u32, source_bits: ?u16) !void {
+        try self.operations.append(self.gpa, .{ .id = @enumFromInt(self.operations.items.len), .name = name, .kind = .float, .bits = bits, .alignment = alignment, .source_bits = source_bits });
+    }
+
+    fn canonical(self: *Costs, bits: u16) !void {
+        try self.add("uno", bits, null, null);
+        try self.add("select", bits, null, null);
     }
 
     fn instruction(self: *Costs, f: *const mir.Mir, id: mir.InstId) !void {
         const tag = f.tagOf(id);
+        const ty = f.typeOf(id);
         switch (tag) {
-            .add, .sub, .mul, .div => if (f.typeOf(id).isFloat()) {
-                try self.add(@tagName(tag), null);
-                // Each computed floating result is canonicalized by emission.
-                try self.add("uno", null);
-                try self.add("select", null);
+            .add, .sub, .mul, .div => if (ty.floatBits()) |bits| {
+                try self.add(@tagName(tag), bits, null, null);
+                try self.canonical(bits);
             },
-            .neg => if (f.typeOf(id).isFloat()) try self.add("neg", null),
+            .neg => if (ty.floatBits()) |bits| try self.add("neg", bits, null, null),
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
-                if (f.typeOf(f.binaryOf(id).lhs).isFloat()) try self.add(@tagName(tag)[4..], null);
+                if (f.typeOf(f.binaryOf(id).lhs).floatBits()) |bits| try self.add(@tagName(tag)[4..], bits, null, null);
             },
-            .int_to_float, .float_extend, .float_truncate => try self.add(@tagName(tag), null),
+            .int_to_float => {
+                const source = f.typeOf(f.unaryOf(id)).integerInfo().?;
+                try self.add(if (source.signed) "sitofp" else "uitofp", ty.floatBits().?, null, source.bits);
+            },
+            .float_extend, .float_truncate => {
+                const bits = ty.floatBits().?;
+                try self.add(@tagName(tag), bits, null, f.typeOf(f.unaryOf(id)).floatBits().?);
+                try self.canonical(bits);
+            },
             else => {},
         }
     }
@@ -140,8 +151,8 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 result.ready = false;
                 continue;
             }
-            var body: Costs = .{ .gpa = retained, .bits = @intCast(region.accesses[0].bytes * 8) };
-            for (region.accesses) |access| try body.add(if (access.writes) "store" else "load", @intCast(access.bytes));
+            var body: Costs = .{ .gpa = retained };
+            for (region.accesses) |access| try body.add(if (access.writes) "store" else "load", @intCast(access.bytes * 8), @intCast(access.bytes), null);
             for (region.blocks) |block| for (function.instsOf(block)) |id| try body.instruction(function, id);
             if (report.functions) |functions| for (functions.recipes) |recipe| {
                 const callee = module.functionOf(recipe.function);

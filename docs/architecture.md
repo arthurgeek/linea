@@ -2752,11 +2752,13 @@ as a stream; only the bounded module header is retained.
 `target_info.zig` reads the target triple, data layout and optional CPU/features
 from a fixed C probe compiled by the same production `cc`. LLVM receives those
 facts through a target-planning helper that queries fixed vector widths and
-instruction costs. Lane admission is complete before the cost query. The
-current helper proposes a width and a single packet per iteration. The
-outcome cache stamps the
-optimizer, preparation code and canonical target facts; an unsuccessful target
-probe disables both reuse and publication. Probe and Transform inputs use
+instruction costs. Lane admission is complete before the cost query. Each
+operation carries its own numeric width, and conversions carry both widths.
+LLVM costs each cast using its source and destination types. The fixed-width
+candidate range fits the widest operation, including its conversion operands.
+The helper proposes a width and a single packet per iteration. The outcome
+cache stamps the optimizer, preparation code and canonical target facts. An
+unsuccessful target probe disables reuse and publication. Probe and Transform inputs use
 exclusively created temporary files passed as regular stdin, preserving tool
 selection through the caller's PATH and working directory without overwriting
 unrelated output siblings.
