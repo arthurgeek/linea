@@ -1,0 +1,47 @@
+Two divergent calls share the packet budget. Check the native step count,
+commit and scalar restart when both calls complete, complete exactly at zero
+remaining budget, or require replay. The oracle rejects bypassing the budget,
+publishing an exhausted packet, and restarting after the first uncommitted lane.
+
+  $ fixtures="$LINEA_ROOT/tests/cmd/fixtures/lane_regions"
+  $ linea emit-mlir "$fixtures/divergent_replay.lin" > packet.mlir
+  $ for mutation in baseline budget commit resume; do
+  >     awk -v mutation="$mutation" -f "$fixtures/divergent_replay.awk" packet.mlir > observed.mlir || exit 1
+  >     mlir-opt observed.mlir --convert-scf-to-cf --convert-vector-to-llvm --convert-arith-to-llvm --convert-cf-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts -o observed.llvm || exit 1
+  >     mlir-translate --mlir-to-llvmir observed.llvm -o observed.ll || exit 1
+  >     expected=91; test "$mutation" != baseline || expected=0
+  >     for opt in 0 3; do
+  >         cc ${LINEA_SANITIZE:+-fsanitize=$LINEA_SANITIZE} "-O$opt" -fno-vectorize -fno-slp-vectorize -Wno-override-module -std=c99 -Wall -Wextra -Werror -pedantic "$fixtures/divergent_replay.c" -x ir observed.ll -x none "$LINEA_RUNTIME" -lpthread -lm -o observed > build.log 2>&1 || { cat build.log; exit 1; }
+  >         status=0; ./observed || status=$?
+  >         test "$status" = "$expected" || { echo "$mutation -O$opt exited $status, expected $expected"; exit 1; }
+  >     done
+  > done
+
+Lane zero finishes its loop and fails division. Subtracting one from the
+second lane's Float32 value rounds to the original value, so its loop cannot
+finish. The packed traversal must report lane zero's failure in scalar order.
+
+  $ LINEA_REAL_CC=$(command -v cc); export LINEA_REAL_CC
+  $ mkdir no-vectorizers; cp "$fixtures/no_vectorizers_cc.sh" no-vectorizers/cc; chmod +x no-vectorizers/cc
+  $ cp "$fixtures/divergent_nonprogress.lin" packed.lin
+  $ sed 's/@simd //g' packed.lin > ordinary.lin
+  $ for opt in 0 3; do
+  >     for mode in ordinary packed; do
+  >         PATH="$PWD/no-vectorizers:$PATH" linea build --check-storage "-O$opt" "$mode.lin" -o "$mode" || exit 1
+  >         status=0
+  >         sh -c 'timeout -k 2 10 "./$1" > "$1.out" 2> "$1.err"; exit "$?"' sh "$mode" 2>/dev/null || status=$?
+  >         test "$status" = 134 || { echo "$mode -O$opt exited $status, expected division failure"; exit 1; }
+  >     done
+  >     grep -q 'linea: division by zero at ' packed.err || exit 1
+  >     sed 's/packed[.]lin/ordinary.lin/g' packed.err > normalized.err
+  >     cmp ordinary.err normalized.err || exit 1
+  > done
+
+Removing the budget condition leaves the second lane executing indefinitely.
+
+  $ linea emit-mlir packed.lin > nonprogress.mlir
+  $ awk -v mutation=budget -f "$fixtures/divergent_replay.awk" nonprogress.mlir > observed.mlir
+  $ mlir-opt observed.mlir --convert-scf-to-cf --convert-vector-to-llvm --convert-arith-to-llvm --convert-cf-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts -o observed.llvm
+  $ mlir-translate --mlir-to-llvmir observed.llvm -o observed.ll
+  $ cc ${LINEA_SANITIZE:+-fsanitize=$LINEA_SANITIZE} -O3 -fno-vectorize -fno-slp-vectorize -Wno-override-module -std=c99 -Wall -Wextra -Werror -pedantic "$fixtures/divergent_replay.c" -x ir observed.ll -x none "$LINEA_RUNTIME" -lpthread -lm -o late-mutant > build.log 2>&1 || { cat build.log; exit 1; }
+  $ status=0; timeout -k 2 5 ./late-mutant || status=$?; test "$status" = 124
