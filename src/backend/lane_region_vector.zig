@@ -155,7 +155,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             if (access.instruction.index() >= f.insts.len or access.address.index() >= f.insts.len or access.storage.index() >= f.locals.len) return .{ .row = row, .reason = .access };
             const storage_type = module.types.get(f.locals[access.storage.index()]);
             if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
-            if (access.stride != access.bytes or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !f.typeOf(access.instruction).isFloat()) return .{ .row = row, .reason = .access };
+            if (access.stride != access.bytes or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !lanes.scalarValue(f.typeOf(access.instruction))) return .{ .row = row, .reason = .access };
             if (module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or module.layoutOf(f.locals[access.storage.index()]).size != access.extent or module.layoutOf(f.locals[access.storage.index()]).alignment < access.bytes) return .{ .row = row, .reason = .access };
             if (f.tagOf(access.address) != .field_addr) return .{ .row = row, .reason = .access };
             const projection = f.fieldAddrOf(access.address);
@@ -216,9 +216,6 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     }
     // Only numeric SSA feeding observable stores is emitted. Address offsets,
     // source control counters and dead pure expressions retain no lane values.
-    const live = try gpa.alloc(bool, f.insts.len);
-    defer gpa.free(live);
-    try regions.storedValues(gpa, f, region.accesses, region.loads, live);
     var temporary: u64 = 0;
     var operations: vector.Operations = .{ .w = writer, .width = width, .temporary = &temporary, .prefix = region.header };
     const loaded_slots = try gpa.alloc(bool, f.locals.len);
@@ -229,7 +226,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
     };
     for (region.blocks) |body| for (f.instsOf(body)) |id| {
-        if (!live[id.index()] or f.tagOf(id) != .load or region.roles[id.index()] != .uniform or
+        if (f.tagOf(id) != .load or region.roles[id.index()] != .uniform or
             region.loads[id.index()] != null or !lanes.scalarValue(f.typeOf(id))) continue;
         const local = f.localOf(id);
         const uniform = Value.named("%l{d}_uniform{d}", .{ n, local.index() }, f.typeOf(id), .uniform);
@@ -253,7 +250,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     for (region.blocks) |body| for (f.instsOf(body)) |id| {
         internal[id.index()] = true;
     };
-    for (live, 0..) |used, ordinal| if (used and !internal[ordinal]) {
+    for (region.roles, 0..) |role, ordinal| if (role != null and !internal[ordinal]) {
         const id: mir.InstId = .at(@intCast(ordinal));
         std.debug.assert(f.tagOf(id) == .constant);
         values[ordinal] = Value.named("%v{d}", .{ordinal}, f.typeOf(id), .uniform);
@@ -263,7 +260,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         for (f.instsOf(body)) |id| {
             if (accesses[id.index()]) |ordinal| {
                 const access = region.accesses[ordinal];
-                if (!access.writes and !live[id.index()]) continue;
+                if (!access.writes and region.roles[id.index()] == null) continue;
                 const projection = f.fieldAddrOf(access.address);
                 try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), access.offset });
                 try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
@@ -274,19 +271,42 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     try context.writeValue(projection.base);
                 }
                 try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
-                var type_buffer: [40]u8 = undefined;
                 const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), .varying);
-                const ty = operations.valueType(&type_buffer, result);
+                var value_buffer: [40]u8 = undefined;
+                const value_type = operations.valueType(&value_buffer, result);
+                var storage_buffer: [40]u8 = undefined;
+                var storage_writer = std.Io.Writer.fixed(&storage_buffer);
+                const needs_conversion = result.ty == .bool_ or (result.ty.integerInfo() != null and access.bytes < 8);
+                const storage_type = if (needs_conversion) ty: {
+                    try storage_writer.print("vector<{d}xi{d}>", .{ width, access.bytes * 8 });
+                    break :ty storage_writer.buffered();
+                } else value_type;
                 if (access.writes) {
                     const value = try operations.promote(values[f.binaryOf(id).rhs.index()].?, .varying);
-                    try writer.print("    llvm.store {s}, %l{d}_pointer{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ value.text(), n, id.index(), access.bytes, ty });
+                    const stored = if (needs_conversion) converted: {
+                        const temporary_store = operations.fresh(result.ty, .varying);
+                        const conversion = if (result.ty == .bool_) "extui" else "trunci";
+                        try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ temporary_store.text(), conversion, value.text(), value_type, storage_type });
+                        break :converted temporary_store;
+                    } else value;
+                    try writer.print("    llvm.store {s}, %l{d}_pointer{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ stored.text(), n, id.index(), access.bytes, storage_type });
                 } else {
-                    try writer.print("    {s} = llvm.load %l{d}_pointer{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{ result.text(), n, id.index(), access.bytes, ty });
+                    const loaded = if (needs_conversion) operations.fresh(result.ty, .varying) else result;
+                    try writer.print("    {s} = llvm.load %l{d}_pointer{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{ loaded.text(), n, id.index(), access.bytes, storage_type });
+                    if (result.ty == .bool_) {
+                        // A Bool in storage uses a byte. Match scalar loading's
+                        // normalization of any nonzero byte to true.
+                        const zero = operations.fresh(result.ty, .varying);
+                        try writer.print("    {s} = arith.constant dense<0> : {s}\n    {s} = arith.cmpi ne, {s}, {s} : {s}\n", .{ zero.text(), storage_type, result.text(), loaded.text(), zero.text(), storage_type });
+                    } else if (needs_conversion) {
+                        const conversion = if (result.ty.integerInfo().?.signed) "extsi" else "extui";
+                        try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ result.text(), conversion, loaded.text(), storage_type, value_type });
+                    }
                     values[id.index()] = result;
                 }
                 continue;
             }
-            if (!live[id.index()]) continue;
+            if (region.roles[id.index()] == null) continue;
             if (positions[id.index()] or (f.tagOf(id) == .load and f.localOf(id) == region.counter)) {
                 if (index_vector == null) {
                     const offsets = operations.fresh(.u64, .varying);

@@ -71,13 +71,13 @@ const Costs = struct {
     gpa: Allocator,
     operations: std.ArrayList(target.Operation) = .empty,
 
-    fn add(self: *Costs, name: []const u8, bits: u16, alignment: ?u32, source_bits: ?u16) !void {
-        try self.operations.append(self.gpa, .{ .id = @enumFromInt(self.operations.items.len), .name = name, .kind = .float, .bits = bits, .alignment = alignment, .source_bits = source_bits });
+    fn add(self: *Costs, name: []const u8, kind: target.NumericKind, bits: u16, alignment: ?u32, source_bits: ?u16) !void {
+        try self.operations.append(self.gpa, .{ .id = @enumFromInt(self.operations.items.len), .name = name, .kind = kind, .bits = bits, .alignment = alignment, .source_bits = source_bits });
     }
 
     fn canonical(self: *Costs, bits: u16) !void {
-        try self.add("uno", bits, null, null);
-        try self.add("select", bits, null, null);
+        try self.add("uno", .float, bits, null, null);
+        try self.add("select", .float, bits, null, null);
     }
 
     fn instruction(self: *Costs, f: *const mir.Mir, id: mir.InstId) !void {
@@ -85,20 +85,26 @@ const Costs = struct {
         const ty = f.typeOf(id);
         switch (tag) {
             .add, .sub, .mul, .div => if (ty.floatBits()) |bits| {
-                try self.add(@tagName(tag), bits, null, null);
+                try self.add(@tagName(tag), .float, bits, null, null);
                 try self.canonical(bits);
             },
-            .neg => if (ty.floatBits()) |bits| try self.add("neg", bits, null, null),
+            .neg => if (ty.floatBits()) |bits| try self.add("neg", .float, bits, null, null),
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
-                if (f.typeOf(f.binaryOf(id).lhs).floatBits()) |bits| try self.add(@tagName(tag)[4..], bits, null, null);
+                const operand = f.typeOf(f.binaryOf(id).lhs);
+                if (operand.floatBits()) |bits| {
+                    try self.add(@tagName(tag)[4..], .float, bits, null, null);
+                } else if (operand == .bool_ or operand.integerInfo() != null) {
+                    const name = @import("../backend/lane_vector.zig").integerPredicate(tag, operand);
+                    try self.add(name, .integer, if (operand == .bool_) 1 else 64, null, null);
+                }
             },
             .int_to_float => {
                 const source = f.typeOf(f.unaryOf(id)).integerInfo().?;
-                try self.add(if (source.signed) "sitofp" else "uitofp", ty.floatBits().?, null, source.bits);
+                try self.add(if (source.signed) "sitofp" else "uitofp", .float, ty.floatBits().?, null, source.bits);
             },
             .float_extend, .float_truncate => {
                 const bits = ty.floatBits().?;
-                try self.add(@tagName(tag), bits, null, f.typeOf(f.unaryOf(id)).floatBits().?);
+                try self.add(@tagName(tag), .float, bits, null, f.typeOf(f.unaryOf(id)).floatBits().?);
                 try self.canonical(bits);
             },
             else => {},
@@ -152,8 +158,13 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 continue;
             }
             var body: Costs = .{ .gpa = retained };
-            for (region.accesses) |access| try body.add(if (access.writes) "store" else "load", @intCast(access.bytes * 8), @intCast(access.bytes), null);
-            for (region.blocks) |block| for (function.instsOf(block)) |id| try body.instruction(function, id);
+            for (region.accesses) |access| {
+                const kind: target.NumericKind = if (function.typeOf(access.instruction).isFloat()) .float else .integer;
+                try body.add(if (access.writes) "store" else "load", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+            }
+            for (region.blocks) |block| for (function.instsOf(block)) |id| {
+                if (region.roles[id.index()] != null) try body.instruction(function, id);
+            };
             if (report.functions) |functions| for (functions.recipes) |recipe| {
                 const callee = module.functionOf(recipe.function);
                 const plan = &functions.plans[recipe.plan.index()];

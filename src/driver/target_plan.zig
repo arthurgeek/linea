@@ -198,7 +198,7 @@ fn validateRequest(gpa: Allocator, request: Request) !void {
         for (region.operations) |operation| {
             if (operation.name.len == 0 or
                 (operation.kind == .float and operation.bits != 32 and operation.bits != 64) or
-                (operation.kind == .integer and operation.bits != 8 and operation.bits != 16 and operation.bits != 32 and operation.bits != 64)) return error.InvalidRequest;
+                (operation.kind == .integer and operation.bits != 1 and operation.bits != 8 and operation.bits != 16 and operation.bits != 32 and operation.bits != 64)) return error.InvalidRequest;
             const widening = std.mem.eql(u8, operation.name, "float_extend");
             const narrowing = std.mem.eql(u8, operation.name, "float_truncate");
             const int_cast = std.mem.eql(u8, operation.name, "sitofp") or std.mem.eql(u8, operation.name, "uitofp");

@@ -100,6 +100,19 @@ pub const Value = struct {
     }
 };
 
+pub fn integerPredicate(tag: mir.Inst.Tag, ty: TypeId) []const u8 {
+    const signed = if (ty.integerInfo()) |integer| integer.signed else false;
+    return switch (tag) {
+        .cmp_eq => "eq",
+        .cmp_ne => "ne",
+        .cmp_lt => if (signed) "slt" else "ult",
+        .cmp_le => if (signed) "sle" else "ule",
+        .cmp_gt => if (signed) "sgt" else "ugt",
+        .cmp_ge => if (signed) "sge" else "uge",
+        else => unreachable,
+    };
+}
+
 /// Shared primitive vector/scalar text for lifted functions and loop bodies.
 /// Semantic admission, SSA operands and target shape are supplied by consumers.
 pub const Operations = struct {
@@ -215,7 +228,6 @@ pub const Operations = struct {
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                 const a = try self.promote(operands[0].?, role);
                 const b = try self.promote(operands[1].?, role);
-                const signed = if (a.ty.integerInfo()) |integer| integer.signed else false;
                 const predicate = if (a.ty.isFloat()) switch (tag) {
                     .cmp_eq => "oeq",
                     .cmp_ne => "une",
@@ -224,15 +236,7 @@ pub const Operations = struct {
                     .cmp_gt => "ogt",
                     .cmp_ge => "oge",
                     else => unreachable,
-                } else switch (tag) {
-                    .cmp_eq => "eq",
-                    .cmp_ne => "ne",
-                    .cmp_lt => if (signed) "slt" else "ult",
-                    .cmp_le => if (signed) "sle" else "ule",
-                    .cmp_gt => if (signed) "sgt" else "ugt",
-                    .cmp_ge => if (signed) "sge" else "uge",
-                    else => unreachable,
-                };
+                } else integerPredicate(tag, a.ty);
                 var operand_buffer: [40]u8 = undefined;
                 try self.w.print("    {s} = arith.cmp{s} {s}, {s}, {s} : {s}\n", .{ result.text(), if (a.ty.isFloat()) "f" else "i", predicate, a.text(), b.text(), self.valueType(&operand_buffer, a) });
             },

@@ -45,6 +45,7 @@ pub const Region = struct {
     calls: []const mir.InstId,
     /// Exact same-block named snapshots used by the vector consumer.
     loads: []const ?mir.InstId,
+    /// Roles are retained for the numerical values required by stores.
     roles: []const ?lanes.Role,
 };
 pub const Report = struct {
@@ -178,7 +179,7 @@ fn refused(report: *Report, reason: Reason, instruction: mir.InstId) Report {
 
 /// Mark only value dependencies of the proved stores. The region proof
 /// independently accounts for checks and effects before this slice is used.
-pub fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, loads: []const ?mir.InstId, live: []bool) Allocator.Error!void {
+fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, loads: []const ?mir.InstId, live: []bool) Allocator.Error!void {
     @memset(live, false);
     var work: std.ArrayList(mir.InstId) = .empty;
     defer work.deinit(gpa);
@@ -591,7 +592,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         .readonly_parameter
                     else
                         return refused(&report, .unsupported_access, id);
-                    if (module.types.get(ty) != .array or module.types.get(ty).array.element != f.typeOf(id) or !f.typeOf(id).isFloat()) return refused(&report, .unsupported_access, id);
+                    if (module.types.get(ty) != .array or module.types.get(ty).array.element != f.typeOf(id) or !lanes.scalarValue(f.typeOf(id))) return refused(&report, .unsupported_access, id);
                     const extent = module.layoutOf(ty).size;
                     const bytes = module.layoutOf(f.typeOf(id)).size;
                     const expression = prepared.linear(projection.offset) orelse return refused(&report, .unsupported_access, projection.offset);
@@ -669,6 +670,13 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     if (requests.items.len != 0) {
         report.functions = try lanes.analyzeMany(gpa, module, requests.items, known);
         if (report.functions.?.outcome == .refused) return refused(&report, .numerical, calls.items[report.functions.?.failed_request.?.index()]);
+    }
+    if (live == null) {
+        live = try temporary.alloc(bool, f.insts.len);
+        try storedValues(temporary, f, accesses.items, loads, live.?);
+    }
+    for (roles, live.?) |*role, needed| {
+        if (!needed) role.* = null;
     }
     report.outcome = .{ .accepted = .{ .entry = preheader, .first = first, .count = limit - first, .header = header, .latch = latch, .exit = exit, .counter = counter, .position = position, .state_counter = if (report.induction) |proof| proof.outcome.accepted.state else null, .payloads = if (report.induction) |proof| proof.outcome.accepted.payloads else &.{}, .initialize = initialize, .step = step, .blocks = try blocks.toOwnedSlice(retained), .accesses = try accesses.toOwnedSlice(retained), .calls = try calls.toOwnedSlice(retained), .loads = loads, .roles = try retained.dupe(?lanes.Role, roles) } };
     return report;

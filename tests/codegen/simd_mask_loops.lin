@@ -1,0 +1,36 @@
+import std.bench
+import std.mem
+
+fn compare(left: [Float32; 9], right: [Float32; 9], reference: [Bool; 9]) -> [Bool; 9] {
+    var result: [Bool; 9] = mem.filled(false)
+    for index in UInt64(0)..9 {
+        let less = left[index] < right[index]
+        result[index] = less != reference[index]
+    }
+    result
+}
+
+fn compare_integer(left: [Int8; 9], right: [Int8; 9]) -> [Bool; 9] {
+    var result: [Bool; 9] = mem.filled(false)
+    for index in UInt64(0)..9 {
+        result[index] = left[index] < right[index]
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    let left: @simd [Float32; 9] = bench.black_box([Float32(-1.0), 2.0, 0.0, -0.0, 1.0, Float32.from_bits(2143289345), 2.0, -1.0, 4.0])
+    let right: [Float32; 9] = bench.black_box([Float32(0.0), 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, -2.0, 5.0])
+    let reference: [Bool; 9] = bench.black_box([false, false, true, false, true, true, true, false, false])
+    let integers: @simd [Int8; 9] = bench.black_box([Int8(-128), 127, -1, 0, 1, 5, -18, 0, 126])
+    let limits: [Int8; 9] = bench.black_box([Int8(127), -128, 0, -1, 1, 5, 1, 0, 127])
+    let floats_ok: [Bool; 9] = [true, false, true, false, false, true, true, false, true]
+    let integers_ok: [Bool; 9] = [true, false, true, false, false, false, true, false, true]
+    let floats = compare(left, right, reference)
+    let signed = compare_integer(integers, limits)
+    if floats == floats_ok && signed == integers_ok {
+        0
+    } else {
+        1
+    }
+}

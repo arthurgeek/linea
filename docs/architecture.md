@@ -2566,6 +2566,12 @@ reuse scalar storage rules and run once before the packet loop. Lifted helpers
 receive those arguments as scalars and broadcast them at operations that need
 a value in each lane.
 
+The region proof applies the same extent and dependence checks to Boolean and
+integer array cells. Boolean predicates use one SSA bit per lane and store
+normalized bytes. Packed loads normalize Boolean bytes and widen stored
+integers according to their signedness. The store-value slice is shared by
+vector emission and numerical cost collection after effects have been checked.
+
 An internal aggregate call in final return position can write directly into the
 caller's fresh return destination when its exact type agrees. The emitter
 recognizes either a direct return or a final copy into an owned result slot

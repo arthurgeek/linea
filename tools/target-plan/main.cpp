@@ -83,7 +83,21 @@ static Type *numericType(LLVMContext &ctx, bool fp, unsigned bits, unsigned lane
   Type *scalar = fp ? (bits == 32 ? Type::getFloatTy(ctx) : Type::getDoubleTy(ctx)) : Type::getIntNTy(ctx, bits);
   return lanes == 1 ? scalar : FixedVectorType::get(scalar, lanes);
 }
+static CmpInst::Predicate integerPredicate(StringRef op) {
+  if (op == "eq") return CmpInst::ICMP_EQ;
+  if (op == "ne") return CmpInst::ICMP_NE;
+  if (op == "lt" || op == "slt") return CmpInst::ICMP_SLT;
+  if (op == "sle") return CmpInst::ICMP_SLE;
+  if (op == "sgt") return CmpInst::ICMP_SGT;
+  if (op == "sge") return CmpInst::ICMP_SGE;
+  if (op == "ult") return CmpInst::ICMP_ULT;
+  if (op == "ule") return CmpInst::ICMP_ULE;
+  if (op == "ugt") return CmpInst::ICMP_UGT;
+  if (op == "uge") return CmpInst::ICMP_UGE;
+  return CmpInst::BAD_ICMP_PREDICATE;
+}
 static bool supported(StringRef op, bool fp) {
+  if (!fp && integerPredicate(op) != CmpInst::BAD_ICMP_PREDICATE) return true;
   if (castOpcode(op)) return fp;
   if (op == "load" || op == "store" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
@@ -104,10 +118,10 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
       c = tti.getMemoryOpCost(op.name == "load" ? Instruction::Load : Instruction::Store, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput);
     } else if (op.name == "broadcast") {
       c = lanes == 1 ? InstructionCost(0) : tti.getShuffleCost(TargetTransformInfo::SK_Broadcast, cast<VectorType>(ty), cast<VectorType>(ty));
-    } else if (op.name == "eq" || op.name == "ne" || op.name == "lt" || op.name == "le" || op.name == "gt" || op.name == "ge" || op.name == "uno" || op.name == "select") {
+    } else if ((!op.fp && integerPredicate(op.name) != CmpInst::BAD_ICMP_PREDICATE) || op.name == "eq" || op.name == "ne" || op.name == "lt" || op.name == "le" || op.name == "gt" || op.name == "ge" || op.name == "uno" || op.name == "select") {
       const bool fp = op.fp;
       const unsigned opcode = op.name == "select" ? Instruction::Select : fp ? Instruction::FCmp : Instruction::ICmp;
-      const auto pred = fp ? (op.name == "eq" ? CmpInst::FCMP_OEQ : op.name == "ne" ? CmpInst::FCMP_UNE : op.name == "le" ? CmpInst::FCMP_OLE : op.name == "gt" ? CmpInst::FCMP_OGT : op.name == "ge" ? CmpInst::FCMP_OGE : op.name == "uno" ? CmpInst::FCMP_UNO : CmpInst::FCMP_OLT) : (op.name == "eq" ? CmpInst::ICMP_EQ : CmpInst::ICMP_SLT);
+      const auto pred = fp ? (op.name == "eq" ? CmpInst::FCMP_OEQ : op.name == "ne" ? CmpInst::FCMP_UNE : op.name == "le" ? CmpInst::FCMP_OLE : op.name == "gt" ? CmpInst::FCMP_OGT : op.name == "ge" ? CmpInst::FCMP_OGE : op.name == "uno" ? CmpInst::FCMP_UNO : CmpInst::FCMP_OLT) : integerPredicate(op.name);
       c = tti.getCmpSelInstrCost(opcode, ty, predicate, pred, TargetTransformInfo::TCK_RecipThroughput);
     } else {
       unsigned opcode = op.name == "add" ? Instruction::Add : op.name == "sub" ? Instruction::Sub : Instruction::Mul;
@@ -164,7 +178,7 @@ int main() {
       const auto kind = string(*o, "kind");
       op.fp = kind == "float";
       op.bits = id(*o, "bits");
-      require((op.fp && (op.bits == 32 || op.bits == 64)) || (kind == "integer" && integerBits(op.bits)), "unsupported_protocol_type");
+      require((op.fp && (op.bits == 32 || op.bits == 64)) || (kind == "integer" && (op.bits == 1 || integerBits(op.bits))), "unsupported_protocol_type");
       if (const unsigned opcode = castOpcode(op.name)) {
         op.sourceBits = id(*o, "source_bits");
         require(op.fp && (opcode == Instruction::FPExt ? op.sourceBits == 32 && op.bits == 64
