@@ -197,10 +197,10 @@ fn make_palette() -> Palette {
     colors
 }
 
-fn escape_tile(real: RealTile, imaginary: Float32) -> RealTile {
-    var escapes: RealTile = mem.filled(0.0)
+fn escape_tile(real: RealTile, imaginary: Float32) -> [UInt8; tile_width] {
+    var escapes: [UInt8; tile_width] = mem.filled(0)
     for x in UInt64(0)..tile_width {
-        escapes[x] = fractal.visible_escape_rounds(real[x], imaginary)
+        escapes[x] = UInt8(fractal.visible_escape_rounds(real[x], imaginary))
     }
     escapes
 }

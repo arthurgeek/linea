@@ -204,6 +204,11 @@ Row-band locking reduced the opening-view median generation from
 stayed near 120 FPS. The 100× and deepest boundary views showed no repeatable
 cadence improvement from locking alone.
 
+Storing tile escape counts as bytes moved the checked conversion into the
+SIMD packet and kept four lanes per packet. In four matched runs per build,
+the 100× boundary rose from 96.97–98.50 FPS to 99.13–100.38 FPS. The
+deepest-boundary cadence ranges overlapped.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching
