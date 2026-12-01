@@ -2883,7 +2883,10 @@ and link it with the runtime. Device image preparation also runs `spirv-val`;
 the shared Tool enumeration owns command spelling and outcome-cache stamps.
 Admitted source-loop regions carry explicit vector loads, operations and
 stores before dialect conversion. LLVM can optimize this vector IR at the
-selected `cc` optimization level. Standard-library mask comparisons and
+selected `cc` optimization level. A numerical bitcast reinterprets each
+lane at its scalar bit width, with integer widening outside the bitcast.
+The bitcast observes the canonical representation of any computed NaN.
+Standard-library mask comparisons and
 selection use the same region lowering as user-written loops. Whole-array
 arithmetic enters that lowering through ordinary counted MIR. The GPU backend
 uses its independent device profile on the same verified MIR. Requested and

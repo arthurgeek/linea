@@ -773,7 +773,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 else => {
                     const operands: [2]?Value = switch (f.tagOf(id)) {
                         .constant => .{ null, null },
-                        .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate => .{ values[f.unaryOf(id).index()].?, null },
+                        .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast => .{ values[f.unaryOf(id).index()].?, null },
                         else => blk: {
                             const pair = f.binaryOf(id);
                             break :blk .{ values[pair.lhs.index()].?, values[pair.rhs.index()].? };

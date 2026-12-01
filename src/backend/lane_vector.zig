@@ -475,7 +475,7 @@ pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?Capa
                 .store, .call, .call_indirect => true,
                 .add, .sub, .mul, .div, .rem, .neg => f.typeOf(id).isFloat() or lanes.integerArithmetic(f, id),
                 .check => lanes.packetCheck(f, id),
-                .int_to_float, .float_extend, .float_truncate => true,
+                .int_to_float, .float_extend, .float_truncate, .bit_cast => true,
                 .float_to_int => f.typeOf(id).integerInfo() != null,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => lanes.scalarValue(f.typeOf(f.binaryOf(id).lhs)),
                 else => false,
@@ -847,8 +847,8 @@ pub const Operations = struct {
                 const from = self.valueType(&from_buffer, value);
                 var word_buffer: [40]u8 = undefined;
                 const narrow = floating.shapedType(&word_buffer, "i32", self.shape(role));
-                // Verified MIR pairs each float with its exact unsigned
-                // word. Integer computation slots are widened separately.
+                // The MIR verifier pairs each float with its exact unsigned
+                // word. Widening the result is separate from reinterpreting it.
                 if (value.ty == .f32) {
                     const bits = self.fresh(result.ty, role);
                     try self.w.print("    {s} = arith.bitcast {s} : {s} to {s}\n", .{ bits.text(), value.text(), from, narrow });
@@ -1412,7 +1412,7 @@ const Function = struct {
             else => {
                 const operands: [2]?Value = switch (tag) {
                     .constant => .{ null, null },
-                    .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate => .{ self.values[self.f.unaryOf(id).index()].?, null },
+                    .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast => .{ self.values[self.f.unaryOf(id).index()].?, null },
                     else => blk: {
                         const pair = self.f.binaryOf(id);
                         break :blk .{ self.values[pair.lhs.index()].?, self.values[pair.rhs.index()].? };
