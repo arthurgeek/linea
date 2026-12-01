@@ -328,10 +328,7 @@ test "a failed listener close ends serving with close" {
 // started worker task is joined before `serve_workers` returns. When the task
 // that keeps the listener cannot be made, this thread serves alone.
 pub fn serve_workers[L: Acceptor + io.Close + Owned + Shareable + Isolated, H: Owned + Shareable + Copyable + fn(sink connection: Connection, peer: Address)](sink listener: L, handler: H, policy: task.Policy = .Threads(128), connections: Option[UInt64] = .None) -> Result[(), ServeError] where L.CloseError: Into[io.IoError] {
-    let workers = match copy(policy) {
-        Sequential => 1,
-        Threads(count) => count,
-    }
+    let workers = policy.worker_limit()
     if workers == 0 {
         let _closed = listener.close()
         return .Ok(())

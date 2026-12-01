@@ -81,18 +81,16 @@ typedef struct {
     uint64_t texture_width;
     uint64_t texture_height;
     SDL_WindowID id;
-    uint64_t sample_at;
-    uint64_t frame_count;
-    uint64_t last_frame_ns;
-    double fps;
     uint8_t mode;
     bool watched;
     bool presenting;
-    char overlay[96];
-    char sizes[128];
+    bool hud_dirty;
+    char overlay[144];
+    char detail[144];
 } MandelbrotWindow;
 
 static bool draw_window(MandelbrotWindow *view) {
+    static const char controls[] = "Drag pan | Scroll zoom | R reset | 1 CPU | 2 GPU | 3 SIMD";
     if (!view->texture || view->presenting) return true;
     int w, h;
     if (!SDL_GetRenderOutputSize(view->renderer, &w, &h)) return false;
@@ -100,17 +98,20 @@ static bool draw_window(MandelbrotWindow *view) {
     view->presenting = true;
     const float density = SDL_GetWindowPixelDensity(view->window);
     const float scale = density > 1.0f ? density : 1.0f;
-    const float label_width = 12.0f + 8.0f * SDL_max(strlen(view->overlay), strlen(view->sizes));
+    const size_t columns = SDL_max(strlen(controls), SDL_max(strlen(view->overlay), strlen(view->detail)));
+    const float label_width = 16.0f + 8.0f * columns;
     bool ok = SDL_SetRenderDrawColor(view->renderer, 9, 7, 28, 255) &&
               SDL_RenderClear(view->renderer) &&
               SDL_RenderTexture(view->renderer, view->texture, NULL, NULL) &&
               SDL_SetRenderScale(view->renderer, scale, scale) &&
-              SDL_RenderFillRect(view->renderer, &(SDL_FRect){ 8, 8, label_width, 32 }) &&
+              SDL_RenderFillRect(view->renderer, &(SDL_FRect){ 8, 8, label_width, 64 }) &&
               SDL_SetRenderDrawColor(view->renderer, 255, 255, 255, 255) &&
-              SDL_RenderDebugText(view->renderer, 14, 15, view->overlay) &&
-              SDL_RenderDebugText(view->renderer, 14, 25, view->sizes);
+              SDL_RenderDebugText(view->renderer, 16, 16, view->overlay) &&
+              SDL_RenderDebugText(view->renderer, 16, 32, view->detail) &&
+              SDL_RenderDebugText(view->renderer, 16, 48, controls);
     ok = SDL_SetRenderScale(view->renderer, 1.0f, 1.0f) && ok && SDL_RenderPresent(view->renderer);
     view->presenting = false;
+    if (ok) view->hud_dirty = false;
     return ok;
 }
 
@@ -174,7 +175,8 @@ int32_t mandelbrot_sdl_dimensions(uint64_t handle, uint64_t *width, uint64_t *he
 
 int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t length,
                             uint64_t width, uint64_t height, uint8_t mode,
-                            uint64_t samples, uint64_t generation_ns, uint8_t flags) {
+                            uint64_t samples, uint64_t generation_ns, uint64_t worker_limit,
+                            uint8_t flags) {
     static const char *modes[] = { "CPU", "Vulkan", "CPU SIMD" };
     MandelbrotWindow *view = (MandelbrotWindow *)(uintptr_t)handle;
     if (!pixels || !width || !height || width > INT_MAX / 4 || height > INT_MAX ||
@@ -183,8 +185,9 @@ int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t len
     if (!SDL_GetRenderOutputSize(view->renderer, &drawable_width, &drawable_height)) return 2;
     if (width != (uint64_t)drawable_width || height != (uint64_t)drawable_height) return 0;
 
+    const bool resized = !view->texture || width != view->texture_width || height != view->texture_height;
     uint64_t upload_started = SDL_GetTicksNS();
-    if (!view->texture || width != view->texture_width || height != view->texture_height) {
+    if (resized) {
         SDL_Texture *texture = SDL_CreateTexture(view->renderer, SDL_PIXELFORMAT_RGBA32,
                                                 SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
         if (!texture) return 2;
@@ -202,35 +205,126 @@ int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t len
         return 2;
     }
 
-    uint64_t now = SDL_GetTicksNS();
-    uint64_t upload_ns = now - upload_started;
-    if (!view->sample_at || view->mode != mode || now - view->sample_at > 1000 * SDL_NS_PER_MS) {
-        view->mode = mode;
-        view->sample_at = now;
-        view->frame_count = 0;
-        view->last_frame_ns = 0;
-        view->fps = 0.0;
+    uint64_t upload_ns = SDL_GetTicksNS() - upload_started;
+    char renderer[64];
+    if (mode == 1) {
+        SDL_snprintf(renderer, sizeof(renderer), "%s", modes[mode]);
+    } else {
+        SDL_snprintf(renderer, sizeof(renderer), "%s | up to %" PRIu64 " workers", modes[mode], worker_limit);
     }
-    if (now - view->sample_at >= 500 * SDL_NS_PER_MS) {
-        view->fps = (double)view->frame_count * 1e9 / (double)(now - view->sample_at);
-        view->sample_at = now;
-        view->frame_count = 0;
+    if (resized || view->mode != mode) {
+        SDL_snprintf(view->overlay, sizeof(view->overlay), "%s | %dx%d", renderer, drawable_width, drawable_height);
+        view->detail[0] = '\0';
     }
-    SDL_snprintf(view->overlay, sizeof(view->overlay), "%s | %.1f FPS | %.1f ms render | %.1f ms last frame",
-                 modes[mode], view->fps, (double)generation_ns / 1e6, (double)view->last_frame_ns / 1e6);
-    SDL_snprintf(view->sizes, sizeof(view->sizes), "%" PRIu64 "x%" PRIu64 " render / %dx%d drawable | %" PRIu64 " samples%s",
-                 width, height, drawable_width, drawable_height,
-                 samples, flags & 1 ? " (4x SSAA)" : "");
+    view->mode = mode;
     uint64_t present_started = SDL_GetTicksNS();
     if (!draw_window(view)) return 2;
     uint64_t present_ns = SDL_GetTicksNS() - present_started;
-    view->last_frame_ns = generation_ns + upload_ns + present_ns;
-    view->frame_count++;
+    uint64_t frame_ns = generation_ns + upload_ns + present_ns;
+    SDL_snprintf(view->overlay, sizeof(view->overlay), "%s | %.1f render FPS | %.2f ms | %dx%d",
+                 renderer, frame_ns ? 1e9 / (double)frame_ns : 0.0, (double)frame_ns / 1e6,
+                 drawable_width, drawable_height);
+    SDL_snprintf(view->detail, sizeof(view->detail), "Generate %.2f ms | Upload %.2f ms | %" PRIu64 " samples%s",
+                 (double)generation_ns / 1e6, (double)upload_ns / 1e6, samples,
+                 flags & 1 ? " (4x SSAA)" : "");
+    view->hud_dirty = true;
     if (flags & 2) {
-        fprintf(stderr, "SDL profile ns: upload %" PRIu64 ", present %" PRIu64 ", total frame %" PRIu64 "\n",
-                upload_ns, present_ns, view->last_frame_ns);
+        fprintf(stderr, "SDL profile ns: upload %" PRIu64 ", present %" PRIu64 ", total frame %" PRIu64
+                " | %dx%d drawable | %" PRIu64 " samples\n",
+                upload_ns, present_ns, frame_ns, drawable_width, drawable_height, samples);
     }
     return 0;
+}
+
+/* Owning handles and worker leases retain the same pixel allocation. A worker
+   only holds the mutex during its tile copy. SDL's graphics calls stay on the
+   window thread. */
+typedef struct {
+    SDL_AtomicInt references;
+    SDL_Mutex *mutex;
+    size_t width, height, pitch;
+    uint8_t *pixels;
+} MandelbrotFrame;
+
+uint64_t mandelbrot_frame_open(uint64_t width, uint64_t height) {
+    if (!width || width > INT_MAX / 4 || !height || height > INT_MAX ||
+        height > SIZE_MAX / (width * 4)) return 0;
+    MandelbrotFrame *frame = SDL_calloc(1, sizeof(*frame));
+    if (!frame) return 0;
+    frame->width = (size_t)width;
+    frame->height = (size_t)height;
+    frame->pitch = (size_t)width * 4;
+    frame->pixels = SDL_calloc(frame->height, frame->pitch);
+    frame->mutex = SDL_CreateMutex();
+    if (!frame->pixels || !frame->mutex) {
+        SDL_free(frame->pixels);
+        if (frame->mutex) SDL_DestroyMutex(frame->mutex);
+        SDL_free(frame);
+        return 0;
+    }
+    SDL_SetAtomicInt(&frame->references, 1);
+    return (uint64_t)(uintptr_t)frame;
+}
+
+uint64_t mandelbrot_frame_retain(uint64_t handle) {
+    MandelbrotFrame *frame = (MandelbrotFrame *)(uintptr_t)handle;
+    int references = SDL_GetAtomicInt(&frame->references);
+    while (references < INT_MAX) {
+        if (SDL_CompareAndSwapAtomicInt(&frame->references, references, references + 1)) return handle;
+        references = SDL_GetAtomicInt(&frame->references);
+    }
+    return 0;
+}
+
+void mandelbrot_frame_release(uint64_t handle) {
+    MandelbrotFrame *frame = (MandelbrotFrame *)(uintptr_t)handle;
+    if (SDL_AtomicDecRef(&frame->references)) {
+        SDL_DestroyMutex(frame->mutex);
+        SDL_free(frame->pixels);
+        SDL_free(frame);
+    }
+}
+
+int32_t mandelbrot_frame_write(uint64_t handle, uint64_t x, uint64_t y, uint64_t columns,
+                              uint64_t rows, const uint8_t *source, uint64_t length, uint64_t pitch,
+                              uint8_t reflect) {
+    MandelbrotFrame *frame = (MandelbrotFrame *)(uintptr_t)handle;
+    if (!source || !rows || !columns || x >= frame->width || y >= frame->height ||
+        columns > frame->width - x || rows > frame->height - y) return 2;
+    const size_t bytes = (size_t)columns * 4;
+    if (pitch < bytes || length < bytes || (rows - 1) > (length - bytes) / pitch) return 2;
+    if (reflect && (y + rows > (frame->height + 1) / 2)) return 2;
+    SDL_LockMutex(frame->mutex);
+    for (uint64_t row = 0; row < rows; ++row) {
+        memcpy(frame->pixels + (y + row) * frame->pitch + x * 4, source + row * pitch, bytes);
+        if (reflect && y + row != frame->height - 1 - y - row) {
+            memcpy(frame->pixels + (frame->height - 1 - y - row) * frame->pitch + x * 4,
+                   source + row * pitch, bytes);
+        }
+    }
+    SDL_UnlockMutex(frame->mutex);
+    return 0;
+}
+
+uint8_t mandelbrot_frame_matches(uint64_t handle, const uint8_t *source, uint64_t length) {
+    MandelbrotFrame *frame = (MandelbrotFrame *)(uintptr_t)handle;
+    if (!source || length != frame->pitch * frame->height) return 0;
+    SDL_LockMutex(frame->mutex);
+    const bool equal = memcmp(frame->pixels, source, (size_t)length) == 0;
+    SDL_UnlockMutex(frame->mutex);
+    return equal;
+}
+
+int32_t mandelbrot_sdl_draw_frame(uint64_t window, uint64_t handle, uint8_t mode,
+                                  uint64_t samples, uint64_t generation_ns, uint64_t worker_limit,
+                                  uint8_t flags) {
+    MandelbrotFrame *frame = (MandelbrotFrame *)(uintptr_t)handle;
+    SDL_LockMutex(frame->mutex);
+    int32_t result = mandelbrot_sdl_draw(window, frame->pixels, frame->pitch * frame->height,
+                                         frame->width, frame->height, mode, samples, generation_ns,
+                                         worker_limit, flags);
+    SDL_UnlockMutex(frame->mutex);
+    return result;
 }
 
 static int32_t pointer_event(MandelbrotWindow *view, float x, float y, bool position,
@@ -252,7 +346,11 @@ static int32_t pointer_event(MandelbrotWindow *view, float x, float y, bool posi
 int32_t mandelbrot_sdl_event(uint64_t handle, uint32_t *x, uint32_t *y, uint32_t wait_ms) {
     MandelbrotWindow *view = (MandelbrotWindow *)(uintptr_t)handle;
     SDL_Event event;
-    bool pending = wait_ms ? SDL_WaitEventTimeout(&event, (int)SDL_min(wait_ms, (uint32_t)INT_MAX)) : SDL_PollEvent(&event);
+    bool pending = SDL_PollEvent(&event);
+    if (!pending && wait_ms) {
+        if (view->hud_dirty && !draw_window(view)) return -1;
+        pending = SDL_WaitEventTimeout(&event, (int)SDL_min(wait_ms, (uint32_t)INT_MAX));
+    }
     while (pending) {
         switch (event.type) {
         case SDL_EVENT_QUIT:

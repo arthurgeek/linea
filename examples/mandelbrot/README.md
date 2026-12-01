@@ -2,17 +2,22 @@
 
 One ordinary Linea function computes the escape count for every point. The
 window renders at the drawable's physical pixel size during movement and at rest.
-The palette interpolates colors using the distance beyond the escape radius.
+All three modes use the same 65-entry RGBA palette indexed by escape count.
+The renderer uses analytical checks to skip the recurrence inside the main
+cardioid and period-2 bulb.
 
 - Scroll to zoom at the cursor, then drag with the left button to pan.
   Press **R** to reset the view.
-- Press **1** for four CPU workers, **2** for Vulkan, or **3** for four CPU
-  workers with explicit SIMD. The viewport stays in place when you switch.
+- Press **1** for CPU, **2** for Vulkan, or **3** for CPU with explicit SIMD.
+  The CPU modes select workers automatically. The viewport stays in place
+  when you switch.
 - Press **Escape** or close the window to quit.
 
-The overlay reports the active backend, render and drawable dimensions, sample
-count, render time, and the rate of newly generated frames during interaction.
-The renderer waits for input when the native-resolution frame is complete.
+The HUD reports the active backend, CPU worker limit, physical drawable size,
+sample count, and generation and upload times. Render FPS is the reciprocal
+of the last completed frame's generation, upload, and presentation time.
+The renderer generates native-resolution frames continuously while the window
+is visible. Rendering pauses when minimized.
 
 The development shell supplies SDL3 and the Vulkan tools. From the repository
 root with a built Linea compiler, run:
@@ -25,7 +30,7 @@ Add `-- --once` to present one frame and exit, or `-- --headless` to render
 the GPU frame into an SDL memory surface and verify the result without a
 display. Use `-- --ascii` to draw the terminal view on the CPU.
 
-Use `-- --simd` to start with the four-worker CPU SIMD renderer. The CPU
+Use `-- --simd` to start with the CPU SIMD renderer. The CPU
 path can also present one frame with `-- --simd --once` or render to an SDL
 memory surface with `-- --simd --headless`. Both modes use the same ordinary
 escape function, including its per-pixel early exit. If Vulkan is unavailable,
@@ -39,13 +44,18 @@ the interactive window starts in CPU SIMD mode.
 The application drains queued input before computing the next frame. The last
 complete image stays on screen while the next one is prepared. The CPU path
 prepares axis coordinates once per viewport and sample size and uses a prepared
-RGBA palette. Four workers return blocks of finished RGBA pixels. The assembly
-step copies row spans into retained frame storage. SDL reuses its streaming
-texture at the same drawable size.
+RGBA palette. CPU frames reuse the OS threads in a Linea fiber loop. At native
+resolution, worker fibers copy finished tiles to a retained framebuffer using
+owned write handles. The window thread uploads the frame after the workers
+join. Supersampling assembles the larger sample buffer before downsampling.
+SDL reuses its streaming texture at the same drawable size.
+When the viewport is centered on the real axis, conjugate rows share their
+escape counts. The renderer computes one half and writes both halves at
+native resolution. The HUD reports the number of samples actually computed.
 
 The test suites work on headless machines. The SDL library test presents and
 checks a known RGBA image in memory without requiring a GPU. The application
-tests cover the CPU escape function, coordinates and RGB packing. The shader
+tests cover the CPU escape function, coordinates and the RGBA palette. The shader
 test runs when a Vulkan device is available.
 
 ```sh
@@ -65,28 +75,62 @@ The GPU cases measure device-resident output and output with readback.
 nix develop -c linea bench -O3 examples/mandelbrot
 ```
 
-The window benchmarks render the same initial viewport at 1920 × 1536, one
-sample per pixel. They measure generation and RGBA assembly, with a separate
-SIMD case that retains the axes, palette and output storage between frames.
-Run them with:
+The window benchmarks render at 1920 × 1536 with one sample per pixel.
+The original window cases measure RGBA generation and assembly into a
+vector. The framebuffer CPU and SIMD cases call the interactive renderer's
+`write_cpu_frame`, retaining the axes, palette, framebuffer and CPU carriers
+between frames. They compute every row, including at the initial viewport.
+The boundary case uses the maximum-zoom viewport described below. Each
+framebuffer case runs five warmups and 30 measured frames, with SDL upload
+and presentation outside the benchmark.
 
 ```sh
 nix develop -c linea bench -O3 --filter 'Mandelbrot window' examples/mandelbrot
+nix develop -c linea bench -O3 --filter 'Mandelbrot window framebuffer' examples/mandelbrot
 ```
 
-The optimized renderer and the earlier full-resolution renderer measured these
-median times on the same Apple Silicon machine. Both render 2,949,120 samples
+On the M1 Pro with `-O3`, the framebuffer cases measured:
+
+| Viewport | CPU | CPU SIMD |
+| --- | ---: | ---: |
+| Initial | 24.321 ms | 6.125 ms |
+| Maximum-zoom boundary | | 26.977 ms |
+
+At that size, the retained-output SIMD case on the eight-worker M1 Pro took
+21.49 ms with per-frame OS threads and 14.07 ms with reused fiber carriers.
+Both runs used the integer palette and interior shortcuts. The timings
+exclude SDL upload and presentation.
+
+In a continuous CPU SIMD run at 1920 × 1536 on the physical Retina display,
+the median over 120 steady-state frames fell from 26.14 ms with serial tile
+assembly to 15.63 ms with worker tile writes, about 64 FPS. These runs used
+the initial viewport and `--profile` and included SDL upload and presentation.
+With conjugate row reuse and only SDL timing enabled, the opening viewport
+took 8.36 ms per frame, about 120 FPS.
+
+At maximum zoom, the off-axis boundary viewport centered at
+`(-0.743643887037151, 0.13182590420533)` computes all 2,949,120 samples.
+Across two pairs of 120-frame runs at `-O3`, omitting unobservable NaN
+canonicalization in lifted SIMD helpers reduced median frame time from
+61.48–62.08 ms (16 FPS) to 33.00–33.91 ms (29–30 FPS). The measurements
+include SDL upload and presentation.
+In a second matched pair of runs, full-width loop masks reduced the median
+from 33.35–34.55 ms to 29.21–30.75 ms (33–34 FPS). The full RGBA frame
+matched byte for byte.
+
+The earlier fractional-color renderer measured these median times on Apple
+Silicon before and after pixel assembly was changed. Both render 2,949,120 samples
 at the initial viewport, with SDL upload and presentation outside the timed
 interval.
 
-| Renderer | Earlier frame | Current frame |
+| Renderer | Before assembly change | After assembly change |
 | --- | ---: | ---: |
 | Four CPU workers | 196.989 ms | 195.597 ms |
 | Four CPU workers with explicit SIMD | 95.059 ms | 76.849 ms |
 | Vulkan | 78.981 ms | 67.966 ms |
 | Four SIMD workers with retained output | | 75.929 ms |
 
-`task.map` already lets each of up to four worker tasks take multiple items
+The fixed four-worker run let each `task.map` worker take multiple items
 during a frame. The retained-output timing was 74.791 ms for one row per work
 item and 75.929 ms for four rows per item. Four rows keeps the number of work
 items and coordinate copies smaller, with similar measured frame time.

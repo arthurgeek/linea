@@ -1,6 +1,9 @@
 // Measure the same Mandelbrot workload on the CPU and Vulkan device.
 import fractal
+import sdl
 import std.bench
+import std.env
+import std.io
 import std.gpu
 import std.mem
 import std.task
@@ -34,12 +37,12 @@ fn render_cpu(policy: task.Policy, real: RealAxis, imaginary: [Float32; frame_he
     let rows = mem.Vec.from_fn(frame_height, |index| index)?
     .Ok(
         task.map(
-            copy(policy),
             rows,
             [sink real = copy(real), sink imaginary = copy(imaginary)] |sink y| {
                 let ordinate = imaginary[y]
                 mem.Vec.from_fn(frame_width, [real, ordinate] |x| escape_rounds(real[x], ordinate)).unwrap()
             },
+            policy: copy(policy),
         ),
     )
 }
@@ -107,11 +110,11 @@ fn render_cpu_parallel_rows(real: RealAxis, imaginary: [Float32; frame_height]) 
     let rows = mem.Vec.from_fn(frame_height, |index| index)?
     .Ok(
         task.map(
-            .Threads(4),
             rows,
             [sink real = copy(real), sink imaginary = copy(imaginary)] |sink y| {
                 FrameRow { counts = fractal.escape_row(real, imaginary[y]) }
             },
+            policy: .Threads(4),
         ),
     )
 }
@@ -254,16 +257,17 @@ fn bench_window_cpu(simd: Bool) -> Result[bench.Measurement, bench.SampleError[m
     )
 }
 
-bench "Mandelbrot window four workers (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+bench "Mandelbrot window automatic workers (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
     bench_window_cpu(false)
 }
 
-bench "Mandelbrot window four workers + SIMD (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+bench "Mandelbrot window automatic workers + SIMD (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
     bench_window_cpu(true)
 }
 
-bench "Mandelbrot window retained output four workers + SIMD (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+bench "Mandelbrot window retained output automatic workers + SIMD (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
     let view = bench.black_box(fractal.Viewport.initial())
+    let execution = io.Loop.open(carriers: env.available_parallelism()).unwrap_or(io.system())
     defer let axes = frame_coordinates(view, drawable_width, drawable_height).map_err(
         |sink error| -> bench.SampleError[mem.Oom] {
             .Allocation(error)
@@ -277,12 +281,48 @@ bench "Mandelbrot window retained output four workers + SIMD (1920 x 1536)" -> R
         },
     )?
     bench.try_iter(
-        inout [inout output, axes, colors] |_iteration| -> Result[(), mem.Oom] {
-            write_cpu_pixels(&output, axes, colors, drawable_width, drawable_height, true, false)?
+        inout [inout output, axes, colors, execution] |_iteration| -> Result[(), mem.Oom] {
+            write_cpu_pixels(&output, axes, colors, drawable_width, drawable_height, true, false, execution: execution)?
             let _ = bench.black_box(output.as_slice())
             .Ok(())
         },
     )
+}
+
+fn bench_window_frame(view: fractal.Viewport, simd: Bool) -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let size = Dimensions { width = drawable_width, height = drawable_height }
+    let execution = io.Loop.open(carriers: env.available_parallelism()).unwrap_or(io.system())
+    defer let axes = frame_coordinates(view, size.width, size.height).map_err(
+        |sink error| -> bench.SampleError[mem.Oom] {
+            .Allocation(error)
+        },
+    )?
+    let colors = make_palette()
+    defer var frame = sdl.FrameBuffer.empty()
+    &frame.resize(size.width, size.height).map_err(
+        |sink error| -> bench.SampleError[mem.Oom] {
+            .Allocation(error)
+        },
+    )?
+    bench.try_iter(
+        [frame, axes, colors, size, simd, execution] |_iteration| -> Result[(), mem.Oom] {
+            write_cpu_frame(frame, axes, colors, size, simd, false, execution, false)
+        },
+        schedule: bench.Schedule.new(5, 1, 30, 1),
+    )
+}
+
+bench "Mandelbrot window framebuffer CPU (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    bench_window_frame(bench.black_box(fractal.Viewport.initial()), false)
+}
+
+bench "Mandelbrot window framebuffer SIMD (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    bench_window_frame(bench.black_box(fractal.Viewport.initial()), true)
+}
+
+bench "Mandelbrot window framebuffer SIMD boundary (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let view = fractal.Viewport { center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.001 }
+    bench_window_frame(bench.black_box(view), true)
 }
 
 @derive(Display, Release, From[gpu.GpuError], From[bench.SampleError[DemoError]])

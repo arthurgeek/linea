@@ -26,35 +26,16 @@ pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
     rounds
 }
 
-pub fn escape_color(real: Float32, imaginary: Float32) -> Float32 {
-    var zr = Float32(0.0)
-    var zi = Float32(0.0)
-    var rounds = Float32(0.0)
-
-    // Iterate z = z² + c until z leaves the radius-two disk.
-    while rounds < round_limit() {
-        let zr_squared = zr * zr
-        let zi_squared = zi * zi
-        if zr_squared + zi_squared > 4.0 {
-            break
-        }
-
-        zi = 2.0 * zr * zi + imaginary
-        zr = zr_squared - zi_squared + real
-        rounds += 1.0
+pub fn visible_escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
+    let a = real - 0.25
+    let y_squared = imaginary * imaginary
+    let q = a * a + y_squared
+    let b = real + 1.0
+    // Leave a margin around the analytical boundaries for Float32 rounding.
+    if q * (q + a) < 0.25 * y_squared - 0.0000001 || b * b + y_squared < 0.0625 - 0.0000001 {
+        return round_limit()
     }
-    if rounds == round_limit() {
-        return -1.0
-    }
-    // A rational approximation to the fractional escape count. Near
-    // the escape radius it approaches one additional round.
-    let squared = zr * zr + zi * zi
-    let magnitude = if squared > 128.0 {
-        128.0
-    } else {
-        squared
-    }
-    rounds + (16.0 - magnitude) / (magnitude + 8.0)
+    escape_rounds(real, imaginary)
 }
 
 pub fn escape_row[let count: UInt64](real: [Float32; count], imaginary: Float32) -> [Float32; count] {
@@ -117,9 +98,9 @@ test "off-center zoom keeps the same point under the cursor" {
 
 @(copyable, derive(Equatable))
 pub struct Viewport {
-    center_real: Float32,
-    center_imaginary: Float32,
-    span: Float32,
+    center_real: Float64,
+    center_imaginary: Float64,
+    span: Float64,
 }
 
 impl Viewport {
@@ -127,39 +108,45 @@ impl Viewport {
         Viewport { center_real = -0.65, center_imaginary = 0.0, span = 2.4 }
     }
 
-    fn real_at_fraction(self: Self, x: Float32, aspect: Float32) -> Float32 {
+    pub fn reflects_rows(self: Self) -> Bool {
+        self.center_imaginary == 0.0
+    }
+
+    fn real_at_fraction(self: Self, x: Float64, aspect: Float64) -> Float64 {
         self.center_real + (x - 0.5) * aspect * self.span
     }
 
-    fn imaginary_at_fraction(self: Self, y: Float32) -> Float32 {
+    fn imaginary_at_fraction(self: Self, y: Float64) -> Float64 {
         self.center_imaginary + (0.5 - y) * self.span
     }
 
     pub fn real(self: Self, column: UInt64, width: UInt64, height: UInt64) -> Float32 {
-        self.real_at_fraction((Float32(column) + 0.5) / Float32(width), Float32(width) / Float32(height))
+        let step = self.span / Float64(height)
+        Float32(self.center_real + (Float64(column) + 0.5 - Float64(width) * 0.5) * step)
     }
 
     pub fn imaginary(self: Self, row: UInt64, height: UInt64) -> Float32 {
-        self.imaginary_at_fraction((Float32(row) + 0.5) / Float32(height))
+        let step = self.span / Float64(height)
+        Float32(self.center_imaginary - (Float64(row) + 0.5 - Float64(height) * 0.5) * step)
     }
 
-    pub fn pan(self: Self, dx: Float32, dy: Float32, aspect: Float32) -> Self {
+    pub fn pan(self: Self, dx: Float32, dy: Float32, aspect: Float64) -> Self {
         Viewport {
-            center_real = self.center_real - dx * aspect * self.span,
-            center_imaginary = self.center_imaginary + dy * self.span,
+            center_real = self.center_real - Float64(dx) * aspect * self.span,
+            center_imaginary = self.center_imaginary + Float64(dy) * self.span,
             span = self.span,
         }
     }
 
-    pub fn zoom(self: Self, x: Float32, y: Float32, aspect: Float32, inward: Bool) -> Self {
+    pub fn zoom(self: Self, x: Float32, y: Float32, aspect: Float64, inward: Bool) -> Self {
         let proposed = if inward {
             self.span * 0.8
         } else {
             self.span / 0.8
         }
         // The finite range keeps ordinary Float32 coordinates useful.
-        let span = if proposed < 0.002 {
-            0.002
+        let span = if proposed < 0.001 {
+            0.001
         } else if proposed > 12.0 {
             12.0
         } else {
@@ -167,11 +154,31 @@ impl Viewport {
         }
         let change = self.span - span
         Viewport {
-            center_real = self.center_real + (x - 0.5) * aspect * change,
-            center_imaginary = self.center_imaginary + (0.5 - y) * change,
+            center_real = self.center_real + (Float64(x) - 0.5) * aspect * change,
+            center_imaginary = self.center_imaginary + (0.5 - Float64(y)) * change,
             span = span,
         }
     }
+}
+
+test "Retina coordinates match the C++ reference bits" {
+    let view = Viewport.initial()
+    testing.assert_eq(view.real(959, 1920, 1536).to_bits(), UInt32(3206977946), "center column differs")?
+    testing.assert_eq(view.real(1919, 1920, 1536).to_bits(), UInt32(1062823526), "last column differs")?
+    testing.assert_eq(view.imaginary(767, 1536).to_bits(), UInt32(978111693), "center row differs")?
+    testing.assert_eq(view.imaginary(1535, 1536).to_bits(), UInt32(3214508032), "last row differs")?
+}
+
+test "interior rejection agrees with the full recurrence across a viewport" {
+    let view = Viewport.initial()
+    for y in UInt64(0)..47 {
+        for x in UInt64(0)..67 {
+            let real = view.real(x, 67, 47)
+            let imaginary = view.imaginary(y, 47)
+            testing.assert_eq(visible_escape_rounds(real, imaginary), escape_rounds(real, imaginary), "interior shortcut changed an escape count")?
+        }
+    }
+    .Ok(())
 }
 
 test "dragging moves the original point by the cursor displacement" {
@@ -181,11 +188,4 @@ test "dragging moves the original point by the cursor displacement" {
     let imaginary_error = before.imaginary_at_fraction(0.375) - after.imaginary_at_fraction(0.5)
     testing.assert(real_error < 0.000001 && real_error > -0.000001, "dragging moved a point by the wrong horizontal distance")?
     testing.assert(imaginary_error < 0.000001 && imaginary_error > -0.000001, "dragging moved a point by the wrong vertical distance")?
-}
-
-test "escape color varies between points escaping in the same round" {
-    let left = escape_color(2.5, 0.0)
-    let right = escape_color(3.0, 0.0)
-    testing.assert(escape_rounds(2.5, 0.0) == escape_rounds(3.0, 0.0) && left > right, "the escape radius did not subdivide the color band")?
-    testing.assert_eq(escape_color(0.0, 0.0), Float32(-1.0), "the interior marker changed")?
 }

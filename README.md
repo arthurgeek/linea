@@ -15,11 +15,12 @@ with Vulkan compute for GPU execution. Linea is unreleased and changes without n
 
 The [Mandelbrot example](examples/mandelbrot/) renders at the SDL3 window's
 pixel size, including on HiDPI displays. Scroll over any point to zoom and
-drag to pan. Press **1** for four CPU workers, **2** for Vulkan, or **3** for four CPU
-workers with explicit SIMD. The overlay measures how many newly computed
-full-resolution frames the selected mode presents per second.
-The window's CPU and GPU modes share one ordinary escape-color function.
-The escape-count benchmark uses the same recurrence. SIMD lanes and GPU
+drag to pan. Press **1** for CPU, **2** for Vulkan, or **3** for CPU with explicit
+SIMD. The CPU modes select workers automatically. The HUD reports the time
+and equivalent render FPS for the last fully generated and presented frame.
+The window's CPU and GPU modes use the same integer escape-count palette and
+skip points inside the main cardioid and period-2 bulb. The escape-count
+benchmark uses the full recurrence. SIMD lanes and GPU
 invocations can exit the loop at different iterations. Linea
 compiles the shader and the ordinary functions it calls to SPIR-V.
 
@@ -30,7 +31,8 @@ nix develop -c linea run -O3 examples/mandelbrot
 ```
 
 Add `-- --simd` to start the window in CPU SIMD mode. Use `-- --simd --headless`
-to render and verify one image on an SDL memory surface.
+to render and verify one image on an SDL memory surface. The interactive
+window generates frames continuously while visible.
 
 The [escape-count function](examples/mandelbrot/fractal/fractal.lin) uses
 mutable local values and an ordinary early exit.
@@ -209,7 +211,7 @@ fn main() -> Result[UInt8, io.IoError] {
     for n in 1..=4 {
         &items.push(n).unwrap()
     }
-    defer let squares = task.map(.Threads(2), items, square)
+    defer let squares = task.map(items, square)
     for squared in squares.as_slice() {
         io.println("{*squared}")?
     }
