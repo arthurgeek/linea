@@ -92,20 +92,33 @@ fn write_gpu_pixels(inout pixels: mem.Vec[UInt8], device: gpu.Device, axes: Fram
 }
 
 @copyable
-struct AxisTile {
-    real: RealTile,
+struct CoordinateTile[T: Copyable] {
+    real: T,
 }
 
-impl Release for AxisTile {
+alias AxisTile = CoordinateTile[RealTile]
+
+impl Release for CoordinateTile[RealTile] {
     fn release(sink self: Self) {
-        let AxisTile { real: _ } = self
+        let CoordinateTile { real: _ } = self
     }
 }
 
 @derive(Release)
-struct FrameAxes {
-    real: mem.Vec[AxisTile],
+struct Coordinates[T: Release] {
+    real: mem.Vec[T],
     imaginary: mem.Vec[Float32],
+}
+
+alias FrameAxes = Coordinates[AxisTile]
+
+// Dispatch a request on the existing coordinate storage.
+fn with_cpu_axes[H, Render: inout fn(axes: FrameAxes) -> H](axes: FrameAxes, simd: Bool, inout render: Render) -> H {
+    if simd {
+        let requested: borrow Coordinates[CoordinateTile[@simd [Float32; tile_width]]] = borrow axes
+        return &render(*requested)
+    }
+    &render(axes)
 }
 
 fn frame_coordinates(view: fractal.Viewport, width: UInt64, height: UInt64) -> Result[FrameAxes, mem.Oom] {
@@ -270,19 +283,16 @@ fn for_each_column[F: inout fn(index: UInt64)](columns: UInt64, inout apply: F) 
     }
 }
 
-fn escape_counts(real: RealTile, imaginary: Float32, simd: Bool, periodic: Bool) -> [UInt8; tile_width] {
-    if simd {
-        let requested: @simd [Float32; tile_width] = copy(real)
-        if periodic {
-            return escape_tile_periodic(requested, imaginary)
-        }
-        return escape_tile(requested, imaginary)
+fn escape_counts(real: RealTile, imaginary: Float32, periodic: Bool) -> [UInt8; tile_width] {
+    if periodic {
+        return escape_tile_periodic(real, imaginary)
     }
     escape_tile(real, imaginary)
 }
 
-fn color_work(sink work: RowWork, colors: Palette, simd: Bool, profile: Bool, periodic: Bool = false) -> PixelWork {
-    let RowWork { real, imaginary, rows, columns } = work
+fn color_work(work: RowWork, colors: Palette, profile: Bool, periodic: Bool = false) -> PixelWork {
+    let rows = work.rows
+    let columns = work.columns
     var bytes: [UInt8; bytes_per_work] = mem.filled(0)
     var escape_ns = UInt64(0)
     var palette_ns = UInt64(0)
@@ -298,7 +308,7 @@ fn color_work(sink work: RowWork, colors: Palette, simd: Bool, profile: Bool, pe
         } else {
             .None
         }
-        let escapes = escape_counts(real, imaginary[row], simd, periodic)
+        let escapes = escape_counts(work.real, work.imaginary[row], periodic)
         let coloring: Option[time.Instant] = if profile {
             .Some(time.Instant.now())
         } else {
@@ -380,7 +390,17 @@ fn map_on[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T)
     mapped
 }
 
-fn write_cpu_pixels(inout pixels: mem.Vec[UInt8], axes: FrameAxes, colors: Palette, width: UInt64, height: UInt64, simd: Bool, profile: Bool, execution: io.Io = io.inherited) -> Result[(), mem.Oom] {
+fn write_cpu_pixels(inout pixels: mem.Vec[UInt8], axes: FrameAxes, colors: Palette, width: UInt64, height: UInt64, simd: Bool, profile: Bool, execution: io.Io = io.inherited, periodic: Bool = false) -> Result[(), mem.Oom] {
+    with_cpu_axes(
+        axes,
+        simd,
+        inout [inout pixels, colors, width, height, profile, execution, periodic] |coordinates| {
+            assemble_cpu_pixels(&pixels, coordinates, colors, width, height, profile, execution, periodic)
+        },
+    )
+}
+
+fn assemble_cpu_pixels(inout pixels: mem.Vec[UInt8], axes: FrameAxes, colors: Palette, width: UInt64, height: UInt64, profile: Bool, execution: io.Io, periodic: Bool) -> Result[(), mem.Oom] {
     let start: Option[time.Instant] = if profile {
         .Some(time.Instant.now())
     } else {
@@ -396,8 +416,8 @@ fn write_cpu_pixels(inout pixels: mem.Vec[UInt8], axes: FrameAxes, colors: Palet
     }
     let blocks = map_on(
         work,
-        [sink colors = copy(colors), sink simd = simd, sink profile = profile] |sink item| {
-            color_work(item, colors, simd, profile)
+        [sink colors = copy(colors), sink profile = profile, sink periodic = periodic] |sink item| {
+            color_work(item, colors, profile, periodic)
         },
         execution,
     )
@@ -444,11 +464,11 @@ struct TileTiming {
     palette_ns: UInt64,
 }
 
-fn write_direct_tile(sink work: DirectWork, colors: Palette, simd: Bool, profile: Bool, mirror_rows: Bool, periodic: Bool) -> TileTiming {
-    let DirectWork { tile, writer, x, y } = work
-    let columns = tile.columns
-    let rows = tile.rows
-    let block = color_work(tile, colors, simd, profile, periodic)
+fn write_direct_tile(sink work: DirectWork, colors: Palette, profile: Bool, mirror_rows: Bool, periodic: Bool) -> TileTiming {
+    let columns = work.tile.columns
+    let rows = work.tile.rows
+    let block = color_work(work.tile, colors, profile, periodic)
+    let DirectWork { tile: _, writer, x, y } = work
     writer.write(x, y, columns, rows, block.bytes.as_slice(), bytes_per_row, mirror_rows)
     writer.release()
     let PixelWork { bytes: _, escape_ns, palette_ns } = block
@@ -481,7 +501,7 @@ fn distributed_band(slot: UInt64, bands: UInt64, streams: UInt64) -> UInt64 {
     stream * complete + offset + slot / streams
 }
 
-fn write_cpu_frame_while[H, Present: inout fn() -> H](frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, size: Dimensions, simd: Bool, profile: Bool, execution: io.Io, mirror_rows: Bool, inout present: Present, periodic: Bool = false) -> Result[(H, time.Instant), mem.Oom] {
+fn write_cpu_frame_while[H, Present: inout fn() -> H](frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, size: Dimensions, profile: Bool, execution: io.Io, mirror_rows: Bool, inout present: Present, periodic: Bool = false) -> Result[(H, time.Instant), mem.Oom] {
     let start = time.Instant.now()
     let tiles = axes.real.length()
     let rows = sampled_rows(size.height, mirror_rows)
@@ -508,8 +528,8 @@ fn write_cpu_frame_while[H, Present: inout fn() -> H](frame: sdl.FrameBuffer, ax
     let mapped = time.Instant.now()
     let (times, presented, finished) = map_on_while(
         work,
-        [sink colors = copy(colors), sink simd = simd, sink profile = profile, sink mirror_rows = mirror_rows, sink periodic = periodic] |sink item| {
-            write_direct_tile(item, colors, simd, profile, mirror_rows, periodic)
+        [sink colors = copy(colors), sink profile = profile, sink mirror_rows = mirror_rows, sink periodic = periodic] |sink item| {
+            write_direct_tile(item, colors, profile, mirror_rows, periodic)
         },
         execution,
         &present,
@@ -530,7 +550,13 @@ fn write_cpu_frame_while[H, Present: inout fn() -> H](frame: sdl.FrameBuffer, ax
 }
 
 fn write_cpu_frame(frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, size: Dimensions, simd: Bool, profile: Bool, execution: io.Io, mirror_rows: Bool) -> Result[(), mem.Oom] {
-    let _ = write_cpu_frame_while(frame, axes, colors, size, simd, profile, execution, mirror_rows, || ())?
+    let _ = with_cpu_axes(
+        axes,
+        simd,
+        [frame, colors, size, profile, execution, mirror_rows] |coordinates| {
+            write_cpu_frame_while(frame, coordinates, colors, size, profile, execution, mirror_rows, || ())
+        },
+    )?
     .Ok(())
 }
 
@@ -588,15 +614,15 @@ fn window_pixels(view: fractal.Viewport, width: UInt64, height: UInt64, supersam
     render_pixels(view, width, height, mode, device)
 }
 
-fn render_cached(inout pixels: mem.Vec[UInt8], axes: FrameAxes, colors: Palette, size: Dimensions, mode: sdl.RenderMode, device: Result[gpu.Device, gpu.GpuError], profile: Bool, execution: io.Io) -> Result[(), DemoError] {
-    match mode {
-        Cpu => .Ok(write_cpu_pixels(&pixels, axes, colors, size.width, size.height, false, profile, execution: execution)?),
-        Vulkan => match read device {
+fn render_cached(inout pixels: mem.Vec[UInt8], axes: FrameAxes, colors: Palette, size: Dimensions, mode: sdl.RenderMode, device: Result[gpu.Device, gpu.GpuError], profile: Bool, execution: io.Io, periodic: Bool) -> Result[(), DemoError] {
+    if mode == .Vulkan {
+        return match read device {
             Ok(available) => write_gpu_pixels(&pixels, available, axes, colors, size.width, size.height, profile),
             Err(error) => .Err(.Device(copy(error))),
-        },
-        Simd => .Ok(write_cpu_pixels(&pixels, axes, colors, size.width, size.height, true, profile, execution: execution)?),
+        }
     }
+    write_cpu_pixels(&pixels, axes, colors, size.width, size.height, mode == .Simd, profile, execution: execution, periodic: periodic)?
+    .Ok(())
 }
 
 // Decide whether the extra per-pixel cycle proof is worth trying.
@@ -640,7 +666,6 @@ let batches_per_worker: UInt64 = 12
 
 @copyable
 struct FrameKernel {
-    simd: Bool,
     periodic: Bool,
     profile: Bool,
 }
@@ -651,7 +676,6 @@ fn write_view_rows(inout destination: mem.View[Pixel], axes: FrameAxes, colors: 
     for row in UInt64(0)..rows {
         let imaginary = axes.imaginary[first + row]
         for tile in UInt64(0)..axes.real.length() {
-            let read AxisTile { real } = axes.real[tile]
             let column = tile * tile_width
             let columns = if width - column < tile_width {
                 width - column
@@ -663,7 +687,7 @@ fn write_view_rows(inout destination: mem.View[Pixel], axes: FrameAxes, colors: 
             } else {
                 .None
             }
-            let escapes = escape_counts(real, imaginary, kernel.simd, kernel.periodic)
+            let escapes = escape_counts(axes.real[tile].real, imaginary, kernel.periodic)
             let coloring: Option[time.Instant] = match started {
                 Some(start) => {
                     let end = time.Instant.now()
@@ -770,8 +794,14 @@ fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[P
             None => .Ok(()),
         }
     }
-    let kernel = FrameKernel { simd = mode == .Simd, periodic = periodic, profile = profile }
-    fill_frame_while(&target, axes, colors, size, workers * batches_per_worker, kernel, execution, &present)
+    let kernel = FrameKernel { periodic = periodic, profile = profile }
+    with_cpu_axes(
+        axes,
+        mode == .Simd,
+        inout [inout target, inout present, colors, size, workers, kernel, execution] |coordinates| {
+            fill_frame_while(&target, coordinates, colors, size, workers * batches_per_worker, kernel, execution, &present)
+        },
+    )
 }
 
 fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -> Result[(), DemoError] {
@@ -905,34 +935,30 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
                 (borrow direct_second, borrow direct_first)
             }
             let samples_drawn = width * sampled_rows(height, mirror_rows)
-            let (present, finished) = write_cpu_frame_while(
-                *target,
+            var present_frame = inout [inout window, previous, completed, mode, worker_limit, profile] || -> Result[(), sdl.WindowError] {
+                match copy(completed) {
+                    Some((samples_drawn, elapsed, completed_mode)) => {
+                        if completed_mode != mode {
+                            return .Ok(())
+                        }
+                        let stats = sdl.FrameStats {
+                            samples = samples_drawn,
+                            generation_ns = elapsed,
+                            worker_limit = worker_limit,
+                            supersample = false,
+                            profile = profile,
+                        }
+                        &window.draw_frame(*previous, completed_mode, stats)
+                    },
+                    None => .Ok(()),
+                }
+            }
+            let (present, finished) = with_cpu_axes(
                 axes,
-                colors,
-                sample,
                 mode == .Simd,
-                profile,
-                execution,
-                mirror_rows,
-                inout [inout window, previous, completed, mode, worker_limit, profile] || -> Result[(), sdl.WindowError] {
-                    match copy(completed) {
-                        Some((samples_drawn, elapsed, completed_mode)) => {
-                            if completed_mode != mode {
-                                return .Ok(())
-                            }
-                            let stats = sdl.FrameStats {
-                                samples = samples_drawn,
-                                generation_ns = elapsed,
-                                worker_limit = worker_limit,
-                                supersample = false,
-                                profile = profile,
-                            }
-                            &window.draw_frame(*previous, completed_mode, stats)
-                        },
-                        None => .Ok(()),
-                    }
+                inout [inout present_frame, target, colors, sample, profile, execution, mirror_rows, periodic] |coordinates| {
+                    write_cpu_frame_while(*target, coordinates, colors, sample, profile, execution, mirror_rows, &present_frame, periodic: periodic)
                 },
-                periodic: periodic,
             )?
             present?
             let elapsed = finished.since(started).nanoseconds()
@@ -941,7 +967,7 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
             continue
         }
         completed = .None
-        render_cached(&samples, axes, colors, sample, mode, device, profile, execution)?
+        render_cached(&samples, axes, colors, sample, mode, device, profile, execution, periodic)?
         if profile {
             io.eprintln("Frame profile ns: axes {axes_ns}, axes rebuilt {refill}")
         }
@@ -1205,9 +1231,17 @@ test "exact cycles preserve the direct framebuffer for repeating and escaping la
     &frame.resize(size.width, size.height).unwrap()
     for view in [bulb, boundary] {
         defer let axes = frame_coordinates(view, size.width, size.height).unwrap()
-        let _ = write_cpu_frame_while(frame, axes, colors, size, true, false, execution, false, || (), periodic: true).unwrap()
         defer let expected = cpu_pixels(view, size.width, size.height, false).unwrap()
-        testing.assert(frame.matches(expected.as_slice()), "the exact cycle check changed a pixel")?
+        for simd in [false, true] {
+            let _ = with_cpu_axes(
+                axes,
+                simd,
+                [frame, colors, size, execution] |coordinates| {
+                    write_cpu_frame_while(frame, coordinates, colors, size, false, execution, false, || (), periodic: true)
+                },
+            ).unwrap()
+            testing.assert(frame.matches(expected.as_slice()), "the exact cycle check changed a pixel")?
+        }
     }
     .Ok(())
 }
@@ -1224,8 +1258,14 @@ test "joined framebuffer views preserve scalar pixels across resize and mode cha
         defer let expected = cpu_pixels(view, size.width, size.height, false).unwrap()
         resize_view_pixels(&output, size.width * size.height).unwrap()
         for simd in [false, true] {
-            let kernel = FrameKernel { simd = simd, periodic = false, profile = simd }
-            let _ = fill_frame_views(&output, axes, make_palette(), size, workers * batches_per_worker, kernel, execution)
+            let kernel = FrameKernel { periodic = false, profile = simd }
+            let _ = with_cpu_axes(
+                axes,
+                simd,
+                inout [inout output, size, workers, kernel, execution] |coordinates| {
+                    fill_frame_views(&output, coordinates, make_palette(), size, workers * batches_per_worker, kernel, execution)
+                },
+            )
             testing.assert_eq(output.as_slice().flatten(), expected.as_slice(), "a concurrent view wrote the wrong pixels")?
         }
     }

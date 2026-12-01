@@ -341,7 +341,7 @@ bench "Mandelbrot window joined framebuffer SIMD boundary (1920 x 1536)" -> Resu
         },
     )?
     let colors = make_palette()
-    let kernel = FrameKernel { simd = true, periodic = probe_cycles(view, size), profile = false }
+    let kernel = FrameKernel { periodic = probe_cycles(view, size), profile = false }
     let batches = workers * batches_per_worker
     var output: mem.Vec[Pixel] = mem.Vec.new()
     defer release_view_pixels(output)
@@ -352,7 +352,13 @@ bench "Mandelbrot window joined framebuffer SIMD boundary (1920 x 1536)" -> Resu
     )?
     bench.try_iter(
         inout [inout output, axes, colors, size, batches, kernel, execution] |_iteration| -> Result[(), mem.Oom] {
-            let _ = fill_frame_while(&output, axes, colors, size, batches, kernel, execution, || ())
+            let _ = with_cpu_axes(
+                axes,
+                true,
+                inout [inout output, colors, size, batches, kernel, execution] |coordinates| {
+                    fill_frame_while(&output, coordinates, colors, size, batches, kernel, execution, || ())
+                },
+            )
             let _ = bench.black_box(output.as_slice().flatten())
             .Ok(())
         },

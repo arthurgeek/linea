@@ -56,16 +56,26 @@ function find_callee(start, pattern, need_divergence, first, last, current, next
     return ""
 }
 
-function check_window_worker(entry, name, worker, packed, periodic, periodic_packed) {
-    worker = find_callee(entry, "^@source[.]" name "([.]instance[0-9]+)?$", 0)
-    packed = find_callee(worker, "^@linea[.]lanes[.]", 1)
-    periodic = find_callee(worker, "^@source[.]escape_tile_periodic([.]instance[0-9]+)?$", 0)
-    periodic_packed = find_callee(periodic, "^@linea[.]lanes[.]", 1)
-    if (packed == "")
-        print name " does not reach the packed escape recurrence" > "/dev/stderr"
-    if (periodic_packed == "")
-        print name " does not reach the packed periodic escape recurrence" > "/dev/stderr"
-    return packed != "" && periodic_packed != ""
+function check_window_worker(entry, name, worker, regular, periodic, regular_packed, periodic_packed, packed, scalar) {
+    for (worker in defined) {
+        if (worker !~ ("^@source[.]" name "([.]instance[0-9]+)?$"))
+            continue
+        if (!find_callee(entry, "^" worker "$", 0))
+            continue
+        regular = find_callee(worker, "^@source[.]escape_tile([.]instance[0-9]+)?$", 0)
+        periodic = find_callee(worker, "^@source[.]escape_tile_periodic([.]instance[0-9]+)?$", 0)
+        if (regular == "" || periodic == "")
+            continue
+        regular_packed = find_callee(regular, "^@linea[.]lanes[.]", 1) != ""
+        periodic_packed = find_callee(periodic, "^@linea[.]lanes[.]", 1) != ""
+        packed = packed || (regular_packed && periodic_packed)
+        scalar = scalar || (!regular_packed && !periodic_packed)
+    }
+    if (!packed)
+        print name " does not reach both packed escape recurrences" > "/dev/stderr"
+    if (!scalar)
+        print name " does not reach both ordinary escape recurrences" > "/dev/stderr"
+    return packed && scalar
 }
 
 /^  (func[.]func|llvm[.]func) / {
