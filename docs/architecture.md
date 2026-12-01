@@ -2545,8 +2545,10 @@ or bounds witness. It cannot erase a check or widen GPU admission. Verification
 checks block references, jump destinations and unique latches; the storage
 verifier reuses its existing dominator index to distinguish reachable backedges
 from entry edges. Lane region analysis establishes the legality of explicit
-SIMD. The target backend legalizes the resulting vector IR and selects
-instructions.
+SIMD. An unconditional read of a fixed element in a read-only array
+parameter supplies one scalar to the packet. The array still participates
+in the interval guard when the region writes through a borrowed view.
+The target backend legalizes the resulting vector IR and selects instructions.
 
 For builtin numeric array lending walks, lowering indexes each active qualified
 element's exact managed address to its owning loop frame. The shared indirect

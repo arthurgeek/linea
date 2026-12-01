@@ -1,10 +1,12 @@
 A user-written loop writes a borrowed view using explicit vector stores.
 The runtime prefix fits the view and cannot overwrite any other input or
-descriptor during packet execution. A short view keeps the scalar failure.
+descriptor during packet execution. A constant array element feeds every
+lane through a scalar load and broadcast. A short view keeps the scalar failure.
 
   $ source="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/borrowed_view.lin"
   $ linea dump-mlir --function=update "$source" > view.mlir
   $ awk -v source=update -v expected=1 -v operation=arith.mulf -f "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/packed_entries.awk" view.mlir
+  $ awk '/llvm[.]load .* !llvm.ptr -> f32/{scalar[$1]=1} /vector[.]broadcast .*f32 to vector</ && scalar[$4]{seen=1} END{exit !seen}' view.mlir
   $ grep -q '_slice_fits' view.mlir
   $ grep -q 'arith.cmpi uge' view.mlir
   $ grep -Eq 'llvm[.]store .*alignment = 1 : i64.*vector<' view.mlir
@@ -27,3 +29,6 @@ descriptor during packet execution. A short view keeps the scalar failure.
   $ grep -q 'index out of bounds' short.err
   $ sed 's/short[.]lin/ordinary.lin/g' short.err > normalized.err
   $ cmp ordinary.err normalized.err
+  $ sed 's/active <= 17/active <= 8/;s/values\[i\] \*/values[i * 2] */' "$source" > strided.lin
+  $ if linea dump-mlir --function=update strided.lin > strided.out 2> strided.err; then exit 1; fi
+  $ grep -q 'error\[T-SimdExecution\]' strided.err

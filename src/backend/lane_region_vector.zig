@@ -226,7 +226,10 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             }
             const storage_type = module.types.get(f.locals[access.storage.index()]);
             if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
-            if (access.stride != access.bytes or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !lanes.scalarValue(f.typeOf(access.instruction))) return .{ .row = row, .reason = .access };
+            const uniform = access.uniformRead(f);
+            if ((access.stride != access.bytes and !uniform) or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !lanes.scalarValue(f.typeOf(access.instruction))) return .{ .row = row, .reason = .access };
+            if (!access.writes and region.roles[access.instruction.index()] != null and
+                region.roles[access.instruction.index()] != (if (uniform) @as(lanes.Role, .uniform) else .varying)) return .{ .row = row, .reason = .access };
             if (module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or module.layoutOf(f.locals[access.storage.index()]).size != access.extent or module.layoutOf(f.locals[access.storage.index()]).alignment < access.bytes) return .{ .row = row, .reason = .access };
             if (f.tagOf(access.address) != .field_addr) return .{ .row = row, .reason = .access };
             const projection = f.fieldAddrOf(access.address);
@@ -280,11 +283,11 @@ const StagedValue = struct {
     mask: ?vector.Value,
 };
 
-fn accessType(buffer: *[40]u8, width: u32, value: vector.Value, bytes: u64) std.Io.Writer.Error![]const u8 {
+fn accessType(buffer: *[40]u8, width: ?u32, value: vector.Value, bytes: u64) std.Io.Writer.Error![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
-    try writer.print("vector<{d}x{c}{d}>", .{
-        width, if (value.ty.isFloat()) @as(u8, 'f') else 'i', bytes * 8,
-    });
+    if (width) |lanes_per_packet| try writer.print("vector<{d}x", .{lanes_per_packet});
+    try writer.print("{c}{d}", .{ if (value.ty.isFloat()) @as(u8, 'f') else 'i', bytes * 8 });
+    if (width != null) try writer.writeByte('>');
     return writer.buffered();
 }
 
@@ -647,12 +650,13 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     try context.writeValue(f.fieldAddrOf(access.address).base);
                 }
                 try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
-                const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), .varying);
+                const role: lanes.Role = if (access.uniformRead(f)) .uniform else .varying;
+                const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), role);
                 var value_buffer: [40]u8 = undefined;
                 const value_type = operations.valueType(&value_buffer, result);
                 var storage_buffer: [40]u8 = undefined;
                 const needs_conversion = result.ty == .bool_ or (result.ty.integerInfo() != null and access.bytes < 8);
-                const storage_type = try accessType(&storage_buffer, width, result, access.bytes);
+                const storage_type = try accessType(&storage_buffer, if (role == .varying) width else null, result, access.bytes);
                 const mask = if (access.guarded) active.? else null;
                 if (access.writes) {
                     const value = try operations.promote(values[f.binaryOf(id).rhs.index()].?, .varying);
@@ -680,7 +684,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                             const uncovered = try vector.combineMask(&operations, "xori", written, all.?);
                             memory_mask = if (mask) |guard| try vector.combineMask(&operations, "andi", guard, uncovered) else uncovered;
                         }
-                        const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, .varying) else result;
+                        const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, role) else result;
                         if (memory_mask) |guard| {
                             const passthrough = operations.fresh(result.ty, .varying);
                             try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
@@ -696,8 +700,9 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     if (result.ty == .bool_) {
                         // A Bool in storage uses a byte. Match scalar loading's
                         // normalization of any nonzero byte to true.
-                        const zero = operations.fresh(result.ty, .varying);
-                        try writer.print("    {s} = arith.constant dense<0> : {s}\n    {s} = arith.cmpi ne, {s}, {s} : {s}\n", .{ zero.text(), storage_type, result.text(), loaded.text(), zero.text(), storage_type });
+                        const zero = operations.fresh(result.ty, role);
+                        const literal = if (role == .varying) "dense<0>" else "0";
+                        try writer.print("    {s} = arith.constant {s} : {s}\n    {s} = arith.cmpi ne, {s}, {s} : {s}\n", .{ zero.text(), literal, storage_type, result.text(), loaded.text(), zero.text(), storage_type });
                     } else if (needs_conversion) {
                         const conversion = if (result.ty.integerInfo().?.signed) "extsi" else "extui";
                         try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ result.text(), conversion, loaded.text(), storage_type, value_type });

@@ -30,6 +30,17 @@ pub const Access = struct {
     writes: bool,
     guarded: bool,
 
+    /// An unconditional constant-element read of an immutable array may
+    /// supply the same scalar to every lane. Its complete input range still
+    /// participates in the disjointness check for borrowed writes.
+    pub fn uniformRead(self: Access, f: *const mir.Mir) bool {
+        if (self.stride != 0 or self.writes or self.guarded or self.borrowed != null or self.origin != .readonly_parameter or
+            self.bytes == 0 or self.bytes > self.extent or self.offset < 0 or self.offset > self.extent - self.bytes or
+            f.tagOf(self.address) != .field_addr) return false;
+        const offset = f.fieldAddrOf(self.address).offset;
+        return f.tagOf(offset) == .constant and f.typeOf(offset) == .u64 and f.constantOf(offset) == self.offset;
+    }
+
     /// Recover the unit-stride element interval from the retained byte displacement.
     pub fn firstBorrowedIndex(self: Access, first: u64, count: u64) ?u64 {
         if (self.bytes == 0 or self.stride != self.bytes) return null;
@@ -850,8 +861,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     const bytes = module.layoutOf(f.typeOf(id)).size;
                     const expression = prepared.linear(projection.offset) orelse return refused(&report, .unsupported_access, projection.offset);
                     if (bytes > extent or !prepared.bounded(expression, extent - bytes)) return refused(&report, .unsupported_access, id);
-                    try accesses.append(retained, .{ .instruction = id, .address = address, .storage = storage, .origin = origin, .offset = expression.offset, .stride = expression.stride, .bytes = bytes, .extent = extent, .writes = writes, .guarded = dominated_latches[block.index()] != latch_count });
-                    if (!writes) roles[id.index()] = .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
+                    const access: Access = .{ .instruction = id, .address = address, .storage = storage, .origin = origin, .offset = expression.offset, .stride = expression.stride, .bytes = bytes, .extent = extent, .writes = writes, .guarded = dominated_latches[block.index()] != latch_count };
+                    const uniform = access.uniformRead(f);
+                    try accesses.append(retained, access);
+                    if (!writes) roles[id.index()] = if (uniform) .uniform else .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
                 },
                 .call, .call_indirect => {
                     const target = lanes.knownTarget(module, owner, id, known) orelse return refused(&report, .opaque_call, id);
@@ -939,6 +952,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     if (sequential) |proved| {
         report.outcome = .{ .sequential = proved };
         return report;
+    }
+    for (accesses.items) |access| {
+        if (access.stride != access.bytes and !access.uniformRead(f))
+            return refused(&report, .unsupported_access, access.address);
     }
     var checked_calls: std.ArrayList(mir.InstId) = .empty;
     if (requests.items.len != 0) {
