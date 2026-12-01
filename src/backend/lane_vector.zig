@@ -99,7 +99,7 @@ pub fn pairedCountFits(module: *const mir.Module, report: *const lanes.Report, r
         switch (step) {
             .loop => |loop| {
                 const induction = lanes.divergentInduction(module, plan, loop) orelse return false;
-                const initial = induction.count_result_initial orelse return false;
+                const initial = (induction.count_result orelse return false).initial;
                 return induction.steps <= speculation_budget and @max(initial, induction.limit) <= maximum;
             },
             .call => |call| {
@@ -231,7 +231,7 @@ const UniformDivergentStep = struct {
         const ty = operations.valueType(&buffer, counter);
         var next = Value.named("%pair_counter_next", .{}, counter.ty, .uniform);
         next.integer_bits = counter.integer_bits;
-        if (proof.count_result_initial != null) {
+        if (proof.count_result != null) {
             const snapshot = Value.named("%pair_counter_snapshot", .{}, float_type, .uniform);
             const update = Value.named("%pair_counter_update", .{}, float_type, .uniform);
             var float_buffer: [40]u8 = undefined;
@@ -279,10 +279,10 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     const counter_slot = if (counter) |id| Function.DivergentState.carries.index() + std.mem.indexOfScalar(lanes.JoinId, carried, id).? else null;
     const counter_type = if (counter_slot) |slot| state[slot].ty else .unit;
     if (counter_slot) |slot| {
-        if (exact.?.count_result_initial) |initial| {
+        if (exact.?.count_result) |count| {
             state[slot] = Value.named("%pair_counter_initial", .{}, .u32, .uniform);
             state[slot].integer_bits = 32;
-            try w.print("    %pair_counter_initial = arith.constant {d} : i32\n", .{initial});
+            try w.print("    %pair_counter_initial = arith.constant {d} : i32\n", .{count.initial});
         }
         state[stride + slot] = state[slot];
     }
@@ -301,7 +301,7 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     const any = try operations.anyLaneWithReduction(active, reduction.useMaximum(active.predicate_bits));
     const enter = within: {
         if (exact) |proof| {
-            if (proof.count_result_initial != null) {
+            if (proof.count_result != null) {
                 // The integer carries already hold the answer on the false
                 // guard, so the body need not visit its return edge.
                 const slot = counter_slot.?;
@@ -351,7 +351,7 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
         const answer = state[offset + 1];
         var stored = Value.named("%pair_result#{d}", .{offset + 1}, answer.ty, answer.role);
         stored.integer_bits = answer.integer_bits;
-        if (exact != null and exact.?.count_result_initial != null and (!integer_count or stored.integer_bits != 64)) {
+        if (exact != null and exact.?.count_result != null and (!integer_count or stored.integer_bits != 64)) {
             const value = packet_operations.fresh(returns[ordinal * 2].ty, .varying);
             var from: [40]u8 = undefined;
             var to: [40]u8 = undefined;
@@ -1559,8 +1559,9 @@ const Function = struct {
     /// the step and passing state around the backedge belong to the loop
     /// emitter, so this step can be emitted for each packet in a schedule.
     fn stepDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop, carried: []const lanes.JoinId, state: []Value, remaining: Value, uniform: ?UniformDivergentStep) Error!void {
-        const count_result = uniform != null and uniform.?.proof.count_result_initial != null;
-        self.active = state[DivergentState.active.index()];
+        const count = if (uniform) |step| step.proof.count_result else null;
+        const entered = state[DivergentState.active.index()];
+        self.active = entered;
         self.masks[loop.header.index()] = self.active;
         self.result = state[DivergentState.result.index()];
         self.failed = state[DivergentState.failed.index()];
@@ -1579,18 +1580,22 @@ const Function = struct {
                 }
                 try self.instruction(id);
             }
-            if (count_result and self.f.tagOf(self.f.terminatorOf(block)) == .ret) continue;
+            if (count != null and self.f.tagOf(self.f.terminatorOf(block)) == .ret) continue;
             try self.endBlock(block);
         }
         state[DivergentState.active.index()] = self.edge(loop.latch, loop.header);
-        if (count_result) {
+        if (count) |result| {
             const prior = self.result.?;
             var operations = self.primitiveEmitter();
-            const active = try operations.maskAs(state[DivergentState.active.index()], prior.integer_bits);
+            const incremented = switch (result.increment_on) {
+                .backedge => state[DivergentState.active.index()],
+                .entry => entered,
+            };
+            const active = try operations.maskAs(incremented, prior.integer_bits);
             var next = Value.named("%p{d}_lane_rounds_next", .{self.packet.?}, prior.ty, prior.role);
             next.integer_bits = prior.integer_bits;
             var buffer: [40]u8 = undefined;
-            // A continuing lane's all-ones mask subtracts minus one.
+            // Each lane that incremented contributes minus one.
             try self.w.print("    {s} = arith.subi {s}, {s} : {s}\n", .{ next.text(), prior.text(), active.text(), self.valueType(&buffer, prior) });
             state[DivergentState.result.index()] = next;
         } else state[DivergentState.result.index()] = self.result.?;
@@ -1617,8 +1622,8 @@ const Function = struct {
         // Status crossing a lifted ABI remains i1. Within this loop, use
         // masks of the floating result width for bit-exact result blending.
         state[0] = try operations.maskAs(self.active.?, self.f.return_type.floatBits() orelse 1);
-        const initial_result = if (induction) |proof| proof.count_result_initial else null;
-        state[1] = if (initial_result) |initial| try self.initialDivergentCount(initial, &operations) else try operations.constantZero(self.f.return_type, .varying);
+        const count = if (induction) |proof| proof.count_result else null;
+        state[1] = if (count) |result| try self.initialDivergentCount(result.initial, &operations) else try operations.constantZero(self.f.return_type, .varying);
         state[2] = try self.failureMask();
         state[3] = self.budget.?;
         const counter = if (induction) |proof| proof.counter else null;

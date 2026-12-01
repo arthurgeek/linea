@@ -140,7 +140,14 @@ pub const DivergentInduction = struct {
     guard: mir.InstId,
     limit: u32,
     steps: u32,
-    count_result_initial: ?u32,
+    count_result: ?CountResult,
+
+    pub const CountResult = struct {
+        initial: u32,
+        increment_on: Increment,
+    };
+
+    const Increment = enum { backedge, entry };
 };
 
 pub fn divergentInduction(module: *const mir.Module, plan: *const FunctionPlan, loop: local_values.Loop) ?DivergentInduction {
@@ -173,18 +180,39 @@ pub fn divergentInduction(module: *const mir.Module, plan: *const FunctionPlan, 
         .guard = branch.cond,
         .limit = end,
         .steps = (end -| first) + 1,
-        .count_result_initial = if (@as(u64, @bitCast(initial_float)) >> 63 == 0 and returnsCurrentCounter(f, plan, counter.join)) first else null,
+        .count_result = if (@as(u64, @bitCast(initial_float)) >> 63 == 0) countResult(f, plan, loop.header, branch.else_block, counter.join, back.value.instruction, first) else null,
     };
 }
 
-fn returnsCurrentCounter(f: *const mir.Mir, plan: *const FunctionPlan, counter: JoinId) bool {
+fn countResult(f: *const mir.Mir, plan: *const FunctionPlan, header: mir.BlockId, limit_exit: mir.BlockId, counter: JoinId, update: mir.InstId, initial: u32) ?DivergentInduction.CountResult {
+    var increment: ?DivergentInduction.Increment = null;
     for (plan.blocks) |block| {
         const terminal = f.terminatorOf(block);
         if (f.tagOf(terminal) != .ret) continue;
         const source = instructionSource(f, plan, f.unaryOf(terminal));
-        if (source != .join or source.join != counter) return false;
+        const current = source == .join and source.join == counter;
+        if (block == limit_exit) {
+            if (!current) return null;
+            continue;
+        }
+        const on: DivergentInduction.Increment = if (current)
+            .backedge
+        else if (source == .instruction and source.instruction == update)
+            .entry
+        else
+            return null;
+        if (increment != null and increment.? != on) return null;
+        increment = on;
     }
-    return true;
+    const on = increment orelse .backedge;
+    if (on == .entry) {
+        // The only exit returning the old count must be taken directly
+        // from the limit guard. Every lane that enters the body increments
+        // exactly once, even when it leaves before the backedge.
+        var incoming = plan.flow.predecessors(limit_exit);
+        while (incoming.next()) |predecessor| if (predecessor != header) return null;
+    }
+    return .{ .initial = initial, .increment_on = on };
 }
 
 pub const Recipe = struct {

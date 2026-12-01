@@ -83,3 +83,19 @@ speculation limit. Include the iteration that observes the false guard.
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 observed.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 signed-zero.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 bounded-f64.lin
+
+Each lane that enters a bounded step increments before either exit or
+backedge. The false limit guard finishes lanes without another increment.
+A helper that can exit on both sides of its increment retains general
+floating-point result selection.
+
+  $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir "$fixtures/paired_post_step.lin" > post-step.mlir
+  $ test "$(grep -Ec '%p[01]_lane_rounds_next = arith[.]subi [^,]+, %div_body[0-9]+ : vector<[0-9]+xi32>$' post-step.mlir)" -eq 2
+  $ ! grep -q '%pair_remaining = arith.subi' post-step.mlir
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 "$fixtures/paired_post_step.lin"
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$fixtures/paired_post_step.lin"
+  $ sed -e 's/^        x += 1.0$/        if x == 15.0 { return round }\
+  >         x += 1.0/' -e 's/packed\[20\] == 1.0/packed[20] == 0.0/' "$fixtures/paired_post_step.lin" > mixed-step.lin
+  $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir mixed-step.lin > mixed-step.mlir
+  $ ! grep -q '_lane_rounds_next' mixed-step.mlir
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 mixed-step.lin

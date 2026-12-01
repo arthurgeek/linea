@@ -302,11 +302,14 @@ bound includes the step that records the false guard. A leaf proved to
 finish within the initial budget needs only the activity test. Every lane
 that reaches the header then has the same induction value. The emitter
 shares its scalar increment and limit comparison across both packets.
-When every return reads the current counter, a lane can instead accumulate
-its successful backedges and convert that integer count at the exit. The
-proof requires an initial value whose bits survive the integer round trip,
-which excludes negative zero. The counts are already complete when the
-uniform guard becomes false, so that guard can stop the paired loop directly.
+When every return reads the current counter, a lane can accumulate its
+successful backedges and convert that integer count at the exit. When the
+limit guard alone returns the current counter and every body exit returns
+the exact update, each lane increments on entry to the body, including
+lanes that exit before the backedge. Both cases require an initial value
+whose bits survive the integer round trip, which excludes negative zero.
+The counts are already complete when the uniform guard becomes false, so
+that guard can stop the paired loop directly.
 The shared induction also uses an integer in this case. Any source use of
 the induction before or after its update receives the corresponding exact
 floating-point value.
