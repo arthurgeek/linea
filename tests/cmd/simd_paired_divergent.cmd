@@ -1,5 +1,6 @@
 Independent full packets can share a divergent loop on a target that
-supports interleaving. Each recurrence still has its own vector state.
+supports interleaving. The wrapper's early-return condition selects lanes
+independently for each packet. Each recurrence still has its own vector state.
 The two packets may finish at different times or exhaust the speculation
 budget. The original scalar traversal handles replay and the final tail.
 
@@ -12,7 +13,7 @@ budget. The original scalar traversal handles replay and the final tail.
   > WRAPPER
   $ chmod +x cross-tools/cc
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir "$fixtures/paired_divergent.lin" > pair.mlir
-  $ grep -Eq 'func.call @linea[.]lanes[.].*[.]p2\(' pair.mlir
+  $ test "$(grep -Ec 'func.call @linea[.]lanes[.].*[.]p2\(' pair.mlir)" -eq 2
   $ grep -Eq '%pair_result:[0-9]+ = scf[.]while' pair.mlir
   $ grep -Eq '%p0_v[0-9]+ = arith[.]subf .* : vector<[0-9]+xf32>' pair.mlir
   $ grep -Eq '%p1_v[0-9]+ = arith[.]subf .* : vector<[0-9]+xf32>' pair.mlir

@@ -44,24 +44,68 @@ pub fn writePairedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, 
     try w.writeAll(".p2");
 }
 
-/// With no runtime checks or nested calls, a packet consumes exactly one
-/// budget unit per round while active. Two packets launched with the same
-/// budget can share the countdown. Only their still-active lanes exhaust it.
-pub fn canPairDivergent(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) bool {
+const PairStep = union(enum) {
+    loop: @import("../mir/local_values.zig").Loop,
+    call: lanes.Call,
+};
+
+/// A single iterative call per wrapper preserves a common countdown: there
+/// is no earlier or later iterative work which can spend one packet's budget.
+fn pairStep(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) ?PairStep {
     const recipe = report.recipes[root.index()];
     const plan = &report.plans[recipe.plan.index()];
-    if (plan.divergent == null or plan.selected_calls.len != 0) return false;
+    if (recipe.result != .varying or plan.counted != null) return null;
     const f = module.functionOf(recipe.function);
+    var next: ?lanes.Call = null;
     for (plan.blocks) |block| for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
-        .check => return false,
-        .div, .rem => if (!f.typeOf(id).isFloat()) return false,
+        .check => return null,
+        .div, .rem => if (!f.typeOf(id).isFloat()) return null,
+        .call, .call_indirect => {
+            const call = report.calls[recipe.call_ids[id.index()].?.index()];
+            const callee = report.recipes[call.callee.index()];
+            const callee_plan = report.plans[callee.plan.index()];
+            if (!callee_plan.may_iterate) {
+                if (callee_plan.may_fail) return null;
+            } else {
+                if (next != null or plan.divergent != null) return null;
+                next = call;
+            }
+        },
         else => {},
     };
-    return true;
+    if (plan.divergent) |loop| return .{ .loop = loop };
+    return if (next) |call| .{ .call = call } else null;
+}
+
+pub fn canPairDivergent(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) bool {
+    var recipe = root;
+    while (pairStep(module, report, recipe)) |step| switch (step) {
+        .loop => return true,
+        .call => |call| recipe = call.callee,
+    };
+    return false;
 }
 
 pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace) Error!void {
     if (!canPairDivergent(module, report, root)) return error.UnsupportedRecipe;
+    for (report.recipes, 0..) |*recipe, index| {
+        if (report.plans[recipe.plan.index()].may_iterate) continue;
+        var function = try Function.init(gpa, w, module, report, recipe, width, namespace, false);
+        defer function.deinit();
+        try function.run(.at(index));
+    }
+    var current = root;
+    while (true) {
+        const step = pairStep(module, report, current).?;
+        try emitPairedRecipe(gpa, w, module, report, current, width, namespace, step);
+        switch (step) {
+            .loop => break,
+            .call => |call| current = call.callee,
+        }
+    }
+}
+
+fn emitPairedRecipe(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace, step: PairStep) Error!void {
     const recipe = &report.recipes[root.index()];
     var packets: [2]Function = undefined;
     var initialized: usize = 0;
@@ -73,11 +117,6 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
         packet.budget = Value.named("%pair_budget", .{}, .u64, .uniform);
     }
     const first = &packets[0];
-    const loop = first.plan.divergent.?;
-    const carried = first.plan.block_joins[first.plan.join_offsets[loop.header.index()]..first.plan.join_offsets[loop.header.index() + 1]];
-    const stride = Function.DivergentState.carries.index() + carried.len;
-    const state = try gpa.alloc(Value, packets.len * stride);
-    defer gpa.free(state);
     try w.writeAll("  func.func private ");
     try writePairedSymbol(w, root, width, namespace);
     try w.writeByte('(');
@@ -90,6 +129,11 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
         }
     }
     if (first.f.param_count != 0) try w.writeAll(", ");
+    for (&packets, 0..) |*packet, ordinal| {
+        packet.active = Value.named("%p{d}_active", .{ordinal}, .bool_, .varying);
+        var buffer: [40]u8 = undefined;
+        try w.print("{s}: {s}, ", .{ packet.active.?.text(), packet.valueType(&buffer, packet.active.?) });
+    }
     try w.writeAll("%pair_budget: i64) -> (");
     var returns: [4]Value = undefined;
     for (&packets, 0..) |*packet, ordinal| {
@@ -98,11 +142,25 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
     }
     try first.writeCarries(&returns, true);
     try w.writeAll(") attributes {llvm.linkage = #llvm.linkage<internal>} {\n");
-    for (&packets, 0..) |*packet, ordinal| {
-        var operations = packet.primitiveEmitter();
-        packet.active = try operations.allLanes();
-        try packet.initializeDivergent(carried, state[ordinal * stride ..][0..stride]);
+    switch (step) {
+        .loop => |loop| try emitPairedLoop(gpa, w, &packets, loop, &returns),
+        .call => |call| try emitPairedWrapper(gpa, &packets, call, &returns),
     }
+    try w.writeAll("    func.return ");
+    try first.writeCarries(&returns, false);
+    try w.writeAll(" : ");
+    try first.writeCarries(&returns, true);
+    try w.writeAll("\n  }\n");
+}
+
+fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Function, loop: @import("../mir/local_values.zig").Loop, returns: *[4]Value) Error!void {
+    const first = &packets[0];
+    const carried = first.plan.block_joins[first.plan.join_offsets[loop.header.index()]..first.plan.join_offsets[loop.header.index() + 1]];
+    const stride = Function.DivergentState.carries.index() + carried.len;
+    const state = try gpa.alloc(Value, 2 * stride);
+    defer gpa.free(state);
+    for (packets, 0..) |*packet, ordinal|
+        try packet.initializeDivergent(carried, state[ordinal * stride ..][0..stride]);
     try w.print("    %pair_result:{d} = scf.while (", .{state.len});
     for (state, 0..) |value, i| {
         if (i != 0) try w.writeAll(", ");
@@ -132,7 +190,7 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
     }
     try w.writeAll("):\n      %pair_one = arith.constant 1 : i64\n      %pair_remaining = arith.subi %div_body3, %pair_one : i64\n");
     const remaining = Value.named("%pair_remaining", .{}, .u64, .uniform);
-    for (&packets, 0..) |*packet, ordinal|
+    for (packets, 0..) |*packet, ordinal|
         try packet.stepDivergent(loop, carried, state[ordinal * stride ..][0..stride], remaining);
     try w.writeAll("      scf.yield ");
     try first.writeCarries(state, false);
@@ -141,7 +199,7 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
     try w.writeAll("\n    }\n");
     const zero = try operations.constantZero(.u64, .uniform);
     try w.print("    %pair_exhausted = arith.cmpi eq, %pair_result#3, {s} : i64\n", .{zero.text()});
-    for (&packets, 0..) |*packet, ordinal| {
+    for (packets, 0..) |*packet, ordinal| {
         const offset = ordinal * stride;
         returns[ordinal * 2] = Value.named("%pair_result#{d}", .{offset + 1}, packet.f.return_type, .varying);
         var active_mask = Value.named("%pair_result#{d}", .{offset}, .bool_, .varying);
@@ -150,11 +208,45 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
         const exhausted = try packet_operations.promote(Value.named("%pair_exhausted", .{}, .bool_, .uniform), .varying);
         returns[ordinal * 2 + 1] = try combineMask(&packet_operations, "andi", try packet_operations.maskAs(active_mask, 1), exhausted);
     }
-    try w.writeAll("    func.return ");
-    try first.writeCarries(&returns, false);
-    try w.writeAll(" : ");
-    try first.writeCarries(&returns, true);
-    try w.writeAll("\n  }\n");
+}
+
+fn emitPairedWrapper(gpa: std.mem.Allocator, packets: *[2]Function, call: lanes.Call, returns: *[4]Value) Error!void {
+    const first = &packets[0];
+    const target = first.report.recipes[call.callee.index()];
+    const f = first.f;
+    const args = if (f.tagOf(call.instruction) == .call)
+        f.callOf(call.instruction).args
+    else
+        f.indirectCallOf(call.instruction).args;
+    const supplied = try gpa.alloc(Value, 2 * args.len + 3);
+    defer gpa.free(supplied);
+    for (first.plan.blocks) |block| {
+        for (packets) |*packet| try packet.beginBlock(block);
+        for (f.instsOf(block)) |id| {
+            if (id != call.instruction) {
+                for (packets) |*packet| try packet.instruction(id);
+                continue;
+            }
+            for (packets, 0..) |*packet, ordinal| {
+                for (args, target.parameters, supplied[ordinal * args.len ..][0..args.len]) |arg, role, *value|
+                    value.* = try packet.promote(packet.values[arg.index()].?, role);
+                var operations = packet.primitiveEmitter();
+                supplied[2 * args.len + ordinal] = try operations.maskAs(packet.active.?, 1);
+            }
+            supplied[supplied.len - 1] = first.budget.?;
+            var operations = first.primitiveEmitter();
+            const called = try operations.invokePaired(call.callee, first.namespace.?, f.typeOf(id), supplied);
+            for (packets, 0..) |*packet, ordinal| {
+                packet.values[id.index()] = called[ordinal * 2];
+                packet.failed = called[ordinal * 2 + 1];
+            }
+        }
+        for (packets) |*packet| try packet.endBlock(block);
+    }
+    for (packets, 0..) |*packet, ordinal| {
+        returns[ordinal * 2] = packet.result.?;
+        returns[ordinal * 2 + 1] = try packet.failureMask();
+    }
 }
 
 /// Writes private lane variants only; it does not change the ordinary array
@@ -417,11 +509,40 @@ pub const Operations = struct {
         return results(answer, may_fail, remaining != null);
     }
 
+    fn invokePaired(self: *Operations, recipe: lanes.RecipeId, scope: Namespace, ty: TypeId, supplied: []const Value) std.Io.Writer.Error![4]Value {
+        const pair = self.fresh(ty, .varying);
+        const returns: [4]Value = .{
+            pair.callResult(0, ty, .varying), pair.callResult(1, .bool_, .varying),
+            pair.callResult(2, ty, .varying), pair.callResult(3, .bool_, .varying),
+        };
+        try self.w.print("    {s}:4 = func.call ", .{pair.text()});
+        try writePairedSymbol(self.w, recipe, self.width, scope);
+        try self.w.writeByte('(');
+        for (supplied, 0..) |arg, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            try self.w.writeAll(arg.text());
+        }
+        try self.w.writeAll(") : (");
+        for (supplied, 0..) |arg, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.writeAll(self.valueType(&buffer, arg));
+        }
+        try self.w.writeAll(") -> (");
+        for (returns, 0..) |part, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.writeAll(self.valueType(&buffer, part));
+        }
+        try self.w.writeAll(")\n");
+        return returns;
+    }
+
     pub fn pairedCall(self: *Operations, gpa: std.mem.Allocator, recipe: lanes.RecipeId, scope: Namespace, answer: Value, args: []const Value, budget: Value) ComputationError!CallResult {
         const width = self.width / 2;
         var packet = self.*;
         packet.width = width;
-        const supplied = try gpa.alloc(Value, 2 * args.len + 1);
+        const supplied = try gpa.alloc(Value, 2 * args.len + 3);
         defer gpa.free(supplied);
         for (0..2) |ordinal| for (args, supplied[ordinal * args.len ..][0..args.len]) |arg, *part| {
             part.* = arg;
@@ -433,33 +554,10 @@ pub const Operations = struct {
                 part.text(), arg.text(), ordinal * width, width, self.valueType(&wide, arg), packet.valueType(&narrow, part.*),
             });
         };
-        supplied[supplied.len - 1] = budget;
-        const pair = self.fresh(answer.ty, .varying);
+        const active = try packet.allLanes();
+        supplied[supplied.len - 3 ..][0..3].* = .{ active, active, budget };
+        const returns = try packet.invokePaired(recipe, scope, answer.ty, supplied);
         const mask = self.fresh(.bool_, .varying);
-        const returns: [4]Value = .{
-            pair.callResult(0, answer.ty, .varying), pair.callResult(1, .bool_, .varying),
-            pair.callResult(2, answer.ty, .varying), pair.callResult(3, .bool_, .varying),
-        };
-        try self.w.print("    {s}:4 = func.call ", .{pair.text()});
-        try writePairedSymbol(self.w, recipe, width, scope);
-        try self.w.writeByte('(');
-        for (supplied, 0..) |arg, i| {
-            if (i != 0) try self.w.writeAll(", ");
-            try self.w.writeAll(arg.text());
-        }
-        try self.w.writeAll(") : (");
-        for (supplied, 0..) |arg, i| {
-            if (i != 0) try self.w.writeAll(", ");
-            var buffer: [40]u8 = undefined;
-            try self.w.writeAll(packet.valueType(&buffer, arg));
-        }
-        try self.w.writeAll(") -> (");
-        for (returns, 0..) |part, i| {
-            if (i != 0) try self.w.writeAll(", ");
-            var buffer: [40]u8 = undefined;
-            try self.w.writeAll(packet.valueType(&buffer, part));
-        }
-        try self.w.writeAll(")\n");
         for ([_]Value{ answer, mask }, 0..) |result, i| {
             var intermediate = try self.constantZero(result.ty, .varying);
             for (0..2) |ordinal| {

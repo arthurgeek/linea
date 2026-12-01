@@ -96,6 +96,16 @@ On the M1 Pro with `-O3`, the framebuffer cases measured:
 | Initial | 24.321 ms | 6.125 ms |
 | Maximum-zoom boundary | | 26.977 ms |
 
+On the same M1 Pro, two interleaved runs with each schedule used the same
+compiler build and workload. The single-packet control capped the planner's
+interleave allowance at one. The timings measure frame generation.
+
+| Viewport and mode | Single packet | Paired packets |
+| --- | ---: | ---: |
+| Initial CPU | 24.33–24.73 ms | 24.35–24.85 ms |
+| Initial CPU SIMD | 6.67–6.75 ms | 6.02–6.08 ms |
+| Maximum-zoom boundary CPU SIMD | 28.58–28.61 ms | 19.03–19.54 ms |
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching

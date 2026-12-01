@@ -65,7 +65,7 @@ function find_callee(start, pattern, need_divergence, first, last, current, next
 owner && / (func[.]call|llvm[.]call|llvm[.]mlir[.]addressof) @/ {
     target[owner, ++edges[owner]] = symbol($0)
 }
-owner && /%div_result:[0-9]+ = scf[.]while/ { divergent[owner] = 1 }
+owner && /%(div|pair)_result:[0-9]+ = scf[.]while/ { divergent[owner] = 1 }
 
 END {
     if (window) {

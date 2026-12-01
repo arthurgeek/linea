@@ -1,20 +1,31 @@
 import std.bench
 import std.mem
 
+fn decrement() -> Float32 {
+    1.0
+}
+
 fn walk(start: Float32) -> Float32 {
     var remaining = start
     var total = Float32(0.0)
     while remaining > 0.0 {
         total += if remaining > 2.0 { Float32(1.0) } else { 2.0 }
-        remaining -= 1.0
+        remaining -= decrement()
     }
     total
+}
+
+fn visible_walk(start: Float32) -> Float32 {
+    if start < 0.0 {
+        return 7.0
+    }
+    walk(start)
 }
 
 fn apply(values: [Float32; 33]) -> [Float32; 33] {
     var result: [Float32; 33] = mem.filled(0.0)
     for index in UInt64(0)..33 {
-        result[index] = walk(values[index])
+        result[index] = visible_walk(values[index])
     }
     result
 }
@@ -24,7 +35,7 @@ fn main() -> UInt8 {
     for slow in [UInt64(0), 4, 8, 16, 32] {
         var values: [Float32; 33] = mem.filled(0.0)
         for index in UInt64(0)..33 {
-            values[index] = Float32(index % 11)
+            values[index] = Float32(index % 11) - 2.0
         }
         values[slow] = 17000.0
         let ordinary = apply(bench.black_box(copy(values)))
