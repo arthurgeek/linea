@@ -145,8 +145,8 @@ true of a different implementation.
 | [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310 and 0322 |
 | [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322 |
 | [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310 |
-| [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted |
-| [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Proposed |
+| [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
+| [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |
 | [0325](0325-function-preconditions-are-declaration-local-entry-checks.md) | Function preconditions are declaration-local entry checks | Accepted; extends 0017 and 0107 |
 | [0326](0326-automatic-benchmarks-stop-after-minimum-stability.md) | Automatic benchmarks stop after minimum stability | Accepted; extends 0319; supersedes 0319 (calibration/warmup exclusion only for partial automatic limit results) |

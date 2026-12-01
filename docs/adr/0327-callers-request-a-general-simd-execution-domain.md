@@ -1,7 +1,8 @@
 # 327. Callers request a general SIMD execution domain
 
-Status: Proposed — 2026-11-29. Would replace the scalar-loop limitation in
-0323 and the use of LLVM's vectorizers to construct requested vector execution.
+Status: Accepted — 2026-12-01. Extends
+[0323](0323-simd-qualifies-an-ordinary-array.md) with explicit vector lowering
+and admission rules for requested computations.
 
 ## Context
 

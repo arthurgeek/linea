@@ -1,6 +1,7 @@
 # 323. SIMD qualifies an ordinary array
 
-Status: Accepted — 2026-11-27.
+Status: Accepted — 2026-11-27. Extended by
+[0327](0327-callers-request-a-general-simd-execution-domain.md).
 
 ## Context
 
@@ -53,8 +54,11 @@ nominal identity and borrowing provenance. Work and memory are bounded by the
 materialized instance graphs and indexed dependencies, never by repeated global
 rescans or enumeration of runtime lane patterns.
 
-The qualifier does not automatically vectorize arbitrary scalar loops or make an
-opaque/precompiled call specialize. The standard library and examples expose one array-based public surface.
+[0327](0327-callers-request-a-general-simd-execution-domain.md) defines which
+requested computations must lower to explicit vector operations and how the
+compiler diagnoses unsupported computations. An opaque or precompiled call
+continues to use its declared ABI. The standard library and examples expose
+one array-based public surface.
 
 ## Alternatives considered
 
