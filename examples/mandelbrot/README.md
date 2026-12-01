@@ -107,11 +107,17 @@ viewport and buffered frame timestamps.
 | Viewport | Mean presented FPS | Per-pixel samples |
 | --- | ---: | ---: |
 | Reset | 119.7–120.0 | 2,949,120 |
+| 4× boundary | 117.7–119.9 | 2,949,120 |
+| 16× boundary | 119.7–120.0 | 2,949,120 |
 | 100× boundary | 119.7–119.9 | 2,949,120 |
 | 2,400× boundary | 88.1–90.1 | 2,949,120 |
+| 2,400× interior | 119.9–120.1 | 0 |
+| 2,400× exterior | 120.0–120.1 | 2,949,120 |
 | 2,400× period-3 bulb | 120.0–120.1 | 0 |
+| 2,400× cusp | 119.9–120.0 | 0 |
 
-The period-3 bulb used a proven uniform fill for the entire drawable.
+The interior, period-3 bulb and cusp used a proven uniform fill for the
+entire drawable.
 At the 2,400× boundary, median generation took 10.92–10.93 ms before SDL
 upload and presentation.
 
