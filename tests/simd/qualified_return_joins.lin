@@ -1,0 +1,23 @@
+fn choose(flag: Bool, left: [Float32; 4], right: [Float32; 4]) -> [Float32; 4] {
+    if flag {
+        return copy(left)
+    }
+    copy(right)
+}
+
+fn main() -> UInt8 {
+    let qualified: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let ordinary: [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+    let from_return = choose(true, qualified, ordinary) + Float32(1.0)
+    let from_tail = choose(false, ordinary, qualified) + Float32(1.0)
+    for index in UInt64(0)..4 {
+        let expected = qualified[index] + Float32(1.0)
+        if from_return[index].to_bits() != expected.to_bits() {
+            return 1
+        }
+        if from_tail[index].to_bits() != expected.to_bits() {
+            return 2
+        }
+    }
+    0
+}

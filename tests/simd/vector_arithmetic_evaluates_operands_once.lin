@@ -1,0 +1,15 @@
+fn operand(inout order: UInt64, marker: UInt64) -> [UInt64; 2] {
+    order = order * 10 + marker
+    let lanes_0: @simd [UInt64; 2] = [marker, marker + 1]
+    lanes_0
+}
+
+fn main() -> UInt8 {
+    var order = UInt64(0)
+    let sum = operand(&order, 1) + operand(&order, 2)
+    if order == 12 && sum[0] == 3 && sum[1] == 5 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,38 @@
+import std.bench
+import std.mem
+
+fn transform(values: [Float32; 17], active: UInt64, factor: Float32) -> [Float32; 17]
+where requires(active <= 17) {
+    var output: [Float32; 17] = mem.filled(-1.0)
+    for i in UInt64(0)..active {
+        output[i] = values[i] * factor
+    }
+    output
+}
+
+fn matches(values: [Float32; 17], output: [Float32; 17], active: UInt64) -> Bool {
+    for i in UInt64(0)..17 {
+        let expected = if i < active {
+            values[i] * 2.0
+        } else {
+            -1.0
+        }
+        if output[i].to_bits() != expected.to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    let ordinary: [Float32; 17] = bench.black_box([Float32.from_bits(2147483648), Float32.from_bits(1), Float32.from_bits(2143289345), 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0])
+    let requested: @simd [Float32; 17] = copy(ordinary)
+    let factor = bench.black_box(Float32(2.0))
+    for active in UInt64(0)..18 {
+        let count = bench.black_box(active)
+        if !matches(ordinary, transform(requested, count, factor), count) {
+            return 1
+        }
+    }
+    0
+}

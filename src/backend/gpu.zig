@@ -96,9 +96,14 @@ fn writeDeviceName(w: *std.Io.Writer, id: FunctionId, projection: ?Projection) !
     try w.print("@linea_dev{d}", .{id.index()});
 }
 
-fn writeHelperCall(w: *std.Io.Writer, usage: ?*DeviceUsage, helper: Helper, result: u32, left: u32, right: u32) !void {
+fn writeNamedHelperCall(w: *std.Io.Writer, usage: ?*DeviceUsage, helper: Helper, result: []const u8, left: []const u8, right: []const u8) !void {
     if (usage) |used| used.helpers.insert(helper);
-    try w.print("      %v{d} = spirv.FunctionCall @linea_f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{ result, @tagName(helper), left, right, helper.result() });
+    try w.print("      %{s} = spirv.FunctionCall @linea_f32_{s}(%{s}, %{s}) : (i32, i32) -> {s}\n", .{ result, @tagName(helper), left, right, helper.result() });
+}
+
+fn writeHelperCall(w: *std.Io.Writer, usage: ?*DeviceUsage, helper: Helper, result: u32, left: u32, right: u32) !void {
+    var names: [3][32]u8 = undefined;
+    try writeNamedHelperCall(w, usage, helper, try std.fmt.bufPrint(&names[0], "v{d}", .{result}), try std.fmt.bufPrint(&names[1], "v{d}", .{left}), try std.fmt.bufPrint(&names[2], "v{d}", .{right}));
 }
 
 fn writeHelperImports(w: *std.Io.Writer, helpers: std.EnumSet(Helper)) !void {

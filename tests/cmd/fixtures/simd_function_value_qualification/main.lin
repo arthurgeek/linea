@@ -1,0 +1,34 @@
+import std.bench
+import std.env
+
+trait Compute {
+    fn twice(values: Self) -> Self
+}
+
+impl Compute for [Float32; 4] {
+    fn twice(values: [Float32; 4]) -> [Float32; 4] {
+        values + values
+    }
+}
+
+fn generic_twice[V: Compute](values: V) -> V {
+    V.twice(values)
+}
+
+fn main() -> UInt8 {
+    let seed = Float32(env.args().count())
+    let input: [Float32; 4] = bench.black_box([seed, Float32.from_bits(2139095041), -0.0, Float32.from_bits(1)])
+    let before = generic_twice[[Float32; 4]]
+    let requested = generic_twice[@simd [Float32; 4]]
+    let after = generic_twice[[Float32; 4]]
+    let a = before(input)
+    let b = requested(input)
+    let c = after(input)
+    for lane in UInt64(0)..4 {
+        let expected = input[lane] + input[lane]
+        if a[lane].to_bits() != expected.to_bits() || b[lane].to_bits() != expected.to_bits() || c[lane].to_bits() != expected.to_bits() {
+            return 1
+        }
+    }
+    0
+}

@@ -1,0 +1,8 @@
+import std.bench
+
+fn main() -> UInt8 {
+    let input: @simd [Int32; 2] = bench.black_box([Int32(2), Int32.min])
+    let lanes_0: @simd [Int32; 2] = bench.black_box([Int32(0), -1])
+    let output = input / lanes_0
+    UInt8(output[0])
+}

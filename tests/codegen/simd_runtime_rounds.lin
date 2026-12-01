@@ -1,0 +1,64 @@
+import std.bench
+import std.mem
+
+fn step(value: Float32) -> Float32 {
+    value * 0.75 + (value * value) * 0.125
+}
+
+fn compute(value: Float32, rounds: UInt64) -> Float32 {
+    var current = value
+    for _index in UInt64(0)..rounds {
+        current = step(current)
+    }
+    current
+}
+
+fn transform(values: [Float32; 5], rounds: UInt64) -> [Float32; 5] {
+    var output: [Float32; 5] = mem.filled(0.0)
+    for index in UInt64(0)..5 {
+        output[index] = compute(values[index], rounds)
+    }
+    output
+}
+
+fn crosses_sign_bit(value: Float32) -> Float32 {
+    var current = value
+    let first: UInt64 = 9223372036854775806
+    let end: UInt64 = 9223372036854775810
+    for _index in first..end {
+        current = step(current)
+    }
+    current
+}
+
+fn transform_across_sign_bit(values: [Float32; 5]) -> [Float32; 5] {
+    var output: [Float32; 5] = mem.filled(0.0)
+    for index in UInt64(0)..5 {
+        output[index] = crosses_sign_bit(values[index])
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: [Float32; 5] = bench.black_box([Float32(-2.0), -0.5, 0.0, 0.5, 2.0])
+    let packed: @simd [Float32; 5] = copy(values)
+    let rounds = bench.black_box(UInt64(32))
+    let zero = bench.black_box(UInt64(0))
+    let ordinary = transform(values, rounds)
+    let vectorized = transform(packed, rounds)
+    let untouched = transform(packed, zero)
+    let crossed = transform_across_sign_bit(packed)
+    let expected: [UInt32; 5] = [3097652694, 3088853574, 0, 949631515, 1073741824]
+    for index in UInt64(0)..5 {
+        if ordinary[index].to_bits() != expected[index] || vectorized[index].to_bits() != expected[index] || untouched[index].to_bits() != values[index].to_bits() {
+            return 1
+        }
+    }
+    for index in UInt64(0)..5 {
+        let value = values[index]
+        if crossed[index].to_bits() != step(step(step(step(value)))).to_bits() {
+            return 2
+        }
+    }
+    0
+}

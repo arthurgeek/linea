@@ -84,7 +84,7 @@ module {
     %v50 = arith.extui %lw50 : i8 to i64 loc("tests/traits/a_named_length_spells_its_digits.lin":25:5)
     %lw51 = llvm.load %s4 : !llvm.ptr -> i8 loc("tests/traits/a_named_length_spells_its_digits.lin":25:9)
     %v51 = arith.extui %lw51 : i8 to i64 loc("tests/traits/a_named_length_spells_its_digits.lin":25:9)
-    %v52 = arith.addi %v50, %v51 : i64 loc("tests/traits/a_named_length_spells_its_digits.lin":25:5)
+    %v52 = arith.addi %v50, %v51 : i64 loc("tests/traits/a_named_length_spells_its_digits.lin":25:7)
     %k1m = arith.constant 255 : i64 loc("tests/traits/a_named_length_spells_its_digits.lin":25:7)
     %k1 = arith.cmpi ugt, %v52, %k1m : i64 loc("tests/traits/a_named_length_spells_its_digits.lin":25:7)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/traits/a_named_length_spells_its_digits.lin":25:7)

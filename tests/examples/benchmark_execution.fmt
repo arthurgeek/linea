@@ -1,0 +1,130 @@
+import std.bench
+import std.gpu
+import std.mem
+import std.num
+import std.task
+import std.testing
+
+use num.Mappable
+
+let count: UInt64 = 65536
+
+// One scalar computation, mapped unchanged by every execution path.
+fn step(value: Float32) -> Float32 {
+    value * 0.75 + (value * value) * 0.125
+}
+
+fn four_steps(value: Float32) -> Float32 {
+    step(step(step(step(value))))
+}
+
+fn compute(value: Float32) -> Float32 {
+    let first = four_steps(four_steps(value))
+    let second = four_steps(four_steps(first))
+    let third = four_steps(four_steps(second))
+    four_steps(four_steps(third))
+}
+
+fn inputs() -> [Float32; count] {
+    var values: [Float32; count] = mem.filled(0.0)
+    for index in UInt64(0)..count {
+        values[index] = Float32(index % 257) / 128.0 - 1.0
+    }
+    values
+}
+
+bench "CPU ordinary" -> Result[bench.Measurement, mem.Oom] {
+    let values = bench.black_box(inputs())
+    bench.iter(
+        [values] |_iteration| bench.black_box(values.map(compute)),
+    )
+}
+
+bench "CPU @simd" -> Result[bench.Measurement, mem.Oom] {
+    let values: @simd [Float32; count] = bench.black_box(inputs())
+    bench.iter(
+        [values] |_iteration| bench.black_box(values.map(compute)),
+    )
+}
+
+bench "CPU parallel automatic batches" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let values = bench.black_box(inputs())
+    bench.try_iter(
+        [values] |_iteration| -> Result[(), mem.Oom] {
+            let items = mem.Vec.from_fn(count, [values] |index| values[index])?
+            defer let output = bench.black_box(task.map(.Threads(4), items, |sink value| compute(value)))
+            .Ok(())
+        },
+    )
+}
+
+@derive(Display, Release, From[gpu.GpuError], From[bench.SampleError[gpu.GpuError]])
+enum BenchmarkError {
+    Device(gpu.GpuError),
+    Sampling(bench.SampleError[gpu.GpuError]),
+}
+
+bench "GPU resident" -> Result[bench.Measurement, BenchmarkError] {
+    let values = inputs()
+    defer let device = gpu.Device.open()?
+    defer let input = device.upload(values.as_slice(), [count])?
+    .Ok(
+        bench.try_iter(
+            [input] |_iteration| -> Result[(), gpu.GpuError] {
+                // Timing includes output allocation, completed computation and release.
+                defer let output = bench.black_box(input.map(compute)?)
+                .Ok(())
+            },
+        )?,
+    )
+}
+
+fn has_expected_bits(values: [Float32; 5], expected: [UInt32; 5]) -> Bool {
+    for index in UInt64(0)..5 {
+        if values[index].to_bits() != expected[index] {
+            return false
+        }
+    }
+    true
+}
+
+test "CPU ordinary and SIMD use the same computation" {
+    let values: [Float32; 5] = bench.black_box([-2.0, -0.5, 0.0, 0.5, 2.0])
+    let requested: @simd [Float32; 5] = copy(values)
+    let ordinary = values.map(compute)
+    let packed = requested.map(compute)
+    // Reference words independently rounded after every scalar operation.
+    let expected: [UInt32; 5] = [3097652694, 3088853574, 0, 949631515, 1073741824]
+    testing.assert(has_expected_bits(ordinary, expected), "ordinary result")?
+    testing.assert(has_expected_bits(packed, expected), "SIMD result")?
+}
+
+test "CPU parallel uses the same computation" {
+    let values: [Float32; 5] = [-2.0, -0.5, 0.0, 0.5, 2.0]
+    let items = mem.Vec.from_fn(5, [values] |index| values[index]).unwrap()
+    defer let results = task.map(.Threads(4), items, |sink value| compute(value))
+    let expected: [UInt32; 5] = [3097652694, 3088853574, 0, 949631515, 1073741824]
+    testing.assert_eq(results.length(), UInt64(5), "parallel result length")?
+    for index in UInt64(0)..5 {
+        testing.assert_eq(results[index].to_bits(), expected[index], "parallel result order and bits")?
+    }
+}
+
+test "GPU uses the same computation" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(error) => {
+            testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    let values = inputs()
+    let expected = values.map(compute)
+    defer let input = device.upload(values.as_slice(), [count]).unwrap()
+    defer let output = input.map(compute).unwrap()
+    defer let actual = gpu.download(output).unwrap()
+    testing.assert_eq(actual.length(), count, "GPU result length")?
+    for index in UInt64(0)..count {
+        testing.assert_eq(actual[index].to_bits(), expected[index].to_bits(), "GPU result")?
+    }
+}

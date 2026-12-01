@@ -35,6 +35,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     // successful process or an empty filter with no skipped tests.
     const library_tests = hardwareTests(b, compiler, runtime, "std", "gpu.", &.{
         "gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies",
+        "gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits",
         "gpu.matrix dimensions follow nested array lengths",
         "gpu.opening a device reports unavailable capability or owns a device",
         "gpu.upload preserves raw bits and checks zero dimensions before overflow",
@@ -51,8 +52,13 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         const run = hardwareTests(b, compiler, runtime, path, "GPU", expected);
         step.dependOn(&run.step);
     }
-    const benchmark = hardwareTests(b, compiler, runtime, "examples/benchmark_cpu_gpu", "GPU", &.{"GPU map matches every reference result bit"});
+    const benchmark = hardwareTests(b, compiler, runtime, "examples/benchmark_execution", "GPU", &.{"GPU uses the same computation"});
     step.dependOn(&benchmark.step);
+    const mandelbrot = hardwareTests(b, compiler, runtime, "examples/mandelbrot", "GPU", &.{
+        "Mandelbrot GPU matches the CPU frame bit for bit",
+        "the GPU shader selects the expected colors",
+    });
+    step.dependOn(&mandelbrot.step);
     const pipeline = hardwareTests(b, compiler, runtime, "examples/tensor_pipeline.lin", "GPU", &.{
         "GPU pipeline matches the complete host algorithm",
         "GPU arena pipeline preserves the result across reset epochs",

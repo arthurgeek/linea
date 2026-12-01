@@ -1,0 +1,19 @@
+import std.num
+
+use num.Mappable
+
+@copyable
+struct Item { value: UInt8 }
+
+fn escape(items: [borrow Item; 1]) -> [borrow Item; 1] where carries(items) {
+    let owner = Item { value = 7 }
+    let selected = borrow owner
+    items.map([sink selected] |_value| copy(selected))
+}
+
+fn main() -> UInt8 {
+    let first = Item { value = 1 }
+    let items = [borrow first]
+    let mapped = escape(items)
+    mapped[0].value
+}

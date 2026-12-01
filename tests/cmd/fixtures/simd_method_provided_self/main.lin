@@ -1,0 +1,60 @@
+import array_kernel
+import std.bench
+import std.env
+
+trait Produce {
+    fn make(input: [Float32; 4]) -> Self
+
+    fn doubled(sink self: Self) -> [Float32; 4]
+}
+
+impl Produce for [Float32; 4] {
+    fn make(input: [Float32; 4]) -> [Float32; 4] {
+        copy(input)
+    }
+
+    fn doubled(sink self: [Float32; 4]) -> [Float32; 4] {
+        array_kernel.twice(self)
+    }
+}
+
+trait Parent[phantom T] {
+    type Values: Produce
+}
+
+trait Child[T: Produce]: Parent[T] {
+    fn make(input: [Float32; 4]) -> [Float32; 4] {
+        fresh[Self.Values](input).doubled()
+    }
+}
+
+struct Receiver {}
+
+impl[T: Produce] Parent[T] for Receiver {
+    type Values = T
+}
+
+impl[T: Produce] Child[T] for Receiver {}
+
+fn fresh[T: Produce](input: [Float32; 4]) -> T {
+    T.make(input)
+}
+
+fn dispatch[T: Produce, _P: Child[T]](input: [Float32; 4]) -> [Float32; 4] {
+    _P.make(input)
+}
+
+fn main() -> UInt8 {
+    let seed = Float32(env.args().count())
+    let input: [Float32; 4] = bench.black_box([seed, Float32.from_bits(2139095041), -0.0, Float32.from_bits(1)])
+    let before = dispatch[[Float32; 4], Receiver](input)
+    let requested = dispatch[@simd [Float32; 4], Receiver](input)
+    let after = dispatch[[Float32; 4], Receiver](input)
+    for lane in UInt64(0)..4 {
+        let expected = input[lane] + input[lane]
+        if before[lane].to_bits() != expected.to_bits() || requested[lane].to_bits() != expected.to_bits() || after[lane].to_bits() != expected.to_bits() {
+            return 1
+        }
+    }
+    0
+}

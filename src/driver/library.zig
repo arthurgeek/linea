@@ -23,6 +23,17 @@ pub const files = blk: {
 /// its prelude module sits.
 pub const prelude_dir = "std";
 
+/// Find the text carried for a path relative to the prelude directory.
+pub fn carriedText(relative: []const u8) ?[]const u8 {
+    const prefix = prelude_dir ++ "/";
+    const at = std.sort.binarySearch(InMemoryFile, &files, relative, struct {
+        fn order(wanted: []const u8, file: InMemoryFile) std.math.Order {
+            return std.mem.order(u8, wanted, file.path[prefix.len..]);
+        }
+    }.order) orelse return null;
+    return files[at].text;
+}
+
 /// The name of the library every program depends on, which an import path
 /// starting with it reaches. A root whose manifest gives this name is that
 /// library, compiled as itself rather than beside a second copy.

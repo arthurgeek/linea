@@ -1,0 +1,5 @@
+error[T-Precondition]: a place projection cannot declare an entry precondition
+ --> tests/preconditions/projection_entry_probe.lin:8:61
+  |
+8 |     proj at(self: Shelf, i: UInt64) -> UInt8 where requires(i < 1) {
+  |                                                             ^^^^^ requirements belong to function declarations, whose entry performs the check

@@ -1,6 +1,6 @@
 # 0319. Named benchmarks return measurements
 
-**Status:** Accepted
+**Status:** Accepted; extended by [0326](0326-automatic-benchmarks-stop-after-minimum-stability.md), which supersedes calibration/warmup exclusion only for partial automatic limit results.
 
 ## Context
 

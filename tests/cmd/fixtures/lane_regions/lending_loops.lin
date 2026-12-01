@@ -1,0 +1,62 @@
+fn square(x: Float32) -> Float32 {
+    x * x
+}
+
+fn compute(x: Float32) -> Float32 {
+    square(x) * 0.125 + x * 0.75
+}
+
+fn transform[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    var output = copy(values)
+    for inout value in output {
+        value = compute(value)
+    }
+    output
+}
+
+fn rewritten[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    var output = copy(values)
+    for inout value in output {
+        let old = value
+        let next = compute(old)
+        value = next
+    }
+    output
+}
+
+fn checked(x: Float32) -> Float32 {
+    Float32(Int64(x))
+}
+
+fn blocked(values: [Float32; 5]) -> [Float32; 5] {
+    var output = copy(values)
+    for inout value in output {
+        value = checked(value)
+    }
+    output
+}
+
+fn observed(values: [Float32; 5]) -> Float32 {
+    var output = copy(values)
+    var last: Float32 = 0.0
+    for inout value in output {
+        last = compute(value)
+        value = last
+    }
+    last
+}
+
+fn main() -> UInt8 {
+    let input: [Float32; 5] = [-2.0, -1.0, 0.0, 0.5, 2.0]
+    let requested: @simd [Float32; 5] = copy(input)
+    let a = transform(input)
+    let b = transform(requested)
+    let c = rewritten(requested)
+    let d = blocked(input)
+    let e = observed(input)
+    if a == b && b == c && d[0] == -2.0 && e >= 0.0 {
+        0
+    } else {
+        1
+    }
+}

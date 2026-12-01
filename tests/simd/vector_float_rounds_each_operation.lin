@@ -1,0 +1,27 @@
+import std.bench
+
+fn main() -> UInt8 {
+    let a32 = bench.black_box(Float32.from_bits(1065353217))
+    let b32 = bench.black_box(Float32.from_bits(1065353215))
+    let a64 = bench.black_box(Float64.from_bits(4607182418800017409))
+    let b64 = bench.black_box(Float64.from_bits(4607182418800017407))
+    let lanes_0: @simd [Float32; 4] = [a32, a32, a32, a32]
+    let lanes_1: @simd [Float32; 4] = [b32, b32, b32, b32]
+    let lanes_2: @simd [Float32; 4] = [Float32(-1.0), -1.0, -1.0, -1.0]
+    let result32 = lanes_0 * lanes_1 + lanes_2
+    let lanes_3: @simd [Float64; 2] = [a64, a64]
+    let lanes_4: @simd [Float64; 2] = [b64, b64]
+    let lanes_5: @simd [Float64; 2] = [Float64(-1.0), -1.0]
+    let result64 = lanes_3 * lanes_4 + lanes_5
+    for i in UInt64(0)..4 {
+        if result32[i].to_bits() != 0 {
+            return 1
+        }
+    }
+    for i in UInt64(0)..2 {
+        if result64[i].to_bits() != 0 {
+            return 2
+        }
+    }
+    0
+}

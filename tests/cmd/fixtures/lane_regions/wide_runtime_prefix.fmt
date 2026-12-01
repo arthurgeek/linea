@@ -1,0 +1,21 @@
+import std.bench
+import std.mem
+
+fn copy_prefix(values: [UInt8; 2147483653], inout destination: mem.View[UInt8], active: UInt64)
+where requires(active <= 2147483653) {
+    for i in UInt64(0)..active {
+        destination[i] = values[i]
+    }
+}
+
+// Compile-only fixture. The array's extent crosses the signed 32-bit boundary.
+fn main() -> UInt8 {
+    defer var destination: mem.Vec[UInt8] = mem.Vec.filled(10, UInt8(0)).unwrap()
+    let active = bench.black_box(UInt64(9))
+    var write = inout [active] |inout _left: mem.View[UInt8], inout right: mem.View[UInt8]| {
+        let values: @simd [UInt8; 2147483653] = mem.filled(1)
+        copy_prefix(values, &right, active)
+    }
+    &destination.split(1, &write)
+    destination[1]
+}

@@ -1,0 +1,50 @@
+import std.bench
+import std.mem
+
+fn count_down(start: Float32) -> Float32 {
+    var remaining = start
+    var steps = Float32(0.0)
+    while remaining > 0.0 {
+        remaining -= 1.0
+        steps += 1.0
+    }
+    steps
+}
+
+fn counted(start: Float32, rounds: UInt64) -> Float32 {
+    var result = start
+    for _round in UInt64(0)..rounds {
+        result += 1.0
+    }
+    result
+}
+
+fn mixed(start: Float32, rounds: UInt64) -> Float32 {
+    counted(count_down(start), rounds)
+}
+
+fn transform(values: [Float32; 65], rounds: UInt64) -> [Float32; 65] {
+    var output: [Float32; 65] = mem.filled(0.0)
+    for index in UInt64(0)..65 {
+        output[index] = mixed(values[index], rounds)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    var input: [Float32; 65] = mem.filled(1.0)
+    input[32] = bench.black_box(Float32(8193.0))
+    let requested: @simd [Float32; 65] = input
+    let output = transform(requested, bench.black_box(UInt64(8191)))
+    for index in UInt64(0)..65 {
+        let expected = if index == 32 {
+            Float32(16384.0)
+        } else {
+            8192.0
+        }
+        if output[index] != expected {
+            return 1
+        }
+    }
+    0
+}

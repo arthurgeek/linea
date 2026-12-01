@@ -1,0 +1,29 @@
+import std.bench
+import std.mem
+
+fn scale_one(value: Float32, factor: Float32) -> Float32 {
+    value * factor
+}
+
+fn scale(values: [Float32; 5], factor: Float32) -> [Float32; 5] {
+    let derived = factor + 0.5
+    var output: [Float32; 5] = mem.filled(0.0)
+    for lane in UInt64(0)..5 {
+        output[lane] = scale_one(values[lane], factor) + scale_one(values[lane], derived)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: [Float32; 5] = bench.black_box([Float32(-2.0), -1.0, 0.0, 0.5, 2.0])
+    let packed: @simd [Float32; 5] = copy(values)
+    let factor = bench.black_box(Float32(1.5))
+    let ordinary = scale(values, factor)
+    let output = scale(packed, factor)
+    let expected: [Float32; 5] = [-7.0, -3.5, 0.0, 1.75, 7.0]
+    if ordinary == expected && output == expected {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,64 @@
+import std.env
+
+fn bounded(active: UInt64) -> Bool
+where requires(([UInt64(10) / active]).length() == 0) {
+    active == active
+}
+
+fn ordinary(active: UInt64) -> Bool {
+    ([UInt64(10) / active]).length() == 0
+}
+
+fn positive(active: UInt64) -> Bool
+where requires(([UInt64(10) / active]).length() == 1) {
+    true
+}
+
+fn main() -> UInt8 {
+    let count = env.args().count()
+    if count == 1 {
+        if bounded(0) {
+            0
+        } else {
+            1
+        }
+    } else if count == 2 {
+        if ordinary(0) {
+            0
+        } else {
+            1
+        }
+    } else if count == 3 {
+        let callback = bounded
+        if callback(0) {
+            0
+        } else {
+            1
+        }
+    } else if count == 4 {
+        let callback = bounded
+        if callback(1) {
+            0
+        } else {
+            1
+        }
+    } else if count == 5 || count == 6 {
+        if bounded(count - 5) {
+            0
+        } else {
+            1
+        }
+    } else if count == 7 {
+        if positive(0) {
+            0
+        } else {
+            1
+        }
+    } else {
+        if positive(1) {
+            0
+        } else {
+            1
+        }
+    }
+}

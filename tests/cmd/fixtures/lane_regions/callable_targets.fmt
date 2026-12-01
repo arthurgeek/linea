@@ -1,0 +1,27 @@
+fn twice(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn thrice(value: Float32) -> Float32 {
+    value * 3.0
+}
+
+fn relay[F: fn(value: Float32) -> Float32](sink body: F) -> F where carries(body) {
+    body
+}
+
+fn unique[F: fn(value: Float32) -> Float32](body: F, value: Float32) -> Float32 {
+    body(value)
+}
+
+fn conflict[F: fn(value: Float32) -> Float32](body: F, value: Float32) -> Float32 {
+    body(value)
+}
+
+fn main() -> UInt8 {
+    if unique(relay(twice), 1.0) == 2.0 && conflict(twice, 2.0) == 4.0 && conflict(thrice, 3.0) == 9.0 {
+        0
+    } else {
+        1
+    }
+}

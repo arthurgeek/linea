@@ -1,0 +1,9 @@
+# key source-type bits lanes signed add-source-line div-source-line
+i8 Int8 8 17 1 2 6
+i16 Int16 16 9 1 10 14
+i32 Int32 32 5 1 18 22
+i64 Int64 64 3 1 26 30
+u8 UInt8 8 17 0 34 38
+u16 UInt16 16 9 0 42 46
+u32 UInt32 32 5 0 50 54
+u64 UInt64 64 3 0 58 62

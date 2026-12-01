@@ -42,7 +42,7 @@ module {
     %v10 = arith.extui %lw10 : i8 to i64 loc("tests/codegen/an_aggregate_returned_from_a_branch.lin":34:5)
     %lw11 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/codegen/an_aggregate_returned_from_a_branch.lin":34:13)
     %v11 = arith.extui %lw11 : i8 to i64 loc("tests/codegen/an_aggregate_returned_from_a_branch.lin":34:13)
-    %v12 = arith.addi %v10, %v11 : i64 loc("tests/codegen/an_aggregate_returned_from_a_branch.lin":34:5)
+    %v12 = arith.addi %v10, %v11 : i64 loc("tests/codegen/an_aggregate_returned_from_a_branch.lin":34:11)
     %k1m = arith.constant 255 : i64 loc("tests/codegen/an_aggregate_returned_from_a_branch.lin":34:11)
     %k1 = arith.cmpi ugt, %v12, %k1m : i64 loc("tests/codegen/an_aggregate_returned_from_a_branch.lin":34:11)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/codegen/an_aggregate_returned_from_a_branch.lin":34:11)

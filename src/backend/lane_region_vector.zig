@@ -1,0 +1,777 @@
+//! Explicit vector entry code for independently admitted source loop regions.
+const std = @import("std");
+const mir = @import("../mir/mir.zig");
+const regions = @import("lane_regions.zig");
+const lanes = @import("lane_functions.zig");
+const bulk = @import("bulk.zig");
+const Allocator = std.mem.Allocator;
+const TypeId = @import("../sema/types.zig").TypeId;
+
+/// Call-scoped input: the immutable MIR and region reports outlive emission.
+/// Target planning supplies the shape; this representation chooses no width.
+pub const Selection = struct {
+    function: mir.FunctionId,
+    report: *const regions.Report,
+    width: u32,
+    stages: ?Stages = null,
+};
+
+pub const Stages = struct {
+    leaf: lanes.RecipeId,
+    count: u64,
+
+    /// The existing composition proof may change the schedule of an
+    /// admitted region when its only memory effects are elements updated
+    /// by this composition. An independent source and destination would
+    /// need a different first pass.
+    pub fn plan(module: *const mir.Module, selection: Selection, chains: []const ?bulk.Chain) ?Stages {
+        const region = selection.report.outcome.accepted;
+        if (region.runtime_bound != null or region.conditional or region.requiresReplay()) return null;
+        const root = recurrenceRoot(module, selection) orelse return null;
+        const functions = &selection.report.functions.?;
+        const chain = chains[functions.recipes[root.index()].function.index()] orelse return null;
+        // Repeated sweeps add memory traffic. Restrict the initial policy to
+        // deep compositions with enough packets to hide the leaf's latency.
+        const packets = region.count / selection.width;
+        if (chain.repetitions < 32 or packets < chain.repetitions) return null;
+        var leaf = root;
+        while (functions.recipes[leaf.index()].function != chain.leaf) {
+            const recipe = functions.recipes[leaf.index()];
+            const plan_row = functions.plans[recipe.plan.index()];
+            const first_call = plan_row.selected_calls[0];
+            leaf = functions.calls[recipe.call_ids[first_call.instruction.index()].?.index()].callee;
+        }
+        const recipe = functions.recipes[leaf.index()];
+        if (recipe.parameters.len != 1 or recipe.parameters[0] != .varying or recipe.result != .varying) return null;
+        return .{ .leaf = leaf, .count = chain.repetitions };
+    }
+};
+
+fn snapshot(f: *const mir.Mir, region: regions.Region, start: mir.InstId) mir.InstId {
+    var id = start;
+    while (f.tagOf(id) == .load) id = region.loads[id.index()] orelse break;
+    return id;
+}
+
+fn recurrenceRoot(module: *const mir.Module, selection: Selection) ?lanes.RecipeId {
+    const region = selection.report.outcome.accepted;
+    if (region.accesses.len != 2 or region.calls.len != 1) return null;
+    const read, const write = .{ region.accesses[0], region.accesses[1] };
+    if (read.writes or !write.writes or read.origin != .fresh_local or write.origin != .fresh_local or
+        read.storage != write.storage or read.offset != write.offset or read.stride != write.stride or
+        read.bytes != write.bytes) return null;
+    const f = module.functionOf(selection.function);
+    const call = region.calls[0];
+    if (snapshot(f, region, f.binaryOf(write.instruction).rhs) != call) return null;
+    const args = if (f.tagOf(call) == .call) f.callOf(call).args else f.indirectCallOf(call).args;
+    if (args.len != 1 or snapshot(f, region, args[0]) != read.instruction) return null;
+    const functions = selection.report.functions orelse return null;
+    const root = functions.roots[0];
+    const recipe = functions.recipes[root.index()];
+    if (recipe.parameters.len != 1 or recipe.parameters[0] != .varying or recipe.result != .varying) return null;
+    return root;
+}
+
+/// Sparse module index, constructed once rather than scanning every requested
+/// region for every function. Linked rows preserve each function's input order.
+pub const Index = struct {
+    const Entry = struct { function: mir.FunctionId, block: mir.BlockId };
+    selections: []const Selection,
+    entries: std.AutoHashMapUnmanaged(Entry, usize) = .empty,
+    headers: std.AutoHashMapUnmanaged(Entry, usize) = .empty,
+    duplicate: ?usize = null,
+    first: std.AutoHashMapUnmanaged(mir.FunctionId, usize) = .empty,
+    next: []?usize = &.{},
+    pub fn init(gpa: Allocator, selections: []const Selection) Allocator.Error!Index {
+        var index: Index = .{ .selections = selections };
+        errdefer index.deinit(gpa);
+        index.next = try gpa.alloc(?usize, selections.len);
+        @memset(index.next, null);
+        var i = selections.len;
+        while (i != 0) {
+            i -= 1;
+            const slot = try index.first.getOrPut(gpa, selections[i].function);
+            if (slot.found_existing) index.next[i] = slot.value_ptr.*;
+            slot.value_ptr.* = i;
+            if (selections[i].report.outcome == .accepted) {
+                if (selections[i].report.outcome.accepted.entry) |entry| {
+                    const held = try index.entries.getOrPut(gpa, .{ .function = selections[i].function, .block = entry });
+                    if (held.found_existing) index.duplicate = i;
+                    held.value_ptr.* = i;
+                }
+                const held = try index.headers.getOrPut(gpa, .{ .function = selections[i].function, .block = selections[i].report.outcome.accepted.header });
+                if (held.found_existing) index.duplicate = i;
+                held.value_ptr.* = i;
+            }
+        }
+        return index;
+    }
+    pub fn deinit(self: *Index, gpa: Allocator) void {
+        self.first.deinit(gpa);
+        self.entries.deinit(gpa);
+        self.headers.deinit(gpa);
+        gpa.free(self.next);
+        self.* = undefined;
+    }
+    pub const Iterator = struct {
+        index: *const Index,
+        row: ?usize,
+        pub fn next(self: *Iterator) ?*const Selection {
+            const row = self.row orelse return null;
+            self.row = self.index.next[row];
+            return &self.index.selections[row];
+        }
+    };
+    pub fn handles(self: *const Index, function: mir.FunctionId, header: mir.BlockId) bool {
+        return self.headers.contains(.{ .function = function, .block = header });
+    }
+    pub fn at(self: *const Index, function: mir.FunctionId, block: mir.BlockId) ?*const Selection {
+        const row = self.entries.get(.{ .function = function, .block = block }) orelse return null;
+        return &self.selections[row];
+    }
+    pub fn of(self: *const Index, function: mir.FunctionId) Iterator {
+        return .{ .index = self, .row = self.first.get(function) };
+    }
+};
+
+pub const Invalid = struct { row: usize, reason: enum { duplicate, shape, source, entry, access, helper } };
+
+/// Validates the emission capability before any selected function is written.
+/// This consumes memory/loop proofs; it does not infer independence from cost.
+pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
+    if (index.duplicate) |row| return .{ .row = row, .reason = .duplicate };
+    for (index.selections, 0..) |selection, row| {
+        if (selection.width < 2 or !std.math.isPowerOfTwo(selection.width)) return .{ .row = row, .reason = .shape };
+        if (selection.function.index() >= module.functions.len or selection.report.function != selection.function or selection.report.outcome != .accepted) return .{ .row = row, .reason = .source };
+        const region = selection.report.outcome.accepted;
+        if (region.requiresReplay() and selection.stages != null) return .{ .row = row, .reason = .shape };
+        const f = module.functionOf(selection.function);
+        if (region.entry == null or region.entry.?.index() >= f.blocks.len or region.header.index() >= f.blocks.len or region.roles.len != f.insts.len or region.loads.len != f.insts.len) return .{ .row = row, .reason = .entry };
+        const jump = f.terminatorOf(region.entry.?);
+        if (f.tagOf(jump) != .jump or f.targetOf(jump) != region.header) return .{ .row = row, .reason = .entry };
+        if (region.state_counter) |state| {
+            if (state.local.index() >= f.locals.len or f.locals[state.local.index()] != state.root_type or state.ty != .u64 or f.slotRoleOf(state.local) != .value or @as(u64, state.offset) + 8 > module.layoutOf(state.root_type).size) return .{ .row = row, .reason = .entry };
+        } else if (region.counter == null) return .{ .row = row, .reason = .entry };
+        if (region.runtime_bound) |parameter| {
+            const proof = selection.report.induction orelse return .{ .row = row, .reason = .entry };
+            if (proof.outcome != .accepted or proof.outcome.accepted.limit != .parameter or
+                proof.outcome.accepted.limit.parameter != parameter or parameter.index() >= f.param_count or
+                f.locals[parameter.index()] != .u64 or f.slotRoleOf(parameter) != .value or
+                selection.stages != null) return .{ .row = row, .reason = .shape };
+            const certified = proof.outcome.accepted;
+            const maximum = certified.runtime_max orelse return .{ .row = row, .reason = .shape };
+            if (certified.first != region.first or maximum < region.first or maximum - region.first != region.count)
+                return .{ .row = row, .reason = .shape };
+        }
+        // A target plan cannot replace nontrivial explicit SIMD with an
+        // all-scalar cleanup merely because it chose an over-wide shape.
+        if (region.count >= 2 and selection.width > region.count) return .{ .row = row, .reason = .shape };
+        for (region.accesses) |access| {
+            if (access.guarded and !region.conditional) return .{ .row = row, .reason = .access };
+            if (access.instruction.index() >= f.insts.len or access.address.index() >= f.insts.len or access.storage.index() >= f.locals.len) return .{ .row = row, .reason = .access };
+            if (access.borrowed) |fields| {
+                const size = module.layoutOf(f.locals[access.storage.index()]).size;
+                if (access.origin != (if (access.writes) regions.Access.Origin.mutable_parameter else .readonly_parameter) or access.guarded or
+                    selection.stages != null or access.firstBorrowedIndex(region.first, region.count) == null or
+                    module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or !lanes.scalarValue(f.typeOf(access.instruction)) or
+                    access.storage.index() >= f.param_count or size < 8 or fields.descriptor_bytes != size or fields.base_offset > size - 8 or fields.length_offset > size - 8 or
+                    f.slotRoleOf(access.storage) != .managed_address or f.tagOf(access.address) != .storage_addr) return .{ .row = row, .reason = .access };
+                if (access.writes) {
+                    if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
+                } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
+                continue;
+            }
+            const storage_type = module.types.get(f.locals[access.storage.index()]);
+            if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
+            if (access.stride != access.bytes or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !lanes.scalarValue(f.typeOf(access.instruction))) return .{ .row = row, .reason = .access };
+            if (module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or module.layoutOf(f.locals[access.storage.index()]).size != access.extent or module.layoutOf(f.locals[access.storage.index()]).alignment < access.bytes) return .{ .row = row, .reason = .access };
+            if (f.tagOf(access.address) != .field_addr) return .{ .row = row, .reason = .access };
+            const projection = f.fieldAddrOf(access.address);
+            if (f.tagOf(projection.base) != .addr_of and f.tagOf(projection.base) != .load) return .{ .row = row, .reason = .access };
+            if (f.localOf(projection.base) != access.storage) return .{ .row = row, .reason = .access };
+            switch (access.origin) {
+                .fresh_local => if (f.tagOf(projection.base) != .addr_of or access.storage.index() < f.param_count or f.slotRoleOf(access.storage) != .value) return .{ .row = row, .reason = .access },
+                .mutable_parameter => return .{ .row = row, .reason = .access },
+                .readonly_parameter => if (f.tagOf(projection.base) != .load or access.storage.index() >= f.param_count or f.slotRoleOf(access.storage) != .managed_address or access.writes) return .{ .row = row, .reason = .access },
+            }
+            if (access.writes) {
+                if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
+            } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
+        }
+        if (selection.report.functions) |*functions| {
+            if (functions.outcome != .accepted or functions.roots.len != region.calls.len or @import("lane_vector.zig").unsupported(module, functions) != null) return .{ .row = row, .reason = .helper };
+        } else if (region.calls.len != 0) return .{ .row = row, .reason = .helper };
+    }
+    return null;
+}
+
+pub fn emitClones(gpa: Allocator, writer: *std.Io.Writer, module: *const mir.Module, selection: *const Selection) (Allocator.Error || std.Io.Writer.Error)!void {
+    if (selection.report.functions) |*functions| {
+        const region = selection.report.outcome.accepted;
+        vector.emitScoped(gpa, writer, module, functions, selection.width, .{ .function = selection.function, .header = region.header }, region.requiresReplay()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => return error.WriteFailed,
+            error.InvalidShape, error.RefusedRecipe, error.UnsupportedRecipe => @panic("compiler defect: a preflighted loop lost its vector helper admission"),
+        };
+    }
+}
+
+const vector = @import("lane_vector.zig");
+
+fn openPacketCommit(operations: *vector.Operations, header: u32, failed: vector.Value) std.Io.Writer.Error!void {
+    var buffer: [40]u8 = undefined;
+    try operations.w.print("    %l{d}_failed = vector.reduction <or>, {s} : {s} into i1\n", .{ header, failed.text(), operations.valueType(&buffer, failed) });
+    try operations.w.print("    %l{0d}_valid = arith.xori %l{0d}_failed, %l{0d}_true : i1\n    scf.if %l{0d}_valid {{\n", .{header});
+}
+
+const StagedValue = struct {
+    value: vector.Value,
+    /// Null means every lane has a value.
+    mask: ?vector.Value,
+};
+
+fn accessType(buffer: *[40]u8, width: u32, value: vector.Value, bytes: u64) std.Io.Writer.Error![]const u8 {
+    var writer = std.Io.Writer.fixed(buffer);
+    try writer.print("vector<{d}x{c}{d}>", .{
+        width, if (value.ty.isFloat()) @as(u8, 'f') else 'i', bytes * 8,
+    });
+    return writer.buffered();
+}
+
+fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: StagedValue, width: u32, mask_type: []const u8) std.Io.Writer.Error!void {
+    var buffer: [40]u8 = undefined;
+    const ty = try accessType(&buffer, width, stored.value, access.bytes);
+    const alignment = if (access.borrowed != null) 1 else access.bytes;
+    if (stored.mask) |mask| {
+        try w.print("    llvm.intr.masked.store {s}, %l{d}_pointer{d}, {s} {{alignment = {d} : i32}} : {s}, {s} into !llvm.ptr\n", .{ stored.value.text(), header, access.instruction.index(), mask.text(), alignment, ty, mask_type });
+    } else {
+        try w.print("    llvm.store {s}, %l{d}_pointer{d} {{alignment = {d} : i64}} : {s}, !llvm.ptr\n", .{ stored.value.text(), header, access.instruction.index(), alignment, ty });
+    }
+}
+
+fn selectStored(operations: *vector.Operations, mask: vector.Value, written: vector.Value, prior: vector.Value, storage_type: []const u8, mask_type: []const u8) std.Io.Writer.Error!vector.Value {
+    const result = operations.fresh(written.ty, .varying);
+    try operations.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ result.text(), mask.text(), written.text(), prior.text(), mask_type, storage_type });
+    return result;
+}
+
+fn stageStore(gpa: Allocator, operations: *vector.Operations, cells: *std.AutoHashMapUnmanaged(regions.Access.Cell, StagedValue), cell: regions.Access.Cell, store: StagedValue, storage_type: []const u8, mask_type: []const u8) vector.ComputationError!void {
+    const entry = try cells.getOrPut(gpa, cell);
+    if (entry.found_existing and store.mask != null) {
+        const prior = entry.value_ptr.*;
+        entry.value_ptr.* = .{
+            .value = try selectStored(operations, store.mask.?, store.value, prior.value, storage_type, mask_type),
+            .mask = if (prior.mask) |mask| try vector.combineMask(operations, "ori", store.mask.?, mask) else null,
+        };
+    } else {
+        entry.value_ptr.* = store;
+    }
+}
+
+/// An admitted loop can overwrite a private entry store before any read.
+/// Replaying the first packet on failure still reaches the same first store
+/// on every completing path. The MIR store continues to mark the new lifetime.
+pub fn overwrittenEntryStore(f: *const mir.Mir, selection: *const Selection, block: mir.BlockId) ?mir.InstId {
+    const region = selection.report.outcome.accepted;
+    if (region.entry != block or region.first != 0 or region.runtime_bound != null or
+        region.count < selection.width or selection.stages != null) return null;
+    const counter = region.counter orelse return null;
+    const instructions = f.instsOf(block);
+    if (instructions.len < 3) return null;
+    const reset = instructions[instructions.len - 1];
+    const zero = instructions[instructions.len - 2];
+    const store = instructions[instructions.len - 3];
+    if (f.tagOf(reset) != .store or f.storeOf(reset).local != counter or f.storeOf(reset).value != zero or
+        f.tagOf(zero) != .constant or f.constantOf(zero) != 0 or f.tagOf(store) != .store_indirect) return null;
+    const address = f.binaryOf(store).lhs;
+    if (f.tagOf(address) != .field_addr) return null;
+    const field = f.fieldAddrOf(address);
+    if (f.tagOf(field.base) != .addr_of or f.tagOf(field.offset) != .constant or f.constantOf(field.offset) != 0) return null;
+    const local = f.localOf(field.base);
+    var overwritten = false;
+    for (region.accesses) |access| {
+        if (access.storage != local) continue;
+        if (access.origin != .fresh_local or !access.writes) return null;
+        if (!access.guarded and access.offset == 0 and f.typeOf(access.instruction) == f.typeOf(store)) overwritten = true;
+    }
+    return if (overwritten) store else null;
+}
+
+fn bindUniforms(context: anytype, region: regions.Region, values: []?vector.Value, loaded_slots: []bool) std.Io.Writer.Error!void {
+    const f = context.mir;
+    const n = region.header.index();
+    for (region.blocks) |body| for (f.instsOf(body)) |id| {
+        if (f.tagOf(id) != .load or region.roles[id.index()] != .uniform or
+            region.loads[id.index()] != null or !lanes.scalarValue(f.typeOf(id))) continue;
+        const local = f.localOf(id);
+        const uniform = vector.Value.named("%l{d}_uniform{d}", .{ n, local.index() }, f.typeOf(id), .uniform);
+        if (!loaded_slots[local.index()]) {
+            try context.loadLoopUniform(id, local, uniform.text());
+            loaded_slots[local.index()] = true;
+        }
+        values[id.index()] = uniform;
+    };
+}
+
+const IterationInterval = struct { end: vector.Value, count: vector.Value };
+const ByteRange = struct { start: vector.Value, size: vector.Value };
+
+fn guardConstant(operations: *vector.Operations, value: u64) std.Io.Writer.Error!vector.Value {
+    const word = operations.fresh(.u64, .uniform);
+    try operations.w.print("    {s} = arith.constant {d} : i64\n", .{ word.text(), @as(i64, @bitCast(value)) });
+    return word;
+}
+
+fn joinGuard(operations: *vector.Operations, prior: ?vector.Value, next: vector.Value) std.Io.Writer.Error!vector.Value {
+    const held = prior orelse return next;
+    const both = operations.fresh(.bool_, .uniform);
+    try operations.w.print("    {s} = arith.andi {s}, {s} : i1\n", .{ both.text(), held.text(), next.text() });
+    return both;
+}
+
+fn guardDisjoint(operations: *vector.Operations, left: ByteRange, right: ByteRange) std.Io.Writer.Error!vector.Value {
+    const before = operations.fresh(.bool_, .uniform);
+    const forward = operations.fresh(.u64, .uniform);
+    const backward = operations.fresh(.u64, .uniform);
+    const distance = operations.fresh(.u64, .uniform);
+    const required = operations.fresh(.u64, .uniform);
+    const disjoint = operations.fresh(.bool_, .uniform);
+    const w = operations.w;
+    // Compare the distance from the lower start with its extent. This
+    // avoids constructing a possibly overflowing address at either end.
+    try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ before.text(), left.start.text(), right.start.text() });
+    try w.print("    {s} = arith.subi {s}, {s} : i64\n", .{ forward.text(), right.start.text(), left.start.text() });
+    try w.print("    {s} = arith.subi {s}, {s} : i64\n", .{ backward.text(), left.start.text(), right.start.text() });
+    try w.print("    {s} = arith.select {s}, {s}, {s} : i64\n", .{ distance.text(), before.text(), forward.text(), backward.text() });
+    try w.print("    {s} = arith.select {s}, {s}, {s} : i64\n", .{ required.text(), before.text(), left.size.text(), right.size.text() });
+    try w.print("    {s} = arith.cmpi uge, {s}, {s} : i64\n", .{ disjoint.text(), distance.text(), required.text() });
+    return disjoint;
+}
+
+/// A failed descriptor guard leaves the cursor untouched. The scalar loop
+/// keeps its original check and failure order in that case.
+fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: regions.Region, runtime: ?IterationInterval, header: u32) (Allocator.Error || std.Io.Writer.Error)!?vector.Value {
+    const w = operations.w;
+    var interval = runtime;
+    var all_fit: ?vector.Value = null;
+    var borrowed_writes = false;
+    for (region.accesses) |access| borrowed_writes = borrowed_writes or access.origin == .mutable_parameter;
+    const ranges = try gpa.alloc(?ByteRange, if (borrowed_writes) region.accesses.len else 0);
+    defer gpa.free(ranges);
+    @memset(ranges, null);
+    const descriptors = try gpa.alloc(?ByteRange, ranges.len);
+    defer gpa.free(descriptors);
+    @memset(descriptors, null);
+    for (region.accesses, 0..) |access, ordinal| {
+        const fields = access.borrowed orelse {
+            if (borrowed_writes and access.origin == .readonly_parameter) {
+                const start = operations.fresh(.u64, .uniform);
+                try w.print("    {s} = llvm.ptrtoint %l{d}_base{d} : !llvm.ptr to i64\n", .{ start.text(), header, access.storage.index() });
+                ranges[ordinal] = .{ .start = start, .size = try guardConstant(operations, access.extent) };
+            }
+            continue;
+        };
+        const id = access.instruction.index();
+        if (interval == null) {
+            const count = try guardConstant(operations, region.count);
+            const end = if (region.first == 0) count else try guardConstant(operations, region.first + region.count);
+            interval = .{ .end = end, .count = count };
+        }
+        const actual = interval.?;
+        const first = access.firstBorrowedIndex(region.first, region.count).?;
+        const end = if (access.offset == 0) actual.end else end: {
+            const start = try guardConstant(operations, first);
+            const exclusive = operations.fresh(.u64, .uniform);
+            try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ exclusive.text(), start.text(), actual.count.text() });
+            break :end exclusive;
+        };
+        const descriptor = operations.fresh(.u64, .uniform);
+        const base_offset = operations.fresh(.u64, .uniform);
+        const length_offset = operations.fresh(.u64, .uniform);
+        const base_field = operations.fresh(.u64, .uniform);
+        const length_field = operations.fresh(.u64, .uniform);
+        const base = operations.fresh(.u64, .uniform);
+        const length = operations.fresh(.u64, .uniform);
+        const limit = operations.fresh(.u64, .uniform);
+        const extent_fits = operations.fresh(.bool_, .uniform);
+        const end_fits = operations.fresh(.bool_, .uniform);
+        const fits = vector.Value.named("%l{d}_slice_fits{d}", .{ header, id }, .bool_, .uniform);
+        try w.print("    {s} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ descriptor.text(), access.storage.index() });
+        try w.print("    {s} = arith.constant {d} : i64\n    {s} = arith.constant {d} : i64\n", .{ base_offset.text(), fields.base_offset, length_offset.text(), fields.length_offset });
+        try w.print("    {s} = llvm.getelementptr {s}[{s}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ base_field.text(), descriptor.text(), base_offset.text() });
+        try w.print("    {s} = llvm.getelementptr {s}[{s}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ length_field.text(), descriptor.text(), length_offset.text() });
+        try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ base.text(), base_field.text() });
+        try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ length.text(), length_field.text() });
+        try w.print("    %l{d}_slice_base{d} = llvm.inttoptr {s} : i64 to !llvm.ptr\n", .{ header, id, base.text() });
+        try w.print("    {s} = arith.constant {d} : i64\n", .{ limit.text(), @as(i64, @bitCast(std.math.maxInt(u64) / access.bytes)) });
+        try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ extent_fits.text(), length.text(), limit.text() });
+        try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ end_fits.text(), end.text(), length.text() });
+        try w.print("    {s} = arith.andi {s}, {s} : i1\n", .{ fits.text(), extent_fits.text(), end_fits.text() });
+        all_fit = try joinGuard(operations, all_fit, fits);
+        // Reject a wrapped byte interval before using integer addresses for
+        // overlap checks or issuing vector accesses.
+        const stride = try guardConstant(operations, access.bytes);
+        const end_bytes = operations.fresh(.u64, .uniform);
+        const final_base = operations.fresh(.u64, .uniform);
+        const no_wrap = operations.fresh(.bool_, .uniform);
+        const max = try guardConstant(operations, std.math.maxInt(u64));
+        try w.print("    {s} = arith.muli {s}, {s} : i64\n", .{ end_bytes.text(), end.text(), stride.text() });
+        try w.print("    {s} = arith.subi {s}, {s} : i64\n", .{ final_base.text(), max.text(), end_bytes.text() });
+        try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ no_wrap.text(), base.text(), final_base.text() });
+        all_fit = try joinGuard(operations, all_fit, no_wrap);
+        if (borrowed_writes) {
+            const size = operations.fresh(.u64, .uniform);
+            const descriptor_start = operations.fresh(.u64, .uniform);
+            const start = if (first == 0) base else start: {
+                const address = operations.fresh(.u64, .uniform);
+                const first_bytes = try guardConstant(operations, first *% access.bytes);
+                try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ address.text(), base.text(), first_bytes.text() });
+                break :start address;
+            };
+            try w.print("    {s} = arith.muli {s}, {s} : i64\n", .{ size.text(), actual.count.text(), stride.text() });
+            try w.print("    {s} = llvm.ptrtoint {s} : !llvm.ptr to i64\n", .{ descriptor_start.text(), descriptor.text() });
+            ranges[ordinal] = .{ .start = start, .size = size };
+            descriptors[ordinal] = .{ .start = descriptor_start, .size = try guardConstant(operations, fields.descriptor_bytes) };
+        }
+    }
+    if (borrowed_writes) for (region.accesses, ranges) |writer, range| {
+        if (writer.origin != .mutable_parameter) continue;
+        for (region.accesses, ranges, descriptors) |other, other_range, descriptor| {
+            if (descriptor) |metadata| {
+                const disjoint = try guardDisjoint(operations, range.?, metadata);
+                all_fit = try joinGuard(operations, all_fit, disjoint);
+            }
+            if (writer.storage == other.storage) continue;
+            if (other_range) |data| {
+                const disjoint = try guardDisjoint(operations, range.?, data);
+                all_fit = try joinGuard(operations, all_fit, disjoint);
+            }
+        }
+    };
+    const fits = all_fit orelse return null;
+    const zero = operations.fresh(.u64, .uniform);
+    const count = operations.fresh(.u64, .uniform);
+    try w.print("    {s} = arith.constant 0 : i64\n", .{zero.text()});
+    try w.print("    {s} = arith.select {s}, {s}, {s} : i64\n", .{ count.text(), fits.text(), interval.?.count.text(), zero.text() });
+    return count;
+}
+
+pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, block: mir.BlockId) (Allocator.Error || std.Io.Writer.Error)!void {
+    const region = selection.report.outcome.accepted;
+    std.debug.assert(region.entry.? == block);
+    const f = context.mir;
+    const writer = context.w;
+    const Value = vector.Value;
+    const n = region.header.index();
+    const width = selection.width;
+    const packets = region.count / width;
+    if (packets == 0) return;
+    const values = try gpa.alloc(?Value, f.insts.len);
+    defer gpa.free(values);
+    @memset(values, null);
+    const positions = try gpa.alloc(bool, f.insts.len);
+    defer gpa.free(positions);
+    @memset(positions, false);
+    for (region.payloads) |payload| positions[payload.index()] = true;
+    const accesses = try gpa.alloc(?usize, f.insts.len);
+    defer gpa.free(accesses);
+    @memset(accesses, null);
+    for (region.accesses, 0..) |access, ordinal| accesses[access.instruction.index()] = ordinal;
+    const roots = try gpa.alloc(?@import("lane_functions.zig").RecipeId, f.insts.len);
+    defer gpa.free(roots);
+    @memset(roots, null);
+    if (selection.report.functions) |functions| {
+        for (region.calls, functions.roots) |call, root| roots[call.index()] = root;
+    }
+    // Lane SSA supplies observable stores, control and checks.
+    var temporary: u64 = 0;
+    var operations: vector.Operations = .{ .w = writer, .width = width, .temporary = &temporary, .prefix = region.header };
+    const loaded_slots = try gpa.alloc(bool, f.locals.len);
+    defer gpa.free(loaded_slots);
+    @memset(loaded_slots, false);
+    for (region.accesses) |access| if (access.origin == .readonly_parameter and access.borrowed == null and !loaded_slots[access.storage.index()]) {
+        loaded_slots[access.storage.index()] = true;
+        try writer.print("    %l{d}_base{d} = llvm.load %s{d} : !llvm.ptr -> !llvm.ptr\n", .{ n, access.storage.index(), access.storage.index() });
+    };
+    if (region.runtime_bound == null) try bindUniforms(context, region, values, loaded_slots);
+    try writer.print("    %l{d}_zero = arith.constant 0 : i64\n    %l{d}_one = arith.constant 1 : i64\n", .{ n, n });
+    try writer.print("    %l{d}_width = arith.constant {d} : i64\n    %l{d}_first = arith.constant {d} : i64\n", .{ n, width, n, @as(i64, @bitCast(region.first)) });
+    const runtime: ?IterationInterval = if (region.runtime_bound) |parameter| interval: {
+        const end = Value.named("%a{d}", .{parameter.index()}, .u64, .uniform);
+        const count = if (region.first == 0) end else count: {
+            const size = operations.fresh(.u64, .uniform);
+            try writer.print("    {s} = arith.subi {s}, %l{d}_first : i64\n", .{ size.text(), end.text(), n });
+            break :count size;
+        };
+        break :interval .{ .end = end, .count = count };
+    } else null;
+    const borrowed_count = try guardedBorrowedCount(gpa, &operations, region, runtime, n);
+    const dynamic_count = borrowed_count orelse if (runtime) |interval| interval.count else null;
+    if (dynamic_count) |count| {
+        try writer.print("    %l{d}_packets = arith.divui {s}, %l{d}_width : i64\n", .{ n, count.text(), n });
+    } else {
+        try writer.print("    %l{d}_packets = arith.constant {d} : i64\n", .{ n, packets });
+    }
+    if (selection.stages) |stages| {
+        try writer.print("    %l{d}_stages = arith.constant {d} : i64\n", .{ n, stages.count });
+        try writer.print("    scf.for %l{d}_stage = %l{d}_zero to %l{d}_stages step %l{d}_one : i64 {{\n", .{ n, n, n, n });
+    }
+    // Every packet contains at least two elements, so the unsigned
+    // quotient fits in a positive i64 or is zero.
+    const replay = region.requiresReplay();
+    if (replay) {
+        try writer.print("    %l{0d}_true = arith.constant true\n", .{n});
+        try writer.print("    %l{0d}_resume:2 = scf.while (%l{0d}_cursor = %l{0d}_zero, %l{0d}_ready = %l{0d}_true) : (i64, i1) -> (i64, i1) {{\n", .{n});
+        try writer.print("      %l{0d}_has_packet = arith.cmpi ult, %l{0d}_cursor, %l{0d}_packets : i64\n", .{n});
+        try writer.print("      %l{0d}_keep_going = arith.andi %l{0d}_has_packet, %l{0d}_ready : i1\n", .{n});
+        try writer.print("      scf.condition(%l{0d}_keep_going) %l{0d}_cursor, %l{0d}_ready : i64, i1\n    }} do {{\n", .{n});
+        try writer.print("    ^bb0(%l{0d}_packet: i64, %l{0d}_prior: i1):\n", .{n});
+    } else try writer.print("    scf.for %l{d}_packet = %l{d}_zero to %l{d}_packets step %l{d}_one : i64 {{\n", .{ n, n, n, n });
+    if (region.runtime_bound != null) try bindUniforms(context, region, values, loaded_slots);
+    try writer.print("    %l{d}_relative = arith.muli %l{d}_packet, %l{d}_width : i64\n    %l{d}_index = arith.addi %l{d}_relative, %l{d}_first : i64\n", .{ n, n, n, n, n, n });
+    const internal = try gpa.alloc(bool, f.insts.len);
+    defer gpa.free(internal);
+    @memset(internal, false);
+    for (region.blocks) |body| for (f.instsOf(body)) |id| {
+        internal[id.index()] = true;
+    };
+    for (region.roles, 0..) |role, ordinal| if (role != null and !internal[ordinal]) {
+        const id: mir.InstId = .at(@intCast(ordinal));
+        std.debug.assert(f.tagOf(id) == .constant);
+        values[ordinal] = Value.named("%v{d}", .{ordinal}, f.typeOf(id), .uniform);
+    };
+    const masks = try gpa.alloc(?Value, if (region.conditional) f.blockCount() else 0);
+    defer gpa.free(masks);
+    @memset(masks, null);
+    var mask_buffer: [40]u8 = undefined;
+    const all = if (region.conditional) operations.fresh(.bool_, .varying) else null;
+    const mask_type = if (all) |mask| operations.valueType(&mask_buffer, mask) else "";
+    if (all) |mask| {
+        try writer.print("    {s} = arith.constant dense<true> : {s}\n", .{ mask.text(), mask_type });
+        masks[region.header.index()] = mask;
+    }
+    // Cap counted work speculated before a checked packet can replay. This
+    // is a work bound shared by the call graph, independent of target width.
+    var budget: ?Value = null;
+    if (replay) if (selection.report.functions) |functions| {
+        for (functions.plans) |plan| {
+            if (!plan.may_iterate) continue;
+            const initial = operations.fresh(.u64, .uniform);
+            try writer.print("    {s} = arith.constant 16384 : i64\n", .{initial.text()});
+            budget = initial;
+            break;
+        }
+    };
+    var index_vector: ?Value = null;
+    var arithmetic_failures: std.AutoHashMapUnmanaged(mir.InstId, ?Value) = .empty;
+    defer arithmetic_failures.deinit(gpa);
+    for (region.checked) |check| {
+        if (f.tagOf(check) != .check) continue;
+        const effect = f.checkOf(check);
+        if (effect.kind != .overflow) continue;
+        if (f.typeOf(check).integerInfo().?.bits == 64)
+            try arithmetic_failures.put(gpa, effect.value, null);
+    }
+    var failed: ?Value = null;
+    var next_check: usize = 0;
+    const PendingStore = struct { access: usize, store: StagedValue };
+    var pending: std.ArrayList(PendingStore) = .empty;
+    defer pending.deinit(gpa);
+    var cells: std.AutoHashMapUnmanaged(regions.Access.Cell, StagedValue) = .empty;
+    defer cells.deinit(gpa);
+    for (region.blocks) |body| {
+        const active = if (region.conditional) masks[body.index()] else null;
+        for (f.instsOf(body)) |id| {
+            if (accesses[id.index()]) |ordinal| {
+                const access = region.accesses[ordinal];
+                if (!access.writes and region.roles[id.index()] == null) continue;
+                // The guarded byte address uses the low word of the affine displacement.
+                try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), @as(i64, @truncate(access.offset)) });
+                try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
+                try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
+                if (access.borrowed != null) {
+                    try writer.print("%l{d}_slice_base{d}", .{ n, id.index() });
+                } else if (access.origin == .readonly_parameter) {
+                    try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
+                } else {
+                    try context.writeValue(f.fieldAddrOf(access.address).base);
+                }
+                try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
+                const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), .varying);
+                var value_buffer: [40]u8 = undefined;
+                const value_type = operations.valueType(&value_buffer, result);
+                var storage_buffer: [40]u8 = undefined;
+                const needs_conversion = result.ty == .bool_ or (result.ty.integerInfo() != null and access.bytes < 8);
+                const storage_type = try accessType(&storage_buffer, width, result, access.bytes);
+                const mask = if (access.guarded) active.? else null;
+                if (access.writes) {
+                    const value = try operations.promote(values[f.binaryOf(id).rhs.index()].?, .varying);
+                    const stored = if (needs_conversion) converted: {
+                        const temporary_store = operations.fresh(result.ty, .varying);
+                        const conversion = if (result.ty == .bool_) "extui" else "trunci";
+                        try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ temporary_store.text(), conversion, value.text(), value_type, storage_type });
+                        break :converted temporary_store;
+                    } else value;
+                    const store: StagedValue = .{ .value = stored, .mask = mask };
+                    if (replay) {
+                        // Verified unit-stride, aligned accesses to the same
+                        // array can overlap in one iteration only at one cell.
+                        try pending.append(gpa, .{ .access = ordinal, .store = store });
+                        try stageStore(gpa, &operations, &cells, access.cell(), store, storage_type, mask_type);
+                    } else {
+                        try storePacket(writer, n, access, store, width, mask_type);
+                    }
+                } else {
+                    const forwarded = cells.get(access.cell());
+                    const loaded = read: {
+                        var memory_mask = mask;
+                        if (forwarded) |prior| {
+                            const written = prior.mask orelse break :read prior.value;
+                            const uncovered = try vector.combineMask(&operations, "xori", written, all.?);
+                            memory_mask = if (mask) |guard| try vector.combineMask(&operations, "andi", guard, uncovered) else uncovered;
+                        }
+                        const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, .varying) else result;
+                        if (memory_mask) |guard| {
+                            const passthrough = operations.fresh(result.ty, .varying);
+                            try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
+                            try writer.print("    {s} = llvm.intr.masked.load %l{d}_pointer{d}, {s}, {s} {{alignment = {d} : i32}} : (!llvm.ptr, {s}, {s}) -> {s}\n", .{ source.text(), n, id.index(), guard.text(), passthrough.text(), access.bytes, mask_type, storage_type, storage_type });
+                        } else {
+                            const alignment = if (access.borrowed != null) 1 else access.bytes;
+                            try writer.print("    {s} = llvm.load %l{d}_pointer{d} {{alignment = {d} : i64}} : !llvm.ptr -> {s}\n", .{ source.text(), n, id.index(), alignment, storage_type });
+                        }
+                        if (forwarded) |prior|
+                            break :read try selectStored(&operations, prior.mask.?, prior.value, source, storage_type, mask_type);
+                        break :read source;
+                    };
+                    if (result.ty == .bool_) {
+                        // A Bool in storage uses a byte. Match scalar loading's
+                        // normalization of any nonzero byte to true.
+                        const zero = operations.fresh(result.ty, .varying);
+                        try writer.print("    {s} = arith.constant dense<0> : {s}\n    {s} = arith.cmpi ne, {s}, {s} : {s}\n", .{ zero.text(), storage_type, result.text(), loaded.text(), zero.text(), storage_type });
+                    } else if (needs_conversion) {
+                        const conversion = if (result.ty.integerInfo().?.signed) "extsi" else "extui";
+                        try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ result.text(), conversion, loaded.text(), storage_type, value_type });
+                    }
+                    values[id.index()] = if (needs_conversion) result else loaded;
+                }
+                continue;
+            }
+            if (region.roles[id.index()] == null) continue;
+            if (positions[id.index()] or (f.tagOf(id) == .load and f.localOf(id) == region.counter)) {
+                if (index_vector == null) {
+                    const offsets = operations.fresh(.u64, .varying);
+                    var buffer: [40]u8 = undefined;
+                    try writer.print("    {s} = arith.constant dense<[", .{offsets.text()});
+                    for (0..width) |lane| {
+                        if (lane != 0) try writer.writeAll(", ");
+                        try writer.print("{d}", .{lane});
+                    }
+                    try writer.print("]> : {s}\n", .{operations.valueType(&buffer, offsets)});
+                    const scalar = Value.named("%l{d}_index", .{n}, .u64, .uniform);
+                    const broadcast = try operations.promote(scalar, .varying);
+                    const indices = operations.fresh(.u64, .varying);
+                    try writer.print("    {s} = arith.addi {s}, {s} : {s}\n", .{ indices.text(), broadcast.text(), offsets.text(), operations.valueType(&buffer, indices) });
+                    index_vector = indices;
+                }
+                values[id.index()] = index_vector.?;
+                continue;
+            }
+            const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), region.roles[id.index()].?);
+            switch (f.tagOf(id)) {
+                .check => {
+                    const operand = f.checkOf(id).value;
+                    values[id.index()] = values[operand.index()].?;
+                    values[id.index()].?.ty = result.ty;
+                    if (next_check < region.checked.len and region.checked[next_check] == id) {
+                        const check = f.checkOf(id);
+                        const raw = values[operand.index()].?;
+                        const tested = try vector.checkedValue(&operations, check.kind, raw, result.ty, if (arithmetic_failures.get(operand)) |flag| flag.? else null);
+                        values[id.index()] = tested.value;
+                        try vector.recordFailure(&operations, &failed, active, tested.failure);
+                        next_check += 1;
+                    }
+                },
+                .load => if (region.loads[id.index()]) |definition| {
+                    values[id.index()] = values[definition.index()].?;
+                } else std.debug.assert(values[id.index()] != null),
+                .call, .call_indirect => {
+                    const functions = &selection.report.functions.?;
+                    const root = if (selection.stages) |stages| stages.leaf else roots[id.index()].?;
+                    const callee = functions.recipes[root.index()];
+                    const arguments = if (f.tagOf(id) == .call) f.callOf(id).args else f.indirectCallOf(id).args;
+                    const supplied = try gpa.alloc(Value, arguments.len);
+                    defer gpa.free(supplied);
+                    for (arguments, supplied, callee.parameters) |argument, *value, role| value.* = try operations.promote(values[argument.index()].?, role);
+                    const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), callee.result);
+                    const invoked = try operations.call(root, .{ .function = selection.function, .header = region.header }, answer, supplied, &functions.plans[callee.plan.index()], active, failed, budget);
+                    if (invoked.budget) |remaining| budget = remaining;
+                    values[id.index()] = invoked.value;
+                    if (invoked.failure) |failure| try vector.recordFailure(&operations, &failed, active, failure);
+                },
+                else => {
+                    const operands: [2]?Value = switch (f.tagOf(id)) {
+                        .constant => .{ null, null },
+                        .neg, .int_to_float, .float_extend, .float_truncate, .bit_cast => .{ values[f.unaryOf(id).index()].?, null },
+                        else => blk: {
+                            const pair = f.binaryOf(id);
+                            break :blk .{ values[pair.lhs.index()].?, values[pair.rhs.index()].? };
+                        },
+                    };
+                    if (try vector.computation(&operations, f, id, result, operands, arithmetic_failures.getPtr(id))) |failure| {
+                        std.debug.assert(region.checked[next_check] == id);
+                        try vector.recordFailure(&operations, &failed, active, failure);
+                        next_check += 1;
+                    }
+                    values[id.index()] = result;
+                },
+            }
+        }
+        if (!region.conditional) continue;
+        const terminal = f.terminatorOf(body);
+        const incoming = active.?;
+        if (body == region.header or f.tagOf(terminal) == .jump) {
+            for (f.successorsOf(terminal)) |successor| {
+                const next = successor orelse continue;
+                if (next != region.exit and next != region.header)
+                    try vector.addIncomingMask(&operations, &masks[next.index()], incoming);
+            }
+        } else {
+            const branch = f.branchOf(terminal);
+            const condition = try operations.promote(values[branch.cond.index()].?, .varying);
+            const inverse = try vector.combineMask(&operations, "xori", condition, all.?);
+            const accepted = try vector.combineMask(&operations, "andi", incoming, condition);
+            const rejected = try vector.combineMask(&operations, "andi", incoming, inverse);
+            if (branch.then_block != region.header)
+                try vector.addIncomingMask(&operations, &masks[branch.then_block.index()], accepted);
+            if (branch.else_block != region.header)
+                try vector.addIncomingMask(&operations, &masks[branch.else_block.index()], rejected);
+        }
+    }
+    if (replay) {
+        std.debug.assert(next_check == region.checked.len);
+        try openPacketCommit(&operations, n, failed.?);
+        for (pending.items) |entry| try storePacket(writer, n, region.accesses[entry.access], entry.store, width, mask_type);
+        try writer.writeAll("      scf.yield\n    }\n");
+        try writer.print("    %l{0d}_next = arith.addi %l{0d}_packet, %l{0d}_one : i64\n", .{n});
+        try writer.print("    %l{0d}_committed = arith.select %l{0d}_valid, %l{0d}_next, %l{0d}_packet : i64\n", .{n});
+        try writer.print("    scf.yield %l{0d}_committed, %l{0d}_valid : i64, i1\n    }}\n", .{n});
+        try writer.print("    %l{0d}_processed = arith.muli %l{0d}_resume#0, %l{0d}_width : i64\n", .{n});
+        try writer.print("    %l{0d}_cleanup = arith.addi %l{0d}_processed, %l{0d}_first : i64\n", .{n});
+    } else {
+        try writer.writeAll("      scf.yield\n    }\n");
+        if (selection.stages != null) try writer.writeAll("      scf.yield\n    }\n");
+        if (dynamic_count != null) {
+            try writer.print("    %l{0d}_processed = arith.muli %l{0d}_packets, %l{0d}_width : i64\n", .{n});
+            try writer.print("    %l{0d}_cleanup = arith.addi %l{0d}_processed, %l{0d}_first : i64\n", .{n});
+        } else {
+            const cleanup = region.first + packets * width;
+            try writer.print("    %l{d}_cleanup = arith.constant {d} : i64\n", .{ n, @as(i64, @bitCast(cleanup)) });
+        }
+    }
+    const value = Value.named("%l{d}_cleanup", .{n}, .u64, .uniform);
+    if (region.state_counter) |state| {
+        try context.storeLoopState(state, region.header, value.text());
+    } else {
+        try context.storeLoopCounter(region.counter.?, value.text());
+    }
+}

@@ -1,0 +1,7 @@
+import std.bench
+
+fn main() -> UInt8 {
+    let input: @simd [UInt8; 3] = bench.black_box([UInt8(1), 5, 3])
+    let _result = UInt8(4) - input
+    0
+}

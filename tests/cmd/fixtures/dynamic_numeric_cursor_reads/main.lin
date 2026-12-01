@@ -1,0 +1,43 @@
+import std.mem
+import std.io
+
+fn map_owned[T, R, F: fn(sink item: T) -> R](sink input: mem.Vec[T], body: F) -> mem.Vec[R] where carries(input, body) {
+    var output: mem.Vec[R] = mem.Vec.new()
+    &output.reserve(input.length()).unwrap()
+    var cursor = input.drain()
+    for item in &cursor {
+        &output.push(body(item)).unwrap()
+    }
+    cursor.finish().unwrap()
+    output
+}
+
+fn step(value: Float32) -> Float32 {
+    ((value + 1.0) * 2.0 + 4.0 - 4.0) / 2.0
+}
+
+fn four(value: Float32) -> Float32 {
+    step(step(step(step(value))))
+}
+
+fn compute(value: Float32) -> Float32 {
+    let first = four(four(value))
+    let second = four(four(first))
+    let third = four(four(second))
+    four(four(third))
+}
+
+fn main() -> UInt8 {
+    var input: mem.Vec[Float32] = mem.Vec.new()
+    &input.reserve(8).unwrap()
+    for value in [Float32(1), 2.0, 3.0, 0.0] {
+        &input.push(value).unwrap()
+    }
+    // Keep initialized spare storage live for the post-update MIR mutation.
+    let _spare = &input.pop().unwrap()
+    defer let output = map_owned(input, |sink value: Float32| compute(value))
+    for index in UInt64(0)..output.length() {
+        io.println("{output[index].to_bits()}").unwrap()
+    }
+    0
+}

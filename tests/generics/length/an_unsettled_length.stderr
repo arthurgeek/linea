@@ -1,5 +1,10 @@
-error[T-Infer]: nothing here says what `n` is
+error[T-Infer]: cannot infer length parameter `n` of `blank`
  --> tests/generics/length/an_unsettled_length.lin:9:15
   |
+4 | fn blank[let n: UInt64]() -> [UInt8; n] {
+  |              - length parameter declared here
 9 |     let row = blank()
-  |               ^^^^^^^ no argument determines it, and nothing expects a type of it
+  |               ^^^^^^^ no argument or expected result type determines this length
+  |
+  = help: supply the required types and lengths in the call's square-bracket arguments
+  = help: or give this call its own typed binding before passing the result onward

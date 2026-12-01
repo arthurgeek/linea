@@ -219,7 +219,7 @@ until it is green.
   --error-format=json` writes them under `fixes`, and the language server
   offers each as a quick fix. A help whose edit is fully determined but cannot
   be written says why in its text instead of carrying a fix: a `where` beside
-  type predicates or around a comment, the owner in place where another exit
+  type predicates or entry requirements, or around a comment, the owner in place where another exit
   returns something else, a result `main` cannot answer (only `UInt8` or a
   `Result[UInt8, E]` whose `E` implements `Display`), a closure
   whose result its callable type fixes, a type whose qualifier the module
@@ -681,6 +681,17 @@ and keep one canonical representation.
 
 Ask: would we design this into the compiler today? If not, and nothing current
 depends on it, remove it, within the change's scope.
+
+## Implementation languages
+
+- Prefer Linea for reusable project tools and test orchestration outside the compiler,
+  where practical.
+- Keep C callers and callees, ABI fixtures, and independent native references in
+  their original language.
+- Assess project-authored C++ implementation helpers separately before replacing
+  them, including the LLVM-facing parts of target planning.
+- Do not add project-authored Python code. Replace existing Python tools rather
+  than extending them.
 
 ## Zig 0.16 conventions
 

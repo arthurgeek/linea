@@ -1,0 +1,10 @@
+error[N-Unused]: `left` is never used
+ --> tests/simd/vector_compound_shape_mismatch.lin:2:9
+  |
+2 |     var left: @simd [UInt32; 2] = [UInt32(1), 2]
+  |         ^^^^ bind it as `_` if the value is not wanted
+error[T-Operands]: arithmetic operands `[UInt32; 2]` and `[UInt32; 3]` are incompatible
+ --> tests/simd/vector_compound_shape_mismatch.lin:4:10
+  |
+4 |     left += lanes_0
+  |          ^^ both operands need the same scalar type; two array operands also need the same length

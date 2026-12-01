@@ -1,0 +1,63 @@
+fn repeat(values: [Float32; 3], count: UInt64) -> [Float32; 3] {
+    if count == 0 {
+        values + values
+    } else {
+        repeat(values, count - 1)
+    }
+}
+
+fn left(values: [Float32; 3], count: UInt64) -> [Float32; 3] {
+    if count == 0 {
+        values + values
+    } else {
+        right(values, count - 1)
+    }
+}
+
+fn right(values: [Float32; 3], count: UInt64) -> [Float32; 3] {
+    if count == 0 {
+        values + values
+    } else {
+        left(values, count - 1)
+    }
+}
+
+fn mutate(first: [Float32; 3], second: [Float32; 3], count: UInt64) -> [Float32; 3] {
+    var result = copy(first)
+    var index: UInt64 = 0
+    while index < count {
+        result = copy(second)
+        index += 1
+    }
+    result + Float32(1.0)
+}
+
+fn main() -> UInt8 {
+    let qualified: @simd [Float32; 3] = [1.0, 2.0, 3.0]
+    let ordinary: [Float32; 3] = [4.0, 5.0, 6.0]
+    let recursive = repeat(qualified, 3)
+    let mutual = left(qualified, 4)
+    let plain = repeat(ordinary, 2)
+    let changed = mutate(ordinary, qualified, 1)
+    let unchanged = mutate(qualified, ordinary, 0)
+    for index in UInt64(0)..3 {
+        let doubled = qualified[index] + qualified[index]
+        let bumped = qualified[index] + Float32(1.0)
+        if recursive[index].to_bits() != doubled.to_bits() {
+            return 1
+        }
+        if mutual[index].to_bits() != doubled.to_bits() {
+            return 2
+        }
+        if plain[index].to_bits() != (ordinary[index] + ordinary[index]).to_bits() {
+            return 3
+        }
+        if changed[index].to_bits() != bumped.to_bits() {
+            return 4
+        }
+        if unchanged[index].to_bits() != bumped.to_bits() {
+            return 5
+        }
+    }
+    0
+}

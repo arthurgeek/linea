@@ -1,0 +1,66 @@
+import array_kernel
+import std.bench
+import std.env
+
+trait Produce {
+    fn make(input: [Float32; 4]) -> Self
+}
+
+impl Produce for [Float32; 4] {
+    fn make(input: [Float32; 4]) -> [Float32; 4] {
+        copy(input)
+    }
+}
+
+trait Element {
+    type Item: Produce
+}
+
+struct PlainElement {}
+
+struct RequestedElement {}
+
+impl Element for PlainElement {
+    type Item = [Float32; 4]
+}
+
+impl Element for RequestedElement {
+    type Item = @simd [Float32; 4]
+}
+
+trait Parent[phantom X] {
+    type Values: Produce
+}
+
+trait Child[T: Element]: Parent[T.Item] {}
+
+struct Receiver {}
+
+impl[T: Produce] Parent[T] for Receiver {
+    type Values = T
+}
+
+impl[T: Element] Child[T] for Receiver {}
+
+fn fabricate[T: Produce](input: [Float32; 4]) -> T {
+    T.make(input)
+}
+
+fn dispatch[X: Element, P: Child[X]](input: [Float32; 4]) -> P.Values {
+    fabricate[P.Values](input)
+}
+
+fn main() -> UInt8 {
+    let seed = Float32(env.args().count())
+    let input: [Float32; 4] = bench.black_box([seed, Float32.from_bits(2139095041), -0.0, Float32.from_bits(1)])
+    let before = array_kernel.twice(dispatch[PlainElement, Receiver](input))
+    let requested = array_kernel.twice(dispatch[RequestedElement, Receiver](input))
+    let after = array_kernel.twice(dispatch[PlainElement, Receiver](input))
+    for lane in UInt64(0)..4 {
+        let expected = input[lane] + input[lane]
+        if before[lane].to_bits() != expected.to_bits() || requested[lane].to_bits() != expected.to_bits() || after[lane].to_bits() != expected.to_bits() {
+            return 1
+        }
+    }
+    0
+}

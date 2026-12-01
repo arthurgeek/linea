@@ -1,0 +1,19 @@
+fn scalar(value: Float32) -> Float32 {
+    value * 0.75 + (value * value) * 0.125
+}
+
+fn main() -> UInt8 {
+    let values = [Float32(1.25), -0.0, Float32.from_bits(2), Float32.from_bits(2143289345), Float32.from_bits(2139095040), Float32.from_bits(4286578688)]
+    let input: @simd [Float32; 6] = copy(values)
+    let output = input * Float32(0.75) + (input * input) * Float32(0.125)
+    let negative = -input
+    for i in UInt64(0)..6 {
+        if output[i].to_bits() != scalar(values[i]).to_bits() {
+            return 1
+        }
+        if negative[i].to_bits() != (-values[i]).to_bits() {
+            return 2
+        }
+    }
+    0
+}

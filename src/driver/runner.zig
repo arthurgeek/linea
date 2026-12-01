@@ -4,6 +4,18 @@ const testing = std.testing;
 const Test = @import("../sema/resolve.zig").Resolution.Test;
 const toolchain = @import("toolchain.zig");
 
+/// The same name selection supplies compilation roots and execution jobs.
+/// Rows borrow their declaration/name data from resolution; the returned slice
+/// belongs to the caller and is sized by selected cases.
+pub fn selectCases(gpa: std.mem.Allocator, all: []const Test, filter: []const u8) ![]Test {
+    var selected: std.ArrayList(Test) = .empty;
+    errdefer selected.deinit(gpa);
+    for (all) |case| {
+        if (std.mem.indexOf(u8, case.qualified_name, filter) != null) try selected.append(gpa, case);
+    }
+    return selected.toOwnedSlice(gpa);
+}
+
 /// What one test's child process said.
 const Outcome = struct {
     /// The name the test is known by, which is what selected it and what the
@@ -143,8 +155,9 @@ pub fn runBenchmarks(gpa: std.mem.Allocator, io: std.Io, binary: []const u8, all
     defer group.close(io);
     var measured: usize = 0;
     var failed: usize = 0;
-    for (all) |case| {
-        if (std.mem.indexOf(u8, case.qualified_name, filter) == null) continue;
+    const cases = try selectCases(gpa, all, filter);
+    defer gpa.free(cases);
+    for (cases) |case| {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const result = runTest(arena.allocator(), io, &.{ spawn_as, case.qualified_name }, group.pgid(), true) catch |err| {
@@ -202,12 +215,8 @@ pub fn run(
 
     // Matched against the name the transcript prints, module path included,
     // so a name copied out of a report selects the test it names.
-    var selected: std.ArrayList(Test) = .empty;
-    defer selected.deinit(gpa);
-    for (all) |t| {
-        if (std.mem.indexOf(u8, t.qualified_name, filter) != null) try selected.append(gpa, t);
-    }
-    const tests = selected.items;
+    const tests = try selectCases(gpa, all, filter);
+    defer gpa.free(tests);
     if (tests.len == 0) {
         try w.print("no test name in {s} holds \"{f}\"\n", .{ root, std.zig.fmtString(filter) });
         try w.flush();
@@ -566,4 +575,30 @@ test "a failure is printed under the name it belongs to" {
     try testing.expect(std.mem.indexOf(u8, text, "FAIL  m.broke") != null);
     try testing.expect(std.mem.indexOf(u8, text, "        error: nope") != null);
     try testing.expect(std.mem.indexOf(u8, text, "0 passed, 1 failed") != null);
+}
+
+test "case filters preserve source order and release selection allocations" {
+    const Probe = struct {
+        const cases = [_]Test{
+            .{ .decl = .none, .expects_trap = false, .qualified_name = "library.keep first" },
+            .{ .decl = .none, .expects_trap = true, .qualified_name = "library.other" },
+            .{ .decl = .none, .expects_trap = false, .qualified_name = "library.keep second" },
+        };
+        fn run(gpa: std.mem.Allocator) !void {
+            const selected = try selectCases(gpa, &cases, "keep");
+            defer gpa.free(selected);
+            try testing.expectEqual(@as(usize, 2), selected.len);
+            try testing.expectEqualStrings(cases[0].qualified_name, selected[0].qualified_name);
+            try testing.expectEqualStrings(cases[2].qualified_name, selected[1].qualified_name);
+            const all = try selectCases(gpa, &cases, "");
+            defer gpa.free(all);
+            try testing.expectEqual(@as(usize, 3), all.len);
+            try testing.expect(all[1].expects_trap);
+            const empty = try selectCases(gpa, &cases, "absent");
+            defer gpa.free(empty);
+            try testing.expectEqual(@as(usize, 0), empty.len);
+        }
+    };
+    try Probe.run(testing.allocator);
+    try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{});
 }

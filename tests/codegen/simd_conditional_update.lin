@@ -1,0 +1,43 @@
+import std.bench
+import std.simd
+
+fn update(mask: [Bool; 9], replacement: [Float32; 9], original: [Float32; 9]) -> [Float32; 9] {
+    var result = copy(original)
+    for index in UInt64(0)..9 {
+        if mask[index] {
+            if replacement[index] != 0.0 {
+                result[index] = replacement[index]
+            } else {
+                result[index] = -replacement[index]
+            }
+        }
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    let flags: @simd [Bool; 9] = bench.black_box([true, false, true, false, true, false, true, false, true])
+    let inputs: [Float32; 9] = bench.black_box([Float32(1.0), 2.0, -0.0, 4.0, Float32.from_bits(2143289345), 6.0, 7.0, 8.0, 9.0])
+    let original: [Float32; 9] = bench.black_box([Float32(10.0), 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0])
+    let chosen = simd.select(flags, inputs, original)
+    let updated = update(flags, inputs, original)
+    for index in UInt64(0)..9 {
+        let expected = if flags[index] {
+            inputs[index]
+        } else {
+            original[index]
+        }
+        if chosen[index].to_bits() != expected.to_bits() {
+            return 1
+        }
+        let updated_bits = if index == 2 {
+            UInt32(0)
+        } else {
+            expected.to_bits()
+        }
+        if updated[index].to_bits() != updated_bits {
+            return 2
+        }
+    }
+    0
+}

@@ -5,6 +5,33 @@ const ExpandedProgram = @import("../syntax/expanded_program.zig").ExpandedProgra
 const DeclId = @import("../syntax/node.zig").DeclId;
 const Module = @import("../mir/mir.zig").Module;
 
+const Program = @import("../syntax/program.zig").Program;
+const resolve = @import("../sema/resolve.zig");
+
+/// The entry belongs to the selected module, exactly as resolution decides it.
+pub fn hasEntryPoint(program: *const Program) bool {
+    for (program.root().decls.start..program.root().decls.end) |i| {
+        if (resolve.namesTheEntryPoint(&program.ast, .at(@intCast(i)))) return true;
+    }
+    return false;
+}
+
+/// Inspection of a case-only root uses the existing production discovery and
+/// lowering purpose. Benchmarks take precedence in a mixed case-only root.
+pub fn defaultPurpose(program: *const Program) resolve.Purpose {
+    if (hasEntryPoint(program)) return .program;
+    var tests = false;
+    for (program.modules) |module| {
+        if (module.root != program.root().root) continue;
+        for (module.decls.start..module.decls.end) |i| {
+            const decl = DeclId.at(@intCast(i));
+            if (program.ast.declIsBenchmark(decl)) return .benchmarks;
+            tests = tests or program.ast.declIsTest(decl);
+        }
+    }
+    return if (tests) .tests else .program;
+}
+
 pub const Scope = enum { user, all };
 pub const Target = enum { host, gpu };
 pub const Stage = enum { lowered, spirv };
@@ -25,6 +52,15 @@ pub const Request = struct {
 };
 
 pub const SelectionError = error{ UnknownFunction, AmbiguousFunction, FunctionOutsideScope, UnmaterializedFunction };
+
+pub fn selectionProblem(err: SelectionError) []const u8 {
+    return switch (err) {
+        error.UnknownFunction => "unknown source function",
+        error.AmbiguousFunction => "ambiguous source function",
+        error.FunctionOutsideScope => "source function outside --scope=user",
+        error.UnmaterializedFunction => "source function has no materialized implementation",
+    };
+}
 
 /// One bit per materialized function, including concrete generic instances.
 /// The caller owns the slice. No source identities are copied or inferred
@@ -138,18 +174,22 @@ pub fn writeHeader(w: *std.Io.Writer, program: *const ExpandedProgram, module: *
 /// Comments distinguish a source declaration's instances from generated
 /// bodies whose substitution owner is that declaration.
 pub fn writeIdentity(w: *std.Io.Writer, program: *const ExpandedProgram, module: *const Module, index: usize) std.Io.Writer.Error!void {
+    return writeIdentityPrefix(w, program, module, index, "// ");
+}
+
+pub fn writeIdentityPrefix(w: *std.Io.Writer, program: *const ExpandedProgram, module: *const Module, index: usize, prefix: []const u8) std.Io.Writer.Error!void {
     if (index >= module.origins.len or module.origins[index].decl == .none) return;
     const origin = module.origins[index];
     const original = program.originalDeclId(origin.decl);
     const kind = if (original != origin.decl) "generated_declaration" else @tagName(origin.body);
-    try w.print("// source {s} ", .{kind});
+    try w.print("{s}source {s} ", .{ prefix, kind });
     try writeSourceName(w, program, origin.decl);
     try w.print(" originalDeclId={d} instance={d} args=[", .{ original.index(), index });
     for (origin.args, 0..) |arg, i| {
         if (i != 0) try w.writeAll(", ");
         try w.writeAll(module.types.nameOf(arg));
     }
-    try w.print("] self={s} impl_args=[", .{module.types.nameOf(origin.self_ty)});
+    try w.print("] self={s} impl_args=[", .{if (origin.self_ty == .poison) "none" else module.types.nameOf(origin.self_ty)});
     for (origin.impl_args, 0..) |arg, i| {
         if (i != 0) try w.writeAll(", ");
         try w.writeAll(module.types.nameOf(arg));
@@ -202,4 +242,59 @@ test "inspection scopes use roots and source selectors keep every concrete insta
     try testing.expectEqualSlices(bool, &.{ true, true, true, true, true }, try select(gpa, &expanded, &module, .{ .scope = .all }));
     try testing.expectError(error.FunctionOutsideScope, select(gpa, &expanded, &module, .{ .function = "dep.helper.value" }));
     try testing.expectError(error.UnknownFunction, select(gpa, &expanded, &module, .{ .function = "absent" }));
+}
+
+test "inspection roots keep main and otherwise choose authored case purposes" {
+    const cases = [_]struct { text: []const u8, purpose: resolve.Purpose, entry: bool }{
+        .{ .text = "fn main() -> UInt8 { 0 } bench \"sample\" {} test \"check\" {}", .purpose = .program, .entry = true },
+        .{ .text = "bench \"sample\" {} test \"check\" {}", .purpose = .benchmarks, .entry = false },
+        .{ .text = "test \"check\" {}", .purpose = .tests, .entry = false },
+        .{ .text = "pub fn value() -> UInt8 { 1 }", .purpose = .program, .entry = false },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var sink = @import("../diagnostics/sink.zig").Sink.init(gpa);
+        var names: @import("../support/interner.zig").Interner = .empty;
+        var parsing = @import("../parser/parser.zig").Modules.init(gpa, &sink, &names);
+        defer parsing.deinit();
+        const declarations = try parsing.add(&.{.{ .file = .from(0), .source = .{ .path = "project/main.lin", .text = case.text } }});
+        const dependency = try parsing.add(&.{.{ .file = .from(1), .source = .{ .path = "dependency/main.lin", .text = "fn main() -> UInt8 { 0 } bench \"dependency\" {}" } }});
+        const ast = try parsing.finish();
+        try std.testing.expect(!sink.hasErrors());
+        var modules = [_]@import("../syntax/program.zig").Module{
+            .{ .name = "project", .dir = "project", .files = &.{.from(0)}, .decls = declarations, .imports = &.{} },
+            .{ .name = "dependency", .dir = "dependency", .files = &.{.from(1)}, .decls = dependency, .imports = &.{}, .root = .first_dependency },
+        };
+        const program: Program = .{ .modules = &modules, .ast = ast };
+        try std.testing.expectEqual(case.entry, hasEntryPoint(&program));
+        try std.testing.expectEqual(case.purpose, defaultPurpose(&program));
+    }
+}
+
+test "inspection header records absent Self as none" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = @import("../diagnostics/sink.zig").Sink.init(gpa);
+    var names: @import("../support/interner.zig").Interner = .empty;
+    var parsing = @import("../parser/parser.zig").Modules.init(gpa, &sink, &names);
+    defer parsing.deinit();
+    const decls = try parsing.add(&.{.{ .file = .from(0), .source = .{ .path = "project/main.lin", .text = "fn example() {}" } }});
+    const ast = try parsing.finish();
+    var modules = [_]@import("../syntax/program.zig").Module{
+        .{ .name = "project", .dir = "project", .files = &.{.from(0)}, .decls = decls, .imports = &.{} },
+    };
+    const source: Program = .{ .modules = &modules, .ast = ast };
+    var expanded = try ExpandedProgram.borrowSource(gpa, &source);
+    var types = try @import("../sema/types.zig").Typing.Builder.init(gpa);
+    var module: Module = undefined;
+    module.origins = &.{.{ .decl = .at(decls.start) }};
+    module.types = types.view();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    try writeIdentityPrefix(&out.writer, &expanded, &module, 0, "; ");
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), " self=none ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "<unknown>") == null);
 }

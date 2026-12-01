@@ -1,0 +1,18 @@
+import std.mem
+
+fn main() -> UInt8 {
+    var storage: mem.Vec[@simd [Float32; 3]] = mem.Vec.new()
+    let initial: @simd [Float32; 3] = [1.0, 2.0, 3.0]
+    &storage.push(initial).unwrap()
+    let increment: @simd [Float32; 3] = [4.0, 5.0, 6.0]
+    let output = storage[0] + increment
+    let answer: UInt8 = if output[0] == 5.0 && output[2] == 9.0 && storage[0][2] == 3.0 {
+        0
+    } else {
+        1
+    }
+    var pending = storage.drain()
+    for _row in &pending {}
+    pending.finish().unwrap()
+    answer
+}

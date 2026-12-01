@@ -208,7 +208,10 @@ pub fn checkWithRetained(
 ) (std.mem.Allocator.Error || error{InvalidDisposalImport})!DisposalPlan {
     var fresh = try checkBodies(retained, scratch, program, res, typing, sink, checked.declarations);
     defer fresh.deinit(retained);
-    return DisposalPlan.imported(retained, checked.disposals, checked.expressions, &fresh);
+    var result = try DisposalPlan.imported(retained, checked.disposals, checked.expressions, &fresh);
+    errdefer result.deinit(retained);
+    result.value_flow = try cfg_mod.ValueFlow.imported(retained, &checked.disposals.value_flow, checked.expressions, checked.relocation, &fresh.value_flow);
+    return result;
 }
 
 fn checkBodies(
@@ -240,6 +243,11 @@ fn checkBodies(
     // One entry per scope in the program, filled once below.
     const tracked = try gpa.alloc(cfg_mod.ScopeId, cfg.scopes.len);
     defer gpa.free(tracked);
+    // One pass-wide answer for the graph ownership already analyses. Later
+    // request dataflow reuses these dominators instead of computing them again.
+    const dominator_answers = try gpa.alloc(BlockId, cfg.blocks.len);
+    defer gpa.free(dominator_answers);
+    @memset(dominator_answers, .none);
 
     var c: Checker = .{
         .gpa = gpa,
@@ -251,6 +259,7 @@ fn checkBodies(
         .cfg = &cfg,
         .slot_of = slot_of,
         .tracked = tracked,
+        .dominator_answers = dominator_answers,
     };
     defer c.seen.deinit(gpa);
     defer c.reached.deinit(gpa);
@@ -266,8 +275,16 @@ fn checkBodies(
     for (cfg.uncaptured) |u| try c.reportUncaptured(u);
     for (cfg.functions) |*f| try c.function(f);
     try c.reportDeadSchedules();
-    try @import("dependencies.zig").check(gpa, program, res, typing, &cfg, &c.cancelled.at, sink);
-    return DisposalPlan.init(retained, cfg.placements, &c.cancelled.at, cfg.ops, &cfg.static_reads);
+    var aliases: @import("dependencies.zig").AliasProjection = .{};
+    defer aliases.deinit(gpa, retained);
+    try @import("dependencies.zig").checkWithAliases(gpa, retained, program, res, typing, &cfg, &c.cancelled.at, sink, &aliases);
+    var plan = try DisposalPlan.init(retained, cfg.placements, &c.cancelled.at, cfg.ops, &cfg.static_reads);
+    errdefer plan.deinit(retained);
+    plan.value_flow = try cfg_mod.ValueFlow.initWithAliasAnswers(retained, scratch, &cfg, &c.cancelled.at, .{ .calls = &aliases.inputs, .places = &aliases.places, .values = &aliases.values });
+    plan.value_flow.aliases = aliases.routes;
+    aliases.routes = .{};
+    @memcpy(@constCast(plan.value_flow.dominators), dominator_answers);
+    return plan;
 }
 
 const Checker = struct {
@@ -278,6 +295,7 @@ const Checker = struct {
     typing: *const Typing,
     sink: *Sink,
     cfg: *const Cfg,
+    dominator_answers: []BlockId = &.{},
     /// Which slot of the current function's state vector each binding holds.
     /// `no_slot` for one the function never names, which is nearly all of them.
     slot_of: []u32,
@@ -2528,6 +2546,12 @@ const Checker = struct {
 
         var doms = try self.dominatorsOf(order, count, &preds);
         defer doms.deinit(self.gpa);
+        if (self.dominator_answers.len != 0) for (doms.idom, 0..) |parent, ordinal| {
+            self.dominator_answers[f.blocks.start + ordinal] = if (parent == Dominators.unreached)
+                .none
+            else
+                .at(f.blocks.start + parent);
+        };
 
         var flow = try Flow.init(self.gpa, n, count, doms.idom);
         defer flow.deinit(self.gpa);
@@ -3429,6 +3453,166 @@ const tokenize = @import("../lexer/lexer.zig").tokenize;
 const parse = @import("../parser/parser.zig").parse;
 const resolveTree = resolve_mod.resolveTree;
 const typecheckTree = @import("../sema/typecheck.zig").typecheckTree;
+
+test "checked value origins retain exact borrowed place targets after scratch teardown" {
+    var syntax = std.heap.ArenaAllocator.init(testing.allocator);
+    defer syntax.deinit();
+    const gpa = syntax.allocator();
+    var sink = Sink.init(gpa);
+    var names: Interner = .empty;
+    const source: Source = .{ .path = "case.lin", .text =
+        \\struct Node[T] { value: T, next: borrow Node[T] }
+        \\fn inspect(input: borrow Node[[UInt8; 2]]) -> UInt8 {
+        \\    let tail: Node[[UInt8; 2]] = .{ value = [3, 4], next = copy(input) }
+        \\    let head: Node[[UInt8; 2]] = .{ value = [1, 2], next = borrow tail }
+        \\    let first = head.value[0]
+        \\    let second = head.next.value[0]
+        \\    let third = head.next.next.value[0]
+        \\    if first == second && second == third { 0 } else { 1 }
+        \\}
+        \\fn main() -> UInt8 { let _consumer = inspect; 0 }
+    };
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &names);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    var resolved = try resolveTree(gpa, &ast, &sink);
+    var typing = try typecheckTree(gpa, &resolved, &sink);
+    try testing.expect(!sink.hasErrors());
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    var scratch_alive = true;
+    defer if (scratch_alive) scratch.deinit();
+    var plan = try check(testing.allocator, scratch.allocator(), &resolved.expanded, &resolved.resolution, &typing, &sink);
+    defer plan.deinit(testing.allocator);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    const tree = &resolved.expanded.ast;
+    var input: BindingId = .none;
+    var tail: BindingId = .none;
+    var head: BindingId = .none;
+    for (0..resolved.resolution.bindingCount()) |ordinal| {
+        const binding: BindingId = .at(@intCast(ordinal));
+        const at = resolved.resolution.declaringToken(binding);
+        if (at == .none) continue;
+        const spelling = tree.tokenText(at);
+        if (std.mem.eql(u8, spelling, "input")) input = binding;
+        if (std.mem.eql(u8, spelling, "tail")) tail = binding;
+        if (std.mem.eql(u8, spelling, "head")) head = binding;
+    }
+    try testing.expect(input != .none and tail != .none and head != .none);
+    const Expected = struct { row: cfg_mod.ValueFlow.OperationId, root: BindingId };
+    var expected: [3]Expected = undefined;
+    var count: usize = 0;
+    for (0..plan.value_flow.operations.len) |ordinal| {
+        const operation = plan.value_flow.operations.get(ordinal);
+        if (operation.tag != .read) continue;
+        const span = tree.exprSpan(operation.expression);
+        const spelling = source.text[span.start..span.end];
+        const root: BindingId = if (std.mem.eql(u8, spelling, "head.value[0]"))
+            head
+        else if (std.mem.eql(u8, spelling, "head.next.value[0]"))
+            tail
+        else if (std.mem.eql(u8, spelling, "head.next.next.value[0]"))
+            input
+        else
+            continue;
+        try testing.expect(count < expected.len);
+        expected[count] = .{ .row = .at(@intCast(ordinal)), .root = root };
+        count += 1;
+    }
+    try testing.expectEqual(expected.len, count);
+    var borrowed: ?cfg_mod.ValueFlow.EventId = null;
+    for (plan.value_flow.values, 0..) |event, ordinal| {
+        const span = tree.exprSpan(event.expression);
+        if (std.mem.eql(u8, source.text[span.start..span.end], "borrow tail")) {
+            try testing.expect(borrowed == null);
+            borrowed = .at(@intCast(ordinal));
+        }
+    }
+    try testing.expect(borrowed != null);
+    scratch.deinit();
+    scratch_alive = false;
+    for (expected) |answer| {
+        const set = plan.value_flow.placeOriginsOf(answer.row);
+        try testing.expect(set != null);
+        const facts = plan.value_flow.aliases.factsOf(set.?);
+        try testing.expectEqual(@as(usize, 1), facts.len);
+        try testing.expectEqual(answer.root, facts[0].origin.root);
+    }
+    const borrowed_set = plan.value_flow.valueOriginsOf(borrowed.?);
+    try testing.expect(borrowed_set != null);
+    var root_targets: usize = 0;
+    for (plan.value_flow.aliases.factsOf(borrowed_set.?)) |fact| {
+        if (fact.carrier != .root) continue;
+        try testing.expectEqual(tail, fact.origin.root);
+        try testing.expect(!fact.origin.external);
+        root_targets += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), root_targets);
+}
+
+test "checked place origins distinguish executed defer exits and borrow copies" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    var names: Interner = .empty;
+    const source: Source = .{ .path = "case.lin", .text =
+        \\struct Holder { item: borrow UInt8 }
+        \\fn inspect(flag: Bool) -> UInt8 {
+        \\    let first: UInt8 = 1
+        \\    let second: UInt8 = 2
+        \\    var saved: Holder = .{ item = borrow first }
+        \\    defer {
+        \\        let observed = copy(saved.item)
+        \\        let _value = *observed
+        \\    }
+        \\    if flag { return 0 }
+        \\    saved.item = borrow second
+        \\    0
+        \\}
+        \\fn main() -> UInt8 { inspect(true) }
+    };
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &names);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    var resolved = try resolveTree(gpa, &ast, &sink);
+    var typing = try typecheckTree(gpa, &resolved, &sink);
+    var plan = try checkTree(testing.allocator, &resolved, &typing, &sink);
+    defer plan.deinit(testing.allocator);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
+    try testing.expect(!sink.hasErrors());
+    const tree = &resolved.expanded.ast;
+    var first: BindingId = .none;
+    var second: BindingId = .none;
+    for (0..resolved.resolution.bindingCount()) |ordinal| {
+        const binding: BindingId = .at(@intCast(ordinal));
+        const at = resolved.resolution.declaringToken(binding);
+        if (at == .none) continue;
+        const spelling = tree.tokenText(at);
+        if (std.mem.eql(u8, spelling, "first")) first = binding;
+        if (std.mem.eql(u8, spelling, "second")) second = binding;
+    }
+    try testing.expect(first != .none and second != .none);
+    var count: usize = 0;
+    var exits: [2]ExprId = undefined;
+    var expression: ExprId = .none;
+    for (0..plan.value_flow.operations.len) |ordinal| {
+        const operation = plan.value_flow.operations.get(ordinal);
+        if (operation.tag != .read or operation.placement == null) continue;
+        const span = tree.exprSpan(operation.expression);
+        if (!std.mem.eql(u8, source.text[span.start..span.end], "*observed")) continue;
+        if (expression == .none) expression = operation.expression else try testing.expectEqual(expression, operation.expression);
+        try testing.expect(count < exits.len);
+        const placement = operation.placement.?;
+        exits[count] = placement.exit;
+        const set = plan.value_flow.placeOriginsOf(.at(@intCast(ordinal)));
+        try testing.expect(set != null);
+        const facts = plan.value_flow.aliases.factsOf(set.?);
+        try testing.expectEqual(@as(usize, 1), facts.len);
+        try testing.expectEqual(if (tree.exprTag(placement.exit) == .return_) first else second, facts[0].origin.root);
+        count += 1;
+    }
+    try testing.expectEqual(exits.len, count);
+    try testing.expect(exits[0] != exits[1]);
+}
 
 test "a failed group entry does not suppress sibling generated ownership" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -4821,7 +5005,7 @@ test "ownership hands off ordered schedules including expressions with no tracke
     try testing.expectEqual(@as(usize, 0), plan.schedulesAt(ast.declBody(resolved.resolution.entry)).len);
 }
 
-test "ownership scratch does not allocate an empty retained plan" {
+test "ownership scratch and retained value flow report allocation failures" {
     var frontend = std.heap.ArenaAllocator.init(testing.allocator);
     defer frontend.deinit();
     const a = frontend.allocator();
@@ -4835,19 +5019,22 @@ test "ownership scratch does not allocate an empty retained plan" {
     try testing.expect(!sink.hasErrors());
 
     var retained = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    var plan = try check(retained.allocator(), testing.allocator, &resolved.expanded, &resolved.resolution, &typing, &sink);
-    defer plan.deinit(retained.allocator());
+    var plan = try check(testing.allocator, testing.allocator, &resolved.expanded, &resolved.resolution, &typing, &sink);
+    defer plan.deinit(testing.allocator);
     try testing.expect(!sink.hasErrors());
-    try testing.expectEqual(@as(usize, 0), retained.allocated_bytes);
     try testing.expectEqual(@as(usize, 0), plan.expressions.len);
     try testing.expectEqual(@as(usize, 0), plan.by_exit.count());
+    try testing.expect(plan.value_flow.bodies.len != 0);
 
     for (0..2) |cut| {
         var scratch = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = cut });
         try testing.expectError(error.OutOfMemory, check(retained.allocator(), scratch.allocator(), &resolved.expanded, &resolved.resolution, &typing, &sink));
         try testing.expectEqual(scratch.allocated_bytes, scratch.freed_bytes);
-        try testing.expectEqual(@as(usize, 0), retained.allocated_bytes);
+        try testing.expect(!retained.has_induced_failure);
     }
+    try testing.expectError(error.OutOfMemory, check(retained.allocator(), testing.allocator, &resolved.expanded, &resolved.resolution, &typing, &sink));
+    try testing.expect(retained.has_induced_failure);
+    try testing.expectEqual(retained.allocated_bytes, retained.freed_bytes);
 }
 
 test "ownership scratch can be released before plans and diagnostics are read" {

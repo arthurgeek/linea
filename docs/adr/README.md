@@ -73,7 +73,7 @@ true of a different implementation.
 | [0208](0208-defer-let-binds-and-schedules-its-release.md) | `defer let` binds a value and schedules its release | Accepted; extends 0063 and narrows 0104's no-scheduling sentence to "never without a written `defer`" |
 | [0203](0203-zip-and-skip-require-discardable-items-and-zip-is-left-biased.md) | `zip` and `skip` require the items they dispose of to be Discardable, and `zip` is left-biased | Accepted; extends 0192; extended by 0245 |
 | [0245](0245-iterator-adapters-are-lazy.md) | Iterator adapters are lazy, reversal needs a double-ended source, and only a terminal allocates | Accepted; extends 0192 and 0203 |
-| [0017](0017-failure-is-a-trap-or-a-value.md) | Failure is either a trap or a value, never both | Accepted; refined by 0106; extended by 0305 |
+| [0017](0017-failure-is-a-trap-or-a-value.md) | Failure is either a trap or a value, never both | Accepted; refined by 0106; extended by 0305 and 0325 |
 | [0018](0018-the-integer-model.md) | Fixed-width integers, literals typed by context, conversions explicit | Accepted; extended by 0092, 0152, 0207 and 0226 |
 | [0019](0019-entry-point-is-main-returning-u8.md) | A program is `fn main() -> u8` | Superseded by 0024 |
 | [0020](0020-a-constant-expression-is-defined.md) | A constant expression is defined by the language, not discovered by a pass | Accepted; extended by 0059, 0078, 0083, 0127, 0140, 0146, 0157 and 0311 |
@@ -123,7 +123,7 @@ true of a different implementation.
 | [0316](0316-device-aggregate-calls-use-independent-caller-storage.md) | Device aggregate calls use independent caller storage | Accepted |
 | [0317](0317-matrix-layout-follows-measured-access-patterns.md) | Matrix layout follows measured access patterns | Accepted |
 | [0318](0318-benchmark-observation-preserves-typed-storage.md) | Benchmark observation preserves typed storage | Accepted |
-| [0319](0319-named-benchmarks-return-measurements.md) | Named benchmarks return measurements | Accepted |
+| [0319](0319-named-benchmarks-return-measurements.md) | Named benchmarks return measurements | Accepted; extended by 0326; calibration/warmup exclusion for partial limit results superseded by 0326 |
 | [0321](0321-duration-units-are-shared-with-benchmark-reports.md) | Duration units are shared with benchmark reports | Accepted; supersedes the duration display clause of 0174 |
 | [0312](0312-array-swizzles-gather-values-and-scatter-distinct-components.md) | Array swizzles gather values and scatter distinct components | Accepted |
 | [0313](0313-index-brackets-can-hold-a-tuple-key.md) | Index brackets can hold a tuple key | Accepted; extends 0199 and 0200 |
@@ -145,6 +145,11 @@ true of a different implementation.
 | [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310 and 0322 |
 | [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322 |
 | [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310 |
+| [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
+| [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
+| [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |
+| [0325](0325-function-preconditions-are-declaration-local-entry-checks.md) | Function preconditions are declaration-local entry checks | Accepted; extends 0017 and 0107 |
+| [0326](0326-automatic-benchmarks-stop-after-minimum-stability.md) | Automatic benchmarks stop after minimum stability | Accepted; extends 0319; supersedes 0319 (calibration/warmup exclusion only for partial automatic limit results) |
 | [0084](0084-test-is-a-reserved-word-not-a-contextual-one.md) | `test` is a reserved word, not a contextual one | Accepted; function-modifier premise superseded by 0277 |
 | [0247](0247-a-test-in-an-impl-is-a-member-of-nothing.md) | A test in an inherent `impl` is a member of nothing | Accepted; extended by 0269; namespace clause superseded by 0277 |
 | [0269](0269-a-test-in-a-trait-declaration-is-a-member-of-nothing.md) | A test in a trait declaration is a member of nothing | Accepted; extends 0247; namespace clause superseded by 0277 |
@@ -166,7 +171,7 @@ true of a different implementation.
 | [0101](0101-a-library-publishes-what-it-exports.md) | A library publishes what it exports, under the name its source spells | Accepted; extends 0096; extended by 0228 |
 | [0106](0106-a-non-completing-expression-has-type-never.md) | A non-completing expression has type `Never` | Accepted; refines 0072, preserves 0017; extended by 0305 |
 | [0305](0305-a-call-site-is-a-parameter-default-the-compiler-fills.md) | A call site is a parameter default the compiler fills: `at: Location = caller`, and `panic(message, at)` | Accepted; extends 0017 and 0106 |
-| [0107](0107-a-trailing-where-predicate-constrains-any-open-type-expression.md) | A trailing `where` predicate constrains any open type expression | Accepted; extended by 0306 |
+| [0107](0107-a-trailing-where-predicate-constrains-any-open-type-expression.md) | A trailing `where` predicate constrains any open type expression | Accepted; extended by 0306 and 0325 |
 | [0306](0306-a-where-clause-may-equate-two-types.md) | A `where` clause may equate two types | Accepted; extends 0107 and 0192 |
 | [0108](0108-an-internal-name-stops-at-its-root.md) | An internal name stops at its loaded root | Accepted; extended by 0229 |
 | [0229](0229-an-application-depends-on-a-library-by-path.md) | An application depends on a library by path | Accepted; extends 0096, 0108, 0111 and 0171; extended by 0228 and 0280 |
@@ -315,7 +320,7 @@ ones most likely to be superseded as the compiler grows.
 | [0052](0052-a-slot-is-as-wide-as-the-widest-access-to-it.md) | A slot is as wide as the widest access to it | Accepted; clarifies 0031; scalar-word consequence superseded by 0102 |
 | [0060](0060-a-library-declaration-is-named-through-the-prelude.md) | A library declaration the compiler must name is named through the prelude | Accepted; refined by 0072 |
 | [0076](0076-a-raw-access-is-a-declaration-lowering-replaces.md) | A raw access is a declaration lowering replaces | Accepted; uses 0072's mechanism; extended by 0121 |
-| [0090](0090-the-backend-is-mlir-printed-rather-than-constructed.md) | The backend is MLIR, printed rather than constructed | Accepted; extended by 0116 |
+| [0090](0090-the-backend-is-mlir-printed-rather-than-constructed.md) | The backend is MLIR, printed rather than constructed | Accepted; extended by 0116 and 0324 |
 | [0094](0094-a-module-is-emitted-as-one-compilation-unit.md) | A module is emitted as one compilation unit | Accepted; supersedes 0074 |
 | [0095](0095-the-system-allocator-is-named-rather-than-received.md) | The system allocator is named rather than received | Accepted; supersedes 0064; extended by 0191 |
 | [0097](0097-release-is-named-never-scheduled.md) | Release is named, never scheduled | Superseded by 0104 |
@@ -359,7 +364,7 @@ ones most likely to be superseded as the compiler grows.
 | [0118](0118-unobserved-array-initializers-are-omitted-during-lowering.md) | Unobserved array initializers are omitted during lowering | Accepted |
 | [0119](0119-zeroed-allocation-facts-survive-opaque-calls.md) | Zeroed allocation facts survive opaque calls | Accepted |
 | [0197](0197-a-checking-runtime-makes-a-use-of-freed-storage-abort.md) | A checking runtime makes a use of freed storage abort | Accepted; granted-address, corpus and skip clauses superseded by 0255 |
-| [0256](0256-run-and-test-compile-unoptimised-build-ships-optimised.md) | `run` and `test` compile unoptimised; `build` ships optimised | Accepted; builds on 0090 and 0091 |
+| [0256](0256-run-and-test-compile-unoptimised-build-ships-optimised.md) | `run` and `test` compile unoptimised; `build` ships optimised | Accepted; builds on 0090 and 0091; extended by 0324 |
 | [0121](0121-typed-storage-is-private-and-checked.md) | Typed storage is private and checked | Accepted; extends 0076 and 0088; storage lifetime clauses superseded by 0123 |
 | [0111](0111-import-paths-are-root-relative.md) | Import paths are root-relative | Accepted; supersedes ADR 0032's descending-path clause; reserved-root sentence superseded by 0171; extended by 0229 |
 | [0133](0133-empty-typed-storage-needs-no-allocation.md) | Empty typed storage needs no allocation | Accepted; supersedes mandatory backing-buffer shape in 0123; extends 0098 |

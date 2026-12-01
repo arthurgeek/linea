@@ -1,0 +1,9 @@
+struct Ticket { number: UInt8 }
+
+fn _duplicate(value: @simd [Ticket; 1]) -> @simd [Ticket; 1] {
+    copy(value)
+}
+
+fn main() -> UInt8 {
+    0
+}

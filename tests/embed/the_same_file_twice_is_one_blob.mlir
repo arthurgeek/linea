@@ -35,7 +35,7 @@ module {
     %v1 = func.call @"lin.std.text;Str.length"(%v0) : (!llvm.ptr) -> i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:11)
     %v2 = llvm.mlir.addressof @linea_static0 : !llvm.ptr loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:28)
     %v3 = func.call @"lin.std.text;Str.length"(%v2) : (!llvm.ptr) -> i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:28)
-    %v4 = arith.addi %v1, %v3 : i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:11)
+    %v4 = arith.addi %v1, %v3 : i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:26)
     %k1 = arith.cmpi ult, %v4, %v1 : i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:26)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:26)
   ^t1:
@@ -51,7 +51,7 @@ module {
     %v5 = arith.addi %v4, %p5 : i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:26)
     %v6 = llvm.mlir.addressof @linea_static0 : !llvm.ptr loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:46)
     %v7 = func.call @"lin.std.text;Str.length"(%v6) : (!llvm.ptr) -> i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:46)
-    %v8 = arith.addi %v5, %v7 : i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:11)
+    %v8 = arith.addi %v5, %v7 : i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:44)
     %k2 = arith.cmpi ult, %v8, %v5 : i64 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:44)
     cf.cond_br %k2, ^t2, ^c2 loc("tests/embed/the_same_file_twice_is_one_blob/main.lin":8:44)
   ^t2:

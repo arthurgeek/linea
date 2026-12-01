@@ -1,0 +1,51 @@
+// Run: linea run examples/simd_arrays.lin
+// Benchmark: linea bench -O3 examples/simd_arrays.lin
+import std.bench
+import std.io
+import std.mem
+import std.testing
+
+fn compute(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn transform[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    var output: [Float32; n] = mem.filled(0.0)
+    for i in UInt64(0)..n {
+        output[i] = compute(values[i])
+    }
+    output
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let ordinary: [Float32; 4] = bench.black_box([Float32(1.0), 2.0, 3.0, 4.0])
+    let packed: @simd [Float32; 4] = copy(ordinary)
+    let first = transform(ordinary)
+    let second = transform(packed)
+    io.println("ordinary: [{first[0]}, {first[1]}, {first[2]}, {first[3]}]")?
+    io.println("SIMD: [{second[0]}, {second[1]}, {second[2]}, {second[3]}]")?
+    .Ok(0)
+}
+
+let benchmark_count: UInt64 = 65536
+
+// Both cases transform the same number of elements through the same function.
+// Input setup is outside the timed body; the complete result stays observable.
+bench "CPU ordinary" -> Result[bench.Measurement, mem.Oom] {
+    let values = bench.black_box(mem.filled[Float32, benchmark_count](1.0))
+    bench.iter([values] |_iteration| bench.black_box(transform(values)))
+}
+
+bench "CPU @simd" -> Result[bench.Measurement, mem.Oom] {
+    let values: @simd [Float32; benchmark_count] = bench.black_box(mem.filled[Float32, benchmark_count](1.0))
+    bench.iter([values] |_iteration| bench.black_box(transform(values)))
+}
+
+test "an unchanged array function keeps strict floating bits for SIMD callers" {
+    let values: @simd [Float32; 4] = bench.black_box([Float32.from_bits(2147483648), Float32.from_bits(1), Float32.from_bits(2139095040), Float32.from_bits(2143289345)])
+    let result = transform(values)
+    let expected = [UInt32(2147483648), 2, 2139095040, 2143289344]
+    let bits = [result[0].to_bits(), result[1].to_bits(), result[2].to_bits(), result[3].to_bits()]
+    testing.assert_eq(bits, expected, "SIMD changed scalar multiplication semantics")?
+    testing.assert_eq(values[3].to_bits(), UInt32(2143289345), "multiplication changed its input NaN payload")?
+}

@@ -1,0 +1,38 @@
+import std.bench
+import std.io
+
+@linear
+enum Ticket { Open }
+
+impl Release for Ticket {
+    fn release(sink self: Ticket) {
+        match self {
+            Open => io.println("ticket released").unwrap(),
+        }
+    }
+}
+
+struct Observation { matches: Bool }
+
+fn consume_ticket(sink ticket: Ticket) {
+    ticket.release()
+}
+
+fn classify(value: Float32) -> Observation {
+    consume_ticket(Ticket.Open)
+    .{ matches = value < 0.0 }
+}
+
+fn first_matching(values: [Float32; 5]) -> UInt8 {
+    for index in UInt64(0)..5 {
+        if classify(values[index]).matches {
+            return UInt8(index)
+        }
+    }
+    5
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Float32; 5] = bench.black_box([Float32(3.0), -4.0, -5.0, 1.0, 0.0])
+    first_matching(values)
+}

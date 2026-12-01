@@ -1,0 +1,239 @@
+// Measure the same Mandelbrot workload on the CPU and Vulkan device.
+import fractal
+import std.bench
+import std.gpu
+import std.mem
+import std.task
+import std.testing
+
+use fractal.escape_rounds
+use fractal.imaginary_at
+use fractal.real_at
+
+let frame_width: UInt64 = 640
+
+let frame_height: UInt64 = 360
+
+let frame_pixels: UInt64 = frame_width * frame_height
+
+alias RealAxis = [Float32; frame_width]
+
+fn frame_axes() -> (RealAxis, [Float32; frame_height]) {
+    var real: RealAxis = mem.filled(0.0)
+    var imaginary: [Float32; frame_height] = mem.filled(0.0)
+    for x in UInt64(0)..frame_width {
+        real[x] = real_at(x, frame_width)
+    }
+    for y in UInt64(0)..frame_height {
+        imaginary[y] = imaginary_at(y, frame_height)
+    }
+    (real, imaginary)
+}
+
+fn render_cpu(policy: task.Policy, real: RealAxis, imaginary: [Float32; frame_height]) -> Result[mem.Vec[mem.Vec[Float32]], mem.Oom] {
+    let rows = mem.Vec.from_fn(frame_height, |index| index)?
+    .Ok(
+        task.map(
+            copy(policy),
+            rows,
+            [sink real = copy(real), sink imaginary = copy(imaginary)] |sink y| {
+                let ordinate = imaginary[y]
+                mem.Vec.from_fn(frame_width, [real, ordinate] |x| escape_rounds(real[x], ordinate)).unwrap()
+            },
+        ),
+    )
+}
+
+fn bench_cpu(policy: task.Policy) -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let (real, imaginary) = bench.black_box(frame_axes())
+    bench.try_iter(
+        [policy, real, imaginary] |_iteration| -> Result[(), mem.Oom] {
+            defer let output = bench.black_box(render_cpu(policy, real, imaginary)?)
+            .Ok(())
+        },
+    )
+}
+
+bench "Mandelbrot CPU single thread" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    bench_cpu(.Sequential)
+}
+
+bench "Mandelbrot CPU four workers" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    bench_cpu(.Threads(4))
+}
+
+fn render_cpu_contiguous(real: RealAxis, imaginary: [Float32; frame_height]) -> Result[mem.Vec[Float32], mem.Oom] {
+    var output = mem.Vec.filled(frame_pixels, Float32(0.0))?
+    for y in UInt64(0)..frame_height {
+        let row = fractal.escape_row(real, imaginary[y])
+        for x in UInt64(0)..frame_width {
+            output[y * frame_width + x] = row[x]
+        }
+    }
+    .Ok(output)
+}
+
+fn bench_cpu_contiguous(real: RealAxis, imaginary: [Float32; frame_height]) -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    bench.try_iter(
+        [real, imaginary] |_iteration| -> Result[(), mem.Oom] {
+            defer let output = bench.black_box(render_cpu_contiguous(real, imaginary)?)
+            .Ok(())
+        },
+    )
+}
+
+bench "Mandelbrot CPU contiguous" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let (real, imaginary) = bench.black_box(frame_axes())
+    bench_cpu_contiguous(real, imaginary)
+}
+
+bench "Mandelbrot CPU SIMD" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let (real, imaginary) = bench.black_box(frame_axes())
+    let requested: @simd [Float32; frame_width] = real
+    bench_cpu_contiguous(requested, imaginary)
+}
+
+struct FrameRow {
+    counts: RealAxis,
+}
+
+impl Release for FrameRow {
+    fn release(sink self: Self) {
+        let FrameRow { counts: _ } = self
+    }
+}
+
+fn render_cpu_parallel_rows(real: RealAxis, imaginary: [Float32; frame_height]) -> Result[mem.Vec[FrameRow], mem.Oom] {
+    let rows = mem.Vec.from_fn(frame_height, |index| index)?
+    .Ok(
+        task.map(
+            .Threads(4),
+            rows,
+            [sink real = copy(real), sink imaginary = copy(imaginary)] |sink y| {
+                FrameRow { counts = fractal.escape_row(real, imaginary[y]) }
+            },
+        ),
+    )
+}
+
+fn bench_cpu_parallel_rows(real: RealAxis, imaginary: [Float32; frame_height]) -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    bench.try_iter(
+        [real, imaginary] |_iteration| -> Result[(), mem.Oom] {
+            defer let output = bench.black_box(render_cpu_parallel_rows(real, imaginary)?)
+            .Ok(())
+        },
+    )
+}
+
+bench "Mandelbrot CPU four workers contiguous rows" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let (real, imaginary) = bench.black_box(frame_axes())
+    bench_cpu_parallel_rows(real, imaginary)
+}
+
+bench "Mandelbrot CPU four workers + SIMD" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let (real, imaginary) = bench.black_box(frame_axes())
+    let requested: @simd [Float32; frame_width] = real
+    bench_cpu_parallel_rows(requested, imaginary)
+}
+
+@derive(Display, Release, From[mem.Oom], From[gpu.GpuError], From[bench.SampleError[gpu.GpuError]])
+enum GpuBenchmarkError {
+    HostAllocation(mem.Oom),
+    Device(gpu.GpuError),
+    Sampling(bench.SampleError[gpu.GpuError]),
+}
+
+fn bench_gpu(readback: Bool) -> Result[bench.Measurement, GpuBenchmarkError] {
+    let (real, imaginary) = frame_axes()
+    defer let real_grid = mem.Vec.from_fn(frame_pixels, [real] |index| real[index % frame_width])?
+    defer let imaginary_grid = mem.Vec.from_fn(frame_pixels, [imaginary] |index| imaginary[index / frame_width])?
+    defer let device = gpu.Device.open()?
+    defer let x = device.upload(real_grid.as_slice(), [frame_height, frame_width])?
+    defer let y = device.upload(imaginary_grid.as_slice(), [frame_height, frame_width])?
+
+    // The input stays on the device across samples. Each sample allocates,
+    // computes and releases one frame. The readback case also downloads it.
+    .Ok(
+        bench.try_iter(
+            [x, y, readback] |_iteration| -> Result[(), gpu.GpuError] {
+                defer let output = bench.black_box(x.zip_with(y, escape_rounds)?)
+                if readback {
+                    defer let _host = bench.black_box(gpu.download(output)?)
+                }
+                .Ok(())
+            },
+        )?,
+    )
+}
+
+bench "Mandelbrot GPU resident" -> Result[bench.Measurement, GpuBenchmarkError] {
+    bench_gpu(false)
+}
+
+bench "Mandelbrot GPU with readback" -> Result[bench.Measurement, GpuBenchmarkError] {
+    bench_gpu(true)
+}
+
+test "Mandelbrot CPU workers preserve every pixel and its position" {
+    let (real, imaginary) = frame_axes()
+    defer let one = render_cpu(.Sequential, real, imaginary).unwrap()
+    defer let four = render_cpu(.Threads(4), real, imaginary).unwrap()
+    testing.assert_eq(four.length(), frame_height, "parallel frame row count")?
+    testing.assert_eq(one.length(), frame_height, "sequential frame row count")?
+    for y in UInt64(0)..frame_height {
+        testing.assert(four[y].as_slice() == one[y].as_slice(), "parallel frame differs from sequential frame")?
+    }
+}
+
+test "Mandelbrot CPU SIMD matches the entire ordinary frame bit for bit" {
+    let (real, imaginary) = frame_axes()
+    let requested: @simd [Float32; frame_width] = copy(real)
+    defer let expected = render_cpu(.Sequential, real, imaginary).unwrap()
+    defer let plain = render_cpu_contiguous(real, imaginary).unwrap()
+    defer let packed = render_cpu_contiguous(requested, imaginary).unwrap()
+    defer let parallel_plain = render_cpu_parallel_rows(real, imaginary).unwrap()
+    defer let parallel = render_cpu_parallel_rows(requested, imaginary).unwrap()
+    testing.assert_eq(expected.length(), frame_height, "ordinary frame row count")?
+    testing.assert_eq(plain.length(), frame_pixels, "ordinary contiguous frame size")?
+    testing.assert_eq(packed.length(), frame_pixels, "SIMD frame size")?
+    testing.assert_eq(parallel_plain.length(), frame_height, "ordinary parallel frame row count")?
+    testing.assert_eq(parallel.length(), frame_height, "parallel SIMD frame row count")?
+    for y in UInt64(0)..frame_height {
+        for x in UInt64(0)..frame_width {
+            let index = y * frame_width + x
+            let want = expected[y][x].to_bits()
+            testing.assert_eq(plain[index].to_bits(), want, "ordinary contiguous pixel escape count differs")?
+            testing.assert_eq(packed[index].to_bits(), want, "SIMD pixel escape count differs")?
+            testing.assert_eq(parallel_plain[y].counts[x].to_bits(), want, "ordinary parallel pixel escape count differs")?
+            testing.assert_eq(parallel[y].counts[x].to_bits(), want, "parallel SIMD pixel escape count differs")?
+        }
+    }
+}
+
+test "Mandelbrot GPU matches the CPU frame bit for bit" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let (real, imaginary) = frame_axes()
+    defer let real_grid = mem.Vec.from_fn(frame_pixels, [real] |index| real[index % frame_width]).unwrap()
+    defer let imaginary_grid = mem.Vec.from_fn(frame_pixels, [imaginary] |index| imaginary[index / frame_width]).unwrap()
+    defer let x = device.upload(real_grid.as_slice(), [frame_height, frame_width]).unwrap()
+    defer let y = device.upload(imaginary_grid.as_slice(), [frame_height, frame_width]).unwrap()
+    defer let result = x.zip_with(y, escape_rounds).unwrap()
+    defer let host = gpu.download(result).unwrap()
+    testing.assert_eq(host.length(), frame_pixels, "GPU frame size")?
+    defer let expected = render_cpu(.Sequential, real, imaginary).unwrap()
+
+    for y in UInt64(0)..frame_height {
+        for x in UInt64(0)..frame_width {
+            let want = expected[y][x].to_bits()
+            let actual = host[y * frame_width + x].to_bits()
+            if actual != want {
+                return testing.assert_eq(actual, want, "GPU pixel escape count differs")
+            }
+        }
+    }
+    .Ok(())
+}

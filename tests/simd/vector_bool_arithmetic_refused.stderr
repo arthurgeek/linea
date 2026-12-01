@@ -1,0 +1,5 @@
+error[T-Operands]: `[Bool; 2]` is not a number
+ --> tests/simd/vector_bool_arithmetic_refused.lin:3:25
+  |
+3 |     let _result = input + input
+  |                         ^ an array compares through its elements, so their type must implement the trait

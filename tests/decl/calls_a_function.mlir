@@ -32,7 +32,7 @@ module {
     %lw0 = llvm.load %s0 : !llvm.ptr -> i8 loc("tests/decl/calls_a_function.lin":2:5)
     %v0 = arith.extui %lw0 : i8 to i64 loc("tests/decl/calls_a_function.lin":2:5)
     %v1 = arith.constant 2 : i64 loc("tests/decl/calls_a_function.lin":2:9)
-    %v2 = arith.muli %v0, %v1 : i64 loc("tests/decl/calls_a_function.lin":2:5)
+    %v2 = arith.muli %v0, %v1 : i64 loc("tests/decl/calls_a_function.lin":2:7)
     %k1m = arith.constant 255 : i64 loc("tests/decl/calls_a_function.lin":2:7)
     %k1 = arith.cmpi ugt, %v2, %k1m : i64 loc("tests/decl/calls_a_function.lin":2:7)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/decl/calls_a_function.lin":2:7)

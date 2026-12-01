@@ -31,9 +31,17 @@ const checkOwnershipTree = @import("../ownership/check.zig").checkTree;
 /// shorter table would then be read past its end, yielding a `[]const u8` whose
 /// pointer and length both come from past the allocation.
 pub fn dumpModule(w: *std.Io.Writer, module: *const Module) std.Io.Writer.Error!void {
+    return dumpModuleSelected(w, module, null, null);
+}
+
+/// Presentation tables are keyed by the same FunctionId as the MIR module.
+/// Null keeps the full dump used by compiler/conformance diagnostics.
+pub fn dumpModuleSelected(w: *std.Io.Writer, module: *const Module, definitions: ?[]const bool, display_names: ?[]const ?[]const u8) std.Io.Writer.Error!void {
     for (module.statics, 0..) |entry, i| try dumpStatic(w, module, entry, i);
     for (module.functions, 0..) |*f, i| {
-        try w.print("function {s}\n", .{module.nameOf(.at(@intCast(i)))});
+        if (definitions) |included| if (!included[i]) continue;
+        const name = if (display_names) |names| names[i] orelse module.nameOf(.at(@intCast(i))) else module.nameOf(.at(@intCast(i)));
+        try w.print("function {s}\n", .{name});
         try dumpMir(w, module, f);
     }
 }

@@ -1,0 +1,63 @@
+@copyable
+struct Holder { values: [Float32; 4] }
+
+pub fn joined(first: [Float32; 4], second: [Float32; 4], choose_first: Bool) -> [Float32; 4] {
+    let values = if choose_first {
+        copy(first)
+    } else {
+        copy(second)
+    }
+    values * 2.0
+}
+
+pub fn overwritten(first: [Float32; 4], second: [Float32; 4]) -> [Float32; 4] {
+    var values = copy(first)
+    values = copy(second)
+    values * 2.0
+}
+
+pub fn loop_carried(first: [Float32; 4], second: [Float32; 4], count: UInt64) -> [Float32; 4] {
+    var values = copy(second)
+    for _index in UInt64(0)..count {
+        values = copy(first)
+    }
+    values * 2.0
+}
+
+pub fn matched(first: [Float32; 4], second: [Float32; 4], choose_first: Bool) -> [Float32; 4] {
+    let values = match choose_first {
+        true => copy(first),
+        false => copy(second),
+    }
+    values * 2.0
+}
+
+pub fn constructed_field(first: [Float32; 4]) -> [Float32; 4] {
+    let holder = Holder { values = copy(first) }
+    holder.values * 2.0
+}
+
+pub fn written_field(first: [Float32; 4], second: [Float32; 4]) -> [Float32; 4] {
+    var holder = Holder { values = copy(second) }
+    holder.values = copy(first)
+    holder.values * 2.0
+}
+
+fn replace_at_exit(inout target: [Float32; 4], source: [Float32; 4]) {
+    defer {
+        target = copy(source)
+    }
+}
+
+pub fn deferred_write(first: [Float32; 4], second: [Float32; 4]) -> [Float32; 4] {
+    var values = copy(second)
+    replace_at_exit(&values, first)
+    values * 2.0
+}
+
+pub fn early_return(first: [Float32; 4], second: [Float32; 4], choose_first: Bool) -> [Float32; 4] {
+    if choose_first {
+        return first * 2.0
+    }
+    second * 2.0
+}

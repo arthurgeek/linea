@@ -1,0 +1,30 @@
+import ordinary_kernel
+import std.env
+
+fn main() -> UInt8 {
+    let count = env.args().count()
+    let factor = Float32(count) + 0.5
+    let words: [UInt32; 17] = [0, 2147483648, 1, 2, 8388607, 8388608, 1065353216, 3212836864, 2139095040, 4286578688, 2139095041, 4286578689, 1051372203, 1065353217, 2139095039, 2147483649, 8388609]
+    var values: [Float32; 17] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for lane in UInt64(0)..17 {
+        values[lane] = Float32.from_bits(words[lane])
+    }
+    let scaled = ordinary_kernel.scale(values, factor)
+    for lane in UInt64(0)..17 {
+        if scaled[lane].to_bits() != (values[lane] * factor).to_bits() {
+            return 1
+        }
+    }
+    let amount = if count > 1 {
+        UInt8(255)
+    } else {
+        UInt8(count)
+    }
+    let checked = ordinary_kernel.checked_add([UInt8(1), 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], amount)
+    for lane in UInt64(0)..17 {
+        if checked[lane] != 2 {
+            return 2
+        }
+    }
+    0
+}

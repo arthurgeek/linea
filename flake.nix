@@ -16,6 +16,47 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+        targetPlanner = pkgs.clangStdenv.mkDerivation {
+          pname = "linea-target-plan";
+          version = "1";
+          src = pkgs.lib.fileset.toSource {
+            root = ./tools/target-plan;
+            fileset = pkgs.lib.fileset.unions [
+              ./tools/target-plan/main.cpp
+              ./tools/target-plan/test_protocol.cpp
+              ./tools/target-plan/cost_test.cpp
+            ];
+          };
+          nativeBuildInputs = [ pkgs.llvmPackages.llvm.dev ];
+          buildInputs = [ (pkgs.lib.getLib pkgs.llvmPackages.llvm) ];
+          dontConfigure = true;
+          buildPhase = ''
+            runHook preBuild
+            identity=$(printf '%s' "$out" | sha256sum | cut -d ' ' -f1)
+            $CXX $(llvm-config --cxxflags) -std=c++17 -O2 \
+              "-DLINEA_TARGET_PLAN_BUILD_ID=\"$identity\"" main.cpp \
+              $(llvm-config --link-shared --ldflags --libs --system-libs) \
+              -o linea-target-plan
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            for unit in test_protocol cost_test; do
+              $CXX $(llvm-config --cxxflags) -std=c++17 -O2 "$unit.cpp" \
+                $(llvm-config --link-shared --ldflags --libs --system-libs) \
+                -o "$unit"
+            done
+            ./test_protocol "$PWD/linea-target-plan" "$(command -v "$CC")" "$PWD/evidence"
+            ./cost_test
+            runHook postCheck
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 linea-target-plan "$out/bin/linea-target-plan"
+            runHook postInstall
+          '';
+        };
         commonShellHook = ''
           # Find the checkout the shell was entered from. `nix develop <path>`
           # run from outside any checkout finds none, and then there is no
@@ -129,6 +170,9 @@
             # takes LLVM IR as an input language -- so no assembler of our own
             # appears here.
             pkgs.llvmPackages.mlir
+            # LLVM target queries and post-lowering optimization tools.
+            pkgs.llvmPackages.llvm
+            targetPlanner
             pkgs.vulkan-headers
             pkgs.vulkan-loader
             pkgs.spirv-tools
@@ -147,6 +191,8 @@
             # include its header; the shell's compiler wrapper puts both on
             # the search paths.
             pkgs.sqlite
+            # The Mandelbrot window links SDL3 through its local C library.
+            pkgs.sdl3
           ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [ pkgs.moltenvk ];
 
           # The runtime's TLS calls rustls through rustls-ffi, linked
@@ -156,6 +202,7 @@
           # tag and its vendored crates by hash; the binary cache serves the
           # same build on macOS and on Linux, so no machine compiles Rust.
           LINEA_RUSTLS = "${pkgs.rustls-ffi}";
+          LINEA_TARGET_PLAN = "${targetPlanner}/bin/linea-target-plan";
           LINEA_VULKAN_HEADERS = "${pkgs.vulkan-headers}";
           LINEA_VULKAN_LOADER = "${pkgs.lib.getLib pkgs.vulkan-loader}";
 

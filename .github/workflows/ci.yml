@@ -140,6 +140,13 @@ jobs:
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
 
+      # Fault tests deliberately terminate children by signal. Ubuntu's piped
+      # Apport handler ignores the shell's core size limit and spawned dozens
+      # of collectors on one run. An empty pattern with PID suffixing disabled
+      # leaves the signal intact and avoids collecting a dump on this runner.
+      - name: Disable runner core dumps
+        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
+
       # A runner that stops answering the server takes its job log with it, so
       # the memory, disk and largest processes are sampled every 20 seconds
       # into a file this job uploads, and each sample is echoed by the long
@@ -327,6 +334,9 @@ jobs:
             outcomes-${{ github.job }}-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
             outcomes-${{ github.job }}-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
 
+      - name: Disable runner core dumps
+        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
+
       - name: Record runner resources
         run: .github/scripts/resource-log.sh start
 
@@ -347,12 +357,14 @@ jobs:
         # compiler's coverage belongs to `check`, and this lane's subject is the
         # runtime and the generated code under the sanitizer.
         # Keep compiler builds and corpus walks apart, and bound both the
-        # corpus and transcript worker pools. Resource summaries leave
-        # evidence if the hosted runner stops answering during the walk.
+        # corpus and transcript worker pools. The cold address walk finished
+        # its ordinary cases with more than 7 GB available, then reached the
+        # job limit during transcripts. Give it a third walker and keep the
+        # two-worker bound for thread instrumentation.
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=${{ matrix.sanitizer == 'address' && 3 || 2 }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       # A checked-library entry is one set of library modules, 19 to 45 MB
       # (about 21 MB on average). The corpus imports some fifty-five sets,
@@ -446,6 +458,9 @@ jobs:
           restore-keys: |
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
+
+      - name: Disable runner core dumps
+        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
 
       # A runner that stops answering the server takes its job log with it, so
       # the memory, disk and largest processes are sampled every 20 seconds
@@ -584,6 +599,9 @@ jobs:
           restore-keys: |
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
+
+      - name: Disable runner core dumps
+        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
 
       - name: Record runner resources
         run: .github/scripts/resource-log.sh start

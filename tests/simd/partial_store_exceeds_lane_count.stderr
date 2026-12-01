@@ -1,0 +1,5 @@
+error[T-Precondition]: constant arguments do not satisfy the function's precondition
+ --> tests/simd/partial_store_exceeds_lane_count.lin:8:9
+  |
+8 |         simd.store_partial(&right, values, 4)
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this call makes a required predicate false

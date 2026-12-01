@@ -550,6 +550,81 @@ pub const RawAccesses = struct {
     /// and positions, and lowering reads a closure's fields by them.
     pub const ClosureField = enum(u32) { entry, settle, at, len, storage };
 
+    /// The header fields certified by the checker for canonical Storage.
+    /// Element writes preserve these fields; they change the addressed bytes.
+    pub const StorageField = enum(u32) {
+        buffer,
+        allocator,
+        at,
+        len,
+
+        pub fn index(self: @This()) u32 {
+            return @intFromEnum(self);
+        }
+
+        pub fn ordinal(self: @This()) types_mod.FieldOrdinal {
+            return @enumFromInt(self.index());
+        }
+    };
+
+    /// The element of the canonical Address type. Checking and later
+    /// contract admission ask this same shape question through this routine.
+    pub fn addressElement(self: RawAccesses, pool: anytype, t: TypeId) ?TypeId {
+        if (self.address == .none or t == .poison) return null;
+        if (pool.declOfType(t) != self.address) return null;
+        const arguments = pool.appliedTo(t);
+        return if (arguments.len == 1) arguments[0] else null;
+    }
+
+    /// Admit the task body's role from checked symbolic signatures, once per
+    /// checker. Concrete instantiations and request truth do not participate.
+    /// The single direct sink parameter and its unique Address field make
+    /// this O(keep parameters + result fields), without a cross-product scan.
+    pub fn keptBodyContract(self: RawAccesses, pool: *const Typing, keep_signature: TypeId, take_signature: TypeId) ?types_mod.KeptBodyContract {
+        if (self.keep_body == .none or self.take_kept_body == .none or self.kept == .none or self.address == .none) return null;
+        if (keep_signature == .poison or take_signature == .poison) return null;
+        const keep = switch (pool.get(keep_signature)) {
+            .callable => |signature| signature,
+            else => return null,
+        };
+        const take = switch (pool.get(take_signature)) {
+            .callable => |signature| signature,
+            else => return null,
+        };
+        const recovered = switch (pool.get(take.result)) {
+            .parameter => |parameter| parameter,
+            else => return null,
+        };
+        if (recovered.length or recovered.owner != self.take_kept_body.index()) return null;
+        const take_parameters = pool.callableParams(take);
+        if (take_parameters.len != 1 or take_parameters[0].convention != .read or
+            self.addressElement(pool, take_parameters[0].ty) != take.result) return null;
+        if (pool.get(keep.result) != .struct_ or pool.declOfType(keep.result) != self.kept) return null;
+
+        var body_parameter: ?u32 = null;
+        var body_type: TypeId = .poison;
+        for (pool.callableParams(keep), 0..) |parameter, ordinal| {
+            if (parameter.convention != .sink) continue;
+            const symbolic = switch (pool.get(parameter.ty)) {
+                .parameter => |value| value,
+                else => continue,
+            };
+            if (symbolic.length or symbolic.owner != self.keep_body.index()) continue;
+            if (body_parameter != null) return null;
+            body_parameter = std.math.cast(u32, ordinal) orelse return null;
+            body_type = parameter.ty;
+        }
+        const body_ordinal = body_parameter orelse return null;
+        var body_address: ?types_mod.FieldOrdinal = null;
+        for (0..pool.fieldCount(keep.result)) |ordinal| {
+            const field: u32 = @intCast(ordinal);
+            if (self.addressElement(pool, pool.fieldType(keep.result, field)) != body_type) continue;
+            if (body_address != null) return null;
+            body_address = @enumFromInt(field);
+        }
+        return .{ .body_parameter = body_ordinal, .body_address = body_address orelse return null };
+    }
+
     /// The `R` of `ffi.Errno[R]` where `t` is one, asked of a pool being
     /// built or of a finished typing, or null where `t` is any other type.
     /// An `extern` answering `t` returns `R` from C.

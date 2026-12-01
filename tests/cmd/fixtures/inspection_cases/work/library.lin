@@ -1,0 +1,7 @@
+pub fn twice(value: UInt64) -> UInt64 {
+    value * 2
+}
+
+pub fn test_only(value: UInt64) -> UInt64 {
+    value + 1
+}

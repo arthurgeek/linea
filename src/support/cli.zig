@@ -54,6 +54,8 @@ pub const Command = struct {
     /// A debugging aid rather than part of the compiler's contract. Listed
     /// apart in usage, under a heading saying its output may change.
     debug: bool = false,
+    /// Semantic and native representations, available in every compiler mode.
+    inspection: bool = false,
     /// Whether a bare `--` ends this command's arguments and hands the rest to
     /// whatever it runs.
     ///
@@ -72,6 +74,7 @@ pub const Tag = enum {
     check,
     emit_mlir,
     dump_mlir,
+    dump_llvm,
     build,
     @"test",
     bench,
@@ -136,8 +139,16 @@ pub const Spec = struct {
     pub fn writeUsage(self: Spec, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll("usage: linea <command> [options]\n\ncommands:\n");
         for (self.commands) |c| {
-            if (c.debug) continue;
+            if (c.debug or c.inspection) continue;
             try writeCommandLine(w, c);
+        }
+        var any_inspection = false;
+        for (self.commands) |c| any_inspection = any_inspection or c.inspection;
+        if (any_inspection) {
+            try w.writeAll("\ninspection:\n");
+            for (self.commands) |c| if (c.inspection) {
+                try writeCommandLine(w, c);
+            };
         }
 
         var any_debug = false;

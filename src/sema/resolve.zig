@@ -2963,6 +2963,9 @@ pub const Declaring = struct {
     /// where none does and one trait is bounded -- that one, so a message
     /// about a name nothing declares has a trait to name.
     bound: TokenId = .none,
+    /// The complete accepted bound, including its qualified source path.
+    written: node.TraitBound = .{},
+    bound_trait: DeclId = .none,
     /// The arguments that bound was written at, which are the other half of
     /// what settles a declared type read through it: one type may implement
     /// one trait once per argument list, so the trait alone names no
@@ -3123,6 +3126,8 @@ pub fn boundDeclaring(
             switch (found.declaring) {
                 1 => {
                     found.bound = b.named.name;
+                    found.written = b;
+                    found.bound_trait = trait;
                     found.args = b.named.args;
                     found.trait = declaring;
                     found.inherited = inherited;
@@ -3138,6 +3143,8 @@ pub fn boundDeclaring(
 
     if (found.declaring == 0 and found.traits == 1) {
         found.bound = sole.named.name;
+        found.written = sole;
+        found.bound_trait = sole_trait;
         found.args = sole.named.args;
         found.trait = sole_trait;
     }
@@ -4008,6 +4015,8 @@ const Binding = struct {
     /// The token to underline when reporting it.
     at: TokenId,
     used: bool,
+    /// Actual generic-name use, distinct from exemption from ordinary binding checks.
+    generic_referenced: bool = false,
     /// Whether something writes the binding after its declaration: an
     /// assignment, a `&` lend, an `inout` capture or a `for inout` walk.
     rewritten: bool = false,
@@ -4707,7 +4716,7 @@ fn resolveInternal(
             // implementation is *for*, and naming it here would keep a type
             // alive that nothing else mentions.
             for (ast.typeArgs(ast.declHead(d).args)) |a| try r.useRef(a);
-            try r.reportUnusedTypeParams(d);
+            if (ast.declTag(d) != .function and ast.declTag(d) != .projection) try r.reportUnusedTypeParams(d);
             r.generic = DeclId.none;
         }
     }
@@ -10515,7 +10524,6 @@ const Resolver = struct {
                 for (self.program.ast.declTypeParams(member_plan.member)) |param| try self.refuseCallablePhantom(param);
                 for (self.program.ast.declParams(member_plan.member)) |param| try self.useRef(param.written);
                 try self.useRef(self.program.ast.declReturnRef(member_plan.member));
-                try self.reportUnusedTypeParams(member_plan.member);
                 self.generic = .none;
                 try self.function(member_plan.member, module_scope);
                 try self.finishTemplateClosureUses(&reflection_context);
@@ -13058,6 +13066,31 @@ const Resolver = struct {
     /// underscore where the type system reads it is false the other way
     /// round, and a bound on a phantom parameter constrains an argument
     /// nothing ever inspects.
+    fn markGenericReferenced(self: *Resolver, binding: BindingId) void {
+        if (binding == .none) return;
+        const held = &self.bindings.items[binding.index()];
+        std.debug.assert(held.kind == .type_parameter or held.kind == .length_parameter);
+        held.generic_referenced = true;
+    }
+
+    fn noteTypeParameterUse(self: *Resolver, found: ParamInScope) BindingId {
+        if (self.marks_for == found.of and found.at < self.used_type_params.items.len)
+            self.used_type_params.items[found.at] = true;
+        const binding = self.type_parameter_bindings.get(found.written.name) orelse .none;
+        self.markGenericReferenced(binding);
+        return binding;
+    }
+
+    fn reportUnusedCallableTypeParams(self: *Resolver, declaration: DeclId) !void {
+        if (self.ast.declIsSignature(declaration)) return;
+        self.used_type_params.clearRetainingCapacity();
+        for (self.ast.declTypeParams(declaration)) |parameter| {
+            const binding = self.type_parameter_bindings.get(parameter.name) orelse .none;
+            try self.used_type_params.append(self.gpa, binding != .none and self.bindings.items[binding.index()].generic_referenced);
+        }
+        try self.reportUnusedTypeParams(declaration);
+    }
+
     fn reportUnusedTypeParams(self: *Resolver, d: DeclId) !void {
         for (self.ast.declTypeParams(d), 0..) |p, i| {
             const used = i < self.used_type_params.items.len and self.used_type_params.items[i];
@@ -13875,10 +13908,8 @@ const Resolver = struct {
             // belongs to. Reading a signature while its trait is being
             // accounted for leaves them the trait's, and an index into the
             // wrong list is a use recorded against a parameter nobody wrote.
-            if (self.marks_for == found.of and found.at < self.used_type_params.items.len) {
-                self.used_type_params.items[found.at] = true;
-            }
-            if (spells_it) self.reached(tok, self.type_parameter_bindings.get(found.written.name) orelse .none);
+            const binding = self.noteTypeParameterUse(found);
+            if (spells_it) self.reached(tok, binding);
             return .settled;
         }
 
@@ -14498,7 +14529,7 @@ const Resolver = struct {
         defer self.impl_scope = DeclId.none;
         // And a provided operation's trait's, for the same reason again: its
         // body names the trait's parameters as its signature does.
-        self.trait_scope = if (self.ast.declIsProvided(d)) self.signatures.?.traitOf(self.ast, d) orelse DeclId.none else DeclId.none;
+        self.trait_scope = if (self.ast.declIsProvided(d) or self.ast.declIsSignature(d)) self.signatures.?.traitOf(self.ast, d) orelse DeclId.none else DeclId.none;
         defer self.trait_scope = DeclId.none;
 
         const enclosing = self.scope;
@@ -14520,8 +14551,10 @@ const Resolver = struct {
             if (p.default != ExprId.none) try self.expr(p.default);
         }
 
+        for (self.ast.declPreconditions(d)) |clause| try self.expr(clause.condition);
         const body = self.ast.declBody(d);
         if (body != ExprId.none) try self.expr(body);
+        try self.reportUnusedCallableTypeParams(d);
     }
 
     /// Exhaustive on purpose. A statement kind added later has to be given an
@@ -15110,6 +15143,7 @@ const Resolver = struct {
     /// binding. One statement of it, for both halves of the search.
     fn bindTo(self: *Resolver, id: ExprId, use: Use, b: BindingId) std.mem.Allocator.Error!void {
         const i = b.index();
+        if (self.bindings.items[i].kind == .type_parameter or self.bindings.items[i].kind == .length_parameter) self.markGenericReferenced(b);
         self.noteTemplateBinding(self.ast.exprMain(id), b);
         if (use != .assigned) try self.noteTemplateLocalUse(self.ast.exprMain(id), b);
         if (self.current_closure != .none and i < self.closure_binding_start) {
@@ -15187,8 +15221,7 @@ const Resolver = struct {
         if (self.lookupName(name)) |found| switch (found) {
             .binding => |b| return self.bindTo(id, use, b),
             .type_parameter => |param| {
-                if (self.marks_for == param.of and param.at < self.used_type_params.items.len) self.used_type_params.items[param.at] = true;
-                return self.bindTo(id, use, self.type_parameter_bindings.get(param.written.name).?);
+                return self.bindTo(id, use, self.noteTypeParameterUse(param));
             },
             .unresolved_use => |b| {
                 self.bindings.items[b.index()].used = true;
@@ -16031,9 +16064,7 @@ const Resolver = struct {
             }
             if (after == .colon) continue;
             if (self.typeParamNamedInScope(name)) |found| {
-                if (self.marks_for == found.of and found.at < self.used_type_params.items.len) {
-                    self.used_type_params.items[found.at] = true;
-                }
+                _ = self.noteTypeParameterUse(found);
             } else if (self.declaredTypeHere(name)) |declared| {
                 self.bindings.items[declared.index()].used = true;
             } else if (self.type_in_module.get(name)) |declared| {
@@ -20313,4 +20344,32 @@ test "attached derive equality records the original right side binding" {
         declSpelledIn(ast, decls, "Byte"),
         result.res.declaredBy(result.res.writtenAt(predicate.equals.name)),
     );
+}
+
+test "precondition names resolve through normal parameter scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try resolveSource(arena.allocator(),
+        \\fn bounded(active: UInt64, lanes: UInt64) -> UInt64 where requires(active <= lanes) { active }
+        \\fn main() -> UInt8 { if bounded(2, 3) == 2 { 0 } else { 1 } }
+    );
+    try testing.expectEqual(@as(u32, 0), result.errors);
+    const clause = result.ast.declPreconditions(.at(0))[0];
+    const operands = result.ast.binary(clause.condition);
+    try testing.expectEqual(Kind.parameter, result.res.kindOf(result.res.targetOf(operands.lhs)));
+    try testing.expectEqual(Kind.parameter, result.res.kindOf(result.res.targetOf(operands.rhs)));
+    try testing.expectEqual(@as(u32, 0), result.res.paramIndexOf(result.res.targetOf(operands.lhs)));
+    try testing.expectEqual(@as(u32, 1), result.res.paramIndexOf(result.res.targetOf(operands.rhs)));
+}
+
+test "precondition count parameters and ordinary value uses are not unused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "fn bounded[let lanes: UInt64](active: UInt64) -> UInt64 where requires(active <= lanes) { active }\nfn main() -> UInt8 { if bounded[3](2) == 2 { 0 } else { 1 } }",
+        "fn count[let lanes: UInt64]() -> UInt64 { lanes }\nfn main() -> UInt8 { if count[3]() == 3 { 0 } else { 1 } }",
+    }) |source| {
+        const result = try resolveSource(arena.allocator(), source);
+        try testing.expectEqual(@as(u32, 0), result.errors);
+    }
 }

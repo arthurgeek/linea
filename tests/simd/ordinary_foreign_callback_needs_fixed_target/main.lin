@@ -1,0 +1,14 @@
+extern fn boundary_dispatch(visit: fn(inout values: [Float32; 4]) -> UInt32, inout values: [Float32; 4]) -> UInt32
+
+fn dispatch(visit: fn(inout values: [Float32; 4]) -> UInt32, inout values: [Float32; 4]) -> UInt32 {
+    boundary_dispatch(visit, &values)
+}
+
+fn first(inout values: [Float32; 4]) -> UInt32 {
+    UInt32(values[0])
+}
+
+fn main() -> UInt8 {
+    var values: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    UInt8(dispatch(first, &values))
+}

@@ -1,0 +1,50 @@
+import std.mem
+import std.testing
+
+// Read the active prefix and fill the remaining lanes. The declaration's
+// lane-count requirement and the source bound precede every element read.
+pub fn load_partial[T: Copyable, let lanes: UInt64](values: mem.Slice[T], active: UInt64, fill: T) -> @simd [T; lanes] where carries(values, fill), requires(active <= lanes) {
+    if active > values.length() {
+        panic("SIMD partial load: active count exceeds source length")
+    }
+    var result: @simd [T; lanes] = mem.filled(fill)
+    for index in UInt64(0)..active {
+        result[index] = copy(values[index])
+    }
+    result
+}
+
+// Write only the first active lanes. Both bounds are checked before writing
+// any element, so an invalid count cannot partially modify the destination.
+pub fn store_partial[T: Owned + Copyable, let lanes: UInt64](inout destination: mem.View[T], values: @simd [T; lanes], active: UInt64)
+where requires(active <= lanes) {
+    if active > destination.length() {
+        panic("SIMD partial store: active count exceeds destination length")
+    }
+    for index in UInt64(0)..active {
+        destination[index] = copy(values[index])
+    }
+}
+
+test "partial loads preserve active elements and fill inactive lanes" {
+    let values = [UInt32(11), 13, 17]
+    let loaded: [UInt32; 5] = load_partial(values.as_slice(), 2, UInt32(99))
+    testing.assert_eq(loaded, [UInt32(11), 13, 99, 99, 99], "partial load changed active or inactive lanes")?
+    let empty: [UInt32; 0] = []
+    let inactive: [UInt32; 3] = load_partial(empty.as_slice(), 0, UInt32(23))
+    testing.assert_eq(inactive, [UInt32(23), 23, 23], "zero active load read an element")?
+}
+
+test "partial stores leave elements outside the active prefix unchanged" {
+    defer var destination: mem.Vec[UInt32] = mem.Vec.filled(5, UInt32(99)).unwrap()
+    let values = [UInt32(11), 13, 17]
+    var write = inout [values] |inout left: mem.View[UInt32], inout right: mem.View[UInt32]| {
+        store_partial(&left, values, 0)
+        store_partial(&right, values, 2)
+    }
+    &destination.split(1, &write)
+    let expected = [UInt32(99), 11, 13, 99, 99]
+    for index in UInt64(0)..5 {
+        testing.assert_eq(destination[index], expected[index], "partial store changed an inactive element")?
+    }
+}

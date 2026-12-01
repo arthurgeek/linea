@@ -1,0 +1,12 @@
+fn bounded(values: [UInt8; 3]) -> Bool {
+    ([values]).length() == 1
+}
+
+fn main() -> UInt8 {
+    let values: [UInt8; 3] = [1, 2, 3]
+    if bounded(values) {
+        0
+    } else {
+        1
+    }
+}

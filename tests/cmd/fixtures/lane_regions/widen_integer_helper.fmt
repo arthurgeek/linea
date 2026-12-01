@@ -1,0 +1,23 @@
+import std.bench
+import std.mem
+
+fn widen(value: Int32) -> Int64 {
+    Int64(value)
+}
+
+fn transform(values: [Int32; 5]) -> [Int64; 5] {
+    var output: [Int64; 5] = mem.filled(0)
+    for i in UInt64(0)..5 {
+        output[i] = widen(values[i])
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Int32; 5] = bench.black_box([Int32(-2147483648), -1, 0, 1, 2147483647])
+    if transform(values) == [Int64(-2147483648), -1, 0, 1, 2147483647] {
+        0
+    } else {
+        1
+    }
+}

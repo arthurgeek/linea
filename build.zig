@@ -1,6 +1,37 @@
 const std = @import("std");
 const test_roots = @import("build/test_roots.zig");
 
+fn installTargetPlanner(step: *std.Build.Step, _: std.Build.Step.MakeOptions) !void {
+    const install: *std.Build.Step.InstallFile = @fieldParentPtr("step", step);
+    const b = step.owner;
+    try step.singleUnchangingWatchInput(install.source);
+    const source_path = install.source.getPath3(b, step);
+    const destination = b.getInstallPath(install.dir, install.dest_rel_path);
+    const cwd: std.Io.Dir = .cwd();
+    const io = b.graph.io;
+    // Nix normalizes timestamps, so different planner binaries can share
+    // every attribute that the regular install step compares.
+    const expected = try source_path.root_dir.handle.readFileAlloc(io, source_path.sub_path, b.allocator, .unlimited);
+    defer b.allocator.free(expected);
+    const previous = cwd.readFileAlloc(io, destination, b.allocator, .limited(expected.len + 1)) catch |err| switch (err) {
+        error.FileNotFound, error.StreamTooLong => null,
+        else => return err,
+    };
+    if (previous) |contents| {
+        defer b.allocator.free(contents);
+        if (std.mem.eql(u8, expected, contents)) {
+            const source_stat = try source_path.root_dir.handle.statFile(io, source_path.sub_path, .{});
+            const destination_stat = try cwd.statFile(io, destination, .{});
+            if (source_stat.permissions == destination_stat.permissions) {
+                step.result_cached = true;
+                return;
+            }
+        }
+    }
+    source_path.root_dir.handle.copyFile(source_path.sub_path, cwd, destination, io, .{ .make_path = true }) catch |err|
+        return step.fail("unable to install target planner from '{f}' to '{s}': {t}", .{ source_path, destination, err });
+}
+
 // Copy the pinned provider unchanged: Zig forbids sharing its source files
 // between the standard-library module and this integer-only entry point.
 // Returns the copy of `convert_slow.zig`, the provider's root.
@@ -462,6 +493,22 @@ fn addCompilerAssets(
     m.addAnonymousImport("library_manifest", .{ .root_source_file = library });
     m.addImport("fuzz_corpus", corpus);
     m.addImport("lsp", lsp_kit.module("lsp"));
+}
+
+/// Original corpus sources used by compiler unit regressions. Named assets
+/// keep these paths inside the build graph without widening the source package
+/// or copying a second version of a fixture into compiler source.
+fn addUnitFixtureAssets(b: *std.Build, m: *std.Build.Module) void {
+    for ([_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "fixture_deferred_provided", .path = "tests/codegen/a_deferred_provided_function_value_keeps_its_target.lin" },
+        .{ .name = "fixture_owned_capture_release", .path = "tests/closure_captures/owned_release_reverses_fields.lin" },
+        .{ .name = "fixture_erased_function_value", .path = "tests/erased_closures/a_function_and_a_function_value_become_closures.lin" },
+        .{ .name = "fixture_erased_method_constructor", .path = "tests/erased_closures/a_method_and_a_constructor_become_closures.lin" },
+        .{ .name = "fixture_erased_capture_release", .path = "tests/erased_closures/releasing_a_closure_releases_its_captures.lin" },
+        .{ .name = "fixture_session_number", .path = "tests/tasks/a_session_carries_a_number_each_way.lin" },
+    }) |fixture| {
+        m.addAnonymousImport(fixture.name, .{ .root_source_file = b.path(fixture.path) });
+    }
 }
 
 /// The generated and hand-written editor descriptions conformance tests read.
@@ -2537,6 +2584,11 @@ pub fn build(b: *std.Build) void {
     };
     const exe = heavy.compiler();
     b.installArtifact(exe);
+    const target_planner = b.graph.environ_map.get("LINEA_TARGET_PLAN") orelse
+        @panic("LINEA_TARGET_PLAN is not set: build inside `nix develop`");
+    const install_planner = b.addInstallFile(.{ .cwd_relative = target_planner }, "bin/linea-target-plan");
+    install_planner.step.makeFn = installTargetPlanner;
+    b.getInstallStep().dependOn(&install_planner.step);
     const gpu_tests = b.step("test-gpu", "Verify production GPU shaders, runtime and Linea tensor programs");
     if (gpu_checks) |checks| {
         gpu_tests.dependOn(@import("build/gpu_language.zig").add(b, exe.getEmittedBin(), checked_runtime_archive));
@@ -3178,6 +3230,11 @@ pub fn build(b: *std.Build) void {
     conformance_runner.dependOn(&b.addInstallArtifact(conformance, .{}).step);
     // Relative imports from `test_main` make shared compiler files one module
     // instance. The unit-only scope runs this same universe without integrations.
+    // Native backend regressions link the exact checked archive built by this
+    // graph. This private binding is absent from production compiler modules.
+    const runtime_test_options = b.addOptions();
+    runtime_test_options.addOptionPath("checked_runtime", checked_runtime_archive);
+    runtime_test_options.addOption(?[]const u8, "sanitize", sanitize.flag());
     const debug_test_module = joined: {
         const module = b.createModule(.{
             .root_source_file = b.path("src/test_main.zig"),
@@ -3186,7 +3243,9 @@ pub fn build(b: *std.Build) void {
         });
         addCompilerAssets(module, runtime_source, runtime_imports, semantics, library, corpus, lsp_kit, tracy_options);
         addConformanceAssets(b, module);
+        addUnitFixtureAssets(b, module);
         module.addOptions("test_options", test_options);
+        module.addOptions("runtime_test_options", runtime_test_options);
         linkTracyClient(b, module, profiling);
         break :joined module;
     };
@@ -3201,7 +3260,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     addCompilerAssets(fuzz_module, runtime_source, runtime_imports, semantics, library, corpus, lsp_kit, tracy_options);
+    addUnitFixtureAssets(b, fuzz_module);
     fuzz_module.addOptions("test_options", test_options);
+    fuzz_module.addOptions("runtime_test_options", runtime_test_options);
     linkTracyClient(b, fuzz_module, profiling);
     // Every fuzz target by default. A target whose one input compiles whole
     // programs is named `fuzz-slow:` so it can be searched apart with a run

@@ -1,0 +1,16 @@
+trait Slots {
+    proj at(self: Self, i: UInt64) -> UInt8
+}
+
+struct Shelf { slots: [UInt8; 2] }
+
+impl Slots for Shelf {
+    proj at(self: Shelf, i: UInt64) -> UInt8 {
+        self.slots[i]
+    }
+}
+
+fn main() -> UInt8 {
+    let shelf: Shelf = .{ slots = [1, 2] }
+    shelf.slots[0] - 1
+}

@@ -55,7 +55,7 @@ module {
     %v20 = llvm.getelementptr %s3[%v19] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/generics/one_name_two_modules/main.lin":17:12)
     %iw21 = llvm.load %v20 : !llvm.ptr -> i8 loc("tests/generics/one_name_two_modules/main.lin":17:12)
     %v21 = arith.extui %iw21 : i8 to i64 loc("tests/generics/one_name_two_modules/main.lin":17:12)
-    %v22 = arith.addi %v17, %v21 : i64 loc("tests/generics/one_name_two_modules/main.lin":17:5)
+    %v22 = arith.addi %v17, %v21 : i64 loc("tests/generics/one_name_two_modules/main.lin":17:10)
     %k1m = arith.constant 255 : i64 loc("tests/generics/one_name_two_modules/main.lin":17:10)
     %k1 = arith.cmpi ugt, %v22, %k1m : i64 loc("tests/generics/one_name_two_modules/main.lin":17:10)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/generics/one_name_two_modules/main.lin":17:10)

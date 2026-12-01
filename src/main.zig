@@ -3,6 +3,7 @@ const driver = @import("driver/driver.zig");
 const compiler_stack = @import("support/stack.zig");
 
 comptime {
+    _ = @import("support/affine_accesses.zig");
     _ = @import("support/span.zig");
     _ = @import("support/source.zig");
     _ = @import("support/text.zig");
@@ -54,14 +55,30 @@ comptime {
     _ = @import("mir/dump.zig");
     _ = @import("mir/verify.zig");
     _ = @import("mir/index_loops.zig");
+    _ = @import("mir/control_flow.zig");
+    _ = @import("mir/callables.zig");
+    _ = @import("mir/local_values.zig");
     _ = @import("mir/storage.zig");
     _ = @import("mir/notes.zig");
     _ = @import("backend/mlir.zig");
+    _ = @import("backend/structured.zig");
+    _ = @import("backend/loops.zig");
+    _ = @import("backend/lane_functions.zig");
+    _ = @import("backend/lane_vector.zig");
+    _ = @import("backend/floating.zig");
+    _ = @import("backend/state_transfer.zig");
+    _ = @import("backend/lane_induction.zig");
+    _ = @import("backend/bulk.zig");
+    _ = @import("backend/dynamic.zig");
     _ = @import("backend/text.zig");
     _ = @import("backend/gpu.zig");
     _ = @import("backend/gpu_ranges.zig");
     _ = @import("driver/toolchain.zig");
+    _ = @import("driver/target_info.zig");
+    _ = @import("driver/target_plan.zig");
     _ = @import("driver/inspection.zig");
+    _ = @import("driver/native_text.zig");
+    _ = @import("driver/native_inspection.zig");
     _ = @import("driver/prototypes.zig");
     _ = @import("support/generated_calls.zig");
     _ = @import("support/module_route.zig");
@@ -69,6 +86,7 @@ comptime {
     _ = @import("support/runtime_symbols.zig");
     _ = @import("support/symbol.zig");
     _ = @import("sema/instantiate.zig");
+    _ = @import("sema/simd_facts.zig");
     _ = @import("driver/loader.zig");
     _ = @import("driver/library_encoding.zig");
     _ = @import("driver/library_cache.zig");

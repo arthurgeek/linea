@@ -1,0 +1,9 @@
+extern fn unselected_test_must_not_link() -> UInt8
+
+test "kept case" {
+    ()
+}
+
+test "excluded case" {
+    let _answer = unselected_test_must_not_link()
+}

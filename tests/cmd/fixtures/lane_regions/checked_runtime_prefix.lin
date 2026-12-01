@@ -1,0 +1,26 @@
+import std.bench
+import std.mem
+
+fn transform(values: [Int32; 33], active: UInt64) -> [Int32; 33]
+where requires(active <= 33) {
+    var output: [Int32; 33] = mem.filled(-1)
+    for i in UInt64(0)..active {
+        let shifted = values[i] + 1
+        output[i] = 120 / shifted
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    var values: [Int32; 33] = mem.filled(3)
+    values[UInt64(0)] = bench.black_box(Int32(3))
+    let packed: @simd [Int32; 33] = values
+    let active = bench.black_box(UInt64(33))
+    let output = transform(packed, active)
+    for i in UInt64(0)..33 {
+        if output[i] != 30 {
+            return 1
+        }
+    }
+    0
+}

@@ -1,12 +1,103 @@
 # Linea
 
 Linea is a general-purpose systems programming language combining linear ownership,
-mutable value semantics, and typed concurrency, with explicit CPU and GPU execution.
-Ordinary numerical functions can be compiled ahead of time for both CPU and GPU
-execution, without handwritten kernels or separate device-language semantics.
+mutable value semantics, typed concurrency, and explicit SIMD and GPU execution.
+Write ordinary numerical functions once and use them in ordinary CPU code,
+across SIMD lanes, in concurrent tasks, or on the GPU. Callers choose execution
+without maintaining separate numerical implementations or weakening arithmetic
+and ownership guarantees. GPU storage and transfers remain explicit in the
+calling code, and device execution admits a supported numerical subset.
 
 The compiler is written in Zig and produces native code through MLIR and LLVM,
 with Vulkan compute for GPU execution. Linea is unreleased and changes without notice.
+
+## Showcase: GPU Mandelbrot in an SDL window
+
+The [Mandelbrot example](examples/mandelbrot/) draws a 640 × 512 image in a
+resizable SDL3 window using Vulkan or CPU SIMD. The renderer and benchmarks
+share one ordinary escape-count function. Benchmarks exercise single-threaded
+CPU execution, concurrent CPU workers, CPU SIMD, concurrent workers using
+SIMD, and Vulkan. SIMD lanes and GPU invocations can exit the loop at different
+iterations. Linea compiles the shader and the ordinary functions it calls to
+SPIR-V.
+
+![Mandelbrot rendered by the Linea Vulkan compute shader in an SDL3 window](examples/mandelbrot/mandelbrot.png)
+
+```sh
+nix develop -c linea run -O3 examples/mandelbrot
+```
+
+Add `-- --simd` to render with CPU SIMD, or `-- --simd --headless` to
+render and verify the image on an SDL memory surface.
+
+The shared [escape function](examples/mandelbrot/fractal/fractal.lin) uses
+mutable local values and an ordinary early exit.
+
+```linea
+pub fn round_limit() -> Float32 {
+    64.0
+}
+
+pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
+    var zr = Float32(0.0)
+    var zi = Float32(0.0)
+    var rounds = Float32(0.0)
+
+    // Iterate z = z² + c until z leaves the radius-two disk.
+    while rounds < round_limit() {
+        let zr_squared = zr * zr
+        let zi_squared = zi * zi
+        if zr_squared + zi_squared > 4.0 {
+            break
+        }
+
+        zi = 2.0 * zr * zi + imaginary
+        zr = zr_squared - zi_squared + real
+        rounds += 1.0
+    }
+    rounds
+}
+```
+
+The [windowed application](examples/mandelbrot/main.lin) calls the ordinary
+`shade` function across two device-resident coordinate grids. `shade` calls
+`escape_rounds` and chooses a color on the GPU. The application downloads the
+result, unpacks it to RGBA, and passes borrowed bytes through the example's
+[SDL3 C binding](examples/mandelbrot/sdl/sdl.lin). The `defer let` bindings settle
+the owned device and host buffers.
+
+```linea
+defer let image = real.zip_with(imaginary, shade)?
+defer let colors = gpu.download(image)?
+```
+
+Mandelbrot was measured at `-O3` on an Apple M1 Pro with macOS 27.0
+and Vulkan through MoltenVK on November 30, 2026 (checkout `b254c228`).
+Other local test jobs were stopped before the run. Each sample generates a
+640 × 360 escape-count frame with up to 64 rounds per pixel and includes
+output allocation and release. The GPU cases reuse uploaded coordinates and
+wait for computation to complete. The readback case also allocates host output
+and downloads the result. Coloring and window
+presentation are outside the measurements.
+
+| Execution | Reported (ms) | Min (ms) | P90 (ms) |
+| --- | ---: | ---: | ---: |
+| CPU, one thread (nested rows) | 27.621 | 27.082 | 28.914 |
+| CPU, four workers (nested rows) | 12.729 | 12.336 | 13.164 |
+| CPU, one thread (contiguous) | 27.743 | 27.185 | 28.249 |
+| CPU, one thread + SIMD | 8.320 | 8.152 | 8.622 |
+| CPU, four workers (contiguous rows) | 12.572 | 12.148 | 13.255 |
+| CPU, four workers + SIMD | 3.666 | 3.535 | 3.854 |
+| GPU, device-resident output | 4.111 | 3.626 | 8.616 |
+| GPU, with readback | 4.276 | 3.868 | 4.617 |
+
+The contiguous CPU pairs share their renderer and output layout. In this
+run, adding `@simd` made the one-thread pair 3.33× as fast and the
+four-worker pair 3.43× as fast.
+
+```sh
+nix develop -c linea bench -O3 examples/mandelbrot
+```
 
 ## Memory safety and resource ownership
 
@@ -150,12 +241,77 @@ Read [Tasks and sessions](docs/learn/13-tasks-and-sessions.md), or explore
 [the guest book](examples/guest-book/main.lin) for HTTP fibers talking to a
 system-thread SQLite owner.
 
-## Numerical work on CPU and GPU
+## SIMD without rewriting your code
+
+Library authors write ordinary functions. Library consumers choose SIMD.
+
+This library uses an ordinary array signature, an indexed loop, and a scalar
+helper. Neither function needs a SIMD-specific API:
+
+```linea
+import std.mem
+
+fn compute(value: Float32) -> Float32 {
+    value * 0.75 + (value * value) * 0.125
+}
+
+fn transform[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    var output: [Float32; n] = mem.filled(0.0)
+    for i in UInt64(0)..n {
+        output[i] = compute(values[i])
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: [Float32; 8] = [-2.0, -1.0, -0.5, 0.0, 0.25, 0.5, 1.0, 2.0]
+    let packed: @simd [Float32; 8] = copy(values)
+    let ordinary = transform(values)
+    let vectorized = transform(packed)
+    if ordinary == vectorized { 0 } else { 1 }
+}
+```
+
+Only the caller's `@simd` qualification changes. The compiler identifies independent
+iterations and lifts their scalar computations and helper calls into vector
+operations. It selects vector widths for the compilation target and handles
+remaining elements without accessing memory outside the array.
+
+SIMD is an execution choice, not a different collection type. Qualified and
+ordinary arrays share their logical type, storage layout, alignment and calling
+conventions. Indexed loops, lending loops, arithmetic and numerical helpers use
+the same SIMD rules whether their source is the standard library or user code.
+
+Requested data-parallel work lowers directly to vector operations, independently
+of LLVM's automatic vectorizers. If the compiler cannot construct a vector
+implementation that preserves scalar semantics, it reports the blocking operation.
+Runtime bounds and alias guards can select the original scalar traversal. Checked
+packet failures and speculative exhaustion can trigger ordered scalar replay.
+Genuine sequential dependencies, uniform bookkeeping, remainder handling and
+hardware legalization remain permitted.
+
+Checked arithmetic, per-operation floating-point rounding, bounds, ownership and
+exclusive mutation retain their ordinary meaning. Ordinary arrays can also
+benefit from automatic vectorization; explicit SIMD does not promise a speedup
+when ordinary code already compiles to equivalent instructions.
+
+See [SIMD arrays](examples/simd_arrays.lin) for ordinary library loops,
+numerical helpers, and caller-selected execution. [Mandelbrot](examples/mandelbrot/)
+uses the same escape function for lane-dependent exits, SIMD across concurrent
+workers, and GPU execution.
+
+## Numerical values
 
 Fixed arrays serve as small mathematical vectors, with componentwise arithmetic
 and swizzles such as `point.xy = point.yx`. `num.Matrix` adds fixed dimensions,
 matrix products, and matrix-vector products. These values live inline and use
 the same checked integer and strict floating-point arithmetic as scalars.
+
+These numerical operations work with ordinary and SIMD-qualified arrays.
+Mathematical dimensions describe the computation, not the width of a hardware
+vector register.
+
+## GPU execution
 
 For larger shaped computations, `std.tensor` provides Float32 tensors backed by
 CPU or GPU storage. An algorithm can be generic over storage: the same `map`,
@@ -202,9 +358,8 @@ Start with [numerical values](docs/learn/16-numerical-values.md) and
 [shared tensor pipeline](examples/tensor_pipeline.lin) runs one algorithm on both
 storage types; [numerical GPU work](examples/numerical_gpu.lin) uses local
 vectors and matrices inside an ordinary mapped function. The
-[CPU/GPU benchmark](examples/benchmark_cpu_gpu/main.lin) checks matching output
-bits and measures sequential CPU work, parallel work on threads or fibers,
-resident GPU work, and upload-compute-download separately.
+[Execution benchmark](examples/benchmark_execution/main.lin) runs one computation
+on ordinary CPU arrays, SIMD-requested CPU arrays, CPU workers and the GPU.
 [Measuring a workload](docs/learn/17-benchmarks.md) explains the timing
 boundaries and how to compare results on your hardware.
 
@@ -235,12 +390,24 @@ linea test examples/numerical_gpu.lin
 linea bench examples/benchmark_suite
 ```
 
+## Inspect generated code
+
+`linea help` lists semantic inspection in released compilers too. Use
+`linea dump-mir PATH` for materialized code, `linea dump-llvm PATH` for optimized
+LLVM, or `linea dump-asm PATH` for the assembly produced at the build's default
+O2. Native inspection compiles the complete Linea module before choosing what to
+show. `--function=module.function` selects every concrete instance of a source
+declaration; `--scope=all --detail=full` prints the exact native artifact.
+A missing standalone native body is reported without guessing why it vanished.
+The lower-level `emit-mlir` command retains its exact complete output contract.
+
 ## Featured examples
 
+- [SIMD arrays](examples/simd_arrays.lin): caller-selected vector execution through ordinary arrays, loops and scalar helpers, without SIMD-specific library interfaces.
 - [notes](examples/notes/main.lin): CLI note-taking app with subcommands, tabular rendering, and atomic JSON persistence.
 - [guest-book](examples/guest-book/main.lin): full-stack web application combining SQLite, C FFI, concurrent HTTP routing, cookies, and HTML templating.
 - [delivery routes](examples/delivery_routes.lin): bounded task mapping, streaming results, and fibers on a shared loop.
-- [CPU/GPU benchmark](examples/benchmark_cpu_gpu/main.lin): one numerical algorithm, correctness tests, and explicit measurement of compute and transfer costs.
+- [Execution benchmark](examples/benchmark_execution/main.lin): a simple comparison of one scalar computation on ordinary CPU arrays, SIMD-requested arrays, CPU workers and the GPU.
 - [All examples](examples/README.md): complete programs from introductory scripts to network services.
 
 ## Learn

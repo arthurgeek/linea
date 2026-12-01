@@ -1,0 +1,5 @@
+error[O-Move]: `values` is lent, and this takes it
+ --> tests/preconditions/ordinary_lent_array_literal.lin:2:7
+  |
+2 |     ([values]).length() == 1
+  |       ^^^^^^ `copy` it, or declare the parameter `sink` to take it

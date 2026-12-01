@@ -264,7 +264,8 @@ module {
   ^c5:
     %v35 = arith.ori %v34, %v34 : i1 loc("std/text/str.lin":L:C)
     %v36 = arith.addi %v21, %v29 : i64 loc("std/text/str.lin":L:C)
-    %v37 = llvm.inttoptr %v36 : i64 to !llvm.ptr loc("std/text/str.lin":L:C)
+    %ib37 = llvm.inttoptr %v21 : i64 to !llvm.ptr loc("std/text/str.lin":L:C)
+    %v37 = llvm.getelementptr %ib37[%v29] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/text/str.lin":L:C)
     %iw38 = llvm.load %v37 : !llvm.ptr -> i8 loc("std/text/str.lin":L:C)
     %v38 = arith.extui %iw38 : i8 to i64 loc("std/text/str.lin":L:C)
     %iw39 = arith.trunci %v38 : i64 to i8 loc("std/text/str.lin":L:C)

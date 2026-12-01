@@ -1,0 +1,71 @@
+import std.bench
+import std.mem
+import std.num
+
+use num.Mappable
+
+fn scale(value: Int32) -> Int32 {
+    value * 100
+}
+
+fn divide(value: Int32) -> Int32 {
+    12 / value
+}
+
+fn compute(value: Int32) -> Int32 {
+    if value == 0 {
+        return 100
+    }
+    let _quotient = divide(value)
+    scale(value + 1)
+}
+
+fn transform[let n: UInt64](values: [Int32; n]) -> [Int32; n] {
+    var output: [Int32; n] = mem.filled(0)
+    for i in UInt64(0)..n {
+        output[i] = compute(values[i])
+    }
+    output
+}
+
+fn triple(value: Int64) -> Int64 {
+    value * 3
+}
+
+fn repeat(value: Int64, rounds: UInt64) -> Int64 {
+    var current = value
+    for _index in UInt64(0)..rounds {
+        current = triple(current)
+    }
+    current
+}
+
+fn repeat_small(value: Int64, rounds: UInt64) -> Int64 {
+    if value > 10 {
+        return value
+    }
+    repeat(value, rounds)
+}
+
+fn transform_counted[let n: UInt64](values: [Int64; n], rounds: UInt64) -> [Int64; n] {
+    var output: [Int64; n] = mem.filled(0)
+    for i in UInt64(0)..n {
+        output[i] = repeat_small(values[i], rounds)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Int32; 5] = bench.black_box([Int32(1), -2, 0, 4, 5])
+    let expected = [Int32(200), -100, 100, 500, 600]
+    let indexed = transform(values)
+    let lending = values.map(compute)
+    let large: @simd [Int64; 5] = bench.black_box([Int64(9223372036854775807), 2, 3, 4, 5])
+    let rounds = bench.black_box(UInt64(2))
+    let counted = transform_counted(large, rounds)
+    if indexed == expected && lending == expected && counted == [Int64(9223372036854775807), 18, 27, 36, 45] {
+        0
+    } else {
+        1
+    }
+}

@@ -504,6 +504,41 @@ A caller can name an argument, as in `tiles_needed(kitchen, tile: 1)`.
 Positional arguments come first; named ones follow in any order. A parameter
 with a default, like `tile: UInt64 = 4`, may be left out.
 
+### Requiring valid inputs
+
+A function can state a relation between its inputs with `where requires(...)`:
+
+```linea
+import std.io
+
+fn active_lanes(active: UInt64, lanes: UInt64) -> UInt64
+where requires(active <= lanes) {
+    active
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    io.println("Using {active_lanes(2, 3)} lanes.")?
+    .Ok(0)
+}
+```
+
+```
+Using 2 lanes.
+```
+
+A direct call with known inputs that make this condition false is a compiler error.
+For dynamic inputs the condition runs at function entry, after each argument
+has been evaluated once in parameter declaration order. A false condition
+traps at the requirement's source location. Arithmetic in a condition keeps its
+usual overflow and division checks, and `&&` and `||` still short circuit.
+
+Requirements can use scalar integer and Boolean parameters, constants, integer
+properties, arithmetic, comparisons, primitive integer conversions and fixed-array
+lengths. Direct record-field predicates are outside this initial domain. They cannot call an
+arbitrary function, mutate a value or perform effects. A function value still
+runs its declaration's entry check; its callable type gains no requirement. Trait implementations inherit omitted
+requirements; an explicit requirement must match the trait's template.
+
 ### A name's case says what it names
 
 A name's first letter says what kind of thing it names. Types, traits, enum
@@ -2132,7 +2167,7 @@ JSON, with those same edits under `fixes`; `linea fmt --check <path>` reports
 the files the formatter would change without writing them; `linea build --keep` retains the intermediate
 files; and `linea emit-mlir <path>` prints the exact generated MLIR, including
 dependency implementations and device images. For a readable source projection,
-`linea dump-mlir <path>` (in a Debug compiler build) shows all modules of your project and retains declarations
+`linea dump-mlir <path>` shows all modules of your project and retains declarations
 for omitted library bodies. Add `--scope=all` to show all materialized implementations, or
 `--function=module.function` to inspect a source function's concrete instances.
 The default is `--target=host --stage=lowered --detail=compact`. Compact output
@@ -2142,9 +2177,32 @@ adds inline locations independently of detail. User scope omits generated derive
 bodies unless explicitly selected; all scope includes them. Device inspection accepts
 `--target=gpu` with `--stage=lowered` or `--stage=spirv`; the latter runs production
 conversion and stops before binary serialization and Vulkan validation.
-Host inspection never compiles device images, and neither dump stage embeds
+`dump-mlir --target=host` never compiles device images, and neither MLIR stage embeds
 binary payloads. A dump is an inspection module, not a standalone executable;
 success establishes only the requested stage.
+
+Semantic inspection is available in released compilers too, under `inspection`
+in `linea help`; only `dump-tokens` and `dump-ast` require a Debug compiler.
+`dump-mir`, `dump-mono`, `dump-mlir`, `dump-llvm` and `dump-asm` share
+`--scope=user|all`, `--function=module.function` and `--detail=compact|full`.
+The MIR and monomorphized-source views select already materialized bodies and
+keep supporting type/static declarations. Compact names identify source
+instances; full names retain their backend identity.
+
+`linea dump-llvm <path>` and `linea dump-asm <path>` inspect production-optimized
+LLVM and native assembly. They compile the complete Linea module before choosing
+which source bodies to show, at the build's default O2 unless `-O` selects a
+different level. Selection changes neither inlining nor the instructions inside
+a surviving body, including instructions originating in library code. Referenced
+constants and native support remain; their data can include GPU image payloads.
+Compact native output can therefore still contain sizable data. The MLIR
+no-binary-payload policy is separate. An instance without a standalone native
+body is reported as absent from that optimized artifact, without guessing why.
+Without a function filter, `--scope=all --detail=full` prints the exact native
+artifact. A projected view need not assemble or link by itself. The target,
+stage and locations options described above belong to `dump-mlir`; native
+inspection does not advertise locations. The `.ll` retained by `build --keep`
+is input to Clang, whereas `dump-llvm` runs Clang's optimizer before printing.
 
 ## What you have seen
 

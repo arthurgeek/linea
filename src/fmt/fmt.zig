@@ -1866,7 +1866,8 @@ const Printer = struct {
     fn writeWhereClause(self: *Printer, d: DeclId) Error!void {
         const predicates = self.ast.declWherePredicates(d);
         const contracts = self.ast.declContracts(d);
-        if (predicates.len == 0 and contracts.len == 0) return;
+        const preconditions = self.ast.declPreconditions(d);
+        if (predicates.len == 0 and contracts.len == 0 and preconditions.len == 0) return;
 
         const where_at = self.ast.declWhereToken(d);
         const previous = TokenId.at(where_at.index() - 1);
@@ -1882,7 +1883,9 @@ const Printer = struct {
         const trailing_comma = self.whereHasTrailingComma(range);
         const last_predicate = if (predicates.len == 0) TokenId.none else predicates[predicates.len - 1].subject.at;
         const last_contract = if (contracts.len == 0) TokenId.none else contracts[contracts.len - 1].at;
-        const last_at = if (last_predicate == .none) last_contract else if (last_contract == .none) last_predicate else TokenId.at(@max(last_predicate.index(), last_contract.index()));
+        const last_path_at = if (last_predicate == .none) last_contract else if (last_contract == .none) last_predicate else TokenId.at(@max(last_predicate.index(), last_contract.index()));
+        const last_precondition = if (preconditions.len == 0) TokenId.none else preconditions[preconditions.len - 1].at;
+        const last_at = if (last_path_at == .none) last_precondition else if (last_precondition == .none) last_path_at else TokenId.at(@max(last_path_at.index(), last_precondition.index()));
         const broken = trailing_comma or self.holdsComment(range) or
             self.newlinesBetween(
                 self.ast.tokenSpan(where_at).end,
@@ -1893,13 +1896,19 @@ const Printer = struct {
         if (broken) self.indent += 1;
         var pi: usize = 0;
         var ci: usize = 0;
+        var ri: usize = 0;
         var item: usize = 0;
-        while (pi < predicates.len or ci < contracts.len) : (item += 1) {
-            const is_contract = ci < contracts.len and (pi == predicates.len or contracts[ci].at.index() < predicates[pi].subject.at.index());
-            const at = if (is_contract) contracts[ci].at else predicates[pi].subject.at;
+        while (pi < predicates.len or ci < contracts.len or ri < preconditions.len) : (item += 1) {
+            const is_precondition = ri < preconditions.len and
+                (pi == predicates.len or preconditions[ri].at.index() < predicates[pi].subject.at.index()) and
+                (ci == contracts.len or preconditions[ri].at.index() < contracts[ci].at.index());
+            const is_contract = !is_precondition and ci < contracts.len and (pi == predicates.len or contracts[ci].at.index() < predicates[pi].subject.at.index());
+            const at = if (is_precondition) preconditions[ri].at else if (is_contract) contracts[ci].at else predicates[pi].subject.at;
             try self.flushCommentsBefore(at);
             if (self.alreadyCopied(at)) {
-                if (is_contract) {
+                if (is_precondition) {
+                    ri += 1;
+                } else if (is_contract) {
                     while (ci < contracts.len and contracts[ci].at == at) ci += 1;
                 } else {
                     pi += 1;
@@ -1911,7 +1920,14 @@ const Printer = struct {
             } else {
                 try self.write(if (item == 0) " " else ", ");
             }
-            if (is_contract) {
+            if (is_precondition) {
+                const clause = preconditions[ri];
+                try self.write("requires(");
+                try self.writeExpr(clause.condition);
+                if (clause.close != .none) try self.flushCommentsBefore(clause.close);
+                try self.write(")");
+                ri += 1;
+            } else if (is_contract) {
                 ci = try self.writeContract(contracts, ci);
             } else {
                 const predicate = predicates[pi];
@@ -1919,9 +1935,12 @@ const Printer = struct {
                 pi += 1;
             }
             if (!broken) continue;
-            const last = pi == predicates.len and ci == contracts.len;
+            const last = pi == predicates.len and ci == contracts.len and ri == preconditions.len;
             if (!last or trailing_comma) try self.write(",");
-            const next_at = if (pi == predicates.len) (if (ci == contracts.len) range.end else contracts[ci].at) else if (ci == contracts.len) predicates[pi].subject.at else TokenId.at(@min(predicates[pi].subject.at.index(), contracts[ci].at.index()));
+            var next_at = range.end;
+            if (pi < predicates.len) next_at = TokenId.at(@min(next_at.index(), predicates[pi].subject.at.index()));
+            if (ci < contracts.len) next_at = TokenId.at(@min(next_at.index(), contracts[ci].at.index()));
+            if (ri < preconditions.len) next_at = TokenId.at(@min(next_at.index(), preconditions[ri].at.index()));
             try self.endLine(.{ .start = at, .end = next_at });
         }
         if (broken) self.indent -= 1;
@@ -2155,6 +2174,7 @@ const Printer = struct {
                 try self.writeTypeArgs(ref.args, ref.name);
             },
             .array => {
+                if (ref.simd) try self.write("@simd ");
                 try self.write("[");
                 const written = self.ast.typeArgs(ref.args);
                 if (written.len != 0) try self.writeWrittenType(written[0]);
@@ -6074,4 +6094,29 @@ test "benchmark declarations survive formatting twice" {
     ;
     try check(arena.allocator(), written, written);
     _ = try checkProperties(arena.allocator(), written);
+}
+
+test "function requires clauses format with their predicate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try check(arena.allocator(), "fn bounded(active:UInt64,lanes:UInt64)->UInt64 where requires(active<=lanes){active}",
+        \\fn bounded(active: UInt64, lanes: UInt64) -> UInt64 where requires(active <= lanes) {
+        \\    active
+        \\}
+        \\
+    );
+}
+
+test "function requires clauses preserve mixed where source order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const source = "fn observe[T](active:UInt64,value:T)->borrow T where requires(active<=3),borrows(value),T:Copyable,requires(active==0||active+1>active){borrow value}";
+    const expected =
+        \\fn observe[T](active: UInt64, value: T) -> borrow T where requires(active <= 3), borrows(value), T: Copyable, requires(active == 0 || active + 1 > active) {
+        \\    borrow value
+        \\}
+        \\
+    ;
+    try check(arena.allocator(), source, expected);
+    try check(arena.allocator(), expected, expected);
 }

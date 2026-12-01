@@ -18,6 +18,7 @@
 //! its temporary copy and empty return join without changing the MIR.
 
 const std = @import("std");
+const floating = @import("floating.zig");
 const gpu = @import("gpu.zig");
 const tracy = @import("../support/tracy.zig");
 const testing = std.testing;
@@ -95,44 +96,9 @@ comptime {
     if (register_bits != types_mod.Layout.tag_width * 8) @compileError("the register type is not as wide as an enum tag");
 }
 
-/// The MLIR type of an IEEE 754 binary float of `bits` bits.
-fn floatType(bits: u8) []const u8 {
-    return switch (bits) {
-        32 => "f32",
-        64 => "f64",
-        else => std.debug.panic("compiler defect: a float is {d} bits wide", .{bits}),
-    };
-}
-
-/// The bit pattern MLIR spells a float constant with, at the constant's own
-/// width. `value` is exact at that width: a `Float32` constant is carried as
-/// the double holding the same value.
-fn floatConstantBits(value: f64, bits: u8) u64 {
-    return switch (bits) {
-        32 => @as(u32, @bitCast(@as(f32, @floatCast(value)))),
-        64 => @bitCast(value),
-        else => std.debug.panic("compiler defect: a float is {d} bits wide", .{bits}),
-    };
-}
-
-/// The positive quiet NaN of a float of `bits` bits: the exponent all ones
-/// and only the top fraction bit set.
-fn canonicalNanBits(bits: u8) u64 {
-    return switch (bits) {
-        32 => 0x7FC00000,
-        64 => 0x7FF8000000000000,
-        else => std.debug.panic("compiler defect: a float is {d} bits wide", .{bits}),
-    };
-}
-
-/// The SSA names one canonicalisation writes: `result` is defined from `raw`,
-/// through `unordered` and `quiet`.
-const CanonicalNames = struct {
-    result: []const u8,
-    raw: []const u8,
-    unordered: []const u8,
-    quiet: []const u8,
-};
+const floatType = floating.floatType;
+const floatConstantBits = floating.constantBits;
+const CanonicalNames = floating.Names;
 
 /// Writes `%result` as `%raw` with every NaN made the positive quiet NaN,
 /// ending each line with the source location `here` gives, or with none.
@@ -145,13 +111,7 @@ const CanonicalNames = struct {
 /// it keeps the bits it chooses, and folding it can only produce the
 /// canonical NaN.
 fn writeCanonicalNan(w: *std.Io.Writer, names: CanonicalNames, bits: u8, here: ?FunctionEmitter.Here) std.Io.Writer.Error!void {
-    const t = floatType(bits);
-    try w.print("    %{s} = arith.cmpf uno, %{s}, %{s} : {s}", .{ names.unordered, names.raw, names.raw, t });
-    try endLine(w, here);
-    try w.print("    %{s} = arith.constant 0x{X} : {s}", .{ names.quiet, canonicalNanBits(bits), t });
-    try endLine(w, here);
-    try w.print("    %{s} = arith.select %{s}, %{s}, %{s} : {s}", .{ names.result, names.unordered, names.quiet, names.raw, t });
-    try endLine(w, here);
+    try floating.writeCanonicalNan(w, names, bits, .{}, here, endLine);
 }
 
 fn endLine(w: *std.Io.Writer, here: ?FunctionEmitter.Here) std.Io.Writer.Error!void {
@@ -240,7 +200,7 @@ pub fn emit(
     module: *const Module,
     table: *FileTable,
     sink: *Sink,
-    options: Options,
+    requested_options: Options,
 ) (std.mem.Allocator.Error || std.Io.Writer.Error)!bool {
     const zone = tracy.beginZone(@src(), "emit.mlir");
     defer zone.end();
@@ -250,6 +210,19 @@ pub fn emit(
         defer z.end();
         if (!try verify(gpa, module, sink)) return false;
     }
+
+    var bulk_plans = try @import("bulk.zig").Plans.init(gpa, module);
+    defer bulk_plans.deinit(gpa);
+    if (requested_options.dynamic_stages) try bulk_plans.enableDynamic(gpa, module, measureDynamicScaffold);
+    var region_index = try @import("lane_region_vector.zig").Index.init(gpa, requested_options.vector_regions);
+    defer region_index.deinit(gpa);
+    if (@import("lane_region_vector.zig").invalid(module, &region_index)) |failure| {
+        try sink.add(.{ .severity = .err, .message = try std.fmt.allocPrint(sink.arena, "compiler defect: invalid vector emission selection {d}: {s}", .{ failure.row, @tagName(failure.reason) }) });
+        return false;
+    }
+    var options = requested_options;
+    options.region_index = &region_index;
+    options.bulk_plans = &bulk_plans;
 
     // Every C-callable entry is built and checked before anything is
     // written, so a module refused for one leaves nothing behind.
@@ -266,11 +239,23 @@ pub fn emit(
     @memset(file_symbols, null);
     var file_order: std.ArrayList(FileId) = .empty;
     defer file_order.deinit(gpa);
-    for (module.functions) |*f| {
-        if (f.file.index() >= file_symbols.len or file_symbols[f.file.index()] != null) continue;
-        file_symbols[f.file.index()] = @intCast(file_order.items.len);
-        try file_order.append(gpa, f.file);
+    for (module.functions, 0..) |*f, index| {
+        // An external declaration with no overrides has no emitted body
+        // instruction that could consume source text.
+        if (f.file.index() >= table.count() and module.isExternal(.at(@intCast(index))) and f.instruction_sources.len == 0) continue;
+        if (!try retainEmissionFile(gpa, table, sink, f.file, file_symbols, &file_order)) return false;
+        for (f.instruction_sources) |source| {
+            const at = f.instructionLocation(source.instruction);
+            if (!try retainEmissionFile(gpa, table, sink, at.file, file_symbols, &file_order)) return false;
+            const text = table.get(at.file).text;
+            if (at.span.start > at.span.end or at.span.end > text.len) {
+                try sink.add(.{ .severity = .err, .message = try std.fmt.allocPrint(sink.arena, "compiler defect: instruction %{d} in `{s}` has source span {d}..{d} outside `{s}` ({d} bytes)", .{ source.instruction.index(), module.nameOf(.at(@intCast(index))), at.span.start, at.span.end, table.get(at.file).path, text.len }) });
+                return false;
+            }
+        }
     }
+    for (file_order.items) |file| _ = try table.buildMap(gpa, file);
+    const emission_sources: EmissionSources = .{ .table = table, .symbols = file_symbols };
     var reference_arena = std.heap.ArenaAllocator.init(gpa);
     defer reference_arena.deinit();
     var references: ?InspectionReferences = if (options.definitions) |definitions|
@@ -285,7 +270,7 @@ pub fn emit(
         for (module.functions, 0..) |*f, i| {
             const id = FunctionId.at(@intCast(i));
             if (!options.definitions.?[i] or module.isExternal(id)) continue;
-            try emitFunction(gpa, &selected_bodies.writer, module, f, try table.buildMap(gpa, f.file), table.get(f.file).path, id, file_symbols[f.file.index()].?, selected_options, link_symbols);
+            try emitFunction(gpa, &selected_bodies.writer, module, f, try table.buildMap(gpa, f.file), table.get(f.file).path, id, file_symbols[f.file.index()].?, selected_options, link_symbols, &emission_sources);
         }
         for (entries) |one| {
             if (!r.keepsEntry(one, options.definitions.?)) continue;
@@ -313,7 +298,7 @@ pub fn emit(
         if (references) |r| if (!r.statics[i]) continue;
         try writeStaticType(w, module, entry, i);
     }
-    try w.writeAll("module {\n");
+    try @import("loops.zig").Preparation.of(module).writeHeader(w);
     if (options.compact and references != null) try w.writeAll(selected_bodies.written());
     if (if (references) |r| r.assumptions else module.zeroed_allocator != .none) {
         try w.writeAll("  func.func private @llvm.is.constant.i1(i1) -> i1\n");
@@ -474,7 +459,7 @@ pub fn emit(
                     continue;
                 }
             }
-            try emitFunction(gpa, w, module, f, try table.buildMap(gpa, f.file), table.get(f.file).path, id, file_symbols[f.file.index()].?, options, link_symbols);
+            try emitFunction(gpa, w, module, f, try table.buildMap(gpa, f.file), table.get(f.file).path, id, file_symbols[f.file.index()].?, options, link_symbols, &emission_sources);
         }
     }
 
@@ -526,6 +511,15 @@ pub const Sanitizer = enum {
 
 /// What emission is asked to add to the module beyond what the MIR says.
 pub const Options = struct {
+    /// Independently admitted source regions with target-selected shapes.
+    vector_regions: []const @import("lane_region_vector.zig").Selection = &.{},
+    /// Owned by this emission call, indexed once by source function and entry.
+    region_index: ?*const @import("lane_region_vector.zig").Index = null,
+    /// Stage eligible pure dynamic maps after their verified original walk.
+    /// Tests may disable this to compare the untouched source lowering.
+    dynamic_stages: bool = true,
+    /// Pass-owned annotations, never retained beyond this emission.
+    bulk_plans: ?*const @import("bulk.zig").Plans = null,
     /// Inspection externalizes omitted bodies using their internal ABI. Null
     /// preserves the exact production artifact, including device images.
     definitions: ?[]const bool = null,
@@ -796,6 +790,89 @@ fn writeForeignExtension(w: *std.Io.Writer, module: *const Module, ty: TypeId) s
     if (foreignExtension(module, ty)) |extension| try w.print(" {s}", .{extension});
 }
 
+/// Exact production symbols, keyed by MIR identity. The driver may use this
+/// short-lived view after native optimization; it never changes emission.
+pub const NativeSymbols = struct {
+    primary: []?[]const u8,
+    adapters: []Adapter,
+
+    pub const Adapter = struct {
+        function: FunctionId,
+        name: []const u8,
+        kind: enum { entry, exported, called_back, runtime_called_back },
+    };
+
+    pub fn deinit(self: NativeSymbols, gpa: std.mem.Allocator) void {
+        for (self.primary) |name| if (name) |held| gpa.free(held);
+        gpa.free(self.primary);
+        for (self.adapters) |adapter| gpa.free(adapter.name);
+        gpa.free(self.adapters);
+    }
+};
+
+/// Shares the emitter's checked foreign-entry discovery and name components.
+/// Work is linear in functions, instructions, C aliases and adapter plans,
+/// with one primary binding slot per materialized function or declaration.
+pub fn nativeSymbols(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, foreign_symbols: []const ForeignSymbol) !?NativeSymbols {
+    const linked = try linkSymbols(gpa, module, foreign_symbols);
+    defer gpa.free(linked);
+    const entries = (try foreignEntries(gpa, module, sink)) orelse return null;
+    defer {
+        for (entries) |one| one.body.deinit(gpa);
+        gpa.free(entries);
+    }
+    const primary = try gpa.alloc(?[]const u8, module.functions.len);
+    @memset(primary, null);
+    errdefer {
+        for (primary) |name| if (name) |held| gpa.free(held);
+        gpa.free(primary);
+    }
+    for (primary, 0..) |*name, i| {
+        const id = FunctionId.at(@intCast(i));
+        if (module.isExternal(id)) {
+            name.* = try gpa.dupe(u8, linked[i]);
+            continue;
+        }
+        const parts = primarySymbol(module, id);
+        name.* = try std.mem.concat(gpa, u8, &.{ parts.prefix, parts.name });
+    }
+    var adapters: std.ArrayList(NativeSymbols.Adapter) = .empty;
+    errdefer {
+        for (adapters.items) |adapter| gpa.free(adapter.name);
+        adapters.deinit(gpa);
+    }
+    for (entries) |one| {
+        const parts: SymbolParts = switch (one.entry) {
+            .exported => |name| .{ .prefix = "", .name = name },
+            .called_back => callbackSymbol(module, one.id, false),
+            .runtime_called_back => callbackSymbol(module, one.id, true),
+        };
+        const name = try std.mem.concat(gpa, u8, &.{ parts.prefix, parts.name });
+        errdefer gpa.free(name);
+        try adapters.append(gpa, .{ .function = one.id, .name = name, .kind = switch (one.entry) {
+            .exported => .exported,
+            .called_back => .called_back,
+            .runtime_called_back => .runtime_called_back,
+        } });
+    }
+    if (module.entry != .none) {
+        const name = try gpa.dupe(u8, runtime_symbols.entry_signature.symbol);
+        errdefer gpa.free(name);
+        try adapters.append(gpa, .{ .function = module.entry, .name = name, .kind = .entry });
+    }
+    return .{ .primary = primary, .adapters = try adapters.toOwnedSlice(gpa) };
+}
+
+const SymbolParts = struct { prefix: []const u8, name: []const u8 };
+
+fn primarySymbol(module: *const Module, id: FunctionId) SymbolParts {
+    return .{ .prefix = if (module.isExternal(id)) "" else symbol_names.defined_prefix, .name = module.nameOf(id) };
+}
+
+fn callbackSymbol(module: *const Module, id: FunctionId, trusted: bool) SymbolParts {
+    return .{ .prefix = if (trusted) symbol_names.defined_prefix ++ "runtime_callback." else symbol_names.callback_prefix, .name = module.nameOf(id) };
+}
+
 /// Which C-callable entry to a body is being written: the symbol an export
 /// publishes, or the private entry a callback passed to C is called through.
 const ForeignEntry = union(enum) {
@@ -930,7 +1007,8 @@ fn writeMigrationGuard(w: *std.Io.Writer, signature: runtime_symbols.Signature) 
 /// Writes the name of a callback's C-callable entry.
 fn writeCalledBackName(w: *std.Io.Writer, module: *const Module, id: FunctionId, trusted: bool) std.Io.Writer.Error!void {
     try w.writeByte('@');
-    try writeSymbolName(w, module.nameOf(id), if (trusted) symbol_names.defined_prefix ++ "runtime_callback." else symbol_names.callback_prefix);
+    const parts = callbackSymbol(module, id, trusted);
+    try writeSymbolName(w, parts.name, parts.prefix);
 }
 
 fn writeDisplayedCalledBackName(w: *std.Io.Writer, module: *const Module, id: FunctionId, trusted: bool, display_names: ?[]const ?[]const u8) std.Io.Writer.Error!void {
@@ -1452,9 +1530,13 @@ fn emitForeignEntry(
 /// Both ends of inspection's externalization use the ordinary internal
 /// convention, including widened scalar parameters and indirect results.
 fn writeInternalSignature(w: *std.Io.Writer, module: *const Module, mir: *const Mir, id: FunctionId, named: bool, display_names: ?[]const ?[]const u8) std.Io.Writer.Error!void {
+    try writeInternalSignatureAs(w, module, mir, id, named, display_names, null);
+}
+
+fn writeInternalSignatureAs(w: *std.Io.Writer, module: *const Module, mir: *const Mir, id: FunctionId, named: bool, display_names: ?[]const ?[]const u8, helper: ?BulkHelper) std.Io.Writer.Error!void {
     const indirect = module.returnsIndirectly(id);
     try w.writeAll("  func.func private @");
-    try writeDisplayedSymbol(w, module, id, display_names);
+    if (helper) |derived| try writeDerivedSymbol(w, module, id, .{ .display_names = display_names }, derived) else try writeDisplayedSymbol(w, module, id, display_names);
     try w.writeAll("(");
     if (indirect) try w.writeAll(if (named) "%sret: !llvm.ptr" else "!llvm.ptr");
     for (0..mir.param_count) |i| {
@@ -1468,7 +1550,146 @@ fn writeInternalSignature(w: *std.Io.Writer, module: *const Module, mir: *const 
     }
 }
 
+const EmissionSources = struct {
+    table: *const FileTable,
+    symbols: []const ?u32,
+};
+
+fn retainEmissionFile(gpa: std.mem.Allocator, table: *const FileTable, sink: *Sink, file: FileId, symbols: []?u32, order: *std.ArrayList(FileId)) std.mem.Allocator.Error!bool {
+    if (file.index() >= table.count()) {
+        try sink.add(.{ .severity = .err, .message = try std.fmt.allocPrint(sink.arena, "compiler defect: source file {d} is absent from the {d} available source files", .{ file.index(), table.count() }) });
+        return false;
+    }
+    if (symbols[file.index()] == null) {
+        symbols[file.index()] = @intCast(order.items.len);
+        try order.append(gpa, file);
+    }
+    return true;
+}
+
+const BulkHelper = enum { fallback, stages };
+
+fn writeDerivedSymbol(w: *std.Io.Writer, module: *const Module, id: FunctionId, options: Options, helper: BulkHelper) std.Io.Writer.Error!void {
+    try w.writeByte('"');
+    const display = if (options.display_names) |names| names[id.index()] else null;
+    if (display) |name| {
+        try writeMlirString(w, name);
+    } else {
+        const parts = primarySymbol(module, id);
+        try writeMlirString(w, parts.prefix);
+        try writeMlirString(w, parts.name);
+    }
+    try w.writeAll(switch (helper) {
+        .fallback => ".bulk_fallback",
+        .stages => ".bulk_stages",
+    });
+    try w.writeByte('"');
+}
+
+/// One policy for source bodies and every derived helper, including the large
+/// private snapshot reached from a small fiber stack.
+const DefinitionLinkage = enum { internal, external };
+
+fn writeDefinitionAttributes(w: *std.Io.Writer, result: TypeId, options: Options, linkage: DefinitionLinkage) std.Io.Writer.Error!void {
+    if (options.compact and options.sanitize == null) {
+        if (result == .never) try w.writeAll(" attributes {passthrough = [\"noreturn\"]}");
+        try w.writeAll(" {\n");
+    } else {
+        try w.print(" attributes {{llvm.linkage = #llvm.linkage<{s}>, passthrough = [", .{@tagName(linkage)});
+        if (result == .never) try w.writeAll("\"noreturn\", ");
+        try w.writeAll(probe_stack);
+        try writeSanitizeEntry(w, options.sanitize, true);
+        try w.writeAll("]} {\n");
+    }
+}
+
+fn emitBulkWrapper(w: *std.Io.Writer, module: *const Module, f: *const Mir, id: FunctionId, options: Options, plan: @import("bulk.zig").Plan) std.Io.Writer.Error!void {
+    const element = computationType(module.representationOf(plan.shape.element).computation);
+    if (options.references) |r| {
+        r.functions[plan.target.index()] = true;
+        r.functions[plan.chain.leaf.index()] = true;
+    }
+    try writeInternalSignature(w, module, f, id, true, options.display_names);
+    try writeDefinitionAttributes(w, f.return_type, options, .internal);
+    try w.writeAll("    %bulk_function = func.constant @");
+    try writeDisplayedSymbol(w, module, plan.target, options.display_names);
+    try w.print(" : ({s}) -> {s}\n", .{ element, element });
+    try w.print("    %bulk_pointer = builtin.unrealized_conversion_cast %bulk_function : ({s}) -> {s} to !llvm.ptr\n", .{ element, element });
+    try w.writeAll("    %bulk_known = llvm.icmp \"eq\" %a1, %bulk_pointer : !llvm.ptr\n    cf.cond_br %bulk_known, ^bulk_fast, ^bulk_original\n  ^bulk_fast:\n    func.call @");
+    try writeDerivedSymbol(w, module, id, options, .stages);
+    try w.writeAll("(%sret, %a0) : (!llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  ^bulk_original:\n    func.call @");
+    try writeDerivedSymbol(w, module, id, options, .fallback);
+    try w.writeAll("(%sret, %a0, %a1) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }\n");
+}
+
+fn emitBulkStages(w: *std.Io.Writer, module: *const Module, f: *const Mir, id: FunctionId, map: *const SourceMap, path: []const u8, file_symbol: u32, options: Options, link_symbols: []const []const u8, plan: @import("bulk.zig").Plan, sources: ?*const EmissionSources) std.Io.Writer.Error!void {
+    const element = computationType(module.representationOf(plan.shape.element).computation);
+    const layout = module.layoutOf(f.return_type);
+    var e: FunctionEmitter = .{ .w = w, .mir = f, .map = map, .path = path, .file_symbol = file_symbol, .sources = sources, .module = module, .indirect = true, .link_symbols = link_symbols, .options = options };
+    const span = e.sourceAt(plan.shape.invocation);
+    try w.writeAll("  func.func private @");
+    try writeDerivedSymbol(w, module, id, options, .stages);
+    try w.writeAll("(%sret: !llvm.ptr, %input: !llvm.ptr)");
+    try writeDefinitionAttributes(w, .unit, options, .internal);
+    try w.print("    %bulk_bytes = arith.constant {d} : i64\n    %bulk_workspace = llvm.alloca %bulk_bytes x i8 {{alignment = {d} : i64}} : (i64) -> !llvm.ptr\n", .{ layout.size, layout.alignment });
+    // Caller input and output may overlap arbitrarily. Nothing outward is
+    // published until all scalar stages on the fresh snapshot have completed.
+    try w.writeAll("    \"llvm.intr.memcpy\"(%bulk_workspace, %input, %bulk_bytes) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()\n");
+    const Counted = @import("loops.zig").Counted;
+    const stages: Counted = .{ .id = plan.shape.invocation, .region = .at(0), .count = plan.chain.repetitions };
+    const lanes: Counted = .{ .id = plan.shape.invocation, .region = .at(1), .count = plan.shape.lanes };
+    try stages.begin(w);
+    try lanes.begin(w);
+    try w.writeAll("      %bulk_index = arith.index_cast ");
+    try lanes.index(w);
+    try w.writeAll(" : index to i64\n");
+    try w.print("      %bulk_address = llvm.getelementptr %bulk_workspace[%bulk_index] : (!llvm.ptr, i64) -> !llvm.ptr, {s}\n      %bulk_value = llvm.load %bulk_address : !llvm.ptr -> {s}\n      %bulk_next = func.call @", .{ element, element });
+    try writeDisplayedSymbol(w, module, plan.chain.leaf, options.display_names);
+    try w.writeAll("(%bulk_value)");
+    try @import("loops.zig").writeOrdinaryInlining(w);
+    try w.print(" : ({s}) -> {s}", .{ element, element });
+    try e.here(span);
+    try w.print("      llvm.store %bulk_next, %bulk_address : {s}, !llvm.ptr\n", .{element});
+    try lanes.end(w);
+    try stages.end(w);
+    try w.writeAll("    \"llvm.intr.memcpy\"(%sret, %bulk_workspace, %bulk_bytes) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()\n    func.return\n  }\n");
+}
+
 fn emitFunction(
+    gpa: std.mem.Allocator,
+    w: *std.Io.Writer,
+    module: *const Module,
+    f: *const Mir,
+    map: *const SourceMap,
+    path: []const u8,
+    id: FunctionId,
+    file_symbol: u32,
+    options: Options,
+    link_symbols: []const []const u8,
+    sources: ?*const EmissionSources,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
+    if (options.region_index) |index| {
+        var selections = index.of(id);
+        var any = false;
+        while (selections.next()) |selection| {
+            any = true;
+            try @import("lane_region_vector.zig").emitClones(gpa, w, module, selection);
+        }
+        if (any) {
+            try emitFunctionBody(gpa, w, module, f, map, path, id, file_symbol, options, link_symbols, null, sources);
+            return;
+        }
+    }
+    if (options.bulk_plans) |plans| if (module.returnsIndirectly(id)) if (plans.get(id)) |plan| {
+        try emitBulkWrapper(w, module, f, id, options, plan);
+        try emitFunctionBody(gpa, w, module, f, map, path, id, file_symbol, options, link_symbols, .fallback, sources);
+        try emitBulkStages(w, module, f, id, map, path, file_symbol, options, link_symbols, plan, sources);
+        return;
+    };
+    try emitFunctionBody(gpa, w, module, f, map, path, id, file_symbol, options, link_symbols, null, sources);
+}
+
+fn emitFunctionBody(
     gpa: std.mem.Allocator,
     w: *std.Io.Writer,
     module: *const Module,
@@ -1480,28 +1701,37 @@ fn emitFunction(
     options: Options,
     /// The symbol each function is linked under, from `linkSymbols`.
     link_symbols: []const []const u8,
+    helper: ?BulkHelper,
+    sources: ?*const EmissionSources,
 ) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     // An answer too wide for a register is written into storage the caller
     // owns, handed in as a leading pointer. Asked of the module because the
     // call sites ask the same routine, so the two sides cannot disagree.
-    const sanitize = options.sanitize;
     const indirect = module.returnsIndirectly(id);
+    var structured = try @import("structured.zig").Plan.of(gpa, mir);
+    defer if (structured) |*plan| plan.deinit(gpa);
     const runtime_callbacks = try runtimeCallbacks(gpa, module, mir);
     defer gpa.free(runtime_callbacks);
+    var requested_calls: std.AutoHashMapUnmanaged(InstId, void) = .empty;
+    defer requested_calls.deinit(gpa);
+    for (mir.loop_calls) |member| try requested_calls.put(gpa, member.call, {});
     var e: FunctionEmitter = .{
         .w = w,
         .mir = mir,
         .map = map,
         .path = path,
         .file_symbol = file_symbol,
+        .sources = sources,
         .module = module,
         .indirect = indirect,
         .link_symbols = link_symbols,
         .runtime_callbacks = runtime_callbacks,
+        .requested_calls = requested_calls,
         .options = options,
+        .dynamic_plan = if (options.region_index != null and options.region_index.?.first.contains(id)) null else if (options.bulk_plans) |plans| plans.getDynamic(id) else null,
     };
 
-    try writeInternalSignature(w, module, mir, id, true, options.display_names);
+    try writeInternalSignatureAs(w, module, mir, id, true, options.display_names, helper);
     // Internal to LLVM, not only private to MLIR: `private` hides the symbol
     // from other modules' lookups but translates to external linkage, under
     // which the optimiser must keep every out-of-line body and assume callers
@@ -1517,16 +1747,7 @@ fn emitFunction(
     // page in turn as it grows, so no frame steps over the guard pages below
     // a thread's stack into memory beyond them, and an overflow faults in the
     // guard, where the runtime reports it.
-    if (options.compact and sanitize == null) {
-        if (mir.return_type == .never) try w.writeAll(" attributes {passthrough = [\"noreturn\"]}");
-        try w.writeAll(" {\n");
-    } else {
-        try w.writeAll(" attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [");
-        if (mir.return_type == .never) try w.writeAll("\"noreturn\", ");
-        try w.writeAll(probe_stack);
-        try writeSanitizeEntry(w, sanitize, true);
-        try w.writeAll("]} {\n");
-    }
+    try writeDefinitionAttributes(w, mir.return_type, options, .internal);
 
     // The entry block, always first, because a function is entered at the block
     // its text begins with while `Mir` says which block that is. Every slot is
@@ -1651,18 +1872,38 @@ fn emitFunction(
     for (0..mir.blockCount()) |i| {
         if (!reachable[i]) continue;
         const b = BlockId.at(@intCast(i));
+        if (structured) |plan| if (plan.hides(b)) continue;
         const tail = e.tailReturn(b);
         e.return_call = if (tail) |returned| returned.call else .none;
         try w.print("  ^b{d}:\n", .{i});
+        if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.normal_exit) try e.dynamicStages(plan);
+        const lanes_at_entry = if (options.region_index) |index| index.at(id, b) else null;
+        const overwritten = if (lanes_at_entry) |selection| @import("lane_region_vector.zig").overwrittenEntryStore(mir, selection, b) else null;
         for (mir.instsOf(b)) |inst_id| {
+            if (overwritten == inst_id) continue;
+            if (e.dynamic_plan) |plan| {
+                if (inst_id == plan.candidate.walk.callback) {
+                    try e.dynamicCallback(plan);
+                    continue;
+                }
+            }
             try e.inst(inst_id);
             if (tail) |returned| if (returned.call == inst_id) break;
         }
+        if (structured) |plan| {
+            const loop = plan.at(b);
+            if (loop != .none) {
+                try e.countedRegion(b, mir.index_loops[loop.index()]);
+                continue;
+            }
+        }
         if (tail) |returned| {
             try w.writeAll("    func.return");
-            try e.here(mir.spanOf(returned.exit));
+            try e.here(e.sourceAt(returned.exit));
             continue;
         }
+        if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.entry_predecessor) try e.dynamicGuard(plan);
+        if (lanes_at_entry) |selection| try @import("lane_region_vector.zig").emitEntry(gpa, &e, selection, b);
         // Every block has one: `Mir.Builder.finish` refuses to produce a
         // function where one does not.
         try e.inst(mir.terminatorOf(b));
@@ -1696,6 +1937,8 @@ const ScalarAccess = struct {
     temp: []const u8,
     /// The prefix of the zero a Boolean load compares its byte against.
     zero: []const u8 = "",
+    /// An SSA name supplied by an enclosing region, with its leading '%'.
+    name: ?[]const u8 = null,
     address: Operand,
 
     const Operand = union(enum) {
@@ -1770,7 +2013,14 @@ const ScalarAccess = struct {
         }
     }
 
-    /// Loads the value at the address into `%v{n}`.
+    fn loadResult(self: ScalarAccess) std.Io.Writer.Error!void {
+        if (self.name) |name|
+            try self.w.print("    {s}", .{name})
+        else
+            try self.w.print("    %v{d}", .{self.n});
+    }
+
+    /// Loads the value at the address into the selected SSA destination.
     fn load(self: ScalarAccess, storage: mir_mod.StorageRepresentation, what: []const u8) std.Io.Writer.Error!void {
         switch (storage) {
             .integer => |integer| if (integer.bits < 64) {
@@ -1779,12 +2029,14 @@ const ScalarAccess = struct {
                 try self.operand(self.address);
                 try self.w.print(" : !llvm.ptr -> {s}", .{t});
                 try self.end();
-                try self.w.print("    %v{d} = arith.{s} %{s}{d} : {s} to {s}", .{
-                    self.n, if (integer.signedness == .signed) "extsi" else "extui", self.temp, self.n, t, int_type,
+                try self.loadResult();
+                try self.w.print(" = arith.{s} %{s}{d} : {s} to {s}", .{
+                    if (integer.signedness == .signed) "extsi" else "extui", self.temp, self.n, t, int_type,
                 });
                 try self.end();
             } else {
-                try self.w.print("    %v{d} = llvm.load ", .{self.n});
+                try self.loadResult();
+                try self.w.writeAll(" = llvm.load ");
                 try self.operand(self.address);
                 try self.w.print(" : !llvm.ptr -> {s}", .{int_type});
                 try self.end();
@@ -1796,11 +2048,13 @@ const ScalarAccess = struct {
                 try self.end();
                 try self.w.print("    %{s}{d} = arith.constant 0 : i8", .{ self.zero, self.n });
                 try self.end();
-                try self.w.print("    %v{d} = arith.cmpi ne, %{s}{d}, %{s}{d} : i8", .{ self.n, self.temp, self.n, self.zero, self.n });
+                try self.loadResult();
+                try self.w.print(" = arith.cmpi ne, %{s}{d}, %{s}{d} : i8", .{ self.temp, self.n, self.zero, self.n });
                 try self.end();
             },
             .float, .enum_tag, .unit, .code_pointer, .data_pointer => {
-                try self.w.print("    %v{d} = llvm.load ", .{self.n});
+                try self.loadResult();
+                try self.w.writeAll(" = llvm.load ");
                 try self.operand(self.address);
                 try self.w.print(" : !llvm.ptr -> {s}", .{storageType(storage)});
                 try self.end();
@@ -1812,6 +2066,69 @@ const ScalarAccess = struct {
     }
 };
 
+/// Counts only fragments printed by this renderer, without retaining text or
+/// creating another size model. A fragment line is bounded in spelling; the
+/// meter needs only its first 256 bytes to classify definitions/SCF regions.
+const DynamicMeter = struct {
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    line: [256]u8 = undefined,
+    used: usize = 0,
+    work: @import("bulk.zig").CodeWork.Scaffold = .{},
+
+    fn byte(self: *DynamicMeter, value: u8) void {
+        if (value != '\n') {
+            if (self.used < self.line.len) self.line[self.used] = value;
+            self.used += 1;
+            return;
+        }
+        const text = std.mem.trim(u8, self.line[0..@min(self.used, self.line.len)], " ");
+        if (text.len != 0 and text[0] != '}') {
+            self.work.instructions += 1;
+            if (std.mem.indexOf(u8, text, " = ") != null) self.work.locals += 1;
+            if (std.mem.indexOf(u8, text, "scf.if ") != null or std.mem.indexOf(u8, text, "scf.for ") != null) self.work.blocks += 1;
+        } else if (std.mem.startsWith(u8, text, "} else {")) self.work.blocks += 1;
+        self.used = 0;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *DynamicMeter = @alignCast(@fieldParentPtr("writer", w));
+        var written: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            for (slice) |value| self.byte(value);
+            written += slice.len;
+        }
+        for (0..splat) |_| {
+            for (data[data.len - 1]) |value| self.byte(value);
+            written += data[data.len - 1].len;
+        }
+        return written;
+    }
+};
+
+pub const DynamicTest = if (@import("builtin").is_test) struct {
+    pub const measure = measureDynamicScaffold;
+} else struct {};
+
+fn measureDynamicScaffold(module: *const Module, plan: @import("bulk.zig").DynamicPlan) std.Io.Writer.Error!@import("bulk.zig").CodeWork.Scaffold {
+    var meter: DynamicMeter = .{};
+    var emitter: FunctionEmitter = .{
+        .w = &meter.writer,
+        .mir = module.functionOf(plan.candidate.walk.function),
+        .map = undefined, // Locations disabled: the meter never queries source.
+        .path = "",
+        .module = module,
+        .indirect = true,
+        .link_symbols = &.{},
+        .metering = true,
+        .options = .{ .locations = false },
+    };
+    try emitter.dynamicGuard(plan);
+    try emitter.dynamicCallback(plan);
+    try emitter.dynamicStages(plan);
+    std.debug.assert(meter.used == 0);
+    return meter.work;
+}
+
 const FunctionEmitter = struct {
     w: *std.Io.Writer,
     mir: *const Mir,
@@ -1820,6 +2137,8 @@ const FunctionEmitter = struct {
     /// operation's location.
     path: []const u8,
     file_symbol: u32 = 0,
+    sources: ?*const EmissionSources = null,
+    active_source: FileId = .none,
     module: *const Module,
     /// Whether this function writes its answer through a caller-owned pointer
     /// rather than returning it.
@@ -1830,7 +2149,12 @@ const FunctionEmitter = struct {
     /// Which of this function's callback addresses the runtime alone
     /// receives, from `runtimeCallbacks`.
     runtime_callbacks: []const bool = &.{},
+    /// Borrowed function-local index, allocated only for retained loop calls.
+    /// Exact producer-selected unary value calls; never a callee attribute.
+    requested_calls: std.AutoHashMapUnmanaged(InstId, void) = .empty,
     options: Options = .{},
+    dynamic_plan: ?@import("bulk.zig").DynamicPlan = null,
+    metering: bool = false,
     /// The terminal call writes directly to this function's caller-owned result.
     return_call: InstId = .none,
     /// Names the temporaries a check expands into, and the trap blocks it
@@ -1838,6 +2162,141 @@ const FunctionEmitter = struct {
     next: u32 = 0,
     /// Expanded operations and trap arguments share their instruction's span.
     last_position: ?struct { offset: u32, at: source_mod.LineCol } = null,
+
+    fn sourceFile(self: *const FunctionEmitter) FileId {
+        return if (self.active_source == .none) self.mir.file else self.active_source;
+    }
+
+    /// Generic emission clients select the same authored instruction context
+    /// before expanding it. All maps/file symbols were validated and prepared.
+    pub fn sourceAt(self: *FunctionEmitter, instruction: InstId) Span {
+        const at = self.mir.instructionLocation(instruction);
+        if (at.file != self.sourceFile()) {
+            const sources = self.sources orelse @panic("compiler defect: authored instruction has no emission source context");
+            self.map = sources.table.mapOf(at.file);
+            self.path = sources.table.get(at.file).path;
+            self.file_symbol = sources.symbols[at.file.index()].?;
+            self.active_source = at.file;
+            self.last_position = null;
+        }
+        return at.span;
+    }
+
+    fn callsiteInlining(self: *const FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        if (self.requested_calls.contains(id)) try @import("loops.zig").writeOrdinaryInlining(self.w);
+    }
+
+    fn dynamicSymbol(self: *FunctionEmitter, id: FunctionId) std.Io.Writer.Error!void {
+        if (self.metering) return self.w.writeAll("measured");
+        if (self.options.references) |references| references.functions[id.index()] = true;
+        try writeDisplayedCallee(self.w, self.module, self.link_symbols, id, self.options.display_names);
+    }
+
+    fn dynamicGuard(self: *FunctionEmitter, plan: @import("bulk.zig").DynamicPlan) std.Io.Writer.Error!void {
+        const c = plan.candidate;
+        const w = self.w;
+        const fields = [_]struct { name: []const u8, local: mir_mod.LocalId, offset: u32 }{
+            .{ .name = "input", .local = c.walk.cursor, .offset = c.cursor.base.byte_offset },
+            .{ .name = "input_bytes", .local = c.walk.cursor, .offset = c.cursor.byte_extent.byte_offset },
+            .{ .name = "current", .local = c.walk.cursor, .offset = c.cursor.current.byte_offset },
+            .{ .name = "end", .local = c.walk.cursor, .offset = c.cursor.end.byte_offset },
+            .{ .name = "output", .local = c.walk.result, .offset = c.append.base.byte_offset },
+            .{ .name = "output_bytes", .local = c.walk.result, .offset = c.append.byte_extent.byte_offset },
+            .{ .name = "prefix", .local = c.walk.result, .offset = c.append.prefix.byte_offset },
+        };
+        for (fields) |field| try w.print("    %db_{s}_at = llvm.getelementptr %s{d}[{d}] : (!llvm.ptr) -> !llvm.ptr, i8\n    %db_{s} = llvm.load %db_{s}_at : !llvm.ptr -> i64\n", .{ field.name, field.local.index(), field.offset, field.name, field.name });
+        try w.writeAll("    %db_zero = arith.constant 0 : i64\n");
+        try w.print("    %db_stride = arith.constant {d} : i64\n    %db_limit = arith.constant {d} : i64\n", .{ self.module.layoutOf(c.append.element).size, @as(u64, std.math.maxInt(i32)) / self.module.layoutOf(c.append.element).size });
+        try w.writeAll("    %db_count = arith.addi ");
+        try self.writeValue(c.walk.count);
+        try w.writeAll(", %db_zero : i64\n    %db_bytes = arith.muli %db_count, %db_stride : i64\n    %db_input_end = arith.addi %db_input, %db_bytes : i64\n    %db_output_end = arith.addi %db_output, %db_bytes : i64\n");
+        const comparisons = [_]struct { name: []const u8, predicate: []const u8, lhs: []const u8, rhs: []const u8 }{
+            .{ .name = "nonempty", .predicate = "ugt", .lhs = "count", .rhs = "zero" },
+            .{ .name = "portable", .predicate = "ule", .lhs = "count", .rhs = "limit" },
+            .{ .name = "at_start", .predicate = "eq", .lhs = "current", .rhs = "zero" },
+            .{ .name = "at_end", .predicate = "eq", .lhs = "end", .rhs = "count" },
+            .{ .name = "uninitialized", .predicate = "eq", .lhs = "prefix", .rhs = "zero" },
+            .{ .name = "input_fits", .predicate = "uge", .lhs = "input_bytes", .rhs = "bytes" },
+            .{ .name = "output_fits", .predicate = "uge", .lhs = "output_bytes", .rhs = "bytes" },
+            .{ .name = "input_present", .predicate = "ne", .lhs = "input", .rhs = "zero" },
+            .{ .name = "output_present", .predicate = "ne", .lhs = "output", .rhs = "zero" },
+            .{ .name = "input_nowrap", .predicate = "uge", .lhs = "input_end", .rhs = "input" },
+            .{ .name = "output_nowrap", .predicate = "uge", .lhs = "output_end", .rhs = "output" },
+        };
+        for (comparisons) |condition| try w.print("    %db_{s} = arith.cmpi {s}, %db_{s}, %db_{s} : i64\n", .{ condition.name, condition.predicate, condition.lhs, condition.rhs });
+        try w.writeAll("    %db_left = arith.cmpi ule, %db_input_end, %db_output : i64\n    %db_right = arith.cmpi ule, %db_output_end, %db_input : i64\n    %db_disjoint = arith.ori %db_left, %db_right : i1\n");
+        if (self.mir.tagOf(c.walk.callback) == .call_indirect) {
+            const element = computationType(self.module.representationOf(c.append.element).computation);
+            try w.writeAll("    %db_function = func.constant @");
+            try self.dynamicSymbol(c.target);
+            try w.print(" : ({s}) -> {s}\n    %db_function_pointer = builtin.unrealized_conversion_cast %db_function : ({s}) -> {s} to !llvm.ptr\n    %db_known = llvm.icmp \"eq\" %a1, %db_function_pointer : !llvm.ptr\n", .{ element, element, element, element });
+            try w.writeAll("    %db_join0 = arith.andi %db_known, %db_disjoint : i1\n");
+        }
+        // A direct canonical callee is already the certified target; its
+        // identity needs no literal true or redundant conjunction. Both paths
+        // retain every extent, initialization and disjointness predicate.
+        for (comparisons, 0..) |condition, ordinal| {
+            if (ordinal + 1 == comparisons.len)
+                try w.writeAll("    %db_fast = arith.andi ")
+            else
+                try w.print("    %db_join{d} = arith.andi ", .{ordinal + 1});
+            if (ordinal == 0 and self.mir.tagOf(c.walk.callback) == .call)
+                try w.writeAll("%db_disjoint")
+            else
+                try w.print("%db_join{d}", .{ordinal});
+            try w.print(", %db_{s} : i1\n", .{condition.name});
+        }
+    }
+
+    fn dynamicCallback(self: *FunctionEmitter, plan: @import("bulk.zig").DynamicPlan) std.Io.Writer.Error!void {
+        const c = plan.candidate;
+        const element = computationType(self.module.representationOf(c.append.element).computation);
+        try self.w.print("    %db_value = scf.if %db_fast -> ({s}) {{\n      scf.yield ", .{element});
+        try self.writeValue(c.walk.callback_argument);
+        try self.w.print(" : {s}\n    }} else {{\n      %db_original = ", .{element});
+        if (self.mir.tagOf(c.walk.callback) == .call) {
+            try self.w.writeAll("func.call @");
+            try self.dynamicSymbol(c.target);
+        } else {
+            try self.w.writeAll("llvm.call ");
+            try self.writeValue(self.mir.indirectCallOf(c.walk.callback).callee);
+        }
+        try self.w.writeByte('(');
+        try self.writeValue(c.walk.callback_argument);
+        try self.w.writeAll(")");
+        try self.callsiteInlining(c.walk.callback);
+        try self.w.writeAll(" : ");
+        if (self.mir.tagOf(c.walk.callback) == .call_indirect) try self.w.writeAll("!llvm.ptr, ");
+        try self.w.print("({s}) -> {s}", .{ element, element });
+        try self.here(if (self.options.locations) self.sourceAt(c.walk.callback) else Span.empty);
+        try self.w.print("      scf.yield %db_original : {s}\n    }}\n", .{element});
+    }
+
+    fn dynamicStages(self: *FunctionEmitter, plan: @import("bulk.zig").DynamicPlan) std.Io.Writer.Error!void {
+        const c = plan.candidate;
+        const element = computationType(self.module.representationOf(c.append.element).computation);
+        const Counted = @import("loops.zig").Counted;
+        const stages: Counted = .{ .id = c.walk.callback, .region = .at(2), .count = plan.chain.repetitions };
+        const lanes: Counted = .{ .id = c.walk.callback, .region = .at(3), .count = 0, .runtime_count = "%db_count" };
+        try self.w.writeAll("    scf.if %db_fast {\n    %db_output_pointer = llvm.inttoptr %db_output : i64 to !llvm.ptr\n");
+        try stages.begin(self.w);
+        try lanes.begin(self.w);
+        try self.w.writeAll("      %db_index = arith.index_cast ");
+        try lanes.index(self.w);
+        try self.w.writeAll(" : index to i64\n");
+        try self.w.print("      %db_address = llvm.getelementptr %db_output_pointer[%db_index] : (!llvm.ptr, i64) -> !llvm.ptr, {s}\n      %db_previous = llvm.load %db_address : !llvm.ptr -> {s}\n      %db_next = func.call @", .{ element, element });
+        try self.dynamicSymbol(plan.chain.leaf);
+        try self.w.writeAll("(%db_previous)");
+        try @import("loops.zig").writeOrdinaryInlining(self.w);
+        try self.w.print(" : ({s}) -> {s}", .{ element, element });
+        try self.here(if (self.options.locations) self.sourceAt(c.walk.callback) else Span.empty);
+        try self.w.print("      llvm.store %db_next, %db_address : {s}, !llvm.ptr\n", .{element});
+        try lanes.end(self.w);
+        try stages.end(self.w);
+        // Spell the stage-if terminator explicitly so the same-renderer
+        // accounting also charges the operation MLIR otherwise inserts.
+        try self.w.writeAll("      scf.yield\n    }\n");
+    }
 
     fn migrationGuard(self: *FunctionEmitter, signature: runtime_symbols.Signature) std.Io.Writer.Error!void {
         if (self.options.references) |r| if (needsMigrationGuard(signature)) {
@@ -1918,7 +2377,49 @@ const FunctionEmitter = struct {
         try self.w.print("\":{d}:{d})\n", .{ at.line, at.column });
     }
 
-    fn writeValue(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+    /// The original witness proves a private counter initialized to zero and
+    /// advanced by one. The structured plan separately proves a closed,
+    /// single-block region and a portable index bound. Preserve every body
+    /// operation and counter write; only the CFG's loop control is replaced.
+    fn countedRegion(self: *FunctionEmitter, preheader: BlockId, loop: mir_mod.IndexLoop) std.Io.Writer.Error!void {
+        const schedule: @import("loops.zig").Counted = .{
+            .id = loop.position,
+            .count = @intCast(self.mir.constantOf(loop.limit)),
+        };
+        try schedule.begin(self.w);
+        try self.w.print("      %v{d} = arith.index_cast ", .{loop.position.index()});
+        try schedule.index(self.w);
+        try self.w.writeAll(" : index to i64");
+        try self.here(self.sourceAt(loop.position));
+        for (self.mir.instsOf(loop.header)[1..]) |id| try self.inst(id);
+        for (self.mir.instsOf(loop.body)) |id| try self.inst(id);
+        try schedule.end(self.w);
+        try self.w.print("    cf.br ^b{d}", .{loop.exit.index()});
+        try self.here(self.sourceAt(self.mir.terminatorOf(preheader)));
+    }
+
+    pub fn loadLoopUniform(self: *FunctionEmitter, id: InstId, local: mir_mod.LocalId, name: []const u8) std.Io.Writer.Error!void {
+        const storage = self.module.slotRepresentationOf(self.mir, local).storage;
+        const access: ScalarAccess = .{ .w = self.w, .n = id.index(), .temp = "uniform_word", .zero = "uniform_zero", .name = name, .address = .{ .slot = local.index() } };
+        try access.load(storage, "a uniform loop input");
+    }
+
+    /// The packet loop advances only the private UInt64 control slot. The
+    /// original header and scalar body remain the exact remainder execution.
+    pub fn storeLoopCounter(self: *FunctionEmitter, local: mir_mod.LocalId, value: []const u8) std.Io.Writer.Error!void {
+        std.debug.assert(self.mir.locals[local.index()] == .u64 and self.mir.slotRoleOf(local) == .value);
+        try self.w.print("    llvm.store {s}, %s{d} : i64, !llvm.ptr\n", .{ value, local.index() });
+    }
+
+    pub fn storeLoopState(self: *FunctionEmitter, state: @import("lane_induction.zig").State, header: mir_mod.BlockId, value: []const u8) std.Io.Writer.Error!void {
+        const n = header.index();
+        try self.w.print("    %resume{d}_offset = arith.constant {d} : i64\n", .{ n, state.offset });
+        try self.w.print("    %resume{d}_pointer = llvm.getelementptr %s{d}[%resume{d}_offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, state.local.index(), n });
+        try self.w.print("    llvm.store {s}, %resume{d}_pointer {{alignment = 1 : i64}} : i64, !llvm.ptr\n", .{ value, n });
+    }
+
+    pub fn writeValue(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
+        if (self.dynamic_plan) |plan| if (id == plan.candidate.walk.callback) return self.w.writeAll("%db_value");
         switch (self.mir.tagOf(id)) {
             .borrow, .observe => return self.writeValue(self.mir.unaryOf(id)),
             else => {},
@@ -1944,7 +2445,7 @@ const FunctionEmitter = struct {
 
     fn inst(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
         const mir = self.mir;
-        const span = mir.spanOf(id);
+        const span = self.sourceAt(id);
         switch (mir.tagOf(id)) {
             .constant => {
                 const computation = self.module.representationOf(mir.typeOf(id)).computation;
@@ -2207,7 +2708,7 @@ const FunctionEmitter = struct {
             // is code sit on separate lines.
             .source_site => switch (mir.siteOf(id)) {
                 .file_address => {
-                    if (self.options.references) |r| r.files[mir.file.index()] = true;
+                    if (self.options.references) |r| r.files[self.sourceFile().index()] = true;
                     const n = id.index();
                     try self.w.print("    %{s}{d} = llvm.mlir.addressof @linea_file{d} : !llvm.ptr", .{ site_file_name, n, self.file_symbol });
                     try self.here(span);
@@ -2255,12 +2756,7 @@ const FunctionEmitter = struct {
                 try self.here(span);
             },
 
-            .storage_addr => {
-                try self.w.print("    %v{d} = llvm.inttoptr ", .{id.index()});
-                try self.writeValue(mir.rawAccessOf(id).address);
-                try self.w.print(" : {s} to !llvm.ptr", .{int_type});
-                try self.here(span);
-            },
+            .storage_addr => try self.rawPointer(id, "v"),
 
             .load_indirect, .load_raw => try self.loadIndirect(id),
             .store_indirect, .store_raw => try self.storeIndirect(id),
@@ -2369,7 +2865,9 @@ const FunctionEmitter = struct {
             const adapted = external and !module.arrivesByAddress(callee, i) and adaptsAtBoundary(module, callee.locals[i]);
             if (adapted) try w.print("%va{d}_{d}", .{ n, i }) else try self.writeValue(a);
         }
-        try w.writeAll(") : (");
+        try w.writeAll(")");
+        try self.callsiteInlining(id);
+        try w.writeAll(" : (");
         if (indirect) try w.writeAll("!llvm.ptr");
         for (c.args, 0..) |_, i| {
             if (i > 0 or indirect) try w.writeAll(", ");
@@ -2473,13 +2971,17 @@ const FunctionEmitter = struct {
     /// RawAccess verification establishes the base-plus-offset operation and
     /// every bounds witness before emission. A non-inbounds byte GEP retains
     /// the pointer relationship without introducing an arithmetic promise.
-    fn rawPointer(self: *FunctionEmitter, id: InstId) std.Io.Writer.Error!void {
-        const address = self.mir.binaryOf(self.mir.rawAccessOf(id).address);
+    fn rawPointer(self: *FunctionEmitter, id: InstId, prefix: []const u8) std.Io.Writer.Error!void {
+        const address = self.mir.rawAddressOf(self.mir.rawAccessOf(id)).?;
         const n = id.index();
         const span = self.mir.spanOf(id);
-        try self.w.print("    %ib{d} = llvm.inttoptr %v{d} : i64 to !llvm.ptr", .{ n, address.lhs.index() });
+        try self.w.print("    %ib{d} = llvm.inttoptr ", .{n});
+        try self.writeValue(address.base);
+        try self.w.writeAll(" : i64 to !llvm.ptr");
         try self.here(span);
-        try self.w.print("    %ip{d} = llvm.getelementptr %ib{d}[%v{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8", .{ n, n, address.rhs.index() });
+        try self.w.print("    %{s}{d} = llvm.getelementptr %ib{d}[", .{ prefix, n, n });
+        try self.writeValue(address.byte_offset);
+        try self.w.writeAll("] : (!llvm.ptr, i64) -> !llvm.ptr, i8");
         try self.here(span);
     }
 
@@ -2500,7 +3002,9 @@ const FunctionEmitter = struct {
             if (i > 0 or returns_by_address) try self.w.writeAll(", ");
             try self.writeValue(arg);
         }
-        try self.w.writeAll(") : !llvm.ptr, (");
+        try self.w.writeAll(")");
+        try self.callsiteInlining(id);
+        try self.w.writeAll(" : !llvm.ptr, (");
         if (returns_by_address) try self.w.writeAll("!llvm.ptr");
         for (params, 0..) |param, i| {
             if (i > 0 or returns_by_address) try self.w.writeAll(", ");
@@ -2530,7 +3034,7 @@ const FunctionEmitter = struct {
         const address = if (mir.tagOf(id) == .load_raw) mir.rawAccessOf(id).address else mir.unaryOf(id);
         if (mir.resultRoleOf(id) == .managed_address) return;
         const raw = mir.tagOf(id) == .load_raw;
-        if (raw) try self.rawPointer(id);
+        if (raw) try self.rawPointer(id, "ip");
         const access: ScalarAccess = .{
             .w = self.w,
             .emitter = self,
@@ -2557,7 +3061,7 @@ const FunctionEmitter = struct {
         };
         const ty = mir.typeOf(id);
         const raw = mir.tagOf(id) == .store_raw;
-        if (raw) try self.rawPointer(id);
+        if (raw) try self.rawPointer(id, "ip");
         const access: ScalarAccess = .{
             .w = self.w,
             .emitter = self,
@@ -2609,7 +3113,7 @@ const FunctionEmitter = struct {
             p.rhs.index(),
             computationType(computation),
         });
-        try self.here(self.mir.spanOf(id));
+        try self.here(self.sourceAt(id));
         if (float) |bits| try self.canonicalNan(id, bits, self.mir.spanOf(id));
     }
 
@@ -2810,7 +3314,7 @@ const FunctionEmitter = struct {
 
             // The value is the comparison lowering already emitted, so what is
             // left is to trap where it did not hold.
-            .index_out_of_bounds, .misaligned_access => |k| {
+            .index_out_of_bounds, .misaligned_access, .precondition_failed => |k| {
                 const t = self.fresh();
                 try self.w.print("    %k{d}z = arith.constant true", .{t});
                 try self.here(span);
@@ -3082,6 +3586,13 @@ const FunctionEmitter = struct {
     /// Branches to a block that reports the failure and aborts. The block sits
     /// between the two halves of the test, which costs nothing: control flow is
     /// explicit, so the order blocks appear in the text does not matter.
+    pub fn simdTrap(self: *FunctionEmitter, condition: []const u8, kind: TrapKind, span: Span) std.Io.Writer.Error!void {
+        const n = self.fresh();
+        try self.w.print("    %k{d} = arith.andi %{s}, %{s} : i1", .{ n, condition, condition });
+        try self.here(span);
+        try self.trapIf(n, kind, span);
+    }
+
     fn trapIf(self: *FunctionEmitter, cond: u32, kind: TrapKind, span: Span) std.Io.Writer.Error!void {
         try self.w.print("    cf.cond_br %k{d}, ^t{d}, ^c{d}", .{ cond, cond, cond });
         try self.here(span);
@@ -3097,7 +3608,7 @@ const FunctionEmitter = struct {
     fn trapAndStop(self: *FunctionEmitter, n: u32, kind: TrapKind, span: Span) std.Io.Writer.Error!void {
         if (self.options.references) |r| {
             r.trap = true;
-            r.files[self.mir.file.index()] = true;
+            r.files[self.sourceFile().index()] = true;
         }
         const at = self.position(span);
         try self.w.print("    %tk{d} = arith.constant {d} : {s}", .{ n, @intFromEnum(kind), runtime_int });
@@ -3127,7 +3638,7 @@ const FunctionEmitter = struct {
     fn panicAndStop(self: *FunctionEmitter, n: u32, message: InstId, location: InstId, span: Span) std.Io.Writer.Error!void {
         if (self.options.references) |r| {
             r.panic_ = true;
-            if (location == .none) r.files[self.mir.file.index()] = true;
+            if (location == .none) r.files[self.sourceFile().index()] = true;
         }
         const fields = self.module.types.textFields(self.module.panic_message_type).?;
 
@@ -3232,6 +3743,7 @@ test "trap file symbols ignore unreferenced source prefixes and distinguish equa
         // Reverse file-table order to exercise first use independently of IDs.
         functions[0].file = .from(prefix + 1);
         functions[1].file = .from(prefix);
+        module.source_file_count = @intCast(table.count());
         var output: std.Io.Writer.Allocating = .init(gpa);
         try testing.expect(try emit(gpa, &output.writer, &module, &table, &sink, .{}));
         if (prefix == 0) {
@@ -3553,16 +4065,10 @@ fn linkSymbols(gpa: std.mem.Allocator, module: *const Module, foreign_symbols: [
 /// rebuilt, because a name computed twice is a name that can differ, and every
 /// reference to a declaration must spell it the way its definition does.
 fn writeSymbol(w: *std.Io.Writer, module: *const Module, id: FunctionId) std.Io.Writer.Error!void {
-    const name = module.nameOf(id);
-    std.debug.assert(symbol_names.holds(name));
-    if (module.isExternal(id)) {
-        // Somebody else's symbol, spelled as they spelled it: the prefix is
-        // this language's claim on a name it defined, and this is not one.
-        try writeSymbolName(w, name, "");
-    } else {
-        std.debug.assert(name.len <= symbol_names.max_len);
-        try writeSymbolName(w, name, symbol_names.defined_prefix);
-    }
+    const parts = primarySymbol(module, id);
+    std.debug.assert(symbol_names.holds(parts.name));
+    if (!module.isExternal(id)) std.debug.assert(parts.name.len <= symbol_names.max_len);
+    try writeSymbolName(w, parts.name, parts.prefix);
 }
 
 fn writeDisplayedSymbol(w: *std.Io.Writer, module: *const Module, id: FunctionId, display_names: ?[]const ?[]const u8) std.Io.Writer.Error!void {
@@ -3608,7 +4114,8 @@ fn writeSymbolName(
         return;
     }
     try w.writeByte('"');
-    try w.print("{s}{s}", .{ prefix, name });
+    try writeMlirString(w, prefix);
+    try writeMlirString(w, name);
     try w.writeByte('"');
 }
 
@@ -3619,6 +4126,16 @@ fn bareInDialect(name: []const u8) bool {
         else => return false,
     };
     return true;
+}
+
+test "quoted symbol names retain quotes and backslashes as MLIR escapes" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeSymbolName(&out.writer, "source.\"work\\load\"", "");
+    try testing.expectEqualStrings("\"source.\\22work\\5Cload\\22\"", out.written());
+    out.clearRetainingCapacity();
+    try writeSymbolName(&out.writer, "helper", "lin.");
+    try testing.expectEqualStrings("lin.helper", out.written());
 }
 
 test "a byte outside printable ascii is a hex escape" {
@@ -3969,7 +4486,7 @@ test "aggregate tail calls use the final return destination only across an empty
         defer output.deinit();
         const link_symbols = try linkSymbols(gpa, &module, &.{});
         defer gpa.free(link_symbols);
-        try emitFunction(gpa, &output.writer, &module, &mir, &map, source.path, .at(0), 0, .{}, link_symbols);
+        try emitFunction(gpa, &output.writer, &module, &mir, &map, source.path, .at(0), 0, .{}, link_symbols, null);
         const forwards = shape == .direct or shape == .copied_join;
         try testing.expectEqual(forwards, std.mem.indexOf(u8, output.written(), "func.call @lin.tail(%sret,") != null);
         try testing.expectEqual(!forwards, std.mem.indexOf(u8, output.written(), "%rs") != null);
@@ -4525,5 +5042,190 @@ test "CPU-only compiler gates only certified device acquisition" {
         const invocation = try std.fmt.allocPrint(gpa, "func.call @{s}{s}(", .{ if (boundary.external) "" else symbol_names.defined_prefix, boundary.symbol });
         defer gpa.free(invocation);
         try testing.expectEqual(!unavailable, std.mem.indexOf(u8, out.written(), invocation) != null);
+    }
+}
+
+test "native symbol bindings reuse canonical C aliases for extern declarations" {
+    const gpa = testing.allocator;
+    // This view consumes identity tables only; no external MIR body is read.
+    var functions: [2]Mir = undefined;
+    var names = [_][]const u8{ "first", "alias" };
+    const module: Module = .{
+        .functions = &functions,
+        .external = &.{ true, true },
+        .bytes = &.{},
+        .names = &names,
+        .origins = &.{},
+        .layouts = &.{},
+        .entry = .none,
+    };
+    var sink = Sink.init(gpa);
+    defer sink.list.deinit(gpa);
+    const symbols = (try nativeSymbols(gpa, &module, &sink, &.{.{ .name = "alias", .symbol = "first" }})).?;
+    defer symbols.deinit(gpa);
+    try testing.expect(symbols.primary[0] != null);
+    try testing.expect(symbols.primary[1] != null);
+    try testing.expectEqualStrings("first", symbols.primary[0].?);
+    try testing.expectEqualStrings("first", symbols.primary[1].?);
+    try testing.expectEqual(@as(usize, 0), symbols.adapters.len);
+}
+
+test "checked storage pointers retain byte offsets and canonical operand aliases" {
+    const gpa = testing.allocator;
+    const source: source_mod.Source = .{ .path = "storage.lin", .text = "storage" };
+    var map = try SourceMap.init(gpa, &source);
+    defer map.deinit();
+    for ([_]bool{ false, true }) |aliases| {
+        var builder = Mir.Builder.init(gpa);
+        defer builder.deinit();
+        const block = try builder.addBlock();
+        const base = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 1024 } });
+        const offset = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 4 } });
+        const extent = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
+        // This is a rendering test of writeValue's existing transparent aliases;
+        // checkedRawAccess separately verifies the complete bounds witnesses.
+        const base_value = if (aliases) try builder.addInst(block, .{ .tag = .observe, .ty = .u64, .span = Span.empty, .data = .{ .unary = base } }) else base;
+        const offset_value = if (aliases) try builder.addInst(block, .{ .tag = .observe, .ty = .u64, .span = Span.empty, .data = .{ .unary = offset } }) else offset;
+        const address = try builder.addInst(block, .{ .tag = .add, .ty = .u64, .span = Span.empty, .data = .{ .binary = .{ .lhs = base_value, .rhs = offset_value } } });
+        const storage = try builder.addRawAccess(block, .storage_addr, .u8, Span.empty, .{ .address = address, .length = extent });
+        const loaded = try builder.addRawAccess(block, .load_raw, .u8, Span.empty, .{ .address = address, .length = extent });
+        _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = loaded } });
+        var mir = try builder.finish(block, .from(0));
+        defer mir.deinit(gpa);
+        var representations = try mir_mod.TypeRepresentations.of(gpa, TypeId.builtins.len, .{ .computation = .invalid, .storage = .invalid });
+        defer representations.deinit(gpa);
+        representations.set(.u8, .{ .computation = .{ .integer = .unsigned }, .storage = .{ .integer = .{ .signedness = .unsigned, .bits = 8 } } });
+        const module: Module = .{ .functions = &.{}, .external = &.{}, .bytes = &.{}, .names = &.{}, .origins = &.{}, .representations = representations, .layouts = &.{}, .entry = .none };
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var emitter: FunctionEmitter = .{ .link_symbols = &.{}, .w = &out.writer, .mir = &mir, .module = &module, .map = &map, .path = source.path, .indirect = false };
+        try emitter.inst(storage);
+        try emitter.inst(loaded);
+        const expected_storage = try std.fmt.allocPrint(gpa, "= llvm.getelementptr %ib{d}[%v{d}]", .{ storage.index(), offset.index() });
+        defer gpa.free(expected_storage);
+        try testing.expect(std.mem.indexOf(u8, out.written(), expected_storage) != null);
+        const expected_raw = try std.fmt.allocPrint(gpa, "= llvm.getelementptr %ib{d}[%v{d}]", .{ loaded.index(), offset.index() });
+        defer gpa.free(expected_raw);
+        try testing.expect(std.mem.indexOf(u8, out.written(), expected_raw) != null);
+        const expected_base = try std.fmt.allocPrint(gpa, "= llvm.inttoptr %v{d} : i64", .{base.index()});
+        defer gpa.free(expected_base);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), expected_base));
+        const storage_name = try std.fmt.allocPrint(gpa, "%v{d} = llvm.getelementptr", .{storage.index()});
+        defer gpa.free(storage_name);
+        const raw_name = try std.fmt.allocPrint(gpa, "%ip{d} = llvm.getelementptr", .{loaded.index()});
+        defer gpa.free(raw_name);
+        try testing.expect(std.mem.indexOf(u8, out.written(), storage_name) != null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), raw_name) != null);
+        try testing.expect(std.mem.indexOf(u8, out.written(), "getelementptr inbounds") == null);
+    }
+}
+
+/// Test-only ABI bridges call the exact generated and original bodies. Their
+/// names do not participate in production selection or optimization.
+pub const BulkTest = if (@import("builtin").is_test) struct {
+    pub fn entries(w: *std.Io.Writer, module: *const Module, id: FunctionId, plan: @import("bulk.zig").Plan) std.Io.Writer.Error!void {
+        const options: Options = .{};
+        const element = computationType(module.representationOf(plan.shape.element).computation);
+        try w.writeAll("  func.func @bulk_fast(%out: !llvm.ptr, %input: !llvm.ptr)");
+        try writeDefinitionAttributes(w, .unit, options, .external);
+        try w.writeAll("    func.call @");
+        try writeDerivedSymbol(w, module, id, options, .stages);
+        try w.writeAll("(%out, %input) : (!llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }\n");
+        try w.writeAll("  func.func @bulk_original(%out: !llvm.ptr, %input: !llvm.ptr)");
+        try writeDefinitionAttributes(w, .unit, options, .external);
+        try w.writeAll("    %function = func.constant @");
+        try writeDisplayedSymbol(w, module, plan.target, null);
+        try w.print(" : ({s}) -> {s}\n    %pointer = builtin.unrealized_conversion_cast %function : ({s}) -> {s} to !llvm.ptr\n    func.call @", .{ element, element, element, element });
+        try writeDerivedSymbol(w, module, id, options, .fallback);
+        try w.writeAll("(%out, %input, %pointer) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }\n");
+        try w.writeAll("  func.func @bulk_guarded(%out: !llvm.ptr, %input: !llvm.ptr, %callback: !llvm.ptr)");
+        try writeDefinitionAttributes(w, .unit, options, .external);
+        try w.writeAll("    func.call @");
+        try writeDisplayedSymbol(w, module, id, null);
+        try w.writeAll("(%out, %input, %callback) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()\n    func.return\n  }\n");
+    }
+} else void;
+
+/// Test-only module; every retained buffer belongs to the caller's arena.
+fn instructionSourceModule(gpa: std.mem.Allocator) !Module {
+    var types = try types_mod.Typing.Builder.init(gpa);
+    defer types.deinit();
+    const signature = try types.internCallable(&.{}, .u8, &.{}, .read);
+    const layouts = try gpa.alloc(types_mod.Layout, types.pool.items.len);
+    for (layouts, 0..) |*layout, index| layout.* = types.layoutOf(TypeId.at(@intCast(index)));
+    const typed = try types.finish(.empty);
+    var builder = Mir.Builder.init(gpa);
+    defer builder.deinit();
+    builder.signature = signature;
+    builder.return_type = .u8;
+    const block = try builder.addBlock();
+    const zero = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 0 } });
+    builder.source_file_override = .from(1);
+    for ([_]mir_mod.Inst.SitePart{ .file_address, .file_length, .line, .column }) |part| {
+        _ = try builder.addInst(block, .{ .tag = .source_site, .ty = .u64, .span = .{ .start = 3, .end = 4 }, .data = .{ .site = part } });
+    }
+    _ = try builder.addInst(block, .{ .tag = .check, .ty = .u64, .span = .{ .start = 3, .end = 4 }, .data = .{ .check = .{ .value = zero, .kind = .division_by_zero } } });
+    builder.source_file_override = null;
+    const result = try builder.addInst(block, .{ .tag = .constant, .ty = .u8, .span = .{ .start = 3, .end = 4 }, .data = .{ .constant = 0 } });
+    _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = result } });
+    const functions = try gpa.alloc(Mir, 1);
+    functions[0] = try builder.finish(block, .from(0));
+    const names = try gpa.alloc([]const u8, 1);
+    names[0] = "source_entry";
+    return .{
+        .source_file_count = 2,
+        .functions = functions,
+        .external = &.{false},
+        .bytes = &.{},
+        .names = names,
+        .origins = &.{},
+        .types = typed,
+        .representations = try mir_mod.deriveRepresentations(gpa, &typed, layouts),
+        .layouts = layouts,
+        .entry = .none,
+    };
+}
+
+test "instruction source emission retains imported file closure sites and debug locations" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try instructionSourceModule(gpa);
+    var table: FileTable = .empty;
+    _ = try table.add(gpa, .{ .path = "entry.lin", .text = "0123456789" });
+    _ = try table.add(gpa, .{ .path = "imported.lin", .text = "\n\nabc" });
+    for ([_]bool{ false, true }) |selected| {
+        var sink = Sink.init(gpa);
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        try testing.expect(try emit(gpa, &output.writer, &module, &table, &sink, .{ .locations = true, .definitions = if (selected) &.{true} else null }));
+        try testing.expect(std.mem.indexOf(u8, output.written(), "imported.lin") != null);
+        try testing.expect(std.mem.indexOf(u8, output.written(), "loc(\"imported.lin\":3:2)") != null);
+        try testing.expect(std.mem.indexOf(u8, output.written(), "loc(\"entry.lin\":1:4)") != null);
+        try testing.expect(std.mem.indexOf(u8, output.written(), "llvm.mlir.addressof @linea_file1") != null);
+        try testing.expect(std.mem.indexOf(u8, output.written(), "arith.constant 12 : i32") != null);
+        try testing.expect(!sink.hasErrors());
+    }
+}
+
+test "instruction source emission refuses missing text and out of range spans" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    for ([_]bool{ false, true }) |bad_span| {
+        var module = try instructionSourceModule(gpa);
+        var table: FileTable = .empty;
+        _ = try table.add(gpa, .{ .path = "entry.lin", .text = "0123456789" });
+        _ = try table.add(gpa, .{ .path = "imported.lin", .text = "\n\nabc" });
+        const instruction = module.functions[0].instruction_sources[0].instruction;
+        if (bad_span) {
+            module.functions[0].insts.items(.span)[instruction.index()] = .{ .start = 999, .end = 1000 };
+        } else {
+            @constCast(module.functions[0].instruction_sources)[0].file = .from(2);
+            module.source_file_count = 3;
+        }
+        var sink = Sink.init(gpa);
+        var output: std.Io.Writer.Allocating = .init(gpa);
+        try testing.expect(!try emit(gpa, &output.writer, &module, &table, &sink, .{}));
+        try testing.expect(sink.hasErrors());
     }
 }
