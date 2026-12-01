@@ -995,8 +995,9 @@ fn floatBound(operations: *Operations, value: Value, ty: []const u8, bound: f64)
     return result;
 }
 
-fn floatToInteger(operations: *Operations, result: Value, input: Value) std.Io.Writer.Error!Value {
+fn floatToInteger(operations: *Operations, result: Value, raw: Value) ComputationError!Value {
     const integer = result.ty.integerInfo().?;
+    const input = try operations.promote(raw, result.role);
     const width = input.ty.floatBits().?;
     const bounds = floating.FloatToIntBounds.of(integer.signed, integer.bits, width);
     var float_buffer: [40]u8 = undefined;

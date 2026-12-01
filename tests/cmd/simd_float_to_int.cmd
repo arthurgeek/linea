@@ -10,6 +10,24 @@ lanes in source order. Inactive lanes never feed invalid values to LLVM.
   $ mkdir no-vectorizers; cp "$fixtures/no_vectorizers_cc.sh" no-vectorizers/cc; chmod +x no-vectorizers/cc
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 "$fixtures/float_to_int.lin"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$fixtures/float_to_int.lin"
+
+A uniform floating-point helper can feed a checked conversion in a varying
+branch. Its input and conversion result must use the same packet shape.
+
+  $ sed -e 's/UInt8(values\[index\])/UInt8(uniform())/' -e 's/packed\[0\] == 0/packed[0] == 42/' -e 's/packed\[2\] == 127/packed[2] == 42/' "$fixtures/float_to_int.lin" > uniform-cast.lin
+  $ printf '\nfn uniform() -> Float32 { 42.5 }\n' >> uniform-cast.lin
+  $ linea emit-mlir uniform-cast.lin > uniform-cast.mlir
+  $ grep -Eq 'arith[.]fptoui .* : vector<[0-9]+xf32> to vector<[0-9]+xi32>' uniform-cast.mlir
+  $ mlir-opt uniform-cast.mlir -o /dev/null
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 uniform-cast.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 uniform-cast.lin
+  $ sed -e 's/index % 2 == 0/values[index] > 300.0/' -e 's/UInt8(values\[index\])/UInt8(uniform())/' "$fixtures/float_to_int.lin" > inactive-cast.lin
+  $ printf '\nfn uniform() -> Float32 { 256.0 }\n' >> inactive-cast.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 inactive-cast.lin
+
+Out-of-range conversions preserve the original scalar trap and its operand
+classification.
+
   $ sed -e 's/-0[.]75/256.0/' -e 's/255[.]75/Float32.from_bits(2143289344)/' -e 's/let ordinary = convert(bench.black_box(copy(values)))/let ordinary: [UInt8; 17] = mem.filled(0)/' "$fixtures/float_to_int.lin" > failure.lin
   $ sed 's/@simd //' failure.lin > ordinary.lin
   $ if PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O3 failure.lin > failure.out 2> failure.err; exit "$?"' 2>/dev/null; then exit 1; fi
