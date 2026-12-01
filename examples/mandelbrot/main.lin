@@ -651,7 +651,7 @@ fn write_view_rows(inout destination: mem.View[Pixel], axes: FrameAxes, colors: 
     for row in UInt64(0)..rows {
         let imaginary = axes.imaginary[first + row]
         for tile in UInt64(0)..axes.real.length() {
-            let real = copy(axes.real[tile].real)
+            let read AxisTile { real } = axes.real[tile]
             let column = tile * tile_width
             let columns = if width - column < tile_width {
                 width - column
