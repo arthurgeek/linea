@@ -105,10 +105,10 @@ module {
     llvm.store %a0, %s0 : !llvm.ptr, !llvm.ptr
     cf.br ^b0
   ^b0:
-    %v0 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/text/str.lin":127:9)
-    %v1 = arith.constant 0 : i64 loc("std/text/str.lin":127:9)
-    %v3 = func.call @"lin.std.mem;Slice[UInt8].length"(%v0) : (!llvm.ptr) -> i64 loc("std/text/str.lin":127:9)
-    func.return %v3 : i64 loc("std/text/str.lin":127:9)
+    %v0 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/text/str.lin":L:C)
+    %v1 = arith.constant 0 : i64 loc("std/text/str.lin":L:C)
+    %v3 = func.call @"lin.std.mem;Slice[UInt8].length"(%v0) : (!llvm.ptr) -> i64 loc("std/text/str.lin":L:C)
+    func.return %v3 : i64 loc("std/text/str.lin":L:C)
   }
   func.func private @"lin.std.mem;Slice[UInt8].length"(%a0: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     %z0 = arith.constant 1 : i64
@@ -116,11 +116,11 @@ module {
     llvm.store %a0, %s0 : !llvm.ptr, !llvm.ptr
     cf.br ^b0
   ^b0:
-    %v0 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/mem/slice.lin":89:9)
-    %v1 = arith.constant 8 : i64 loc("std/mem/slice.lin":89:9)
-    %v2 = llvm.getelementptr %v0[%v1] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/slice.lin":89:9)
-    %v3 = llvm.load %v2 : !llvm.ptr -> i64 loc("std/mem/slice.lin":89:9)
-    func.return %v3 : i64 loc("std/mem/slice.lin":89:9)
+    %v0 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/mem/slice.lin":L:C)
+    %v1 = arith.constant 8 : i64 loc("std/mem/slice.lin":L:C)
+    %v2 = llvm.getelementptr %v0[%v1] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/slice.lin":L:C)
+    %v3 = llvm.load %v2 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
+    func.return %v3 : i64 loc("std/mem/slice.lin":L:C)
   }
   func.func @main(%argc: i32, %argv: !llvm.ptr) -> i32 {
     func.call @linea_set_args(%argc, %argv) : (i32, !llvm.ptr) -> ()

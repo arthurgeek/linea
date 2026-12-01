@@ -15,7 +15,7 @@ range. Every packet and the scalar remainder must preserve elements outside it.
 
 Without a dominating lower bound the same source range can descend.
 
-  $ sed '/if end < 3 { return output }/d' "$source" > descending.lin
+  $ sed '/^    if end < 3 {$/,/^    }$/d' "$source" > descending.lin
   $ linea dump-mlir --function=scale descending.lin > descending.mlir 2> descending.err; test "$?" -eq 1
   $ grep -Fq 'error[T-SimdExecution]' descending.err
 
