@@ -3,7 +3,8 @@ import std.mem.address
 
 // A View is a writable run of `len` elements, starting at `at`, that another
 // value owns, such as one side of a vector `Vec.split` lends. It is
-// neither Copyable nor Owned, so it cannot be sent across tasks or escaped.
+// neither Copyable nor Owned. A joined task may hold an exclusive lend of
+// a view for the scope of its owner's split.
 @(opaque)
 struct View[T] {
     at: address.Address[T],
@@ -18,6 +19,18 @@ impl[T] View[T] {
 
     pub fn is_empty(self: Self) -> Bool {
         self.len == 0
+    }
+
+    // Lend the prefix and suffix as disjoint mutable views for this call.
+    pub fn split[F: inout fn(inout left: View[T], inout right: View[T])](inout self: Self, at: UInt64, inout body: F) {
+        if at > self.len {
+            panic("split: split index out of bounds")
+        }
+        let shape: SlotType[T] = .Type
+        let right_at = address.advance(self.at, at * slot_stride(shape))
+        var left: View[T] = .{ at = copy(self.at), len = at, carried = .{} }
+        var right: View[T] = .{ at = right_at, len = self.len - at, carried = .{} }
+        &body(&left, &right)
     }
 }
 

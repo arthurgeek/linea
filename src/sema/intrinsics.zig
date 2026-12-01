@@ -208,6 +208,9 @@ pub const RawAccesses = struct {
     vector_into_buffer: DeclId = .none,
     /// `Vec.split`, which lends a vector's two sides as views.
     vec_split: DeclId = .none,
+    /// `View.split` alone may advance a checked address to its suffix.
+    view_split: DeclId = .none,
+    address_advance: DeclId = .none,
     /// `mem.Arena`, whose `chunks` is the address of its table of later chunks
     /// inside its first buffer; `Arena.open`, which builds one, and
     /// `Arena.rewind`, which takes back what it handed out.
@@ -433,6 +436,8 @@ pub const RawAccesses = struct {
             .vector_from_buffer = moduleFunction(program, ast, "mem", "vector_from_buffer"),
             .vector_into_buffer = moduleFunction(program, ast, "mem", "vector_into_buffer"),
             .vec_split = memberOf(program, ast, "mem", "Vec", "split"),
+            .view_split = memberOf(program, ast, "mem", "View", "split"),
+            .address_advance = moduleFunction(program, ast, "address", "advance"),
             .arena = structIn(program, ast, "mem", "Arena"),
             .arena_open = memberOf(program, ast, "mem", "Arena", "open"),
             .arena_rewind = memberOf(program, ast, "mem", "Arena", "rewind"),
@@ -804,6 +809,7 @@ pub const RawAccesses = struct {
         .{ .decls = &.{"take_kept_body"}, .allowed = &.{"task_run_body"}, .message = "a kept task body is taken only by the task `task.Slot.start` starts", .help = task_help },
         .{ .decls = &.{"task_run_body"}, .allowed = &.{"task_slot_start"}, .message = "a task's entry is handed only to the task `task.Slot.start` starts, with the addresses `keep_body` answered", .help = task_help },
         .{ .decls = &.{ "take", "put", "place", "span", "storage_dispose", "storage_into_buffer" }, .allowed = &slot_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the storage's own operations" },
+        .{ .decls = &.{"address_advance"}, .allowed = &.{"view_split"}, .message = "`address.advance` advances a checked extent only where `View.split` lends its suffix", .help = "use the view's split operation" },
         .{ .decls = &.{"number_address"}, .allowed = &.{ "foreign_at", "record_release" }, .message = "`number_address` makes an address of any number, so only the declarations the table names, each reading memory C or a test log handed over, call it", .help = "reach bytes through an address made from what owns them" },
         .{ .decls = &.{"foreign_at"}, .allowed = &.{"foreign_at_test"}, .types = &.{ "c_text", "c_text_list" }, .message = "`foreign_at` makes an address of the number a C view holds, so only that view's own members call it, under a contract tying the address to the view", .help = "read the view through its own operations" },
         .{ .decls = &.{ "send_payload", "receive_payload", "receive_payload_until" }, .types = &.{"endpoint"}, .message = channel_message, .help = channel_help },

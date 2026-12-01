@@ -5707,8 +5707,10 @@ too
 ([ADR 0250](adr/0250-tasks-are-structured-through-linear-sessions.md)).
 
 **[T-RawAddress]** `std.mem.address.Address[T]`, the address of values of `T`
-kept in bytes, is an opaque newtype over `UInt64` whose module offers only the
-address of no bytes and `raw`, the number in an address. A call of `raw` is
+kept in bytes, is an opaque newtype over `UInt64`. Its module provides the
+address of no bytes and `raw`, the number in an address. Its internal
+`advance` operation is confined to `View.split`, which checks the split
+index against the parent extent before deriving the suffix address. A call of `raw` is
 accepted in two places: as the argument for a runtime parameter the compiler's
 table marks as an address of bytes, which the runtime copies to another task
 before the call returns, writes with bytes another task sent, keeps for a task
