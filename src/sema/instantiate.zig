@@ -10450,6 +10450,14 @@ const RequestProfileBuilder = struct {
         return self.loop_origins.map(root, self.gpa, &cached.memo, Context{ .profiles = self, .key = key }, &cached.visits);
     }
 
+    fn recursiveInputType(self: *@This(), profile: Id, fact: FactId) TypeId {
+        if (profile != .none and profile != .ordinary) return self.ty(profile);
+        // Synthetic call arguments still have logical types even when no
+        // authored request view can describe their incoming value.
+        const values = &self.summaries.flow.values;
+        return values.typeOf(values.by_fact.get(fact).?);
+    }
+
     fn bindRecursive(self: *@This(), owner: InstanceId, logical: InstanceId, call: *const RequestFlow.Call, type_requests: []const TypeRequest, profiles: []Id) !void {
         const flow = self.summaries.flow;
         const current_logical = flow.logical_origins.get(owner) orelse owner;
@@ -10461,7 +10469,7 @@ const RequestProfileBuilder = struct {
         const matched_families = try self.matching(try self.loops(owner), .{ .logical = logical, .type_context = target_scope, .site = call.sourceExpression().?, .placement = call.placement });
         if (matched_families != .empty) {
             for (profiles, 0..) |*profile, ordinal| {
-                const shape = if (profile.* == .none or profile.* == .ordinary) flow.views.nodes.get(flow.views.by_fact.get(call.arguments[ordinal]).?.index()).ty else self.ty(profile.*);
+                const shape = self.recursiveInputType(profile.*, call.arguments[ordinal]);
                 profile.* = try self.resolve(.{ .registry = .{ .root = matched_families, .parameter = @intCast(ordinal), .ty = shape } });
             }
             return;
@@ -10473,10 +10481,11 @@ const RequestProfileBuilder = struct {
             if (profile == .none or profile == .ordinary) continue;
             var recipe = self.metadata.items[profile.index()].recipe;
             if (recipe == .overlay) {
-                // An annotation can refine an unavailable base without a
-                // constructor origin. It supplies no production feedback.
-                if (recipe.overlay.parent == .none) continue;
-                recipe = self.metadata.items[recipe.overlay.parent.index()].recipe;
+                // A source annotation can stand alone. Without a parent
+                // there is no product origin to bind as recursive feedback.
+                const parent = recipe.overlay.parent;
+                if (parent == .none) continue;
+                recipe = self.metadata.items[parent.index()].recipe;
             }
             if (recipe != .product or recipe.product.environment != .none) continue;
             const origin = recipe.product.owner;
@@ -10497,7 +10506,7 @@ const RequestProfileBuilder = struct {
         const family_id: FamilyId = @enumFromInt(std.math.cast(u32, self.families.items.len) orelse return error.OutOfMemory);
         const family_loops = try self.loop_origins.join(try self.loops(anchor), try self.loop_origins.input(@enumFromInt(@as(u32, @intFromEnum(family_id)) + 1)));
         for (profiles, variables, 0..) |profile, *variable, ordinal| {
-            variable.* = try self.add(if (profile == .none or profile == .ordinary) flow.views.nodes.get(flow.views.by_fact.get(call.arguments[ordinal]).?.index()).ty else self.ty(profile), self.mode(profile), .{ .recipe = .{ .recurrence = .{ .family = family_id, .parameter = @intCast(ordinal) } }, .loops = family_loops });
+            variable.* = try self.add(self.recursiveInputType(profile, call.arguments[ordinal]), self.mode(profile), .{ .recipe = .{ .recurrence = .{ .family = family_id, .parameter = @intCast(ordinal) } }, .loops = family_loops });
         }
         var inputs_owned = true;
         const inputs = try self.gpa.alloc(Id, profiles.len);

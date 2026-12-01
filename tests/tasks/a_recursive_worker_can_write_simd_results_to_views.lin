@@ -1,0 +1,47 @@
+import std.io
+import std.mem
+import std.session
+import std.task
+
+fn fill(inout view: mem.View[Float32], start: Float32, execution: io.Io) {
+    if view.length() <= 4 {
+        let input: @simd [Float32; 4] = [start, start + 1.0, start + 2.0, start + 3.0]
+        let result = input + input
+        if view.length() > 0 {
+            view[0] = result[0]
+        }
+        if view.length() > 1 {
+            view[1] = result[1]
+        }
+        if view.length() > 2 {
+            view[2] = result[2]
+        }
+        if view.length() > 3 {
+            view[3] = result[3]
+        }
+        return
+    }
+    let middle = view.length() / 2
+    var write = inout [start, middle, execution] |inout left: mem.View[Float32], inout right: mem.View[Float32]| {
+        let first = task.start(sink [inout left, start, execution] |sink me: session.Chan[session.End]| {
+            fill(&left, start, execution)
+            me.close()
+        }, on: execution).unwrap()
+        fill(&right, start + Float32(middle), execution)
+        first.close()
+    }
+    &view.split(middle, &write)
+}
+
+fn main() -> UInt8 {
+    let execution = io.Loop.open(carriers: 4).unwrap()
+    defer var words = mem.Vec.filled(9, Float32(0.0)).unwrap()
+    var write = inout [execution] |inout left: mem.View[Float32], inout _right: mem.View[Float32]| {
+        fill(&left, 1.0, execution)
+    }
+    &words.split(9, &write)
+    for i in UInt64(0)..9 {
+        if words[i] != Float32(i + 1) * 2.0 { return 1 }
+    }
+    0
+}
