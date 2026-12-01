@@ -294,8 +294,9 @@ results. A common countdown is sufficient because every active packet charges
 one unit per step. The paired traversal admits immutable fixed-array reads
 and writes to fresh storage or a borrowed view. A borrowed destination
 uses the same whole-interval bounds, overflow and overlap guards before
-starting the paired traversal. The traversal stages the group's writes until
-both packets complete, and budget exhaustion replays the group from its
+starting the paired traversal. Checked table reads gather under the lane bounds
+predicate. The traversal stages the group's writes until both packets complete
+and all active checks pass. A failed check or budget exhaustion replays the group from its
 first element in the original scalar traversal. The same planner-selected
 width applies to each of the two independent recurrences.
 When the paired leaf has an exact floating-point induction with a constant

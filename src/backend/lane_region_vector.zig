@@ -24,7 +24,11 @@ pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) b
     if (selection.stages != null or region.runtime_bound != null or region.conditional or
         !region.checked_calls or region.calls.len != 1) return false;
     const function = module.functionOf(selection.function);
-    for (region.checked) |id| if (function.tagOf(id) != .float_to_int) return false;
+    for (region.checked) |id| switch (function.tagOf(id)) {
+        .float_to_int => {},
+        .check => if (function.checkOf(id).kind != .index_out_of_bounds) return false,
+        else => return false,
+    };
     if (selection.width > std.math.maxInt(u32) / 2 or selection.width < 2) return false;
     const group_width = selection.width * 2;
     if (region.count < group_width or region.count % group_width >= selection.width) return false;
@@ -46,10 +50,15 @@ pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) b
 pub fn pairedCountCast(module: *const mir.Module, selection: Selection) ?mir.InstId {
     if (!selection.interleave_divergent) return null;
     const region = selection.report.outcome.accepted;
-    if (region.checked.len != 1) return null;
-    const conversion = region.checked[0];
     const call = region.calls[0];
     const f = module.functionOf(selection.function);
+    var count_cast: ?mir.InstId = null;
+    for (region.checked) |id| {
+        if (f.tagOf(id) != .float_to_int) continue;
+        if (count_cast != null) return null;
+        count_cast = id;
+    }
+    const conversion = count_cast orelse return null;
     if (f.unaryOf(conversion) != call) return null;
     for (region.blocks) |block| for (f.instsOf(block)) |id| {
         if (id == conversion) continue;

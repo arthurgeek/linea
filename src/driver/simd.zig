@@ -280,8 +280,8 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                         selection.interleave_divergent = vectors.canInterleaveDivergent(module, selection.*);
                         selection.paired_count_cast = vectors.pairedCountCast(module, selection.*);
                         if (selection.paired_count_cast != null and candidate.max_interleave >= 4) {
-                            // An exact integer count retires the group without
-                            // speculative replay. LLVM can legalize each of
+                            // The exact count removes the helper's budget
+                            // check. LLVM can legalize each of
                             // the two wider values into two target packets.
                             var wider = selection.*;
                             wider.width *= 2;
