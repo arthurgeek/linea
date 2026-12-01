@@ -96,20 +96,43 @@ nix develop -c linea bench -O3 --filter 'Mandelbrot window' examples/mandelbrot
 nix develop -c linea bench -O3 --filter 'Mandelbrot window framebuffer' examples/mandelbrot
 ```
 
-The full `-O3` benchmark on an idle Apple M1 Pro running macOS 27.0
-measured all 16 cases on December 1, 2026 (checkout `ef90f449`). The
-eight native-resolution cases measured:
+### Window frame rate
+
+On an Apple M1 Pro, two `-O3` window runs per viewport measured the
+1920 × 1536 drawable with the SIMD renderer, VSync disabled, and
+`--profile` off. Each run presented 120 measured frames after five
+warmups. The timing build used checkout `ced7e523` with a fixed starting
+viewport and buffered frame timestamps.
+
+| Viewport | Mean presented FPS | Per-pixel samples |
+| --- | ---: | ---: |
+| Reset | 119.7–120.0 | 2,949,120 |
+| 100× boundary | 119.7–119.9 | 2,949,120 |
+| 2,400× boundary | 88.1–90.1 | 2,949,120 |
+| 2,400× period-3 bulb | 120.0–120.1 | 0 |
+
+The period-3 bulb used a proven uniform fill for the entire drawable.
+At the 2,400× boundary, median generation took 10.92–10.93 ms before SDL
+upload and presentation.
+
+### Frame generation benchmark
+
+The `-O3` benchmark completed all 17 cases on an Apple M1 Pro running
+macOS 27.0 on December 1, 2026 (checkout `ced7e523`). Nine cases measured
+native-resolution frame generation, with SDL upload and presentation
+outside the timed interval.
 
 | Renderer at 1920 × 1536 | Reported (ms) | Min (ms) | P90 (ms) |
 | --- | ---: | ---: | ---: |
-| CPU vector output | 35.496 | 33.227 | 38.977 |
-| CPU SIMD vector output | 14.947 | 14.730 | 15.109 |
-| CPU SIMD retained vector output | 14.549 | 14.295 | 15.000 |
-| CPU framebuffer, initial | 20.546 | 19.677 | 21.365 |
-| CPU SIMD framebuffer, initial | 2.494 | 2.375 | 2.616 |
-| CPU SIMD framebuffer, 2,400× boundary | 9.492 | 8.958 | 10.204 |
-| CPU SIMD framebuffer, 2,400× period-3 bulb | 11.048 | 10.799 | 12.514 |
-| Vulkan | 44.253 | 44.070 | 44.421 |
+| CPU vector output | 47.541 | 42.519 | 54.278 |
+| CPU SIMD vector output | 19.535 | 19.023 | 19.913 |
+| CPU SIMD retained vector output | 19.803 | 19.131 | 20.509 |
+| CPU tile-copy framebuffer, initial | 28.754 | 25.777 | 30.858 |
+| CPU SIMD tile-copy framebuffer, initial | 7.383 | 6.048 | 9.925 |
+| CPU SIMD tile-copy framebuffer, 2,400× boundary | 63.101 | 45.235 | 72.304 |
+| CPU SIMD tile-copy framebuffer, 2,400× period-3 bulb | 68.327 | 54.196 | 72.549 |
+| CPU SIMD joined framebuffer, 2,400× boundary | 10.505 | 9.737 | 11.965 |
+| Vulkan | 57.313 | 52.993 | 61.222 |
 
 Earlier experiments measured individual compiler and renderer changes on the
 same machine. Two interleaved runs with each schedule used the same

@@ -1717,7 +1717,7 @@ error[O-LinearWalk]: walking a `task.LazyMap[Range[UInt64], UInt64, <closure>, m
  --> abandoned_map.lin:5:20
   |
 5 |     for doubled in task.lazy_map(UInt64(1)..=3, |sink n| n * 2, policy: .Threads(4)) {
-  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ it holds storage from `mem.SystemAllocator`, which must be released
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ it holds storage from `mem.SystemAllocator`, which must be released
   |
   = help: bind it, `var pending = task.lazy_map(UInt64(1)..=3, |sink n| n * 2, policy: .Threads(4))`, walk it lent with `for doubled in &pending`, then settle `pending` with `release()`
 ```
