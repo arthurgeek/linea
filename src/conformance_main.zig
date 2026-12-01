@@ -19012,15 +19012,18 @@ const OutcomeCache = struct {
     /// How one of the programs a build runs is identified.
     ///
     /// Where it resolved to on `PATH`, and what the file there is. Not its
-    /// bytes: a C compiler is a hundred megabytes, hashing it would cost more
-    /// than the runs the cache saves, and the three fields below move whenever
-    /// the binary does -- a store path changes under Nix, and a size or a
+    /// bytes for general tools: a C compiler is a hundred megabytes, hashing
+    /// it would cost more than the runs the cache saves. The fields below move
+    /// when the binary does -- a store path changes under Nix, and a size or a
     /// modification time changes under an in-place upgrade.
     const ToolStamp = struct {
         name: []const u8,
         path: ?[]const u8,
         size: u64,
         mtime: i96,
+        /// The small planner is copied out of the Nix store on installation,
+        /// so its timestamp changes without its executable changing.
+        content: ?[32]u8 = null,
     };
 
     /// Everything a case's outcome depends on beyond the emitted IR.
@@ -19065,13 +19068,17 @@ const OutcomeCache = struct {
             hashCount(&h, @intFromBool(t.path != null));
             if (t.path) |path| hashText(&h, path);
             h.update(std.mem.asBytes(&t.size));
-            // Widened first. A modification time is 96 bits in a 128-bit slot,
-            // so its own bytes carry four the value does not reach, and a key
-            // reading those is a function of the memory a stamp was built in as
-            // well as of the toolchain. One call per process hides that; two in
-            // one process disagree about a toolchain neither of them touched.
-            const mtime: i128 = t.mtime;
-            h.update(std.mem.asBytes(&mtime));
+            if (t.content) |digest| {
+                h.update(&digest);
+            } else {
+                // Widened first. A modification time is 96 bits in a 128-bit slot,
+                // so its own bytes carry four the value does not reach, and a key
+                // reading those is a function of the memory a stamp was built in as
+                // well as of the toolchain. One call per process hides that; two in
+                // one process disagree about a toolchain neither of them touched.
+                const mtime: i128 = t.mtime;
+                h.update(std.mem.asBytes(&mtime));
+            }
             salt ^= h.final();
         }
         return salt;
@@ -19174,11 +19181,26 @@ const OutcomeCache = struct {
             return .{ .name = name, .path = null, .size = 0, .mtime = 0 };
         errdefer gpa.free(path);
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+        const content: ?[32]u8 = if (tool == .target_plan) blk: {
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+            var buffer: [4096]u8 = undefined;
+            while (true) {
+                const count = file.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    else => return err,
+                };
+                hash.update(buffer[0..count]);
+            }
+            break :blk hash.finalResult();
+        } else null;
         return .{
             .name = name,
             .path = path,
             .size = stat.size,
             .mtime = stat.mtime.nanoseconds,
+            .content = content,
         };
     }
 
@@ -19397,6 +19419,53 @@ test "a tool is stamped from the file the search path leads to" {
     const nowhere = try OutcomeCache.stampOf(gpa, testing.io, "", .mlir_opt);
     defer if (nowhere.path) |p| gpa.free(p);
     try testing.expect(nowhere.path == null);
+}
+
+test "target planner outcome stamps survive identical reinstalls and notice same sized replacements" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var bin = testing.tmpDir(.{});
+    defer bin.cleanup();
+    const directory = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &bin.sub_path });
+    defer gpa.free(directory);
+    const source = "planner-source";
+    const installed = toolchain.Tool.target_plan.command();
+    try bin.dir.writeFile(io, .{ .sub_path = source, .data = "planner-A", .flags = .{ .permissions = .executable_file } });
+    const original = try bin.dir.openFile(io, source, .{});
+    defer original.close(io);
+    try original.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    try bin.dir.copyFile(source, bin.dir, installed, io, .{});
+    const copied = try bin.dir.statFile(io, installed, .{});
+    // This is the build's install operation: bytes and permissions are copied,
+    // while the destination receives a fresh timestamp on each clean runner.
+    try testing.expect(copied.mtime.nanoseconds != (try original.stat(io)).mtime.nanoseconds);
+    const previous = try bin.dir.openFile(io, installed, .{});
+    defer previous.close(io);
+    try previous.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    const before = try OutcomeCache.stampOf(gpa, io, directory, .target_plan);
+    defer if (before.path) |p| gpa.free(p);
+    try bin.dir.copyFile(source, bin.dir, installed, io, .{});
+    const reinstalled = try OutcomeCache.stampOf(gpa, io, directory, .target_plan);
+    defer if (reinstalled.path) |p| gpa.free(p);
+    try testing.expect(before.mtime != reinstalled.mtime);
+    const inputs: OutcomeCache.Inputs = .{ .runtime = null, .sanitize = null, .commands = "commands", .tools = &.{before} };
+    var same = inputs;
+    same.tools = &.{reinstalled};
+    try testing.expectEqual(OutcomeCache.saltOf(inputs), OutcomeCache.saltOf(same));
+
+    // An upgrade may retain its size and Nix's normalized timestamp.
+    try bin.dir.writeFile(io, .{ .sub_path = source, .data = "planner-B", .flags = .{ .permissions = .executable_file } });
+    try bin.dir.copyFile(source, bin.dir, installed, io, .{});
+    const replacement = try bin.dir.openFile(io, installed, .{});
+    defer replacement.close(io);
+    try replacement.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = reinstalled.mtime } } });
+    const changed = try OutcomeCache.stampOf(gpa, io, directory, .target_plan);
+    defer if (changed.path) |p| gpa.free(p);
+    try testing.expectEqual(reinstalled.size, changed.size);
+    try testing.expectEqual(reinstalled.mtime, changed.mtime);
+    var different = inputs;
+    different.tools = &.{changed};
+    try testing.expect(OutcomeCache.saltOf(inputs) != OutcomeCache.saltOf(different));
 }
 
 test "a tool is stamped from the file a run of it executes, not the first of its name" {
