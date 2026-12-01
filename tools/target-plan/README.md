@@ -35,7 +35,7 @@ without consulting the host. Deployment must pair the helper with the supported
 production compiler/toolchain; cost estimates do not certify two arbitrary LLVM
 versions have identical defaults.
 
-## Protocol 1, selection policy 1
+## Protocol 2, selection policy 1
 
 One stdin JSON object produces one stdout JSON object. Unknown object fields,
 wrong versions, invalid IDs/dependencies/types and malformed alignments are
@@ -47,7 +47,7 @@ truth, effects, arithmetic checks and refusal source paths remain caller duties.
 
 ```json
 {
-  "protocol": 1,
+  "protocol": 2,
   "policy": 1,
   "request_digest": "opaque-caller-proof-fingerprint",
   "target": {"triple": "...", "layout": "...", "cpu": null, "features": null},
@@ -81,7 +81,10 @@ language's empty-work and single-element legalization rules. A nontrivial extent
 cannot receive a plan whose width would make all execution scalar cleanup.
 
 IF is exactly1 in policy1. The target's maximum interleave is reported per
-candidate; it is not an optimum. Scheduled latency and register pressure are
+candidate; it is not an optimum. Each candidate also reports whether LLVM estimates an
+unsigned maximum cheaper than bitwise OR for 32-bit and 64-bit active-lane
+reductions at that width. The paired emitter uses this preference only for a
+nonzero test, where both reductions answer the same question. Scheduled latency and register pressure are
 explicitly `unknown`, so no estimate of latency hiding is fabricated. Extent
 bounds the candidate set; loop-control and tail costs are not modeled. Scalar
 cleanup is a required consumer strategy; its work is not included in the reported body-throughput cost. The

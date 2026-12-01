@@ -217,6 +217,13 @@ boundary measured 96.65–99.62 FPS, and the deepest boundary measured
 controls measured 99.77–100.03 FPS and 60.62–61.68 FPS at those two
 boundary views. These short runs did not establish a repeatable cadence gain.
 
+The paired SIMD loop can test its active lanes using the cheaper reduction
+reported by LLVM's target cost model. On this ARM64 run, unsigned maximum
+replaced the bitwise OR reduction. In three matched LLVM-level trials, the
+100× boundary improved from 96.55–100.96 FPS to 101.58–102.52 FPS. The
+deepest-boundary cadence ranges overlapped at 61.09–62.77 FPS and
+62.42–63.12 FPS respectively.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching

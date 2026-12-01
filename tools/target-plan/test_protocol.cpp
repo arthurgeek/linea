@@ -69,7 +69,7 @@ static Object request(const Object &target) {
   ops.push_back(op(1, "load")); ops.push_back(op(2, "broadcast"));
   ops.push_back(op(3, "add", Array{1, 2})); ops.push_back(op(4, "lt", Array{3}));
   ops.push_back(op(5, "select", Array{4, 3})); ops.push_back(op(6, "store", Array{5}));
-  return Object{{"protocol", 1}, {"policy", 1}, {"request_digest", "caller-owned-proof-digest"},
+  return Object{{"protocol", 2}, {"policy", 1}, {"request_digest", "caller-owned-proof-digest"},
                 {"target", json::Value(Object(target))}, {"regions", Array{Object{{"id", 19}, {"count", uint64_t(65536)}, {"ops", std::move(ops)}}}}};
 }
 static json::Value invoke(StringRef payload, int expected) {
@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
   ++cases;
   for (unsigned mutation = 0; mutation < 5; ++mutation) {
     auto q = request(arm); auto &region = (*q.getArray("regions"))[0];
-    if (mutation == 0) q["protocol"] = 2;
+    if (mutation == 0) q["protocol"] = 1;
     if (mutation == 1) q["extra"] = true;
     if (mutation == 2) (*region.getAsObject()->getArray("ops"))[0].getAsObject()->operator[]("deps") = Array{999};
     if (mutation == 3) (*region.getAsObject()->getArray("ops"))[0].getAsObject()->operator[]("alignment") = 3;

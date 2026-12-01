@@ -127,7 +127,20 @@ pub fn pairedCountFits(module: *const mir.Module, report: *const lanes.Report, r
     return false;
 }
 
-pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace, integer_count: bool) Error!void {
+pub const PairedReduction = struct {
+    prefer_umax_i32: bool = false,
+    prefer_umax_i64: bool = false,
+
+    fn useMaximum(self: PairedReduction, mask_bits: u8) bool {
+        return switch (mask_bits) {
+            32 => self.prefer_umax_i32,
+            64 => self.prefer_umax_i64,
+            else => false,
+        };
+    }
+};
+
+pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace, integer_count: bool, reduction: PairedReduction) Error!void {
     if (!canPairDivergent(module, report, root)) return error.UnsupportedRecipe;
     for (report.recipes, 0..) |*recipe, index| {
         if (report.plans[recipe.plan.index()].may_iterate) continue;
@@ -138,7 +151,7 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
     var current = root;
     while (true) {
         const step = pairStep(module, report, current).?;
-        try emitPairedRecipe(gpa, w, module, report, current, width, namespace, step, integer_count);
+        try emitPairedRecipe(gpa, w, module, report, current, width, namespace, step, integer_count, reduction);
         switch (step) {
             .loop => break,
             .call => |call| current = call.callee,
@@ -146,7 +159,7 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
     }
 }
 
-fn emitPairedRecipe(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace, step: PairStep, integer_count: bool) Error!void {
+fn emitPairedRecipe(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace, step: PairStep, integer_count: bool, reduction: PairedReduction) Error!void {
     const recipe = &report.recipes[root.index()];
     var packets: [2]Function = undefined;
     var initialized: usize = 0;
@@ -184,7 +197,7 @@ fn emitPairedRecipe(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mi
     try first.writeCarries(&returns, true);
     try w.writeAll(") attributes {llvm.linkage = #llvm.linkage<internal>} {\n");
     switch (step) {
-        .loop => |loop| try emitPairedLoop(gpa, w, &packets, loop, &returns, integer_count),
+        .loop => |loop| try emitPairedLoop(gpa, w, &packets, loop, &returns, integer_count, reduction),
         .call => |call| try emitPairedWrapper(gpa, &packets, call, &returns, integer_count),
     }
     try w.writeAll("    func.return ");
@@ -249,7 +262,7 @@ const UniformDivergentStep = struct {
     }
 };
 
-fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Function, loop: @import("../mir/local_values.zig").Loop, returns: *[4]Value, integer_count: bool) Error!void {
+fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Function, loop: @import("../mir/local_values.zig").Loop, returns: *[4]Value, integer_count: bool, reduction: PairedReduction) Error!void {
     const first = &packets[0];
     // The region starts a full budget, and every paired wrapper has only
     // one iterative call. No caller can spend this budget before the leaf.
@@ -285,7 +298,7 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     try w.writeAll(") {\n");
     var operations = first.primitiveEmitter();
     const active = try first.boolean("ori", Function.divergentValue("test", 0, state[0]), Function.divergentValue("test", stride, state[stride]));
-    const any = try operations.anyLane(active);
+    const any = try operations.anyLaneWithReduction(active, reduction.useMaximum(active.predicate_bits));
     const enter = within: {
         if (exact) |proof| {
             if (proof.count_result_initial != null) {
@@ -545,6 +558,10 @@ pub const Operations = struct {
     }
 
     fn anyLane(self: *Operations, mask: Value) std.Io.Writer.Error!Value {
+        return self.anyLaneWithReduction(mask, false);
+    }
+
+    fn anyLaneWithReduction(self: *Operations, mask: Value, unsigned_max: bool) std.Io.Writer.Error!Value {
         const any = self.fresh(.bool_, .uniform);
         var buffer: [40]u8 = undefined;
         var word_buffer: [40]u8 = undefined;
@@ -554,7 +571,7 @@ pub const Operations = struct {
             word.predicate_bits = mask.predicate_bits;
         }
         const word_type = self.valueType(&word_buffer, word);
-        try self.w.print("    {s} = vector.reduction <or>, {s} : {s} into {s}\n", .{ word.text(), mask.text(), self.valueType(&buffer, mask), word_type });
+        try self.w.print("    {s} = vector.reduction <{s}>, {s} : {s} into {s}\n", .{ word.text(), if (unsigned_max) "maxui" else "or", mask.text(), self.valueType(&buffer, mask), word_type });
         if (mask.predicate_bits != 1) {
             const zero = self.fresh(.bool_, .uniform);
             try self.w.print("    {s} = arith.constant 0 : {s}\n", .{ zero.text(), word_type });

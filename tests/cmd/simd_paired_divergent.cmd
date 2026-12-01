@@ -18,6 +18,15 @@ budget. The original scalar traversal handles replay and the final tail.
   $ grep -Eq '%p0_v[0-9]+ = arith[.]subf .* : vector<[0-9]+xf32>' pair.mlir
   $ grep -Eq '%p1_v[0-9]+ = arith[.]subf .* : vector<[0-9]+xf32>' pair.mlir
   $ grep -q '%pair_remaining = arith.subi' pair.mlir
+  $ grep -Eq 'vector.reduction <or>.*vector<[0-9]+xi32>' pair.mlir
+  $ mkdir arm-tools
+  $ cat > arm-tools/cc <<'WRAPPER'
+  > #!/bin/sh
+  > exec "$LINEA_REAL_CC" -target aarch64-unknown-linux-gnu -mcpu=neoverse-n1 "$@"
+  > WRAPPER
+  $ chmod +x arm-tools/cc
+  $ PATH="$PWD/arm-tools:$PATH" linea emit-mlir "$fixtures/paired_bounded.lin" > arm-pair.mlir
+  $ grep -Eq 'vector.reduction <maxui>.*vector<[0-9]+xi32>' arm-pair.mlir
   $ mlir-opt pair.mlir --convert-scf-to-cf --convert-vector-to-llvm --convert-arith-to-llvm --convert-cf-to-llvm --convert-func-to-llvm --reconcile-unrealized-casts -o pair.llvm
 
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir "$fixtures/divergent_later_packet.lin" > nested.mlir

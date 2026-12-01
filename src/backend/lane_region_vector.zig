@@ -16,6 +16,7 @@ pub const Selection = struct {
     stages: ?Stages = null,
     interleave_divergent: bool = false,
     paired_count_cast: ?mir.InstId = null,
+    paired_reduction: vector.PairedReduction = .{},
 };
 
 pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) bool {
@@ -254,7 +255,7 @@ pub fn emitClones(gpa: Allocator, writer: *std.Io.Writer, module: *const mir.Mod
         const region = selection.report.outcome.accepted;
         const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
         const emitted = if (selection.interleave_divergent)
-            vector.emitPairedScoped(gpa, writer, module, functions, functions.roots[0], selection.width, scope, selection.paired_count_cast != null)
+            vector.emitPairedScoped(gpa, writer, module, functions, functions.roots[0], selection.width, scope, selection.paired_count_cast != null, selection.paired_reduction)
         else
             vector.emitScoped(gpa, writer, module, functions, selection.width, scope, region.requiresReplay());
         emitted catch |err| switch (err) {

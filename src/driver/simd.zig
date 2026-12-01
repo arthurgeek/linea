@@ -269,6 +269,10 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                         if (candidate.vf != selection.width or candidate.max_interleave < 2) continue;
                         selection.interleave_divergent = vectors.canInterleaveDivergent(module, selection.*);
                         selection.paired_count_cast = vectors.pairedCountCast(module, selection.*);
+                        selection.paired_reduction = .{
+                            .prefer_umax_i32 = candidate.prefer_umax_i32,
+                            .prefer_umax_i64 = candidate.prefer_umax_i64,
+                        };
                         break;
                     }
                 }

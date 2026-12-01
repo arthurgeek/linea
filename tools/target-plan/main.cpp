@@ -2,6 +2,7 @@
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -27,9 +28,10 @@
 using namespace llvm;
 using Object = json::Object;
 using Array = json::Array;
+static constexpr int WireProtocol = 2;
 
 [[noreturn]] static void fail(StringRef status, StringRef reason, int code) {
-  outs() << formatv("{0}\n", json::Value(Object{{"protocol", 1}, {"status", status}, {"reason", reason}}));
+  outs() << formatv("{0}\n", json::Value(Object{{"protocol", WireProtocol}, {"status", status}, {"reason", reason}}));
   std::exit(code);
 }
 static void require(bool condition, StringRef reason) {
@@ -142,6 +144,15 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
   }
   return result;
 }
+// An unsigned maximum and a bitwise OR both vanish precisely when every
+// lane is zero. Compare their target costs for the actual mask shape.
+static bool preferMaximumReduction(unsigned lanes, unsigned bits, LLVMContext &ctx,
+                                   const TargetTransformInfo &tti) {
+  auto *ty = FixedVectorType::get(IntegerType::get(ctx, bits), lanes);
+  const auto bitwise = tti.getArithmeticReductionCost(Instruction::Or, ty, std::nullopt);
+  const auto maximum = tti.getMinMaxReductionCost(Intrinsic::vector_reduce_umax, ty);
+  return bitwise.isValid() && maximum.isValid() && maximum < bitwise;
+}
 int main() {
   auto buffer = MemoryBuffer::getSTDIN();
   if (!buffer) fail("tool_error", "stdin_read_failed", 4);
@@ -150,7 +161,7 @@ int main() {
   auto *q = parsed->getAsObject();
   require(q != nullptr, "expected_object");
   keys(*q, {"protocol", "policy", "request_digest", "target", "regions"});
-  require(q->getInteger("protocol") == 1 && q->getInteger("policy") == 1, "unsupported_version");
+  require(q->getInteger("protocol") == WireProtocol && q->getInteger("policy") == 1, "unsupported_version");
   const auto digest = string(*q, "request_digest").str();
   require(!digest.empty(), "empty_request_digest");
   const auto *target = q->getObject("target");
@@ -255,7 +266,10 @@ int main() {
       const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.widest, r.count);
       for (unsigned vf = 2; vf <= cap; vf *= 2) {
         auto c = cost(r, vf, ctx, tti);
-        candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()}, {"max_interleave", tti.getMaxInterleaveFactor(ElementCount::getFixed(vf))}});
+        candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()},
+                                    {"max_interleave", tti.getMaxInterleaveFactor(ElementCount::getFixed(vf))},
+                                    {"prefer_umax_i32", preferMaximumReduction(vf, 32, ctx, tti)},
+                                    {"prefer_umax_i64", preferMaximumReduction(vf, 64, ctx, tti)}});
         if (c.valid && (!bestVF || (__int128(c.value) * bestVF < __int128(best.value) * vf))) { best = c; bestVF = vf; }
         if (vf > std::numeric_limits<unsigned>::max() / 2) break;
       }
@@ -274,6 +288,6 @@ int main() {
     plans.push_back(std::move(output));
   }
   Object echoedTarget{{"triple", triple}, {"layout", layout}, {"cpu", cpu.empty() && !target->getString("cpu") ? json::Value(nullptr) : json::Value(cpu)}, {"features", features.empty() && !target->getString("features") ? json::Value(nullptr) : json::Value(features)}};
-  outs() << formatv("{0}\n", json::Value(Object{{"protocol", 1}, {"policy", 1}, {"status", "ok"}, {"request_digest", digest}, {"target", std::move(echoedTarget)}, {"target_identity", identity}, {"helper_build_id", LINEA_TARGET_PLAN_BUILD_ID}, {"llvm_version", LLVM_VERSION_STRING}, {"semantic_legality_certified", false}, {"fixed_register_bits", registerBits.getKnownMinValue()}, {"regions", std::move(plans)}}));
+  outs() << formatv("{0}\n", json::Value(Object{{"protocol", WireProtocol}, {"policy", 1}, {"status", "ok"}, {"request_digest", digest}, {"target", std::move(echoedTarget)}, {"target_identity", identity}, {"helper_build_id", LINEA_TARGET_PLAN_BUILD_ID}, {"llvm_version", LLVM_VERSION_STRING}, {"semantic_legality_certified", false}, {"fixed_register_bits", registerBits.getKnownMinValue()}, {"regions", std::move(plans)}}));
   return 0;
 }
