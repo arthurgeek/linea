@@ -83,8 +83,11 @@ The original window cases measure RGBA generation and assembly into a
 vector. The framebuffer CPU and SIMD cases measure the tile-copy path with
 `write_cpu_frame`. They retain the axes, palette, framebuffer and CPU
 carriers between frames. They compute every row, including at the initial
-viewport. The joined-framebuffer case measures the direct pixel writes that
-the interactive renderer uses for views away from the real axis.
+viewport. In the tile-copy and retained-vector SIMD cases, the first chunk
+of each worker retains the request. Later chunks arrive through a session
+with an ordinary payload schema and use the scalar specialization.
+The joined-framebuffer case passes qualified coordinate views to the workers
+and measures the direct pixel writes the interactive renderer uses.
 The boundary case uses the maximum-zoom viewport described below. The
 period-3 bulb case covers another maximum-zoom viewport, where the benchmark
 kernel executes all 64 recurrence steps for every pixel. Each framebuffer
