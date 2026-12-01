@@ -313,7 +313,11 @@ lanes that exit before the backedge. Both cases require an initial value
 whose bits survive the integer round trip, which excludes negative zero.
 The verifier combines the exact counter bound with the counts returned by
 wrappers. A lookup of that converted count uses an all-active gather mask
-when the largest result fits the table.
+when the largest result fits the table. The same proof keeps the conversion
+within 32 bits if the selected width uses a single packet. A gather can use
+a 32-bit signed address displacement when the largest element offset fits
+in that width. Its mask still excludes out-of-range lanes. The target
+planner costs the published conversion and offset widths.
 The counts are already complete when the uniform guard becomes false, so
 that guard can stop the paired loop directly.
 The shared induction also uses an integer in this case. Any source use of

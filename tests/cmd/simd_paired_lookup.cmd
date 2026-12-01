@@ -14,6 +14,7 @@ replays there and reports the scalar failure.
   $ PATH="$PWD/cross-tools:$PATH" linea dump-mlir --function=lookup "$source" > pair.mlir
   $ grep -Eq 'func.call @linea[.]lanes[.].*[.]p2\(' pair.mlir
   $ awk '/= arith[.]constant dense<true>/ { full[$1] = 1 } /llvm[.]intr[.]masked[.]gather/ { sub(/,$/, "", $5); if (full[$5]) proven = 1 } END { exit !proven }' pair.mlir
+  $ grep -Eq 'llvm[.]getelementptr .*[,:] vector<[0-9]+xi32>.*vector<[0-9]+x!llvm.ptr>' pair.mlir
   $ grep -Eq 'llvm[.]store .*vector<' pair.mlir
 
   $ mkdir no-vectorizers; cp "$fixtures/no_vectorizers_cc.sh" no-vectorizers/cc; chmod +x no-vectorizers/cc
@@ -30,3 +31,12 @@ replays there and reports the scalar failure.
   >     sed 's/invalid[.]lin/scalar.lin/g' invalid.err > normalized.err
   >     cmp scalar.err normalized.err || exit 1
   > done
+
+The exact count proof also applies when the final block has room for one
+more packet but cannot fit a pair. The unpaired conversion stays narrow.
+
+  $ sed 's/33/38/g; s/UInt64(35)/UInt64(40)/; s/output\[34\]/output[39]/' "$source" > single.lin
+  $ PATH="$PWD/cross-tools:$PATH" linea dump-mlir --function=lookup single.lin > single.mlir
+  $ ! grep -Eq 'func.call @linea[.]lanes[.].*[.]p2\(' single.mlir
+  $ grep -Eq 'arith[.]fptoui .* : vector<[0-9]+xf32> to vector<[0-9]+xi32>' single.mlir
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 single.lin

@@ -571,7 +571,7 @@ pub const Operations = struct {
         return value;
     }
 
-    fn allLanes(self: *Operations) std.Io.Writer.Error!Value {
+    pub fn allLanes(self: *Operations) std.Io.Writer.Error!Value {
         const mask = self.fresh(.bool_, .varying);
         var buffer: [40]u8 = undefined;
         try self.w.print("    {s} = arith.constant dense<true> : {s}\n", .{ mask.text(), self.valueType(&buffer, mask) });
@@ -996,11 +996,12 @@ fn floatBound(operations: *Operations, value: Value, ty: []const u8, bound: f64)
     return result;
 }
 
-fn floatToInteger(operations: *Operations, result: Value, raw: Value) ComputationError!Value {
+pub fn floatToInteger(operations: *Operations, result: Value, raw: Value, narrow: bool) ComputationError!Value {
     const integer = result.ty.integerInfo().?;
+    const bits = if (narrow) @min(integer.bits, 32) else integer.bits;
     const input = try operations.promote(raw, result.role);
     const width = input.ty.floatBits().?;
-    const bounds = floating.FloatToIntBounds.of(integer.signed, integer.bits, width);
+    const bounds = floating.FloatToIntBounds.of(integer.signed, bits, width);
     var float_buffer: [40]u8 = undefined;
     const float_ty = operations.valueType(&float_buffer, input);
     const upper = try floatBound(operations, input, float_ty, bounds.upper);
@@ -1025,7 +1026,7 @@ fn floatToInteger(operations: *Operations, result: Value, raw: Value) Computatio
     else
         try w.print("    {s} = arith.select {s}, {s}, {s} : {s}\n", .{ safe.text(), failure.text(), zero.text(), input.text(), float_ty });
     var converted = result;
-    if (integer.bits <= 32) {
+    if (bits <= 32) {
         converted = operations.fresh(result.ty, result.role);
         converted.integer_bits = 32;
     }
@@ -1033,7 +1034,7 @@ fn floatToInteger(operations: *Operations, result: Value, raw: Value) Computatio
     try w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
         converted.text(), if (integer.signed) "fptosi" else "fptoui", safe.text(), float_ty, conversion_ty,
     });
-    if (integer.bits <= 32) try w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
+    if (bits <= 32) try w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
         result.text(), if (integer.signed) "extsi" else "extui", converted.text(), conversion_ty, operations.valueType(&result_buffer, result),
     });
     return failure;
@@ -1097,7 +1098,7 @@ pub fn checkedValue(operations: *Operations, kind: mir.TrapKind, raw: Value, ty:
 pub fn computation(operations: *Operations, f: *const mir.Mir, id: mir.InstId, result: Value, operands: [2]?Value, overflow: ?*?Value) ComputationError!?Value {
     const tag = f.tagOf(id);
     if (result.ty.integerInfo() != null) {
-        if (tag == .float_to_int) return try floatToInteger(operations, result, operands[0].?);
+        if (tag == .float_to_int) return try floatToInteger(operations, result, operands[0].?, false);
         if (tag == .div or tag == .rem) return integerDivision(operations, tag, result, operands);
         if (tag == .neg) {
             const zero = try integerConstant(operations, result, 0);

@@ -15,11 +15,20 @@ pub const Selection = struct {
     width: u32,
     stages: ?Stages = null,
     interleave_divergent: bool = false,
-    paired_count: ?PairedCount = null,
+    exact_count: ?ExactCount = null,
     paired_reduction: vector.PairedReduction = .{},
 };
 
 pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) bool {
+    if (!supportsInterleaving(module, selection)) return false;
+    const region = selection.report.outcome.accepted;
+    if (selection.width > std.math.maxInt(u32) / 2 or selection.width < 2) return false;
+    const group_width = selection.width * 2;
+    if (region.count < group_width or region.count % group_width >= selection.width) return false;
+    return true;
+}
+
+fn supportsInterleaving(module: *const mir.Module, selection: Selection) bool {
     const region = selection.report.outcome.accepted;
     if (selection.stages != null or region.runtime_bound != null or region.conditional or
         !region.checked_calls or region.calls.len != 1) return false;
@@ -29,9 +38,6 @@ pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) b
         .check => if (function.checkOf(id).kind != .index_out_of_bounds) return false,
         else => return false,
     };
-    if (selection.width > std.math.maxInt(u32) / 2 or selection.width < 2) return false;
-    const group_width = selection.width * 2;
-    if (region.count < group_width or region.count % group_width >= selection.width) return false;
     // Rollback can repeat the first packet if the second exhausts its
     // budget. Fresh writes stay private, and a borrowed destination reaches
     // paired execution only after the whole written interval is guarded.
@@ -47,22 +53,26 @@ pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) b
     return functions.recipes[root.index()].result == .varying and vector.canPairDivergent(module, &functions, root);
 }
 
-pub const PairedCount = struct {
+pub const ExactCount = struct {
     conversion: mir.InstId,
     maximum: u32,
 
-    fn provesIndex(self: PairedCount, f: *const mir.Mir, region: regions.Region, check: mir.InstId) bool {
+    pub fn provesIndex(self: ExactCount, f: *const mir.Mir, region: regions.Region, check: mir.InstId) bool {
         const effect = f.checkOf(check);
-        if (effect.kind != .index_out_of_bounds or f.tagOf(effect.value) != .cmp_lt) return false;
-        const comparison = f.binaryOf(effect.value);
+        return effect.kind == .index_out_of_bounds and self.provesComparison(f, region, effect.value);
+    }
+
+    pub fn provesComparison(self: ExactCount, f: *const mir.Mir, region: regions.Region, id: mir.InstId) bool {
+        if (f.tagOf(id) != .cmp_lt) return false;
+        const comparison = f.binaryOf(id);
         if (f.tagOf(comparison.rhs) != .constant or f.typeOf(comparison.rhs) != .u64) return false;
         const index = region.loads[comparison.lhs.index()] orelse comparison.lhs;
         return index == self.conversion and self.maximum < f.constantOf(comparison.rhs);
     }
 };
 
-pub fn pairedCount(module: *const mir.Module, selection: Selection) ?PairedCount {
-    if (!selection.interleave_divergent) return null;
+pub fn exactCount(module: *const mir.Module, selection: Selection) ?ExactCount {
+    if (!supportsInterleaving(module, selection)) return null;
     const region = selection.report.outcome.accepted;
     const call = region.calls[0];
     const f = module.functionOf(selection.function);
@@ -281,7 +291,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             if (functions.outcome != .accepted or functions.roots.len != region.calls.len or @import("lane_vector.zig").unsupported(module, functions) != null) return .{ .row = row, .reason = .helper };
         } else if (region.calls.len != 0) return .{ .row = row, .reason = .helper };
         if (selection.interleave_divergent and !canInterleaveDivergent(module, selection)) return .{ .row = row, .reason = .shape };
-        if (selection.paired_count != null and !std.meta.eql(selection.paired_count, pairedCount(module, selection))) return .{ .row = row, .reason = .shape };
+        if (selection.exact_count != null and !std.meta.eql(selection.exact_count, exactCount(module, selection))) return .{ .row = row, .reason = .shape };
     }
     return null;
 }
@@ -291,7 +301,7 @@ pub fn emitClones(gpa: Allocator, writer: *std.Io.Writer, module: *const mir.Mod
         const region = selection.report.outcome.accepted;
         const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
         const emitted = if (selection.interleave_divergent)
-            vector.emitPairedScoped(gpa, writer, module, functions, functions.roots[0], selection.width, scope, selection.paired_count != null, selection.paired_reduction)
+            vector.emitPairedScoped(gpa, writer, module, functions, functions.roots[0], selection.width, scope, selection.exact_count != null, selection.paired_reduction)
         else
             vector.emitScoped(gpa, writer, module, functions, selection.width, scope, region.requiresReplay());
         emitted catch |err| switch (err) {
@@ -327,14 +337,18 @@ fn accessType(buffer: *[40]u8, width: ?u32, value: vector.Value, bytes: u64) std
 fn loadIndexed(operations: *vector.Operations, access: regions.Access, header: u32, values: []const ?vector.Value, mask: ?vector.Value, result: vector.Value, storage_type: []const u8) vector.ComputationError!void {
     const indexed = access.indexed.?;
     var index = try operations.promote(values[indexed.index.index()].?, .varying);
-    if (index.integer_bits == 32) {
-        const wide = operations.fresh(.u64, .varying);
-        var narrow_buffer: [40]u8 = undefined;
-        var wide_buffer: [40]u8 = undefined;
-        try operations.w.print("    {s} = arith.extui {s} : {s} to {s}\n", .{
-            wide.text(), index.text(), operations.valueType(&narrow_buffer, index), operations.valueType(&wide_buffer, wide),
+    const offset_bits = access.indexedOffsetBits();
+    if (index.integer_bits != offset_bits) {
+        var converted = operations.fresh(.u64, .varying);
+        converted.integer_bits = offset_bits;
+        var from_buffer: [40]u8 = undefined;
+        var to_buffer: [40]u8 = undefined;
+        try operations.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
+            converted.text(),                            if (offset_bits == 32) "trunci" else "extui",
+            index.text(),                                operations.valueType(&from_buffer, index),
+            operations.valueType(&to_buffer, converted),
         });
-        index = wide;
+        index = converted;
     }
     const predicate = try operations.promote(values[indexed.check.index()].?, .varying);
     const active = if (mask) |guard| try vector.combineMask(operations, "andi", predicate, guard) else predicate;
@@ -806,13 +820,25 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 continue;
             }
             const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), region.roles[id.index()].?);
-            if (selection.paired_count != null and selection.paired_count.?.conversion == id) {
-                const count = values[f.unaryOf(id).index()].?;
-                values[id.index()] = count;
-                values[id.index()].?.ty = result.ty;
-                std.debug.assert(region.checked[next_check] == id);
-                next_check += 1;
-                continue;
+            if (selection.exact_count) |count| {
+                if (count.conversion == id) {
+                    const input = values[f.unaryOf(id).index()].?;
+                    if (selection.interleave_divergent) {
+                        values[id.index()] = input;
+                        values[id.index()].?.ty = result.ty;
+                    } else {
+                        const failure = try vector.floatToInteger(&operations, result, input, true);
+                        try vector.recordFailure(&operations, &failed, active, failure);
+                        values[id.index()] = result;
+                    }
+                    std.debug.assert(region.checked[next_check] == id);
+                    next_check += 1;
+                    continue;
+                }
+                if (count.provesComparison(f, region, id)) {
+                    values[id.index()] = try operations.allLanes();
+                    continue;
+                }
             }
             switch (f.tagOf(id)) {
                 .check => {
@@ -822,12 +848,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     if (next_check < region.checked.len and region.checked[next_check] == id) {
                         const check = f.checkOf(id);
                         const raw = values[operand.index()].?;
-                        if (selection.paired_count != null and selection.paired_count.?.provesIndex(f, region, id)) {
-                            const proven = operations.fresh(.bool_, .varying);
-                            var buffer: [40]u8 = undefined;
-                            try writer.print("    {s} = arith.constant dense<true> : {s}\n", .{ proven.text(), operations.valueType(&buffer, proven) });
-                            values[id.index()] = proven;
-                        } else {
+                        if (selection.exact_count == null or !selection.exact_count.?.provesIndex(f, region, id)) {
                             const tested = try vector.checkedValue(&operations, check.kind, raw, result.ty, if (arithmetic_failures.get(operand)) |flag| flag.? else null);
                             values[id.index()] = tested.value;
                             try vector.recordFailure(&operations, &failed, active, tested.failure);
@@ -846,7 +867,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     const supplied = try gpa.alloc(Value, arguments.len);
                     defer gpa.free(supplied);
                     for (arguments, supplied, callee.parameters) |argument, *value, role| value.* = try operations.promote(values[argument.index()].?, role);
-                    const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, if (selection.paired_count != null) .u64 else f.typeOf(id), callee.result);
+                    const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, if (selection.interleave_divergent and selection.exact_count != null) .u64 else f.typeOf(id), callee.result);
                     const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
                     const invoked = if (selection.interleave_divergent)
                         try operations.pairedCall(gpa, root, scope, answer, supplied, budget.?)

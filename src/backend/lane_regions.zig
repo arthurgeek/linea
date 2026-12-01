@@ -64,6 +64,13 @@ pub const Access = struct {
         return indexed;
     }
 
+    /// The gather mask suppresses addresses for invalid lanes. Every valid
+    /// byte displacement must fit the GEP's signed index width.
+    pub fn indexedOffsetBits(self: Access) u8 {
+        std.debug.assert(self.indexed != null);
+        return if (self.extent - self.bytes <= std.math.maxInt(i32)) 32 else 64;
+    }
+
     /// An unconditional constant-element read of an immutable array may
     /// supply the same scalar to every lane. Its complete input range still
     /// participates in the disjointness check for borrowed writes.
