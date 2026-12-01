@@ -42,6 +42,24 @@ out-of-range wrapper exit retains the checked conversion and scalar replay.
   $ if grep -Eq 'arith[.](uitofp|fptoui) .* : vector<' wrapped.mlir; then exit 1; fi
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 wrapped.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 wrapped.lin
+
+When the target admits four independent packets, a proved bounded count can
+fill that schedule while a short extent still uses its original group.
+
+  $ mkdir four-packet-tools
+  $ cat > four-packet-tools/cc <<'WRAPPER'
+  > #!/bin/sh
+  > exec "$LINEA_REAL_CC" -target arm64-apple-macosx14.0.0 -mcpu=apple-m1 "$@"
+  > WRAPPER
+  $ chmod +x four-packet-tools/cc
+  $ PATH="$PWD/four-packet-tools:$PATH" linea emit-mlir wrapped.lin > wider.mlir
+  $ grep -Eq 'func.call @linea[.]lanes[.].*[.]w8[.]p2[(]' wider.mlir
+  $ sed -e 's/33/9/g' -e 's/\[20\]/[8]/g' wrapped.lin > short.lin
+  $ PATH="$PWD/four-packet-tools:$PATH" linea emit-mlir short.lin > short.mlir
+  $ grep -Eq 'func.call @linea[.]lanes[.].*[.]w4[.]p2[(]' short.mlir
+
+Additional counter representations and wrapper exits preserve their previous
+conversion and replay behavior.
   $ sed 's/Float32/Float64/g' wrapped.lin > double-count.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 double-count.lin
   $ sed 's/^    advance(start)$/    advance(start) + 0.5/' wrapped.lin > observed.lin

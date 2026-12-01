@@ -252,6 +252,17 @@ together and alternates between distant bands. This spreads expensive
 boundary regions across the task map's initial chunks. The order of pixel
 writes can change because each tile owns a distinct destination rectangle.
 
+When LLVM reports capacity for four packets, the compiler can use it for
+the proved bounded integer counts in this renderer. In two matched runs
+per build at 1920 × 1536 on the M1 Pro, the 100× boundary went from
+111.23 FPS to 119.96–120.00 FPS. At the 2,400× boundary, median frame
+generation fell from 15.20–15.21 ms to 10.76–10.77 ms. Actual frame
+cadence rose from 63.99–64.71 FPS to 91.93–92.14 FPS, with frame
+intervals of 12.13–12.33 ms at p90. The initial, 4×, 16×, maximum-zoom
+interior and maximum-zoom exterior views each measured about 120 FPS
+in a single run. A separate compiler suite was running on the machine
+during the comparison.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching
