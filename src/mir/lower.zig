@@ -5971,7 +5971,7 @@ const Lowerer = struct {
                 @panic("compiler defect: an erased closure's generated body was never discovered");
             return self.b.addFunctionAddr(self.block, ty, span, FunctionId.at(generated.index()));
         }
-        if (d == self.library.raw.span or d == self.library.raw.buffer_span or d == self.library.raw.subspan or d == self.library.raw.slice_place or d == self.library.raw.view_place or self.library.raw.processText(d) != null)
+        if (d == self.library.raw.span or d == self.library.raw.buffer_span or d == self.library.raw.subspan or d == self.library.raw.slice_place or d == self.library.raw.slice_flatten or d == self.library.raw.view_place or self.library.raw.processText(d) != null)
             return self.spanIntrinsic(d, ty, settled, args.items, span);
         if (d == self.library.raw.take or d == self.library.raw.put or d == self.library.raw.place) {
             const element = settled[0];
@@ -6082,11 +6082,19 @@ const Lowerer = struct {
             return self.buildSpan(ty, address, len, span);
         }
         const element = if (d == raw.buffer_span) TypeId.u8 else type_args[0];
-        const stride = try self.emit(.constant, .u64, span, .{ .constant = self.types().layoutOf(element).size });
         const owner = args[0];
         const owner_ty = self.b.insts.items(.ty)[owner.index()];
         const address = try self.fieldValue(owner, owner_ty, "at", span);
         const physical_len = try self.fieldValue(owner, owner_ty, "len", span);
+        if (d == raw.slice_flatten) {
+            // Inline arrays use the element stride, so flattening changes
+            // the logical length without moving or retyping storage bytes.
+            const width = try self.emit(.constant, .u64, span, .{ .constant = self.types().concreteCount(type_args[1]) });
+            const count = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = physical_len, .rhs = width } });
+            _ = try self.check(count, .u64, span, .overflow);
+            return self.buildSpan(ty, address, count, span);
+        }
+        const stride = try self.emit(.constant, .u64, span, .{ .constant = self.types().layoutOf(element).size });
         const live = if (d == raw.span) args[1] else physical_len;
         const start = if (d == raw.span) args[2] else args[1];
         if (d == raw.slice_place or d == raw.view_place) {

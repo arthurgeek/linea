@@ -24119,6 +24119,17 @@ const Checker = struct {
                 self.ast.declWherePredicates(d).len == 0 and ps.len == 1 and ps[0].convention == .inout and ps[0].default == .none and
                 result == .unit and try self.declaredParamType(d, 0) == self.param_types[d.index()][0];
         }
+        if (d == raw.slice_flatten) {
+            if (tps[0].kind != .type or tps[1].kind != .length or ps.len != 1 or ps[0].convention != .read or ps[0].default != .none) return false;
+            const element = self.param_types[d.index()][0];
+            const row = try self.builder.arrayOfLength(element, self.param_types[d.index()][1]);
+            const owner = try self.declaredParamType(d, 0);
+            const owner_args = self.builder.appliedTo(owner);
+            const result_args = self.builder.appliedTo(result);
+            const types = self.builder.view();
+            return raw.slice != .none and types.declOfType(owner) == raw.slice and owner_args.len == 1 and owner_args[0] == row and
+                types.declOfType(result) == raw.slice and result_args.len == 1 and result_args[0] == element;
+        }
         if (d == raw.array_filled) {
             // `array_filled[T: Copyable, let n: UInt64](value: T) -> [T; n]`.
             const element = self.param_types[d.index()][0];

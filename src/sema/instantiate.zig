@@ -6527,7 +6527,8 @@ const RequestBody = struct {
             }
         }
         if (normal.target == .array_view or
-            (normal.target == .declared and normal.target.declared == flow.typing.raw_accesses.subspan))
+            (normal.target == .declared and (normal.target.declared == flow.typing.raw_accesses.subspan or
+                normal.target.declared == flow.typing.raw_accesses.slice_flatten)))
         {
             // A checked view retains the source storage. Offsets and lengths do
             // not carry element execution intent into the resulting descriptor.

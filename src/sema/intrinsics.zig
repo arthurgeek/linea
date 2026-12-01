@@ -308,6 +308,7 @@ pub const RawAccesses = struct {
     span: DeclId = .none,
     buffer_span: DeclId = .none,
     subspan: DeclId = .none,
+    slice_flatten: DeclId = .none,
     slice_place: DeclId = .none,
     /// `mem.View`, a writable view of a contiguous run of elements another
     /// value owns, and `view_place`, which names one of its elements in place
@@ -487,6 +488,7 @@ pub const RawAccesses = struct {
             .span = rawAccessDecl(program, ast, "slot_span", 4),
             .buffer_span = rawAccessDecl(program, ast, "buffer_span", 3),
             .subspan = rawAccessDecl(program, ast, "slice_subspan", 3),
+            .slice_flatten = rawAccessDecl(program, ast, "slice_flatten", 1),
             .slice_place = rawAccessDecl(program, ast, "slice_place", 2),
             .view = structIn(program, ast, "mem", "View"),
             .view_place = rawAccessDecl(program, ast, "view_place", 2),
@@ -905,7 +907,7 @@ pub const RawAccesses = struct {
     };
 
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or d == self.stride or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or d == self.stride or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries
