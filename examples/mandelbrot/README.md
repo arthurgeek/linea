@@ -111,6 +111,12 @@ Four matched boundary runs per build ranged from 19.44–21.95 ms with the
 countdown and 19.33–22.92 ms with the bound. These runs did not show a
 repeatable frame-generation speedup from the countdown removal alone.
 
+With shared scalar induction, two matched boundary runs took 18.65–18.87 ms,
+compared with 19.59–22.15 ms for paired packets with separate vector counters.
+The ordinary CPU control took 24.56–25.02 ms in the shared-induction runs and
+25.49–28.28 ms in the controls, so these runs show the current frame time
+more clearly than they isolate the size of the speedup.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching
