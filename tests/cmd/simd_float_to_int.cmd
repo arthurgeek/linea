@@ -31,3 +31,35 @@ Conversion checks after a divergent helper preserve paired execution.
   $ linea emit-mlir paired-byte.lin > paired-byte.mlir
   $ grep -Eq 'func.call @linea[.]lanes[.].*[.]p2\(' paired-byte.mlir
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 paired-byte.lin
+
+When all exits of a bounded paired helper fit the integer destination, the
+packet carries the count as an integer through its wrapper and cast. An
+out-of-range wrapper exit retains the checked conversion and scalar replay.
+
+  $ cp "$fixtures/paired_count_cast.lin" wrapped.lin
+  $ linea emit-mlir wrapped.lin > wrapped.mlir
+  $ grep -Eq 'func.call @linea[.]lanes[.].*[.]p2\(' wrapped.mlir
+  $ if grep -Eq 'arith[.](uitofp|fptoui) .* : vector<' wrapped.mlir; then exit 1; fi
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 wrapped.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 wrapped.lin
+  $ sed 's/Float32/Float64/g' wrapped.lin > double-count.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 double-count.lin
+  $ sed 's/^    advance(start)$/    advance(start) + 0.5/' wrapped.lin > observed.lin
+  $ linea emit-mlir observed.lin > observed.mlir
+  $ grep -Eq 'arith[.]fptoui .* : vector<' observed.mlir
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 observed.lin
+  $ sed -e 's/return limit()/return 256.0/' -e 's/Float32(index) - 5.0/0.0/' -e 's/let ordinary = apply(bench.black_box(copy(values)))/let ordinary: [UInt8; 33] = mem.filled(0)/' wrapped.lin > overflow.lin
+  $ linea emit-mlir overflow.lin > overflow.mlir
+  $ grep -Eq 'arith[.]fptoui .* : vector<' overflow.mlir
+  $ if PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O3 overflow.lin > overflow.out 2> overflow.err; exit "$?"' 2>/dev/null; then exit 1; fi
+  $ grep -q 'linea: value out of range for its type' overflow.err
+
+A checked conversion inside the divergent helper must still trap. The paired
+schedule admits helpers whose iteration and calls cannot fail arithmetically.
+
+  $ sed -e 's/x += 1.0/x += Float32(UInt8(x))/' -e 's/let ordinary = apply(bench.black_box(copy(values)))/let ordinary: [Float32; 33] = mem.filled(0.0)/' "$fixtures/paired_bounded.lin" > inner-cast.lin
+  $ linea emit-mlir inner-cast.lin > inner-cast.mlir
+  $ if grep -Eq 'func.call @linea[.]lanes[.].*[.]p2\(' inner-cast.mlir; then exit 1; fi
+  $ grep -Eq 'arith[.]fptoui .* : vector<' inner-cast.mlir
+  $ if PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O3 inner-cast.lin > inner-cast.out 2> inner-cast.err; exit "$?"' 2>/dev/null; then exit 1; fi
+  $ grep -q 'linea: value out of range for its type' inner-cast.err

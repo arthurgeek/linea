@@ -111,7 +111,21 @@ fn floatLiteral(f: *const mir.Mir, value: SourceValue) ?f64 {
     return f.floatConstantOf(value.instruction);
 }
 
-fn exactCount(value: f64) ?u32 {
+/// Read a literal or the literal returned by a selected nullary helper.
+pub fn selectedFloatLiteral(module: *const mir.Module, plan: *const FunctionPlan, id: mir.InstId) ?f64 {
+    const f = module.functionOf(plan.function);
+    const source = instructionSource(f, plan, id);
+    if (floatLiteral(f, source)) |value| return value;
+    if (source != .instruction or f.tagOf(source.instruction) != .call) return null;
+    const target = plan.targets[source.instruction.index()];
+    if (target == .none) return null;
+    const callee = module.functionOf(target);
+    const ret = callee.terminatorOf(callee.entry);
+    if (callee.param_count != 0 or callee.blocks.len != 1 or f.typeOf(id) != callee.return_type or callee.tagOf(ret) != .ret) return null;
+    return floatLiteral(callee, .{ .instruction = callee.unaryOf(ret) });
+}
+
+pub fn exactCount(value: f64) ?u32 {
     // Both Float32 and Float64 represent every integer in this range.
     if (!(value >= 0 and value <= 0x1p24) or @trunc(value) != value) return null;
     return @intFromFloat(value);
@@ -151,16 +165,7 @@ pub fn divergentInduction(module: *const mir.Module, plan: *const FunctionPlan, 
     const rhs = instructionSource(f, plan, update.rhs);
     const increment = if (lhs == .join and lhs.join == counter.join) rhs else if (rhs == .join and rhs.join == counter.join) lhs else return null;
     if ((floatLiteral(f, increment) orelse return null) != 1.0) return null;
-    const limit_source = instructionSource(f, plan, comparison.rhs);
-    const limit = floatLiteral(f, limit_source) orelse call: {
-        if (limit_source != .instruction or f.tagOf(limit_source.instruction) != .call) return null;
-        const target = plan.targets[limit_source.instruction.index()];
-        if (target == .none) return null;
-        const callee = module.functionOf(target);
-        const ret = callee.terminatorOf(callee.entry);
-        if (callee.param_count != 0 or callee.blocks.len != 1 or f.typeOf(comparison.rhs) != callee.return_type or callee.tagOf(ret) != .ret) return null;
-        break :call floatLiteral(callee, .{ .instruction = callee.unaryOf(ret) }) orelse return null;
-    };
+    const limit = selectedFloatLiteral(module, plan, comparison.rhs) orelse return null;
     const end = exactCount(limit) orelse return null;
     return .{
         .counter = counter.join,

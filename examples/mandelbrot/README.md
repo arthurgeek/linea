@@ -209,6 +209,14 @@ SIMD packet and kept four lanes per packet. In four matched runs per build,
 the 100× boundary rose from 96.97–98.50 FPS to 99.13–100.38 FPS. The
 deepest-boundary cadence ranges overlapped.
 
+Keeping proven escape counts as integers through the paired helper and
+palette lookup removed both floating-point casts from the packed path. In
+two matched runs at 1920 × 1536, opening cadence held at 120 FPS. The 100×
+boundary measured 96.65–99.62 FPS, and the deepest boundary measured
+61.80–63.40 FPS with a complete-frame p90 of 17.42–17.75 ms. The paired
+controls measured 99.77–100.03 FPS and 60.62–61.68 FPS at those two
+boundary views. These short runs did not establish a repeatable cadence gain.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching
