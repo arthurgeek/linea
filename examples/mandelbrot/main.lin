@@ -146,7 +146,8 @@ fn prepare_coordinates(inout axes: FrameAxes, view: fractal.Viewport, width: UIn
     .Ok(())
 }
 
-let rows_per_work: UInt64 = 4
+// Reuse each copied horizontal tile across the rows of one work item.
+let rows_per_work: UInt64 = 16
 
 let bytes_per_row: UInt64 = tile_width * 4
 
@@ -783,7 +784,7 @@ test "window samples use the drawable and optional supersampling doubles each ax
 }
 
 test "direct frame writes match the ordinary renderer across partial tiles and reuse" {
-    let size = Dimensions { width = 259, height = 13 }
+    let size = Dimensions { width = 259, height = 35 }
     let initial = fractal.Viewport.initial()
     let panned = initial.pan(0.2, 0.15, 1.3)
     let execution = io.Loop.open(carriers: env.available_parallelism()).unwrap()

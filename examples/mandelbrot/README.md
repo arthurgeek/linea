@@ -165,6 +165,19 @@ the deepest boundary. Two interleaved runs per build used the physical
 The complete-frame time includes SDL upload and presentation. Cadence counts
 completed frames over elapsed wall time.
 
+With 256-pixel-wide tiles, increasing a job from four to sixteen rows
+reduced the off-axis work list from 3,072 entries to 768. Each retained-frame
+run used the physical 1920 × 1536 drawable, discarded five warmup frames
+and measured the next 120.
+
+| Viewport | Four-row median generation | Sixteen-row median generation | Four-row cadence | Sixteen-row cadence |
+| --- | ---: | ---: | ---: | ---: |
+| Initial, mirrored | 3.87 ms | 2.81–2.99 ms | 120.00–120.03 FPS | 119.13–119.92 FPS |
+| Maximum-zoom boundary | 15.06–15.13 ms | 14.28–14.87 ms | 58.27–58.64 FPS | 59.03–61.15 FPS |
+
+The boundary median complete frame fell from 16.84–16.94 ms to
+16.09–16.66 ms. The sixteen-row p90 ranged from 17.41 to 18.23 ms.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching
@@ -208,5 +221,5 @@ interval.
 
 The fixed four-worker run let each `task.map` worker take multiple items
 during a frame. The retained-output timing was 74.791 ms for one row per work
-item and 75.929 ms for four rows per item. Four rows keeps the number of work
-items and coordinate copies smaller, with similar measured frame time.
+item and 75.929 ms for four rows per item. Four-row jobs reduced the number
+of work items and coordinate copies, with similar measured frame time.
