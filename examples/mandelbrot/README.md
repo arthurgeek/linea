@@ -130,6 +130,28 @@ interleaved runs per build at 1920 × 1536 measured frame generation as follows.
 The ranges overlap. A separate run of the new build measured 16.50 ms at
 the boundary, with a p90 of 17.86 ms, before SDL upload and presentation.
 
+The same build also ran seven viewports on the eight-worker M1 Pro at
+1920 × 1536, with 64 iterations, analytical interior shortcuts, five warmups
+and 30 measured frames. The renderer computed every row and reused its
+coordinate axes. The additional views used the same framebuffer benchmark
+function with temporary viewport cases. The table reports median frame
+generation.
+
+| Viewport | CPU SIMD generation |
+| --- | ---: |
+| Initial | 5.79 ms |
+| Boundary 4× | 6.09 ms |
+| Boundary 16× | 6.42 ms |
+| Boundary 100× | 9.47 ms |
+| Boundary 2,400× | 16.07 ms |
+| Interior 2,400× | 5.30 ms |
+| Exterior 2,400× | 5.34 ms |
+
+The interior and exterior views give the shortest recurrence workloads. The
+remaining generation time there includes tile preparation, dispatch, color
+conversion and framebuffer copies. At the deepest boundary the Linea
+generation p90 was 16.65 ms, before SDL upload and presentation.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching

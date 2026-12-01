@@ -161,7 +161,7 @@ impl Viewport {
     }
 }
 
-test "Retina coordinates match the C++ reference bits" {
+test "Retina coordinates match the expected Float32 bits" {
     let view = Viewport.initial()
     testing.assert_eq(view.real(959, 1920, 1536).to_bits(), UInt32(3206977946), "center column differs")?
     testing.assert_eq(view.real(1919, 1920, 1536).to_bits(), UInt32(1062823526), "last column differs")?
