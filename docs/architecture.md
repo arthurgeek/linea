@@ -291,11 +291,13 @@ has one divergent loop, and any other numerical helpers are non-iterating and
 non-failing. Acyclic wrappers pass independent activity masks into the paired
 callee. Each packet keeps its own lane activity, numerical snapshots and
 results. A common countdown is sufficient because every active packet charges
-one unit per step. The paired traversal plans only private fresh writes and
-immutable reads. It stages the group's writes until both packets complete,
-and budget exhaustion replays the group from its first element in the
-original scalar traversal. The same planner-selected width applies to each
-of the two independent recurrences.
+one unit per step. The paired traversal admits immutable fixed-array reads
+and writes to fresh storage or a borrowed view. A borrowed destination
+uses the same whole-interval bounds, overflow and overlap guards before
+starting the paired traversal. The traversal stages the group's writes until
+both packets complete, and budget exhaustion replays the group from its
+first element in the original scalar traversal. The same planner-selected
+width applies to each of the two independent recurrences.
 When the paired leaf has an exact floating-point induction with a constant
 limit, the header guard and backedge prove how many steps can run. The
 bound includes the step that records the false guard. A leaf proved to

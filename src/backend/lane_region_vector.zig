@@ -28,11 +28,14 @@ pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) b
     if (selection.width > std.math.maxInt(u32) / 2 or selection.width < 2) return false;
     const group_width = selection.width * 2;
     if (region.count < group_width or region.count % group_width >= selection.width) return false;
-    // Group-wide rollback can repeat the first packet if the second exhausts
-    // its budget. Only private fresh writes may be delayed on this schedule.
+    // Rollback can repeat the first packet if the second exhausts its
+    // budget. Fresh writes stay private, and a borrowed destination reaches
+    // paired execution only after the whole written interval is guarded.
     for (region.accesses) |access| {
-        if (access.borrowed != null or access.guarded) return false;
-        if (access.origin != (if (access.writes) regions.Access.Origin.fresh_local else .readonly_parameter)) return false;
+        if (access.guarded) return false;
+        if (access.borrowed != null) {
+            if (!access.writes or access.origin != .mutable_parameter) return false;
+        } else if (access.origin != (if (access.writes) regions.Access.Origin.fresh_local else .readonly_parameter)) return false;
     }
     const functions = selection.report.functions orelse return false;
     if (functions.roots.len != 1) return false;

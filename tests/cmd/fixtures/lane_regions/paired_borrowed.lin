@@ -1,0 +1,49 @@
+import std.bench
+import std.mem
+
+fn advance(start: Float32) -> Float32 {
+    var value = start
+    var steps = Float32(0.0)
+    while steps < 64.0 {
+        if value > 11.0 {
+            break
+        }
+        value += 1.0
+        steps += 1.0
+    }
+    steps
+}
+
+fn write(values: [Float32; 33], inout output: mem.View[UInt8]) {
+    for index in UInt64(0)..33 {
+        output[index] = UInt8(advance(values[index]))
+    }
+}
+
+fn main() -> UInt8 {
+    var values: [Float32; 33] = mem.filled(0.0)
+    for index in UInt64(0)..33 {
+        values[index] = if index % 3 == 0 {
+            -100000.0
+        } else {
+            Float32(index) - 5.0
+        }
+    }
+    let requested: @simd [Float32; 33] = bench.black_box(copy(values))
+    defer var output = mem.Vec.filled(UInt64(35), UInt8(255)).unwrap()
+    &output.split(
+        1,
+        inout [read requested] |inout _head: mem.View[UInt8], inout row: mem.View[UInt8]| {
+            write(requested, &row)
+        },
+    )
+    for index in UInt64(0)..33 {
+        if output[1 + index] != UInt8(advance(values[index])) {
+            return 1
+        }
+    }
+    if output[0] != 255 || output[34] != 255 {
+        return 2
+    }
+    0
+}
