@@ -56,6 +56,18 @@ function find_callee(start, pattern, need_divergence, first, last, current, next
     return ""
 }
 
+function check_window_worker(entry, name, worker, packed, periodic, periodic_packed) {
+    worker = find_callee(entry, "^@source[.]" name "([.]instance[0-9]+)?$", 0)
+    packed = find_callee(worker, "^@linea[.]lanes[.]", 1)
+    periodic = find_callee(worker, "^@source[.]escape_tile_periodic([.]instance[0-9]+)?$", 0)
+    periodic_packed = find_callee(periodic, "^@linea[.]lanes[.]", 1)
+    if (packed == "")
+        print name " does not reach the packed escape recurrence" > "/dev/stderr"
+    if (periodic_packed == "")
+        print name " does not reach the packed periodic escape recurrence" > "/dev/stderr"
+    return packed != "" && periodic_packed != ""
+}
+
 /^  (func[.]func|llvm[.]func) / {
     owner = symbol($0)
     defined[owner] = 1
@@ -70,19 +82,14 @@ owner && /%(div|pair)_result:[0-9]+ = scf[.]while/ { divergent[owner] = 1 }
 END {
     if (window) {
         entry = find_callee("@source.main", "^@source[.]show_window([.]instance[0-9]+)?$", 0)
-        worker = find_callee(entry, "^@source[.]color_work([.]instance[0-9]+)?$", 0)
-        packed = find_callee(worker, "^@linea[.]lanes[.]", 1)
-        periodic = find_callee(worker, "^@source[.]escape_tile_periodic([.]instance[0-9]+)?$", 0)
-        periodic_packed = find_callee(periodic, "^@linea[.]lanes[.]", 1)
-        if (packed == "")
-            print "window worker does not reach the packed escape recurrence" > "/dev/stderr"
-        if (periodic_packed == "")
-            print "window worker does not reach the packed periodic escape recurrence" > "/dev/stderr"
-        exit (packed == "" || periodic_packed == "")
+        mirrored = check_window_worker(entry, "color_work")
+        full = check_window_worker(entry, "write_view_rows")
+        exit !(mirrored && full)
     }
     ok = check("Mandelbrot CPU contiguous", 0)
     ok = check("Mandelbrot CPU four workers contiguous rows", 0) && ok
     ok = check("Mandelbrot CPU SIMD", 1) && ok
     ok = check("Mandelbrot CPU four workers + SIMD", 1) && ok
+    ok = check("Mandelbrot window joined framebuffer SIMD boundary (1920 x 1536)", 1) && ok
     exit !ok
 }

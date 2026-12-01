@@ -17,9 +17,12 @@ The HUD reports the active backend, CPU worker limit, physical drawable size,
 sample count, and generation and upload times. Render FPS measures the
 interval between presentations of newly computed frames. At native resolution,
 CPU rendering uses two framebuffers so workers can compute the next frame
-while SDL uploads and presents the previous one. The renderer generates
-native-resolution frames continuously while the window is visible. Rendering
-pauses when minimized.
+while SDL uploads and presents the previous one. For views away from
+the real axis, CPU workers write whole RGBA pixels into disjoint row
+ranges of the next framebuffer. The window reads that same storage for
+upload. Views centered on the real axis render one half and reflect it.
+The renderer generates native-resolution frames continuously while the
+window is visible. Rendering pauses when minimized.
 
 The development shell supplies SDL3 and the Vulkan tools. From the repository
 root with a built Linea compiler, run:
@@ -80,9 +83,11 @@ nix develop -c linea bench -O3 examples/mandelbrot
 
 The window benchmarks render at 1920 × 1536 with one sample per pixel.
 The original window cases measure RGBA generation and assembly into a
-vector. The framebuffer CPU and SIMD cases call the interactive renderer's
-`write_cpu_frame`, retaining the axes, palette, framebuffer and CPU carriers
-between frames. They compute every row, including at the initial viewport.
+vector. The framebuffer CPU and SIMD cases measure the tile-copy path with
+`write_cpu_frame`. They retain the axes, palette, framebuffer and CPU
+carriers between frames. They compute every row, including at the initial
+viewport. The joined-framebuffer case measures the direct pixel writes that
+the interactive renderer uses for views away from the real axis.
 The boundary case uses the maximum-zoom viewport described below. The
 period-3 bulb case covers another maximum-zoom viewport, where the benchmark
 kernel executes all 64 recurrence steps for every pixel. Each framebuffer
@@ -302,6 +307,13 @@ regions directly to workers measured 108.76–108.98 FPS with four row batches
 per available worker. Median generation was 9.16–9.18 ms and the
 frame-cadence p90 was 12.49–13.35 ms. Both paths stayed near 120 FPS at the
 100× boundary and at the 2,400× period-3 bulb.
+
+Two matched runs after integrating whole-pixel stores into the window
+measured 107.45–113.26 FPS at the 2,400× boundary, with 8.79–9.04 ms median
+generation. The tile-copy controls measured 100.76–102.84 FPS and
+9.51–9.63 ms median generation. Frame-cadence p90 increased from
+11.12–11.95 ms to 13.45–14.03 ms. Both other tested views remained near
+120 FPS.
 
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from

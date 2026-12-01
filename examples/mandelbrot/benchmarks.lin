@@ -330,6 +330,36 @@ bench "Mandelbrot window framebuffer SIMD period-3 bulb (1920 x 1536)" -> Result
     bench_window_frame(bench.black_box(view), true)
 }
 
+bench "Mandelbrot window joined framebuffer SIMD boundary (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let view = bench.black_box(fractal.Viewport { center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.001 })
+    let size = Dimensions { width = drawable_width, height = drawable_height }
+    let workers = env.available_parallelism()
+    let execution = io.Loop.open(carriers: workers).unwrap_or(io.system())
+    defer let axes = frame_coordinates(view, size.width, size.height).map_err(
+        |sink error| -> bench.SampleError[mem.Oom] {
+            .Allocation(error)
+        },
+    )?
+    let colors = make_palette()
+    let kernel = FrameKernel { simd = true, periodic = probe_cycles(view, size), profile = false }
+    let batches = workers * batches_per_worker
+    var output: mem.Vec[Pixel] = mem.Vec.new()
+    defer release_view_pixels(output)
+    resize_view_pixels(&output, size.width * size.height).map_err(
+        |sink error| -> bench.SampleError[mem.Oom] {
+            .Allocation(error)
+        },
+    )?
+    bench.try_iter(
+        inout [inout output, axes, colors, size, batches, kernel, execution] |_iteration| -> Result[(), mem.Oom] {
+            let _ = fill_frame_while(&output, axes, colors, size, batches, kernel, execution, || ())
+            let _ = bench.black_box(output.as_slice().flatten())
+            .Ok(())
+        },
+        schedule: bench.Schedule.new(5, 1, 30, 1),
+    )
+}
+
 @derive(Display, Release, From[gpu.GpuError], From[bench.SampleError[DemoError]])
 enum WindowBenchmarkError {
     Device(gpu.GpuError),
