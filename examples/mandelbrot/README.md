@@ -94,14 +94,23 @@ nix develop -c linea bench -O3 --filter 'Mandelbrot window' examples/mandelbrot
 nix develop -c linea bench -O3 --filter 'Mandelbrot window framebuffer' examples/mandelbrot
 ```
 
-On the M1 Pro with `-O3`, the framebuffer cases measured:
+The full `-O3` benchmark on an idle Apple M1 Pro running macOS 27.0
+measured all 16 cases on December 1, 2026 (checkout `ef90f449`). The
+eight native-resolution cases measured:
 
-| Viewport | CPU | CPU SIMD |
-| --- | ---: | ---: |
-| Initial | 24.321 ms | 6.125 ms |
-| Maximum-zoom boundary | | 26.977 ms |
+| Renderer at 1920 × 1536 | Reported (ms) | Min (ms) | P90 (ms) |
+| --- | ---: | ---: | ---: |
+| CPU vector output | 35.496 | 33.227 | 38.977 |
+| CPU SIMD vector output | 14.947 | 14.730 | 15.109 |
+| CPU SIMD retained vector output | 14.549 | 14.295 | 15.000 |
+| CPU framebuffer, initial | 20.546 | 19.677 | 21.365 |
+| CPU SIMD framebuffer, initial | 2.494 | 2.375 | 2.616 |
+| CPU SIMD framebuffer, 2,400× boundary | 9.492 | 8.958 | 10.204 |
+| CPU SIMD framebuffer, 2,400× period-3 bulb | 11.048 | 10.799 | 12.514 |
+| Vulkan | 44.253 | 44.070 | 44.421 |
 
-On the same M1 Pro, two interleaved runs with each schedule used the same
+Earlier experiments measured individual compiler and renderer changes on the
+same machine. Two interleaved runs with each schedule used the same
 compiler build and workload. The single-packet control capped the planner's
 interleave allowance at one. The timings measure frame generation.
 
@@ -285,6 +294,14 @@ cadence rose from 76.92–80.31 FPS to approximately 120 FPS. The boundary
 probe kept using the usual escape calculation and measured 92.03–92.83 FPS
 on the same build. A separate compiler suite was active during these
 measurements.
+
+Two later quiet window runs of the current renderer measured 102.68–102.78
+FPS at the 2,400× boundary, with 9.54–9.56 ms median generation and a
+10.99–11.24 ms frame-cadence p90. A prototype that lent disjoint framebuffer
+regions directly to workers measured 108.76–108.98 FPS with four row batches
+per available worker. Median generation was 9.16–9.18 ms and the
+frame-cadence p90 was 12.49–13.35 ms. Both paths stayed near 120 FPS at the
+100× boundary and at the 2,400× period-3 bulb.
 
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from

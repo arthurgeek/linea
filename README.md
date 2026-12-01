@@ -76,28 +76,28 @@ defer let colors = gpu.download(image)?
 ```
 
 Mandelbrot was measured at `-O3` on an Apple M1 Pro with macOS 27.0
-and Vulkan through MoltenVK on November 30, 2026 (checkout `b254c228`).
-Other local test jobs were stopped before the run. Each sample generates a
-640 × 360 escape-count frame with up to 64 rounds per pixel and includes
-output allocation and release. The GPU cases reuse uploaded coordinates and
-wait for computation to complete. The readback case
-also allocates host output and downloads the result. Coloring and window
-presentation are outside the measurements.
+and Vulkan through MoltenVK on December 1, 2026 (checkout `ef90f449`).
+The machine was idle before the run. Each sample generates a 640 × 360
+escape-count frame with up to 64 rounds per pixel and includes output
+allocation and release. The GPU cases reuse uploaded coordinates and wait
+for computation to complete. The readback case also allocates and downloads
+host output. The timings exclude coloring and window presentation.
 
 | Execution | Reported (ms) | Min (ms) | P90 (ms) |
 | --- | ---: | ---: | ---: |
-| CPU, one thread (nested rows) | 27.621 | 27.082 | 28.914 |
-| CPU, four workers (nested rows) | 12.729 | 12.336 | 13.164 |
-| CPU, one thread (contiguous) | 27.743 | 27.185 | 28.249 |
-| CPU, one thread + SIMD | 8.320 | 8.152 | 8.622 |
-| CPU, four workers (contiguous rows) | 12.572 | 12.148 | 13.255 |
-| CPU, four workers + SIMD | 3.666 | 3.535 | 3.854 |
-| GPU, device-resident output | 4.111 | 3.626 | 8.616 |
-| GPU, with readback | 4.276 | 3.868 | 4.617 |
+| CPU, one thread (nested rows) | 27.010 | 26.960 | 27.174 |
+| CPU, four workers (nested rows) | 12.482 | 12.287 | 12.654 |
+| CPU, one thread (contiguous) | 27.053 | 26.978 | 27.540 |
+| CPU, one thread + SIMD | 2.065 | 2.024 | 2.087 |
+| CPU, four workers (contiguous rows) | 12.308 | 12.114 | 12.536 |
+| CPU, four workers + SIMD | 0.986 | 0.966 | 0.995 |
+| GPU, device-resident output | 3.647 | 3.564 | 3.737 |
+| GPU, with readback | 3.878 | 3.786 | 4.181 |
 
-The contiguous CPU pairs share their renderer and output layout. In this
-run, adding `@simd` made the one-thread pair 3.33× as fast and the
-four-worker pair 3.43× as fast.
+The contiguous CPU pairs share their renderer and output layout. Adding
+`@simd` made the one-thread pair 13.10× as fast and the four-worker pair
+12.48× as fast in this run. See the [native-resolution benchmark
+results](examples/mandelbrot/README.md) for the renderer timings.
 
 ```sh
 nix develop -c linea bench -O3 examples/mandelbrot
