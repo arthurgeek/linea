@@ -4,7 +4,7 @@ function symbol(line) {
     return line
 }
 function family(name, base) {
-    base = name
+    base = wf_source_name(name)
     sub(/[$]21simd\[[01]+\]$/, "", base)
     if (base == "lin.broadcast_kernel;divide") return "divide"
     if (base == "lin.broadcast_kernel;subtract") return "subtract"
@@ -52,10 +52,11 @@ row != "" && /^[ \t]*%[[:alnum:]_.]+ = llvm[.]load .* -> f32/ {
     split($0, words, /[ \t]+/)
     scalar_value[current, words[2]] = scalar_slot[current, words[5]]
 }
+row != "" && $3=="vector.broadcast" { scalar_value[current,$1]=scalar_value[current,$4] }
 row != "" && /^[ \t]*%[[:alnum:]_.]+ = arith[.](divf|subf) / {
     expected = row == "divide" ? "arith.divf" : "arith.subf"
     if (index($0, " = " expected " ") == 0) fail(row " has wrong arithmetic operation")
-    if(current !~ /[$]21simd/) scalar[current]++
+    if(wf_source_name(current) !~ /[$]21simd/) scalar[current]++
     else {
         operands=$0;sub(/^.* = arith[.][a-z]+ /,"",operands);sub(/ : .*$/,"",operands);split(operands,args,/, /)
         left=scalar_value[current,args[1]];right=scalar_value[current,args[2]]

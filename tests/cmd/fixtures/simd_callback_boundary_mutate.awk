@@ -7,7 +7,7 @@ BEGIN {
     if (mode != "operation" && mode != "target") exit 2
 }
 /^  func.func .*@".*[{]$/ { current = symbol($0) }
-mode == "operation" && current ~ /^lin[.];twice_known[$]21simd/ && /arith[.]addf .*: f32/ {
+mode == "operation" && wf_source_name(current) ~ /^lin[.];twice_known[$]21simd/ && /arith[.]addf .*vector</ {
     sub(/arith[.]addf/, "arith.subf")
     changed++
 }

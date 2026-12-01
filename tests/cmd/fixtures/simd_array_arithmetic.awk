@@ -44,7 +44,7 @@ NR == FNR {
     next
 }
 /^  func.func .*@".*[{]$/ {
-    current = symbol($0); row = base(current); prefix = ""; guarding = 0
+    current = symbol($0); row = base(current); prefix = ""; vector = ""; guarding = 0
     if (row ~ /^lin[.]arithmetic;chain_f(32|64)\[[0-9]+\]$/) {
         sizing = shape(row); storage[row] = substr(sizing,1,3); count[row] = substr(sizing,5)+0
         chain[row] = 1; arity[row] = 3
@@ -75,9 +75,7 @@ current in bodies {
     if ($1 ~ /_packets$/ && $3 == "arith.constant") {
         prefix = $1; sub(/_packets$/, "", prefix)
         packets = $4+0; packet_loops[current]++
-    }
-    if (prefix != "" && $1 == prefix "_width" && $3 == "arith.constant") {
-        width = $4+0
+        width = constant[current,prefix "_width"]
         if (width < 2 || packets != int(count[row]/width)) fail(row " has invalid packet extent")
         vector = "vector<" width "x" storage[row] ">"
     }
@@ -87,7 +85,7 @@ current in bodies {
     if ($1 == "}" && NF == 1) guarding = 0
     if (prefix != "" && $1 == prefix "_processed" && $3 == "arith.muli") replay[current]++
     if (index($0, "vector<") != 0 && ($3 == "llvm.load" || $1 == "llvm.store")) {
-        if (!index($0, vector) || !index($0, "alignment = " bytes " : i64")) fail(row " changes vector memory type or scalar alignment")
+        if (vector == "" || !index($0, vector) || !index($0, "alignment = " bytes " : i64")) fail(row " changes vector memory type or scalar alignment")
         if ($3 == "llvm.load") loads[current]++
         else {
             stores[current]++

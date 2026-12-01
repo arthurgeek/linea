@@ -41,7 +41,7 @@ module {
     %v23 = arith.constant 8 : i64 loc("tests/generics/two_brands_are_one_layout.lin":16:20)
     %v24 = llvm.getelementptr %s1[%v23] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/generics/two_brands_are_one_layout.lin":16:20)
     %v25 = llvm.load %v24 : !llvm.ptr -> i64 loc("tests/generics/two_brands_are_one_layout.lin":16:20)
-    %v26 = arith.addi %v21, %v25 : i64 loc("tests/generics/two_brands_are_one_layout.lin":16:11)
+    %v26 = arith.addi %v21, %v25 : i64 loc("tests/generics/two_brands_are_one_layout.lin":16:18)
     %k1 = arith.cmpi ult, %v26, %v21 : i64 loc("tests/generics/two_brands_are_one_layout.lin":16:18)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/generics/two_brands_are_one_layout.lin":16:18)
   ^t1:

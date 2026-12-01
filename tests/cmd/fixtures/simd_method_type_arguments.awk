@@ -4,7 +4,7 @@ function dispatch(name) { return name ~ /^lin[.];dispatch\[/ }
 function made(name) { return name ~ /[.]make([$]|[[]|$)/ }
 function doubled(name) { return name ~ /[.]doubled([$]|[[]|$)/ }
 function fresh(name) { return name ~ /^lin[.];fresh\[/ }
-function consumer(name) { return name ~ /^lin[.]array_kernel;twice([$]21simd\[1\])?$/ }
+function consumer(name) { name=wf_source_name(name); return name ~ /^lin[.]array_kernel;twice([$]21simd\[1\])?$/ }
 function trim(text) { gsub(/^[ \t]+|[ \t]+$/,"",text); return text }
 function argument(line,n,text,a) { text=line; sub(/^.*@"[^"]+"[(]/,"",text); sub(/[)].*$/, "",text); split(text,a,","); return trim(a[n]) }
 function root(f,p) { return ((f SUBSEP p) in origin) ? origin[f,p] : p }

@@ -22,7 +22,7 @@ module {
     %v1 = func.call @"lin.;sides"(%v0) : (i64) -> i64 loc("tests/enums/match_returns_a_value.lin":12:5)
     %v2 = arith.constant 2 : i64 loc("tests/enums/match_returns_a_value.lin":12:33)
     %v3 = func.call @"lin.;sides"(%v2) : (i64) -> i64 loc("tests/enums/match_returns_a_value.lin":12:27)
-    %v4 = arith.addi %v1, %v3 : i64 loc("tests/enums/match_returns_a_value.lin":12:5)
+    %v4 = arith.addi %v1, %v3 : i64 loc("tests/enums/match_returns_a_value.lin":12:25)
     %k1m = arith.constant 255 : i64 loc("tests/enums/match_returns_a_value.lin":12:25)
     %k1 = arith.cmpi ugt, %v4, %k1m : i64 loc("tests/enums/match_returns_a_value.lin":12:25)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/enums/match_returns_a_value.lin":12:25)

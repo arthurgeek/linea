@@ -12,5 +12,9 @@ fn repeated(left: @simd [Int32; 1], right: [Int32; 1]) -> Int32 {
 fn main() -> UInt8 {
     let left = bench.black_box([Int32(3)])
     let right = bench.black_box([Int32(2)])
-    if repeated(left, right) == 5000000 { 0 } else { 1 }
+    if repeated(left, right) == 5000000 {
+        0
+    } else {
+        1
+    }
 }

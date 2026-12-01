@@ -5,7 +5,7 @@ function symbol(line) {
     return line
 }
 function family(name, base) {
-    base = name
+    base = wf_source_name(name)
     sub(/^lin[.]transport;/, "", base)
     sub(/[$]21simd\[[01]+\]$/, "", base)
     return base in counts ? base : ""

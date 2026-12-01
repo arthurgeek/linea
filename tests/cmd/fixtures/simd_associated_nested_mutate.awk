@@ -1,5 +1,5 @@
 function symbol(line) { sub(/^.*@"/, "", line); sub(/".*$/, "", line); return line }
-function consumer(name) { return name ~ /^lin[.]array_kernel;twice([$]21simd\[1\])?$/ }
+function consumer(name) { name=wf_source_name(name); return name ~ /^lin[.]array_kernel;twice([$]21simd\[1\])?$/ }
 /^  func.func .*@".*[{]$/ { current=symbol($0) }
 current=="lin.;main" && /func.call @"/ {
  target=symbol($0)
@@ -12,7 +12,7 @@ current=="lin.;main" && /func.call @"/ {
   }
  }
 }
-current==requested && $3=="arith.addf" && mode=="operation" { sub(/arith[.]addf/,"arith.subf"); changed++ }
+current==requested && $3=="arith.addf" && /vector</ && mode=="operation" { sub(/arith[.]addf/,"arith.subf"); changed++ }
 { print }
 /^  }$/ { current="" }
 END { if(changed!=1) { print "expected exactly one nested associated mutation" > "/dev/stderr"; exit 1 } }

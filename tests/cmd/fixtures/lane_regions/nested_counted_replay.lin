@@ -37,5 +37,9 @@ fn main() -> UInt8 {
     let passes = bench.black_box(UInt64(2))
     let rounds = bench.black_box(UInt64(8192))
     let divisor = bench.black_box(Int64(0))
-    if transform(inputs, passes, rounds, divisor) == inputs { 0 } else { 1 }
+    if transform(inputs, passes, rounds, divisor) == inputs {
+        0
+    } else {
+        1
+    }
 }

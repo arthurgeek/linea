@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    puts("ordinary/requested map: five ordered visits and complete results; first overflow retains only its three earlier visits");
+    puts("ordinary map source paths: five ordered visits and complete results; first overflow retains only its three earlier visits");
 
     /* Mutate actual captured outcomes while keeping the process status and
      * unrelated visits/diagnostic intact. These controls test the oracle. */

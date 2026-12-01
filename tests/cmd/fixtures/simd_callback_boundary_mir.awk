@@ -7,7 +7,8 @@ function fail(message) {
     name = substr($0, 10)
     names[ordinal - 1] = name
     main = name == ";main"
-    indirect_body = name ~ /^;call_through_value([$]21simd\[[01]+\])?$/
+    indirect_name = name; sub(/[$]21profiles\[[0-9,]+\]$/, "", indirect_name); sub(/[$]2421simd/, "$21simd", indirect_name)
+    indirect_body = indirect_name ~ /^;call_through_value([$]21simd\[[01]+\])?$/
 }
 main && / = storage_addr \[Float32; 4\] managed-address / { managed[$1] = 1 }
 main && / = foreign_function_addr / {

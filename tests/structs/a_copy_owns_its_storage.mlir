@@ -48,7 +48,7 @@ module {
     %v23 = arith.constant 0 : i64 loc("tests/structs/a_copy_owns_its_storage.lin":26:9)
     %iw25 = llvm.load %s0 : !llvm.ptr -> i8 loc("tests/structs/a_copy_owns_its_storage.lin":26:9)
     %v25 = arith.extui %iw25 : i8 to i64 loc("tests/structs/a_copy_owns_its_storage.lin":26:9)
-    %v26 = arith.addi %v21, %v25 : i64 loc("tests/structs/a_copy_owns_its_storage.lin":26:5)
+    %v26 = arith.addi %v21, %v25 : i64 loc("tests/structs/a_copy_owns_its_storage.lin":26:7)
     %k1m = arith.constant 255 : i64 loc("tests/structs/a_copy_owns_its_storage.lin":26:7)
     %k1 = arith.cmpi ugt, %v26, %k1m : i64 loc("tests/structs/a_copy_owns_its_storage.lin":26:7)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/structs/a_copy_owns_its_storage.lin":26:7)

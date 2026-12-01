@@ -25,7 +25,11 @@ fn exercise[T: Owned + Copyable + Comparable, let n: UInt64](low: T, high: T, sh
     let plain_lower_or_same = simd.less_equal(plain_left, right)
     let plain_selected = simd.select(plain_same, plain_left, high_lanes)
     for index in UInt64(0)..n {
-        let expected_right = if index % 2 == 0 { copy(low) } else { copy(high) }
+        let expected_right = if index % 2 == 0 {
+            copy(low)
+        } else {
+            copy(high)
+        }
         if same[index] != (low == expected_right) || plain_same[index] != (low == expected_right) {
             return 1
         }
@@ -35,7 +39,11 @@ fn exercise[T: Owned + Copyable + Comparable, let n: UInt64](low: T, high: T, sh
         if lower_or_same[index] != (low <= expected_right) || plain_lower_or_same[index] != (low <= expected_right) {
             return 3
         }
-        let expected = if low == expected_right { copy(low) } else { copy(high) }
+        let expected = if low == expected_right {
+            copy(low)
+        } else {
+            copy(high)
+        }
         if selected[index] != expected || plain_selected[index] != expected {
             return 4
         }
@@ -65,12 +73,26 @@ fn floating_bits() -> UInt8 {
         }
     }
     let edges32: @simd [Float32; 9] = bench.black_box([
-        Float32.from_bits(2141192193), Float32.from_bits(4288675841), 0.0, Float32.from_bits(2147483648),
-        Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(1), Float32.from_bits(2147483649), 1.0,
+        Float32.from_bits(2141192193),
+        Float32.from_bits(4288675841),
+        0.0,
+        Float32.from_bits(2147483648),
+        Float32.from_bits(2139095040),
+        Float32.from_bits(4286578688),
+        Float32.from_bits(1),
+        Float32.from_bits(2147483649),
+        1.0,
     ])
     let edges64: @simd [Float64; 9] = bench.black_box([
-        Float64.from_bits(9218868437227405313), Float64.from_bits(18442240474082181121), 0.0, Float64.from_bits(9223372036854775808),
-        Float64.from_bits(9218868437227405312), Float64.from_bits(18442240474082181120), Float64.from_bits(1), Float64.from_bits(9223372036854775809), 1.0,
+        Float64.from_bits(9218868437227405313),
+        Float64.from_bits(18442240474082181121),
+        0.0,
+        Float64.from_bits(9223372036854775808),
+        Float64.from_bits(9218868437227405312),
+        Float64.from_bits(18442240474082181120),
+        Float64.from_bits(1),
+        Float64.from_bits(9223372036854775809),
+        1.0,
     ])
     let zeros32: [Float32; 9] = mem.filled(0.0)
     let zeros64: [Float64; 9] = mem.filled(0.0)

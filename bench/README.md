@@ -162,6 +162,9 @@ loads, tensor mapping and resident/transfer GPU costs. Batches expose task
 granularity for this experiment; callers do not need a custom batch type to
 use fibers or `@simd`.
 
+The direct SIMD-block measurement includes output allocation and zero
+initialization, input loading and bounded output stores in each iteration.
+
 ```sh
 linea bench -O3 bench/execution_policies
 linea test -O3 --filter CPU bench/execution_policies

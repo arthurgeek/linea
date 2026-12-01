@@ -99,7 +99,7 @@ module {
     %v1 = arith.constant 0 : i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":19:5)
     %v3 = llvm.load %s0 : !llvm.ptr -> i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":19:12)
     %v4 = arith.constant 1 : i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":19:16)
-    %v5 = arith.addi %v3, %v4 : i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":19:12)
+    %v5 = arith.addi %v3, %v4 : i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":19:14)
     %k1 = arith.cmpi ult, %v5, %v3 : i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":19:14)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":19:14)
   ^t1:

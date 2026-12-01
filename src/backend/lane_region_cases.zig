@@ -6,7 +6,7 @@ const mir = @import("../mir/mir.zig");
 const Span = @import("../support/span.zig").Span;
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { frozen_counter, reentered_preheader, dominating_reset, header_constant, live_integer, checked_index, failing_check, parameter_input };
+pub const Kind = enum { frozen_counter, reentered_preheader, dominating_reset, header_constant, live_integer, checked_index, failing_check, parameter_input, bitcast_roundtrip };
 pub const Fixture = struct {
     module: mir.Module,
     owner: mir.FunctionId,
@@ -98,12 +98,16 @@ pub fn build(gpa: Allocator, source: *const mir.Module, owner: mir.FunctionId, h
     const read_base = if (kind == .parameter_input) try b.addInst(body, .{ .tag = .load, .result_role = .managed_address, .ty = array, .span = span, .data = .{ .local = input } }) else base;
     const address = try b.addInst(body, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .f32, .span = span, .data = .{ .field = .{ .base = read_base, .offset = bounded_offset } } });
     const old = try i.scalar(body, .load_indirect, .f32, .{ .unary = address });
+    const transformed = if (kind == .bitcast_roundtrip) roundtrip: {
+        const word = try i.scalar(body, .bit_cast, .u32, .{ .unary = old });
+        break :roundtrip try i.scalar(body, .bit_cast, .f32, .{ .unary = word });
+    } else old;
     const checked_condition = if (kind == .failing_check) try i.pair(body, .cmp_lt, .bool_, position, try i.word(body, 2)) else more;
     const flag = if (kind == .live_integer) flag: {
         const eight = try i.word(body, 8);
         break :flag try i.pair(body, .cmp_lt, .bool_, offset, eight);
     } else if (kind == .checked_index or kind == .failing_check) try i.scalar(body, .check, .bool_, .{ .check = .{ .value = checked_condition, .kind = .index_out_of_bounds } }) else try i.scalar(body, .constant, .bool_, .{ .constant = 1 });
-    const answer = try b.addCall(body, .value, .f32, span, helper, &.{ flag, header_value orelse old });
+    const answer = try b.addCall(body, .value, .f32, span, helper, &.{ flag, header_value orelse transformed });
     const write_base = if (kind == .parameter_input) try b.addInst(body, .{ .tag = .addr_of, .result_role = .managed_address, .ty = array, .span = span, .data = .{ .local = output } }) else base;
     const write_address = if (kind == .parameter_input) try b.addInst(body, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .f32, .span = span, .data = .{ .field = .{ .base = write_base, .offset = bounded_offset } } }) else address;
     _ = try i.pair(body, .store_indirect, .f32, write_address, answer);
@@ -136,5 +140,6 @@ pub fn build(gpa: Allocator, source: *const mir.Module, owner: mir.FunctionId, h
         .live_integer, .checked_index => offset,
         .failing_check => flag,
         .parameter_input => address,
+        .bitcast_roundtrip => transformed,
     } };
 }

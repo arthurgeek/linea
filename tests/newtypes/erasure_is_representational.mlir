@@ -24,7 +24,7 @@ module {
     %v3 = arith.constant 3 : i64 loc("tests/newtypes/erasure_is_representational.lin":23:55)
     %v4 = arith.constant 4 : i64 loc("tests/newtypes/erasure_is_representational.lin":23:58)
     %v5 = func.call @"lin.;addUInt64"(%v3, %v4) : (i64, i64) -> i64 loc("tests/newtypes/erasure_is_representational.lin":23:45)
-    %v6 = arith.subi %v2, %v5 : i64 loc("tests/newtypes/erasure_is_representational.lin":23:11)
+    %v6 = arith.subi %v2, %v5 : i64 loc("tests/newtypes/erasure_is_representational.lin":23:43)
     %k1 = arith.cmpi ult, %v2, %v5 : i64 loc("tests/newtypes/erasure_is_representational.lin":23:43)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/newtypes/erasure_is_representational.lin":23:43)
   ^t1:
@@ -73,7 +73,7 @@ module {
     llvm.store %v2, %s3 : i64, !llvm.ptr loc("tests/newtypes/erasure_is_representational.lin":12:5)
     %v4 = llvm.load %s2 : !llvm.ptr -> i64 loc("tests/newtypes/erasure_is_representational.lin":13:5)
     %v5 = llvm.load %s3 : !llvm.ptr -> i64 loc("tests/newtypes/erasure_is_representational.lin":13:9)
-    %v6 = arith.addi %v4, %v5 : i64 loc("tests/newtypes/erasure_is_representational.lin":13:5)
+    %v6 = arith.addi %v4, %v5 : i64 loc("tests/newtypes/erasure_is_representational.lin":13:7)
     %k1 = arith.cmpi ult, %v6, %v4 : i64 loc("tests/newtypes/erasure_is_representational.lin":13:7)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/newtypes/erasure_is_representational.lin":13:7)
   ^t1:
@@ -108,7 +108,7 @@ module {
     llvm.store %v2, %s3 : i64, !llvm.ptr loc("tests/newtypes/erasure_is_representational.lin":18:5)
     %v4 = llvm.load %s2 : !llvm.ptr -> i64 loc("tests/newtypes/erasure_is_representational.lin":19:5)
     %v5 = llvm.load %s3 : !llvm.ptr -> i64 loc("tests/newtypes/erasure_is_representational.lin":19:9)
-    %v6 = arith.addi %v4, %v5 : i64 loc("tests/newtypes/erasure_is_representational.lin":19:5)
+    %v6 = arith.addi %v4, %v5 : i64 loc("tests/newtypes/erasure_is_representational.lin":19:7)
     %k1 = arith.cmpi ult, %v6, %v4 : i64 loc("tests/newtypes/erasure_is_representational.lin":19:7)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/newtypes/erasure_is_representational.lin":19:7)
   ^t1:

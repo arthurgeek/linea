@@ -9,7 +9,7 @@ current=="lin.;main" && /func.constant @"lin[.];generic_twice\[/ {
  }
 }
 current==requested && /func.call @".*Compute[.]twice/ { arithmetic=symbol($0) }
-current==arithmetic && $3=="arith.addf" && mode=="operation" { sub(/arith[.]addf/,"arith.subf"); changed++ }
+current==arithmetic && $3=="arith.addf" && /vector</ && mode=="operation" { sub(/arith[.]addf/,"arith.subf"); changed++ }
 { print }
 /^  }$/ { current="" }
 END { if(changed!=1) { print "expected exactly one function-value mutation" > "/dev/stderr"; exit 1 } }

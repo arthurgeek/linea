@@ -26,7 +26,11 @@ fn main() -> UInt8 {
         if plain_less_equal[lane] != (left[lane] <= right[lane]) || requested_less_equal[lane] != plain_less_equal[lane] {
             return 3
         }
-        let expected = if left[lane] < right[lane] { left[lane] } else { right[lane] }
+        let expected = if left[lane] < right[lane] {
+            left[lane]
+        } else {
+            right[lane]
+        }
         if plain_selected[lane].to_bits() != expected.to_bits() || requested_selected[lane].to_bits() != expected.to_bits() {
             return 4
         }

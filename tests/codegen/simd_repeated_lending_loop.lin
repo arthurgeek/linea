@@ -43,11 +43,7 @@ fn main() -> UInt8 {
     let values = bench.black_box(input)
     let requested: @simd [Float32; 1025] = values
     let output = transform(requested)
-    if output[0].to_bits() == 3097652694 &&
-        output[1].to_bits() == 2143289344 &&
-        output[512].to_bits() == 1073741824 &&
-        output[1024].to_bits() == 3088853574
-    {
+    if output[0].to_bits() == 3097652694 && output[1].to_bits() == 2143289344 && output[512].to_bits() == 1073741824 && output[1024].to_bits() == 3088853574 {
         0
     } else {
         1

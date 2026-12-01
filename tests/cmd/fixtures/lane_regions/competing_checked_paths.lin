@@ -27,5 +27,9 @@ fn transform(inputs: [Int64; 5], rounds: UInt64) -> [Int64; 5] {
 fn main() -> UInt8 {
     let input: @simd [Int64; 5] = bench.black_box([Int64(0), 1, 1, 1, 1])
     let rounds = bench.black_box(UInt64(9223372036854775807))
-    if transform(input, rounds)[0] == 20 { 0 } else { 1 }
+    if transform(input, rounds)[0] == 20 {
+        0
+    } else {
+        1
+    }
 }

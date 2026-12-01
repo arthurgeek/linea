@@ -311,6 +311,15 @@ bench "CPU ordinary chunks 4 fibers 4 carriers 64 x 1024 x 32 stages" -> Result[
     result
 }
 
+fn array_words_match(values: [Float32; 5], expected: [UInt32; 5]) -> Bool {
+    for index in UInt64(0)..5 {
+        if values[index].to_bits() != expected[index] {
+            return false
+        }
+    }
+    true
+}
+
 test "CPU ordinary and SIMD arrays match independent rounded reference words" {
     let values: [Float32; 5] = bench.black_box([-2.0, -0.5, 0.0, 0.5, 2.0])
     let requested: @simd [Float32; 5] = copy(values)
@@ -318,29 +327,21 @@ test "CPU ordinary and SIMD arrays match independent rounded reference words" {
     let packed = recurrence.evolve(requested)
     let expected: [UInt32; 5] = [3097652694, 3088853574, 0, 949631515, 1073741824]
     let input_bits: [UInt32; 5] = [3221225472, 3204448256, 0, 1056964608, 1073741824]
-    for index in UInt64(0)..5 {
-        testing.assert_eq(ordinary[index].to_bits(), expected[index], "ordinary array changed independently rounded bits")?
-        testing.assert_eq(packed[index].to_bits(), expected[index], "SIMD array changed independently rounded bits")?
-        testing.assert_eq(values[index].to_bits(), input_bits[index], "array recurrence changed input bits")?
-    }
+    testing.assert(array_words_match(ordinary, expected), "ordinary array changed independently rounded bits")?
+    testing.assert(array_words_match(packed, expected), "SIMD array changed independently rounded bits")?
+    testing.assert(array_words_match(values, input_bits), "array recurrence changed input bits")?
 }
 
 fn evolve_simd_blocks(values: mem.Slice[Float32]) -> Result[mem.Vec[Float32], mem.Oom] {
-    var output: mem.Vec[Float32] = mem.Vec.new()
-    match &output.reserve(values.length()) {
-        Err(error) => {
-            output.release()
-            return .Err(error)
-        },
-        Ok(_) => (),
-    }
+    var output: mem.Vec[Float32] = mem.Vec.filled(values.length(), Float32(0.0))?
     for block in UInt64(0)..64 {
         // The load/copy and output stores are inside each measured iteration.
         let loaded: @simd [Float32; 1024] = simd.load_partial[Float32, 1024](values.subspan(block * 1024, 1024).unwrap(), 1024, 0.0)
         let result = recurrence.evolve(loaded)
-        for lane in UInt64(0)..1024 {
-            &output.push(result[lane]).unwrap()
+        var commit = inout [result] |inout _prefix: mem.View[Float32], inout remaining: mem.View[Float32]| {
+            simd.store_partial(&remaining, result, 1024)
         }
+        &output.split(block * 1024, &commit)
     }
     .Ok(output)
 }

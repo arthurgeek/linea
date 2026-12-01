@@ -1,0 +1,38 @@
+import std.bench
+import std.iter
+import std.num
+
+use iter.Sequence
+use num.Mappable
+
+fn stage(value: Float32) -> Float32 {
+    value * 0.75 + (value * value) * 0.125
+}
+
+fn compute(value: Float32) -> Float32 {
+    stage(stage(stage(value)))
+}
+
+fn transform(values: [Float32; 17]) -> [Float32; 17] {
+    values.map(compute)
+}
+
+fn main() -> UInt8 {
+    let words: [UInt32; 17] = [0, 2147483648, 1, 2147483649, 8388607, 8388608, 1056964608, 3204448256, 1065353216, 3212836864, 1073741824, 3221225472, 2139095040, 4286578688, 2143363909, 2139095041, 1065353215]
+    var values: [Float32; 17] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for index in UInt64(0)..17 {
+        values[index] = Float32.from_bits(words[index])
+    }
+    let input = bench.black_box(values)
+    let requested: @simd [Float32; 17] = copy(input)
+    let first = bench.black_box(transform(input))
+    let middle = bench.black_box(transform(requested))
+    let last = bench.black_box(transform(input))
+    let expected: [UInt32; 17] = [0, 0, 1, 2147483649, 3538943, 3538944, 1048818161, 3191019626, 1059223560, 3197499120, 1073741824, 3201761280, 2139095040, 2143289344, 2143289344, 2143289344, 1059223559]
+    for index in UInt64(0)..17 {
+        if first[index].to_bits() != expected[index] || middle[index].to_bits() != expected[index] || last[index].to_bits() != expected[index] {
+            return 1
+        }
+    }
+    0
+}

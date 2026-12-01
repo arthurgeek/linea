@@ -3,7 +3,7 @@ function symbol(line) {
     sub(/".*$/, "", line)
     return line
 }
-function family(name) {
+function family(name) { name=wf_source_name(name);
     return name == "lin.;double_and_observe" || name ~ /^lin[.];double_and_observe[$]21simd\[[01]+\]$/
 }
 function fail(message) {

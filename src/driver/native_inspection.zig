@@ -25,6 +25,15 @@ pub fn write(gpa: std.mem.Allocator, w: *std.Io.Writer, program: *const Expanded
     if (request.scope == .all and request.detail == .full and request.function == null) return w.writeAll(text);
     const definitions = try inspection.select(gpa, program, module, request);
     defer gpa.free(definitions);
+    // Native optimization may inline authored work into its dispatcher.
+    // Readable MIR/MLIR retain standalone source bodies and do not need this
+    // execution root; it belongs only to the native projection.
+    if (request.function == null and module.entry != .none) {
+        const entry = module.entry.index();
+        if (entry < definitions.len and !module.isExternal(module.entry) and
+            (entry >= module.origins.len or module.origins[entry].decl == .none))
+            definitions[entry] = true;
+    }
     const index = try native.parse(gpa, text, format);
     defer index.deinit(gpa);
     const roots = try gpa.alloc(bool, index.entities.len);

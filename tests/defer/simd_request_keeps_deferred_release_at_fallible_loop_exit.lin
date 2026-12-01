@@ -1,0 +1,37 @@
+import std.mem
+
+fn ready(succeed: Bool) -> Result[Bool, UInt8] {
+    if succeed {
+        .Ok(true)
+    } else {
+        .Err(7)
+    }
+}
+
+fn run(succeed: Bool) -> Result[UInt8, UInt8] {
+    defer var pixels: mem.Vec[UInt8] = mem.Vec.new()
+    &pixels.push(1).unwrap()
+    let condition: Option[Bool] = .Some(true)
+    while true {
+        let stop = ready(succeed)?
+        let check = match read condition {
+            Some(flag) => flag,
+            None => false,
+        }
+        if stop && check {
+            return .Ok(UInt8(pixels.length()))
+        }
+        &pixels.clear()
+    }
+    .Ok(0)
+}
+
+fn main() -> UInt8 {
+    let data: @simd [Float32; 8] = mem.filled(1.0)
+    let output = data + data
+    if output[0] == 2.0 && run(true) == .Ok(1) && run(false) == .Err(7) {
+        0
+    } else {
+        1
+    }
+}

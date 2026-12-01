@@ -1,0 +1,45 @@
+import std.bench
+import std.mem
+
+fn recurrence(value: Float32, rounds: UInt64) -> Float32 {
+    var current = value
+    for _round in UInt64(0)..rounds {
+        current = 20.0 / current
+    }
+    current
+}
+
+fn nested(value: Float32, passes: UInt64, rounds: UInt64) -> Float32 {
+    var current = value
+    for _pass in UInt64(0)..passes {
+        current = recurrence(current, rounds)
+    }
+    current
+}
+
+fn evaluate(value: Float32, passes: UInt64, rounds: UInt64, divisor: Int64) -> Float32 {
+    if value == 0.0 {
+        return Float32(20 / divisor)
+    }
+    nested(value, passes, rounds)
+}
+
+fn transform(inputs: [Float32; 5], passes: UInt64, rounds: UInt64, divisor: Int64) -> [Float32; 5] {
+    var output: [Float32; 5] = mem.filled(0.0)
+    for index in UInt64(0)..5 {
+        output[index] = evaluate(inputs[index], passes, rounds, divisor)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let inputs: @simd [Float32; 5] = bench.black_box([Float32(1.0), 2.0, 4.0, 5.0, 10.0])
+    let passes = bench.black_box(UInt64(2))
+    let rounds = bench.black_box(UInt64(8192))
+    let divisor = bench.black_box(Int64(0))
+    if transform(inputs, passes, rounds, divisor) == inputs {
+        0
+    } else {
+        1
+    }
+}

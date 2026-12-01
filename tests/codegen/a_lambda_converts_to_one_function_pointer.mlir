@@ -38,7 +38,7 @@ module {
     %lw0 = llvm.load %s0 : !llvm.ptr -> i8 loc("tests/codegen/a_lambda_converts_to_one_function_pointer.lin":2:61)
     %v0 = arith.extui %lw0 : i8 to i64 loc("tests/codegen/a_lambda_converts_to_one_function_pointer.lin":2:61)
     %v1 = arith.constant 1 : i64 loc("tests/codegen/a_lambda_converts_to_one_function_pointer.lin":2:69)
-    %v2 = arith.addi %v0, %v1 : i64 loc("tests/codegen/a_lambda_converts_to_one_function_pointer.lin":2:61)
+    %v2 = arith.addi %v0, %v1 : i64 loc("tests/codegen/a_lambda_converts_to_one_function_pointer.lin":2:67)
     %k1m = arith.constant 255 : i64 loc("tests/codegen/a_lambda_converts_to_one_function_pointer.lin":2:67)
     %k1 = arith.cmpi ugt, %v2, %k1m : i64 loc("tests/codegen/a_lambda_converts_to_one_function_pointer.lin":2:67)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/codegen/a_lambda_converts_to_one_function_pointer.lin":2:67)

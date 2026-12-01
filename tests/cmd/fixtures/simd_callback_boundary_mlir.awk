@@ -3,14 +3,14 @@ function symbol(line) {
     sub(/".*$/, "", line)
     return line
 }
-function family(name) {
+function family(name) { name=wf_source_name(name);
     return name == "lin.;double_and_identify" || name ~ /^lin[.];double_and_identify[$]21simd\[[01]+\]$/
 }
-function opaque(name) {
+function opaque(name) { name=wf_source_name(name);
     return name == "lin.;call_through_value" || name ~ /^lin[.];call_through_value[$]21simd\[[01]+\]$/
 }
 function known_apply(name) { return index(name, "lin.;apply_known[") == 1 }
-function known_leaf(name) {
+function known_leaf(name) { name=wf_source_name(name);
     return name == "lin.;twice_known" || name ~ /^lin[.];twice_known[$]21simd\[[01]+\]$/
 }
 function fail(message) {

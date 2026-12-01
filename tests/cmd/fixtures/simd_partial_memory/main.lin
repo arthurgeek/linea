@@ -5,7 +5,15 @@ import std.simd
 fn main() -> UInt8 {
     defer var values: mem.Vec[Float32] = mem.Vec.filled(130, Float32.from_bits(1)).unwrap()
     for index in UInt64(0)..130 {
-        values[index] = Float32.from_bits(if index % 3 == 0 { UInt32(2139095041) } else if index % 3 == 1 { UInt32(2147483648) } else { UInt32(1) })
+        values[index] = Float32.from_bits(
+            if index % 3 == 0 {
+                UInt32(2139095041)
+            } else if index % 3 == 1 {
+                UInt32(2147483648)
+            } else {
+                UInt32(1)
+            },
+        )
     }
     let source = values.as_slice().subspan(start: 1, count: 129).unwrap()
     let active = UInt64(129)
@@ -15,9 +23,13 @@ fn main() -> UInt8 {
         simd.store_partial(&right, loaded, active)
     }
     &destination.split(1, &write)
-    if destination[0].to_bits() != 123 { return 1 }
+    if destination[0].to_bits() != 123 {
+        return 1
+    }
     for index in UInt64(0)..129 {
-        if loaded[index].to_bits() != source[index].to_bits() || destination[index + 1].to_bits() != source[index].to_bits() { return 2 }
+        if loaded[index].to_bits() != source[index].to_bits() || destination[index + 1].to_bits() != source[index].to_bits() {
+            return 2
+        }
     }
     io.println("partial odd guard raw bits retained").unwrap()
     0

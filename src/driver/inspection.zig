@@ -93,16 +93,6 @@ pub fn select(gpa: std.mem.Allocator, program: *const ExpandedProgram, module: *
         const implicit = selected == .none and (request.scope == .all or !generated);
         include.* = inScope(program, origin.decl, request.scope) and (implicit or selected == origin.decl or (!generated and selected == original));
     }
-    // A generated execution entry may contain all surviving authored work
-    // after optimization (notably test/benchmark dispatchers). Its identity
-    // comes from MIR's entry, never a native-name guess. Explicit function
-    // selection still reports absent standalone bodies without adding roots.
-    if (selected == .none and module.entry != .none) {
-        const entry = module.entry.index();
-        if (entry < definitions.len and !module.isExternal(module.entry) and
-            (entry >= module.origins.len or module.origins[entry].decl == .none))
-            definitions[entry] = true;
-    }
     if (selected != .none and std.mem.indexOfScalar(bool, definitions, true) == null) {
         gpa.free(definitions);
         return error.UnmaterializedFunction;

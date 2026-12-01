@@ -1,7 +1,7 @@
 These synthetic inputs test only the source-MLIR checker. They cannot establish
 that a source program actually selects SIMD lowering.
 
-  $ checker="$LINEA_ROOT/tests/cmd/fixtures/simd_array_lowering.awk"; input="$LINEA_ROOT/tests/cmd/fixtures/simd_array_lowering_checker.mlir"
+  $ checker="$LINEA_ROOT/tests/cmd/fixtures/simd_array_lowering.awk"; input="$LINEA_ROOT/tests/cmd/fixtures/simd_array_lowering_checker.ir"
   $ awk -f "$checker" "$input"
   ordinary source call selects scalar multiplication
   qualified source call selects explicit vector multiplication

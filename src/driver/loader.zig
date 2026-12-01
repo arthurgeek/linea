@@ -15470,119 +15470,100 @@ test "slow: simd recursive type bindings release every failed allocation" {
     std.debug.print("type-binding family failure positions checked: {d}\n", .{attempts - 1});
 }
 
-test "simd known task map callbacks retain managed element request inputs" {
+test "slow: simd known task map callbacks retain managed element request inputs" {
+    try slow_tests.skipUnlessRun();
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     var sink = Sink.init(gpa);
-    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
-        \\import std.mem
-        \\import std.task
-        \\fn evolve(values: [Float32; 4]) -> [Float32; 4] { values + Float32(2.0) }
-        \\fn plain_inputs() -> mem.Vec[[Float32; 4]] {
-        \\ var rows: mem.Vec[[Float32; 4]] = mem.Vec.new()
-        \\ &rows.push([1.0, 2.0, 3.0, 4.0]).unwrap()
-        \\ rows
-        \\}
-        \\fn requested_inputs() -> mem.Vec[@simd [Float32; 4]] {
-        \\ var rows: mem.Vec[@simd [Float32; 4]] = mem.Vec.new()
-        \\ let requested: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
-        \\ &rows.push(requested).unwrap()
-        \\ rows
-        \\}
-        \\fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
-        \\ var pending = rows.drain()
-        \\ for _row in &pending {}
-        \\ pending.finish().unwrap()
-        \\}
-        \\fn main() -> UInt8 {
-        \\ let plain = task.map(.Sequential, plain_inputs(), |sink values| evolve(values))
-        \\ let requested = task.map(.Sequential, requested_inputs(), |sink values| evolve(values))
-        \\ defer discard_rows(plain)
-        \\ defer discard_rows(requested)
-        \\ if plain[0][0] == Float32(3.0) && requested[0][0] == Float32(3.0) { 0 } else { 1 }
-        \\}
-    );
+    const source = try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/simd_task_source_domains.lin");
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
     defer semantics.deinit(gpa);
     if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
     try testing.expect(!sink.hasErrors());
-    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
-    defer instances.deinit();
-    try testing.expect(!sink.hasErrors());
-    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
-    defer module.deinit(gpa);
-    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
-    const ast = &semantics.expanded.ast;
-    var ordinary: usize = 0;
-    var requested: usize = 0;
-    var called: std.AutoHashMapUnmanaged(usize, void) = .empty;
-    defer called.deinit(gpa);
-    for (module.functions) |function| {
-        for (function.call_sites) |site| {
-            const target = function.insts.items(.data)[site.call.index()].call.func.index();
-            const origin = module.origins[target];
-            if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "evolve")) continue;
-            try called.put(gpa, target, {});
+    for (0..2) |control| {
+        var missing_index = semantics.typing;
+        missing_index.representation_source_owners = null;
+        const typing = if (control == 0) &semantics.typing else &missing_index;
+        var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, typing, &semantics.disposals, &sink, .program);
+        defer instances.deinit();
+        try testing.expectEqual(control == 0, instances.builder.request_work.bounded_source_domain);
+        try testing.expect(!sink.hasErrors());
+        var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, typing, &instances, &semantics.disposals, &sink, .program);
+        defer module.deinit(gpa);
+        try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+        const ast = &semantics.expanded.ast;
+        var ordinary: usize = 0;
+        var requested: usize = 0;
+        var called: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        defer called.deinit(gpa);
+        for (module.functions) |function| {
+            for (function.call_sites) |site| {
+                const target = function.insts.items(.data)[site.call.index()].call.func.index();
+                const origin = module.origins[target];
+                if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "evolve")) continue;
+                try called.put(gpa, target, {});
+            }
         }
-    }
-    var selected = called.keyIterator();
-    while (selected.next()) |target| {
-        const vector = requestedArrayLoopCount(module.functions[target.*]) != 0;
-        if (vector) requested += 1 else ordinary += 1;
-    }
-    errdefer std.debug.print("known map evolve called ordinary={d}, requested={d}\n", .{ ordinary, requested });
-    try testing.expectEqual(@as(usize, 1), ordinary);
-    try testing.expectEqual(@as(usize, 1), requested);
-    var requested_lambda: @import("../syntax/node.zig").ExprId = .none;
-    for (0..ast.declCount()) |ordinal| {
-        const declaration = @import("../syntax/node.zig").DeclId.at(@intCast(ordinal));
-        if (ast.declTag(declaration) != .function or !std.mem.eql(u8, ast.tokenText(ast.declName(declaration)), "main")) continue;
-        const body = ast.declBody(declaration);
-        if (body == .none or ast.exprTag(body) != .block) continue;
-        for (ast.blockStmts(ast.blockOf(body))) |statement| {
-            const data = ast.stmtData(statement);
-            if (data.name == .none or !std.mem.eql(u8, ast.tokenText(data.name), "requested")) continue;
-            requested_lambda = ast.call(data.init).args[2];
+        var selected = called.keyIterator();
+        while (selected.next()) |target| {
+            const vector = requestedArrayLoopCount(module.functions[target.*]) != 0;
+            if (vector) requested += 1 else ordinary += 1;
         }
-    }
-    try testing.expect(requested_lambda != .none);
-    const requested_closure = semantics.res.closures.closureOf(requested_lambda);
-    var workers: usize = 0;
-    var requested_workers: usize = 0;
-    for (module.origins, 0..) |origin, ordinal| {
-        if (origin.body != .declaration or origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "mapped_chunk")) continue;
-        try testing.expectEqual(@as(usize, 3), origin.args.len);
-        const callback_type = module.types.get(origin.args[2]);
-        try testing.expect(callback_type == .closure);
-        const wanted = callback_type.closure.closure == requested_closure;
-        var callback: ?usize = null;
-        for (module.functions[ordinal].call_sites) |site| {
-            const target = module.functions[ordinal].insts.items(.data)[site.call.index()].call.func.index();
-            const selected_origin = module.origins[target];
-            if (selected_origin.body != .closure or selected_origin.body.closure != callback_type.closure.closure) continue;
-            try testing.expect(callback == null);
-            callback = target;
+        errdefer std.debug.print("known map evolve called ordinary={d}, requested={d}\n", .{ ordinary, requested });
+        try testing.expectEqual(@as(usize, 1), ordinary);
+        try testing.expectEqual(@as(usize, 1), requested);
+        var requested_lambda: @import("../syntax/node.zig").ExprId = .none;
+        for (0..ast.declCount()) |ordinal| {
+            const declaration = @import("../syntax/node.zig").DeclId.at(@intCast(ordinal));
+            if (ast.declTag(declaration) != .function or !std.mem.eql(u8, ast.tokenText(ast.declName(declaration)), "main")) continue;
+            const body = ast.declBody(declaration);
+            if (body == .none or ast.exprTag(body) != .block) continue;
+            for (ast.blockStmts(ast.blockOf(body))) |statement| {
+                const data = ast.stmtData(statement);
+                if (data.name == .none or !std.mem.eql(u8, ast.tokenText(data.name), "requested")) continue;
+                requested_lambda = ast.call(data.init).args[2];
+            }
         }
-        try testing.expect(callback != null);
-        var found = false;
-        var vector = false;
-        for (module.functions[callback.?].call_sites) |site| {
-            const target = module.functions[callback.?].insts.items(.data)[site.call.index()].call.func.index();
-            const selected_origin = module.origins[target];
-            if (selected_origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(selected_origin.decl)), "evolve")) continue;
-            try testing.expect(!found);
-            found = true;
-            vector = vector or requestedArrayLoopCount(module.functions[target]) != 0;
+        try testing.expect(requested_lambda != .none);
+        const requested_closure = semantics.res.closures.closureOf(requested_lambda);
+        var workers: usize = 0;
+        var requested_workers: usize = 0;
+        for (module.origins, 0..) |origin, ordinal| {
+            if (origin.body != .declaration or origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "mapped_chunk")) continue;
+            try testing.expectEqual(@as(usize, 3), origin.args.len);
+            const callback_type = module.types.get(origin.args[2]);
+            try testing.expect(callback_type == .closure);
+            const wanted = callback_type.closure.closure == requested_closure;
+            var callback: ?usize = null;
+            for (module.functions[ordinal].call_sites) |site| {
+                const target = module.functions[ordinal].insts.items(.data)[site.call.index()].call.func.index();
+                const selected_origin = module.origins[target];
+                if (selected_origin.body != .closure or selected_origin.body.closure != callback_type.closure.closure) continue;
+                try testing.expect(callback == null);
+                callback = target;
+            }
+            try testing.expect(callback != null);
+            var found = false;
+            var vector = false;
+            for (module.functions[callback.?].call_sites) |site| {
+                const target = module.functions[callback.?].insts.items(.data)[site.call.index()].call.func.index();
+                const selected_origin = module.origins[target];
+                if (selected_origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(selected_origin.decl)), "evolve")) continue;
+                try testing.expect(!found);
+                found = true;
+                vector = vector or requestedArrayLoopCount(module.functions[target]) != 0;
+            }
+            try testing.expect(found);
+            std.debug.print("known map worker={d} requested={any} vector={any}\n", .{ ordinal, wanted, vector });
+            try testing.expectEqual(wanted, vector);
+            workers += 1;
+            requested_workers += @intFromBool(wanted);
         }
-        try testing.expect(found);
-        std.debug.print("known map worker={d} requested={any} vector={any}\n", .{ ordinal, wanted, vector });
-        try testing.expectEqual(wanted, vector);
-        workers += 1;
-        requested_workers += @intFromBool(wanted);
+        try testing.expect(workers >= 2 and requested_workers != 0 and requested_workers < workers);
     }
-    try testing.expect(workers >= 2 and requested_workers != 0 and requested_workers < workers);
 }
 
 test "simd checked variant payload binders preserve written and carried requests" {
@@ -20239,6 +20220,147 @@ test "request shape shared formal projection work grows with actual call edges" 
     try testing.expect(second_growth <= first_growth * 3);
 }
 
+test "request shape forwarding bounds work for unobserved aggregate fields" {
+    const observations = 16;
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source = try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/simd_shape_forwarding.lin");
+
+    var sink = Sink.init(gpa);
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program);
+    defer instances.deinit();
+    try testing.expect(!sink.hasErrors());
+    var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
+    defer module.deinit(gpa);
+    try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+    const ast = &semantics.expanded.ast;
+    var requested: usize = 0;
+    for (module.functions, module.origins) |function, origin| {
+        if (origin.decl != .none and std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "main")) {
+            requested += requestedArrayLoopCount(function);
+        }
+    }
+    try testing.expectEqual(@as(usize, observations), requested);
+    // Sixteen observed paths should not force the full 256-leaf product
+    // through every forwarding call. The ceiling leaves room for ordinary
+    // root facts, constructor shapes and typed settlement dependencies.
+    const values = instances.builder.request_work.values;
+    std.debug.print("aggregate forwarding constructed {d} request values\n", .{values});
+    try testing.expect(values <= 20_000);
+}
+
+test "request source domains bound independent ordinary roots and preserve shared callees" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source = try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/simd_request_domains.lin");
+    var sink = Sink.init(gpa);
+    var files: FileTable = .empty;
+    var names: Interner = .empty;
+    const program = try prefix.loadFromMemory(gpa, &files, &sink, &names, "main.lin", &.{.{ .path = "main.lin", .text = source }}, .tests, .borrow);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .tests);
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{any}: {s}\n", .{ diagnostic.code, diagnostic.message });
+    try testing.expect(!sink.hasErrors());
+    try testing.expectEqual(@as(usize, 2), semantics.res.tests.len);
+    var bounded = false;
+    for (0..2) |control| {
+        var unknown = semantics.typing;
+        unknown.representation_source_owners = null;
+        const typing = if (control == 0) &semantics.typing else &unknown;
+        var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, typing, &semantics.disposals, &sink, .tests);
+        defer instances.deinit();
+        try testing.expect(!sink.hasErrors());
+        try testing.expect(instances.table().representation_graph != null);
+        var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, typing, &instances, &semantics.disposals, &sink, .tests);
+        defer module.deinit(gpa);
+        try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+        const ast = &semantics.expanded.ast;
+        var ordinary: usize = 0;
+        var requested: usize = 0;
+        for (module.functions, module.origins) |function, owner| {
+            if (owner.decl == .none) continue;
+            const name = ast.tokenText(ast.declName(owner.decl));
+            const wanted: ?bool = if (std.mem.eql(u8, name, "ordinary_root")) false else if (std.mem.eql(u8, name, "requested_root")) true else null;
+            if (wanted == null) continue;
+            for (function.call_sites) |site| {
+                const target = function.insts.items(.data)[site.call.index()].call.func;
+                const origin = module.origins[target.index()];
+                if (origin.decl == .none or !std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "shift")) continue;
+                try testing.expectEqual(@as(usize, @intFromBool(wanted.?)), requestedArrayLoopCount(module.functions[target.index()]));
+                if (wanted.?) requested += 1 else ordinary += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), ordinary);
+        try testing.expectEqual(@as(usize, 1), requested);
+        const values = instances.builder.request_work.values;
+        std.debug.print("request domains known={} values={d} body_values={d}\n", .{ control == 0, values, instances.builder.request_work.body_values });
+        // The requested root also reaches scalar assertion/formatting code.
+        // Bound the total by the fixture's actual body domain; the ordinary
+        // forwarding tree must not replicate all of its unused field words.
+        if (control == 0) bounded = values <= instances.builder.request_work.body_values * 3;
+    }
+    try testing.expect(bounded);
+}
+
+test "request source domains retain opaque callable result profiles" {
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source = try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/simd_unknown_boundary.lin");
+    var sink = Sink.init(gpa);
+    var files: FileTable = .empty;
+    var names: Interner = .empty;
+    const program = try prefix.loadFromMemory(gpa, &files, &sink, &names, "unknown.lin", &.{.{ .path = "unknown.lin", .text = source }}, .tests, .borrow);
+    var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .tests);
+    defer semantics.deinit(gpa);
+    if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{any}: {s}\n", .{ diagnostic.code, diagnostic.message });
+    try testing.expect(!sink.hasErrors());
+    var unknown_kept = [_]bool{ false, false };
+    for (0..2) |control| {
+        var unknown = semantics.typing;
+        unknown.representation_source_owners = null;
+        const typing = if (control == 0) &semantics.typing else &unknown;
+        var instances = try @import("../sema/instantiate.zig").instantiate(gpa, &semantics.expanded, &semantics.res, typing, &semantics.disposals, &sink, .tests);
+        defer instances.deinit();
+        try testing.expect(!sink.hasErrors());
+        const ast = &semantics.expanded.ast;
+        for (instances.table().instances, 0..) |owner, ordinal| {
+            if (owner.key.body != .declaration or !std.mem.eql(u8, ast.tokenText(ast.declName(owner.key.body.declaration)), "unknown_root")) continue;
+            const facts = instances.table().factsFor(.at(@intCast(ordinal))).?;
+            var calls = facts.calls.valueIterator();
+            while (calls.next()) |target| {
+                const key = instances.table().instances[target.index()].key;
+                if (key.body != .declaration or !std.mem.eql(u8, ast.tokenText(ast.declName(key.body.declaration)), "consume")) continue;
+                if (key.input_profiles.len != 1) continue;
+                const profile = key.input_profiles[0];
+                unknown_kept[control] = profile == .none or (profile != .ordinary and instances.builder.request_profiles.nodes.items(.mode)[@intFromEnum(profile) - 1] == .unknown);
+            }
+        }
+        var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, typing, &instances, &semantics.disposals, &sink, .tests);
+        defer module.deinit(gpa);
+        try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
+        var requested: usize = 0;
+        for (module.functions) |function| requested += requestedArrayLoopCount(function);
+        try testing.expectEqual(@as(usize, 1), requested);
+        std.debug.print("opaque request profile source_index={} unknown={}\n", .{ control == 0, unknown_kept[control] });
+    }
+    // The complete conservative solver is the control. Availability of the
+    // source index cannot turn unresolved callable results into ordinary.
+    try testing.expect(unknown_kept[1]);
+    try testing.expect(unknown_kept[0]);
+}
+
 test "simd owning and borrowed lending traversals retain only accessed loop intent" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
@@ -21511,6 +21633,10 @@ test "lane regions emit live bounded integer comparisons through verified MLIR" 
     try checkLaneRegionRegression(.live_integer);
 }
 
+test "lane regions emit verified direct floating bitcast roundtrips" {
+    try checkLaneRegionRegression(.bitcast_roundtrip);
+}
+
 fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").Kind) !void {
     const mir = @import("../mir/mir.zig");
     const cases = @import("../backend/lane_region_cases.zig");
@@ -21578,11 +21704,13 @@ fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").K
                 try testing.expect(report.outcome.refused.reason == .unsupported_operation);
             } else try testing.expect(report.outcome.refused.reason == .unsupported_induction);
         },
-        .header_constant, .live_integer, .dominating_reset, .checked_index, .parameter_input => {
+        .header_constant, .live_integer, .dominating_reset, .checked_index, .parameter_input, .bitcast_roundtrip => {
             if (report.outcome == .refused) std.debug.print("region {s}: unexpected {s} at {d}\n", .{ @tagName(kind), @tagName(report.outcome.refused.reason), report.outcome.refused.instruction.index() });
             try testing.expect(report.outcome == .accepted);
             if (kind == .parameter_input) {
                 try testing.expect(report.outcome.accepted.accesses[0].storage != report.outcome.accepted.accesses[1].storage);
+            }
+            if (kind == .parameter_input or kind == .bitcast_roundtrip) {
                 try checkLaneRegionEmission(gpa, &fixture.module, owner, &report, &table, &sink);
             }
             const selection = [_]@import("../backend/lane_region_vector.zig").Selection{.{ .function = owner, .report = &report, .width = 4 }};
@@ -21591,6 +21719,10 @@ fn checkLaneRegionRegression(kind: @import("../backend/lane_region_cases.zig").K
             try testing.expect(try @import("../backend/mlir.zig").emit(gpa, &output.writer, &fixture.module, &table, &sink, .{ .vector_regions = &selection }));
             try testing.expect(std.mem.indexOf(u8, output.written(), "scf.for") != null);
             try testing.expect(std.mem.indexOf(u8, output.written(), "vector<4xf32>") != null);
+            if (kind == .bitcast_roundtrip) {
+                try testing.expect(std.mem.indexOf(u8, output.written(), " : vector<4xf32> to vector<4xi32>") != null);
+                try testing.expect(std.mem.indexOf(u8, output.written(), " : vector<4xi32> to vector<4xf32>") != null);
+            }
             var tmp = testing.tmpDir(.{});
             defer tmp.cleanup();
             try tmp.dir.writeFile(testing.io, .{ .sub_path = "region.mlir", .data = output.written() });

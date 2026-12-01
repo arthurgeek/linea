@@ -3,8 +3,12 @@ import std.mem
 
 fn scale(values: [Float32; 17], end: UInt64) -> [Float32; 17] {
     var output: [Float32; 17] = mem.filled(-1.0)
-    if end < 3 { return output }
-    if end > 17 { return output }
+    if end < 3 {
+        return output
+    }
+    if end > 17 {
+        return output
+    }
     for i in UInt64(3)..end {
         output[i] = values[i] * 2.0
     }
@@ -13,8 +17,12 @@ fn scale(values: [Float32; 17], end: UInt64) -> [Float32; 17] {
 
 fn increment(values: [Int32; 17], end: UInt64) -> [Int32; 17] {
     var output: [Int32; 17] = mem.filled(-1)
-    if end < 3 { return output }
-    if end > 17 { return output }
+    if end < 3 {
+        return output
+    }
+    if end > 17 {
+        return output
+    }
     for i in UInt64(3)..end {
         output[i] = 12 / values[i] + (values[i] + 1)
     }
@@ -30,8 +38,20 @@ fn main() -> UInt8 {
         let incremented = increment(integers, count)
         for i in UInt64(0)..17 {
             let updated = i >= 3 && i < count && count <= 17
-            if scaled[i] != (if updated { 6.0 } else { -1.0 }) { return 1 }
-            if incremented[i] != (if updated { 8 } else { -1 }) { return 2 }
+            if scaled[i] != (if updated {
+                6.0
+            } else {
+                -1.0
+            }) {
+                return 1
+            }
+            if incremented[i] != (if updated {
+                8
+            } else {
+                -1
+            }) {
+                return 2
+            }
         }
     }
     0

@@ -15,5 +15,9 @@ fn transform(values: [Int32; 5]) -> [Int64; 5] {
 
 fn main() -> UInt8 {
     let values: @simd [Int32; 5] = bench.black_box([Int32(-2147483648), -1, 0, 1, 2147483647])
-    if transform(values) == [Int64(-2147483648), -1, 0, 1, 2147483647] { 0 } else { 1 }
+    if transform(values) == [Int64(-2147483648), -1, 0, 1, 2147483647] {
+        0
+    } else {
+        1
+    }
 }

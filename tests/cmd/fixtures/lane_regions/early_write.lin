@@ -15,5 +15,9 @@ fn transform(values: [Float32; 5]) -> [Float32; 5] {
 fn main() -> UInt8 {
     let values: @simd [Float32; 5] = bench.black_box([Float32(3.0), -4.0, -5.0, 1.0, 0.0])
     let output = transform(values)
-    if output[0] == 6.0 { 0 } else { 1 }
+    if output[0] == 6.0 {
+        0
+    } else {
+        1
+    }
 }

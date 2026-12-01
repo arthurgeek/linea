@@ -1,16 +1,17 @@
-# Shared raw-MLIR facts. No physical vector width is accepted or inferred here.
-# Clients still prove exact selected source identities/ABI; post-vectorization
-# LLVM/native checks separately establish real target-packed instructions.
+# Shared scalar-loop and prepared-vector facts. Widths come from the emitted
+# types; clients still prove the selected source identities and exact extents.
 function wf_fail(s) {print "SIMD logical loop: " s > "/dev/stderr";failed=1}
 function wf_symbol(s) { sub(/^.*@"/, "", s); sub(/".*$/, "", s); return s }
 function wf_clean(s) { gsub(/^[ \t]+|[ \t,]+$/, "", s); return s }
-function wf_type(s) { sub(/ loc[(].*$/, "", s); sub(/^.*: /, "", s); sub(/^i1, /,"",s); return wf_clean(s) }
+function wf_type(s) { sub(/ loc[(].*$/, "", s); sub(/^.*: /, "", s); sub(/^i1, /,"",s); if(s ~ /vector</) {sub(/^.*vector<[0-9]+x/,"",s);sub(/>.*/,"",s)} return wf_clean(s) }
+function wf_source_name(name) { sub(/[$]21profiles\[[0-9,]+\]$/, "", name); sub(/[$]2421simd/, "$21simd", name); return name }
 function wf_bytes(t) { return t=="f64"||t=="i64"?8:t=="f32"||t=="i32"?4:t=="i16"?2:t=="i8"?1:0 }
 function wf_group(f, loop,    g) { g=f SUBSEP loop; if (!(g in wf_seen)) { wf_seen[g]=1; wf_groups[f,++wf_group_count[f]]=g; wf_owner[g]=f; wf_loop[g]=loop } return g }
-function wf_count(f,op,t,requested,    i,g,n) { n=0; for(i=1;i<=wf_group_count[f];i++){g=wf_groups[f,i];if ((wf_requested[g]+0)==requested) n+=wf_ops[g,op,t]} return n }
+function wf_count(f,op,t,requested,    i,g,n) { n=0; if(wf_explicit_function[f] && !requested)return 0; for(i=1;i<=wf_group_count[f];i++){g=wf_groups[f,i];if ((wf_requested[g]+0)==requested) n+=wf_ops[g,op,t]} return n }
 function wf_require(f,op,t,n,publish,    i,g,r,j,k,value) {
  for(i=1;i<=wf_group_count[f];i++) {
   g=wf_groups[f,i]; if (!wf_requested[g]) continue
+  if(wf_explicit[g]) {wf_packet_require(f,g,op,t,n,publish);continue}
   if (!wf_zero[g] || wf_limit[g]!=n || wf_step[g]!=1) wf_fail("requested loop does not retain exact logical extent " n " in " f)
   wf_reach(g)
   if(wf_store_value[g]!="")for(k=1;k<=wf_load_count[g];k++)if(!wf_live[g,wf_load_ids[g,k]])wf_fail("requested computation ignores an exact scalar input load in " f)
@@ -29,6 +30,18 @@ function wf_require(f,op,t,n,publish,    i,g,r,j,k,value) {
   if (t ~ /^f/ && op!="negf") for(j=1;j<=wf_raw_count[g];j++) {r=wf_raw_ids[g,j];if(wf_raw_op[r]==op && wf_raw_type[r]==t && wf_canonical[r]!=1) wf_fail("requested arithmetic loses canonical NaN result in " f)}
  }
 }
+function wf_packet_require(f,g,op,t,n,publish,    bytes,k,raw) {
+ bytes=wf_bytes(wf_stored_type[g]); if(!bytes)bytes=wf_bytes(t)
+ if(!wf_zero[g] || wf_step[g]!=1 || wf_packet_width[g]<2 || wf_limit[g]*wf_packet_width[g]>n || wf_limit[g]<1)wf_fail("invalid prepared packet extent in " f)
+ if(wf_cleanup[f,wf_limit[g]*wf_packet_width[g]]!=1 || !wf_bound[f,n])wf_fail("prepared packet loses the exact scalar remainder in " f)
+ if(wf_bad_memory[g])wf_fail("prepared packet changes its exact scalar alignment or byte stride in " f)
+ if(wf_relaxed[g])wf_fail("prepared packet relaxes floating point in " f)
+ wf_reach(g)
+ for(k=1;k<=wf_load_count[g];k++)if(!wf_live[g,wf_load_ids[g,k]])wf_fail("prepared computation ignores an input load in " f)
+ if(t ~ /^f/) {wf_float_reach(g);for(k=1;k<=wf_raw_count[g];k++){raw=wf_raw_ids[g,k];if(wf_raw_op[raw]==op && wf_canonical[raw]!=1)wf_fail("prepared arithmetic loses canonical NaN in " f)}}
+ if(wf_stored_type[g]!="" && !wf_copy[f,wf_stored_base[g],n*bytes])wf_fail("prepared result loses its complete snapshot in " f)
+ if(publish && wf_stored_type[g]!="" && !wf_copy_to[f,wf_first_param[f],wf_stored_base[g],n*bytes])wf_fail("prepared result is not published to its sret parameter in " f)
+}
 /^  func.func .*@".*[{]$/ { wf_function=wf_symbol($0); wf_signature=$0;sub(/^.*@"[^"]+"[(]/,"",wf_signature);sub(/:.*$/,"",wf_signature);wf_first_param[wf_function]=wf_clean(wf_signature); wf_depth=0; wf_current=wf_group(wf_function,0) }
 wf_function!="" && /^[ \t]*%[^ ]+ = arith[.]constant [-0-9]+ : index/ { wf_constant[wf_function,$1]=$4+0 }
 wf_function!="" && /^[ \t]*%[^ ]+ = arith[.]constant [-0-9]+ : i64/ { wf_constant[wf_function,$1]=$4+0 }
@@ -46,6 +59,12 @@ wf_function!="" && /^[ \t]*%[^ ]+ = arith[.]muli / {
  if ((wf_function SUBSEP wf_b) in wf_constant) {wf_index[wf_function,$1]=wf_index[wf_function,wf_a];wf_scale[wf_function,$1]=wf_scale[wf_function,wf_a]*wf_constant[wf_function,wf_b]}
  else if ((wf_function SUBSEP wf_a) in wf_constant) {wf_index[wf_function,$1]=wf_index[wf_function,wf_b];wf_scale[wf_function,$1]=wf_scale[wf_function,wf_b]*wf_constant[wf_function,wf_a]}
 }
+wf_function!="" && /^[ \t]*%[^ ]+ = arith[.]addi / {
+ wf_a=$4;sub(/,$/,"",wf_a);wf_b=$5
+ if(wf_index[wf_function,wf_a] && ((wf_function SUBSEP wf_b) in wf_constant) && wf_constant[wf_function,wf_b]==0) {wf_index[wf_function,$1]=wf_index[wf_function,wf_a];wf_scale[wf_function,$1]=wf_scale[wf_function,wf_a]}
+}
+wf_function!="" && /^[ \t]*%[^ ]+_cleanup = arith[.]constant / {wf_cleanup[wf_function,$4+0]++}
+wf_function!="" && /^[ \t]*%[^ ]+ = arith[.]cmpi ult,/ {wf_bound[wf_function,wf_constant[wf_function,$6]]=1}
 wf_function!="" && /^[ \t]*%[^ ]+ = llvm[.]getelementptr / {
  wf_offset=$0;sub(/^.*\[/,"",wf_offset);sub(/\].*$/,"",wf_offset);wf_pointee=$0;sub(/ loc[(].*$/,"",wf_pointee);sub(/^.*, /,"",wf_pointee)
  wf_base=$4;sub(/\[.*$/,"",wf_base);wf_ptr_base[wf_function,$1]=wf_base
@@ -58,16 +77,18 @@ wf_function!="" && /^[ \t]*%[^ ]+ = arith[.](mulf|addf|subf|divf|negf|cmpf|cmpi|
  if(wf_op=="cmpf" && $4=="uno,") {wf_a=$5;sub(/,$/,"",wf_a);wf_b=$6;if(wf_a==wf_b) wf_nan[wf_current,$1]=wf_a}
  if(wf_op=="select") {wf_a=$4;sub(/,$/,"",wf_a);wf_b=$5;sub(/,$/,"",wf_b);wf_c=$6;if(wf_nan[wf_current,wf_a]==wf_c && wf_quiet[wf_current,wf_b]) {wf_canonical[wf_current SUBSEP wf_c]++;wf_canonical_value[wf_current,$1]=wf_c}}
 }
-wf_function!="" && /^[ \t]*%[^ ]+ = arith[.]constant / && /0x7FC00000 : f32|0x7FF8000000000000 : f64/ {wf_quiet[wf_current,$1]=1}
+wf_function!="" && /^[ \t]*%[^ ]+ = arith[.]constant / && /0x7FC00000|0x7FF8000000000000/ {wf_quiet[wf_current,$1]=1}
 wf_function!="" && /vector</ {wf_fixed[wf_current]=1}
 wf_function!="" && (/^[ \t]*%[^ ]+ = llvm[.]load / || /^[ \t]*llvm[.]store /) {
  wf_t=$0;sub(/ loc[(].*$/,"",wf_t)
  if($0 ~ / = llvm[.]load /) {sub(/^.*-> /,"",wf_t);wf_pointer=$4;wf_alignment=$0}
  else {sub(/^.*: /,"",wf_t);sub(/,.*$/,"",wf_t);wf_pointer=$3;wf_alignment=$0}
+ wf_lanes=1
+ if(wf_t ~ /vector</) {wf_lanes=wf_t;sub(/^.*vector</,"",wf_lanes);sub(/x.*/,"",wf_lanes);wf_t=wf_type($0);wf_explicit[wf_current]=1;wf_requested[wf_current]=1;wf_explicit_function[wf_function]=1;if(wf_packet_width[wf_current] && wf_packet_width[wf_current]!=wf_lanes)wf_fail("inconsistent packet memory width");wf_packet_width[wf_current]=wf_lanes}
  wf_width=wf_bytes(wf_t)
  if($0 ~ / = llvm[.]load /) wf_ops[wf_current,"load",wf_t]++; else {wf_ops[wf_current,"store",wf_t]++;wf_store_value[wf_current]=$2;sub(/,$/,"",wf_store_value[wf_current]);wf_stored_type[wf_current]=wf_t;wf_stored_base[wf_current]=wf_ptr_base[wf_function,wf_pointer]}
  if(wf_depth && wf_width) {
-  if(wf_ptr_index[wf_function,wf_pointer]!=wf_loop[wf_current] || wf_ptr_scale[wf_function,wf_pointer]!=wf_width || wf_alignment !~ ("alignment = " wf_width " : i64")) wf_bad_memory[wf_current]=1
+  if(wf_ptr_index[wf_function,wf_pointer]!=wf_loop[wf_current] || wf_ptr_scale[wf_function,wf_pointer]!=wf_width*wf_lanes || wf_alignment !~ ("alignment = " wf_width " : i64")) wf_bad_memory[wf_current]=1
  }
 }
 wf_function!="" && /^[ \t]*}/ && wf_depth>0 {
@@ -116,11 +137,13 @@ function wf_float_reach(g,    top,value,raw,k,f,op) {
    if(raw=="" && op!="negf")wf_fail("raw float reaches stored result without canonicalization in " f)
    wf_float_math_live[g,value]=1
    for(k=1;k<=wf_child_count[f,value];k++)wf_work[++top]=wf_children[f,value,k]
+  } else if(op=="broadcast") {
+   for(k=1;k<=wf_child_count[f,value];k++)wf_work[++top]=wf_children[f,value,k]
   } else if(op!="load" && op!="constant" && value!="") wf_fail("unexpected requested float result definition in " f)
  }
 }
-wf_function!="" && /^[ \t]*%[^ ]+ = (arith[.]|llvm[.]load )/ {
- wf_node=$1;wf_node_op[wf_function,wf_node]=$3;sub(/^arith[.]|^llvm[.]/,"",wf_node_op[wf_function,wf_node]);wf_node_type[wf_function,wf_node]=wf_type($0);if($3=="llvm.load")sub(/^.*-> /,"",wf_node_type[wf_function,wf_node])
+wf_function!="" && /^[ \t]*%[^ ]+ = (arith[.]|llvm[.]load |vector[.]broadcast )/ {
+ wf_node=$1;wf_node_op[wf_function,wf_node]=$3;sub(/^arith[.]|^llvm[.]|^vector[.]/,"",wf_node_op[wf_function,wf_node]);wf_node_type[wf_function,wf_node]=wf_type($0);if($3=="llvm.load")sub(/^.*-> /,"",wf_node_type[wf_function,wf_node])
  if($3!="arith.constant" && $3!="llvm.load")for(wf_i=4;wf_i<=NF && $wf_i!=":";wf_i++) {
   wf_operand=$wf_i;sub(/,$/,"",wf_operand)
   if(wf_operand ~ /^%/)wf_children[wf_function,wf_node,++wf_child_count[wf_function,wf_node]]=wf_operand

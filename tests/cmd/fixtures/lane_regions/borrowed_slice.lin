@@ -16,8 +16,7 @@ fn main() -> UInt8 {
     let active = bench.black_box(UInt64(5))
     let output = collect(array.as_slice(), active)
     let library: [Float32; 17] = simd.load_partial(array.as_slice(), active, Float32(-1.0))
-    if output[0] == 2.0 && output[4] == 10.0 && output[5] == -1.0 &&
-        library[0] == 1.0 && library[4] == 5.0 && library[5] == -1.0 {
+    if output[0] == 2.0 && output[4] == 10.0 && output[5] == -1.0 && library[0] == 1.0 && library[4] == 5.0 && library[5] == -1.0 {
         0
     } else {
         1

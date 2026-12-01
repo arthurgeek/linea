@@ -9,7 +9,11 @@ fn choose(flag: Bool, divisor: Int32) -> Int32 {
 }
 
 fn joined(flag: Bool, divisor: Int32) -> Int32 {
-    let selected = if flag { 20 / divisor } else { 10 }
+    let selected = if flag {
+        20 / divisor
+    } else {
+        10
+    }
     selected
 }
 

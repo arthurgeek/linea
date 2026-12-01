@@ -57,7 +57,7 @@ module {
     %v2 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("tests/library/a_callback_entry_is_not_published/main.lin":10:5)
     %v3 = arith.constant 0 : i64 loc("tests/library/a_callback_entry_is_not_published/main.lin":10:5)
     %v5 = llvm.load %v2 : !llvm.ptr -> i64 loc("tests/library/a_callback_entry_is_not_published/main.lin":10:5)
-    %v6 = arith.addi %v5, %v1 : i64 loc("tests/library/a_callback_entry_is_not_published/main.lin":10:5)
+    %v6 = arith.addi %v5, %v1 : i64 loc("tests/library/a_callback_entry_is_not_published/main.lin":10:17)
     %k1a = arith.xori %v5, %v6 : i64 loc("tests/library/a_callback_entry_is_not_published/main.lin":10:17)
     %k1b = arith.xori %v1, %v6 : i64 loc("tests/library/a_callback_entry_is_not_published/main.lin":10:17)
     %k1c = arith.andi %k1a, %k1b : i64 loc("tests/library/a_callback_entry_is_not_published/main.lin":10:17)

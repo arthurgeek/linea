@@ -1,0 +1,59 @@
+extern fn observe(value: Float64) -> Float64
+
+fn unknown_leaf(value: Float64) -> Float64 {
+    observe(value)
+}
+
+fn unknown_outer(value: Float64) -> Float64 {
+    unknown_leaf(value)
+}
+
+fn mutate(inout value: Float32) -> Float32 {
+    value += 1.0
+    value
+}
+
+fn effect_leaf(value: Float32) -> Float32 {
+    var local = value
+    mutate(&local)
+}
+
+fn effect_outer(value: Float32) -> Float32 {
+    effect_leaf(value)
+}
+
+fn trap_leaf(value: Float64) -> Float64 {
+    Float64(Int64(value))
+}
+
+fn trap_outer(value: Float64) -> Float64 {
+    trap_leaf(value)
+}
+
+fn recursive(value: Float32) -> Float32 {
+    if value < 0.0 {
+        value
+    } else {
+        recursive(value - 1.0)
+    }
+}
+
+fn loop_leaf(value: Float32) -> Float32 {
+    var current = value
+    while current > 0.0 {
+        var remaining = current
+        while remaining > 1.0 {
+            remaining -= 1.0
+        }
+        current = remaining - 1.0
+    }
+    current
+}
+
+fn main() -> UInt8 {
+    if unknown_outer(2.0) > 0.0 && effect_outer(2.0) > 0.0 && recursive(2.0) > 0.0 && loop_leaf(2.0) > 0.0 && trap_outer(2.0) > 0.0 {
+        0
+    } else {
+        1
+    }
+}

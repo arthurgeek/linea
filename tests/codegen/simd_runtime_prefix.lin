@@ -12,7 +12,11 @@ where requires(active <= 17) {
 
 fn matches(values: [Float32; 17], output: [Float32; 17], active: UInt64) -> Bool {
     for i in UInt64(0)..17 {
-        let expected = if i < active { values[i] * 2.0 } else { -1.0 }
+        let expected = if i < active {
+            values[i] * 2.0
+        } else {
+            -1.0
+        }
         if output[i].to_bits() != expected.to_bits() {
             return false
         }

@@ -1,0 +1,1005 @@
+import arithmetic
+import std.bench
+import std.env
+import std.mem
+
+fn main() -> UInt8 {
+    let seed = env.args().count() % 2
+    let left_f32_4: [Float32; 4] = bench.black_box([Float32(seed + 3), Float32(seed + 4), Float32(seed + 5), Float32(seed + 3)])
+    let qualified_f32_4: @simd [Float32; 4] = bench.black_box([Float32(seed + 3), Float32(seed + 4), Float32(seed + 5), Float32(seed + 3)])
+    let right_f32_4: [Float32; 4] = bench.black_box([Float32(2), Float32(3), Float32(2), Float32(3)])
+    let plain_add_f32_4 = arithmetic.add_f32(left_f32_4, right_f32_4)
+    let vector_add_f32_4 = arithmetic.add_f32(qualified_f32_4, right_f32_4)
+    if !check_f32(plain_add_f32_4, left_f32_4, right_f32_4, 0) || !check_f32(vector_add_f32_4, left_f32_4, right_f32_4, 0) {
+        return 1
+    }
+    let plain_sub_f32_4 = arithmetic.sub_f32(left_f32_4, right_f32_4)
+    let vector_sub_f32_4 = arithmetic.sub_f32(qualified_f32_4, right_f32_4)
+    if !check_f32(plain_sub_f32_4, left_f32_4, right_f32_4, 1) || !check_f32(vector_sub_f32_4, left_f32_4, right_f32_4, 1) {
+        return 1
+    }
+    let plain_mul_f32_4 = arithmetic.mul_f32(left_f32_4, right_f32_4)
+    let vector_mul_f32_4 = arithmetic.mul_f32(qualified_f32_4, right_f32_4)
+    if !check_f32(plain_mul_f32_4, left_f32_4, right_f32_4, 2) || !check_f32(vector_mul_f32_4, left_f32_4, right_f32_4, 2) {
+        return 1
+    }
+    let plain_div_f32_4 = arithmetic.div_f32(left_f32_4, right_f32_4)
+    let vector_div_f32_4 = arithmetic.div_f32(qualified_f32_4, right_f32_4)
+    if !check_f32(plain_div_f32_4, left_f32_4, right_f32_4, 3) || !check_f32(vector_div_f32_4, left_f32_4, right_f32_4, 3) {
+        return 1
+    }
+    let plain_neg_f32_4 = arithmetic.neg_f32(left_f32_4)
+    let vector_neg_f32_4 = arithmetic.neg_f32(qualified_f32_4)
+    if !check_f32(plain_neg_f32_4, left_f32_4, right_f32_4, 4) || !check_f32(vector_neg_f32_4, left_f32_4, right_f32_4, 4) {
+        return 1
+    }
+    let left_f32_5: [Float32; 5] = bench.black_box([Float32(seed + 3), Float32(seed + 4), Float32(seed + 5), Float32(seed + 3), Float32(seed + 4)])
+    let qualified_f32_5: @simd [Float32; 5] = bench.black_box([Float32(seed + 3), Float32(seed + 4), Float32(seed + 5), Float32(seed + 3), Float32(seed + 4)])
+    let right_f32_5: [Float32; 5] = bench.black_box([Float32(2), Float32(3), Float32(2), Float32(3), Float32(2)])
+    let plain_add_f32_5 = arithmetic.add_f32(left_f32_5, right_f32_5)
+    let vector_add_f32_5 = arithmetic.add_f32(qualified_f32_5, right_f32_5)
+    if !check_f32(plain_add_f32_5, left_f32_5, right_f32_5, 0) || !check_f32(vector_add_f32_5, left_f32_5, right_f32_5, 0) {
+        return 1
+    }
+    let plain_sub_f32_5 = arithmetic.sub_f32(left_f32_5, right_f32_5)
+    let vector_sub_f32_5 = arithmetic.sub_f32(qualified_f32_5, right_f32_5)
+    if !check_f32(plain_sub_f32_5, left_f32_5, right_f32_5, 1) || !check_f32(vector_sub_f32_5, left_f32_5, right_f32_5, 1) {
+        return 1
+    }
+    let plain_mul_f32_5 = arithmetic.mul_f32(left_f32_5, right_f32_5)
+    let vector_mul_f32_5 = arithmetic.mul_f32(qualified_f32_5, right_f32_5)
+    if !check_f32(plain_mul_f32_5, left_f32_5, right_f32_5, 2) || !check_f32(vector_mul_f32_5, left_f32_5, right_f32_5, 2) {
+        return 1
+    }
+    let plain_div_f32_5 = arithmetic.div_f32(left_f32_5, right_f32_5)
+    let vector_div_f32_5 = arithmetic.div_f32(qualified_f32_5, right_f32_5)
+    if !check_f32(plain_div_f32_5, left_f32_5, right_f32_5, 3) || !check_f32(vector_div_f32_5, left_f32_5, right_f32_5, 3) {
+        return 1
+    }
+    let plain_neg_f32_5 = arithmetic.neg_f32(left_f32_5)
+    let vector_neg_f32_5 = arithmetic.neg_f32(qualified_f32_5)
+    if !check_f32(plain_neg_f32_5, left_f32_5, right_f32_5, 4) || !check_f32(vector_neg_f32_5, left_f32_5, right_f32_5, 4) {
+        return 1
+    }
+    let left_f64_2: [Float64; 2] = bench.black_box([Float64(seed + 3), Float64(seed + 4)])
+    let qualified_f64_2: @simd [Float64; 2] = bench.black_box([Float64(seed + 3), Float64(seed + 4)])
+    let right_f64_2: [Float64; 2] = bench.black_box([Float64(2), Float64(3)])
+    let plain_add_f64_2 = arithmetic.add_f64(left_f64_2, right_f64_2)
+    let vector_add_f64_2 = arithmetic.add_f64(qualified_f64_2, right_f64_2)
+    if !check_f64(plain_add_f64_2, left_f64_2, right_f64_2, 0) || !check_f64(vector_add_f64_2, left_f64_2, right_f64_2, 0) {
+        return 1
+    }
+    let plain_sub_f64_2 = arithmetic.sub_f64(left_f64_2, right_f64_2)
+    let vector_sub_f64_2 = arithmetic.sub_f64(qualified_f64_2, right_f64_2)
+    if !check_f64(plain_sub_f64_2, left_f64_2, right_f64_2, 1) || !check_f64(vector_sub_f64_2, left_f64_2, right_f64_2, 1) {
+        return 1
+    }
+    let plain_mul_f64_2 = arithmetic.mul_f64(left_f64_2, right_f64_2)
+    let vector_mul_f64_2 = arithmetic.mul_f64(qualified_f64_2, right_f64_2)
+    if !check_f64(plain_mul_f64_2, left_f64_2, right_f64_2, 2) || !check_f64(vector_mul_f64_2, left_f64_2, right_f64_2, 2) {
+        return 1
+    }
+    let plain_div_f64_2 = arithmetic.div_f64(left_f64_2, right_f64_2)
+    let vector_div_f64_2 = arithmetic.div_f64(qualified_f64_2, right_f64_2)
+    if !check_f64(plain_div_f64_2, left_f64_2, right_f64_2, 3) || !check_f64(vector_div_f64_2, left_f64_2, right_f64_2, 3) {
+        return 1
+    }
+    let plain_neg_f64_2 = arithmetic.neg_f64(left_f64_2)
+    let vector_neg_f64_2 = arithmetic.neg_f64(qualified_f64_2)
+    if !check_f64(plain_neg_f64_2, left_f64_2, right_f64_2, 4) || !check_f64(vector_neg_f64_2, left_f64_2, right_f64_2, 4) {
+        return 1
+    }
+    let left_f64_3: [Float64; 3] = bench.black_box([Float64(seed + 3), Float64(seed + 4), Float64(seed + 5)])
+    let qualified_f64_3: @simd [Float64; 3] = bench.black_box([Float64(seed + 3), Float64(seed + 4), Float64(seed + 5)])
+    let right_f64_3: [Float64; 3] = bench.black_box([Float64(2), Float64(3), Float64(2)])
+    let plain_add_f64_3 = arithmetic.add_f64(left_f64_3, right_f64_3)
+    let vector_add_f64_3 = arithmetic.add_f64(qualified_f64_3, right_f64_3)
+    if !check_f64(plain_add_f64_3, left_f64_3, right_f64_3, 0) || !check_f64(vector_add_f64_3, left_f64_3, right_f64_3, 0) {
+        return 1
+    }
+    let plain_sub_f64_3 = arithmetic.sub_f64(left_f64_3, right_f64_3)
+    let vector_sub_f64_3 = arithmetic.sub_f64(qualified_f64_3, right_f64_3)
+    if !check_f64(plain_sub_f64_3, left_f64_3, right_f64_3, 1) || !check_f64(vector_sub_f64_3, left_f64_3, right_f64_3, 1) {
+        return 1
+    }
+    let plain_mul_f64_3 = arithmetic.mul_f64(left_f64_3, right_f64_3)
+    let vector_mul_f64_3 = arithmetic.mul_f64(qualified_f64_3, right_f64_3)
+    if !check_f64(plain_mul_f64_3, left_f64_3, right_f64_3, 2) || !check_f64(vector_mul_f64_3, left_f64_3, right_f64_3, 2) {
+        return 1
+    }
+    let plain_div_f64_3 = arithmetic.div_f64(left_f64_3, right_f64_3)
+    let vector_div_f64_3 = arithmetic.div_f64(qualified_f64_3, right_f64_3)
+    if !check_f64(plain_div_f64_3, left_f64_3, right_f64_3, 3) || !check_f64(vector_div_f64_3, left_f64_3, right_f64_3, 3) {
+        return 1
+    }
+    let plain_neg_f64_3 = arithmetic.neg_f64(left_f64_3)
+    let vector_neg_f64_3 = arithmetic.neg_f64(qualified_f64_3)
+    if !check_f64(plain_neg_f64_3, left_f64_3, right_f64_3, 4) || !check_f64(vector_neg_f64_3, left_f64_3, right_f64_3, 4) {
+        return 1
+    }
+    let left_i8_16: [Int8; 16] = bench.black_box([Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3)])
+    let qualified_i8_16: @simd [Int8; 16] = bench.black_box([Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3)])
+    let right_i8_16: [Int8; 16] = bench.black_box([Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3)])
+    let plain_add_i8_16 = arithmetic.add_i8(left_i8_16, right_i8_16)
+    let vector_add_i8_16 = arithmetic.add_i8(qualified_i8_16, right_i8_16)
+    if !check_i8(plain_add_i8_16, left_i8_16, right_i8_16, 0) || !check_i8(vector_add_i8_16, left_i8_16, right_i8_16, 0) {
+        return 1
+    }
+    let plain_sub_i8_16 = arithmetic.sub_i8(left_i8_16, right_i8_16)
+    let vector_sub_i8_16 = arithmetic.sub_i8(qualified_i8_16, right_i8_16)
+    if !check_i8(plain_sub_i8_16, left_i8_16, right_i8_16, 1) || !check_i8(vector_sub_i8_16, left_i8_16, right_i8_16, 1) {
+        return 1
+    }
+    let plain_mul_i8_16 = arithmetic.mul_i8(left_i8_16, right_i8_16)
+    let vector_mul_i8_16 = arithmetic.mul_i8(qualified_i8_16, right_i8_16)
+    if !check_i8(plain_mul_i8_16, left_i8_16, right_i8_16, 2) || !check_i8(vector_mul_i8_16, left_i8_16, right_i8_16, 2) {
+        return 1
+    }
+    let plain_div_i8_16 = arithmetic.div_i8(left_i8_16, right_i8_16)
+    let vector_div_i8_16 = arithmetic.div_i8(qualified_i8_16, right_i8_16)
+    if !check_i8(plain_div_i8_16, left_i8_16, right_i8_16, 3) || !check_i8(vector_div_i8_16, left_i8_16, right_i8_16, 3) {
+        return 1
+    }
+    let plain_rem_i8_16 = arithmetic.rem_i8(left_i8_16, right_i8_16)
+    let vector_rem_i8_16 = arithmetic.rem_i8(qualified_i8_16, right_i8_16)
+    if !check_i8(plain_rem_i8_16, left_i8_16, right_i8_16, 4) || !check_i8(vector_rem_i8_16, left_i8_16, right_i8_16, 4) {
+        return 1
+    }
+    let plain_neg_i8_16 = arithmetic.neg_i8(left_i8_16)
+    let vector_neg_i8_16 = arithmetic.neg_i8(qualified_i8_16)
+    if !check_i8(plain_neg_i8_16, left_i8_16, right_i8_16, 5) || !check_i8(vector_neg_i8_16, left_i8_16, right_i8_16, 5) {
+        return 1
+    }
+    let left_i8_17: [Int8; 17] = bench.black_box([Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4)])
+    let qualified_i8_17: @simd [Int8; 17] = bench.black_box([Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4), Int8(seed + 5), Int8(seed + 3), Int8(seed + 4)])
+    let right_i8_17: [Int8; 17] = bench.black_box([Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2), Int8(3), Int8(2)])
+    let plain_add_i8_17 = arithmetic.add_i8(left_i8_17, right_i8_17)
+    let vector_add_i8_17 = arithmetic.add_i8(qualified_i8_17, right_i8_17)
+    if !check_i8(plain_add_i8_17, left_i8_17, right_i8_17, 0) || !check_i8(vector_add_i8_17, left_i8_17, right_i8_17, 0) {
+        return 1
+    }
+    let plain_sub_i8_17 = arithmetic.sub_i8(left_i8_17, right_i8_17)
+    let vector_sub_i8_17 = arithmetic.sub_i8(qualified_i8_17, right_i8_17)
+    if !check_i8(plain_sub_i8_17, left_i8_17, right_i8_17, 1) || !check_i8(vector_sub_i8_17, left_i8_17, right_i8_17, 1) {
+        return 1
+    }
+    let plain_mul_i8_17 = arithmetic.mul_i8(left_i8_17, right_i8_17)
+    let vector_mul_i8_17 = arithmetic.mul_i8(qualified_i8_17, right_i8_17)
+    if !check_i8(plain_mul_i8_17, left_i8_17, right_i8_17, 2) || !check_i8(vector_mul_i8_17, left_i8_17, right_i8_17, 2) {
+        return 1
+    }
+    let plain_div_i8_17 = arithmetic.div_i8(left_i8_17, right_i8_17)
+    let vector_div_i8_17 = arithmetic.div_i8(qualified_i8_17, right_i8_17)
+    if !check_i8(plain_div_i8_17, left_i8_17, right_i8_17, 3) || !check_i8(vector_div_i8_17, left_i8_17, right_i8_17, 3) {
+        return 1
+    }
+    let plain_rem_i8_17 = arithmetic.rem_i8(left_i8_17, right_i8_17)
+    let vector_rem_i8_17 = arithmetic.rem_i8(qualified_i8_17, right_i8_17)
+    if !check_i8(plain_rem_i8_17, left_i8_17, right_i8_17, 4) || !check_i8(vector_rem_i8_17, left_i8_17, right_i8_17, 4) {
+        return 1
+    }
+    let plain_neg_i8_17 = arithmetic.neg_i8(left_i8_17)
+    let vector_neg_i8_17 = arithmetic.neg_i8(qualified_i8_17)
+    if !check_i8(plain_neg_i8_17, left_i8_17, right_i8_17, 5) || !check_i8(vector_neg_i8_17, left_i8_17, right_i8_17, 5) {
+        return 1
+    }
+    let left_i16_8: [Int16; 8] = bench.black_box([Int16(seed + 3), Int16(seed + 4), Int16(seed + 5), Int16(seed + 3), Int16(seed + 4), Int16(seed + 5), Int16(seed + 3), Int16(seed + 4)])
+    let qualified_i16_8: @simd [Int16; 8] = bench.black_box([Int16(seed + 3), Int16(seed + 4), Int16(seed + 5), Int16(seed + 3), Int16(seed + 4), Int16(seed + 5), Int16(seed + 3), Int16(seed + 4)])
+    let right_i16_8: [Int16; 8] = bench.black_box([Int16(2), Int16(3), Int16(2), Int16(3), Int16(2), Int16(3), Int16(2), Int16(3)])
+    let plain_add_i16_8 = arithmetic.add_i16(left_i16_8, right_i16_8)
+    let vector_add_i16_8 = arithmetic.add_i16(qualified_i16_8, right_i16_8)
+    if !check_i16(plain_add_i16_8, left_i16_8, right_i16_8, 0) || !check_i16(vector_add_i16_8, left_i16_8, right_i16_8, 0) {
+        return 1
+    }
+    let plain_sub_i16_8 = arithmetic.sub_i16(left_i16_8, right_i16_8)
+    let vector_sub_i16_8 = arithmetic.sub_i16(qualified_i16_8, right_i16_8)
+    if !check_i16(plain_sub_i16_8, left_i16_8, right_i16_8, 1) || !check_i16(vector_sub_i16_8, left_i16_8, right_i16_8, 1) {
+        return 1
+    }
+    let plain_mul_i16_8 = arithmetic.mul_i16(left_i16_8, right_i16_8)
+    let vector_mul_i16_8 = arithmetic.mul_i16(qualified_i16_8, right_i16_8)
+    if !check_i16(plain_mul_i16_8, left_i16_8, right_i16_8, 2) || !check_i16(vector_mul_i16_8, left_i16_8, right_i16_8, 2) {
+        return 1
+    }
+    let plain_div_i16_8 = arithmetic.div_i16(left_i16_8, right_i16_8)
+    let vector_div_i16_8 = arithmetic.div_i16(qualified_i16_8, right_i16_8)
+    if !check_i16(plain_div_i16_8, left_i16_8, right_i16_8, 3) || !check_i16(vector_div_i16_8, left_i16_8, right_i16_8, 3) {
+        return 1
+    }
+    let plain_rem_i16_8 = arithmetic.rem_i16(left_i16_8, right_i16_8)
+    let vector_rem_i16_8 = arithmetic.rem_i16(qualified_i16_8, right_i16_8)
+    if !check_i16(plain_rem_i16_8, left_i16_8, right_i16_8, 4) || !check_i16(vector_rem_i16_8, left_i16_8, right_i16_8, 4) {
+        return 1
+    }
+    let plain_neg_i16_8 = arithmetic.neg_i16(left_i16_8)
+    let vector_neg_i16_8 = arithmetic.neg_i16(qualified_i16_8)
+    if !check_i16(plain_neg_i16_8, left_i16_8, right_i16_8, 5) || !check_i16(vector_neg_i16_8, left_i16_8, right_i16_8, 5) {
+        return 1
+    }
+    let left_i16_9: [Int16; 9] = bench.black_box([Int16(seed + 3), Int16(seed + 4), Int16(seed + 5), Int16(seed + 3), Int16(seed + 4), Int16(seed + 5), Int16(seed + 3), Int16(seed + 4), Int16(seed + 5)])
+    let qualified_i16_9: @simd [Int16; 9] = bench.black_box([Int16(seed + 3), Int16(seed + 4), Int16(seed + 5), Int16(seed + 3), Int16(seed + 4), Int16(seed + 5), Int16(seed + 3), Int16(seed + 4), Int16(seed + 5)])
+    let right_i16_9: [Int16; 9] = bench.black_box([Int16(2), Int16(3), Int16(2), Int16(3), Int16(2), Int16(3), Int16(2), Int16(3), Int16(2)])
+    let plain_add_i16_9 = arithmetic.add_i16(left_i16_9, right_i16_9)
+    let vector_add_i16_9 = arithmetic.add_i16(qualified_i16_9, right_i16_9)
+    if !check_i16(plain_add_i16_9, left_i16_9, right_i16_9, 0) || !check_i16(vector_add_i16_9, left_i16_9, right_i16_9, 0) {
+        return 1
+    }
+    let plain_sub_i16_9 = arithmetic.sub_i16(left_i16_9, right_i16_9)
+    let vector_sub_i16_9 = arithmetic.sub_i16(qualified_i16_9, right_i16_9)
+    if !check_i16(plain_sub_i16_9, left_i16_9, right_i16_9, 1) || !check_i16(vector_sub_i16_9, left_i16_9, right_i16_9, 1) {
+        return 1
+    }
+    let plain_mul_i16_9 = arithmetic.mul_i16(left_i16_9, right_i16_9)
+    let vector_mul_i16_9 = arithmetic.mul_i16(qualified_i16_9, right_i16_9)
+    if !check_i16(plain_mul_i16_9, left_i16_9, right_i16_9, 2) || !check_i16(vector_mul_i16_9, left_i16_9, right_i16_9, 2) {
+        return 1
+    }
+    let plain_div_i16_9 = arithmetic.div_i16(left_i16_9, right_i16_9)
+    let vector_div_i16_9 = arithmetic.div_i16(qualified_i16_9, right_i16_9)
+    if !check_i16(plain_div_i16_9, left_i16_9, right_i16_9, 3) || !check_i16(vector_div_i16_9, left_i16_9, right_i16_9, 3) {
+        return 1
+    }
+    let plain_rem_i16_9 = arithmetic.rem_i16(left_i16_9, right_i16_9)
+    let vector_rem_i16_9 = arithmetic.rem_i16(qualified_i16_9, right_i16_9)
+    if !check_i16(plain_rem_i16_9, left_i16_9, right_i16_9, 4) || !check_i16(vector_rem_i16_9, left_i16_9, right_i16_9, 4) {
+        return 1
+    }
+    let plain_neg_i16_9 = arithmetic.neg_i16(left_i16_9)
+    let vector_neg_i16_9 = arithmetic.neg_i16(qualified_i16_9)
+    if !check_i16(plain_neg_i16_9, left_i16_9, right_i16_9, 5) || !check_i16(vector_neg_i16_9, left_i16_9, right_i16_9, 5) {
+        return 1
+    }
+    let left_i32_4: [Int32; 4] = bench.black_box([Int32(seed + 3), Int32(seed + 4), Int32(seed + 5), Int32(seed + 3)])
+    let qualified_i32_4: @simd [Int32; 4] = bench.black_box([Int32(seed + 3), Int32(seed + 4), Int32(seed + 5), Int32(seed + 3)])
+    let right_i32_4: [Int32; 4] = bench.black_box([Int32(2), Int32(3), Int32(2), Int32(3)])
+    let plain_add_i32_4 = arithmetic.add_i32(left_i32_4, right_i32_4)
+    let vector_add_i32_4 = arithmetic.add_i32(qualified_i32_4, right_i32_4)
+    if !check_i32(plain_add_i32_4, left_i32_4, right_i32_4, 0) || !check_i32(vector_add_i32_4, left_i32_4, right_i32_4, 0) {
+        return 1
+    }
+    let plain_sub_i32_4 = arithmetic.sub_i32(left_i32_4, right_i32_4)
+    let vector_sub_i32_4 = arithmetic.sub_i32(qualified_i32_4, right_i32_4)
+    if !check_i32(plain_sub_i32_4, left_i32_4, right_i32_4, 1) || !check_i32(vector_sub_i32_4, left_i32_4, right_i32_4, 1) {
+        return 1
+    }
+    let plain_mul_i32_4 = arithmetic.mul_i32(left_i32_4, right_i32_4)
+    let vector_mul_i32_4 = arithmetic.mul_i32(qualified_i32_4, right_i32_4)
+    if !check_i32(plain_mul_i32_4, left_i32_4, right_i32_4, 2) || !check_i32(vector_mul_i32_4, left_i32_4, right_i32_4, 2) {
+        return 1
+    }
+    let plain_div_i32_4 = arithmetic.div_i32(left_i32_4, right_i32_4)
+    let vector_div_i32_4 = arithmetic.div_i32(qualified_i32_4, right_i32_4)
+    if !check_i32(plain_div_i32_4, left_i32_4, right_i32_4, 3) || !check_i32(vector_div_i32_4, left_i32_4, right_i32_4, 3) {
+        return 1
+    }
+    let plain_rem_i32_4 = arithmetic.rem_i32(left_i32_4, right_i32_4)
+    let vector_rem_i32_4 = arithmetic.rem_i32(qualified_i32_4, right_i32_4)
+    if !check_i32(plain_rem_i32_4, left_i32_4, right_i32_4, 4) || !check_i32(vector_rem_i32_4, left_i32_4, right_i32_4, 4) {
+        return 1
+    }
+    let plain_neg_i32_4 = arithmetic.neg_i32(left_i32_4)
+    let vector_neg_i32_4 = arithmetic.neg_i32(qualified_i32_4)
+    if !check_i32(plain_neg_i32_4, left_i32_4, right_i32_4, 5) || !check_i32(vector_neg_i32_4, left_i32_4, right_i32_4, 5) {
+        return 1
+    }
+    let left_i32_5: [Int32; 5] = bench.black_box([Int32(seed + 3), Int32(seed + 4), Int32(seed + 5), Int32(seed + 3), Int32(seed + 4)])
+    let qualified_i32_5: @simd [Int32; 5] = bench.black_box([Int32(seed + 3), Int32(seed + 4), Int32(seed + 5), Int32(seed + 3), Int32(seed + 4)])
+    let right_i32_5: [Int32; 5] = bench.black_box([Int32(2), Int32(3), Int32(2), Int32(3), Int32(2)])
+    let plain_add_i32_5 = arithmetic.add_i32(left_i32_5, right_i32_5)
+    let vector_add_i32_5 = arithmetic.add_i32(qualified_i32_5, right_i32_5)
+    if !check_i32(plain_add_i32_5, left_i32_5, right_i32_5, 0) || !check_i32(vector_add_i32_5, left_i32_5, right_i32_5, 0) {
+        return 1
+    }
+    let plain_sub_i32_5 = arithmetic.sub_i32(left_i32_5, right_i32_5)
+    let vector_sub_i32_5 = arithmetic.sub_i32(qualified_i32_5, right_i32_5)
+    if !check_i32(plain_sub_i32_5, left_i32_5, right_i32_5, 1) || !check_i32(vector_sub_i32_5, left_i32_5, right_i32_5, 1) {
+        return 1
+    }
+    let plain_mul_i32_5 = arithmetic.mul_i32(left_i32_5, right_i32_5)
+    let vector_mul_i32_5 = arithmetic.mul_i32(qualified_i32_5, right_i32_5)
+    if !check_i32(plain_mul_i32_5, left_i32_5, right_i32_5, 2) || !check_i32(vector_mul_i32_5, left_i32_5, right_i32_5, 2) {
+        return 1
+    }
+    let plain_div_i32_5 = arithmetic.div_i32(left_i32_5, right_i32_5)
+    let vector_div_i32_5 = arithmetic.div_i32(qualified_i32_5, right_i32_5)
+    if !check_i32(plain_div_i32_5, left_i32_5, right_i32_5, 3) || !check_i32(vector_div_i32_5, left_i32_5, right_i32_5, 3) {
+        return 1
+    }
+    let plain_rem_i32_5 = arithmetic.rem_i32(left_i32_5, right_i32_5)
+    let vector_rem_i32_5 = arithmetic.rem_i32(qualified_i32_5, right_i32_5)
+    if !check_i32(plain_rem_i32_5, left_i32_5, right_i32_5, 4) || !check_i32(vector_rem_i32_5, left_i32_5, right_i32_5, 4) {
+        return 1
+    }
+    let plain_neg_i32_5 = arithmetic.neg_i32(left_i32_5)
+    let vector_neg_i32_5 = arithmetic.neg_i32(qualified_i32_5)
+    if !check_i32(plain_neg_i32_5, left_i32_5, right_i32_5, 5) || !check_i32(vector_neg_i32_5, left_i32_5, right_i32_5, 5) {
+        return 1
+    }
+    let left_i64_2: [Int64; 2] = bench.black_box([Int64(seed + 3), Int64(seed + 4)])
+    let qualified_i64_2: @simd [Int64; 2] = bench.black_box([Int64(seed + 3), Int64(seed + 4)])
+    let right_i64_2: [Int64; 2] = bench.black_box([Int64(2), Int64(3)])
+    let plain_add_i64_2 = arithmetic.add_i64(left_i64_2, right_i64_2)
+    let vector_add_i64_2 = arithmetic.add_i64(qualified_i64_2, right_i64_2)
+    if !check_i64(plain_add_i64_2, left_i64_2, right_i64_2, 0) || !check_i64(vector_add_i64_2, left_i64_2, right_i64_2, 0) {
+        return 1
+    }
+    let plain_sub_i64_2 = arithmetic.sub_i64(left_i64_2, right_i64_2)
+    let vector_sub_i64_2 = arithmetic.sub_i64(qualified_i64_2, right_i64_2)
+    if !check_i64(plain_sub_i64_2, left_i64_2, right_i64_2, 1) || !check_i64(vector_sub_i64_2, left_i64_2, right_i64_2, 1) {
+        return 1
+    }
+    let plain_mul_i64_2 = arithmetic.mul_i64(left_i64_2, right_i64_2)
+    let vector_mul_i64_2 = arithmetic.mul_i64(qualified_i64_2, right_i64_2)
+    if !check_i64(plain_mul_i64_2, left_i64_2, right_i64_2, 2) || !check_i64(vector_mul_i64_2, left_i64_2, right_i64_2, 2) {
+        return 1
+    }
+    let plain_div_i64_2 = arithmetic.div_i64(left_i64_2, right_i64_2)
+    let vector_div_i64_2 = arithmetic.div_i64(qualified_i64_2, right_i64_2)
+    if !check_i64(plain_div_i64_2, left_i64_2, right_i64_2, 3) || !check_i64(vector_div_i64_2, left_i64_2, right_i64_2, 3) {
+        return 1
+    }
+    let plain_rem_i64_2 = arithmetic.rem_i64(left_i64_2, right_i64_2)
+    let vector_rem_i64_2 = arithmetic.rem_i64(qualified_i64_2, right_i64_2)
+    if !check_i64(plain_rem_i64_2, left_i64_2, right_i64_2, 4) || !check_i64(vector_rem_i64_2, left_i64_2, right_i64_2, 4) {
+        return 1
+    }
+    let plain_neg_i64_2 = arithmetic.neg_i64(left_i64_2)
+    let vector_neg_i64_2 = arithmetic.neg_i64(qualified_i64_2)
+    if !check_i64(plain_neg_i64_2, left_i64_2, right_i64_2, 5) || !check_i64(vector_neg_i64_2, left_i64_2, right_i64_2, 5) {
+        return 1
+    }
+    let left_i64_3: [Int64; 3] = bench.black_box([Int64(seed + 3), Int64(seed + 4), Int64(seed + 5)])
+    let qualified_i64_3: @simd [Int64; 3] = bench.black_box([Int64(seed + 3), Int64(seed + 4), Int64(seed + 5)])
+    let right_i64_3: [Int64; 3] = bench.black_box([Int64(2), Int64(3), Int64(2)])
+    let plain_add_i64_3 = arithmetic.add_i64(left_i64_3, right_i64_3)
+    let vector_add_i64_3 = arithmetic.add_i64(qualified_i64_3, right_i64_3)
+    if !check_i64(plain_add_i64_3, left_i64_3, right_i64_3, 0) || !check_i64(vector_add_i64_3, left_i64_3, right_i64_3, 0) {
+        return 1
+    }
+    let plain_sub_i64_3 = arithmetic.sub_i64(left_i64_3, right_i64_3)
+    let vector_sub_i64_3 = arithmetic.sub_i64(qualified_i64_3, right_i64_3)
+    if !check_i64(plain_sub_i64_3, left_i64_3, right_i64_3, 1) || !check_i64(vector_sub_i64_3, left_i64_3, right_i64_3, 1) {
+        return 1
+    }
+    let plain_mul_i64_3 = arithmetic.mul_i64(left_i64_3, right_i64_3)
+    let vector_mul_i64_3 = arithmetic.mul_i64(qualified_i64_3, right_i64_3)
+    if !check_i64(plain_mul_i64_3, left_i64_3, right_i64_3, 2) || !check_i64(vector_mul_i64_3, left_i64_3, right_i64_3, 2) {
+        return 1
+    }
+    let plain_div_i64_3 = arithmetic.div_i64(left_i64_3, right_i64_3)
+    let vector_div_i64_3 = arithmetic.div_i64(qualified_i64_3, right_i64_3)
+    if !check_i64(plain_div_i64_3, left_i64_3, right_i64_3, 3) || !check_i64(vector_div_i64_3, left_i64_3, right_i64_3, 3) {
+        return 1
+    }
+    let plain_rem_i64_3 = arithmetic.rem_i64(left_i64_3, right_i64_3)
+    let vector_rem_i64_3 = arithmetic.rem_i64(qualified_i64_3, right_i64_3)
+    if !check_i64(plain_rem_i64_3, left_i64_3, right_i64_3, 4) || !check_i64(vector_rem_i64_3, left_i64_3, right_i64_3, 4) {
+        return 1
+    }
+    let plain_neg_i64_3 = arithmetic.neg_i64(left_i64_3)
+    let vector_neg_i64_3 = arithmetic.neg_i64(qualified_i64_3)
+    if !check_i64(plain_neg_i64_3, left_i64_3, right_i64_3, 5) || !check_i64(vector_neg_i64_3, left_i64_3, right_i64_3, 5) {
+        return 1
+    }
+    let left_u8_16: [UInt8; 16] = bench.black_box([UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3)])
+    let qualified_u8_16: @simd [UInt8; 16] = bench.black_box([UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3)])
+    let right_u8_16: [UInt8; 16] = bench.black_box([UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3)])
+    let zero_u8_16: [UInt8; 16] = bench.black_box([UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed)])
+    let qzero_u8_16: @simd [UInt8; 16] = bench.black_box([UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed)])
+    let plain_add_u8_16 = arithmetic.add_u8(left_u8_16, right_u8_16)
+    let vector_add_u8_16 = arithmetic.add_u8(qualified_u8_16, right_u8_16)
+    if !check_u8(plain_add_u8_16, left_u8_16, right_u8_16, 0) || !check_u8(vector_add_u8_16, left_u8_16, right_u8_16, 0) {
+        return 1
+    }
+    let plain_sub_u8_16 = arithmetic.sub_u8(left_u8_16, right_u8_16)
+    let vector_sub_u8_16 = arithmetic.sub_u8(qualified_u8_16, right_u8_16)
+    if !check_u8(plain_sub_u8_16, left_u8_16, right_u8_16, 1) || !check_u8(vector_sub_u8_16, left_u8_16, right_u8_16, 1) {
+        return 1
+    }
+    let plain_mul_u8_16 = arithmetic.mul_u8(left_u8_16, right_u8_16)
+    let vector_mul_u8_16 = arithmetic.mul_u8(qualified_u8_16, right_u8_16)
+    if !check_u8(plain_mul_u8_16, left_u8_16, right_u8_16, 2) || !check_u8(vector_mul_u8_16, left_u8_16, right_u8_16, 2) {
+        return 1
+    }
+    let plain_div_u8_16 = arithmetic.div_u8(left_u8_16, right_u8_16)
+    let vector_div_u8_16 = arithmetic.div_u8(qualified_u8_16, right_u8_16)
+    if !check_u8(plain_div_u8_16, left_u8_16, right_u8_16, 3) || !check_u8(vector_div_u8_16, left_u8_16, right_u8_16, 3) {
+        return 1
+    }
+    let plain_rem_u8_16 = arithmetic.rem_u8(left_u8_16, right_u8_16)
+    let vector_rem_u8_16 = arithmetic.rem_u8(qualified_u8_16, right_u8_16)
+    if !check_u8(plain_rem_u8_16, left_u8_16, right_u8_16, 4) || !check_u8(vector_rem_u8_16, left_u8_16, right_u8_16, 4) {
+        return 1
+    }
+    let plain_neg_u8_16 = arithmetic.neg_u8(zero_u8_16)
+    let vector_neg_u8_16 = arithmetic.neg_u8(qzero_u8_16)
+    if !check_u8(plain_neg_u8_16, zero_u8_16, right_u8_16, 5) || !check_u8(vector_neg_u8_16, zero_u8_16, right_u8_16, 5) {
+        return 1
+    }
+    let left_u8_17: [UInt8; 17] = bench.black_box([UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4)])
+    let qualified_u8_17: @simd [UInt8; 17] = bench.black_box([UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4), UInt8(seed + 5), UInt8(seed + 3), UInt8(seed + 4)])
+    let right_u8_17: [UInt8; 17] = bench.black_box([UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2), UInt8(3), UInt8(2)])
+    let zero_u8_17: [UInt8; 17] = bench.black_box([UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed)])
+    let qzero_u8_17: @simd [UInt8; 17] = bench.black_box([UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed), UInt8(seed - seed)])
+    let plain_add_u8_17 = arithmetic.add_u8(left_u8_17, right_u8_17)
+    let vector_add_u8_17 = arithmetic.add_u8(qualified_u8_17, right_u8_17)
+    if !check_u8(plain_add_u8_17, left_u8_17, right_u8_17, 0) || !check_u8(vector_add_u8_17, left_u8_17, right_u8_17, 0) {
+        return 1
+    }
+    let plain_sub_u8_17 = arithmetic.sub_u8(left_u8_17, right_u8_17)
+    let vector_sub_u8_17 = arithmetic.sub_u8(qualified_u8_17, right_u8_17)
+    if !check_u8(plain_sub_u8_17, left_u8_17, right_u8_17, 1) || !check_u8(vector_sub_u8_17, left_u8_17, right_u8_17, 1) {
+        return 1
+    }
+    let plain_mul_u8_17 = arithmetic.mul_u8(left_u8_17, right_u8_17)
+    let vector_mul_u8_17 = arithmetic.mul_u8(qualified_u8_17, right_u8_17)
+    if !check_u8(plain_mul_u8_17, left_u8_17, right_u8_17, 2) || !check_u8(vector_mul_u8_17, left_u8_17, right_u8_17, 2) {
+        return 1
+    }
+    let plain_div_u8_17 = arithmetic.div_u8(left_u8_17, right_u8_17)
+    let vector_div_u8_17 = arithmetic.div_u8(qualified_u8_17, right_u8_17)
+    if !check_u8(plain_div_u8_17, left_u8_17, right_u8_17, 3) || !check_u8(vector_div_u8_17, left_u8_17, right_u8_17, 3) {
+        return 1
+    }
+    let plain_rem_u8_17 = arithmetic.rem_u8(left_u8_17, right_u8_17)
+    let vector_rem_u8_17 = arithmetic.rem_u8(qualified_u8_17, right_u8_17)
+    if !check_u8(plain_rem_u8_17, left_u8_17, right_u8_17, 4) || !check_u8(vector_rem_u8_17, left_u8_17, right_u8_17, 4) {
+        return 1
+    }
+    let plain_neg_u8_17 = arithmetic.neg_u8(zero_u8_17)
+    let vector_neg_u8_17 = arithmetic.neg_u8(qzero_u8_17)
+    if !check_u8(plain_neg_u8_17, zero_u8_17, right_u8_17, 5) || !check_u8(vector_neg_u8_17, zero_u8_17, right_u8_17, 5) {
+        return 1
+    }
+    let left_u16_8: [UInt16; 8] = bench.black_box([UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5), UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5), UInt16(seed + 3), UInt16(seed + 4)])
+    let qualified_u16_8: @simd [UInt16; 8] = bench.black_box([UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5), UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5), UInt16(seed + 3), UInt16(seed + 4)])
+    let right_u16_8: [UInt16; 8] = bench.black_box([UInt16(2), UInt16(3), UInt16(2), UInt16(3), UInt16(2), UInt16(3), UInt16(2), UInt16(3)])
+    let zero_u16_8: [UInt16; 8] = bench.black_box([UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed)])
+    let qzero_u16_8: @simd [UInt16; 8] = bench.black_box([UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed)])
+    let plain_add_u16_8 = arithmetic.add_u16(left_u16_8, right_u16_8)
+    let vector_add_u16_8 = arithmetic.add_u16(qualified_u16_8, right_u16_8)
+    if !check_u16(plain_add_u16_8, left_u16_8, right_u16_8, 0) || !check_u16(vector_add_u16_8, left_u16_8, right_u16_8, 0) {
+        return 1
+    }
+    let plain_sub_u16_8 = arithmetic.sub_u16(left_u16_8, right_u16_8)
+    let vector_sub_u16_8 = arithmetic.sub_u16(qualified_u16_8, right_u16_8)
+    if !check_u16(plain_sub_u16_8, left_u16_8, right_u16_8, 1) || !check_u16(vector_sub_u16_8, left_u16_8, right_u16_8, 1) {
+        return 1
+    }
+    let plain_mul_u16_8 = arithmetic.mul_u16(left_u16_8, right_u16_8)
+    let vector_mul_u16_8 = arithmetic.mul_u16(qualified_u16_8, right_u16_8)
+    if !check_u16(plain_mul_u16_8, left_u16_8, right_u16_8, 2) || !check_u16(vector_mul_u16_8, left_u16_8, right_u16_8, 2) {
+        return 1
+    }
+    let plain_div_u16_8 = arithmetic.div_u16(left_u16_8, right_u16_8)
+    let vector_div_u16_8 = arithmetic.div_u16(qualified_u16_8, right_u16_8)
+    if !check_u16(plain_div_u16_8, left_u16_8, right_u16_8, 3) || !check_u16(vector_div_u16_8, left_u16_8, right_u16_8, 3) {
+        return 1
+    }
+    let plain_rem_u16_8 = arithmetic.rem_u16(left_u16_8, right_u16_8)
+    let vector_rem_u16_8 = arithmetic.rem_u16(qualified_u16_8, right_u16_8)
+    if !check_u16(plain_rem_u16_8, left_u16_8, right_u16_8, 4) || !check_u16(vector_rem_u16_8, left_u16_8, right_u16_8, 4) {
+        return 1
+    }
+    let plain_neg_u16_8 = arithmetic.neg_u16(zero_u16_8)
+    let vector_neg_u16_8 = arithmetic.neg_u16(qzero_u16_8)
+    if !check_u16(plain_neg_u16_8, zero_u16_8, right_u16_8, 5) || !check_u16(vector_neg_u16_8, zero_u16_8, right_u16_8, 5) {
+        return 1
+    }
+    let left_u16_9: [UInt16; 9] = bench.black_box([UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5), UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5), UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5)])
+    let qualified_u16_9: @simd [UInt16; 9] = bench.black_box([UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5), UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5), UInt16(seed + 3), UInt16(seed + 4), UInt16(seed + 5)])
+    let right_u16_9: [UInt16; 9] = bench.black_box([UInt16(2), UInt16(3), UInt16(2), UInt16(3), UInt16(2), UInt16(3), UInt16(2), UInt16(3), UInt16(2)])
+    let zero_u16_9: [UInt16; 9] = bench.black_box([UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed)])
+    let qzero_u16_9: @simd [UInt16; 9] = bench.black_box([UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed), UInt16(seed - seed)])
+    let plain_add_u16_9 = arithmetic.add_u16(left_u16_9, right_u16_9)
+    let vector_add_u16_9 = arithmetic.add_u16(qualified_u16_9, right_u16_9)
+    if !check_u16(plain_add_u16_9, left_u16_9, right_u16_9, 0) || !check_u16(vector_add_u16_9, left_u16_9, right_u16_9, 0) {
+        return 1
+    }
+    let plain_sub_u16_9 = arithmetic.sub_u16(left_u16_9, right_u16_9)
+    let vector_sub_u16_9 = arithmetic.sub_u16(qualified_u16_9, right_u16_9)
+    if !check_u16(plain_sub_u16_9, left_u16_9, right_u16_9, 1) || !check_u16(vector_sub_u16_9, left_u16_9, right_u16_9, 1) {
+        return 1
+    }
+    let plain_mul_u16_9 = arithmetic.mul_u16(left_u16_9, right_u16_9)
+    let vector_mul_u16_9 = arithmetic.mul_u16(qualified_u16_9, right_u16_9)
+    if !check_u16(plain_mul_u16_9, left_u16_9, right_u16_9, 2) || !check_u16(vector_mul_u16_9, left_u16_9, right_u16_9, 2) {
+        return 1
+    }
+    let plain_div_u16_9 = arithmetic.div_u16(left_u16_9, right_u16_9)
+    let vector_div_u16_9 = arithmetic.div_u16(qualified_u16_9, right_u16_9)
+    if !check_u16(plain_div_u16_9, left_u16_9, right_u16_9, 3) || !check_u16(vector_div_u16_9, left_u16_9, right_u16_9, 3) {
+        return 1
+    }
+    let plain_rem_u16_9 = arithmetic.rem_u16(left_u16_9, right_u16_9)
+    let vector_rem_u16_9 = arithmetic.rem_u16(qualified_u16_9, right_u16_9)
+    if !check_u16(plain_rem_u16_9, left_u16_9, right_u16_9, 4) || !check_u16(vector_rem_u16_9, left_u16_9, right_u16_9, 4) {
+        return 1
+    }
+    let plain_neg_u16_9 = arithmetic.neg_u16(zero_u16_9)
+    let vector_neg_u16_9 = arithmetic.neg_u16(qzero_u16_9)
+    if !check_u16(plain_neg_u16_9, zero_u16_9, right_u16_9, 5) || !check_u16(vector_neg_u16_9, zero_u16_9, right_u16_9, 5) {
+        return 1
+    }
+    let left_u32_4: [UInt32; 4] = bench.black_box([UInt32(seed + 3), UInt32(seed + 4), UInt32(seed + 5), UInt32(seed + 3)])
+    let qualified_u32_4: @simd [UInt32; 4] = bench.black_box([UInt32(seed + 3), UInt32(seed + 4), UInt32(seed + 5), UInt32(seed + 3)])
+    let right_u32_4: [UInt32; 4] = bench.black_box([UInt32(2), UInt32(3), UInt32(2), UInt32(3)])
+    let zero_u32_4: [UInt32; 4] = bench.black_box([UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed)])
+    let qzero_u32_4: @simd [UInt32; 4] = bench.black_box([UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed)])
+    let plain_add_u32_4 = arithmetic.add_u32(left_u32_4, right_u32_4)
+    let vector_add_u32_4 = arithmetic.add_u32(qualified_u32_4, right_u32_4)
+    if !check_u32(plain_add_u32_4, left_u32_4, right_u32_4, 0) || !check_u32(vector_add_u32_4, left_u32_4, right_u32_4, 0) {
+        return 1
+    }
+    let plain_sub_u32_4 = arithmetic.sub_u32(left_u32_4, right_u32_4)
+    let vector_sub_u32_4 = arithmetic.sub_u32(qualified_u32_4, right_u32_4)
+    if !check_u32(plain_sub_u32_4, left_u32_4, right_u32_4, 1) || !check_u32(vector_sub_u32_4, left_u32_4, right_u32_4, 1) {
+        return 1
+    }
+    let plain_mul_u32_4 = arithmetic.mul_u32(left_u32_4, right_u32_4)
+    let vector_mul_u32_4 = arithmetic.mul_u32(qualified_u32_4, right_u32_4)
+    if !check_u32(plain_mul_u32_4, left_u32_4, right_u32_4, 2) || !check_u32(vector_mul_u32_4, left_u32_4, right_u32_4, 2) {
+        return 1
+    }
+    let plain_div_u32_4 = arithmetic.div_u32(left_u32_4, right_u32_4)
+    let vector_div_u32_4 = arithmetic.div_u32(qualified_u32_4, right_u32_4)
+    if !check_u32(plain_div_u32_4, left_u32_4, right_u32_4, 3) || !check_u32(vector_div_u32_4, left_u32_4, right_u32_4, 3) {
+        return 1
+    }
+    let plain_rem_u32_4 = arithmetic.rem_u32(left_u32_4, right_u32_4)
+    let vector_rem_u32_4 = arithmetic.rem_u32(qualified_u32_4, right_u32_4)
+    if !check_u32(plain_rem_u32_4, left_u32_4, right_u32_4, 4) || !check_u32(vector_rem_u32_4, left_u32_4, right_u32_4, 4) {
+        return 1
+    }
+    let plain_neg_u32_4 = arithmetic.neg_u32(zero_u32_4)
+    let vector_neg_u32_4 = arithmetic.neg_u32(qzero_u32_4)
+    if !check_u32(plain_neg_u32_4, zero_u32_4, right_u32_4, 5) || !check_u32(vector_neg_u32_4, zero_u32_4, right_u32_4, 5) {
+        return 1
+    }
+    let left_u32_5: [UInt32; 5] = bench.black_box([UInt32(seed + 3), UInt32(seed + 4), UInt32(seed + 5), UInt32(seed + 3), UInt32(seed + 4)])
+    let qualified_u32_5: @simd [UInt32; 5] = bench.black_box([UInt32(seed + 3), UInt32(seed + 4), UInt32(seed + 5), UInt32(seed + 3), UInt32(seed + 4)])
+    let right_u32_5: [UInt32; 5] = bench.black_box([UInt32(2), UInt32(3), UInt32(2), UInt32(3), UInt32(2)])
+    let zero_u32_5: [UInt32; 5] = bench.black_box([UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed)])
+    let qzero_u32_5: @simd [UInt32; 5] = bench.black_box([UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed), UInt32(seed - seed)])
+    let plain_add_u32_5 = arithmetic.add_u32(left_u32_5, right_u32_5)
+    let vector_add_u32_5 = arithmetic.add_u32(qualified_u32_5, right_u32_5)
+    if !check_u32(plain_add_u32_5, left_u32_5, right_u32_5, 0) || !check_u32(vector_add_u32_5, left_u32_5, right_u32_5, 0) {
+        return 1
+    }
+    let plain_sub_u32_5 = arithmetic.sub_u32(left_u32_5, right_u32_5)
+    let vector_sub_u32_5 = arithmetic.sub_u32(qualified_u32_5, right_u32_5)
+    if !check_u32(plain_sub_u32_5, left_u32_5, right_u32_5, 1) || !check_u32(vector_sub_u32_5, left_u32_5, right_u32_5, 1) {
+        return 1
+    }
+    let plain_mul_u32_5 = arithmetic.mul_u32(left_u32_5, right_u32_5)
+    let vector_mul_u32_5 = arithmetic.mul_u32(qualified_u32_5, right_u32_5)
+    if !check_u32(plain_mul_u32_5, left_u32_5, right_u32_5, 2) || !check_u32(vector_mul_u32_5, left_u32_5, right_u32_5, 2) {
+        return 1
+    }
+    let plain_div_u32_5 = arithmetic.div_u32(left_u32_5, right_u32_5)
+    let vector_div_u32_5 = arithmetic.div_u32(qualified_u32_5, right_u32_5)
+    if !check_u32(plain_div_u32_5, left_u32_5, right_u32_5, 3) || !check_u32(vector_div_u32_5, left_u32_5, right_u32_5, 3) {
+        return 1
+    }
+    let plain_rem_u32_5 = arithmetic.rem_u32(left_u32_5, right_u32_5)
+    let vector_rem_u32_5 = arithmetic.rem_u32(qualified_u32_5, right_u32_5)
+    if !check_u32(plain_rem_u32_5, left_u32_5, right_u32_5, 4) || !check_u32(vector_rem_u32_5, left_u32_5, right_u32_5, 4) {
+        return 1
+    }
+    let plain_neg_u32_5 = arithmetic.neg_u32(zero_u32_5)
+    let vector_neg_u32_5 = arithmetic.neg_u32(qzero_u32_5)
+    if !check_u32(plain_neg_u32_5, zero_u32_5, right_u32_5, 5) || !check_u32(vector_neg_u32_5, zero_u32_5, right_u32_5, 5) {
+        return 1
+    }
+    let left_u64_2: [UInt64; 2] = bench.black_box([UInt64(seed + 3), UInt64(seed + 4)])
+    let qualified_u64_2: @simd [UInt64; 2] = bench.black_box([UInt64(seed + 3), UInt64(seed + 4)])
+    let right_u64_2: [UInt64; 2] = bench.black_box([UInt64(2), UInt64(3)])
+    let zero_u64_2: [UInt64; 2] = bench.black_box([UInt64(seed - seed), UInt64(seed - seed)])
+    let qzero_u64_2: @simd [UInt64; 2] = bench.black_box([UInt64(seed - seed), UInt64(seed - seed)])
+    let plain_add_u64_2 = arithmetic.add_u64(left_u64_2, right_u64_2)
+    let vector_add_u64_2 = arithmetic.add_u64(qualified_u64_2, right_u64_2)
+    if !check_u64(plain_add_u64_2, left_u64_2, right_u64_2, 0) || !check_u64(vector_add_u64_2, left_u64_2, right_u64_2, 0) {
+        return 1
+    }
+    let plain_sub_u64_2 = arithmetic.sub_u64(left_u64_2, right_u64_2)
+    let vector_sub_u64_2 = arithmetic.sub_u64(qualified_u64_2, right_u64_2)
+    if !check_u64(plain_sub_u64_2, left_u64_2, right_u64_2, 1) || !check_u64(vector_sub_u64_2, left_u64_2, right_u64_2, 1) {
+        return 1
+    }
+    let plain_mul_u64_2 = arithmetic.mul_u64(left_u64_2, right_u64_2)
+    let vector_mul_u64_2 = arithmetic.mul_u64(qualified_u64_2, right_u64_2)
+    if !check_u64(plain_mul_u64_2, left_u64_2, right_u64_2, 2) || !check_u64(vector_mul_u64_2, left_u64_2, right_u64_2, 2) {
+        return 1
+    }
+    let plain_div_u64_2 = arithmetic.div_u64(left_u64_2, right_u64_2)
+    let vector_div_u64_2 = arithmetic.div_u64(qualified_u64_2, right_u64_2)
+    if !check_u64(plain_div_u64_2, left_u64_2, right_u64_2, 3) || !check_u64(vector_div_u64_2, left_u64_2, right_u64_2, 3) {
+        return 1
+    }
+    let plain_rem_u64_2 = arithmetic.rem_u64(left_u64_2, right_u64_2)
+    let vector_rem_u64_2 = arithmetic.rem_u64(qualified_u64_2, right_u64_2)
+    if !check_u64(plain_rem_u64_2, left_u64_2, right_u64_2, 4) || !check_u64(vector_rem_u64_2, left_u64_2, right_u64_2, 4) {
+        return 1
+    }
+    let plain_neg_u64_2 = arithmetic.neg_u64(zero_u64_2)
+    let vector_neg_u64_2 = arithmetic.neg_u64(qzero_u64_2)
+    if !check_u64(plain_neg_u64_2, zero_u64_2, right_u64_2, 5) || !check_u64(vector_neg_u64_2, zero_u64_2, right_u64_2, 5) {
+        return 1
+    }
+    let left_u64_3: [UInt64; 3] = bench.black_box([UInt64(seed + 3), UInt64(seed + 4), UInt64(seed + 5)])
+    let qualified_u64_3: @simd [UInt64; 3] = bench.black_box([UInt64(seed + 3), UInt64(seed + 4), UInt64(seed + 5)])
+    let right_u64_3: [UInt64; 3] = bench.black_box([UInt64(2), UInt64(3), UInt64(2)])
+    let zero_u64_3: [UInt64; 3] = bench.black_box([UInt64(seed - seed), UInt64(seed - seed), UInt64(seed - seed)])
+    let qzero_u64_3: @simd [UInt64; 3] = bench.black_box([UInt64(seed - seed), UInt64(seed - seed), UInt64(seed - seed)])
+    let plain_add_u64_3 = arithmetic.add_u64(left_u64_3, right_u64_3)
+    let vector_add_u64_3 = arithmetic.add_u64(qualified_u64_3, right_u64_3)
+    if !check_u64(plain_add_u64_3, left_u64_3, right_u64_3, 0) || !check_u64(vector_add_u64_3, left_u64_3, right_u64_3, 0) {
+        return 1
+    }
+    let plain_sub_u64_3 = arithmetic.sub_u64(left_u64_3, right_u64_3)
+    let vector_sub_u64_3 = arithmetic.sub_u64(qualified_u64_3, right_u64_3)
+    if !check_u64(plain_sub_u64_3, left_u64_3, right_u64_3, 1) || !check_u64(vector_sub_u64_3, left_u64_3, right_u64_3, 1) {
+        return 1
+    }
+    let plain_mul_u64_3 = arithmetic.mul_u64(left_u64_3, right_u64_3)
+    let vector_mul_u64_3 = arithmetic.mul_u64(qualified_u64_3, right_u64_3)
+    if !check_u64(plain_mul_u64_3, left_u64_3, right_u64_3, 2) || !check_u64(vector_mul_u64_3, left_u64_3, right_u64_3, 2) {
+        return 1
+    }
+    let plain_div_u64_3 = arithmetic.div_u64(left_u64_3, right_u64_3)
+    let vector_div_u64_3 = arithmetic.div_u64(qualified_u64_3, right_u64_3)
+    if !check_u64(plain_div_u64_3, left_u64_3, right_u64_3, 3) || !check_u64(vector_div_u64_3, left_u64_3, right_u64_3, 3) {
+        return 1
+    }
+    let plain_rem_u64_3 = arithmetic.rem_u64(left_u64_3, right_u64_3)
+    let vector_rem_u64_3 = arithmetic.rem_u64(qualified_u64_3, right_u64_3)
+    if !check_u64(plain_rem_u64_3, left_u64_3, right_u64_3, 4) || !check_u64(vector_rem_u64_3, left_u64_3, right_u64_3, 4) {
+        return 1
+    }
+    let plain_neg_u64_3 = arithmetic.neg_u64(zero_u64_3)
+    let vector_neg_u64_3 = arithmetic.neg_u64(qzero_u64_3)
+    if !check_u64(plain_neg_u64_3, zero_u64_3, right_u64_3, 5) || !check_u64(vector_neg_u64_3, zero_u64_3, right_u64_3, 5) {
+        return 1
+    }
+    let edge_f32: [Float32; 5] = bench.black_box([Float32.from_bits(2139095041), Float32.from_bits(2147483648), Float32.from_bits(1), Float32.from_bits(2139095040), Float32.from_bits(4290772993)])
+    let qedge_f32: @simd [Float32; 5] = bench.black_box([Float32.from_bits(2139095041), Float32.from_bits(2147483648), Float32.from_bits(1), Float32.from_bits(2139095040), Float32.from_bits(4290772993)])
+    let edge_right_f32: [Float32; 5] = bench.black_box([Float32.from_bits(1065353216), Float32.from_bits(0), Float32.from_bits(0), Float32.from_bits(2139095040), Float32.from_bits(3212836864)])
+    let edge_plain_add_f32 = arithmetic.add_f32(edge_f32, edge_right_f32)
+    let edge_vector_add_f32 = arithmetic.add_f32(qedge_f32, edge_right_f32)
+    if !check_f32(edge_plain_add_f32, edge_f32, edge_right_f32, 0) || !check_f32(edge_vector_add_f32, edge_f32, edge_right_f32, 0) {
+        return 2
+    }
+    let edge_plain_sub_f32 = arithmetic.sub_f32(edge_f32, edge_right_f32)
+    let edge_vector_sub_f32 = arithmetic.sub_f32(qedge_f32, edge_right_f32)
+    if !check_f32(edge_plain_sub_f32, edge_f32, edge_right_f32, 1) || !check_f32(edge_vector_sub_f32, edge_f32, edge_right_f32, 1) {
+        return 2
+    }
+    let edge_plain_mul_f32 = arithmetic.mul_f32(edge_f32, edge_right_f32)
+    let edge_vector_mul_f32 = arithmetic.mul_f32(qedge_f32, edge_right_f32)
+    if !check_f32(edge_plain_mul_f32, edge_f32, edge_right_f32, 2) || !check_f32(edge_vector_mul_f32, edge_f32, edge_right_f32, 2) {
+        return 2
+    }
+    let edge_plain_div_f32 = arithmetic.div_f32(edge_f32, edge_right_f32)
+    let edge_vector_div_f32 = arithmetic.div_f32(qedge_f32, edge_right_f32)
+    if !check_f32(edge_plain_div_f32, edge_f32, edge_right_f32, 3) || !check_f32(edge_vector_div_f32, edge_f32, edge_right_f32, 3) {
+        return 2
+    }
+    let edge_plain_neg_f32 = arithmetic.neg_f32(edge_f32)
+    let edge_vector_neg_f32 = arithmetic.neg_f32(qedge_f32)
+    if !check_f32(edge_plain_neg_f32, edge_f32, edge_right_f32, 4) || !check_f32(edge_vector_neg_f32, edge_f32, edge_right_f32, 4) {
+        return 2
+    }
+    let edge_f64: [Float64; 3] = bench.black_box([Float64.from_bits(9218868437227405313), Float64.from_bits(9223372036854775808), Float64.from_bits(1)])
+    let qedge_f64: @simd [Float64; 3] = bench.black_box([Float64.from_bits(9218868437227405313), Float64.from_bits(9223372036854775808), Float64.from_bits(1)])
+    let edge_right_f64: [Float64; 3] = bench.black_box([Float64.from_bits(4607182418800017408), Float64.from_bits(0), Float64.from_bits(0)])
+    let edge_plain_add_f64 = arithmetic.add_f64(edge_f64, edge_right_f64)
+    let edge_vector_add_f64 = arithmetic.add_f64(qedge_f64, edge_right_f64)
+    if !check_f64(edge_plain_add_f64, edge_f64, edge_right_f64, 0) || !check_f64(edge_vector_add_f64, edge_f64, edge_right_f64, 0) {
+        return 2
+    }
+    let edge_plain_sub_f64 = arithmetic.sub_f64(edge_f64, edge_right_f64)
+    let edge_vector_sub_f64 = arithmetic.sub_f64(qedge_f64, edge_right_f64)
+    if !check_f64(edge_plain_sub_f64, edge_f64, edge_right_f64, 1) || !check_f64(edge_vector_sub_f64, edge_f64, edge_right_f64, 1) {
+        return 2
+    }
+    let edge_plain_mul_f64 = arithmetic.mul_f64(edge_f64, edge_right_f64)
+    let edge_vector_mul_f64 = arithmetic.mul_f64(qedge_f64, edge_right_f64)
+    if !check_f64(edge_plain_mul_f64, edge_f64, edge_right_f64, 2) || !check_f64(edge_vector_mul_f64, edge_f64, edge_right_f64, 2) {
+        return 2
+    }
+    let edge_plain_div_f64 = arithmetic.div_f64(edge_f64, edge_right_f64)
+    let edge_vector_div_f64 = arithmetic.div_f64(qedge_f64, edge_right_f64)
+    if !check_f64(edge_plain_div_f64, edge_f64, edge_right_f64, 3) || !check_f64(edge_vector_div_f64, edge_f64, edge_right_f64, 3) {
+        return 2
+    }
+    let edge_plain_neg_f64 = arithmetic.neg_f64(edge_f64)
+    let edge_vector_neg_f64 = arithmetic.neg_f64(qedge_f64)
+    if !check_f64(edge_plain_neg_f64, edge_f64, edge_right_f64, 4) || !check_f64(edge_vector_neg_f64, edge_f64, edge_right_f64, 4) {
+        return 2
+    }
+    // Two counted four-packet groups, 0..3 leftover packets and one lane.
+    if !wide_f32(seed, mem.filled[Float32, 33](0.0)) || !wide_f32(seed, mem.filled[Float32, 37](0.0)) || !wide_f32(seed, mem.filled[Float32, 41](0.0)) || !wide_f32(seed, mem.filled[Float32, 45](0.0)) || !wide_f64(seed, mem.filled[Float64, 17](0.0)) || !wide_f64(seed, mem.filled[Float64, 19](0.0)) || !wide_f64(seed, mem.filled[Float64, 21](0.0)) || !wide_f64(seed, mem.filled[Float64, 23](0.0)) {
+        return 3
+    }
+    0
+}
+
+fn check_f32[let n: UInt64](actual: [Float32; n], left: [Float32; n], right: [Float32; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => -a,
+            _ => a,
+        }
+        if actual[index].to_bits() != expected.to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+fn check_f64[let n: UInt64](actual: [Float64; n], left: [Float64; n], right: [Float64; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => -a,
+            _ => a,
+        }
+        if actual[index].to_bits() != expected.to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+fn check_i8[let n: UInt64](actual: [Int8; n], left: [Int8; n], right: [Int8; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => a % b,
+            5 => -a,
+            _ => a,
+        }
+        if actual[index] != expected {
+            return false
+        }
+    }
+    true
+}
+
+fn check_i16[let n: UInt64](actual: [Int16; n], left: [Int16; n], right: [Int16; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => a % b,
+            5 => -a,
+            _ => a,
+        }
+        if actual[index] != expected {
+            return false
+        }
+    }
+    true
+}
+
+fn check_i32[let n: UInt64](actual: [Int32; n], left: [Int32; n], right: [Int32; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => a % b,
+            5 => -a,
+            _ => a,
+        }
+        if actual[index] != expected {
+            return false
+        }
+    }
+    true
+}
+
+fn check_i64[let n: UInt64](actual: [Int64; n], left: [Int64; n], right: [Int64; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => a % b,
+            5 => -a,
+            _ => a,
+        }
+        if actual[index] != expected {
+            return false
+        }
+    }
+    true
+}
+
+fn check_u8[let n: UInt64](actual: [UInt8; n], left: [UInt8; n], right: [UInt8; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => a % b,
+            5 => -a,
+            _ => a,
+        }
+        if actual[index] != expected {
+            return false
+        }
+    }
+    true
+}
+
+fn check_u16[let n: UInt64](actual: [UInt16; n], left: [UInt16; n], right: [UInt16; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => a % b,
+            5 => -a,
+            _ => a,
+        }
+        if actual[index] != expected {
+            return false
+        }
+    }
+    true
+}
+
+fn check_u32[let n: UInt64](actual: [UInt32; n], left: [UInt32; n], right: [UInt32; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => a % b,
+            5 => -a,
+            _ => a,
+        }
+        if actual[index] != expected {
+            return false
+        }
+    }
+    true
+}
+
+fn check_u64[let n: UInt64](actual: [UInt64; n], left: [UInt64; n], right: [UInt64; n], operation: UInt8) -> Bool {
+    for index in UInt64(0)..n {
+        let a = left[index]
+        let b = right[index]
+        let expected = match operation {
+            0 => a + b,
+            1 => a - b,
+            2 => a * b,
+            3 => a / b,
+            4 => a % b,
+            5 => -a,
+            _ => a,
+        }
+        if actual[index] != expected {
+            return false
+        }
+    }
+    true
+}
+
+fn wide_f32[let n: UInt64](seed: UInt64, initial: [Float32; n]) -> Bool {
+    let words: [UInt32; 9] = bench.black_box([2139095041, 2147483648, 0, 1, 1065353216, 4290772993, 3212836864, 1065353217, 3212836865])
+    var left: [Float32; n] = copy(initial)
+    var right: [Float32; n] = mem.filled[Float32, n](1.0)
+    for index in UInt64(0)..n {
+        left[index] = Float32.from_bits(words[(index + seed) % 9])
+        right[index] = Float32.from_bits(words[(index + seed + 1) % 9])
+    }
+    let requested: @simd [Float32; n] = copy(left)
+    let result_add = arithmetic.add_f32(requested, right)
+    if !check_f32(result_add, left, right, 0) {
+        return false
+    }
+    let result_sub = arithmetic.sub_f32(requested, right)
+    if !check_f32(result_sub, left, right, 1) {
+        return false
+    }
+    let result_mul = arithmetic.mul_f32(requested, right)
+    if !check_f32(result_mul, left, right, 2) {
+        return false
+    }
+    let result_div = arithmetic.div_f32(requested, right)
+    if !check_f32(result_div, left, right, 3) {
+        return false
+    }
+    let result_neg = arithmetic.neg_f32(requested)
+    if !check_f32(result_neg, left, right, 4) {
+        return false
+    }
+    let plain_chain = arithmetic.chain_f32(left, right)
+    let requested_chain = arithmetic.chain_f32(requested, right)
+    for index in UInt64(0)..n {
+        let product = left[index] * right[index]
+        let expected = product + left[index]
+        if plain_chain[index].to_bits() != expected.to_bits() || requested_chain[index].to_bits() != expected.to_bits() {
+            return false
+        }
+    }
+    initial[0].to_bits() == 0
+}
+
+fn wide_f64[let n: UInt64](seed: UInt64, initial: [Float64; n]) -> Bool {
+    let words: [UInt64; 9] = bench.black_box([9218868437227405313, 9223372036854775808, 0, 1, 4607182418800017408, 18442240474082181121, 13830554455654793216, 4607182418800017409, 13830554455654793217])
+    var left: [Float64; n] = copy(initial)
+    var right: [Float64; n] = mem.filled[Float64, n](1.0)
+    for index in UInt64(0)..n {
+        left[index] = Float64.from_bits(words[(index + seed) % 9])
+        right[index] = Float64.from_bits(words[(index + seed + 1) % 9])
+    }
+    let requested: @simd [Float64; n] = copy(left)
+    let result_add = arithmetic.add_f64(requested, right)
+    if !check_f64(result_add, left, right, 0) {
+        return false
+    }
+    let result_sub = arithmetic.sub_f64(requested, right)
+    if !check_f64(result_sub, left, right, 1) {
+        return false
+    }
+    let result_mul = arithmetic.mul_f64(requested, right)
+    if !check_f64(result_mul, left, right, 2) {
+        return false
+    }
+    let result_div = arithmetic.div_f64(requested, right)
+    if !check_f64(result_div, left, right, 3) {
+        return false
+    }
+    let result_neg = arithmetic.neg_f64(requested)
+    if !check_f64(result_neg, left, right, 4) {
+        return false
+    }
+    let plain_chain = arithmetic.chain_f64(left, right)
+    let requested_chain = arithmetic.chain_f64(requested, right)
+    for index in UInt64(0)..n {
+        let product = left[index] * right[index]
+        let expected = product + left[index]
+        if plain_chain[index].to_bits() != expected.to_bits() || requested_chain[index].to_bits() != expected.to_bits() {
+            return false
+        }
+    }
+    initial[0].to_bits() == 0
+}

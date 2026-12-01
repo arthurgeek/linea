@@ -1,0 +1,26 @@
+import std.mem
+
+fn preserve[T](sink value: T) -> T where carries(value) {
+    let temporary = value
+    temporary
+}
+
+fn transform[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    var output: [Float32; n] = mem.filled(0.0)
+    for i in preserve(UInt64(0)..n) {
+        output[i] = values[i] * 2.0
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let input: [Float32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let requested: @simd [Float32; 5] = copy(input)
+    let plain = transform(input)
+    let packed = transform(requested)
+    if plain == packed && packed[4] == 10.0 {
+        0
+    } else {
+        1
+    }
+}

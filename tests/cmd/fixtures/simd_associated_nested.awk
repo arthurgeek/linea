@@ -1,6 +1,6 @@
 # Check actual source calls and value provenance, not a global vector search.
 function symbol(line) { sub(/^.*@"/, "", line); sub(/".*$/, "", line); return line }
-function consumer(name) { return name ~ /^lin[.]array_kernel;twice([$]21simd\[1\])?$/ }
+function consumer(name) { name=wf_source_name(name); return name ~ /^lin[.]array_kernel;twice([$]21simd\[1\])?$/ }
 function dispatch(name) { return name ~ /^lin[.];dispatch\[/ }
 function argument(line, n, text,args) { text=line; sub(/^.*@"[^"]+"[(]/,"",text); split(text,args,","); text=args[n]; sub(/^[ \t]*/,"",text); sub(/[ \t)].*$/,"",text); return text }
 function fail(message) { print "SIMD associated type: " message > "/dev/stderr"; failed=1 }

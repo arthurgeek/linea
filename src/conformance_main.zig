@@ -23479,6 +23479,8 @@ fn checkCase(
     // the fuzzer is unlikely to synthesise a nested `impl` or an arm that
     // binds what its variant carries, and the corpus holds them on purpose.
     const fmt_golden = try std.mem.concat(gpa, u8, &.{ stem, ".fmt" });
+    const fmt_module_entry = try std.fs.path.join(gpa, &.{ case.entry, "main.lin" });
+    const fmt_expected = if (env.corpus_properties) try readIfExists(io, gpa, fmt_golden) else null;
     if (env.corpus_properties) for (case.files) |f| {
         // Every file of every case reaches both calls, and each answers for
         // that file on one side of its tally or the other. This loop
@@ -23529,7 +23531,12 @@ fn checkCase(
         // layout is its own subject opts out through the language's escape
         // hatch.
         if (formatted) |canonical| {
-            if (try readIfExists(io, gpa, fmt_golden)) |expected| {
+            // A module's one formatter golden describes its entry file.
+            // Imported files still have to be in normal form; comparing
+            // their different contents against the entry records no useful
+            // property and makes every multi-file formatter case fail.
+            const expected_entry = if (std.mem.eql(u8, f.path, case.entry) or std.mem.eql(u8, f.path, fmt_module_entry)) fmt_expected else null;
+            if (expected_entry) |expected| {
                 if (try compare(gpa, io, &w.failures, display_path, "fmt", fmt_golden, expected, canonical, env.update, false)) {
                     std.debug.print("updated {s}\n", .{fmt_golden});
                 }

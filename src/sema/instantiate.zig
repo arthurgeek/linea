@@ -1370,6 +1370,8 @@ const InstanceReferences = struct { start: u32, end: u32 };
 /// The counts include scratch values/patterns before final publication.
 const RequestWork = if (@import("builtin").is_test) struct {
     values: usize = 0,
+    body_values: usize = 0,
+    bounded_source_domain: bool = false,
     type_patterns: usize = 0,
     normalized_type_uses: usize = 0,
     type_inputs: usize = 0,
@@ -2891,6 +2893,9 @@ const RequestFlow = struct {
     disposals: *const DisposalPlan,
     sink: *Sink,
     out: *Instantiation,
+    participating_bodies: ?[]const bool = null,
+    shape_body: InstanceId = .none,
+    unrequested_fact: ?FactId = null,
     logical_origins: std.AutoHashMapUnmanaged(InstanceId, InstanceId) = .empty,
     values: RequestValues = .{},
     views: RequestViewGraph = .{},
@@ -3219,6 +3224,7 @@ const RequestFlow = struct {
     fn closeSchemaInput(self: *RequestFlow, id: RequestSchemaInputs.QuestionId, incoming: []const std.ArrayList(usize)) !void {
         const question = self.schema_input_questions.get(id).?;
         const view = self.views.nodes.get(question.source.view.index());
+        if (self.outsideRequestSources(view.owner)) return;
         // schemaInputNode registers the cell, fills its ports without any
         // recursive schemaQuery, then returns before this pending work runs.
         // Existing cells return their cached node before the port producer.
@@ -3227,6 +3233,7 @@ const RequestFlow = struct {
         const ports = self.out.builder.schema_inputs.questions.items[id.index()].ports.items;
         for (incoming[view.owner.index()].items) |call_index| {
             const call = &self.calls.items[call_index];
+            if (self.outsideRequestSources(call.caller)) continue;
             std.debug.assert(view.parameter < call.arguments.len);
             const actual_fact = call.arguments[view.parameter];
             const actual = self.values.by_fact.get(actual_fact).?;
@@ -3432,6 +3439,13 @@ const RequestFlow = struct {
         const value = try self.values.add(self, ty, false);
         facts.creator_result = self.values.rootFact(value);
         return value;
+    }
+
+    fn outsideRequestSources(self: *const RequestFlow, owner: InstanceId) bool {
+        const rows = self.participating_bodies orelse return false;
+        if (owner == .none) return false;
+        const logical = self.logical_origins.get(owner) orelse owner;
+        return logical.index() < rows.len and !rows[logical.index()];
     }
 
     fn callTypeInput(self: *RequestFlow, key: CallTypeInputKey, ty: TypeId) !RequestValues.ValueId {
@@ -3648,6 +3662,7 @@ const RequestFlow = struct {
     }
 
     fn deinit(self: *RequestFlow) void {
+        if (self.participating_bodies) |rows| self.gpa.free(rows);
         var schema_sources = self.schema_sources.valueIterator();
         while (schema_sources.next()) |sources| sources.deinit(self.gpa);
         self.schema_sources.deinit(self.gpa);
@@ -3809,10 +3824,12 @@ const RequestFlow = struct {
             if (cursor == self.type_demands.items.len) break;
             const demand = self.type_demands.items[cursor];
             cursor += 1;
+            if (self.outsideRequestSources(demand.owner)) continue;
             const formal_fact = self.out.builder.representation_facts.get(demand.owner).?.type_parameters.get(demand.parameter).?;
             const formal = self.values.by_fact.get(formal_fact).?;
             for (incoming[demand.owner.index()].items) |ordinal| {
                 const call = &self.calls.items[ordinal];
+                if (self.outsideRequestSources(call.caller)) continue;
                 const actual = try self.values.add(self, self.values.typeOf(formal), false);
                 try call.type_arguments.put(self.gpa, demand.parameter, self.values.rootFact(actual));
                 if (call.protocol != null) {
@@ -4053,6 +4070,7 @@ const RequestSummaries = struct {
     }
 
     fn actualFact(self: *const RequestSummaries, call: RequestFlow.Call, port: Port) FactId {
+        if (self.flow.outsideRequestSources(call.caller)) return self.flow.unrequested_fact.?;
         const actual = switch (port.input) {
             .value => |parameter| call.arguments[parameter],
             .type_parameter => |parameter| call.type_arguments.get(parameter).?,
@@ -4061,7 +4079,7 @@ const RequestSummaries = struct {
         };
         const root = self.flow.values.by_fact.get(actual).?;
         var value = root;
-        for (port.path) |step| value = self.flow.values.nodes.items(.children)[value.index()].get(step) orelse {
+        for (port.path) |step| value = self.flow.values.childMap(value).get(step) orelse {
             const ast = &self.flow.program.ast;
             const key = self.flow.out.builder.instances.items[call.logical.index()].key;
             std.debug.print("SCHEMA-MISSING caller={d} logical={d} callee={s} port={any} path={any} value={d} type={d} step={any}\n", .{ @intFromEnum(call.caller), @intFromEnum(call.logical), if (key.body == .declaration) ast.tokenText(ast.declName(key.body.declaration)) else "closure", port.input, port.path, @intFromEnum(value), @intFromEnum(self.flow.values.typeOf(value)), step });
@@ -4086,11 +4104,11 @@ const RequestSummaries = struct {
             const slot = try seen.getOrPut(self.gpa, pair);
             if (slot.found_existing) continue;
             try target.outputs.append(self.gpa, .{ .source = values.rootFact(pair.source), .destination = values.rootFact(pair.destination) });
-            var children = values.nodes.items(.children)[pair.source.index()].iterator();
+            var children = values.childMap(pair.destination).iterator();
             while (children.next()) |entry| {
-                const child = values.nodes.items(.children)[pair.destination.index()].get(entry.key_ptr.*) orelse
-                    @panic("compiler defect: closed return topology omitted a component");
-                try pending.append(self.gpa, .{ .source = entry.value_ptr.*, .destination = child });
+                const child = values.childMap(pair.source).get(entry.key_ptr.*) orelse
+                    @panic("compiler defect: closed return topology omitted a demanded component");
+                try pending.append(self.gpa, .{ .source = child, .destination = entry.value_ptr.* });
             }
         }
     }
@@ -4100,9 +4118,12 @@ const RequestSummaries = struct {
         const builder = &flow.out.builder;
         // Borrowed from the producing flow; the summaries finish before it.
         self.view_incoming = try flow.runtimeIncoming(logical_count);
-        // Shape demand is bidirectional, while request modes stay local to
-        // each logical body. Call substitution, below, composes those modes.
+        // A body demands physical components from its actual inputs, and a
+        // caller demands components from its callee's outputs. Constructor
+        // fields alone do not demand every caller's complete product shape.
+        // Schema channels remain bidirectional; mode substitution is below.
         for (flow.calls.items) |*call| {
+            const outside_sources = flow.outsideRequestSources(call.caller);
             const facts = builder.representation_facts.get(call.logical).?;
             if (facts.creator_result) |formal_fact| {
                 const formal = flow.values.by_fact.get(formal_fact).?;
@@ -4111,28 +4132,29 @@ const RequestSummaries = struct {
                     call.creator_result = flow.values.rootFact(actual);
                     break :ordinary flow.values.rootFact(actual);
                 };
-                try flow.values.link(flow, flow.values.by_fact.get(actual_fact).?, formal, false);
+                if (!outside_sources) try flow.values.linkCall(flow, flow.values.by_fact.get(actual_fact).?, formal);
             }
             for (facts.parameters.items, call.arguments) |formal_fact, actual_fact| {
                 const formal = flow.values.by_fact.get(formal_fact).?;
                 const actual = flow.values.by_fact.get(actual_fact) orelse try flow.values.attach(flow, actual_fact, flow.values.typeOf(formal));
-                try flow.values.link(flow, actual, formal, false);
+                if (!outside_sources) try flow.values.linkCall(flow, actual, formal);
             }
+            if (outside_sources) continue;
             if (call.result) |result| if (facts.results.items.len != 0) {
                 const formal = flow.values.by_fact.get(facts.results.items[0]).?;
                 const actual = flow.values.by_fact.get(result).?;
-                try flow.values.link(flow, formal, actual, false);
+                try flow.values.linkCall(flow, formal, actual);
             };
             if (call.kept_output) |result| if (facts.kept_body_store) |stored| {
                 const formal = flow.values.by_fact.get(stored).?;
                 const actual = flow.values.by_fact.get(result).?;
-                try flow.values.link(flow, formal, actual, false);
+                try flow.values.linkCall(flow, formal, actual);
             };
             for (call.writebacks) |writeback| {
                 const source = facts.writebacks.get(.{ .parameter = writeback.parameter, .component = .root }) orelse continue;
                 const formal = flow.values.by_fact.get(source) orelse try flow.values.attach(flow, source, flow.values.typeOf(flow.values.by_fact.get(facts.parameters.items[writeback.parameter]).?));
                 const actual = flow.values.by_fact.get(writeback.destination).?;
-                try flow.values.link(flow, formal, actual, false);
+                try flow.values.linkCall(flow, formal, actual);
             }
         }
         try flow.values.drain(flow);
@@ -4142,6 +4164,10 @@ const RequestSummaries = struct {
         @memset(self.body_calls, .empty);
         for (0..logical_count) |ordinal| {
             const start = self.ports.items.len;
+            if (flow.outsideRequestSources(.at(@intCast(ordinal)))) {
+                self.by_body[ordinal] = .{ .start = start, .end = start };
+                continue;
+            }
             const facts = builder.representation_facts.get(.at(@intCast(ordinal))).?;
             for (facts.parameters.items, 0..) |fact, parameter| try self.collectPorts(.{ .value = @intCast(parameter) }, flow.values.by_fact.get(fact).?);
             var type_parameters = facts.type_parameters.iterator();
@@ -4173,6 +4199,10 @@ const RequestSummaries = struct {
             const ports = self.ports.items[range.start..range.end];
             const inputs = try self.gpa.alloc(FactId, ports.len);
             summary.inputs = inputs;
+            if (flow.outsideRequestSources(call.caller)) {
+                @memset(inputs, flow.unrequested_fact.?);
+                continue;
+            }
             for (ports, inputs) |port, *actual| {
                 actual.* = self.actualFact(call, port);
                 try self.watch(actual.*, ordinal);
@@ -4327,7 +4357,7 @@ const RequestSummaries = struct {
             const entry = try seen.getOrPut(self.gpa, value);
             if (entry.found_existing) continue;
             try selected.append(self.gpa, value);
-            var children = self.flow.values.nodes.items(.children)[value.index()].valueIterator();
+            var children = self.flow.values.childMap(value).valueIterator();
             while (children.next()) |child| try pending.append(self.gpa, child.*);
         }
         std.mem.sort(RequestValueId, selected.items, {}, struct {
@@ -4806,26 +4836,108 @@ const RequestSummaries = struct {
 /// canonical logical discovery already completed. Unselected free bodies may
 /// be ignored, but non-body/member recipes can supply a different body and
 /// therefore retain the full solver globally. No source or bound is rematched.
-fn representationSourcesMayBeReached(program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, builder: *const TableBuilder) bool {
-    const owners = typing.representationSourceOwners() orelse return true;
+/// Only a complete index of local written function sources certifies absence.
+/// Other declaration recipes can contribute requests without a call edge.
+fn localRepresentationSources(program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing) ?*const types_mod.RepresentationSourceOwners {
+    const owners = typing.representationSourceOwners() orelse return null;
     const ast = &program.ast;
     var source_owners = owners.keyIterator();
     while (source_owners.next()) |owner| {
-        if (owner.* == .none or owner.index() >= ast.declCount()) return true;
-        if (ast.declTag(owner.*) != .function or ast.declBody(owner.*) == .none or ast.declIsExtern(owner.*)) return true;
-        if (resolution.implEnclosing(owner.*) != .none or resolution.signatures.traitOf(ast, owner.*) != null) return true;
+        if (owner.* == .none or owner.index() >= ast.declCount()) return null;
+        if (ast.declTag(owner.*) != .function or ast.declBody(owner.*) == .none or ast.declIsExtern(owner.*)) return null;
+        if (resolution.implEnclosing(owner.*) != .none or resolution.signatures.traitOf(ast, owner.*) != null) return null;
     }
-    for (builder.instances.items) |instance| {
-        const key = instance.key;
-        if (key.hasSuppliedRepresentationInputs()) return true;
-        const source = sourceBody(ast, resolution, typing, key) orelse switch (key.body) {
-            // Existing discovery already retained their canonical target or
-            // release dependencies. These wrappers contain no written types.
-            .closure_release, .erased_entry, .erased_settle, .built_in => continue,
-            // A future body without an accounted source is not absence.
-            else => return true,
+    return owners;
+}
+
+fn representationBodySeed(program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, owners: *const types_mod.RepresentationSourceOwners, key: InstanceKey) ?bool {
+    if (key.hasSuppliedRepresentationInputs()) return true;
+    const source = sourceBody(&program.ast, resolution, typing, key) orelse switch (key.body) {
+        .closure_release, .erased_entry, .erased_settle, .built_in => return false,
+        else => return null,
+    };
+    return owners.contains(source.decl);
+}
+
+/// Known requests originate in written source or a supplied request context.
+/// It can return to that source's callers and then enter their dependencies.
+/// Independent callers of a shared ordinary helper do not receive each
+/// other's inputs. Unavailable source/edge metadata retains the full solver.
+/// This graph does not certify value provenance: the original profile and
+/// mode evaluators still answer that separate question conservatively.
+/// Storage/work are O(local sources + logical bodies + actual call/reference
+/// arcs), once per program. Each arc enters two adjacency lists and is visited
+/// at most once by each of the two worklists; no body owns a program-sized row.
+fn representationParticipants(flow: *RequestFlow, logical_count: usize) !?[]const bool {
+    const owners = localRepresentationSources(flow.program, flow.resolution, flow.typing) orelse return null;
+    const gpa = flow.gpa;
+    const builder = &flow.out.builder;
+    if (builder.reference_ranges.items.len != logical_count) return null;
+    const outgoing = try gpa.alloc(std.ArrayList(InstanceId), logical_count);
+    @memset(outgoing, .empty);
+    defer {
+        for (outgoing) |*rows| rows.deinit(gpa);
+        gpa.free(outgoing);
+    }
+    const incoming = try gpa.alloc(std.ArrayList(InstanceId), logical_count);
+    @memset(incoming, .empty);
+    defer {
+        for (incoming) |*rows| rows.deinit(gpa);
+        gpa.free(incoming);
+    }
+    for (flow.calls.items) |call| {
+        if (call.caller.index() >= logical_count or call.logical.index() >= logical_count) return null;
+        try outgoing[call.caller.index()].append(gpa, call.logical);
+        try incoming[call.logical.index()].append(gpa, call.caller);
+    }
+    for (builder.reference_ranges.items, 0..) |range, ordinal| {
+        if (range.start > range.end or range.end > builder.reference_targets.items.len) return null;
+        for (builder.reference_targets.items[range.start..range.end]) |target| {
+            if (target.index() >= logical_count) return null;
+            try outgoing[ordinal].append(gpa, target);
+            try incoming[target.index()].append(gpa, .at(@intCast(ordinal)));
+        }
+    }
+    const affected = try gpa.alloc(bool, logical_count);
+    errdefer gpa.free(affected);
+    @memset(affected, false);
+    var pending: std.ArrayList(InstanceId) = .empty;
+    defer pending.deinit(gpa);
+    for (builder.instances.items[0..logical_count], 0..) |instance, ordinal| {
+        // Initial externally supplied/unknown channels keep the complete
+        // solver; the source-only certificate does not interpret new keys.
+        if (instance.key.hasSuppliedRepresentationInputs()) {
+            gpa.free(affected);
+            return null;
+        }
+        const seed = representationBodySeed(flow.program, flow.resolution, flow.typing, owners, instance.key) orelse {
+            gpa.free(affected);
+            return null;
         };
-        if (owners.contains(source.decl)) return true;
+        if (seed) {
+            affected[ordinal] = true;
+            try pending.append(gpa, .at(@intCast(ordinal)));
+        }
+    }
+    var cursor: usize = 0;
+    while (cursor < pending.items.len) : (cursor += 1) for (incoming[pending.items[cursor].index()].items) |parent| {
+        if (affected[parent.index()]) continue;
+        affected[parent.index()] = true;
+        try pending.append(gpa, parent);
+    };
+    cursor = 0;
+    while (cursor < pending.items.len) : (cursor += 1) for (outgoing[pending.items[cursor].index()].items) |child| {
+        if (affected[child.index()]) continue;
+        affected[child.index()] = true;
+        try pending.append(gpa, child);
+    };
+    return affected;
+}
+
+fn representationSourcesMayBeReached(program: *const ExpandedProgram, resolution: *const Resolution, typing: *const Typing, builder: *const TableBuilder) bool {
+    const owners = localRepresentationSources(program, resolution, typing) orelse return true;
+    for (builder.instances.items) |instance| {
+        if (representationBodySeed(program, resolution, typing, owners, instance.key) orelse true) return true;
     }
     return false;
 }
@@ -4844,11 +4956,14 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
     defer flow.deinit();
     const logical_count = out.builder.instances.items.len;
     for (0..logical_count) |ordinal| try RequestBody.build(&flow, .at(@intCast(ordinal)));
+    const body_values = flow.values.nodes.len;
     flow.views.freezePhysical();
     var kept_protocols = RequestKeptProtocols.init(&flow);
     defer kept_protocols.deinit();
     try kept_protocols.publish(logical_count);
     try kept_protocols.bindEntries();
+    flow.participating_bodies = try representationParticipants(&flow, logical_count);
+    if (flow.participating_bodies != null) flow.unrequested_fact = try flow.graph().add(false);
     flow.views.freeze();
     var summaries = RequestSummaries.init(&flow);
     defer summaries.deinit();
@@ -4861,6 +4976,8 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
     if (@import("builtin").is_test) {
         out.builder.request_work = .{
             .values = flow.values.nodes.len,
+            .body_values = body_values,
+            .bounded_source_domain = flow.participating_bodies != null,
             .type_patterns = flow.type_uses.patterns.nodes.len,
             .normalized_type_uses = flow.type_uses.normalized.count(),
             .type_inputs = flow.type_demands.items.len,
@@ -4871,11 +4988,11 @@ fn settleRepresentationRequests(gpa: std.mem.Allocator, program: *const Expanded
             .schema_paths = flow.schema_paths.items.len,
             .schema_sources = flow.schema_source_edges,
             .schema_steps = flow.schema_steps,
-            .projection_events = flow.values.pending.items.len,
+            .projection_events = flow.values.shape_work.projection_events,
             .unique_projections = flow.values.projection_progress.count(),
             .incident_visits = flow.values.shape_work.incident_visits,
             .max_degree = flow.values.shape_work.max_degree,
-            .transport_edges = flow.values.edges.items.len,
+            .transport_edges = flow.values.edges.count(),
         };
         if (flow.values.ancestry) |ancestry| {
             out.builder.request_work.ancestry_queries = ancestry.queries;
@@ -4980,6 +5097,9 @@ const RequestBody = struct {
     }
 
     fn build(flow: *RequestFlow, owner: InstanceId) !void {
+        const previous_shape_body = flow.shape_body;
+        flow.shape_body = owner;
+        defer flow.shape_body = previous_shape_body;
         if (try buildErasedEntry(flow, owner)) return;
         const key = flow.out.builder.instances.items[owner.index()].key;
         const facts = flow.out.builder.representation_facts.get(owner).?;
@@ -5502,6 +5622,18 @@ const RequestBody = struct {
         }
     }
 
+    /// The source walk runs a deferred expression at each surviving exit,
+    /// with the definitions and representation facts visible at that exit.
+    /// Bodies visited through ValueFlow already receive those placements.
+    fn schedulesAt(self: *RequestBody, exit: ExprId) std.mem.Allocator.Error!void {
+        if (self.execution != null or self.placement != null) return;
+        defer self.placement = null;
+        for (self.flow.disposals.schedulesAt(exit)) |schedule| {
+            self.placement = .{ .schedule = schedule, .exit = exit };
+            _ = try self.expr(schedule);
+        }
+    }
+
     fn block(self: *RequestBody, id: ExprId, result: FactId) !void {
         const ast = &self.flow.program.ast;
         const block_node = ast.blockOf(id);
@@ -5509,10 +5641,12 @@ const RequestBody = struct {
         defer locals.deinit(self.flow.gpa);
         var continues = true;
         for (ast.blockStmts(block_node)) |statement| {
+            const tag = ast.stmtTag(statement);
+            if (tag == .defer_stmt or tag == .defer_release) continue;
             const data = ast.stmtData(statement);
             if (data.init == .none) continue;
             const value = try self.expr(data.init);
-            if (ast.stmtTag(statement) == .let_decl) {
+            if (tag == .let_decl) {
                 const binding = self.flow.resolution.bindingOf(statement);
                 const pattern = try self.flow.type_uses.bindingPattern(self.flow, binding, self.source.decl, self.owner);
                 const definition = try self.flow.createValue(try self.through(self.flow.typing.exprType(data.init)), false);
@@ -5529,6 +5663,7 @@ const RequestBody = struct {
         }
         if (continues) {
             const value = try self.expr(block_node.tail);
+            try self.schedulesAt(id);
             try self.join(value, result);
         }
         for (locals.items) |binding| {
@@ -5774,7 +5909,7 @@ const RequestBody = struct {
         if (target_key.body == .closure) {
             const answer = try flow.type_uses.resolveType(flow, scope, source.returns);
             const root = flow.values.by_fact.get(self.expressionFact(id).?).?;
-            const expected = flow.values.nodes.items(.children)[root.index()].get(.creator_result) orelse try flow.values.add(flow, answer, false);
+            const expected = flow.values.childMap(root).get(.creator_result) orelse try flow.values.add(flow, answer, false);
             creator_result = flow.values.rootFact(expected);
             const written_closure = flow.typing.call_index.functionValueOf(flow.typing, id).?.closure_type;
             const closure_type = try self.through(written_closure);
@@ -5881,6 +6016,7 @@ const RequestBody = struct {
             .return_ => {
                 const value = try self.expr(ast.unaryOperand(id));
                 if (self.facts.results.items.len != 0) try self.join(value, self.facts.results.items[0]);
+                try self.schedulesAt(id);
                 try self.publishWritebacks();
             },
             .borrow => {
@@ -5907,6 +6043,12 @@ const RequestBody = struct {
                 }
                 const value = try self.expr(ast.unaryOperand(id));
                 try self.join(value, result);
+                if (ast.exprTag(id) == .try_) {
+                    const mark = self.changes.items.len;
+                    try self.schedulesAt(id);
+                    // The deferred writes on failure do not reach success.
+                    try self.restore(mark);
+                }
             },
             .field => {
                 const receiver = try self.expr(ast.unaryOperand(id));
@@ -5972,6 +6114,7 @@ const RequestBody = struct {
             },
             .break_, .continue_ => {
                 const value = if (ast.exprTag(id) == .break_) try self.expr(ast.unaryOperand(id)) else null;
+                try self.schedulesAt(id);
                 if (self.loops.items.len != 0) {
                     const loop = self.loops.items[self.loops.items.len - 1];
                     if (ast.exprTag(id) == .break_) {
@@ -7328,6 +7471,7 @@ const RequestTypeUses = struct {
     fn closeAdmission(self: *RequestTypeUses, flow: *RequestFlow) !void {
         const key = self.pending_admissions.items[self.admission_cursor];
         self.admission_cursor += 1;
+        if (flow.outsideRequestSources(key.context)) return;
         const target = self.admission_values.get(key).?;
         const state = flow.typing.admission(key.state);
         const ast = &flow.program.ast;
@@ -7788,48 +7932,197 @@ const RequestValues = struct {
         context: InstanceId,
         kind: @This().Kind = .written,
     };
-    const Node = struct {
-        ty: TypeId,
-        fact: RepresentationFacts.FactId,
+    const ChildId = enum(u32) {
+        none = std.math.maxInt(u32),
+        _,
+        fn index(self: @This()) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const ChildMap = struct {
+        values: *const RequestValues,
+        value: ValueId,
+        const Entry = struct { key_ptr: *const Key, value_ptr: *const ValueId };
+        const Iterator = struct {
+            values: *const RequestValues,
+            next_child: ChildId,
+            fn next(self: *@This()) ?Entry {
+                if (self.next_child == .none) return null;
+                const index = self.next_child.index();
+                const row = self.values.projection_progress.values()[index];
+                self.next_child = row.next_child;
+                return .{ .key_ptr = &self.values.projection_progress.keys()[index].key, .value_ptr = &self.values.projection_progress.values()[index].child };
+            }
+        };
+        const KeyIterator = struct {
+            entries: Iterator,
+            fn next(self: *@This()) ?*const Key {
+                return if (self.entries.next()) |entry| entry.key_ptr else null;
+            }
+        };
+        const ValueIterator = struct {
+            entries: Iterator,
+            fn next(self: *@This()) ?*const ValueId {
+                return if (self.entries.next()) |entry| entry.value_ptr else null;
+            }
+        };
+        fn get(self: @This(), key: Key) ?ValueId {
+            const row = self.values.projection_progress.get(.{ .value = self.value, .key = key }) orelse return null;
+            return row.child;
+        }
+        fn iterator(self: @This()) Iterator {
+            const topology = self.values.nodes.items(.topology)[self.value.index()];
+            return .{ .values = self.values, .next_child = if (topology == .none) .none else self.values.topologies.items(.first_child)[topology.index()] };
+        }
+        fn keyIterator(self: @This()) KeyIterator {
+            return .{ .entries = self.iterator() };
+        }
+        fn valueIterator(self: @This()) ValueIterator {
+            return .{ .entries = self.iterator() };
+        }
+    };
+    const MutableChildMap = struct {
+        values: *RequestValues,
+        value: ValueId,
+        fn put(self: @This(), gpa: std.mem.Allocator, key: Key, child: ValueId) !void {
+            const topology = try self.values.ensureTopology(gpa, self.value);
+            const entry = try self.values.projection_progress.getOrPut(gpa, .{ .value = self.value, .key = key });
+            if (entry.found_existing) {
+                std.debug.assert(entry.value_ptr.child == child);
+                return;
+            }
+            entry.value_ptr.* = .{ .child = child, .next_child = self.values.topologies.items(.first_child)[topology.index()] };
+            self.values.topologies.items(.first_child)[topology.index()] = @enumFromInt(entry.index);
+        }
+    };
+    const EdgeId = enum(u32) {
+        none = std.math.maxInt(u32),
+        _,
+        fn index(self: @This()) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const EdgeLinks = struct { source_next: EdgeId = .none, destination_next: EdgeId = .none };
+    const TopologyId = enum(u32) {
+        none = std.math.maxInt(u32),
+        _,
+        fn index(self: @This()) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const Node = struct { ty: TypeId, fact: RepresentationFacts.FactId, topology: TopologyId = .none };
+    const Topology = struct {
         ancestry: ProjectionAncestry.Root = .empty,
-        children: std.AutoHashMapUnmanaged(Key, ValueId) = .empty,
-        edges: std.ArrayList(u32) = .empty,
+        first_child: ChildId = .none,
+        first_incident: EdgeId = .none,
+        last_incident: EdgeId = .none,
+        incident_count: u32 = 0,
         seeds: std.ArrayList(Seed) = .empty,
     };
-    const Edge = struct { source: ValueId, destination: ValueId, modes: bool, projected_modes: bool, blocked: ?Key, filter: enum { all, type_arguments, creator_result } = .all };
+    const Edge = struct { source: ValueId, destination: ValueId, modes: bool, projected_modes: bool, blocked: ?Key, backward_demand: bool, body: InstanceId = .none, filter: enum { all, type_arguments, creator_result } = .all };
     const Projection = struct { value: ValueId, key: Key };
     // One cursor per demanded child, sized by actual projection keys. Child
     // identities and incident edge runs are append-only; new seeds still
     // schedule seedChild even when there are no new incident edges.
-    const ProjectionProgress = struct { queued: bool = false, edge_cursor: usize = 0 };
-    projection_progress: std.AutoHashMapUnmanaged(Projection, ProjectionProgress) = .empty,
+    const ProjectionProgress = struct { child: ValueId, next_child: ChildId = .none, queued: bool = false, last_edge: EdgeId = .none };
+    // A source projection observes a referent owned by its exact recipe,
+    // logical context and seed kind. Observers keep separate value facts.
+    projection_inputs: std.AutoHashMapUnmanaged(Seed, ValueId) = .empty,
+    projection_progress: std.AutoArrayHashMapUnmanaged(Projection, ProjectionProgress) = .empty,
     by_fact: std.AutoHashMapUnmanaged(RepresentationFacts.FactId, ValueId) = .empty,
     nodes: std.MultiArrayList(Node) = .empty,
-    edges: std.ArrayList(Edge) = .empty,
-    edge_index: std.AutoHashMapUnmanaged(Edge, void) = .empty,
+    topologies: std.MultiArrayList(Topology) = .empty,
+    // Append-only entries give each edge its incident-list index and store
+    // the deduplication key in the same dense allocation.
+    edges: std.AutoArrayHashMapUnmanaged(Edge, EdgeLinks) = .empty,
     pending: std.ArrayList(Projection) = .empty,
     cursor: usize = 0,
     ancestry: ?ProjectionAncestry = null,
-    shape_work: if (@import("builtin").is_test) struct { incident_visits: usize = 0, max_degree: usize = 0 } else void = if (@import("builtin").is_test) .{} else {},
+    shape_work: if (@import("builtin").is_test) struct {
+        projection_events: usize = 0,
+        incident_visits: usize = 0,
+        max_degree: usize = 0,
+    } else void = if (@import("builtin").is_test) .{} else {},
 
     fn deinit(self: *RequestValues, gpa: std.mem.Allocator) void {
         if (self.ancestry) |*ancestry| ancestry.deinit();
-        for (self.nodes.items(.children)) |*children| children.deinit(gpa);
-        for (self.nodes.items(.edges)) |*edges| edges.deinit(gpa);
-        for (self.nodes.items(.seeds)) |*seeds| seeds.deinit(gpa);
+        for (self.topologies.items(.seeds)) |*seeds| seeds.deinit(gpa);
         self.by_fact.deinit(gpa);
+        self.topologies.deinit(gpa);
         self.nodes.deinit(gpa);
         self.edges.deinit(gpa);
-        self.edge_index.deinit(gpa);
         self.pending.deinit(gpa);
+        self.projection_inputs.deinit(gpa);
         self.projection_progress.deinit(gpa);
+    }
+
+    fn ensureTopology(self: *RequestValues, gpa: std.mem.Allocator, value: ValueId) !TopologyId {
+        const known = self.nodes.items(.topology)[value.index()];
+        if (known != .none) return known;
+        const id: TopologyId = @enumFromInt(self.topologies.len);
+        try self.topologies.append(gpa, .{});
+        self.nodes.items(.topology)[value.index()] = id;
+        return id;
+    }
+    fn childMap(self: *const RequestValues, value: ValueId) ChildMap {
+        return .{ .values = self, .value = value };
+    }
+    fn childMapMut(self: *RequestValues, _: std.mem.Allocator, value: ValueId) !MutableChildMap {
+        return .{ .values = self, .value = value };
+    }
+    fn seedRows(self: *const RequestValues, value: ValueId) []const Seed {
+        const id = self.nodes.items(.topology)[value.index()];
+        return if (id == .none) &.{} else self.topologies.items(.seeds)[id.index()].items;
+    }
+    fn seedRowsMut(self: *RequestValues, gpa: std.mem.Allocator, value: ValueId) !*std.ArrayList(Seed) {
+        const id = try self.ensureTopology(gpa, value);
+        return &self.topologies.items(.seeds)[id.index()];
+    }
+    fn incidentHead(self: *const RequestValues, value: ValueId) EdgeId {
+        const id = self.nodes.items(.topology)[value.index()];
+        return if (id == .none) .none else self.topologies.items(.first_incident)[id.index()];
+    }
+    fn incidentTail(self: *const RequestValues, value: ValueId) EdgeId {
+        const id = self.nodes.items(.topology)[value.index()];
+        return if (id == .none) .none else self.topologies.items(.last_incident)[id.index()];
+    }
+    fn incidentCount(self: *const RequestValues, value: ValueId) usize {
+        const id = self.nodes.items(.topology)[value.index()];
+        return if (id == .none) 0 else self.topologies.items(.incident_count)[id.index()];
+    }
+    fn nextIncident(self: *const RequestValues, edge: EdgeId, value: ValueId) EdgeId {
+        const key = self.edges.keys()[edge.index()];
+        const links = self.edges.values()[edge.index()];
+        std.debug.assert(key.source == value or key.destination == value);
+        return if (key.source == value) links.source_next else links.destination_next;
+    }
+    fn appendIncident(self: *RequestValues, gpa: std.mem.Allocator, value: ValueId, edge: EdgeId) !void {
+        const id = try self.ensureTopology(gpa, value);
+        const previous = self.topologies.items(.last_incident)[id.index()];
+        if (previous == .none) {
+            self.topologies.items(.first_incident)[id.index()] = edge;
+        } else {
+            const key = self.edges.keys()[previous.index()];
+            std.debug.assert(key.source == value or key.destination == value);
+            if (key.source == value) self.edges.values()[previous.index()].source_next = edge else self.edges.values()[previous.index()].destination_next = edge;
+        }
+        self.topologies.items(.last_incident)[id.index()] = edge;
+        self.topologies.items(.incident_count)[id.index()] += 1;
+    }
+    fn ancestryRoot(self: *const RequestValues, value: ValueId) ProjectionAncestry.Root {
+        const id = self.nodes.items(.topology)[value.index()];
+        return if (id == .none) .empty else self.topologies.items(.ancestry)[id.index()];
+    }
+    fn setAncestry(self: *RequestValues, gpa: std.mem.Allocator, value: ValueId, root: ProjectionAncestry.Root) !void {
+        const id = try self.ensureTopology(gpa, value);
+        self.topologies.items(.ancestry)[id.index()] = root;
     }
 
     /// One projection walk shared by input-port and concrete-key collection.
     /// Only ancestors are excluded: the same value reached through sibling
     /// paths still carries independent positional request provenance.
     const Walk = struct {
-        const Frame = struct { value: ValueId, children: std.AutoHashMapUnmanaged(Key, ValueId).Iterator };
+        const Frame = struct { value: ValueId, children: ChildMap.Iterator };
         const Entry = struct { value: ValueId, path: []const Key };
         gpa: std.mem.Allocator,
         values: *const RequestValues,
@@ -7842,7 +8135,7 @@ const RequestValues = struct {
             var self: Walk = .{ .gpa = gpa, .values = values };
             errdefer self.deinit();
             try self.active.put(gpa, root, {});
-            try self.frames.append(gpa, .{ .value = root, .children = values.nodes.items(.children)[root.index()].iterator() });
+            try self.frames.append(gpa, .{ .value = root, .children = values.childMap(root).iterator() });
             return self;
         }
 
@@ -7861,7 +8154,7 @@ const RequestValues = struct {
                     if (self.active.contains(child)) continue;
                     try self.path.append(self.gpa, entry.key_ptr.*);
                     try self.active.put(self.gpa, child, {});
-                    try self.frames.append(self.gpa, .{ .value = child, .children = self.values.nodes.items(.children)[child.index()].iterator() });
+                    try self.frames.append(self.gpa, .{ .value = child, .children = self.values.childMap(child).iterator() });
                     return .{ .value = child, .path = self.path.items };
                 }
                 const leaving = self.frames.pop().?;
@@ -7921,11 +8214,12 @@ const RequestValues = struct {
     }
 
     fn seedAt(self: *RequestValues, flow: *RequestFlow, value: ValueId, pattern: RequestPatterns.Id, context: InstanceId, kind: Seed.Kind) std.mem.Allocator.Error!void {
+        if (flow.outsideRequestSources(context)) return;
         if (pattern == .ordinary) return;
         const supplied: Seed = .{ .pattern = pattern, .context = context, .kind = kind };
         try flow.views.seed(flow.gpa, self.rootFact(value), supplied);
-        for (self.nodes.items(.seeds)[value.index()].items) |known| if (std.meta.eql(known, supplied)) return;
-        try self.nodes.items(.seeds)[value.index()].append(flow.gpa, supplied);
+        for (self.seedRows(value)) |known| if (std.meta.eql(known, supplied)) return;
+        try (try self.seedRowsMut(flow.gpa, value)).append(flow.gpa, supplied);
         const patterns = &flow.type_uses.patterns;
         const index = @intFromEnum(pattern) - 1;
         switch (patterns.nodes.items(.kind)[index]) {
@@ -7947,13 +8241,19 @@ const RequestValues = struct {
             },
             .projection => {
                 const projection = patterns.nodes.items(.projection)[index];
-                const key = flow.out.builder.instances.items[context.index()].key;
-                const source = sourceBody(&flow.program.ast, flow.resolution, flow.typing, key).?;
-                const parameters = typecheck.bodyParametersOf(&flow.program.ast, flow.resolution, flow.typing, source.decl);
-                const instance = try parameters.instantiation(flow.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
-                defer flow.gpa.free(instance.args);
-                const parent = try self.add(flow, try instance.through(&flow.out.pool, projection.ty), false);
-                try self.seedAt(flow, parent, projection.base, context, kind);
+                const parent = self.projection_inputs.get(supplied) orelse fresh: {
+                    const key = flow.out.builder.instances.items[context.index()].key;
+                    const source = sourceBody(&flow.program.ast, flow.resolution, flow.typing, key).?;
+                    const parameters = typecheck.bodyParametersOf(&flow.program.ast, flow.resolution, flow.typing, source.decl);
+                    const instance = try parameters.instantiation(flow.gpa, key.body, source.decl, key.args, key.self_ty, key.impl_args);
+                    defer flow.gpa.free(instance.args);
+                    const root = try self.add(flow, try instance.through(&flow.out.pool, projection.ty), false);
+                    // Publish the typed identity before recursive seeding can
+                    // observe this same recipe. No map pointer crosses it.
+                    try self.projection_inputs.put(flow.gpa, supplied, root);
+                    try self.seedAt(flow, root, projection.base, context, kind);
+                    break :fresh root;
+                };
                 const child = try self.project(flow, parent, projection.step);
                 try self.transport(flow, child, value);
             },
@@ -7982,14 +8282,15 @@ const RequestValues = struct {
                 }
             },
         }
-        var children = self.nodes.items(.children)[value.index()].keyIterator();
+        var children = self.childMap(value).keyIterator();
         while (children.next()) |key| try self.schedule(flow, .{ .value = value, .key = key.* });
     }
 
     fn seedChild(self: *RequestValues, flow: *RequestFlow, value: ValueId, child: ValueId, key: Key) !void {
-        const count = self.nodes.items(.seeds)[value.index()].items.len;
+        const count = self.seedRows(value).len;
         for (0..count) |ordinal| {
-            const supplied = self.nodes.items(.seeds)[value.index()].items[ordinal];
+            const supplied = self.seedRows(value)[ordinal];
+            if (flow.outsideRequestSources(supplied.context)) continue;
             const pattern = try childPattern(flow, self.typeOf(value), supplied, key) orelse continue;
             try self.seedAt(flow, child, pattern, supplied.context, supplied.kind);
         }
@@ -8038,7 +8339,7 @@ const RequestValues = struct {
     }
 
     fn project(self: *RequestValues, flow: *RequestFlow, value: ValueId, key: Key) !ValueId {
-        if (self.nodes.items(.children)[value.index()].get(key)) |known| return known;
+        if (self.childMap(value).get(key)) |known| return known;
         const parent_type = ordinaryType(flow, self.typeOf(value));
         if (key == .creator_result and flow.out.pool.get(parent_type) == .closure)
             try flow.out.pool.prepareClosureBodySignature(parent_type);
@@ -8050,20 +8351,21 @@ const RequestValues = struct {
             .type_argument => |ordinal| requestTypeArgument(&view, parent_type, ordinal) orelse @panic("compiler defect: missing canonical request type argument"),
             .payload => |part| view.variantFieldType(parent_type, @intFromEnum(part.variant), part.index),
         };
-        // Recursive referent paths are regular states: repeat a nominal type
-        // plus incoming projection through an ancestor backreference. Sibling
-        // fields and distinct value roots never share state by TypeId alone.
-        if (self.ancestry == null) self.ancestry = ProjectionAncestry.init(flow.gpa);
-        const ancestry = &self.ancestry.?;
-        const root = self.nodes.items(.ancestry)[value.index()];
-        const state: ProjectionAncestry.Key = .{ .ty = ordinaryType(flow, child_type), .incoming = key };
-        const repeated = ancestry.find(root, state);
-        const child = if (repeated) |known| known else fresh: {
+        // Primitive leaves have no legal descendants. Retain their distinct
+        // typed value/fact identity without allocating unused ancestry/topology.
+        const ordinary_child = ordinaryType(flow, child_type);
+        const primitive = ordinary_child == .unit or ordinary_child == .never or ordinary_child == .bool_ or ordinary_child.integerInfo() != null or ordinary_child.isFloat();
+        const child = if (primitive) try self.add(flow, child_type, false) else regular: {
+            if (self.ancestry == null) self.ancestry = ProjectionAncestry.init(flow.gpa);
+            const ancestry = &self.ancestry.?;
+            const root = self.ancestryRoot(value);
+            const state: ProjectionAncestry.Key = .{ .ty = ordinary_child, .incoming = key };
+            if (ancestry.find(root, state)) |known| break :regular known;
             const made = try self.add(flow, child_type, false);
-            self.nodes.items(.ancestry)[made.index()] = try ancestry.extend(root, state, made);
-            break :fresh made;
+            try self.setAncestry(flow.gpa, made, try ancestry.extend(root, state, made));
+            break :regular made;
         };
-        try self.nodes.items(.children)[value.index()].put(flow.gpa, key, child);
+        try (try self.childMapMut(flow.gpa, value)).put(flow.gpa, key, child);
         try self.seedChild(flow, value, child, key);
         // Associated selection can intern substituted types while seeding.
         // Keep the TypeId and reacquire the immutable pool view afterwards.
@@ -8137,21 +8439,28 @@ const RequestValues = struct {
     }
 
     fn linkBlocked(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool, blocked: ?Key) !void {
-        return self.linkEdge(flow, source, destination, modes, modes, blocked, .all);
+        return self.linkEdge(flow, source, destination, modes, modes, blocked, .all, false);
     }
 
     fn linkKind(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool, blocked: ?Key, filter: @FieldType(Edge, "filter")) !void {
         // Local schema metadata excludes the root but transports requests
         // inside its selected type arguments. This is distinct from a call
         // boundary's shape equation, whose modes require substitution.
-        return self.linkEdge(flow, source, destination, modes, modes or filter != .all, blocked, filter);
+        return self.linkEdge(flow, source, destination, modes, modes or filter != .all, blocked, filter, false);
     }
 
     fn linkShape(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, filter: @FieldType(Edge, "filter")) !void {
-        return self.linkEdge(flow, source, destination, false, false, null, filter);
+        return self.linkEdge(flow, source, destination, false, false, null, filter, false);
     }
 
-    fn linkEdge(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool, projected_modes: bool, blocked: ?Key, filter: @FieldType(Edge, "filter")) !void {
+    // Physical selection is demanded by the destination. A call input is
+    // actual->formal, and a call output is formal->actual. This describes only
+    // topology demand: scalar facts and request modes still use substitution.
+    fn linkCall(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId) !void {
+        return self.linkEdge(flow, source, destination, false, false, null, .all, true);
+    }
+
+    fn linkEdge(self: *RequestValues, flow: *RequestFlow, source: ValueId, destination: ValueId, modes: bool, projected_modes: bool, blocked: ?Key, filter: @FieldType(Edge, "filter"), backward_demand: bool) !void {
         if (source == destination) return;
         // Never compare or coerce record representations structurally.
         if (ordinaryType(flow, self.typeOf(source)) != ordinaryType(flow, self.typeOf(destination))) return;
@@ -8161,61 +8470,80 @@ const RequestValues = struct {
             else => return,
         }
         if (callable and filter == .type_arguments) return;
-        const edge: Edge = .{ .source = source, .destination = destination, .modes = modes and !callable, .projected_modes = projected_modes, .blocked = blocked, .filter = if (callable) .creator_result else filter };
-        const seen = try self.edge_index.getOrPut(flow.gpa, edge);
+        const edge: Edge = .{ .source = source, .destination = destination, .modes = modes and !callable, .projected_modes = projected_modes, .blocked = blocked, .backward_demand = backward_demand, .body = flow.shape_body, .filter = if (callable) .creator_result else filter };
+        const seen = try self.edges.getOrPut(flow.gpa, edge);
         if (seen.found_existing) return;
-        const index: u32 = @intCast(self.edges.items.len);
-        try self.edges.append(flow.gpa, edge);
-        try self.nodes.items(.edges)[source.index()].append(flow.gpa, index);
-        try self.nodes.items(.edges)[destination.index()].append(flow.gpa, index);
+        const index: EdgeId = @enumFromInt(seen.index);
+        seen.value_ptr.* = .{};
+        try self.appendIncident(flow.gpa, source, index);
+        try self.appendIncident(flow.gpa, destination, index);
         if (edge.modes) try flow.graph().connect(self.rootFact(source), self.rootFact(destination));
-        var from = self.nodes.items(.children)[source.index()].keyIterator();
+        var from = self.childMap(source).keyIterator();
         while (from.next()) |key| try self.schedule(flow, .{ .value = source, .key = key.* });
-        var to = self.nodes.items(.children)[destination.index()].keyIterator();
+        var to = self.childMap(destination).keyIterator();
         while (to.next()) |key| try self.schedule(flow, .{ .value = destination, .key = key.* });
     }
 
     fn schedule(self: *RequestValues, flow: *RequestFlow, projection: Projection) !void {
-        const progress = try self.projection_progress.getOrPut(flow.gpa, projection);
-        if (!progress.found_existing) progress.value_ptr.* = .{};
-        if (progress.value_ptr.queued) return;
+        const progress = self.projection_progress.getPtr(projection).?;
+        if (progress.queued) return;
         try self.pending.append(flow.gpa, projection);
-        progress.value_ptr.queued = true;
+        if (@import("builtin").is_test) self.shape_work.projection_events += 1;
+        progress.queued = true;
     }
 
     fn drain(self: *RequestValues, flow: *RequestFlow) !void {
-        while (self.cursor < self.pending.items.len) : (self.cursor += 1) {
+        while (self.cursor < self.pending.items.len) {
             const projection = self.pending.items[self.cursor];
+            self.cursor += 1;
             self.projection_progress.getPtr(projection).?.queued = false;
-            const child = self.nodes.items(.children)[projection.value.index()].get(projection.key).?;
+            const child = self.childMap(projection.value).get(projection.key).?;
             try self.seedChild(flow, projection.value, child, projection.key);
-            const count = self.nodes.items(.edges)[projection.value.index()].items.len;
-            if (@import("builtin").is_test) self.shape_work.max_degree = @max(self.shape_work.max_degree, count);
-            // No progress pointer survives seeding or projection: either may
-            // intern another key and relocate this map. Newly appended edges
-            // queue the projection again, beyond this captured prefix.
-            var incident = self.projection_progress.get(projection).?.edge_cursor;
-            self.projection_progress.getPtr(projection).?.edge_cursor = count;
-            while (incident < count) : (incident += 1) {
-                // Recursive regular paths can add an incident transport while
-                // processing this node. Reacquire the indexed item after each
-                // insertion rather than borrowing a reallocatable list.
+            const tail = self.incidentTail(projection.value);
+            if (@import("builtin").is_test) self.shape_work.max_degree = @max(self.shape_work.max_degree, self.incidentCount(projection.value));
+            const previous = self.projection_progress.get(projection).?.last_edge;
+            var incident = if (previous == .none) self.incidentHead(projection.value) else self.nextIncident(previous, projection.value);
+            // Reserve the captured prefix before projection can append more
+            // endpoints. Those additions queue another turn; never follow a
+            // changed tail through a reallocatable record pointer.
+            self.projection_progress.getPtr(projection).?.last_edge = tail;
+            while (incident != .none) {
+                const index = incident;
+                incident = if (index == tail) .none else self.nextIncident(index, projection.value);
                 if (@import("builtin").is_test) self.shape_work.incident_visits += 1;
-                const index = self.nodes.items(.edges)[projection.value.index()].items[incident];
-                const edge = self.edges.items[index];
+                const edge = self.edges.keys()[index.index()];
+                // Bound known request equations by their producing body.
+                // Value/profile uncertainty is retained by its own evaluator;
+                // this is not a runtime storage alias proof.
+                if (flow.outsideRequestSources(edge.body)) continue;
                 if (edge.blocked) |blocked| if (std.meta.eql(blocked, projection.key)) continue;
                 switch (edge.filter) {
                     .all => {},
                     .type_arguments => if (projection.key != .type_argument) continue,
                     .creator_result => if (projection.key != .creator_result) continue,
                 }
+                const backward = edge.backward_demand and projection.key != .type_argument and projection.key != .creator_result;
                 if (edge.source == projection.value) {
+                    if (backward) continue;
                     const other = try self.project(flow, edge.destination, projection.key);
                     try self.link(flow, child, other, edge.projected_modes);
                 } else {
                     const other = try self.project(flow, edge.source, projection.key);
-                    try self.link(flow, other, child, edge.projected_modes);
+                    if (backward) {
+                        try self.linkCall(flow, other, child);
+                    } else {
+                        try self.link(flow, other, child, edge.projected_modes);
+                    }
                 }
+            }
+
+            // Preserve FIFO order and discard processed work. Each copied
+            // entry is paid for by an entry removed in the same compaction.
+            const remaining = self.pending.items[self.cursor..];
+            if (self.cursor >= remaining.len) {
+                std.mem.copyForwards(Projection, self.pending.items[0..remaining.len], remaining);
+                self.pending.shrinkRetainingCapacity(remaining.len);
+                self.cursor = 0;
             }
         }
     }
@@ -8225,9 +8553,9 @@ fn componentWalkAllocationFailure(gpa: std.mem.Allocator) !void {
     var values: RequestValues = .{};
     defer values.deinit(testing.allocator);
     for (0..3) |ordinal| try values.nodes.append(testing.allocator, .{ .ty = .unit, .fact = @enumFromInt(@as(u32, @intCast(ordinal))) });
-    try values.nodes.items(.children)[0].put(testing.allocator, .{ .field = @enumFromInt(0) }, @enumFromInt(1));
-    try values.nodes.items(.children)[1].put(testing.allocator, .{ .field = @enumFromInt(1) }, @enumFromInt(2));
-    try values.nodes.items(.children)[2].put(testing.allocator, .{ .field = @enumFromInt(2) }, @enumFromInt(0));
+    try (try values.childMapMut(testing.allocator, @enumFromInt(0))).put(testing.allocator, .{ .field = @enumFromInt(0) }, @enumFromInt(1));
+    try (try values.childMapMut(testing.allocator, @enumFromInt(1))).put(testing.allocator, .{ .field = @enumFromInt(1) }, @enumFromInt(2));
+    try (try values.childMapMut(testing.allocator, @enumFromInt(2))).put(testing.allocator, .{ .field = @enumFromInt(2) }, @enumFromInt(0));
     var walk = try RequestValues.Walk.init(gpa, &values, @enumFromInt(0));
     defer walk.deinit();
     var count: usize = 0;
@@ -10144,7 +10472,12 @@ const RequestProfileBuilder = struct {
         for (profiles) |profile| {
             if (profile == .none or profile == .ordinary) continue;
             var recipe = self.metadata.items[profile.index()].recipe;
-            if (recipe == .overlay) recipe = self.metadata.items[recipe.overlay.parent.index()].recipe;
+            if (recipe == .overlay) {
+                // An annotation can refine an unavailable base without a
+                // constructor origin. It supplies no production feedback.
+                if (recipe.overlay.parent == .none) continue;
+                recipe = self.metadata.items[recipe.overlay.parent.index()].recipe;
+            }
             if (recipe != .product or recipe.product.environment != .none) continue;
             const origin = recipe.product.owner;
             const origin_logical = flow.logical_origins.get(origin) orelse origin;
@@ -10999,9 +11332,9 @@ test "simd component walking indexes deep active paths and preserves sibling ali
     defer values.deinit(gpa);
     const depth = 256;
     for (0..depth + 1) |ordinal| try values.nodes.append(gpa, .{ .ty = .unit, .fact = @enumFromInt(@as(u32, @intCast(ordinal))) });
-    for (0..depth) |ordinal| try values.nodes.items(.children)[ordinal].put(gpa, .{ .field = @enumFromInt(@as(u32, @intCast(ordinal))) }, @enumFromInt(@as(u32, @intCast(ordinal + 1))));
+    for (0..depth) |ordinal| try (try values.childMapMut(gpa, @enumFromInt(ordinal))).put(gpa, .{ .field = @enumFromInt(@as(u32, @intCast(ordinal))) }, @enumFromInt(@as(u32, @intCast(ordinal + 1))));
     // A regular recursive backreference must stop at the active path only.
-    try values.nodes.items(.children)[depth].put(gpa, .{ .field = @enumFromInt(9999) }, @enumFromInt(0));
+    try (try values.childMapMut(gpa, @enumFromInt(depth))).put(gpa, .{ .field = @enumFromInt(9999) }, @enumFromInt(0));
     var walk = try RequestValues.Walk.init(gpa, &values, @enumFromInt(0));
     defer walk.deinit();
     var seen: usize = 0;
@@ -11016,10 +11349,13 @@ test "simd component walking indexes deep active paths and preserves sibling ali
     // ancestor for each child would do depth*(depth+1)/2 comparisons.
     try testing.expectEqual(@as(usize, depth + 1), walk.ancestry_probes);
     try testing.expectEqual(@as(usize, 0), walk.active.count());
-    values.nodes.items(.children)[0].clearRetainingCapacity();
-    try values.nodes.items(.children)[0].put(gpa, .{ .field = @enumFromInt(1) }, @enumFromInt(depth));
-    try values.nodes.items(.children)[0].put(gpa, .{ .field = @enumFromInt(2) }, @enumFromInt(depth));
-    var siblings = try RequestValues.Walk.init(gpa, &values, @enumFromInt(0));
+    const shared_root: RequestValueId = @enumFromInt(values.nodes.len);
+    try values.nodes.append(gpa, .{ .ty = .unit, .fact = @enumFromInt(0) });
+    const shared_leaf: RequestValueId = @enumFromInt(values.nodes.len);
+    try values.nodes.append(gpa, .{ .ty = .unit, .fact = @enumFromInt(0) });
+    try (try values.childMapMut(gpa, shared_root)).put(gpa, .{ .field = @enumFromInt(1) }, shared_leaf);
+    try (try values.childMapMut(gpa, shared_root)).put(gpa, .{ .field = @enumFromInt(2) }, shared_leaf);
+    var siblings = try RequestValues.Walk.init(gpa, &values, shared_root);
     defer siblings.deinit();
     seen = 0;
     while (try siblings.next()) |entry| {
@@ -11912,11 +12248,76 @@ fn projectionDeltaOwnership(gpa: std.mem.Allocator) !void {
     try flow.values.drain(&flow);
     flow.graph().solve();
     try testing.expect(!flow.graph().lowerBound(flow.values.rootFact(d_child)));
+    // A constructed output does not force its unobserved children across a
+    // call. A later actual selection demands the matching formal component,
+    // recursively, without making call-local root modes equivalent.
+    const output = try flow.values.add(&flow, outer, false);
+    try flow.values.linkCall(&flow, a, output);
+    try flow.values.drain(&flow);
+    try testing.expect(flow.values.childMap(output).get(.element) == null);
+    var summaries = RequestSummaries.init(&flow);
+    defer summaries.deinit();
+    var call: RequestSummaries.Call = .{};
+    defer call.outputs.deinit(gpa);
+    try summaries.outputs(&call, flow.values.rootFact(a), flow.values.rootFact(output));
+    try testing.expectEqual(@as(usize, 1), call.outputs.items.len);
+    call.outputs.clearRetainingCapacity();
+    const output_child = try flow.values.project(&flow, output, .element);
+    _ = try flow.values.project(&flow, output_child, .element);
+    try flow.values.drain(&flow);
+    try summaries.outputs(&call, flow.values.rootFact(a), flow.values.rootFact(output));
+    try testing.expectEqual(@as(usize, 3), call.outputs.items.len);
+    flow.graph().solve();
+    try testing.expect(!flow.graph().lowerBound(flow.values.rootFact(output_child)));
     const settled = flow.values.shape_work.incident_visits;
     try flow.values.drain(&flow);
     try testing.expectEqual(settled, flow.values.shape_work.incident_visits);
-    var progress = flow.values.projection_progress.valueIterator();
-    while (progress.next()) |entry| try testing.expect(!entry.queued);
+    try testing.expectEqual(@as(usize, 0), flow.values.pending.items.len);
+    try testing.expectEqual(@as(usize, 0), flow.values.cursor);
+    for (flow.values.projection_progress.values()) |entry| try testing.expect(!entry.queued);
+}
+
+fn unavailableProfileOverlayOwnership(gpa: std.mem.Allocator) !void {
+    var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.init(gpa) };
+    defer out.deinit();
+    const inner = try out.pool.arrayOf(.u8, 2);
+    const outer = try out.pool.arrayOf(inner, 2);
+    const name = try gpa.dupe(u8, "profile-owner");
+    out.builder.instances.append(gpa, .{ .key = .{ .body = .{ .declaration = .at(0) }, .args = &.{}, .self_ty = .poison }, .name = name }) catch |err| {
+        gpa.free(name);
+        return err;
+    };
+    const typing = out.pool.view();
+    // This question consumes the type pool and profile recipes, not syntax,
+    // name resolution, ownership, or physical value facts.
+    const unused_program: ExpandedProgram = undefined;
+    const unused_resolution: Resolution = undefined;
+    const unused_disposals: DisposalPlan = undefined;
+    var sink = Sink.init(gpa);
+    var flow: RequestFlow = .{ .gpa = gpa, .program = &unused_program, .resolution = &unused_resolution, .typing = &typing, .disposals = &unused_disposals, .sink = &sink, .out = &out };
+    defer flow.deinit();
+    var summaries = RequestSummaries.init(&flow);
+    defer summaries.deinit();
+    var profiles = try RequestProfileBuilder.init(&summaries);
+    defer profiles.deinit();
+    const extra = try profiles.seeds.leaf(.unknown);
+    const annotated = try profiles.annotation(.none, outer, extra);
+    try testing.expectEqual(RequestProfileId.none, profiles.metadata.items[annotated.index()].recipe.overlay.parent);
+    var inputs = [_]RequestProfileId{annotated};
+    var arguments = [_]RepresentationFacts.FactId{@enumFromInt(0)};
+    const call: RequestFlow.Call = .{ .caller = .at(0), .site = .{ .source = .at(0) }, .logical = .at(0), .arguments = &arguments, .result = null, .writebacks = &.{} };
+    try profiles.bindRecursive(.at(0), .at(0), &call, &.{}, &inputs);
+    try testing.expectEqual(annotated, inputs[0]);
+    try testing.expectEqual(RequestProfiles.Mode.unknown, profiles.mode(inputs[0]));
+    try testing.expectEqual(@as(usize, 0), profiles.families.items.len);
+}
+
+test "request profile recursive binding retains annotated unavailable aggregate origins" {
+    try unavailableProfileOverlayOwnership(testing.allocator);
+}
+
+test "request profile unavailable annotation releases every failed allocation" {
+    try testing.checkAllAllocationFailures(testing.allocator, unavailableProfileOverlayOwnership, .{});
 }
 
 test "request projection deltas preserve late edges descendants and written seeds" {
@@ -11929,4 +12330,199 @@ test "request projection delta allocation failures preserve one pass owner" {
     try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
     std.debug.print("projection delta allocation positions: {d}\n", .{measured.alloc_index});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, projectionDeltaOwnership, .{});
+}
+
+// The referent belongs to an exact source recipe and logical context; each
+// observing runtime value retains its own independent request fact.
+fn projectionRecipeObserverBound(gpa: std.mem.Allocator, count: usize) !void {
+    var setup = std.heap.ArenaAllocator.init(gpa);
+    defer setup.deinit();
+    const temporary = setup.allocator();
+    const source_mod = @import("../support/source.zig");
+    const file_name = "tests/cmd/fixtures/simd_projection_recipe_seed.lin";
+    const source: source_mod.Source = .{ .path = file_name, .text = try source_mod.readFileAlloc(std.testing.io, temporary, file_name) };
+    var names: @import("../support/interner.zig").Interner = .empty;
+    var sink = Sink.init(temporary);
+    const tokens = try @import("../lexer/lexer.zig").tokenize(temporary, &source, .from(0), &sink, &names);
+    var ast = try @import("../parser/parser.zig").parse(temporary, &source, .from(0), tokens, &sink);
+    var resolved = try @import("resolve.zig").resolveTree(temporary, &ast, &sink);
+    var checked = try typecheck.typecheckTree(temporary, &resolved, &sink);
+    var disposals = try @import("../ownership/check.zig").checkTree(temporary, &resolved, &checked, &sink);
+    defer disposals.deinit(temporary);
+    try std.testing.expect(!sink.hasErrors());
+    var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.reopen(gpa, &checked) };
+    defer out.deinit();
+    out.builder.representation_graph = RepresentationFacts.Graph.init(gpa);
+    const declaration: DeclId = .at(0);
+    try std.testing.expectEqualStrings("entry", resolved.expanded.ast.tokenText(resolved.expanded.ast.declName(declaration)));
+    const instance = try out.builder.intern(.{ .body = .{ .declaration = declaration }, .args = &.{}, .self_ty = .poison }, &resolved.expanded, &out.pool);
+    var flow: RequestFlow = .{ .gpa = gpa, .program = &resolved.expanded, .resolution = &resolved.resolution, .typing = &checked, .disposals = &disposals, .sink = &sink, .out = &out };
+    defer flow.deinit();
+    const inner = try out.pool.arrayOf(.u8, 2);
+    const outer = try out.pool.arrayOf(inner, 2);
+    const requested = try flow.type_uses.patterns.array(gpa, true, .ordinary);
+    const parent = try flow.type_uses.patterns.array(gpa, false, requested);
+    const recipe = try flow.type_uses.patterns.projected(gpa, parent, outer, .element);
+    var observers: std.ArrayList(RequestValueId) = .empty;
+    defer observers.deinit(gpa);
+    for (0..count) |_| {
+        const observer = try flow.values.add(&flow, inner, false);
+        try observers.append(gpa, observer);
+        try flow.values.seedAt(&flow, observer, recipe, instance.id, .written);
+    }
+    try flow.values.drain(&flow);
+    // One referent and its selected child, plus the actual observers.
+    try std.testing.expect(flow.values.nodes.len <= count + 2);
+    const first_root = flow.values.projection_inputs.get(.{ .pattern = recipe, .context = instance.id, .kind = .written }).?;
+    const other_instance = try out.builder.intern(.{ .body = .{ .declaration = DeclId.at(1) }, .args = &.{}, .self_ty = .poison }, &resolved.expanded, &out.pool);
+    const contextual = try flow.values.add(&flow, inner, false);
+    try flow.values.seedAt(&flow, contextual, recipe, other_instance.id, .written);
+    const other_root = flow.values.projection_inputs.get(.{ .pattern = recipe, .context = other_instance.id, .kind = .written }).?;
+    const constructed = try flow.values.add(&flow, inner, false);
+    try flow.values.seedAt(&flow, constructed, recipe, instance.id, .construction);
+    const construction_root = flow.values.projection_inputs.get(.{ .pattern = recipe, .context = instance.id, .kind = .construction }).?;
+    try std.testing.expect(first_root != other_root and first_root != construction_root and other_root != construction_root);
+    try flow.values.drain(&flow);
+    const plain = try flow.values.add(&flow, inner, false);
+    flow.graph().solve();
+    for (observers.items, 0..) |observer, i| {
+        try std.testing.expect(flow.graph().lowerBound(flow.values.rootFact(observer)));
+        if (i != 0) try std.testing.expect(observer != observers.items[i - 1]);
+        try std.testing.expect(flow.values.rootFact(observer) != flow.values.rootFact(plain));
+    }
+    try std.testing.expect(!flow.graph().lowerBound(flow.values.rootFact(plain)));
+}
+
+test "request projection recipes bound referents independently of observer count" {
+    for ([_]usize{ 32, 64, 128 }) |count| try projectionRecipeObserverBound(std.testing.allocator, count);
+}
+
+test "request projection recipes release every allocation on failure" {
+    var measured = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    try projectionRecipeObserverBound(measured.allocator(), 8);
+    try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+    std.debug.print("projection recipe allocation positions: {d}\n", .{measured.alloc_index});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, projectionRecipeObserverBound, .{@as(usize, 8)});
+}
+
+test "request projection value identities bound unused scalar topology allocation" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 32, 64, 128 }) |count| {
+        var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.init(gpa) };
+        defer out.deinit();
+        out.builder.representation_graph = RepresentationFacts.Graph.init(gpa);
+        const typing = out.pool.view();
+        const unused_program: ExpandedProgram = undefined;
+        const unused_resolution: Resolution = undefined;
+        const unused_disposals: DisposalPlan = undefined;
+        var sink = Sink.init(gpa);
+        var measured = std.testing.FailingAllocator.init(gpa, .{});
+        var flow: RequestFlow = .{ .gpa = measured.allocator(), .program = &unused_program, .resolution = &unused_resolution, .typing = &typing, .disposals = &unused_disposals, .sink = &sink, .out = &out };
+        {
+            defer flow.deinit();
+            var first: ?RepresentationFacts.FactId = null;
+            var last: ?RepresentationFacts.FactId = null;
+            for (0..count) |ordinal| {
+                const fact = try flow.graph().add(ordinal == 0);
+                const value = try flow.values.attach(&flow, fact, .u64);
+                try std.testing.expectEqual(fact, flow.values.rootFact(value));
+                if (ordinal == 0) first = fact;
+                last = fact;
+            }
+            try flow.transport(first.?, last.?);
+            flow.graph().solve();
+            try std.testing.expect(flow.graph().lowerBound(last.?));
+            const live = measured.allocated_bytes - measured.freed_bytes;
+            std.debug.print("scalar request identities={d} live_bytes={d}\n", .{ count, live });
+            // Typed identities plus their lookup must not allocate empty
+            // projection maps, incident runs and seed storage for each scalar.
+            try std.testing.expect(live <= 64 * count);
+        }
+        try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+    }
+}
+
+test "request projection child lookup allocation follows actual scoped keys" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 32, 64, 128 }) |count| {
+        var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.init(gpa) };
+        defer out.deinit();
+        out.builder.representation_graph = RepresentationFacts.Graph.init(gpa);
+        const array = try out.pool.arrayOf(.u64, 2);
+        const typing = out.pool.view();
+        const unused_program: ExpandedProgram = undefined;
+        const unused_resolution: Resolution = undefined;
+        const unused_disposals: DisposalPlan = undefined;
+        var sink = Sink.init(gpa);
+        var measured = std.testing.FailingAllocator.init(gpa, .{});
+        var flow: RequestFlow = .{ .gpa = measured.allocator(), .program = &unused_program, .resolution = &unused_resolution, .typing = &typing, .disposals = &unused_disposals, .sink = &sink, .out = &out };
+        {
+            defer flow.deinit();
+            var first: ?RequestValueId = null;
+            var last: ?RequestValueId = null;
+            for (0..count) |_| {
+                const parent = try flow.values.add(&flow, array, false);
+                const child = try flow.values.project(&flow, parent, .element);
+                try std.testing.expectEqual(child, flow.values.childMap(parent).get(.element).?);
+                var children = flow.values.childMap(parent).iterator();
+                try std.testing.expectEqual(child, children.next().?.value_ptr.*);
+                try std.testing.expect(children.next() == null);
+                if (first == null) first = child;
+                if (last) |previous| try std.testing.expect(previous != child);
+                last = child;
+            }
+            try flow.values.drain(&flow);
+            try flow.graph().connect(try flow.graph().add(true), flow.values.rootFact(first.?));
+            flow.graph().solve();
+            try std.testing.expect(flow.graph().lowerBound(flow.values.rootFact(first.?)));
+            try std.testing.expect(!flow.graph().lowerBound(flow.values.rootFact(last.?)));
+            const live = measured.allocated_bytes - measured.freed_bytes;
+            std.debug.print("scoped projection keys={d} live_bytes={d}\n", .{ count, live });
+            try std.testing.expect(live <= 256 * count);
+        }
+        try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+    }
+}
+
+test "request projection incident append allocation follows actual endpoint pairs" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 32, 64, 128 }) |count| {
+        var out: Instantiation = .{ .builder = TableBuilder.init(gpa), .pool = try Typing.Builder.init(gpa) };
+        defer out.deinit();
+        out.builder.representation_graph = RepresentationFacts.Graph.init(gpa);
+        const array = try out.pool.arrayOf(.u64, 2);
+        const typing = out.pool.view();
+        const unused_program: ExpandedProgram = undefined;
+        const unused_resolution: Resolution = undefined;
+        const unused_disposals: DisposalPlan = undefined;
+        var sink = Sink.init(gpa);
+        var measured = std.testing.FailingAllocator.init(gpa, .{});
+        var flow: RequestFlow = .{ .gpa = measured.allocator(), .program = &unused_program, .resolution = &unused_resolution, .typing = &typing, .disposals = &unused_disposals, .sink = &sink, .out = &out };
+        {
+            defer flow.deinit();
+            const parents = try gpa.alloc(RequestValueId, 2 * count);
+            defer gpa.free(parents);
+            for (parents) |*parent| {
+                parent.* = try flow.values.add(&flow, array, false);
+                _ = try flow.values.ensureTopology(measured.allocator(), parent.*);
+            }
+            // The actual edge domain is known here. Inserting within its
+            // reserved global capacity must not create per-value buffers.
+            try flow.values.edges.ensureUnusedCapacity(measured.allocator(), count);
+            const before = measured.allocated_bytes - measured.freed_bytes;
+            for (0..count) |i| {
+                try flow.values.linkShape(&flow, parents[i], parents[count + i], .all);
+                try flow.values.linkShape(&flow, parents[i], parents[count + i], .all);
+            }
+            const appended = measured.allocated_bytes - measured.freed_bytes - before;
+            std.debug.print("incident endpoint pairs={d} append_bytes={d}\n", .{ count, appended });
+            try std.testing.expectEqual(count, flow.values.edges.count());
+            try std.testing.expect(appended <= 16 * count);
+            try flow.graph().connect(try flow.graph().add(true), flow.values.rootFact(parents[0]));
+            flow.graph().solve();
+            try std.testing.expect(flow.graph().lowerBound(flow.values.rootFact(parents[0])));
+            try std.testing.expect(!flow.graph().lowerBound(flow.values.rootFact(parents[count])));
+        }
+        try std.testing.expectEqual(measured.allocated_bytes, measured.freed_bytes);
+    }
 }

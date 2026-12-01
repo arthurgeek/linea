@@ -3,8 +3,13 @@
 # follows the source main's selected callee, never unrelated library code.
 function fail(message) { print "SIMD native source: " message > "/dev/stderr"; failed = 1 }
 function quoted(line) { sub(/^[^"]*"/, "", line); sub(/".*$/, "", line); return line }
-function family(name) { return name == "lin.array_kernel;step" || name ~ /^lin[.]array_kernel;step[$]21simd\[[01]+\]$/ }
-function barrier(name) { return name == "lin.std.bench;black_box[[Float32;4]]" || name == "lin.std.bench;black_box[[Float32;4]]$21simd[1]" }
+function logical_name(name) {
+    sub(/[$]21profiles\[[0-9,]+\]$/, "", name)
+    sub(/[$]2421simd/, "$21simd", name)
+    return name
+}
+function family(name) { name=logical_name(name); return name == "lin.array_kernel;step" || name ~ /^lin[.]array_kernel;step[$]21simd\[[01]+\]$/ }
+function barrier(name) { name=logical_name(name); return name == "lin.std.bench;black_box[[Float32;4]]" || name == "lin.std.bench;black_box[[Float32;4]]$21simd[1]" }
 function vector_lanes(line) {
     if (!match(line, /<[0-9]+ x float>/)) return 0
     line = substr(line, RSTART + 1, RLENGTH - 2)
@@ -90,7 +95,7 @@ END {
         plain = targets[1]; requested = targets[2]
         if (input_barriers != 3 || result_barriers != 2 || pending_result != "") fail("inputs and complete results must cross optimizer barriers")
         for (name in used_barriers) if (clobbers[name] != 1) fail("typed result barrier lacks a memory observation")
-        if (calls != 2 || plain == requested || plain != "lin.array_kernel;step" || requested !~ /[$]21simd\[10\]$/) fail("plain and requested calls do not select distinct source bodies")
+        if (calls != 2 || plain == requested || logical_name(plain) != "lin.array_kernel;step" || logical_name(requested) !~ /[$]21simd\[10\]$/) fail("plain and requested calls do not select distinct source bodies")
         if (bodies[plain] != 1 || scalar[plain] < 2 || vector[plain] != 0) fail("ordinary O0 callee must retain scalar multiply/add")
         if (bodies[requested] != 1 || mul[requested] < 1 || add[requested] < 1 || vector[requested] < 2) fail("requested O0 callee lacks packed Float32 multiply/add")
         packed_mul_count = 0; packed_add_count = 0

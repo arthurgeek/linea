@@ -1,0 +1,35 @@
+import std.bench
+import std.mem
+
+fn count_down(start: Float32) -> Float32 {
+    var remaining = start
+    var steps = Float32(0.0)
+    while remaining > 0.0 {
+        remaining -= 1.0
+        steps += 1.0
+    }
+    steps
+}
+
+fn evaluate(start: Float32, divisor: Int64) -> Float32 {
+    let visited = count_down(start)
+    visited + Float32(Int64(20) / divisor)
+}
+
+fn transform(values: [Float32; 7], divisor: Int64) -> [Float32; 7] {
+    var output: [Float32; 7] = mem.filled(0.0)
+    for index in UInt64(0)..7 {
+        output[index] = evaluate(values[index], divisor)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Float32; 7] = bench.black_box([Float32(0.0), 67108864.0, 3.0, 2.0, 0.0, 1.0, 4.0])
+    let output = transform(values, bench.black_box(Int64(0)))
+    if output[0] == 0.0 {
+        0
+    } else {
+        1
+    }
+}

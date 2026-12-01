@@ -14,7 +14,7 @@ Noncommutative operations check ordering, and five elements require an exact tai
   $ sed -E 's/(arith.subf )([^,]+), ([^ ]+) : f32/\1\3, \2 : f32/' broadcast.mlir > reversed-subtraction
   $ reject reversed-subtraction reversed-scalar-subtraction
   reversed-scalar-subtraction rejected
-  $ sed '/_limit = arith.constant 5 : index/s/5 : index/8 : index/' broadcast.mlir > rounded-tail
+  $ sed 's/= arith.constant 5 : i64/= arith.constant 8 : i64/' broadcast.mlir > rounded-tail
   $ reject rounded-tail rounded-up-tail
   rounded-up-tail rejected
   $ sed '/: f32/s/arith.divf/arith.subf/' broadcast.mlir > wrong-scalar-operation

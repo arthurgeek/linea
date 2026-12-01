@@ -163,6 +163,14 @@ topology. The ordinary route retains logical call and release targets
 and seals empty request facts. It does not infer absence from the absence of
 promotions, re-scan source text, or change logical type identity.
 
+When some requests are present and every observed source belongs to a local
+function body, discovery builds one shared domain over logical calls and
+retained references. It includes the sources' callers and those callers'
+dependencies. Physical shape equations outside that domain need no closure;
+their expression facts and logical targets remain available. This bounds which
+known requests can propagate, not the provenance of an opaque runtime value.
+The original profile evaluator still retains unknown inputs as unknown.
+
 Discovery also records source-view request equations during that same checked
 execution walk. Authored expression and reaching-definition facts identify the
 equations; constructor fields use their checked ordinals. A borrowed value keeps
@@ -182,9 +190,12 @@ remain unknown and use the existing support summary; they do not become an
 ordinary result.
 
 `RequestSummaries` closes the demanded input ports of each logical body before
-materializing concrete contexts. Shape equations connect actual and formal
-values in both directions, but never carry request modes across the call
-boundary, including through projected type arguments or callable results.
+materializing concrete contexts. Physical component demand crosses a call from
+a demanded formal parameter to its actual value, or from an observed result
+to the callee's returned value. A callee's unobserved constructor fields do not
+replicate into every caller. Type-argument and callable-result metadata retain
+bidirectional shape equations. None of these call equations carries request
+modes across the boundary.
 An immutable `Supports.Substitution` maps the callee's input origins to that
 call's actual support values. Local filtered metadata transport is distinct:
 a construction's type-argument recipe can carry descendant requests without

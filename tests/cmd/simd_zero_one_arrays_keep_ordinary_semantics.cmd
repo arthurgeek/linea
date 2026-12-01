@@ -27,7 +27,7 @@ payloads. The unmodified source main still executes afterward.
   selected zero helpers access no inactive storage; one-lane arithmetic and Bool helpers keep exact protected extents
 
   $ reject_small() { if awk -f "$LINEA_ROOT/tests/cmd/fixtures/simd_logical_loops.awk" -f "$checker" "$1" > actual 2>&1; then cat actual; echo "zero/one checker accepted $2"; return 1; fi; echo "$2 rejected"; }
-  $ sed '/_limit = arith.constant 1 : index/s/1 : index/2 : index/' lowered > rounded-one
+  $ sed 's/= arith.constant 1 : i64/= arith.constant 2 : i64/' lowered > rounded-one
   $ reject_small rounded-one rounded-one-lane-access
   rounded-one-lane-access rejected
   $ sed '/^  func.func.*equal\[Float32,1\].*simd/,/^  }$/s/arith.cmpf oeq/arith.cmpf olt/' lowered > wrong-comparison
