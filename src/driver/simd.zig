@@ -152,7 +152,13 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
             var body: Costs = .{ .gpa = retained };
             for (region.accesses) |access| {
                 const kind: target.NumericKind = if (function.typeOf(access.instruction).isFloat()) .float else .integer;
-                try body.add(if (access.writes) "store" else "load", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                if (access.indexed != null) {
+                    try body.add("gather", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                    try body.add("mul", .integer, 64, null, null);
+                    if (access.guarded) try body.add("and", .integer, 1, null, null);
+                } else {
+                    try body.add(if (access.writes) "store" else "load", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                }
             }
             for (region.blocks) |block| for (function.instsOf(block)) |id| {
                 if (region.roles[id.index()] != null) try body.instruction(function, id);
@@ -170,8 +176,12 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     try body.add("select", .integer, 64, null, null);
                     continue;
                 }
-                const integer = function.typeOf(id).integerInfo().?;
                 const check = function.checkOf(id);
+                if (check.kind == .index_out_of_bounds) {
+                    try body.add("eq", .integer, 1, null, null);
+                    continue;
+                }
+                const integer = function.typeOf(id).integerInfo().?;
                 if (integer.bits == 64) {
                     if (check.kind == .conversion_out_of_range) try body.add("slt", .integer, 64, null, null);
                     continue;

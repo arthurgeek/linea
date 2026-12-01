@@ -1,6 +1,7 @@
 // Cost-only proposal: semantic region legality belongs to the verified MIR producer.
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
@@ -106,9 +107,9 @@ static CmpInst::Predicate integerPredicate(StringRef op) {
 static bool supported(StringRef op, bool fp) {
   if (!fp && integerPredicate(op) != CmpInst::BAD_ICMP_PREDICATE) return true;
   if (const auto opcode = castOpcode(op)) return fp != floatToInteger(opcode);
-  if (op == "load" || op == "store" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
+  if (op == "load" || op == "store" || op == "gather" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
-  if (!fp && (op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
+  if (!fp && (op == "and" || op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
   return fp && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
 }
 static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
@@ -124,6 +125,11 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
                                TargetTransformInfo::CastContextHint::None, TargetTransformInfo::TCK_RecipThroughput);
     } else if (op.name == "load" || op.name == "store") {
       c = tti.getMemoryOpCost(op.name == "load" ? Instruction::Load : Instruction::Store, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput);
+    } else if (op.name == "gather") {
+      c = lanes == 1
+        ? tti.getMemoryOpCost(Instruction::Load, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput)
+        : tti.getGatherScatterOpCost(Instruction::Load, ty,
+            UndefValue::get(FixedVectorType::get(PointerType::get(ctx, 0), lanes)), true, Align(op.alignment));
     } else if (op.name == "broadcast") {
       c = lanes == 1 ? InstructionCost(0) : tti.getShuffleCost(TargetTransformInfo::SK_Broadcast, cast<VectorType>(ty), cast<VectorType>(ty));
     } else if ((!op.fp && integerPredicate(op.name) != CmpInst::BAD_ICMP_PREDICATE) || op.name == "eq" || op.name == "ne" || op.name == "lt" || op.name == "le" || op.name == "gt" || op.name == "ge" || op.name == "uno" || op.name == "select") {
@@ -134,6 +140,7 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
     } else {
       unsigned opcode = op.name == "add" ? Instruction::Add : op.name == "sub" ? Instruction::Sub : Instruction::Mul;
       if (op.fp) opcode = op.name == "add" ? Instruction::FAdd : op.name == "sub" ? Instruction::FSub : op.name == "mul" ? Instruction::FMul : op.name == "neg" ? Instruction::FNeg : Instruction::FDiv;
+      else if (op.name == "and") opcode = Instruction::And;
       else if (op.name == "sdiv") opcode = Instruction::SDiv;
       else if (op.name == "udiv") opcode = Instruction::UDiv;
       else if (op.name == "srem") opcode = Instruction::SRem;
@@ -215,7 +222,7 @@ int main() {
         auto n = d.getAsInteger(); require(n && *n >= 0 && uint64_t(*n) <= UINT32_MAX && opIDs.count(uint32_t(*n)), "dependency_not_preceding_operation");
       }
       require(opIDs.insert(op.id).second, "duplicate_operation_id");
-      if (op.name == "load" || op.name == "store") {
+      if (op.name == "load" || op.name == "store" || op.name == "gather") {
         op.alignment = id(*o, "alignment"); require(op.alignment && !(op.alignment & (op.alignment - 1)), "invalid_alignment");
       } else require(o->get("alignment") == nullptr, "alignment_on_nonmemory_operation");
       region.ops.push_back(std::move(op));

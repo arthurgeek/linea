@@ -1079,6 +1079,10 @@ fn integerDivision(operations: *Operations, tag: mir.Inst.Tag, result: Value, op
 pub fn checkedValue(operations: *Operations, kind: mir.TrapKind, raw: Value, ty: TypeId, overflow: ?Value) ComputationError!struct { value: Value, failure: Value } {
     var value = raw;
     value.ty = ty;
+    if (kind == .index_out_of_bounds) {
+        const predicate = try operations.maskAs(raw, 1);
+        return .{ .value = value, .failure = try integerCompare(operations, "eq", predicate, try integerConstant(operations, predicate, 0)) };
+    }
     if (kind == .division_by_zero) {
         const failure = try integerCompare(operations, "eq", raw, try integerConstant(operations, raw, 0));
         return .{ .value = try safeDivisor(operations, raw, failure), .failure = failure };

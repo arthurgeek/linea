@@ -60,9 +60,10 @@ truth, effects, arithmetic checks and refusal source paths remain caller duties.
 
 Each region can describe different scalar types and widths. Costs cover
 arithmetic, comparisons, select, broadcast, numeric casts, and address-space0
-load/store with supplied power-of-two alignment. Cast requests specify the
+load/store and masked gathers with supplied power-of-two alignment. Gather
+costs use the target’s variable-mask query for vector candidates. Cast requests specify the
 source width and the destination type. Integer operations describe already
-expanded primitive work. Masked memory, gathers/scatters, reductions, effects,
+expanded primitive work. Other masked memory operations, reductions, effects,
 calls and scalable planning have no direct query. Unknown
 operation names produce a region refusal with the first blocking operation ID.
 The caller must not omit unsupported work or reinterpret refusal as permission

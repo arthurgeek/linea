@@ -61,7 +61,7 @@ static Object probe(StringRef triple, ArrayRef<StringRef> flags) {
 }
 static Object op(unsigned id, StringRef name, Array deps = {}, StringRef kind = "float", unsigned bits = 32) {
   Object result{{"id", id}, {"op", name}, {"kind", kind}, {"bits", bits}, {"deps", std::move(deps)}};
-  if (name == "load" || name == "store") result["alignment"] = 4;
+  if (name == "load" || name == "store" || name == "gather") result["alignment"] = 4;
   return result;
 }
 static Object request(const Object &target) {
@@ -196,6 +196,18 @@ int main(int argc, char **argv) {
       auto *rows = answer.getAsObject() ? answer.getAsObject()->getArray("regions") : nullptr;
       check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "strict floating primitives have target cost plans");
     }
+  }
+  ++cases;
+  for (const auto *target : {&arm, &x86}) {
+    auto lookup = request(*target);
+    auto *ops = (*lookup.getArray("regions"))[0].getAsObject()->getArray("ops");
+    *ops = Array{op(1, "ult", {}, "integer", 64), op(2, "and", Array{1}, "integer", 1),
+                 op(3, "gather", Array{2}, "integer", 32)};
+    auto answer = invoke(lookup);
+    auto *rows = answer.getAsObject() ? answer.getAsObject()->getArray("regions") : nullptr;
+    check(rows && rows->size() == 1 && status((*rows)[0], "plan"), "checked gather has a target cost plan");
+    (*ops)[2].getAsObject()->operator[]("alignment") = 3;
+    check(status(invoke(lookup, 2), "protocol_error"), "gather alignment must be a power of two");
   }
   outs() << "Native protocol cases=" << cases << " failures=" << failed << '\n';
   return failed ? 1 : 0;

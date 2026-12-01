@@ -2546,8 +2546,13 @@ checks block references, jump destinations and unique latches; the storage
 verifier reuses its existing dominator index to distinguish reachable backedges
 from entry edges. Lane region analysis establishes the legality of explicit
 SIMD. An unconditional read of a fixed element in a read-only array
-parameter supplies one scalar to the packet. The array still participates
-in the interval guard when the region writes through a borrowed view.
+parameter supplies one scalar to the packet. A lane-dependent read of a
+fixed read-only array can gather when the region verifies that the index
+check and address use the same element index and extent. The gather mask
+includes both the checked predicate and the active lanes. A failed active
+lane triggers scalar replay before any packet stores commit. Both forms of
+read participate in the interval guard when the region writes through a
+borrowed view.
 The target backend legalizes the resulting vector IR and selects instructions.
 
 For builtin numeric array lending walks, lowering indexes each active qualified

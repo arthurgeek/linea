@@ -227,7 +227,12 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             const storage_type = module.types.get(f.locals[access.storage.index()]);
             if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
             const uniform = access.uniformRead(f);
-            if ((access.stride != access.bytes and !uniform) or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !lanes.scalarValue(f.typeOf(access.instruction))) return .{ .row = row, .reason = .access };
+            if (access.indexed) |indexed| {
+                if (access.checkedIndex(f) == null or indexed.checked_ordinal >= region.checked.len or
+                    region.checked[indexed.checked_ordinal] != indexed.check or selection.stages != null)
+                    return .{ .row = row, .reason = .access };
+            }
+            if ((access.stride != access.bytes and !uniform and access.indexed == null) or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !lanes.scalarValue(f.typeOf(access.instruction))) return .{ .row = row, .reason = .access };
             if (!access.writes and region.roles[access.instruction.index()] != null and
                 region.roles[access.instruction.index()] != (if (uniform) @as(lanes.Role, .uniform) else .varying)) return .{ .row = row, .reason = .access };
             if (module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or module.layoutOf(f.locals[access.storage.index()]).size != access.extent or module.layoutOf(f.locals[access.storage.index()]).alignment < access.bytes) return .{ .row = row, .reason = .access };
@@ -289,6 +294,40 @@ fn accessType(buffer: *[40]u8, width: ?u32, value: vector.Value, bytes: u64) std
     try writer.print("{c}{d}", .{ if (value.ty.isFloat()) @as(u8, 'f') else 'i', bytes * 8 });
     if (width != null) try writer.writeByte('>');
     return writer.buffered();
+}
+
+fn loadIndexed(operations: *vector.Operations, access: regions.Access, header: u32, values: []const ?vector.Value, mask: ?vector.Value, result: vector.Value, storage_type: []const u8) vector.ComputationError!void {
+    const indexed = access.indexed.?;
+    var index = try operations.promote(values[indexed.index.index()].?, .varying);
+    if (index.integer_bits == 32) {
+        const wide = operations.fresh(.u64, .varying);
+        var narrow_buffer: [40]u8 = undefined;
+        var wide_buffer: [40]u8 = undefined;
+        try operations.w.print("    {s} = arith.extui {s} : {s} to {s}\n", .{
+            wide.text(), index.text(), operations.valueType(&narrow_buffer, index), operations.valueType(&wide_buffer, wide),
+        });
+        index = wide;
+    }
+    const predicate = try operations.promote(values[indexed.check.index()].?, .varying);
+    const active = if (mask) |guard| try vector.combineMask(operations, "andi", predicate, guard) else predicate;
+    const stride = operations.fresh(.u64, .varying);
+    const offsets = operations.fresh(.u64, .varying);
+    const pointers = operations.fresh(.u64, .varying);
+    const zeros = operations.fresh(result.ty, .varying);
+    var index_buffer: [40]u8 = undefined;
+    var mask_buffer: [40]u8 = undefined;
+    const index_type = operations.valueType(&index_buffer, index);
+    const mask_type = operations.valueType(&mask_buffer, active);
+    const w = operations.w;
+    try w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ stride.text(), access.bytes, index_type });
+    try w.print("    {s} = arith.muli {s}, {s} : {s}\n", .{ offsets.text(), index.text(), stride.text(), index_type });
+    try w.print("    {s} = llvm.getelementptr %l{d}_base{d}[{s}] : (!llvm.ptr, {s}) -> vector<{d}x!llvm.ptr>, i8\n", .{ pointers.text(), header, access.storage.index(), offsets.text(), index_type, operations.width });
+    try w.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ zeros.text(), storage_type });
+    // These addresses carry no LLVM inbounds promise. The mask suppresses
+    // every out-of-range or inactive read before the packet can commit.
+    try w.print("    {s} = llvm.intr.masked.gather {s}, {s}, {s} {{alignment = {d} : i32}} : (vector<{d}x!llvm.ptr>, {s}, {s}) -> {s}\n", .{
+        result.text(), pointers.text(), active.text(), zeros.text(), access.bytes, operations.width, mask_type, storage_type, storage_type,
+    });
 }
 
 fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: StagedValue, width: u32, mask_type: []const u8) std.Io.Writer.Error!void {
@@ -638,18 +677,20 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             if (accesses[id.index()]) |ordinal| {
                 const access = region.accesses[ordinal];
                 if (!access.writes and region.roles[id.index()] == null) continue;
-                // The guarded byte address uses the low word of the affine displacement.
-                try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), @as(i64, @truncate(access.offset)) });
-                try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
-                try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
-                if (access.borrowed != null) {
-                    try writer.print("%l{d}_slice_base{d}", .{ n, id.index() });
-                } else if (access.origin == .readonly_parameter) {
-                    try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
-                } else {
-                    try context.writeValue(f.fieldAddrOf(access.address).base);
+                if (access.indexed == null) {
+                    // The guarded byte address uses the low word of the affine displacement.
+                    try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), @as(i64, @truncate(access.offset)) });
+                    try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
+                    try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
+                    if (access.borrowed != null) {
+                        try writer.print("%l{d}_slice_base{d}", .{ n, id.index() });
+                    } else if (access.origin == .readonly_parameter) {
+                        try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
+                    } else {
+                        try context.writeValue(f.fieldAddrOf(access.address).base);
+                    }
+                    try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
                 }
-                try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
                 const role: lanes.Role = if (access.uniformRead(f)) .uniform else .varying;
                 const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), role);
                 var value_buffer: [40]u8 = undefined;
@@ -678,6 +719,11 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 } else {
                     const forwarded = cells.get(access.cell());
                     const loaded = read: {
+                        if (access.indexed != null) {
+                            const gathered = if (needs_conversion) operations.fresh(result.ty, .varying) else result;
+                            try loadIndexed(&operations, access, n, values, active, gathered, storage_type);
+                            break :read gathered;
+                        }
                         var memory_mask = mask;
                         if (forwarded) |prior| {
                             const written = prior.mask orelse break :read prior.value;
