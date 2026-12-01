@@ -247,6 +247,11 @@ quiet runs per build at 1920 × 1536. The two-step build's frame intervals
 measured 16.03–16.58 ms at p90. In the matched pair that also covered the
 opening and maximally zoomed exterior views, both builds held 120 FPS.
 
+The retained CPU framebuffer submits nearby tiles from each row band
+together and alternates between distant bands. This spreads expensive
+boundary regions across the task map's initial chunks. The order of pixel
+writes can change because each tile owns a distinct destination rectangle.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching

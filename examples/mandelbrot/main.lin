@@ -447,14 +447,40 @@ fn sampled_rows(height: UInt64, mirror_rows: Bool) -> UInt64 {
     }
 }
 
+// Interleave distant row bands while keeping each band's tiles consecutive.
+fn distributed_band(slot: UInt64, bands: UInt64, streams: UInt64) -> UInt64 {
+    let complete = bands / streams
+    let extra = bands % streams
+    let shared = complete * streams
+    let stream = if slot < shared {
+        slot % streams
+    } else {
+        slot - shared
+    }
+    let offset = if stream < extra {
+        stream
+    } else {
+        extra
+    }
+    stream * complete + offset + slot / streams
+}
+
 fn write_cpu_frame_while[H, Present: inout fn() -> H](frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, size: Dimensions, simd: Bool, profile: Bool, execution: io.Io, mirror_rows: Bool, inout present: Present) -> Result[(H, time.Instant), mem.Oom] {
     let start = time.Instant.now()
     let tiles = axes.real.length()
     let rows = sampled_rows(size.height, mirror_rows)
-    let work_count = tiles * ((rows + rows_per_work - 1) / rows_per_work)
+    let bands = (rows + rows_per_work - 1) / rows_per_work
+    let workers = env.available_parallelism()
+    let streams = if bands < workers {
+        bands
+    } else {
+        workers
+    }
+    let work_count = tiles * bands
     let work = mem.Vec.from_fn(
         work_count,
-        [frame, axes, size, tiles, rows] |index| {
+        [frame, axes, size, tiles, rows, bands, streams] |slot| {
+            let index = distributed_band(slot / tiles, bands, streams) * tiles + slot % tiles
             DirectWork {
                 tile = row_work(axes, size.width, rows, index),
                 writer = frame.writer(),
@@ -856,7 +882,7 @@ test "window samples use the drawable and optional supersampling doubles each ax
 }
 
 test "direct frame writes match the ordinary renderer across partial tiles and reuse" {
-    let size = Dimensions { width = 259, height = 35 }
+    let size = Dimensions { width = 259, height = 259 }
     let initial = fractal.Viewport.initial()
     let panned = initial.pan(0.2, 0.15, 1.3)
     let execution = io.Loop.open(carriers: env.available_parallelism()).unwrap()
@@ -913,4 +939,25 @@ test "work overlap runs once and preserves the mapped result" {
     testing.assert_eq(observed, UInt64(1), "the overlapped operation lost its result")?
     testing.assert_eq(visits, UInt64(1), "the overlapped operation ran at the wrong frequency")?
     testing.assert_eq(mapped.as_slice(), [UInt64(2), 4, 6, 8, 10].as_slice(), "overlap changed the mapped results")?
+}
+
+test "distributed bands visit every partial and complete stream once" {
+    let first: [UInt64; 3] = [
+        distributed_band(0, 10, 3),
+        distributed_band(1, 10, 3),
+        distributed_band(2, 10, 3),
+    ]
+    testing.assert_eq(first, [UInt64(0), 4, 7], "the first slots must span the image")?
+    for bands in UInt64(1)..33 {
+        for streams in UInt64(1)..bands + 1 {
+            var seen: [Bool; 32] = mem.filled(false)
+            for slot in UInt64(0)..bands {
+                let band = distributed_band(slot, bands, streams)
+                testing.assert(band < bands, "work escaped its row band")?
+                testing.assert(!seen[band], "a row band was scheduled twice")?
+                seen[band] = true
+            }
+        }
+    }
+    .Ok(())
 }
