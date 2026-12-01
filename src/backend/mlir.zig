@@ -1879,8 +1879,9 @@ fn emitFunctionBody(
         if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.normal_exit) try e.dynamicStages(plan);
         const lanes_at_entry = if (options.region_index) |index| index.at(id, b) else null;
         const overwritten = if (lanes_at_entry) |selection| @import("lane_region_vector.zig").overwrittenEntryStore(mir, selection, b) else null;
-        for (mir.instsOf(b)) |inst_id| {
-            if (overwritten == inst_id) continue;
+        const instructions = mir.instsOf(b);
+        for (instructions, 0..) |inst_id, position| {
+            if (overwritten == inst_id or redundantScaledCheck(mir, instructions, position)) continue;
             if (e.dynamic_plan) |plan| {
                 if (inst_id == plan.candidate.walk.callback) {
                     try e.dynamicCallback(plan);
@@ -1910,6 +1911,48 @@ fn emitFunctionBody(
     }
 
     try w.writeAll("  }\n");
+}
+
+/// The element index and the checked byte extent prove that the scaled
+/// offset and its end fit: for i < n, i * stride + stride <= n * stride.
+/// Keep the verifier's raw-access witnesses in MIR. In emission, omit the
+/// three implied checks only within the canonical same-block sequence.
+fn redundantScaledCheck(mir: *const Mir, instructions: []const InstId, position: usize) bool {
+    const id = instructions[position];
+    if (mir.tagOf(id) != .check) return false;
+    const check = mir.checkOf(id);
+    const at: usize = switch (check.kind) {
+        .overflow => switch (mir.tagOf(check.value)) {
+            .mul => 5,
+            .add => 8,
+            else => return false,
+        },
+        .index_out_of_bounds => 10,
+        else => return false,
+    };
+    if (position < at or instructions.len - (position - at) < 11) return false;
+    const run = instructions[position - at ..][0..11];
+    const tags = [_]mir_mod.Inst.Tag{ .cmp_lt, .check, .mul, .check, .mul, .check, .constant, .add, .check, .cmp_le, .check };
+    for (run, tags) |instruction, tag| if (mir.tagOf(instruction) != tag) return false;
+
+    for ([_]usize{ 1, 3, 5, 8, 10 }, [_]mir_mod.TrapKind{
+        .index_out_of_bounds, .overflow, .overflow, .overflow, .index_out_of_bounds,
+    }) |guard, kind| {
+        const witness = mir.checkOf(run[guard]);
+        const ty: TypeId = if (kind == .overflow) .u64 else .bool_;
+        if (witness.kind != kind or witness.value != run[guard - 1] or
+            mir.typeOf(run[guard]) != ty or mir.typeOf(witness.value) != ty) return false;
+    }
+    const index = mir.binaryOf(run[0]);
+    if (mir.typeOf(index.lhs) != .u64 or mir.typeOf(index.rhs) != .u64) return false;
+    const extent = mir.binaryOf(run[2]);
+    const offset = mir.binaryOf(run[4]);
+    if (extent.lhs != index.rhs or offset.lhs != index.lhs or extent.rhs != offset.rhs or
+        mir.tagOf(extent.rhs) != .constant or mir.typeOf(extent.rhs) != .u64 or mir.typeOf(run[6]) != .u64 or
+        mir.constantOf(extent.rhs) != mir.constantOf(run[6])) return false;
+    const end = mir.binaryOf(run[7]);
+    const fits = mir.binaryOf(run[9]);
+    return end.lhs == run[4] and end.rhs == run[6] and fits.lhs == run[7] and fits.rhs == run[2];
 }
 
 /// Per-function emission state, named for the function because a module holds
@@ -2391,8 +2434,12 @@ const FunctionEmitter = struct {
         try schedule.index(self.w);
         try self.w.writeAll(" : index to i64");
         try self.here(self.sourceAt(loop.position));
-        for (self.mir.instsOf(loop.header)[1..]) |id| try self.inst(id);
-        for (self.mir.instsOf(loop.body)) |id| try self.inst(id);
+        for ([_]BlockId{ loop.header, loop.body }, [_]usize{ 1, 0 }) |block, first| {
+            const instructions = self.mir.instsOf(block)[first..];
+            for (instructions, 0..) |id, ordinal| {
+                if (!redundantScaledCheck(self.mir, instructions, ordinal)) try self.inst(id);
+            }
+        }
         try schedule.end(self.w);
         try self.w.print("    cf.br ^b{d}", .{loop.exit.index()});
         try self.here(self.sourceAt(self.mir.terminatorOf(preheader)));

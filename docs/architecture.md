@@ -2734,8 +2734,12 @@ that the allocation is at most 512 bytes and contains the complete word.
 Inlining may establish those predicates; unresolved predicates remove the
 proof paths before machine code. These facts permit no allocation elision,
 `nonnull` or `noalias` assumptions. Verified raw accesses use non-inbounds
-byte GEPs over their recorded base and offset, preserving pointer relationships
-and the existing overflow, bounds and alignment checks.
+byte GEPs over their recorded base and offset, preserving pointer relationships.
+MIR verification requires the overflow, bounds and alignment witnesses. In
+scalar emission, an earlier unsigned element-index check and a checked byte
+extent imply the offset, element end and final byte-bound checks when all
+three use the same index, length and constant stride in one block. The
+emitter retains the earlier guards and the alignment check.
 
 A callback an `extern` takes lowers to `foreign_function_addr`, the address of
 a C-callable entry to one concrete function; the verifier refuses the value
