@@ -277,6 +277,10 @@ lanes and their scalar snapshots. The masked exits record completed lane
 results, and the packet charges one budget unit before each loop step. The
 budget also applies to a divergent helper with non-failing arithmetic so
 speculative work cannot delay an earlier scalar effect indefinitely.
+A floating-point divergent helper carries activity masks with the width of
+its result lanes. All-zero and all-one masks can blend same-width results
+while preserving their bits. Lifted calls and recorded failures still use
+one Boolean bit per lane.
 In an acyclic helper, ready blocks without counted calls run before other
 ready blocks. This lets independent checks trigger replay before a long
 counted branch while preserving dependencies between blocks.

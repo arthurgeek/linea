@@ -92,6 +92,7 @@ pub const Value = struct {
     len: u8,
     ty: TypeId,
     role: lanes.Role,
+    predicate_bits: u8 = 1,
 
     pub fn named(comptime format: []const u8, args: anytype, ty: TypeId, role: lanes.Role) Value {
         var result: Value = .{ .len = 0, .ty = ty, .role = role };
@@ -174,8 +175,34 @@ pub const Operations = struct {
     fn anyLane(self: *Operations, mask: Value) std.Io.Writer.Error!Value {
         const any = self.fresh(.bool_, .uniform);
         var buffer: [40]u8 = undefined;
-        try self.w.print("    {s} = vector.reduction <or>, {s} : {s} into i1\n", .{ any.text(), mask.text(), self.valueType(&buffer, mask) });
+        var word_buffer: [40]u8 = undefined;
+        var word = any;
+        if (mask.predicate_bits != 1) {
+            word = self.fresh(.bool_, .uniform);
+            word.predicate_bits = mask.predicate_bits;
+        }
+        const word_type = self.valueType(&word_buffer, word);
+        try self.w.print("    {s} = vector.reduction <or>, {s} : {s} into {s}\n", .{ word.text(), mask.text(), self.valueType(&buffer, mask), word_type });
+        if (mask.predicate_bits != 1) {
+            const zero = self.fresh(.bool_, .uniform);
+            try self.w.print("    {s} = arith.constant 0 : {s}\n", .{ zero.text(), word_type });
+            try self.w.print("    {s} = arith.cmpi ne, {s}, {s} : {s}\n", .{ any.text(), word.text(), zero.text(), word_type });
+        }
         return any;
+    }
+
+    fn maskAs(self: *Operations, mask: Value, bits: u8) std.Io.Writer.Error!Value {
+        if (mask.predicate_bits == bits) return mask;
+        var result = self.fresh(.bool_, mask.role);
+        result.predicate_bits = bits;
+        var from: [40]u8 = undefined;
+        var to: [40]u8 = undefined;
+        try self.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
+            result.text(),               if (bits > mask.predicate_bits) "extsi" else "trunci",
+            mask.text(),                 self.valueType(&from, mask),
+            self.valueType(&to, result),
+        });
+        return result;
     }
 
     fn results(answer: Value, may_fail: bool, bounded: bool) CallResult {
@@ -234,7 +261,7 @@ pub const Operations = struct {
     pub fn call(self: *Operations, recipe: lanes.RecipeId, scope: ?Namespace, answer: Value, args: []const Value, plan: *const lanes.FunctionPlan, active: ?Value, prior_failure: ?Value, budget: ?Value) std.Io.Writer.Error!CallResult {
         const remaining = if (plan.may_iterate) budget else null;
         const may_fail = plan.may_fail or remaining != null;
-        const incoming = if (may_fail) active orelse try self.allLanes() else null;
+        const incoming = if (may_fail) try self.maskAs(active orelse try self.allLanes(), 1) else null;
         if (!plan.may_iterate or (active == null and prior_failure == null)) return self.invoke(recipe, scope, answer, args, incoming, remaining);
 
         // A speculative scalar result can be a later loop bound. Stay out of
@@ -273,13 +300,19 @@ pub const Operations = struct {
         return typeName(buffer, value, self.width);
     }
     pub fn typeName(buffer: *[40]u8, value: Value, width: u32) []const u8 {
-        const element = if (value.ty == .bool_) "i1" else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else "i64";
+        const element = if (value.ty == .bool_) switch (value.predicate_bits) {
+            1 => "i1",
+            32 => "i32",
+            64 => "i64",
+            else => unreachable,
+        } else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else "i64";
         return floating.shapedType(buffer, element, if (value.role == .varying) .{ .vector = width } else .scalar);
     }
     pub fn promote(self: *Operations, value: Value, role: lanes.Role) ComputationError!Value {
         if (value.role == role) return value;
         std.debug.assert(value.role == .uniform and role == .varying);
-        const result = self.fresh(value.ty, role);
+        var result = self.fresh(value.ty, role);
+        result.predicate_bits = value.predicate_bits;
         var from: [40]u8 = undefined;
         var to: [40]u8 = undefined;
         try self.w.print("    {s} = vector.broadcast {s} : {s} to {s}\n", .{ result.text(), value.text(), self.valueType(&from, value), self.valueType(&to, result) });
@@ -414,7 +447,7 @@ pub fn addIncomingMask(operations: *Operations, destination: *?Value, mask: Valu
 
 pub fn recordFailure(operations: *Operations, failed: *?Value, active: ?Value, bad: Value) ComputationError!void {
     const lanes_bad = try operations.promote(bad, .varying);
-    const failure = if (active) |mask| try combineMask(operations, "andi", mask, lanes_bad) else lanes_bad;
+    const failure = if (active) |mask| try combineMask(operations, "andi", try operations.maskAs(mask, 1), lanes_bad) else lanes_bad;
     try addIncomingMask(operations, failed, failure);
 }
 
@@ -701,28 +734,49 @@ const Function = struct {
         return operations.promote(value, role);
     }
     fn boolean(self: *Function, operation: []const u8, a: Value, b: Value) Error!Value {
-        const result = self.fresh(.bool_, a.role);
+        std.debug.assert(a.predicate_bits == b.predicate_bits and a.role == b.role);
+        var result = self.fresh(.bool_, a.role);
+        result.predicate_bits = a.predicate_bits;
         var buffer: [40]u8 = undefined;
         try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), operation, a.text(), b.text(), self.valueType(&buffer, result) });
         return result;
     }
     fn scalarMask(self: *Function, mask: Value, role: lanes.Role) Error!Value {
         if (role == .varying or mask.role == .uniform) return mask;
-        const result = self.fresh(.bool_, .uniform);
-        var buffer: [40]u8 = undefined;
         // Uniform candidates agree for all participating lanes. An edge can
         // carry the selected value even when lane zero is inactive.
-        try self.w.print("    {s} = vector.reduction <or>, {s} : {s} into i1\n", .{ result.text(), mask.text(), self.valueType(&buffer, mask) });
-        return result;
+        var operations = self.primitiveEmitter();
+        return operations.anyLane(mask);
     }
     fn select(self: *Function, mask: Value, yes: Value, no: Value, role: lanes.Role) Error!Value {
         const predicate = try self.scalarMask(mask, role);
         const a = try self.promote(yes, role);
         const b = try self.promote(no, role);
         const result = self.fresh(a.ty, role);
+        if (predicate.predicate_bits > 1 and a.ty.floatBits() == predicate.predicate_bits) {
+            var a_bits = self.fresh(.bool_, role);
+            a_bits.predicate_bits = predicate.predicate_bits;
+            var b_bits = self.fresh(.bool_, role);
+            b_bits.predicate_bits = predicate.predicate_bits;
+            var mask_buffer: [40]u8 = undefined;
+            var float_buffer: [40]u8 = undefined;
+            const bits_type = self.valueType(&mask_buffer, predicate);
+            const float_type = self.valueType(&float_buffer, a);
+            try self.w.print("    {s} = arith.bitcast {s} : {s} to {s}\n", .{ a_bits.text(), a.text(), float_type, bits_type });
+            try self.w.print("    {s} = arith.bitcast {s} : {s} to {s}\n", .{ b_bits.text(), b.text(), float_type, bits_type });
+            // False is zero and true is all ones, so blending preserves every
+            // chosen float bit, including a NaN payload and sign.
+            const delta = try self.boolean("xori", a_bits, b_bits);
+            const selected = try self.boolean("andi", delta, predicate);
+            const merged = try self.boolean("xori", b_bits, selected);
+            try self.w.print("    {s} = arith.bitcast {s} : {s} to {s}\n", .{ result.text(), merged.text(), bits_type, float_type });
+            return result;
+        }
+        var operations = self.primitiveEmitter();
+        const narrow = try operations.maskAs(predicate, 1);
         var predicate_buffer: [40]u8 = undefined;
         var buffer: [40]u8 = undefined;
-        try self.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ result.text(), predicate.text(), a.text(), b.text(), self.valueType(&predicate_buffer, predicate), self.valueType(&buffer, result) });
+        try self.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ result.text(), narrow.text(), a.text(), b.text(), self.valueType(&predicate_buffer, narrow), self.valueType(&buffer, result) });
         return result;
     }
     fn edge(self: *const Function, from: mir.BlockId, to: mir.BlockId) Value {
@@ -761,14 +815,13 @@ const Function = struct {
         switch (self.f.tagOf(terminal)) {
             .jump => {},
             .branch => {
+                var operations = self.primitiveEmitter();
                 const condition = try self.promote(self.values[self.f.branchOf(terminal).cond.index()].?, .varying);
                 const mask = self.masks[block.index()].?;
-                self.true_edges[block.index()] = try self.boolean("andi", mask, condition);
-                const ones = self.fresh(.bool_, .varying);
-                var buffer: [40]u8 = undefined;
-                try self.w.print("    {s} = arith.constant dense<true> : {s}\n", .{ ones.text(), self.valueType(&buffer, ones) });
+                const ones = try operations.allLanes();
                 const inverse = try self.boolean("xori", condition, ones);
-                self.false_edges[block.index()] = try self.boolean("andi", mask, inverse);
+                self.true_edges[block.index()] = try self.boolean("andi", mask, try operations.maskAs(condition, mask.predicate_bits));
+                self.false_edges[block.index()] = try self.boolean("andi", mask, try operations.maskAs(inverse, mask.predicate_bits));
             },
             .ret => {
                 const value = try self.promote(self.values[self.f.unaryOf(terminal).index()].?, self.recipe.result);
@@ -969,7 +1022,9 @@ const Function = struct {
     }
 
     fn divergentValue(prefix: []const u8, index: usize, value: Value) Value {
-        return Value.named("%div_{s}{d}", .{ prefix, index }, value.ty, value.role);
+        var result = Value.named("%div_{s}{d}", .{ prefix, index }, value.ty, value.role);
+        result.predicate_bits = value.predicate_bits;
+        return result;
     }
 
     fn runDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop) Error!void {
@@ -980,7 +1035,9 @@ const Function = struct {
         const state = try self.gpa.alloc(Value, first_join + carried.len);
         defer self.gpa.free(state);
         var operations = self.primitiveEmitter();
-        state[0] = self.active.?;
+        // Status crossing a lifted ABI remains i1. Within this loop, use
+        // masks of the floating result width for bit-exact result blending.
+        state[0] = try operations.maskAs(self.active.?, self.f.return_type.floatBits() orelse 1);
         state[1] = try operations.constantZero(self.f.return_type, .varying);
         state[2] = try self.failureMask();
         state[3] = self.budget.?;
@@ -1055,7 +1112,7 @@ const Function = struct {
         self.budget = Value.named("%div_result#3", .{}, .u64, .uniform);
         const exhausted = self.fresh(.bool_, .uniform);
         try self.w.print("    {s} = arith.cmpi eq, %div_result#3, {s} : i64\n", .{ exhausted.text(), zero.text() });
-        try recordFailure(&operations, &self.failed, Value.named("%div_result#0", .{}, .bool_, .varying), exhausted);
+        try recordFailure(&operations, &self.failed, divergentValue("result#", 0, state[0]), exhausted);
     }
 
     fn run(self: *Function, id: lanes.RecipeId) Error!void {
