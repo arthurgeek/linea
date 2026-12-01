@@ -296,8 +296,8 @@ and writes to fresh storage or a borrowed view. A borrowed destination
 uses the same whole-interval bounds, overflow and overlap guards before
 starting the paired traversal. Checked table reads gather under the lane bounds
 predicate. The traversal stages the group's writes until both packets complete
-and all active checks pass. A failed check or budget exhaustion replays the group from its
-first element in the original scalar traversal. The same planner-selected
+and all active checks pass. A failed check or budget exhaustion replays the
+group from its first element in the original scalar traversal. The same planner-selected
 width applies to each of the two independent recurrences.
 When the paired leaf has an exact floating-point induction with a constant
 limit, the header guard and backedge prove how many steps can run. The
@@ -311,6 +311,9 @@ limit guard alone returns the current counter and every body exit returns
 the exact update, each lane increments on entry to the body, including
 lanes that exit before the backedge. Both cases require an initial value
 whose bits survive the integer round trip, which excludes negative zero.
+The verifier combines the exact counter bound with the counts returned by
+wrappers. A lookup of that converted count uses an all-active gather mask
+when the largest result fits the table.
 The counts are already complete when the uniform guard becomes false, so
 that guard can stop the paired loop directly.
 The shared induction also uses an integer in this case. Any source use of

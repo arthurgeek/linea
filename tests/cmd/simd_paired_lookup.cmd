@@ -1,5 +1,6 @@
 An independent pair of divergent packets can feed a checked table lookup.
-An invalid lookup in a later group replays there and reports the scalar failure.
+A proven table bound admits every lane. An invalid lookup in a later group
+replays there and reports the scalar failure.
 
   $ fixtures="$LINEA_ROOT/tests/cmd/fixtures/lane_regions"
   $ source="$fixtures/paired_lookup.lin"
@@ -12,11 +13,13 @@ An invalid lookup in a later group replays there and reports the scalar failure.
   $ chmod +x cross-tools/cc
   $ PATH="$PWD/cross-tools:$PATH" linea dump-mlir --function=lookup "$source" > pair.mlir
   $ grep -Eq 'func.call @linea[.]lanes[.].*[.]p2\(' pair.mlir
-  $ grep -Eq 'llvm[.]intr[.]masked[.]gather' pair.mlir
+  $ awk '/= arith[.]constant dense<true>/ { full[$1] = 1 } /llvm[.]intr[.]masked[.]gather/ { sub(/,$/, "", $5); if (full[$5]) proven = 1 } END { exit !proven }' pair.mlir
   $ grep -Eq 'llvm[.]store .*vector<' pair.mlir
 
   $ mkdir no-vectorizers; cp "$fixtures/no_vectorizers_cc.sh" no-vectorizers/cc; chmod +x no-vectorizers/cc
   $ sed 's/UInt8; 65/UInt8; 63/g; s/UInt64(0)[.][.]65/UInt64(0)..63/' "$source" > invalid.lin
+  $ PATH="$PWD/cross-tools:$PATH" linea dump-mlir --function=lookup invalid.lin > invalid.mlir
+  $ grep -Eq 'arith[.]cmpi ult, .* : vector<' invalid.mlir
   $ sed 's/@simd //g' invalid.lin > scalar.lin
   $ for opt in 0 3; do
   >     PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage "-O$opt" "$source" || exit 1

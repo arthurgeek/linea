@@ -88,9 +88,9 @@ pub fn canPairDivergent(module: *const mir.Module, report: *const lanes.Report, 
 }
 
 /// A paired count may cross a wrapper as an integer only when the
-/// wrapper consumes it as a direct return and all other exits fit as well.
-pub fn pairedCountFits(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, destination: TypeId) bool {
-    const maximum = destination.bounds().?.max;
+/// wrapper consumes it as a direct return and each other exit is an exact count.
+pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) ?u32 {
+    var maximum: u32 = 0;
     var current = root;
     while (pairStep(module, report, current)) |step| {
         const recipe = report.recipes[current.index()];
@@ -98,9 +98,10 @@ pub fn pairedCountFits(module: *const mir.Module, report: *const lanes.Report, r
         const plan = &report.plans[recipe.plan.index()];
         switch (step) {
             .loop => |loop| {
-                const induction = lanes.divergentInduction(module, plan, loop) orelse return false;
-                const initial = (induction.count_result orelse return false).initial;
-                return induction.steps <= speculation_budget and @max(initial, induction.limit) <= maximum;
+                const induction = lanes.divergentInduction(module, plan, loop) orelse return null;
+                const initial = (induction.count_result orelse return null).initial;
+                if (induction.steps > speculation_budget) return null;
+                return @max(maximum, initial, induction.limit);
             },
             .call => |call| {
                 for (plan.blocks) |block| {
@@ -108,8 +109,8 @@ pub fn pairedCountFits(module: *const mir.Module, report: *const lanes.Report, r
                     if (f.tagOf(terminal) == .ret) {
                         const result = f.unaryOf(terminal);
                         if (result != call.instruction) {
-                            const literal = lanes.selectedFloatLiteral(module, plan, result) orelse return false;
-                            if ((lanes.exactCount(literal) orelse return false) > maximum) return false;
+                            const literal = lanes.selectedFloatLiteral(module, plan, result) orelse return null;
+                            maximum = @max(maximum, lanes.exactCount(literal) orelse return null);
                         }
                     }
                     for (f.instsOf(block)) |id| {
@@ -117,14 +118,14 @@ pub fn pairedCountFits(module: *const mir.Module, report: *const lanes.Report, r
                         var scratch: [6]mir.InstId = undefined;
                         const refs = f.operandRefs(id, &scratch);
                         if (std.mem.indexOfScalar(mir.InstId, refs.fixed, call.instruction) != null or
-                            std.mem.indexOfScalar(mir.InstId, refs.args, call.instruction) != null) return false;
+                            std.mem.indexOfScalar(mir.InstId, refs.args, call.instruction) != null) return null;
                     }
                 }
                 current = call.callee;
             },
         }
     }
-    return false;
+    return null;
 }
 
 pub const PairedReduction = struct {

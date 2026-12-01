@@ -4,7 +4,7 @@ import std.mem
 fn advance(start: Float32) -> Float32 {
     var value = start
     var steps = Float32(0.0)
-    while steps < 64.0 {
+    while steps < 62.0 {
         if value > 11.0 {
             break
         }
@@ -14,9 +14,16 @@ fn advance(start: Float32) -> Float32 {
     steps
 }
 
+fn count(start: Float32) -> Float32 {
+    if start < -1000.0 {
+        return 64.0
+    }
+    advance(start)
+}
+
 fn lookup(values: [Float32; 33], table: [UInt8; 65], inout output: mem.View[UInt8]) {
     for index in UInt64(0)..33 {
-        output[index] = table[UInt64(advance(values[index]))]
+        output[index] = table[UInt64(count(values[index]))]
     }
 }
 
@@ -25,6 +32,8 @@ fn main() -> UInt8 {
     for index in UInt64(0)..33 {
         values[index] = if index >= 20 && index % 3 == 0 {
             -100000.0
+        } else if index == 17 {
+            -100.0
         } else {
             Float32(index) - 5.0
         }
@@ -43,7 +52,7 @@ fn main() -> UInt8 {
         },
     )
     for index in UInt64(0)..33 {
-        if output[1 + index] != table[UInt64(advance(values[index]))] {
+        if output[1 + index] != table[UInt64(count(values[index]))] {
             return 1
         }
     }

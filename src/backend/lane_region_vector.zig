@@ -15,7 +15,7 @@ pub const Selection = struct {
     width: u32,
     stages: ?Stages = null,
     interleave_divergent: bool = false,
-    paired_count_cast: ?mir.InstId = null,
+    paired_count: ?PairedCount = null,
     paired_reduction: vector.PairedReduction = .{},
 };
 
@@ -47,7 +47,21 @@ pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) b
     return functions.recipes[root.index()].result == .varying and vector.canPairDivergent(module, &functions, root);
 }
 
-pub fn pairedCountCast(module: *const mir.Module, selection: Selection) ?mir.InstId {
+pub const PairedCount = struct {
+    conversion: mir.InstId,
+    maximum: u32,
+
+    fn provesIndex(self: PairedCount, f: *const mir.Mir, region: regions.Region, check: mir.InstId) bool {
+        const effect = f.checkOf(check);
+        if (effect.kind != .index_out_of_bounds or f.tagOf(effect.value) != .cmp_lt) return false;
+        const comparison = f.binaryOf(effect.value);
+        if (f.tagOf(comparison.rhs) != .constant or f.typeOf(comparison.rhs) != .u64) return false;
+        const index = region.loads[comparison.lhs.index()] orelse comparison.lhs;
+        return index == self.conversion and self.maximum < f.constantOf(comparison.rhs);
+    }
+};
+
+pub fn pairedCount(module: *const mir.Module, selection: Selection) ?PairedCount {
     if (!selection.interleave_divergent) return null;
     const region = selection.report.outcome.accepted;
     const call = region.calls[0];
@@ -68,7 +82,9 @@ pub fn pairedCountCast(module: *const mir.Module, selection: Selection) ?mir.Ins
             std.mem.indexOfScalar(mir.InstId, refs.args, call) != null) return null;
     };
     const functions = &selection.report.functions.?;
-    return if (vector.pairedCountFits(module, functions, functions.roots[0], f.typeOf(conversion))) conversion else null;
+    const maximum = vector.pairedCountMaximum(module, functions, functions.roots[0]) orelse return null;
+    if (maximum > f.typeOf(conversion).bounds().?.max) return null;
+    return .{ .conversion = conversion, .maximum = maximum };
 }
 
 pub const Stages = struct {
@@ -265,7 +281,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             if (functions.outcome != .accepted or functions.roots.len != region.calls.len or @import("lane_vector.zig").unsupported(module, functions) != null) return .{ .row = row, .reason = .helper };
         } else if (region.calls.len != 0) return .{ .row = row, .reason = .helper };
         if (selection.interleave_divergent and !canInterleaveDivergent(module, selection)) return .{ .row = row, .reason = .shape };
-        if (selection.paired_count_cast != null and selection.paired_count_cast != pairedCountCast(module, selection)) return .{ .row = row, .reason = .shape };
+        if (selection.paired_count != null and !std.meta.eql(selection.paired_count, pairedCount(module, selection))) return .{ .row = row, .reason = .shape };
     }
     return null;
 }
@@ -275,7 +291,7 @@ pub fn emitClones(gpa: Allocator, writer: *std.Io.Writer, module: *const mir.Mod
         const region = selection.report.outcome.accepted;
         const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
         const emitted = if (selection.interleave_divergent)
-            vector.emitPairedScoped(gpa, writer, module, functions, functions.roots[0], selection.width, scope, selection.paired_count_cast != null, selection.paired_reduction)
+            vector.emitPairedScoped(gpa, writer, module, functions, functions.roots[0], selection.width, scope, selection.paired_count != null, selection.paired_reduction)
         else
             vector.emitScoped(gpa, writer, module, functions, selection.width, scope, region.requiresReplay());
         emitted catch |err| switch (err) {
@@ -790,7 +806,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 continue;
             }
             const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), region.roles[id.index()].?);
-            if (selection.paired_count_cast == id) {
+            if (selection.paired_count != null and selection.paired_count.?.conversion == id) {
                 const count = values[f.unaryOf(id).index()].?;
                 values[id.index()] = count;
                 values[id.index()].?.ty = result.ty;
@@ -806,9 +822,16 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     if (next_check < region.checked.len and region.checked[next_check] == id) {
                         const check = f.checkOf(id);
                         const raw = values[operand.index()].?;
-                        const tested = try vector.checkedValue(&operations, check.kind, raw, result.ty, if (arithmetic_failures.get(operand)) |flag| flag.? else null);
-                        values[id.index()] = tested.value;
-                        try vector.recordFailure(&operations, &failed, active, tested.failure);
+                        if (selection.paired_count != null and selection.paired_count.?.provesIndex(f, region, id)) {
+                            const proven = operations.fresh(.bool_, .varying);
+                            var buffer: [40]u8 = undefined;
+                            try writer.print("    {s} = arith.constant dense<true> : {s}\n", .{ proven.text(), operations.valueType(&buffer, proven) });
+                            values[id.index()] = proven;
+                        } else {
+                            const tested = try vector.checkedValue(&operations, check.kind, raw, result.ty, if (arithmetic_failures.get(operand)) |flag| flag.? else null);
+                            values[id.index()] = tested.value;
+                            try vector.recordFailure(&operations, &failed, active, tested.failure);
+                        }
                         next_check += 1;
                     }
                 },
@@ -823,7 +846,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     const supplied = try gpa.alloc(Value, arguments.len);
                     defer gpa.free(supplied);
                     for (arguments, supplied, callee.parameters) |argument, *value, role| value.* = try operations.promote(values[argument.index()].?, role);
-                    const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, if (selection.paired_count_cast != null) .u64 else f.typeOf(id), callee.result);
+                    const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, if (selection.paired_count != null) .u64 else f.typeOf(id), callee.result);
                     const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
                     const invoked = if (selection.interleave_divergent)
                         try operations.pairedCall(gpa, root, scope, answer, supplied, budget.?)

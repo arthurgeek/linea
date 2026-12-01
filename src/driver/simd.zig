@@ -278,8 +278,8 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     for (answer.outcome.plan.candidates) |candidate| {
                         if (candidate.vf != selection.width or candidate.max_interleave < 2) continue;
                         selection.interleave_divergent = vectors.canInterleaveDivergent(module, selection.*);
-                        selection.paired_count_cast = vectors.pairedCountCast(module, selection.*);
-                        if (selection.paired_count_cast != null and candidate.max_interleave >= 4) {
+                        selection.paired_count = vectors.pairedCount(module, selection.*);
+                        if (selection.paired_count != null and candidate.max_interleave >= 4) {
                             // The exact count removes the helper's budget
                             // check. LLVM can legalize each of
                             // the two wider values into two target packets.
