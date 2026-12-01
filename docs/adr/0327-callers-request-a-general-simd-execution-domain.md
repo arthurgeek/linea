@@ -64,10 +64,10 @@ and a digest of the admitted body bind the planner request and reply. Native
 conformance outcomes key on emitted IR, the toolchain stamps and the
 compilation target.
 
-The current plan uses one packet per iteration. A separate scheduling proof
-can stage a verified composition of repeated numerical calls. Wider scheduling
-search and target-informed packet interleaving are performance work. Every
-schedule must preserve the same admitted accesses and scalar semantics.
+The target planner selects one packet width. A separate scheduling proof
+can stage a verified composition of repeated numerical calls or interleave
+two independent packets of a divergent helper where the target allows it.
+Every schedule must preserve the same admitted accesses and scalar semantics.
 
 SIMD analysis, lowering and execution planning remain architecture-independent.
 Vector widths, interleaving, register availability, instruction costs and other

@@ -285,6 +285,16 @@ In an acyclic helper, ready blocks without counted calls run before other
 ready blocks. This lets independent checks trigger replay before a long
 counted branch while preserving dependencies between blocks.
 
+The emitter can advance two independent packets in a single divergent loop
+when the selected target width permits interleaving and the numerical helper
+has no checks or calls. Each packet has independent lane activity, numerical
+snapshots and results. A common countdown is sufficient because every active
+packet charges one unit per step. The paired traversal plans only private fresh
+writes and immutable reads. It stages the group's writes until both packets
+complete, and budget exhaustion replays the group from its first element in
+the original scalar traversal. The same planner-selected width applies to
+each of the two independent recurrences.
+
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns
 element, dimensions and storage order. Typing and MIR lowering consume that

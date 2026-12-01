@@ -256,6 +256,11 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     if (selection.report.functions == null) continue;
                     if (chains == null) chains = try @import("../backend/bulk.zig").chains(gpa, module);
                     selection.stages = vectors.Stages.plan(module, selection.*, chains.?);
+                    for (answer.outcome.plan.candidates) |candidate| {
+                        if (candidate.vf != selection.width or candidate.max_interleave < 2) continue;
+                        selection.interleave_divergent = vectors.canInterleaveDivergent(module, selection.*);
+                        break;
+                    }
                 }
             }
         },

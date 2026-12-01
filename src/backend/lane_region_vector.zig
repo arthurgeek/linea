@@ -14,7 +14,27 @@ pub const Selection = struct {
     report: *const regions.Report,
     width: u32,
     stages: ?Stages = null,
+    interleave_divergent: bool = false,
 };
+
+pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) bool {
+    const region = selection.report.outcome.accepted;
+    if (selection.stages != null or region.runtime_bound != null or region.conditional or
+        region.checked.len != 0 or !region.checked_calls or region.calls.len != 1) return false;
+    if (selection.width > std.math.maxInt(u32) / 2 or selection.width < 2) return false;
+    const group_width = selection.width * 2;
+    if (region.count < group_width or region.count % group_width >= selection.width) return false;
+    // Group-wide rollback can repeat the first packet if the second exhausts
+    // its budget. Only private fresh writes may be delayed on this schedule.
+    for (region.accesses) |access| {
+        if (access.borrowed != null or access.guarded) return false;
+        if (access.origin != (if (access.writes) regions.Access.Origin.fresh_local else .readonly_parameter)) return false;
+    }
+    const functions = selection.report.functions orelse return false;
+    if (functions.roots.len != 1) return false;
+    const root = functions.roots[0];
+    return functions.recipes[root.index()].result == .varying and vector.canPairDivergent(module, &functions, root);
+}
 
 pub const Stages = struct {
     leaf: lanes.RecipeId,
@@ -201,6 +221,7 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
         if (selection.report.functions) |*functions| {
             if (functions.outcome != .accepted or functions.roots.len != region.calls.len or @import("lane_vector.zig").unsupported(module, functions) != null) return .{ .row = row, .reason = .helper };
         } else if (region.calls.len != 0) return .{ .row = row, .reason = .helper };
+        if (selection.interleave_divergent and !canInterleaveDivergent(module, selection)) return .{ .row = row, .reason = .shape };
     }
     return null;
 }
@@ -208,7 +229,12 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
 pub fn emitClones(gpa: Allocator, writer: *std.Io.Writer, module: *const mir.Module, selection: *const Selection) (Allocator.Error || std.Io.Writer.Error)!void {
     if (selection.report.functions) |*functions| {
         const region = selection.report.outcome.accepted;
-        vector.emitScoped(gpa, writer, module, functions, selection.width, .{ .function = selection.function, .header = region.header }, region.requiresReplay()) catch |err| switch (err) {
+        const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
+        const emitted = if (selection.interleave_divergent)
+            vector.emitPairedScoped(gpa, writer, module, functions, functions.roots[0], selection.width, scope)
+        else
+            vector.emitScoped(gpa, writer, module, functions, selection.width, scope, region.requiresReplay());
+        emitted catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WriteFailed => return error.WriteFailed,
             error.InvalidShape, error.RefusedRecipe, error.UnsupportedRecipe => @panic("compiler defect: a preflighted loop lost its vector helper admission"),
@@ -463,7 +489,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     const writer = context.w;
     const Value = vector.Value;
     const n = region.header.index();
-    const width = selection.width;
+    const width = if (selection.interleave_divergent) selection.width * 2 else selection.width;
     const packets = region.count / width;
     if (packets == 0) return;
     const values = try gpa.alloc(?Value, f.insts.len);
@@ -703,7 +729,11 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     defer gpa.free(supplied);
                     for (arguments, supplied, callee.parameters) |argument, *value, role| value.* = try operations.promote(values[argument.index()].?, role);
                     const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), callee.result);
-                    const invoked = try operations.call(root, .{ .function = selection.function, .header = region.header }, answer, supplied, &functions.plans[callee.plan.index()], active, failed, budget);
+                    const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
+                    const invoked = if (selection.interleave_divergent)
+                        try operations.pairedCall(gpa, root, scope, answer, supplied, budget.?)
+                    else
+                        try operations.call(root, scope, answer, supplied, &functions.plans[callee.plan.index()], active, failed, budget);
                     if (invoked.budget) |remaining| budget = remaining;
                     values[id.index()] = invoked.value;
                     if (invoked.failure) |failure| try vector.recordFailure(&operations, &failed, active, failure);

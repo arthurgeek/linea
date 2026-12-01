@@ -39,6 +39,124 @@ pub fn writeScopedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, 
     try w.print("r{d}.w{d}", .{ recipe.index(), width });
 }
 
+pub fn writePairedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, namespace: Namespace) std.Io.Writer.Error!void {
+    try writeScopedSymbol(w, recipe, width, namespace);
+    try w.writeAll(".p2");
+}
+
+/// With no runtime checks or nested calls, a packet consumes exactly one
+/// budget unit per round while active. Two packets launched with the same
+/// budget can share the countdown. Only their still-active lanes exhaust it.
+pub fn canPairDivergent(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) bool {
+    const recipe = report.recipes[root.index()];
+    const plan = &report.plans[recipe.plan.index()];
+    if (plan.divergent == null or plan.selected_calls.len != 0) return false;
+    const f = module.functionOf(recipe.function);
+    for (plan.blocks) |block| for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
+        .check => return false,
+        .div, .rem => if (!f.typeOf(id).isFloat()) return false,
+        else => {},
+    };
+    return true;
+}
+
+pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace) Error!void {
+    if (!canPairDivergent(module, report, root)) return error.UnsupportedRecipe;
+    const recipe = &report.recipes[root.index()];
+    var packets: [2]Function = undefined;
+    var initialized: usize = 0;
+    defer for (packets[0..initialized]) |*packet| packet.deinit();
+    for (&packets, 0..) |*packet, ordinal| {
+        packet.* = try Function.init(gpa, w, module, report, recipe, width, namespace, true);
+        initialized += 1;
+        packet.packet = @intCast(ordinal);
+        packet.budget = Value.named("%pair_budget", .{}, .u64, .uniform);
+    }
+    const first = &packets[0];
+    const loop = first.plan.divergent.?;
+    const carried = first.plan.block_joins[first.plan.join_offsets[loop.header.index()]..first.plan.join_offsets[loop.header.index() + 1]];
+    const stride = Function.DivergentState.carries.index() + carried.len;
+    const state = try gpa.alloc(Value, packets.len * stride);
+    defer gpa.free(state);
+    try w.writeAll("  func.func private ");
+    try writePairedSymbol(w, root, width, namespace);
+    try w.writeByte('(');
+    for (&packets, 0..) |*packet, ordinal| {
+        for (0..packet.f.param_count) |parameter| {
+            if (ordinal != 0 or parameter != 0) try w.writeAll(", ");
+            const value = packet.parameter(.at(@intCast(parameter)));
+            var buffer: [40]u8 = undefined;
+            try w.print("{s}: {s}", .{ value.text(), packet.valueType(&buffer, value) });
+        }
+    }
+    if (first.f.param_count != 0) try w.writeAll(", ");
+    try w.writeAll("%pair_budget: i64) -> (");
+    var returns: [4]Value = undefined;
+    for (&packets, 0..) |*packet, ordinal| {
+        returns[ordinal * 2] = Value.named("", .{}, packet.f.return_type, .varying);
+        returns[ordinal * 2 + 1] = Value.named("", .{}, .bool_, .varying);
+    }
+    try first.writeCarries(&returns, true);
+    try w.writeAll(") attributes {llvm.linkage = #llvm.linkage<internal>} {\n");
+    for (&packets, 0..) |*packet, ordinal| {
+        var operations = packet.primitiveEmitter();
+        packet.active = try operations.allLanes();
+        try packet.initializeDivergent(carried, state[ordinal * stride ..][0..stride]);
+    }
+    try w.print("    %pair_result:{d} = scf.while (", .{state.len});
+    for (state, 0..) |value, i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.print("{s} = {s}", .{ Function.divergentValue("test", i, value).text(), value.text() });
+    }
+    try w.writeAll(") : (");
+    try first.writeCarries(state, true);
+    try w.writeAll(") -> (");
+    try first.writeCarries(state, true);
+    try w.writeAll(") {\n");
+    var operations = first.primitiveEmitter();
+    const active = try first.boolean("ori", Function.divergentValue("test", 0, state[0]), Function.divergentValue("test", stride, state[stride]));
+    const any = try operations.anyLane(active);
+    try w.print("      %pair_zero = arith.constant 0 : i64\n      %pair_more = arith.cmpi ne, %div_test3, %pair_zero : i64\n      %pair_enter = arith.andi {s}, %pair_more : i1\n      scf.condition(%pair_enter) ", .{any.text()});
+    for (state, 0..) |value, i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.writeAll(Function.divergentValue("test", i, value).text());
+    }
+    try w.writeAll(" : ");
+    try first.writeCarries(state, true);
+    try w.writeAll("\n    } do {\n    ^bb0(");
+    for (state, 0..) |*value, i| {
+        if (i != 0) try w.writeAll(", ");
+        value.* = Function.divergentValue("body", i, value.*);
+        var buffer: [40]u8 = undefined;
+        try w.print("{s}: {s}", .{ value.text(), first.valueType(&buffer, value.*) });
+    }
+    try w.writeAll("):\n      %pair_one = arith.constant 1 : i64\n      %pair_remaining = arith.subi %div_body3, %pair_one : i64\n");
+    const remaining = Value.named("%pair_remaining", .{}, .u64, .uniform);
+    for (&packets, 0..) |*packet, ordinal|
+        try packet.stepDivergent(loop, carried, state[ordinal * stride ..][0..stride], remaining);
+    try w.writeAll("      scf.yield ");
+    try first.writeCarries(state, false);
+    try w.writeAll(" : ");
+    try first.writeCarries(state, true);
+    try w.writeAll("\n    }\n");
+    const zero = try operations.constantZero(.u64, .uniform);
+    try w.print("    %pair_exhausted = arith.cmpi eq, %pair_result#3, {s} : i64\n", .{zero.text()});
+    for (&packets, 0..) |*packet, ordinal| {
+        const offset = ordinal * stride;
+        returns[ordinal * 2] = Value.named("%pair_result#{d}", .{offset + 1}, packet.f.return_type, .varying);
+        var active_mask = Value.named("%pair_result#{d}", .{offset}, .bool_, .varying);
+        active_mask.predicate_bits = state[offset].predicate_bits;
+        var packet_operations = packet.primitiveEmitter();
+        const exhausted = try packet_operations.promote(Value.named("%pair_exhausted", .{}, .bool_, .uniform), .varying);
+        returns[ordinal * 2 + 1] = try combineMask(&packet_operations, "andi", try packet_operations.maskAs(active_mask, 1), exhausted);
+    }
+    try w.writeAll("    func.return ");
+    try first.writeCarries(&returns, false);
+    try w.writeAll(" : ");
+    try first.writeCarries(&returns, true);
+    try w.writeAll("\n  }\n");
+}
+
 /// Writes private lane variants only; it does not change the ordinary array
 /// ABI or replace a surrounding loop without an independent region proof.
 /// `width` is supplied by target planning, never chosen by this emitter.
@@ -131,11 +249,14 @@ pub const Operations = struct {
     width: u32,
     temporary: *u64,
     prefix: ?mir.BlockId = null,
+    packet: ?u8 = null,
     observe_float_bits: bool = true,
 
     pub fn fresh(self: *Operations, ty: TypeId, role: lanes.Role) Value {
         const result = if (self.prefix) |header|
             Value.named("%l{d}_t{d}", .{ header.index(), self.temporary.* }, ty, role)
+        else if (self.packet) |packet|
+            Value.named("%p{d}_t{d}", .{ packet, self.temporary.* }, ty, role)
         else
             Value.named("%t{d}", .{self.temporary.*}, ty, role);
         self.temporary.* += 1;
@@ -294,6 +415,65 @@ pub const Operations = struct {
         });
         try self.w.writeAll("    }\n");
         return results(answer, may_fail, remaining != null);
+    }
+
+    pub fn pairedCall(self: *Operations, gpa: std.mem.Allocator, recipe: lanes.RecipeId, scope: Namespace, answer: Value, args: []const Value, budget: Value) ComputationError!CallResult {
+        const width = self.width / 2;
+        var packet = self.*;
+        packet.width = width;
+        const supplied = try gpa.alloc(Value, 2 * args.len + 1);
+        defer gpa.free(supplied);
+        for (0..2) |ordinal| for (args, supplied[ordinal * args.len ..][0..args.len]) |arg, *part| {
+            part.* = arg;
+            if (arg.role == .uniform) continue;
+            part.* = packet.fresh(arg.ty, .varying);
+            var wide: [40]u8 = undefined;
+            var narrow: [40]u8 = undefined;
+            try self.w.print("    {s} = vector.extract_strided_slice {s} {{offsets = [{d}], sizes = [{d}], strides = [1]}} : {s} to {s}\n", .{
+                part.text(), arg.text(), ordinal * width, width, self.valueType(&wide, arg), packet.valueType(&narrow, part.*),
+            });
+        };
+        supplied[supplied.len - 1] = budget;
+        const pair = self.fresh(answer.ty, .varying);
+        const mask = self.fresh(.bool_, .varying);
+        const returns: [4]Value = .{
+            pair.callResult(0, answer.ty, .varying), pair.callResult(1, .bool_, .varying),
+            pair.callResult(2, answer.ty, .varying), pair.callResult(3, .bool_, .varying),
+        };
+        try self.w.print("    {s}:4 = func.call ", .{pair.text()});
+        try writePairedSymbol(self.w, recipe, width, scope);
+        try self.w.writeByte('(');
+        for (supplied, 0..) |arg, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            try self.w.writeAll(arg.text());
+        }
+        try self.w.writeAll(") : (");
+        for (supplied, 0..) |arg, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.writeAll(packet.valueType(&buffer, arg));
+        }
+        try self.w.writeAll(") -> (");
+        for (returns, 0..) |part, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.writeAll(packet.valueType(&buffer, part));
+        }
+        try self.w.writeAll(")\n");
+        for ([_]Value{ answer, mask }, 0..) |result, i| {
+            var intermediate = try self.constantZero(result.ty, .varying);
+            for (0..2) |ordinal| {
+                const part = returns[ordinal * 2 + i];
+                const merged = if (ordinal == 1) result else self.fresh(result.ty, .varying);
+                var narrow: [40]u8 = undefined;
+                var wide: [40]u8 = undefined;
+                try self.w.print("    {s} = vector.insert_strided_slice {s}, {s} {{offsets = [{d}], strides = [1]}} : {s} into {s}\n", .{
+                    merged.text(), part.text(), intermediate.text(), ordinal * width, packet.valueType(&narrow, part), self.valueType(&wide, result),
+                });
+                intermediate = merged;
+            }
+        }
+        return .{ .value = answer, .failure = mask };
     }
 
     pub fn valueType(self: *const Operations, buffer: *[40]u8, value: Value) []const u8 {
@@ -664,6 +844,7 @@ const Function = struct {
     f: *const mir.Mir,
     width: u32,
     namespace: ?Namespace,
+    packet: ?u8 = null,
     observed_float_bits: []const bool,
     values: []?Value,
     joins: []?Value,
@@ -710,7 +891,7 @@ const Function = struct {
     }
 
     fn primitiveEmitter(self: *Function) Operations {
-        return .{ .w = self.w, .width = self.width, .temporary = &self.temporary };
+        return .{ .w = self.w, .width = self.width, .temporary = &self.temporary, .packet = self.packet };
     }
     fn fresh(self: *Function, ty: TypeId, role: lanes.Role) Value {
         var operations = self.primitiveEmitter();
@@ -720,6 +901,8 @@ const Function = struct {
         return Operations.typeName(buffer, value, self.width);
     }
     fn parameter(self: *const Function, id: mir.LocalId) Value {
+        if (self.packet) |packet|
+            return Value.named("%p{d}_a{d}", .{ packet, id.index() }, self.f.locals[id.index()], self.recipe.parameters[id.index()]);
         return Value.named("%a{d}", .{id.index()}, self.f.locals[id.index()], self.recipe.parameters[id.index()]);
     }
     fn source(self: *const Function, value: lanes.SourceValue) Value {
@@ -838,7 +1021,10 @@ const Function = struct {
         // these constants carry no numerical snapshot or executable operation.
         if (tag == .constant and self.f.typeOf(id) == .unit) return;
         const role = self.recipe.instructions[id.index()];
-        const result = Value.named("%v{d}", .{id.index()}, self.f.typeOf(id), role);
+        const result = if (self.packet) |packet|
+            Value.named("%p{d}_v{d}", .{ packet, id.index() }, self.f.typeOf(id), role)
+        else
+            Value.named("%v{d}", .{id.index()}, self.f.typeOf(id), role);
         switch (tag) {
             .load => {
                 self.values[id.index()] = self.source(self.plan.loads[id.index()].?);
@@ -1042,13 +1228,11 @@ const Function = struct {
     /// Advance one packet using only its own incoming snapshots. Scheduling
     /// the step and passing state around the backedge belong to the loop
     /// emitter, so this step can be emitted for each packet in a schedule.
-    fn stepDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop, carried: []const lanes.JoinId, state: []Value, one: Value, remaining: Value) Error!void {
+    fn stepDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop, carried: []const lanes.JoinId, state: []Value, remaining: Value) Error!void {
         self.active = state[DivergentState.active.index()];
         self.masks[loop.header.index()] = self.active;
         self.result = state[DivergentState.result.index()];
         self.failed = state[DivergentState.failed.index()];
-        const budget = state[DivergentState.budget.index()];
-        try self.w.print("    {s} = arith.subi {s}, {s} : i64\n", .{ remaining.text(), budget.text(), one.text() });
         self.budget = remaining;
         const snapshots = state[DivergentState.carries.index()..];
         for (carried, snapshots) |id, value| self.joins[id.index()] = value;
@@ -1069,13 +1253,9 @@ const Function = struct {
         }
     }
 
-    fn runDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop) Error!void {
+    fn initializeDivergent(self: *Function, carried: []const lanes.JoinId, state: []Value) Error!void {
         try self.beginBlock(self.f.entry);
         for (self.f.instsOf(self.f.entry)) |id| try self.instruction(id);
-        const carried = self.plan.block_joins[self.plan.join_offsets[loop.header.index()]..self.plan.join_offsets[loop.header.index() + 1]];
-        const first_join = DivergentState.carries.index();
-        const state = try self.gpa.alloc(Value, first_join + carried.len);
-        defer self.gpa.free(state);
         var operations = self.primitiveEmitter();
         // Status crossing a lifted ABI remains i1. Within this loop, use
         // masks of the floating result width for bit-exact result blending.
@@ -1083,11 +1263,19 @@ const Function = struct {
         state[1] = try operations.constantZero(self.f.return_type, .varying);
         state[2] = try self.failureMask();
         state[3] = self.budget.?;
-        for (carried, state[first_join..]) |id, *initial| {
+        for (carried, state[DivergentState.carries.index()..]) |id, *initial| {
             const join = self.plan.joins[id.index()];
             std.debug.assert(join.end == join.start + 2 and self.plan.incoming[join.start].predecessor == self.f.entry);
             initial.* = try self.promote(self.source(self.plan.incoming[join.start].value), .varying);
         }
+    }
+
+    fn runDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop) Error!void {
+        const carried = self.plan.block_joins[self.plan.join_offsets[loop.header.index()]..self.plan.join_offsets[loop.header.index() + 1]];
+        const state = try self.gpa.alloc(Value, DivergentState.carries.index() + carried.len);
+        defer self.gpa.free(state);
+        try self.initializeDivergent(carried, state);
+        var operations = self.primitiveEmitter();
         const zero = try operations.constantZero(.u64, .uniform);
         try self.w.writeAll("    %div_one = arith.constant 1 : i64\n");
         try self.w.writeAll("    %div_true = arith.constant true\n");
@@ -1122,13 +1310,8 @@ const Function = struct {
         }
         try self.w.writeAll("):\n");
         for (state, 0..) |*value, i| value.* = divergentValue("body", i, value.*);
-        try self.stepDivergent(
-            loop,
-            carried,
-            state,
-            Value.named("%div_one", .{}, .u64, .uniform),
-            Value.named("%div_remaining", .{}, .u64, .uniform),
-        );
+        try self.w.writeAll("    %div_remaining = arith.subi %div_body3, %div_one : i64\n");
+        try self.stepDivergent(loop, carried, state, Value.named("%div_remaining", .{}, .u64, .uniform));
         try self.w.writeAll("      scf.yield ");
         try self.writeCarries(state, false);
         try self.w.writeAll(" : ");
