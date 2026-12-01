@@ -307,6 +307,9 @@ its successful backedges and convert that integer count at the exit. The
 proof requires an initial value whose bits survive the integer round trip,
 which excludes negative zero. The counts are already complete when the
 uniform guard becomes false, so that guard can stop the paired loop directly.
+The shared induction also uses an integer in this case. Any source use of
+the induction before or after its update receives the corresponding exact
+floating-point value.
 Other result expressions retain the masked exit blend. Paired leaves without
 a sufficient bound keep the countdown and ordered replay.
 

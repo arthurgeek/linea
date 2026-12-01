@@ -152,6 +152,19 @@ remaining generation time there includes tile preparation, dispatch, color
 conversion and framebuffer copies. At the deepest boundary the Linea
 generation p90 was 16.65 ms, before SDL upload and presentation.
 
+Using an integer for the shared iteration guard improved complete frames at
+the deepest boundary. Two interleaved runs per build used the physical
+1920 × 1536 drawable, discarded five warmup frames and measured the next
+120. The SIMD renderer computed all 2,949,120 samples per frame.
+
+| Shared guard | Median generation | Median complete frame | Mean frame cadence |
+| --- | ---: | ---: | ---: |
+| Floating-point | 15.50–15.54 ms | 17.34–17.35 ms | 56.85–57.24 FPS |
+| Integer | 15.02–15.29 ms | 16.83–17.09 ms | 57.62–59.00 FPS |
+
+The complete-frame time includes SDL upload and presentation. Cadence counts
+completed frames over elapsed wall time.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching

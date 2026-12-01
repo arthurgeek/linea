@@ -165,28 +165,46 @@ const UniformDivergentStep = struct {
         var buffer: [40]u8 = undefined;
         const ty = operations.valueType(&buffer, counter);
         const in_range = Value.named("%pair_counter_in_range", .{}, .bool_, .uniform);
-        try operations.w.print("      %pair_counter_limit = arith.constant {d}.0 : {s}\n", .{ limit, ty });
-        try operations.w.print("      {s} = arith.cmpf olt, {s}, %pair_counter_limit : {s}\n", .{ in_range.text(), counter.text(), ty });
+        const fraction = if (counter.ty.isFloat()) ".0" else "";
+        const comparison = if (counter.ty.isFloat()) "cmpf olt" else "cmpi ult";
+        try operations.w.print("      %pair_counter_limit = arith.constant {d}{s} : {s}\n", .{ limit, fraction, ty });
+        try operations.w.print("      {s} = arith.{s}, {s}, %pair_counter_limit : {s}\n", .{ in_range.text(), comparison, counter.text(), ty });
         return in_range;
     }
 
-    fn emit(operations: *Operations, proof: lanes.DivergentInduction, counter: Value) Error!UniformDivergentStep {
+    fn emit(operations: *Operations, proof: lanes.DivergentInduction, counter: Value, float_type: TypeId) Error!UniformDivergentStep {
         std.debug.assert(counter.role == .uniform);
         var buffer: [40]u8 = undefined;
         const ty = operations.valueType(&buffer, counter);
-        const next = Value.named("%pair_counter_next", .{}, counter.ty, .uniform);
+        var next = Value.named("%pair_counter_next", .{}, counter.ty, .uniform);
+        next.integer_bits = counter.integer_bits;
+        if (proof.count_result_initial != null) {
+            const snapshot = Value.named("%pair_counter_snapshot", .{}, float_type, .uniform);
+            const update = Value.named("%pair_counter_update", .{}, float_type, .uniform);
+            var float_buffer: [40]u8 = undefined;
+            const float_ty = operations.valueType(&float_buffer, snapshot);
+            try operations.w.print("      %pair_counter_one = arith.constant 1 : {s}\n", .{ty});
+            try operations.w.print("      {s} = arith.addi {s}, %pair_counter_one : {s}\n", .{ next.text(), counter.text(), ty });
+            // A source use of the counter still sees the original float.
+            // The exact range proof covers both snapshots of each taken step.
+            try operations.w.print("      {s} = arith.uitofp {s} : {s} to {s}\n", .{ snapshot.text(), counter.text(), ty, float_ty });
+            try operations.w.print("      {s} = arith.uitofp {s} : {s} to {s}\n", .{ update.text(), next.text(), ty, float_ty });
+            return .{
+                .proof = proof,
+                .snapshot = try operations.promote(snapshot, .varying),
+                .next = next,
+                .update = try operations.promote(update, .varying),
+                .guard = try operations.allLanes(),
+            };
+        }
         try operations.w.print("      %pair_counter_one = arith.constant 1.0 : {s}\n", .{ty});
         try operations.w.print("      {s} = arith.addf {s}, %pair_counter_one : {s}\n", .{ next.text(), counter.text(), ty });
-        const guard = if (proof.count_result_initial != null)
-            try operations.allLanes()
-        else
-            try operations.promote(try compare(operations, proof.limit, counter), .varying);
         return .{
             .proof = proof,
             .snapshot = try operations.promote(counter, .varying),
             .next = next,
             .update = try operations.promote(next, .varying),
-            .guard = guard,
+            .guard = try operations.promote(try compare(operations, proof.limit, counter), .varying),
         };
     }
 };
@@ -206,7 +224,15 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     for (packets, 0..) |*packet, ordinal|
         try packet.initializeDivergent(carried, state[ordinal * stride ..][0..stride], exact);
     const counter_slot = if (counter) |id| Function.DivergentState.carries.index() + std.mem.indexOfScalar(lanes.JoinId, carried, id).? else null;
-    if (counter_slot) |slot| state[stride + slot] = state[slot];
+    const counter_type = if (counter_slot) |slot| state[slot].ty else .unit;
+    if (counter_slot) |slot| {
+        if (exact.?.count_result_initial) |initial| {
+            state[slot] = Value.named("%pair_counter_initial", .{}, .u32, .uniform);
+            state[slot].integer_bits = 32;
+            try w.print("    %pair_counter_initial = arith.constant {d} : i32\n", .{initial});
+        }
+        state[stride + slot] = state[slot];
+    }
     try w.print("    %pair_result:{d} = scf.while (", .{state.len});
     for (state, 0..) |value, i| {
         if (i != 0) try w.writeAll(", ");
@@ -252,7 +278,7 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     if (!bounded)
         try w.writeAll("      %pair_one = arith.constant 1 : i64\n      %pair_remaining = arith.subi %div_body3, %pair_one : i64\n");
     const remaining = if (bounded) state[Function.DivergentState.budget.index()] else Value.named("%pair_remaining", .{}, .u64, .uniform);
-    const uniform = if (counter_slot) |slot| try UniformDivergentStep.emit(&operations, induction.?, state[slot]) else null;
+    const uniform = if (counter_slot) |slot| try UniformDivergentStep.emit(&operations, exact.?, state[slot], counter_type) else null;
     for (packets, 0..) |*packet, ordinal|
         try packet.stepDivergent(loop, carried, state[ordinal * stride ..][0..stride], remaining, uniform);
     try w.writeAll("      scf.yield ");

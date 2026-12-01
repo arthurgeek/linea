@@ -33,10 +33,10 @@ speculation limit. Include the iteration that observes the false guard.
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir "$fixtures/paired_bounded.lin" > bounded.mlir
   $ grep -Eq '%pair_result:[0-9]+ = scf[.]while' bounded.mlir
   $ ! grep -q '%pair_remaining = arith.subi' bounded.mlir
-  $ test "$(grep -Ec '%pair_counter_next = arith[.]addf .* : f32$' bounded.mlir)" -eq 1
-  $ test "$(grep -Ec '%pair_counter_in_range = arith[.]cmpf olt, .* : f32$' bounded.mlir)" -eq 1
+  $ test "$(grep -Ec '%pair_counter_next = arith[.]addi .* : i32$' bounded.mlir)" -eq 1
+  $ test "$(grep -Ec '%pair_counter_in_range = arith[.]cmpi ult, .* : i32$' bounded.mlir)" -eq 1
   $ test "$(grep -Ec '%p[01]_lane_rounds_next = arith[.]subi .* : vector<[0-9]+xi32>$' bounded.mlir)" -eq 2
-  $ grep -Eq '%pair_counter_in_range = arith[.]cmpf olt, %div_test[0-9]+,' bounded.mlir
+  $ grep -Eq '%pair_counter_in_range = arith[.]cmpi ult, %div_test[0-9]+,' bounded.mlir
   $ sed 's/64\.0/16383.0/' "$fixtures/paired_bounded.lin" > exact.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir exact.lin > exact.mlir
   $ grep -Eq '%pair_result:[0-9]+ = scf[.]while' exact.mlir
@@ -50,12 +50,15 @@ speculation limit. Include the iteration that observes the false guard.
   $ ! grep -q '%pair_counter_next' half.mlir
   $ sed 's/var round = Float32(0\.0)/var round = Float32(65.0)/' "$fixtures/paired_bounded.lin" > empty.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir empty.lin > empty.mlir
-  $ grep -Eq '%pair_counter_next = arith[.]addf .* : f32$' empty.mlir
+  $ grep -Eq '%pair_counter_next = arith[.]addi .* : i32$' empty.mlir
   $ sed 's/^    round$/    round + 10.0/' "$fixtures/paired_bounded.lin" > expression.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir expression.lin > expression.mlir
   $ grep -Eq '%pair_counter_next = arith[.]addf .* : f32$' expression.mlir
   $ ! grep -q '_lane_rounds_next' expression.mlir
   $ grep -Eq '%pair_counter_in_range = arith[.]cmpf olt, %div_body[0-9]+,' expression.mlir
+  $ sed -e 's/x += 1\.0/x += round + 1.0/' -e 's/var round = Float32(0\.0)/var round = Float32(7.0)/' "$fixtures/paired_bounded.lin" > observed.lin
+  $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir observed.lin > observed.mlir
+  $ grep -Eq '%pair_counter_snapshot = arith[.]uitofp %div_body[0-9]+ : i32 to f32$' observed.mlir
   $ sed 's/var round = Float32(0\.0)/var round = Float32(-0.0)/' "$fixtures/paired_bounded.lin" > signed-zero.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir signed-zero.lin > signed-zero.mlir
   $ ! grep -q '_lane_rounds_next' signed-zero.mlir
@@ -68,5 +71,6 @@ speculation limit. Include the iteration that observes the false guard.
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 over.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 empty.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 expression.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 observed.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 signed-zero.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 bounded-f64.lin
