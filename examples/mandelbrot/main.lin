@@ -13,7 +13,6 @@ import std.time
 use mem.PushFailure
 use session.Chan
 use session.End
-use session.Recv
 use session.Send
 
 let width: UInt64 = 640
@@ -228,6 +227,7 @@ fn escape_tile_periodic(real: RealTile, imaginary: Float32) -> [UInt8; tile_widt
     escapes
 }
 
+@derive(Release)
 struct RowWork {
     real: RealTile,
     imaginary: [Float32; rows_per_work],
@@ -362,30 +362,33 @@ fn append_rows(inout pixels: mem.Vec[UInt8], blocks: mem.Vec[PixelWork], width: 
     .Ok(())
 }
 
-fn map_on_while[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R, H, Present: inout fn() -> H](sink work: mem.Vec[T], sink transform: F, execution: io.Io, inout present: Present) -> (mem.Vec[R], H, time.Instant) {
+fn map_on_while[T: Owned + Release, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R, H, Present: inout fn() -> H](sink work: mem.Vec[T], sink transform: F, execution: io.Io, inout present: Present) -> (mem.Vec[R], H, time.Instant) {
     if execution == io.inherited || execution == io.current() {
         let mapped = task.map(work, transform)
         let finished = time.Instant.now()
         return (mapped, &present(), finished)
     }
-    let coordinator = sink [sink transform = copy(transform)] |sink me: Chan[Recv[mem.Vec[T], Send[(mem.Vec[R], time.Instant), End]]]| {
-        let (queued, reply) = me.recv()
+    // The coordinator's typed capture carries the work's execution request.
+    var pending = work
+    let coordinator = sink [inout pending, sink transform = copy(transform)] |sink reply: Chan[Send[(mem.Vec[R], time.Instant), End]]| {
+        let queued = pending
+        pending = mem.Vec.new()
         let mapped = task.map(queued, transform)
         reply.send((mapped, time.Instant.now())).close()
     }
     let started = task.start(coordinator, on: execution) else |_error| {
-        let mapped = task.map(work, transform)
+        let mapped = task.map(pending, transform)
         let finished = time.Instant.now()
         return (mapped, &present(), finished)
     }
-    let queued = started.send(work)
     let presented = &present()
-    let ((mapped, finished), done) = queued.recv()
+    let ((mapped, finished), done) = started.recv()
     done.close()
+    pending.release()
     (mapped, presented, finished)
 }
 
-fn map_on[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R](sink work: mem.Vec[T], sink transform: F, execution: io.Io) -> mem.Vec[R] {
+fn map_on[T: Owned + Release, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R](sink work: mem.Vec[T], sink transform: F, execution: io.Io) -> mem.Vec[R] {
     let (mapped, _, _) = map_on_while(work, transform, execution, || ())
     mapped
 }
@@ -451,6 +454,7 @@ fn assemble_cpu_pixels(inout pixels: mem.Vec[UInt8], axes: FrameAxes, colors: Pa
     assembled_frame
 }
 
+@derive(Release)
 struct DirectWork {
     tile: RowWork,
     writer: sdl.FrameWriter,
