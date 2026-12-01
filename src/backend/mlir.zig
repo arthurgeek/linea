@@ -1847,6 +1847,7 @@ fn emitFunctionBody(
         const tail = e.tailReturn(block);
         for (mir.instsOf(block)) |iid| {
             if (tail) |returned| if (returned.call == iid) continue;
+            if (e.initializedSlot(iid) != null) continue;
             const result_type = switch (mir.tagOf(iid)) {
                 .call => blk: {
                     const cc = mir.callOf(iid);
@@ -2357,6 +2358,20 @@ const FunctionEmitter = struct {
 
     const TailReturn = struct { call: InstId, exit: InstId };
 
+    /// Lowering records this only for slots an initializer cannot name.
+    /// The verifier checks the transfer. Keep separate result storage when
+    /// the call uses a foreign convention.
+    fn initializedSlot(self: *const FunctionEmitter, id: InstId) ?mir_mod.LocalId {
+        const mir = self.mir;
+        if (mir.tagOf(id) != .call) return null;
+        const called = mir.callOf(id);
+        if (called.initializes == .none or
+            self.module.isExternal(called.func) or !self.module.returnsIndirectly(called.func)) return null;
+        const ty = self.module.functionOf(called.func).return_type;
+        if (mir.typeOf(id) != ty) return null;
+        return mir.callInitializationSlot(id);
+    }
+
     /// Only a final call, optionally copied into an owned slot before an empty
     /// return join, can share the return destination. The destination itself
     /// is never exposed to Linea code: ordinary callers allocate fresh result
@@ -2474,8 +2489,10 @@ const FunctionEmitter = struct {
         if (self.mir.resultRoleOf(id) == .managed_address) switch (self.mir.tagOf(id)) {
             .addr_of => return self.w.print("%s{d}", .{self.mir.localOf(id).index()}),
             .field_addr => if (self.zeroOffsetBase(id)) |base| return self.writeValue(base),
-            .call => if (self.module.returnsIndirectly(self.mir.callOf(id).func))
-                return self.w.print("%rs{d}", .{id.index()}),
+            .call => if (self.module.returnsIndirectly(self.mir.callOf(id).func)) {
+                if (self.initializedSlot(id)) |slot| return self.w.print("%s{d}", .{slot.index()});
+                return self.w.print("%rs{d}", .{id.index()});
+            },
             .call_indirect => if (self.module.indirectReturnsByAddress(self.mir, id))
                 return self.w.print("%rs{d}", .{id.index()}),
             .load_indirect => return self.writeValue(self.mir.unaryOf(id)),
@@ -2817,6 +2834,8 @@ const FunctionEmitter = struct {
             // is duplicated implicitly.
             .copy_value, .move_value => {
                 const p = mir.binaryOf(id);
+                if (mir.tagOf(p.rhs) == .call and mir.callOf(p.rhs).initializes == id and
+                    self.initializedSlot(p.rhs) != null) return;
                 const n = id.index();
                 try self.w.print("    %cl{d} = arith.constant {d} : {s}", .{
                     n, self.sizeOf(mir.typeOf(id)), int_type,
@@ -2905,7 +2924,9 @@ const FunctionEmitter = struct {
         } else try writeDisplayedCallee(w, module, self.link_symbols, c.func, self.options.display_names);
         try w.writeAll("(");
         if (indirect) {
-            if (id == self.return_call) try w.writeAll("%sret") else try w.print("%rs{d}", .{n});
+            if (id == self.return_call) try w.writeAll("%sret") else if (self.initializedSlot(id)) |slot| {
+                try w.print("%s{d}", .{slot.index()});
+            } else try w.print("%rs{d}", .{n});
         }
         for (c.args, 0..) |a, i| {
             if (i > 0 or indirect) try w.writeAll(", ");

@@ -2601,7 +2601,17 @@ const Lowerer = struct {
         // A slot is sized for its whole type, so an aggregate with no bytes is
         // copied rather than skipped -- the same reason `storeLocal` copies one.
         // A place the program did not take stays held beneath the blit.
-        _ = try self.emit(self.blitOf(id), ty, span, .{ .binary = .{ .lhs = dest.at, .rhs = value } });
+        const tag = self.blitOf(id);
+        const transfer = try self.emit(tag, ty, span, .{ .binary = .{ .lhs = dest.at, .rhs = value } });
+        // Only the final call of an initializer can answer in this slot. In
+        // particular an assignment offers no such slot to the caller, and a
+        // call before cleanup or another effect must still answer separately.
+        if (tag == .move_value and value != .none and value.index() + 1 == transfer.index() and
+            self.b.block_of.items[value.index()] == self.block.index() and
+            self.b.insts.items(.tag)[value.index()] == .call and self.b.insts.items(.ty)[value.index()] == ty)
+        {
+            self.b.insts.items(.data)[value.index()].call.initializes = transfer;
+        }
     }
 
     /// Whether the value an expression yields is a place the program wrote in

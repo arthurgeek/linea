@@ -2720,6 +2720,13 @@ call. This removes a temporary and copy without changing MIR. Emission computes
 reachability over this resulting graph, whose terminal calls can bypass joins
 that remain reachable in the verifier's MIR graph.
 
+An internal aggregate call initializing a fresh local can also use that local
+as its result buffer. Lowering records the immediate transfer when it knows
+the destination cannot be named by the initializer. Emission checks the exact
+type and transfer, then omits the temporary and move. Initializing and
+replacing an existing place use different paths so a call can still read the
+old value of a place being replaced.
+
 `storage_addr` shares the raw-access address renderer: the verified integer
 base becomes a pointer, and a non-inbounds byte GEP applies the verified offset.
 This retains pointer provenance without promising non-overlap or no-wrap and
