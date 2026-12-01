@@ -52,7 +52,11 @@ RGBA palette. CPU frames reuse the OS threads in a Linea fiber loop. At native
 resolution, worker fibers compute directly into disjoint mutable views of the
 next framebuffer and join before it can be uploaded. Supersampling assembles
 the larger sample buffer before downsampling. SDL reuses its streaming texture
-at the same drawable size. The HUD reports the number of samples computed.
+at the same drawable size. On a viewport change, the native CPU renderer uses
+Float32 bounds to check whether every pixel reaches the 64-round limit.
+When the bounds prove it, workers fill the framebuffer with the limit color
+and the HUD reports zero per-pixel samples. Other viewports use the regular
+escape kernel.
 
 The test suites work on headless machines. The SDL library test presents and
 checks a known RGBA image in memory without requiring a GPU. The application

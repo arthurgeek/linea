@@ -666,11 +666,28 @@ let batches_per_worker: UInt64 = 12
 
 @copyable
 struct FrameKernel {
+    uniform_limit: Bool,
     periodic: Bool,
     profile: Bool,
 }
 
 fn write_view_rows(inout destination: mem.View[Pixel], axes: FrameAxes, colors: Palette, width: UInt64, first: UInt64, rows: UInt64, kernel: FrameKernel) -> TileTiming {
+    if kernel.uniform_limit {
+        let started: Option[time.Instant] = if kernel.profile {
+            .Some(time.Instant.now())
+        } else {
+            .None
+        }
+        let color = copy(colors[UInt64(fractal.round_limit())])
+        for index in UInt64(0)..destination.length() {
+            destination[index] = copy(color)
+        }
+        let palette_ns = match started {
+            Some(start) => start.elapsed().nanoseconds(),
+            None => UInt64(0),
+        }
+        return TileTiming { escape_ns = 0, palette_ns = palette_ns }
+    }
     var escape_ns = UInt64(0)
     var palette_ns = UInt64(0)
     for row in UInt64(0)..rows {
@@ -775,7 +792,8 @@ fn fill_frame_while[H, Present: inout fn() -> H](inout target: mem.Vec[Pixel], a
     (presented, timing, finished)
 }
 
-fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[Pixel], inout window: sdl.Window, completed: Option[(UInt64, UInt64, sdl.RenderMode)], axes: FrameAxes, colors: Palette, size: Dimensions, workers: UInt64, mode: sdl.RenderMode, profile: Bool, periodic: Bool, execution: io.Io) -> (Result[(), sdl.WindowError], TileTiming, time.Instant) {
+fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[Pixel], inout window: sdl.Window, completed: Option[(UInt64, UInt64, sdl.RenderMode)], axes: FrameAxes, colors: Palette, size: Dimensions, workers: UInt64, mode: sdl.RenderMode, kernel: FrameKernel, execution: io.Io) -> (Result[(), sdl.WindowError], TileTiming, time.Instant) {
+    let profile = kernel.profile
     var present = inout [inout window, read previous, completed, size, workers, mode, profile] || -> Result[(), sdl.WindowError] {
         match copy(completed) {
             Some((samples, elapsed, last_mode)) => {
@@ -794,7 +812,6 @@ fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[P
             None => .Ok(()),
         }
     }
-    let kernel = FrameKernel { periodic = periodic, profile = profile }
     with_cpu_axes(
         axes,
         mode == .Simd,
@@ -819,6 +836,7 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
     var completed: Option[(UInt64, UInt64, sdl.RenderMode)] = .None
     let colors = make_palette()
     var periodic = false
+    var uniform_limit = false
     var axes_for: Option[(fractal.Viewport, Dimensions)] = .None
     let worker_limit = env.available_parallelism()
     var cpu_execution: Option[io.Io] = .None
@@ -879,7 +897,8 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
         let refill = axes_for != .Some(copy(key))
         if refill {
             prepare_coordinates(&axes, view, sample.width, sample.height)?
-            periodic = probe_cycles(view, sample)
+            uniform_limit = !supersample && view.reaches_round_limit(sample.width, sample.height)
+            periodic = !uniform_limit && probe_cycles(view, sample)
             axes_for = .Some(key)
         }
         let axes_ns = started.elapsed().nanoseconds()
@@ -897,11 +916,12 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
                 view_size = .Some(copy(sample))
                 completed = .None
             }
+            let kernel = FrameKernel { uniform_limit = uniform_limit, periodic = periodic, profile = profile }
             let work_started = time.Instant.now()
             let (presented, timing, finished) = if render_first {
-                draw_previous_while_writing(&view_first, view_second, &window, completed, axes, colors, sample, worker_limit, mode, profile, periodic, execution)
+                draw_previous_while_writing(&view_first, view_second, &window, completed, axes, colors, sample, worker_limit, mode, kernel, execution)
             } else {
-                draw_previous_while_writing(&view_second, view_first, &window, completed, axes, colors, sample, worker_limit, mode, profile, periodic, execution)
+                draw_previous_while_writing(&view_second, view_first, &window, completed, axes, colors, sample, worker_limit, mode, kernel, execution)
             }
             presented?
             if profile {
@@ -909,7 +929,12 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
                 let TileTiming { escape_ns, palette_ns } = timing
                 io.eprintln("CPU profile ns: task wall {task_ns}, escape worker sum {escape_ns}, palette worker sum {palette_ns}, assemble 0 (direct pixel writes)")
             }
-            completed = .Some((width * height, finished.since(started).nanoseconds(), mode))
+            let samples_drawn = if uniform_limit {
+                UInt64(0)
+            } else {
+                width * height
+            }
+            completed = .Some((samples_drawn, finished.since(started).nanoseconds(), mode))
             render_first = !render_first
             continue
         }
@@ -1198,17 +1223,29 @@ test "joined framebuffer views preserve scalar pixels across resize and mode cha
     let wide = Dimensions { width = 539, height = 17 }
     let narrow = Dimensions { width = 7, height = 3 }
     let initial = fractal.Viewport.initial()
-    let frames = [(copy(initial), copy(wide)), (copy(view), wide), (view, copy(narrow)), (initial, narrow)]
+    let cusp = fractal.Viewport { center_real = 0.25, center_imaginary = 0.0, span = 0.001 }
+    let bulb = fractal.Viewport { center_real = -0.1225611668766536, center_imaginary = 0.7448617666197442, span = 0.001 }
+    let partial = Dimensions { width = 259, height = 207 }
+    let frames = [
+        (copy(initial), copy(wide), false),
+        (cusp, copy(partial), true),
+        (copy(view), wide, false),
+        (bulb, partial, true),
+        (view, copy(narrow), false),
+        (initial, narrow, false),
+    ]
     var output: mem.Vec[Pixel] = mem.Vec.new()
     defer release_view_pixels(output)
     let workers: UInt64 = 4
     let execution = io.Loop.open(carriers: workers).unwrap()
-    for (view, size) in frames {
+    for (view, size, should_fill) in frames {
+        let uniform_limit = view.reaches_round_limit(size.width, size.height)
+        testing.assert_eq(uniform_limit, should_fill, "viewport fill selection")?
         defer let axes = frame_coordinates(view, size.width, size.height).unwrap()
         defer let expected = cpu_pixels(view, size.width, size.height, false).unwrap()
         resize_view_pixels(&output, size.width * size.height).unwrap()
         for simd in [false, true] {
-            let kernel = FrameKernel { periodic = false, profile = simd }
+            let kernel = FrameKernel { uniform_limit = uniform_limit, periodic = false, profile = simd }
             let _ = with_cpu_axes(
                 axes,
                 simd,

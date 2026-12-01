@@ -341,7 +341,7 @@ bench "Mandelbrot window joined framebuffer SIMD boundary (1920 x 1536)" -> Resu
         },
     )?
     let colors = make_palette()
-    let kernel = FrameKernel { periodic = probe_cycles(view, size), profile = false }
+    let kernel = FrameKernel { uniform_limit = false, periodic = probe_cycles(view, size), profile = false }
     let batches = workers * batches_per_worker
     var output: mem.Vec[Pixel] = mem.Vec.new()
     defer release_view_pixels(output)

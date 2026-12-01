@@ -151,6 +151,51 @@ test "off-center zoom keeps the same point under the cursor" {
     testing.assert(zoomed.real_at_fraction(0.0, 2.0) > view.real_at_fraction(0.0, 2.0), "the visible interval did not shrink")?
 }
 
+struct Interval {
+    low: Float32,
+    high: Float32,
+}
+
+fn smaller(a: Float32, b: Float32) -> Float32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn larger(a: Float32, b: Float32) -> Float32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn square_bounds(x: Interval) -> Interval {
+    let low_squared = x.low * x.low
+    let high_squared = x.high * x.high
+    let low = if x.low <= 0.0 && x.high >= 0.0 {
+        0.0
+    } else {
+        smaller(low_squared, high_squared)
+    }
+    Interval { low = low, high = larger(low_squared, high_squared) }
+}
+
+fn imaginary_bounds(zr: Interval, zi: Interval, c: Interval) -> Interval {
+    let doubled_low = 2.0 * zr.low
+    let doubled_high = 2.0 * zr.high
+    let ll = doubled_low * zi.low
+    let lh = doubled_low * zi.high
+    let hl = doubled_high * zi.low
+    let hh = doubled_high * zi.high
+    Interval {
+        low = smaller(smaller(ll, lh), smaller(hl, hh)) + c.low,
+        high = larger(larger(ll, lh), larger(hl, hh)) + c.high,
+    }
+}
+
 @(copyable, derive(Equatable))
 pub struct Viewport {
     center_real: Float64,
@@ -183,6 +228,32 @@ impl Viewport {
     pub fn imaginary(self: Self, row: UInt64, height: UInt64) -> Float32 {
         let step = self.span / Float64(height)
         Float32(self.center_imaginary - (Float64(row) + 0.5 - Float64(height) * 0.5) * step)
+    }
+
+    // For a positive finite span the sampled axes are monotone. Each rounded
+    // operation encloses the corresponding Float32 recurrence when evaluated
+    // at its extrema, in the same order as escape_rounds.
+    pub fn reaches_round_limit(self: Self, width: UInt64, height: UInt64) -> Bool {
+        if width == 0 || height == 0 || !(self.span > 0.0) {
+            return false
+        }
+        let cr = Interval { low = self.real(0, width, height), high = self.real(width - 1, width, height) }
+        let ci = Interval { low = self.imaginary(height - 1, height), high = self.imaginary(0, height) }
+        if !(cr.low >= -2.0 && cr.high <= 2.0 && cr.low <= cr.high && ci.low >= -2.0 && ci.high <= 2.0 && ci.low <= ci.high) {
+            return false
+        }
+        var zr = Interval { low = 0.0, high = 0.0 }
+        var zi = Interval { low = 0.0, high = 0.0 }
+        for _round in UInt64(0)..UInt64(round_limit()) {
+            let r = square_bounds(zr)
+            let i = square_bounds(zi)
+            if !(r.high + i.high <= 4.0) {
+                return false
+            }
+            zi = imaginary_bounds(zr, zi, ci)
+            zr = Interval { low = r.low - i.high + cr.low, high = r.high - i.low + cr.high }
+        }
+        true
     }
 
     pub fn pan(self: Self, dx: Float32, dy: Float32, aspect: Float64) -> Self {
@@ -243,4 +314,18 @@ test "dragging moves the original point by the cursor displacement" {
     let imaginary_error = before.imaginary_at_fraction(0.375) - after.imaginary_at_fraction(0.5)
     testing.assert(real_error < 0.000001 && real_error > -0.000001, "dragging moved a point by the wrong horizontal distance")?
     testing.assert(imaginary_error < 0.000001 && imaginary_error > -0.000001, "dragging moved a point by the wrong vertical distance")?
+}
+
+test "whole viewport proof covers the cusp and period-3 bulb" {
+    let cusp = Viewport { center_real = 0.25, center_imaginary = 0.0, span = 0.001 }
+    let bulb = Viewport { center_real = -0.1225611668766536, center_imaginary = 0.7448617666197442, span = 0.001 }
+    let boundary = Viewport { center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.001 }
+    let exterior = Viewport { center_real = 2.01, center_imaginary = 0.0, span = 0.001 }
+    testing.assert(cusp.reaches_round_limit(1920, 1536), "every cusp pixel reaches the limit")?
+    testing.assert(bulb.reaches_round_limit(1920, 1536), "every period-3 bulb pixel reaches the limit")?
+    testing.assert(!boundary.reaches_round_limit(1920, 1536), "mixed boundary pixels need individual evaluation")?
+    testing.assert(!exterior.reaches_round_limit(1920, 1536), "exterior pixels escape")?
+    testing.assert(!Viewport.initial().reaches_round_limit(1920, 1536), "the opening view has many escape counts")?
+    testing.assert(!cusp.reaches_round_limit(0, 1536), "an empty viewport has no sample bounds")?
+    .Ok(())
 }
