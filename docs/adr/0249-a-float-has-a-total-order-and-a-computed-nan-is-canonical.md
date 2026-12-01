@@ -45,6 +45,12 @@ loads, stores, selects and bit casts, so a NaN's sign and payload are what the
 program made them. A select is exact, and folding it can produce only the
 canonical NaN, so the no-fast-math rule holds.
 
+Canonicalization can be omitted when the compiler proves that the NaN's
+representation cannot reach an observer. Arithmetic, float-width conversions
+and partial-order comparisons depend only on the fact that the operand is a
+NaN. A value whose bits can escape through a return, call or storage still
+requires the canonical representation at the originating arithmetic operation.
+
 **A float that crosses from C is canonicalised where it crosses**, by the same
 select: an `extern`'s `Float64` result, a `Float64` parameter of a callback or
 an `export` that C calls, and a `Float64` C leaves behind an `inout`

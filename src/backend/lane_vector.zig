@@ -130,6 +130,7 @@ pub const Operations = struct {
     width: u32,
     temporary: *u64,
     prefix: ?mir.BlockId = null,
+    observe_float_bits: bool = true,
 
     pub fn fresh(self: *Operations, ty: TypeId, role: lanes.Role) Value {
         const result = if (self.prefix) |header|
@@ -327,10 +328,10 @@ pub const Operations = struct {
             },
             .float_extend, .float_truncate => {
                 const value = operands[0].?;
-                const raw = self.fresh(result.ty, role);
+                const raw = if (self.observe_float_bits) self.fresh(result.ty, role) else result;
                 var from_buffer: [40]u8 = undefined;
                 try self.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ raw.text(), if (tag == .float_extend) "extf" else "truncf", value.text(), self.valueType(&from_buffer, value), ty });
-                try self.canonical(result, raw);
+                if (self.observe_float_bits) try self.canonical(result, raw);
             },
             .bit_cast => {
                 const value = operands[0].?;
@@ -368,7 +369,7 @@ pub const Operations = struct {
                     try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), operation, a.text(), b.text(), ty });
                     return;
                 }
-                const raw = self.fresh(result.ty, role);
+                const raw = if (self.observe_float_bits) self.fresh(result.ty, role) else result;
                 const operation = switch (tag) {
                     .add => "addf",
                     .sub => "subf",
@@ -377,7 +378,7 @@ pub const Operations = struct {
                     else => unreachable,
                 };
                 try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ raw.text(), operation, a.text(), b.text(), ty });
-                try self.canonical(result, raw);
+                if (self.observe_float_bits) try self.canonical(result, raw);
             },
             .neg => try self.w.print("    {s} = arith.negf {s} : {s}\n", .{ result.text(), operands[0].?.text(), ty }),
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
@@ -550,6 +551,76 @@ pub fn computation(operations: *Operations, f: *const mir.Mir, id: mir.InstId, r
     return null;
 }
 
+/// A canonicalized result and its raw NaN have the same behavior in ordinary
+/// arithmetic and partial-order comparisons. Loads, joins and negation can
+/// carry a difference to an observer. Walk those backwards from all other
+/// uses. Local stores are already represented by exact reaching snapshots.
+fn observeFloatBits(gpa: std.mem.Allocator, f: *const mir.Mir, plan: *const lanes.FunctionPlan) ![]bool {
+    const observed = try gpa.alloc(bool, f.insts.len);
+    errdefer gpa.free(observed);
+    @memset(observed, false);
+    const joins = try gpa.alloc(bool, plan.joins.len);
+    defer gpa.free(joins);
+    @memset(joins, false);
+    var pending: std.ArrayList(lanes.SourceValue) = .empty;
+    defer pending.deinit(gpa);
+    for (plan.blocks) |block| {
+        const terminal = f.terminatorOf(block);
+        if (f.tagOf(terminal) == .ret) {
+            const returned = f.unaryOf(terminal);
+            if (returned != .none and f.typeOf(returned).isFloat())
+                try pending.append(gpa, .{ .instruction = returned });
+        }
+        for (f.instsOf(block)) |id| {
+            if (plan.omits(id)) continue;
+            switch (f.tagOf(id)) {
+                .load,
+                .store,
+                .neg,
+                .add,
+                .sub,
+                .mul,
+                .div,
+                .float_extend,
+                .float_truncate,
+                .cmp_eq,
+                .cmp_ne,
+                .cmp_lt,
+                .cmp_le,
+                .cmp_gt,
+                .cmp_ge,
+                => continue,
+                else => {},
+            }
+            var scratch: [6]mir.InstId = undefined;
+            const refs = f.operandRefs(id, &scratch);
+            for ([2][]const mir.InstId{ refs.fixed, refs.args }) |run|
+                for (run) |operand| if (operand != .none and f.typeOf(operand).isFloat()) {
+                    try pending.append(gpa, .{ .instruction = operand });
+                };
+        }
+    }
+    while (pending.pop()) |source| switch (source) {
+        .parameter => {},
+        .instruction => |id| {
+            if (plan.omits(id) or observed[id.index()]) continue;
+            observed[id.index()] = true;
+            switch (f.tagOf(id)) {
+                .load => try pending.append(gpa, plan.loads[id.index()].?),
+                .neg => try pending.append(gpa, .{ .instruction = f.unaryOf(id) }),
+                else => {},
+            }
+        },
+        .join => |id| {
+            if (joins[id.index()]) continue;
+            joins[id.index()] = true;
+            const join = plan.joins[id.index()];
+            for (plan.incoming[join.start..join.end]) |input| try pending.append(gpa, input.value);
+        },
+    };
+    return observed;
+}
+
 const Function = struct {
     gpa: std.mem.Allocator,
     w: *std.Io.Writer,
@@ -560,6 +631,7 @@ const Function = struct {
     f: *const mir.Mir,
     width: u32,
     namespace: ?Namespace,
+    observed_float_bits: []const bool,
     values: []?Value,
     joins: []?Value,
     masks: []?Value,
@@ -575,7 +647,8 @@ const Function = struct {
     fn init(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, recipe: *const lanes.Recipe, width: u32, namespace: ?Namespace, bounded: bool) !Function {
         const f = module.functionOf(recipe.function);
         const plan = &report.plans[recipe.plan.index()];
-        var result: Function = .{ .gpa = gpa, .w = w, .module = module, .report = report, .recipe = recipe, .plan = plan, .f = f, .width = width, .namespace = namespace, .values = &.{}, .joins = &.{}, .masks = &.{}, .true_edges = &.{}, .false_edges = &.{} };
+        const observed_float_bits = try observeFloatBits(gpa, f, plan);
+        var result: Function = .{ .gpa = gpa, .w = w, .module = module, .report = report, .recipe = recipe, .plan = plan, .f = f, .width = width, .namespace = namespace, .observed_float_bits = observed_float_bits, .values = &.{}, .joins = &.{}, .masks = &.{}, .true_edges = &.{}, .false_edges = &.{} };
         errdefer result.deinit();
         if (bounded and plan.may_iterate) result.budget = Value.named("%lane_budget", .{}, .u64, .uniform);
         result.values = try gpa.alloc(?Value, f.insts.len);
@@ -595,6 +668,7 @@ const Function = struct {
         return result;
     }
     fn deinit(self: *Function) void {
+        self.gpa.free(self.observed_float_bits);
         self.arithmetic_failures.deinit(self.gpa);
         inline for (.{ "values", "joins", "masks", "true_edges", "false_edges" }) |field| self.gpa.free(@field(self, field));
     }
@@ -756,6 +830,7 @@ const Function = struct {
                     },
                 };
                 var operations = self.primitiveEmitter();
+                operations.observe_float_bits = self.observed_float_bits[id.index()];
                 if (try computation(&operations, self.f, id, result, operands, self.arithmetic_failures.getPtr(id))) |failure|
                     try recordFailure(&operations, &self.failed, self.active, failure);
             },

@@ -1,0 +1,56 @@
+import std.bench
+import std.mem
+
+fn compare_after_loop(start: Float32) -> Float32 {
+    var remaining = start
+    var value = Float32(0.0)
+    while remaining > 0.0 {
+        value = value / (remaining - 1.0)
+        remaining -= 1.0
+    }
+    if value > 0.0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn return_negated_nan(value: Float32) -> Float32 {
+    let result = value / value
+    return -result
+}
+
+fn classify(values: [Float32; 9]) -> [Float32; 9] {
+    var result: [Float32; 9] = mem.filled(0.0)
+    for index in UInt64(0)..9 {
+        result[index] = compare_after_loop(values[index])
+    }
+    result
+}
+
+fn negate(values: [Float32; 9]) -> [Float32; 9] {
+    var result: [Float32; 9] = mem.filled(0.0)
+    for index in UInt64(0)..9 {
+        result[index] = return_negated_nan(values[index])
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    let input: @simd [Float32; 9] = bench.black_box([Float32(0.0), 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0, 0.0])
+    if classify(input) != mem.filled(0.0) {
+        return 1
+    }
+    let negated = negate(input)
+    for index in UInt64(0)..9 {
+        let expected = if input[index] == 0.0 {
+            UInt32(4290772992)
+        } else {
+            UInt32(3212836864)
+        }
+        if negated[index].to_bits() != expected {
+            return 2
+        }
+    }
+    0
+}
