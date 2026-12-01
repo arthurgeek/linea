@@ -257,6 +257,10 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
                     module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or !lanes.scalarValue(f.typeOf(access.instruction)) or
                     access.storage.index() >= f.param_count or size < 8 or fields.descriptor_bytes != size or fields.base_offset > size - 8 or fields.length_offset > size - 8 or
                     f.slotRoleOf(access.storage) != .managed_address or f.tagOf(access.address) != .storage_addr) return .{ .row = row, .reason = .access };
+                if (fields.shift) |shift| {
+                    if (shift.index() >= f.param_count or f.locals[shift.index()] != .u64 or f.slotRoleOf(shift) != .value)
+                        return .{ .row = row, .reason = .access };
+                }
                 if (access.writes) {
                     if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
                 } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
@@ -513,12 +517,25 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
         }
         const actual = interval.?;
         const first = access.firstBorrowedIndex(region.first, region.count).?;
-        const end = if (access.offset == 0) actual.end else end: {
+        var end = if (access.offset == 0) actual.end else end: {
             const start = try guardConstant(operations, first);
             const exclusive = operations.fresh(.u64, .uniform);
             try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ exclusive.text(), start.text(), actual.count.text() });
             break :end exclusive;
         };
+        var shift: ?vector.Value = null;
+        if (fields.shift) |local| {
+            // Read the slot at entry, as the replaced loop loads would.
+            const value = operations.fresh(.u64, .uniform);
+            try w.print("    {s} = llvm.load %s{d} : !llvm.ptr -> i64\n", .{ value.text(), local.index() });
+            const shifted_end = operations.fresh(.u64, .uniform);
+            const index_fits = operations.fresh(.bool_, .uniform);
+            try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ shifted_end.text(), value.text(), end.text() });
+            try w.print("    {s} = arith.cmpi uge, {s}, {s} : i64\n", .{ index_fits.text(), shifted_end.text(), end.text() });
+            all_fit = try joinGuard(operations, all_fit, index_fits);
+            end = shifted_end;
+            shift = value;
+        }
         const descriptor = operations.fresh(.u64, .uniform);
         const base_offset = operations.fresh(.u64, .uniform);
         const length_offset = operations.fresh(.u64, .uniform);
@@ -536,7 +553,6 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
         try w.print("    {s} = llvm.getelementptr {s}[{s}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ length_field.text(), descriptor.text(), length_offset.text() });
         try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ base.text(), base_field.text() });
         try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ length.text(), length_field.text() });
-        try w.print("    %l{d}_slice_base{d} = llvm.inttoptr {s} : i64 to !llvm.ptr\n", .{ header, id, base.text() });
         try w.print("    {s} = arith.constant {d} : i64\n", .{ limit.text(), @as(i64, @bitCast(std.math.maxInt(u64) / access.bytes)) });
         try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ extent_fits.text(), length.text(), limit.text() });
         try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ end_fits.text(), end.text(), length.text() });
@@ -553,13 +569,21 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
         try w.print("    {s} = arith.subi {s}, {s} : i64\n", .{ final_base.text(), max.text(), end_bytes.text() });
         try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ no_wrap.text(), base.text(), final_base.text() });
         all_fit = try joinGuard(operations, all_fit, no_wrap);
+        const shifted_base = if (shift) |value| address: {
+            const bytes = operations.fresh(.u64, .uniform);
+            const address = operations.fresh(.u64, .uniform);
+            try w.print("    {s} = arith.muli {s}, {s} : i64\n", .{ bytes.text(), value.text(), stride.text() });
+            try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ address.text(), base.text(), bytes.text() });
+            break :address address;
+        } else base;
+        try w.print("    %l{d}_slice_base{d} = llvm.inttoptr {s} : i64 to !llvm.ptr\n", .{ header, id, shifted_base.text() });
         if (borrowed_writes) {
             const size = operations.fresh(.u64, .uniform);
             const descriptor_start = operations.fresh(.u64, .uniform);
-            const start = if (first == 0) base else start: {
+            const start = if (first == 0) shifted_base else start: {
                 const address = operations.fresh(.u64, .uniform);
                 const first_bytes = try guardConstant(operations, first *% access.bytes);
-                try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ address.text(), base.text(), first_bytes.text() });
+                try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ address.text(), shifted_base.text(), first_bytes.text() });
                 break :start address;
             };
             try w.print("    {s} = arith.muli {s}, {s} : i64\n", .{ size.text(), actual.count.text(), stride.text() });

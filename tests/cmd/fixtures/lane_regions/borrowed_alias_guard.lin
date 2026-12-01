@@ -1,9 +1,9 @@
 import std.mem
 
-fn update(inout destination: mem.View[Float32], source: mem.Slice[Float32], active: UInt64)
+fn update(inout destination: mem.View[Float32], source: mem.Slice[Float32], active: UInt64, first: UInt64)
 where requires(active <= 17) {
     for index in UInt64(0)..active {
-        destination[index] = source[index + 1] * 2.0
+        destination[first + index] = source[index + 1] * 2.0
     }
 }
 
@@ -12,7 +12,7 @@ fn main() -> UInt8 {
     let source = input.as_slice()
     defer var storage: mem.Vec[Float32] = mem.Vec.filled(17, Float32(0.0)).unwrap()
     var write = inout [source] |inout _left: mem.View[Float32], inout right: mem.View[Float32]| {
-        update(&right, source, 17)
+        update(&right, source, 17, 0)
     }
     &storage.split(0, &write)
     for index in UInt64(0)..17 {

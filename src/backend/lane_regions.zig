@@ -17,7 +17,12 @@ pub const Sequential = union(enum) {
 pub const Access = struct {
     pub const Origin = enum { fresh_local, readonly_parameter, mutable_parameter };
     pub const Cell = struct { storage: mir.LocalId, offset: i128 };
-    pub const Borrowed = struct { base_offset: u64, length_offset: u64, descriptor_bytes: u64 };
+    pub const Borrowed = struct {
+        base_offset: u64,
+        length_offset: u64,
+        descriptor_bytes: u64,
+        shift: ?mir.LocalId = null,
+    };
     pub const Indexed = struct {
         index: mir.InstId,
         check: mir.InstId,
@@ -467,7 +472,7 @@ const BorrowedAccess = struct {
     storage: mir.LocalId,
     fields: Access.Borrowed,
     index: mir.InstId,
-    control: [21]mir.InstId,
+    control: [24]mir.InstId,
 };
 
 fn descriptorField(f: *const mir.Mir, id: mir.InstId) ?struct { local: mir.LocalId, offset: u64, address: mir.InstId, base: mir.InstId } {
@@ -487,6 +492,29 @@ fn checkedScale(f: *const mir.Mir, product: mir.InstId, bytes: u64, checks: *con
     const pair = f.binaryOf(product);
     if (f.tagOf(pair.rhs) != .constant or f.constantOf(pair.rhs) != bytes) return null;
     return .{ .check = check, .input = pair.lhs };
+}
+
+const ShiftedIndex = struct {
+    local: mir.LocalId,
+    load: mir.InstId,
+    sum: mir.InstId,
+    index: mir.InstId,
+};
+
+fn shiftedIndex(f: *const mir.Mir, id: mir.InstId, checks: *const AddressChecks) ?ShiftedIndex {
+    if (f.tagOf(id) != .check or f.typeOf(id) != .u64) return null;
+    const check = f.checkOf(id);
+    if (check.kind != .overflow or f.tagOf(check.value) != .add or
+        checks.overflow.get(check.value) != id) return null;
+    const sum = f.binaryOf(check.value);
+    const operands = [_]mir.InstId{ sum.lhs, sum.rhs };
+    for (operands, 0..) |load, ordinal| {
+        if (f.tagOf(load) != .load or f.typeOf(load) != .u64) continue;
+        const local = f.localOf(load);
+        if (local.index() >= f.param_count or f.slotRoleOf(local) != .value) continue;
+        return .{ .local = local, .load = load, .sum = check.value, .index = operands[1 - ordinal] };
+    }
+    return null;
 }
 
 /// The typed address has already been checked by the MIR verifier. Tie its
@@ -516,10 +544,16 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
     if (descriptor_size < 8 or base.offset > descriptor_size - 8 or length.offset > descriptor_size - 8) return null;
     const index_check = checks.indices.get(.{ .index = offset.input, .length = extent.input }) orelse return null;
     const alignment = if (raw.alignment_check != .none) f.checkOf(raw.alignment_check).value else .none;
+    const shift = shiftedIndex(f, offset.input, checks);
     return .{
         .storage = base.local,
-        .fields = .{ .base_offset = base.offset, .length_offset = length.offset, .descriptor_bytes = descriptor_size },
-        .index = offset.input,
+        .fields = .{
+            .base_offset = base.offset,
+            .length_offset = length.offset,
+            .descriptor_bytes = descriptor_size,
+            .shift = if (shift) |shifted| shifted.local else null,
+        },
+        .index = if (shift) |shifted| shifted.index else offset.input,
         .control = .{
             address,
             raw.address,
@@ -542,6 +576,9 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
             offset.check,
             index_check,
             f.checkOf(index_check).value,
+            if (shift) |shifted| shifted.load else .none,
+            if (shift) |shifted| shifted.sum else .none,
+            if (shift != null) offset.input else .none,
         },
     };
 }
@@ -878,6 +915,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         const expression = prepared.linear(proof.index) orelse return refused(&report, .unsupported_access, id);
                         if (expression.stride != 1 or exposed[proof.storage.index()] or
                             loop_stores[proof.storage.index()] != .none) return refused(&report, .unsupported_access, id);
+                        if (proof.fields.shift) |shift| {
+                            if (exposed[shift.index()] or loop_stores[shift.index()] != .none)
+                                return refused(&report, .unsupported_access, id);
+                        }
                         const bytes = module.layoutOf(f.typeOf(id)).size;
                         const displacement = @mulWithOverflow(expression.offset, @as(i128, bytes));
                         if (displacement[1] != 0) return refused(&report, .unsupported_access, id);
