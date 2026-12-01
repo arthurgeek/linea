@@ -163,7 +163,7 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(workflow);
     const sanitize = try workflowJob(workflow, "sanitize");
-    try testing.expectEqualStrings("timeout-minutes: 120", try onlyLineWith(sanitize, "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: 75", try onlyLineWith(sanitize, "timeout-minutes:"));
     try testing.expect(std.mem.indexOf(u8, sanitize, "run: .github/scripts/resource-log.sh start") != null);
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
@@ -175,6 +175,21 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     try testing.expect(std.mem.indexOf(u8, saved, "if: always()") != null);
     try testing.expect(std.mem.indexOf(u8, saved, "resource-log-${{ github.job }}-${{ matrix.sanitizer }}-${{ github.run_attempt }}") != null);
     try testing.expect(std.mem.indexOf(u8, saved, "path: ${{ runner.temp }}/resource.log") != null);
+}
+
+test "CI disables hosted crash collection before running fault tests" {
+    const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(workflow);
+    for ([_][]const u8{ "check", "optimised-unit", "optimised-corpus", "sanitize" }) |name| {
+        const job = try workflowJob(workflow, name);
+        const setup = try stepText(job, "Disable runner core dumps");
+        try testing.expectEqualStrings(
+            "- name: Disable runner core dumps\n        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=",
+            std.mem.trimStart(u8, setup, " "),
+        );
+        const resources = try stepText(job, "Record runner resources");
+        try testing.expect(@intFromPtr(setup.ptr) < @intFromPtr(resources.ptr));
+    }
 }
 
 test "both Linux fiber ABIs execute strict kernel completion regressions" {

@@ -140,6 +140,13 @@ jobs:
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
 
+      # Fault tests deliberately terminate children by signal. Ubuntu's piped
+      # Apport handler ignores the shell's core size limit and spawned dozens
+      # of collectors on one run. An empty pattern with PID suffixing disabled
+      # leaves the signal intact and avoids collecting a dump on this runner.
+      - name: Disable runner core dumps
+        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
+
       # A runner that stops answering the server takes its job log with it, so
       # the memory, disk and largest processes are sampled every 20 seconds
       # into a file this job uploads, and each sample is echoed by the long
@@ -282,9 +289,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sanitize == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    # Cold runs include native runtime tests and compiler/runner builds before
-    # instrumented cases and transcripts. Leave room for that setup as well.
-    timeout-minutes: 120
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -328,6 +333,9 @@ jobs:
           restore-keys: |
             outcomes-${{ github.job }}-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
             outcomes-${{ github.job }}-${{ matrix.sanitizer }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
+
+      - name: Disable runner core dumps
+        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
 
       - name: Record runner resources
         run: .github/scripts/resource-log.sh start
@@ -448,6 +456,9 @@ jobs:
           restore-keys: |
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
+
+      - name: Disable runner core dumps
+        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
 
       # A runner that stops answering the server takes its job log with it, so
       # the memory, disk and largest processes are sampled every 20 seconds
@@ -586,6 +597,9 @@ jobs:
           restore-keys: |
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}-
             outcomes-${{ github.job }}-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
+
+      - name: Disable runner core dumps
+        run: sudo sysctl -w kernel.core_uses_pid=0 kernel.core_pattern=
 
       - name: Record runner resources
         run: .github/scripts/resource-log.sh start
@@ -744,8 +758,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sweep == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    # Include the release-runner build as well as every dimension's samples.
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
