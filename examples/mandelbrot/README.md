@@ -17,10 +17,9 @@ The HUD reports the active backend, CPU worker limit, physical drawable size,
 sample count, and generation and upload times. Render FPS measures the
 interval between presentations of newly computed frames. At native resolution,
 CPU rendering uses two framebuffers so workers can compute the next frame
-while SDL uploads and presents the previous one. For views away from
-the real axis, CPU workers write whole RGBA pixels into disjoint row
-ranges of the next framebuffer. The window reads that same storage for
-upload. Views centered on the real axis render one half and reflect it.
+while SDL uploads and presents the previous one. CPU workers write whole RGBA
+pixels into disjoint row ranges of the next framebuffer at every viewport.
+The window reads that same storage for upload.
 The renderer generates native-resolution frames continuously while the
 window is visible. Rendering pauses when minimized.
 
@@ -50,14 +49,10 @@ The application drains queued input before computing the next frame. The last
 complete image stays on screen while the next one is prepared. The CPU path
 prepares axis coordinates once per viewport and sample size and uses a prepared
 RGBA palette. CPU frames reuse the OS threads in a Linea fiber loop. At native
-resolution, worker fibers copy finished tiles to a retained framebuffer using
-owned write handles. Writers lock the row bands their tiles touch. The window
-thread uploads the frame after the workers join. Supersampling assembles the
-larger sample buffer before downsampling.
-SDL reuses its streaming texture at the same drawable size.
-When the viewport is centered on the real axis, conjugate rows share their
-escape counts. The renderer computes one half and writes both halves at
-native resolution. The HUD reports the number of samples actually computed.
+resolution, worker fibers compute directly into disjoint mutable views of the
+next framebuffer and join before it can be uploaded. Supersampling assembles
+the larger sample buffer before downsampling. SDL reuses its streaming texture
+at the same drawable size. The HUD reports the number of samples computed.
 
 The test suites work on headless machines. The SDL library test presents and
 checks a known RGBA image in memory without requiring a GPU. The application

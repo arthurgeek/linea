@@ -810,17 +810,13 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
     defer var axes = empty_axes()
     defer var samples: mem.Vec[UInt8] = mem.Vec.new()
     defer var pixels: mem.Vec[UInt8] = mem.Vec.new()
-    defer var direct_first = sdl.FrameBuffer.empty()
-    defer var direct_second = sdl.FrameBuffer.empty()
     var view_first: mem.Vec[Pixel] = mem.Vec.new()
     defer release_view_pixels(view_first)
     var view_second: mem.Vec[Pixel] = mem.Vec.new()
     defer release_view_pixels(view_second)
     var view_size: Option[Dimensions] = .None
-    var reflected_frame: Option[Bool] = .None
     var render_first = true
     var completed: Option[(UInt64, UInt64, sdl.RenderMode)] = .None
-    var direct_size: Option[Dimensions] = .None
     let colors = make_palette()
     var periodic = false
     var axes_for: Option[(fractal.Viewport, Dimensions)] = .None
@@ -892,77 +888,28 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
         }
         let execution = copy(cpu_execution).unwrap_or(io.system())
         if !supersample && mode != .Vulkan {
-            let mirror_rows = view.reflects_rows()
-            if reflected_frame != .Some(mirror_rows) {
-                reflected_frame = .Some(mirror_rows)
-                completed = .None
-            }
             if profile {
                 io.eprintln("Frame profile ns: axes {axes_ns}, axes rebuilt {refill}")
             }
-            if !mirror_rows {
-                if view_size != .Some(copy(sample)) {
-                    resize_view_pixels(&view_first, width * height)?
-                    resize_view_pixels(&view_second, width * height)?
-                    view_size = .Some(copy(sample))
-                    completed = .None
-                }
-                let work_started = time.Instant.now()
-                let (presented, timing, finished) = if render_first {
-                    draw_previous_while_writing(&view_first, view_second, &window, completed, axes, colors, sample, worker_limit, mode, profile, periodic, execution)
-                } else {
-                    draw_previous_while_writing(&view_second, view_first, &window, completed, axes, colors, sample, worker_limit, mode, profile, periodic, execution)
-                }
-                presented?
-                if profile {
-                    let task_ns = finished.since(work_started).nanoseconds()
-                    let TileTiming { escape_ns, palette_ns } = timing
-                    io.eprintln("CPU profile ns: task wall {task_ns}, escape worker sum {escape_ns}, palette worker sum {palette_ns}, assemble 0 (direct pixel writes)")
-                }
-                completed = .Some((width * height, finished.since(started).nanoseconds(), mode))
-                render_first = !render_first
-                continue
-            }
-            if direct_size != .Some(copy(sample)) {
-                &direct_first.resize(width, height)?
-                &direct_second.resize(width, height)?
-                direct_size = .Some(copy(sample))
+            if view_size != .Some(copy(sample)) {
+                resize_view_pixels(&view_first, width * height)?
+                resize_view_pixels(&view_second, width * height)?
+                view_size = .Some(copy(sample))
                 completed = .None
             }
-            let (target, previous) = if render_first {
-                (borrow direct_first, borrow direct_second)
+            let work_started = time.Instant.now()
+            let (presented, timing, finished) = if render_first {
+                draw_previous_while_writing(&view_first, view_second, &window, completed, axes, colors, sample, worker_limit, mode, profile, periodic, execution)
             } else {
-                (borrow direct_second, borrow direct_first)
+                draw_previous_while_writing(&view_second, view_first, &window, completed, axes, colors, sample, worker_limit, mode, profile, periodic, execution)
             }
-            let samples_drawn = width * sampled_rows(height, mirror_rows)
-            var present_frame = inout [inout window, previous, completed, mode, worker_limit, profile] || -> Result[(), sdl.WindowError] {
-                match copy(completed) {
-                    Some((samples_drawn, elapsed, completed_mode)) => {
-                        if completed_mode != mode {
-                            return .Ok(())
-                        }
-                        let stats = sdl.FrameStats {
-                            samples = samples_drawn,
-                            generation_ns = elapsed,
-                            worker_limit = worker_limit,
-                            supersample = false,
-                            profile = profile,
-                        }
-                        &window.draw_frame(*previous, completed_mode, stats)
-                    },
-                    None => .Ok(()),
-                }
+            presented?
+            if profile {
+                let task_ns = finished.since(work_started).nanoseconds()
+                let TileTiming { escape_ns, palette_ns } = timing
+                io.eprintln("CPU profile ns: task wall {task_ns}, escape worker sum {escape_ns}, palette worker sum {palette_ns}, assemble 0 (direct pixel writes)")
             }
-            let (present, finished) = with_cpu_axes(
-                axes,
-                mode == .Simd,
-                inout [inout present_frame, target, colors, sample, profile, execution, mirror_rows, periodic] |coordinates| {
-                    write_cpu_frame_while(*target, coordinates, colors, sample, profile, execution, mirror_rows, &present_frame, periodic: periodic)
-                },
-            )?
-            present?
-            let elapsed = finished.since(started).nanoseconds()
-            completed = .Some((samples_drawn, elapsed, mode))
+            completed = .Some((width * height, finished.since(started).nanoseconds(), mode))
             render_first = !render_first
             continue
         }
@@ -1248,12 +1195,15 @@ test "exact cycles preserve the direct framebuffer for repeating and escaping la
 
 test "joined framebuffer views preserve scalar pixels across resize and mode changes" {
     let view = fractal.Viewport { center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.024 }
-    let sizes = [Dimensions { width = 539, height = 17 }, Dimensions { width = 7, height = 3 }]
+    let wide = Dimensions { width = 539, height = 17 }
+    let narrow = Dimensions { width = 7, height = 3 }
+    let initial = fractal.Viewport.initial()
+    let frames = [(copy(initial), copy(wide)), (copy(view), wide), (view, copy(narrow)), (initial, narrow)]
     var output: mem.Vec[Pixel] = mem.Vec.new()
     defer release_view_pixels(output)
     let workers: UInt64 = 4
     let execution = io.Loop.open(carriers: workers).unwrap()
-    for size in sizes {
+    for (view, size) in frames {
         defer let axes = frame_coordinates(view, size.width, size.height).unwrap()
         defer let expected = cpu_pixels(view, size.width, size.height, false).unwrap()
         resize_view_pixels(&output, size.width * size.height).unwrap()
