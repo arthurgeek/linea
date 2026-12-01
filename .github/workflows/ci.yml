@@ -282,7 +282,9 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sanitize == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    # Cold runs include native runtime tests and compiler/runner builds before
+    # instrumented cases and transcripts. Leave room for that setup as well.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -742,7 +744,8 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.sweep == 'run' && github.event_name != 'push' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Include the release-runner build as well as every dimension's samples.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 

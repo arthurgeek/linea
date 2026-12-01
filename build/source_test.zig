@@ -163,7 +163,7 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const workflow = try std.Io.Dir.cwd().readFileAlloc(testing.io, ".github/workflows/ci.yml", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(workflow);
     const sanitize = try workflowJob(workflow, "sanitize");
-    try testing.expectEqualStrings("timeout-minutes: 75", try onlyLineWith(sanitize, "timeout-minutes:"));
+    try testing.expectEqualStrings("timeout-minutes: 120", try onlyLineWith(sanitize, "timeout-minutes:"));
     try testing.expect(std.mem.indexOf(u8, sanitize, "run: .github/scripts/resource-log.sh start") != null);
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
