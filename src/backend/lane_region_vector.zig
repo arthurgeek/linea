@@ -583,7 +583,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         for (functions.plans) |plan| {
             if (!plan.may_iterate) continue;
             const initial = operations.fresh(.u64, .uniform);
-            try writer.print("    {s} = arith.constant 16384 : i64\n", .{initial.text()});
+            try writer.print("    {s} = arith.constant {d} : i64\n", .{ initial.text(), vector.speculation_budget });
             budget = initial;
             break;
         }

@@ -8,6 +8,7 @@ const floating = @import("floating.zig");
 const TypeId = @import("../sema/types.zig").TypeId;
 
 pub const ComputationError = std.mem.Allocator.Error || std.Io.Writer.Error;
+pub const speculation_budget: u64 = 16_384;
 pub const Error = ComputationError || error{
     InvalidShape,
     RefusedRecipe,
@@ -155,6 +156,9 @@ fn emitPairedRecipe(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mi
 
 fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Function, loop: @import("../mir/local_values.zig").Loop, returns: *[4]Value) Error!void {
     const first = &packets[0];
+    // The region starts a full budget, and every paired wrapper has only
+    // one iterative call. No caller can spend this budget before the leaf.
+    const bounded = if (lanes.divergentStepBound(first.module, first.plan, loop)) |bound| bound <= speculation_budget else false;
     const carried = first.plan.block_joins[first.plan.join_offsets[loop.header.index()]..first.plan.join_offsets[loop.header.index() + 1]];
     const stride = Function.DivergentState.carries.index() + carried.len;
     const state = try gpa.alloc(Value, 2 * stride);
@@ -174,7 +178,9 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     var operations = first.primitiveEmitter();
     const active = try first.boolean("ori", Function.divergentValue("test", 0, state[0]), Function.divergentValue("test", stride, state[stride]));
     const any = try operations.anyLane(active);
-    try w.print("      %pair_zero = arith.constant 0 : i64\n      %pair_more = arith.cmpi ne, %div_test3, %pair_zero : i64\n      %pair_enter = arith.andi {s}, %pair_more : i1\n      scf.condition(%pair_enter) ", .{any.text()});
+    if (!bounded)
+        try w.print("      %pair_zero = arith.constant 0 : i64\n      %pair_more = arith.cmpi ne, %div_test3, %pair_zero : i64\n      %pair_enter = arith.andi {s}, %pair_more : i1\n", .{any.text()});
+    try w.print("      scf.condition({s}) ", .{if (bounded) any.text() else "%pair_enter"});
     for (state, 0..) |value, i| {
         if (i != 0) try w.writeAll(", ");
         try w.writeAll(Function.divergentValue("test", i, value).text());
@@ -188,8 +194,10 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
         var buffer: [40]u8 = undefined;
         try w.print("{s}: {s}", .{ value.text(), first.valueType(&buffer, value.*) });
     }
-    try w.writeAll("):\n      %pair_one = arith.constant 1 : i64\n      %pair_remaining = arith.subi %div_body3, %pair_one : i64\n");
-    const remaining = Value.named("%pair_remaining", .{}, .u64, .uniform);
+    try w.writeAll("):\n");
+    if (!bounded)
+        try w.writeAll("      %pair_one = arith.constant 1 : i64\n      %pair_remaining = arith.subi %div_body3, %pair_one : i64\n");
+    const remaining = if (bounded) state[Function.DivergentState.budget.index()] else Value.named("%pair_remaining", .{}, .u64, .uniform);
     for (packets, 0..) |*packet, ordinal|
         try packet.stepDivergent(loop, carried, state[ordinal * stride ..][0..stride], remaining);
     try w.writeAll("      scf.yield ");
@@ -197,14 +205,20 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     try w.writeAll(" : ");
     try first.writeCarries(state, true);
     try w.writeAll("\n    }\n");
-    const zero = try operations.constantZero(.u64, .uniform);
-    try w.print("    %pair_exhausted = arith.cmpi eq, %pair_result#3, {s} : i64\n", .{zero.text()});
+    if (!bounded) {
+        const zero = try operations.constantZero(.u64, .uniform);
+        try w.print("    %pair_exhausted = arith.cmpi eq, %pair_result#3, {s} : i64\n", .{zero.text()});
+    }
     for (packets, 0..) |*packet, ordinal| {
         const offset = ordinal * stride;
         returns[ordinal * 2] = Value.named("%pair_result#{d}", .{offset + 1}, packet.f.return_type, .varying);
         var active_mask = Value.named("%pair_result#{d}", .{offset}, .bool_, .varying);
         active_mask.predicate_bits = state[offset].predicate_bits;
         var packet_operations = packet.primitiveEmitter();
+        if (bounded) {
+            returns[ordinal * 2 + 1] = try packet_operations.constantZero(.bool_, .varying);
+            continue;
+        }
         const exhausted = try packet_operations.promote(Value.named("%pair_exhausted", .{}, .bool_, .uniform), .varying);
         returns[ordinal * 2 + 1] = try combineMask(&packet_operations, "andi", try packet_operations.maskAs(active_mask, 1), exhausted);
     }

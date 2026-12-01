@@ -296,6 +296,11 @@ immutable reads. It stages the group's writes until both packets complete,
 and budget exhaustion replays the group from its first element in the
 original scalar traversal. The same planner-selected width applies to each
 of the two independent recurrences.
+When the paired leaf has an exact floating-point induction with a constant
+limit, the header guard and backedge prove how many steps can run. The
+bound includes the step that records the false guard. A leaf proved to
+finish within the initial budget needs only the activity test. Other
+paired leaves keep the countdown and ordered replay.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns

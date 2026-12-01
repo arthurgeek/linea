@@ -101,6 +101,60 @@ pub const FunctionPlan = struct {
         return if (self.counted) |loop| loop.omitted[instruction.index()] else false;
     }
 };
+
+fn instructionSource(f: *const mir.Mir, plan: *const FunctionPlan, id: mir.InstId) SourceValue {
+    return if (f.tagOf(id) == .load) plan.loads[id.index()].? else .{ .instruction = id };
+}
+
+fn floatLiteral(f: *const mir.Mir, value: SourceValue) ?f64 {
+    if (value != .instruction or f.tagOf(value.instruction) != .constant or !f.typeOf(value.instruction).isFloat()) return null;
+    return f.floatConstantOf(value.instruction);
+}
+
+fn exactCount(value: f64) ?u32 {
+    // Both Float32 and Float64 represent every integer in this range.
+    if (!(value >= 0 and value <= 0x1p24) or @trunc(value) != value) return null;
+    return @intFromFloat(value);
+}
+
+/// Bound the emitted divergent steps, including the final visit to the
+/// header which records a lane's exit. Every taken backedge must increment
+/// the same exact counter by one, and the false edge must leave the loop.
+pub fn divergentStepBound(module: *const mir.Module, plan: *const FunctionPlan, loop: local_values.Loop) ?u32 {
+    const f = module.functionOf(plan.function);
+    const terminal = f.terminatorOf(loop.header);
+    if (f.tagOf(terminal) != .branch) return null;
+    const branch = f.branchOf(terminal);
+    if (f.tagOf(f.terminatorOf(branch.else_block)) != .ret or f.tagOf(branch.cond) != .cmp_lt) return null;
+    const comparison = f.binaryOf(branch.cond);
+    const counter = instructionSource(f, plan, comparison.lhs);
+    if (counter != .join or !f.typeOf(comparison.lhs).isFloat()) return null;
+    const join = plan.joins[counter.join.index()];
+    if (join.block != loop.header or join.end != join.start + 2) return null;
+    const initial = plan.incoming[join.start];
+    const back = plan.incoming[join.start + 1];
+    if (initial.predecessor != f.entry or back.predecessor != loop.latch) return null;
+    const first = exactCount(floatLiteral(f, initial.value) orelse return null) orelse return null;
+    if (back.value != .instruction or f.tagOf(back.value.instruction) != .add) return null;
+    const update = f.binaryOf(back.value.instruction);
+    const lhs = instructionSource(f, plan, update.lhs);
+    const rhs = instructionSource(f, plan, update.rhs);
+    const increment = if (lhs == .join and lhs.join == counter.join) rhs else if (rhs == .join and rhs.join == counter.join) lhs else return null;
+    if ((floatLiteral(f, increment) orelse return null) != 1.0) return null;
+    const limit_source = instructionSource(f, plan, comparison.rhs);
+    const limit = floatLiteral(f, limit_source) orelse call: {
+        if (limit_source != .instruction or f.tagOf(limit_source.instruction) != .call) return null;
+        const target = plan.targets[limit_source.instruction.index()];
+        if (target == .none) return null;
+        const callee = module.functionOf(target);
+        const ret = callee.terminatorOf(callee.entry);
+        if (callee.param_count != 0 or callee.blocks.len != 1 or f.typeOf(comparison.rhs) != callee.return_type or callee.tagOf(ret) != .ret) return null;
+        break :call floatLiteral(callee, .{ .instruction = callee.unaryOf(ret) }) orelse return null;
+    };
+    const end = exactCount(limit) orelse return null;
+    return (end -| first) + 1;
+}
+
 pub const Recipe = struct {
     function: mir.FunctionId,
     plan: PlanId,

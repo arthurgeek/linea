@@ -106,6 +106,11 @@ interleave allowance at one. The timings measure frame generation.
 | Initial CPU SIMD | 6.67–6.75 ms | 6.02–6.08 ms |
 | Maximum-zoom boundary CPU SIMD | 28.58–28.61 ms | 19.03–19.54 ms |
 
+The exact escape-loop bound lets the compiler remove the paired countdown.
+Four matched boundary runs per build ranged from 19.44–21.95 ms with the
+countdown and 19.33–22.92 ms with the bound. These runs did not show a
+repeatable frame-generation speedup from the countdown removal alone.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching
