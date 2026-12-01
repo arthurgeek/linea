@@ -300,7 +300,7 @@ probe kept using the usual escape calculation and measured 92.03–92.83 FPS
 on the same build. A separate compiler suite was active during these
 measurements.
 
-Two later quiet window runs of the current renderer measured 102.68–102.78
+Two quiet window runs of the earlier tile-copy renderer measured 102.68–102.78
 FPS at the 2,400× boundary, with 9.54–9.56 ms median generation and a
 10.99–11.24 ms p90 between frame log arrivals. A prototype that lent disjoint framebuffer
 regions directly to workers measured 108.76–108.98 FPS with four row batches
@@ -315,11 +315,19 @@ generation. The tile-copy controls measured 100.76–102.84 FPS and
 11.12–11.95 ms to 13.45–14.03 ms. Both other tested views remained near
 120 FPS.
 
-A later scheduling sweep used SDL's own presentation timestamps. At the
-2,400× boundary, four row batches per available worker measured
-112.00–112.42 FPS, with a presentation-interval p90 of 9.17–9.21 ms.
-Twelve batches measured 113.97–114.38 FPS and 8.89–9.00 ms p90.
-The 100× boundary stayed near 120 FPS throughout.
+A scheduling experiment measured one fixed 2,400× boundary viewport at
+1920 × 1536, centered at `(-0.743643887037151, 0.13182590420533)`. Each
+trial discarded five warm-up frames and timed the next 120 using the
+intervals between SDL presentation returns. Four row batches per available
+worker measured 112.00–112.42 FPS in two trials, with a presentation-interval
+p90 of 9.17–9.21 ms. Twelve batches measured 113.97–114.38 FPS in two trials,
+with a p90 of 8.89–9.00 ms. The 100× boundary stayed near 120 FPS in that
+experiment.
+
+With local compiler tests also running, four trials on checkout `4b4bd8f2`
+measured 63–81 FPS on the same 2,400× boundary viewport and 116–120 FPS at
+100×. These results describe the selected viewports and machine load.
+Sustained 120 FPS at the deepest boundary remains a target.
 
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
