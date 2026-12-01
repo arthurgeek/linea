@@ -13,26 +13,27 @@ with Vulkan compute for GPU execution. Linea is unreleased and changes without n
 
 ## Showcase: GPU Mandelbrot in an SDL window
 
-The [Mandelbrot example](examples/mandelbrot/) renders at the SDL3 window's
-pixel size, including on HiDPI displays. Scroll over any point to zoom and
-drag to pan. Press **1** for CPU, **2** for Vulkan, or **3** for CPU with explicit
-SIMD. The CPU modes select workers automatically. The HUD reports the time
-and equivalent render FPS for the last fully generated and presented frame.
-The window's CPU and GPU modes use the same integer escape-count palette and
-skip points inside the main cardioid and period-2 bulb. The escape-count
-benchmark uses the full recurrence. SIMD lanes and GPU
-invocations can exit the loop at different iterations. Linea
-compiles the shader and the ordinary functions it calls to SPIR-V.
+The [Mandelbrot example](examples/mandelbrot/) opens in SIMD mode and renders
+at the SDL3 window's physical pixel size, including on HiDPI displays.
+Scroll at the cursor to zoom, drag to pan, and press **R** to reset.
+Press **1** for CPU, **2** for Vulkan, or **3** for CPU with explicit SIMD.
+The CPU modes select workers automatically and
+write into disjoint regions of the next frame while SDL presents the previous
+one. The HUD reports the active mode, drawable size, sample count, generation
+and upload times, and the cadence of newly computed frames.
 
-![Mandelbrot rendered by the Linea Vulkan compute shader in an SDL3 window](examples/mandelbrot/mandelbrot.png)
+All three modes use the same escape-count palette and skip the recurrence inside
+the main cardioid and period-2 bulb. SIMD lanes and GPU invocations can exit the
+loop at different iterations. The escape-count benchmarks use the full recurrence.
+
+![Mandelbrot rendered in CPU SIMD mode at 1920 × 1536, with the SDL3 controls and performance overlay](examples/mandelbrot/mandelbrot.png)
 
 ```sh
 nix develop -c linea run -O3 examples/mandelbrot
 ```
 
-Add `-- --simd` to start the window in CPU SIMD mode. Use `-- --simd --headless`
-to render and verify one image on an SDL memory surface. The interactive
-window generates frames continuously while visible.
+The window generates frames continuously while visible. Use `-- --headless` to render and verify one SIMD frame on an SDL
+memory surface, or `-- --profile` for per-stage window diagnostics.
 
 The [escape-count function](examples/mandelbrot/fractal/fractal.lin) uses
 mutable local values and an ordinary early exit.
