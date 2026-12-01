@@ -6035,7 +6035,7 @@ const RequestBody = struct {
                 try flow.views.borrowTarget(flow.gpa, result, value, target, origin);
                 try self.join(value, result);
             },
-            .grouped, .negate, .not, .marked, .dereference, .copy_, .panic, .from_end, .try_ => {
+            .grouped, .negate, .not, .marked, .dereference, .copy_, .panic, .from_end => {
                 switch (ast.exprTag(id)) {
                     .grouped, .copy_ => {},
                     .marked => flow.views.physicalRecipe(result, .observation),
@@ -6043,12 +6043,19 @@ const RequestBody = struct {
                 }
                 const value = try self.expr(ast.unaryOperand(id));
                 try self.join(value, result);
-                if (ast.exprTag(id) == .try_) {
-                    const mark = self.changes.items.len;
-                    try self.schedulesAt(id);
-                    // The deferred writes on failure do not reach success.
-                    try self.restore(mark);
+            },
+            .try_ => {
+                const operand = try self.expr(ast.unaryOperand(id));
+                const value = flow.values.by_fact.get(operand).?;
+                const carrier = RequestValues.ordinaryType(flow, flow.values.typeOf(value));
+                if (flow.out.pool.view().successVariantOf(carrier)) |variant| {
+                    const success: ComponentProjection = .{ .payload = .{ .variant = @enumFromInt(variant), .index = 0 } };
+                    try self.join(try self.projectExecutionSource(operand, success), result);
                 }
+                const mark = self.changes.items.len;
+                try self.schedulesAt(id);
+                // The deferred writes on failure do not reach success.
+                try self.restore(mark);
             },
             .field => {
                 const receiver = try self.expr(ast.unaryOperand(id));
