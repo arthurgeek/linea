@@ -835,6 +835,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     };
     for (cfg.reversePostorder()) |block| {
         const instructions = f.instsOf(block);
+        var pending_gather_check: mir.InstId = .none;
         for (instructions, 0..) |id, at| {
             if (!inside[block.index()]) {
                 if (f.tagOf(id) == .constant) roles[id.index()] = .uniform;
@@ -898,7 +899,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     const division_result = lanes.redundantDivisionCheck(f, id);
                     if (!prepared.safeCheck(id) and !division_result) {
                         const indexed_predicate = check.kind == .index_out_of_bounds and f.typeOf(id) == .bool_ and f.typeOf(check.value) == .bool_;
-                        if (!indexed_predicate and !lanes.packetCheck(f, id)) return refused(&report, .unsupported_operation, id);
+                        if (indexed_predicate) {
+                            if (pending_gather_check != .none) return refused(&report, .unsupported_operation, pending_gather_check);
+                            pending_gather_check = id;
+                        } else if (!lanes.packetCheck(f, id)) return refused(&report, .unsupported_operation, id);
                         try checked.append(retained, id);
                     }
                     roles[id.index()] = roles[check.value.index()] orelse return refused(&report, .unsupported_operation, id);
@@ -961,6 +965,8 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                             .position = @intCast(at),
                         };
                         if (access.checkedIndex(f) == null) return refused(&report, .unsupported_access, id);
+                        if (pending_gather_check != access.indexed.?.check) return refused(&report, .unsupported_operation, access.indexed.?.check);
+                        pending_gather_check = .none;
                     }
                     const uniform = access.uniformRead(f);
                     try accesses.append(retained, access);
@@ -1004,6 +1010,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 else => return refused(&report, .unsupported_operation, id),
             }
         }
+        if (pending_gather_check != .none) return refused(&report, .unsupported_operation, pending_gather_check);
         if (inside[block.index()] and block != header) {
             const terminal = f.terminatorOf(block);
             switch (f.tagOf(terminal)) {

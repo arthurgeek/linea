@@ -15686,7 +15686,7 @@ test "slow: simd known task map callbacks retain managed element request inputs"
             for (ast.blockStmts(ast.blockOf(body))) |statement| {
                 const data = ast.stmtData(statement);
                 if (data.name == .none or !std.mem.eql(u8, ast.tokenText(data.name), "requested")) continue;
-                requested_lambda = ast.call(data.init).args[2];
+                requested_lambda = ast.call(data.init).args[1];
             }
         }
         try testing.expect(requested_lambda != .none);
@@ -20846,7 +20846,7 @@ fn checkLaneVectorRecipes(gpa: std.mem.Allocator, module: *const @import("../mir
     }
 }
 
-test "lane function refusals retain selected source call paths for opaque effects traps and recursion" {
+test "lane functions retain selected source call paths and checked conversions" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -20873,18 +20873,25 @@ test "lane function refusals retain selected source call paths for opaque effect
     for (module.origins, 0..) |origin, ordinal| {
         if (origin.decl == .none) continue;
         const name = semantics.expanded.ast.tokenText(semantics.expanded.ast.declName(origin.decl));
-        const expected: lanes.Reason = if (std.mem.eql(u8, name, "unknown_outer")) .opaque_call else if (std.mem.eql(u8, name, "effect_outer")) .unsupported_memory else if (std.mem.eql(u8, name, "trap_outer")) .trapping_operation else if (std.mem.eql(u8, name, "recursive")) .recursive_call else if (std.mem.eql(u8, name, "loop_leaf")) .cyclic_control_flow else continue;
+        const conversion = std.mem.eql(u8, name, "trap_outer");
+        const expected: ?lanes.Reason = if (std.mem.eql(u8, name, "unknown_outer")) .opaque_call else if (std.mem.eql(u8, name, "effect_outer")) .unsupported_memory else if (std.mem.eql(u8, name, "recursive")) .recursive_call else if (std.mem.eql(u8, name, "loop_leaf")) .cyclic_control_flow else if (conversion) null else continue;
         var report = try lanes.analyze(gpa, &module, .at(@intCast(ordinal)), &.{.varying}, .{});
         defer report.deinit();
+        if (conversion) {
+            try testing.expect(report.outcome == .accepted);
+            try testing.expect(report.plans[report.recipes[report.roots[0].index()].plan.index()].may_fail);
+            observed += 1;
+            continue;
+        }
         try testing.expect(report.outcome == .refused);
         const failed = report.outcome.refused;
-        try testing.expectEqual(expected, failed.reason);
+        try testing.expectEqual(expected.?, failed.reason);
         try testing.expect(failed.function != .none);
         try testing.expect(failed.instruction != .none);
         const failed_function = module.functionOf(failed.function);
         try testing.expect(failed.instruction.index() < failed_function.insts.len);
         if (std.mem.eql(u8, name, "unknown_outer")) try testing.expectEqual(@as(usize, 2), failed.call_chain.len);
-        if (std.mem.eql(u8, name, "effect_outer") or std.mem.eql(u8, name, "trap_outer")) try testing.expectEqual(@as(usize, 1), failed.call_chain.len);
+        if (std.mem.eql(u8, name, "effect_outer")) try testing.expectEqual(@as(usize, 1), failed.call_chain.len);
         for (failed.call_chain) |edge| {
             const caller = module.functionOf(edge.function);
             try testing.expectEqual(@import("../mir/mir.zig").Inst.Tag.call, caller.tagOf(edge.instruction));
@@ -21337,12 +21344,9 @@ fn checkOrdinaryLaneRegions(check: ?LaneRegionFixtureCheck) !void {
         const edge = flow.cycle_edge orelse return error.MissingSourceLoop;
         var report = try @import("../backend/lane_regions.zig").analyze(testing.allocator, &module, owner, &flow, .{ .header = edge.to, .latch = edge.from }, .{});
         defer report.deinit();
-        if (std.mem.eql(u8, name, "blocked") or std.mem.eql(u8, name, "observed")) {
+        if (std.mem.eql(u8, name, "observed")) {
             try testing.expect(report.outcome == .refused);
-            if (std.mem.eql(u8, name, "blocked")) {
-                try testing.expect(report.outcome.refused.reason == .numerical);
-                try testing.expect(report.functions.?.outcome.refused.reason == .trapping_operation);
-            } else try testing.expect(report.outcome.refused.reason == .unsupported_control);
+            try testing.expect(report.outcome.refused.reason == .unsupported_control);
             rejected += 1;
             continue;
         }
@@ -21362,6 +21366,11 @@ fn checkOrdinaryLaneRegions(check: ?LaneRegionFixtureCheck) !void {
         }
         try testing.expect(report.functions != null);
         try testing.expect(report.functions.?.outcome == .accepted);
+        if (std.mem.eql(u8, name, "blocked")) {
+            try testing.expect(region.checked_calls);
+            selected += 1;
+            continue;
+        }
         try testing.expectEqual(@as(usize, 2), report.functions.?.recipes.len);
         if (check == null and selected == 0) {
             const Probe = struct {
@@ -21378,9 +21387,9 @@ fn checkOrdinaryLaneRegions(check: ?LaneRegionFixtureCheck) !void {
         requested += @intFromBool(function.loop_requests.len != 0);
         selected += 1;
     }
-    try testing.expectEqual(@as(usize, 3), selected);
+    try testing.expectEqual(@as(usize, 4), selected);
     try testing.expectEqual(@as(usize, 2), requested);
-    try testing.expectEqual(@as(usize, 2), rejected);
+    try testing.expectEqual(@as(usize, 1), rejected);
 }
 test "state transfer caller retains a field written only by an unread helper output" {
     var prefix = try LibraryPrefix.init(testing.allocator);
