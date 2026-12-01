@@ -22,7 +22,7 @@ fn main() -> UInt8 {
     ).unwrap()
     let double_increment: @simd [Float64; 3] = [4.0, 5.0, 6.0]
     let double_result = doubles[0] + double_increment
-    let answer: UInt8 = if single_result[0] == 5.0 && single_result[2] == 9.0 && singles[1][2] == 3.0 && double_result[0] == 5.0 && double_result[2] == 9.0 && doubles[0][2] == 3.0 {
+    let answer: UInt8 = if single_result[0] == 5.0 && single_result[1] == 7.0 && single_result[2] == 9.0 && singles[1][2] == 3.0 && double_result[0] == 5.0 && double_result[1] == 7.0 && double_result[2] == 9.0 && doubles[0][2] == 3.0 {
         0
     } else {
         1
