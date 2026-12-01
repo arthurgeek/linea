@@ -186,6 +186,11 @@ int main(int argc, char **argv) {
       unsigned next = 1;
       for (StringRef name : {"load", "neg", "ne", "le", "gt", "ge", "uno", "select", "store"})
         operations.push_back(op(next++, name, {}, "float", bits));
+      for (StringRef name : {"fptosi", "fptoui"}) {
+        auto conversion = op(next++, name, {}, "integer", 32);
+        conversion["source_bits"] = bits;
+        operations.push_back(std::move(conversion));
+      }
       (*strict.getArray("regions"))[0].getAsObject()->operator[]("ops") = std::move(operations);
       auto answer = invoke(strict);
       auto *rows = answer.getAsObject() ? answer.getAsObject()->getArray("regions") : nullptr;

@@ -201,13 +201,17 @@ fn validateRequest(gpa: Allocator, request: Request) !void {
                 (operation.kind == .integer and operation.bits != 1 and operation.bits != 8 and operation.bits != 16 and operation.bits != 32 and operation.bits != 64)) return error.InvalidRequest;
             const widening = std.mem.eql(u8, operation.name, "float_extend");
             const narrowing = std.mem.eql(u8, operation.name, "float_truncate");
-            const int_cast = std.mem.eql(u8, operation.name, "sitofp") or std.mem.eql(u8, operation.name, "uitofp");
-            if (widening or narrowing or int_cast) {
+            const from_integer = std.mem.eql(u8, operation.name, "sitofp") or std.mem.eql(u8, operation.name, "uitofp");
+            const to_integer = std.mem.eql(u8, operation.name, "fptosi") or std.mem.eql(u8, operation.name, "fptoui");
+            if (to_integer) {
+                const source = operation.source_bits orelse return error.InvalidRequest;
+                if (operation.kind != .integer or operation.bits == 1 or (source != 32 and source != 64)) return error.InvalidRequest;
+            } else if (widening or narrowing or from_integer) {
                 const source = operation.source_bits orelse return error.InvalidRequest;
                 if (operation.kind != .float or
                     (widening and (source != 32 or operation.bits != 64)) or
                     (narrowing and (source != 64 or operation.bits != 32)) or
-                    (int_cast and source != 8 and source != 16 and source != 32 and source != 64)) return error.InvalidRequest;
+                    (from_integer and source != 8 and source != 16 and source != 32 and source != 64)) return error.InvalidRequest;
             } else if (operation.source_bits != null) return error.InvalidRequest;
             for (operation.dependencies) |dependency| if (!operations.contains(dependency)) return error.InvalidRequest;
             const known = try operations.getOrPut(gpa, operation.id);

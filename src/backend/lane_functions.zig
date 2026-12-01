@@ -397,7 +397,8 @@ fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId)
         .add, .sub, .mul, .div, .rem, .neg => if ((ty.isFloat() and f.tagOf(id) != .rem) or integerArithmetic(f, id)) null else .trapping_operation,
         .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .float_extend, .float_truncate, .int_to_float, .bit_cast, .function_addr, .call, .call_indirect, .ret, .jump, .branch => null,
         .check => if (packetCheck(f, id)) null else .trapping_operation,
-        .float_to_int, .trap, .call_noreturn, .call_indirect_noreturn => .trapping_operation,
+        .float_to_int => if (ty.integerInfo() == null) .trapping_operation else null,
+        .trap, .call_noreturn, .call_indirect_noreturn => .trapping_operation,
         .addr_of, .borrow, .observe, .load_indirect, .store_indirect, .load_raw, .store_raw, .storage_addr, .field_addr, .copy_value, .move_value, .benchmark_barrier, .address_bits => .unsupported_memory,
         else => .unsupported_operation,
     };
@@ -692,7 +693,8 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
         for (f.instsOf(block)) |id| {
             if (counted) |loop| if (loop.omitted[id.index()]) continue;
             if (operationReason(module, f, id)) |reason| return .{ .refused = refusal(reason, function, id) };
-            may_fail = may_fail or (f.tagOf(id) == .check and !redundantConversionCheck(f, id)) or checkedDivision(f, id);
+            may_fail = may_fail or f.tagOf(id) == .float_to_int or
+                (f.tagOf(id) == .check and !redundantConversionCheck(f, id)) or checkedDivision(f, id);
         }
         const terminator = f.terminatorOf(block);
         if (operationReason(module, f, terminator)) |reason| return .{ .refused = refusal(reason, function, terminator) };
@@ -980,7 +982,7 @@ const Contexts = struct {
                             const pair = f.binaryOf(inst);
                             break :binary joined(row.instructions[pair.lhs.index()], row.instructions[pair.rhs.index()]);
                         },
-                        .neg, .float_extend, .float_truncate, .int_to_float, .bit_cast => row.instructions[f.unaryOf(inst).index()],
+                        .neg, .float_extend, .float_truncate, .int_to_float, .float_to_int, .bit_cast => row.instructions[f.unaryOf(inst).index()],
                         .check => row.instructions[f.checkOf(inst).value.index()],
                         else => unreachable,
                     };

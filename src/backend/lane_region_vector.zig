@@ -20,7 +20,9 @@ pub const Selection = struct {
 pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) bool {
     const region = selection.report.outcome.accepted;
     if (selection.stages != null or region.runtime_bound != null or region.conditional or
-        region.checked.len != 0 or !region.checked_calls or region.calls.len != 1) return false;
+        !region.checked_calls or region.calls.len != 1) return false;
+    const function = module.functionOf(selection.function);
+    for (region.checked) |id| if (function.tagOf(id) != .float_to_int) return false;
     if (selection.width > std.math.maxInt(u32) / 2 or selection.width < 2) return false;
     const group_width = selection.width * 2;
     if (region.count < group_width or region.count % group_width >= selection.width) return false;
@@ -741,7 +743,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 else => {
                     const operands: [2]?Value = switch (f.tagOf(id)) {
                         .constant => .{ null, null },
-                        .neg, .int_to_float, .float_extend, .float_truncate, .bit_cast => .{ values[f.unaryOf(id).index()].?, null },
+                        .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate => .{ values[f.unaryOf(id).index()].?, null },
                         else => blk: {
                             const pair = f.binaryOf(id);
                             break :blk .{ values[pair.lhs.index()].?, values[pair.rhs.index()].? };

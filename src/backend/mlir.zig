@@ -3556,7 +3556,7 @@ const FunctionEmitter = struct {
         const width = floatBitsOf(self.module.representationOf(mir.typeOf(operand)).computation) orelse return;
         const float_type = floatType(width);
         const signed = info.signedness == .signed;
-        const bounds = FloatToIntBounds.of(signed, info.bits, width);
+        const bounds = floating.FloatToIntBounds.of(signed, info.bits, width);
 
         const nan = self.fresh();
         try w.print("    %k{d} = arith.cmpf une, %v{d}, %v{d} : {s}", .{ nan, v, v, float_type });
@@ -3781,45 +3781,21 @@ test "emitted locations follow repeated and reordered Unicode source spans" {
     );
 }
 
-/// The values a float of `float_bits` bits truncates into an integer type
-/// from, as two exclusive bounds: the conversion traps at or above `upper`, and
-/// below `lower` -- or at it, unless `lower_inclusive`, where `lower` is the
-/// type's minimum itself because the value one below it is not exact.
-const FloatToIntBounds = struct {
-    upper: f64,
-    lower: f64,
-    lower_inclusive: bool,
-
-    fn of(signed: bool, integer_bits: u8, float_bits: u8) FloatToIntBounds {
-        const limits = TypeId.boundsOf(signed, integer_bits);
-        // `max + 1` and `min` are powers of two (or zero), so both are exact.
-        const upper: f64 = @floatFromInt(limits.max + 1);
-        const min: f64 = @floatFromInt(limits.min);
-        const significand_bits: u8 = if (float_bits == 32) 24 else 53;
-        // `min - 1` needs as many significant bits as the integer's magnitude.
-        const below_is_exact = !signed or integer_bits <= significand_bits;
-        return if (below_is_exact)
-            .{ .upper = upper, .lower = min - 1.0, .lower_inclusive = false }
-        else
-            .{ .upper = upper, .lower = min, .lower_inclusive = true };
-    }
-};
-
 test "a float truncates into an integer between exact bounds" {
-    const int32_from_float32 = FloatToIntBounds.of(true, 32, 32);
+    const int32_from_float32 = floating.FloatToIntBounds.of(true, 32, 32);
     try std.testing.expectEqual(@as(f64, 2147483648.0), int32_from_float32.upper);
     try std.testing.expectEqual(@as(f64, -2147483648.0), int32_from_float32.lower);
     try std.testing.expect(int32_from_float32.lower_inclusive);
-    const int32_from_float64 = FloatToIntBounds.of(true, 32, 64);
+    const int32_from_float64 = floating.FloatToIntBounds.of(true, 32, 64);
     try std.testing.expectEqual(@as(f64, -2147483649.0), int32_from_float64.lower);
     try std.testing.expect(!int32_from_float64.lower_inclusive);
-    try std.testing.expect(FloatToIntBounds.of(true, 64, 64).lower_inclusive);
-    const uint8 = FloatToIntBounds.of(false, 8, 32);
+    try std.testing.expect(floating.FloatToIntBounds.of(true, 64, 64).lower_inclusive);
+    const uint8 = floating.FloatToIntBounds.of(false, 8, 32);
     try std.testing.expectEqual(@as(f64, 256.0), uint8.upper);
     try std.testing.expectEqual(@as(f64, -1.0), uint8.lower);
     // Every bound is exact in the source width.
     for ([_]u8{ 32, 64 }) |float_bits| for ([_]u8{ 8, 16, 32, 64 }) |integer_bits| for ([_]bool{ false, true }) |signed| {
-        const bounds = FloatToIntBounds.of(signed, integer_bits, float_bits);
+        const bounds = floating.FloatToIntBounds.of(signed, integer_bits, float_bits);
         if (float_bits == 32) {
             try std.testing.expectEqual(bounds.upper, @as(f64, @as(f32, @floatCast(bounds.upper))));
             try std.testing.expectEqual(bounds.lower, @as(f64, @as(f32, @floatCast(bounds.lower))));

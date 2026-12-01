@@ -312,6 +312,10 @@ the induction before or after its update receives the corresponding exact
 floating-point value.
 Other result expressions retain the masked exit blend. Paired leaves without
 a sufficient bound keep the countdown and ordered replay.
+Checked float-to-integer conversions use the same truncation bounds as scalar
+emission. The vector emitter substitutes zero for invalid operands before
+conversion and records failures only for active lanes. A failing packet
+replays scalar execution to report the first NaN or out-of-range conversion.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns

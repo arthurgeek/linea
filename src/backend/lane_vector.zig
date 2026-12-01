@@ -389,7 +389,8 @@ pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?Capa
                 .store, .call, .call_indirect => true,
                 .add, .sub, .mul, .div, .rem, .neg => f.typeOf(id).isFloat() or lanes.integerArithmetic(f, id),
                 .check => lanes.packetCheck(f, id),
-                .int_to_float, .float_extend, .float_truncate, .bit_cast => true,
+                .int_to_float, .float_extend, .float_truncate => true,
+                .float_to_int => f.typeOf(id).integerInfo() != null,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => lanes.scalarValue(f.typeOf(f.binaryOf(id).lhs)),
                 else => false,
             };
@@ -894,6 +895,58 @@ fn integerCompare(operations: *Operations, predicate: []const u8, lhs: Value, rh
     return result;
 }
 
+fn floatBound(operations: *Operations, value: Value, ty: []const u8, bound: f64) std.Io.Writer.Error!Value {
+    const result = operations.fresh(value.ty, value.role);
+    const bits = floating.constantBits(bound, value.ty.floatBits().?);
+    if (value.role == .varying)
+        try operations.w.print("    {s} = arith.constant dense<0x{X}> : {s}\n", .{ result.text(), bits, ty })
+    else
+        try operations.w.print("    {s} = arith.constant 0x{X} : {s}\n", .{ result.text(), bits, ty });
+    return result;
+}
+
+fn floatToInteger(operations: *Operations, result: Value, input: Value) std.Io.Writer.Error!Value {
+    const integer = result.ty.integerInfo().?;
+    const width = input.ty.floatBits().?;
+    const bounds = floating.FloatToIntBounds.of(integer.signed, integer.bits, width);
+    var float_buffer: [40]u8 = undefined;
+    const float_ty = operations.valueType(&float_buffer, input);
+    const upper = try floatBound(operations, input, float_ty, bounds.upper);
+    const lower = try floatBound(operations, input, float_ty, bounds.lower);
+    const high_or_nan = operations.fresh(.bool_, input.role);
+    const low = operations.fresh(.bool_, input.role);
+    const failure = operations.fresh(.bool_, input.role);
+    const zero = try operations.constantZero(input.ty, input.role);
+    const safe = operations.fresh(input.ty, input.role);
+    var mask_buffer: [40]u8 = undefined;
+    var conversion_buffer: [40]u8 = undefined;
+    var result_buffer: [40]u8 = undefined;
+    const mask_ty = operations.valueType(&mask_buffer, failure);
+    const w = operations.w;
+    try w.print("    {s} = arith.cmpf uge, {s}, {s} : {s}\n", .{ high_or_nan.text(), input.text(), upper.text(), float_ty });
+    try w.print("    {s} = arith.cmpf {s}, {s}, {s} : {s}\n", .{ low.text(), if (bounds.lower_inclusive) "olt" else "ole", input.text(), lower.text(), float_ty });
+    try w.print("    {s} = arith.ori {s}, {s} : {s}\n", .{ failure.text(), high_or_nan.text(), low.text(), mask_ty });
+    // LLVM's conversions require a representable truncation, even when the
+    // result cannot be committed. Scalar replay reports the precise trap.
+    if (input.role == .varying)
+        try w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ safe.text(), failure.text(), zero.text(), input.text(), mask_ty, float_ty })
+    else
+        try w.print("    {s} = arith.select {s}, {s}, {s} : {s}\n", .{ safe.text(), failure.text(), zero.text(), input.text(), float_ty });
+    var converted = result;
+    if (integer.bits <= 32) {
+        converted = operations.fresh(result.ty, result.role);
+        converted.integer_bits = 32;
+    }
+    const conversion_ty = operations.valueType(&conversion_buffer, converted);
+    try w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
+        converted.text(), if (integer.signed) "fptosi" else "fptoui", safe.text(), float_ty, conversion_ty,
+    });
+    if (integer.bits <= 32) try w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
+        result.text(), if (integer.signed) "extsi" else "extui", converted.text(), conversion_ty, operations.valueType(&result_buffer, result),
+    });
+    return failure;
+}
+
 fn safeDivisor(operations: *Operations, divisor: Value, bad: Value) std.Io.Writer.Error!Value {
     const result = operations.fresh(divisor.ty, divisor.role);
     const one = try integerConstant(operations, divisor, 1);
@@ -948,6 +1001,7 @@ pub fn checkedValue(operations: *Operations, kind: mir.TrapKind, raw: Value, ty:
 pub fn computation(operations: *Operations, f: *const mir.Mir, id: mir.InstId, result: Value, operands: [2]?Value, overflow: ?*?Value) ComputationError!?Value {
     const tag = f.tagOf(id);
     if (result.ty.integerInfo() != null) {
+        if (tag == .float_to_int) return try floatToInteger(operations, result, operands[0].?);
         if (tag == .div or tag == .rem) return integerDivision(operations, tag, result, operands);
         if (tag == .neg) {
             const zero = try integerConstant(operations, result, 0);
@@ -1266,7 +1320,7 @@ const Function = struct {
             else => {
                 const operands: [2]?Value = switch (tag) {
                     .constant => .{ null, null },
-                    .neg, .int_to_float, .float_extend, .float_truncate, .bit_cast => .{ self.values[self.f.unaryOf(id).index()].?, null },
+                    .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate => .{ self.values[self.f.unaryOf(id).index()].?, null },
                     else => blk: {
                         const pair = self.f.binaryOf(id);
                         break :blk .{ self.values[pair.lhs.index()].?, self.values[pair.rhs.index()].? };

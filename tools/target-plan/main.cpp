@@ -74,7 +74,12 @@ static unsigned castOpcode(StringRef op) {
   if (op == "float_truncate") return Instruction::FPTrunc;
   if (op == "sitofp") return Instruction::SIToFP;
   if (op == "uitofp") return Instruction::UIToFP;
+  if (op == "fptosi") return Instruction::FPToSI;
+  if (op == "fptoui") return Instruction::FPToUI;
   return 0;
+}
+static bool floatToInteger(unsigned opcode) {
+  return opcode == Instruction::FPToSI || opcode == Instruction::FPToUI;
 }
 static bool integerBits(unsigned bits) {
   return bits == 8 || bits == 16 || bits == 32 || bits == 64;
@@ -98,7 +103,7 @@ static CmpInst::Predicate integerPredicate(StringRef op) {
 }
 static bool supported(StringRef op, bool fp) {
   if (!fp && integerPredicate(op) != CmpInst::BAD_ICMP_PREDICATE) return true;
-  if (castOpcode(op)) return fp;
+  if (const auto opcode = castOpcode(op)) return fp != floatToInteger(opcode);
   if (op == "load" || op == "store" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
   if (!fp && (op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
@@ -112,7 +117,7 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
     Type *ty = numericType(ctx, op.fp, op.bits, lanes);
     InstructionCost c;
     if (const unsigned opcode = castOpcode(op.name)) {
-      const bool fromFloat = opcode == Instruction::FPExt || opcode == Instruction::FPTrunc;
+      const bool fromFloat = opcode == Instruction::FPExt || opcode == Instruction::FPTrunc || floatToInteger(opcode);
       c = tti.getCastInstrCost(opcode, ty, numericType(ctx, fromFloat, op.sourceBits, lanes),
                                TargetTransformInfo::CastContextHint::None, TargetTransformInfo::TCK_RecipThroughput);
     } else if (op.name == "load" || op.name == "store") {
@@ -186,9 +191,12 @@ int main() {
       require((op.fp && (op.bits == 32 || op.bits == 64)) || (kind == "integer" && (op.bits == 1 || integerBits(op.bits))), "unsupported_protocol_type");
       if (const unsigned opcode = castOpcode(op.name)) {
         op.sourceBits = id(*o, "source_bits");
-        require(op.fp && (opcode == Instruction::FPExt ? op.sourceBits == 32 && op.bits == 64
+        const bool valid = floatToInteger(opcode)
+                         ? !op.fp && integerBits(op.bits) && (op.sourceBits == 32 || op.sourceBits == 64)
+                         : op.fp && (opcode == Instruction::FPExt ? op.sourceBits == 32 && op.bits == 64
                          : opcode == Instruction::FPTrunc ? op.sourceBits == 64 && op.bits == 32
-                         : integerBits(op.sourceBits)), "invalid_cast_shape");
+                         : integerBits(op.sourceBits));
+        require(valid, "invalid_cast_shape");
       } else require(o->get("source_bits") == nullptr, "source_width_on_noncast_operation");
       region.widest = std::max({region.widest, op.bits, op.sourceBits});
       const auto *deps = o->getArray("deps"); require(deps != nullptr, "missing_dependencies");

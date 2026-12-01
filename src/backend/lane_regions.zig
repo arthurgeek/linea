@@ -225,7 +225,7 @@ fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, con
         switch (f.tagOf(id)) {
             .constant, .load_indirect => {},
             .load => if (loads[id.index()]) |definition| try work.append(gpa, definition),
-            .neg, .int_to_float, .float_extend, .float_truncate, .bit_cast => try work.append(gpa, f.unaryOf(id)),
+            .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate => try work.append(gpa, f.unaryOf(id)),
             .check => try work.append(gpa, f.checkOf(id).value),
             .call => try work.appendSlice(gpa, f.callOf(id).args),
             .call_indirect => try work.appendSlice(gpa, f.indirectCallOf(id).args),
@@ -880,8 +880,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         return refused(&report, .unsupported_operation, id);
                     roles[id.index()] = roles[f.unaryOf(id).index()] orelse return refused(&report, .unsupported_operation, id);
                 },
-                .bit_cast => {
+                .float_to_int => {
+                    if (f.typeOf(id).integerInfo() == null) return refused(&report, .unsupported_operation, id);
                     roles[id.index()] = roles[f.unaryOf(id).index()] orelse return refused(&report, .unsupported_operation, id);
+                    try checked.append(retained, id);
                 },
                 else => return refused(&report, .unsupported_operation, id),
             }

@@ -84,6 +84,14 @@ const Costs = struct {
                 const source = f.typeOf(f.unaryOf(id)).integerInfo().?;
                 try self.add(if (source.signed) "sitofp" else "uitofp", .float, ty.floatBits().?, null, source.bits);
             },
+            .float_to_int => {
+                const bits = f.typeOf(f.unaryOf(id)).floatBits().?;
+                const integer = ty.integerInfo().?;
+                try self.add("ge", .float, bits, null, null);
+                try self.add("lt", .float, bits, null, null);
+                try self.add("select", .float, bits, null, null);
+                try self.add(if (integer.signed) "fptosi" else "fptoui", .integer, if (integer.bits <= 32) 32 else 64, null, bits);
+            },
             .float_extend, .float_truncate => {
                 const bits = ty.floatBits().?;
                 try self.add(@tagName(tag), .float, bits, null, f.typeOf(f.unaryOf(id)).floatBits().?);
@@ -150,6 +158,7 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 if (region.roles[id.index()] != null) try body.instruction(function, id);
             };
             for (region.checked) |id| {
+                if (function.tagOf(id) == .float_to_int) continue;
                 if (function.tagOf(id) != .check) {
                     try body.add("sle", .integer, 64, null, null);
                     try body.add("eq", .integer, 64, null, null);

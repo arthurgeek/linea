@@ -58,12 +58,12 @@ truth, effects, arithmetic checks and refusal source paths remain caller duties.
 }
 ```
 
-Each region is homogeneous: Float32/64 or integer8/16/32/64. Costs cover add/sub/mul,
-floating division, ordered floating eq/lt, signed integer eq/lt, select,
-broadcast, and address-space0 load/store with supplied power-of-two alignment.
-Integer operations describe already expanded primitive work, not checked source
-operations. Mixed-width casts, unsigned comparisons, masks, gathers/scatters,
-reductions, effects, calls and scalable planning are not implemented. Unknown
+Each region can describe different scalar types and widths. Costs cover
+arithmetic, comparisons, select, broadcast, numeric casts, and address-space0
+load/store with supplied power-of-two alignment. Cast requests specify the
+source width and the destination type. Integer operations describe already
+expanded primitive work. Masked memory, gathers/scatters, reductions, effects,
+calls and scalable planning have no direct query. Unknown
 operation names produce a region refusal with the first blocking operation ID.
 The caller must not omit unsupported work or reinterpret refusal as permission
 for a requested scalar full-width fallback.
