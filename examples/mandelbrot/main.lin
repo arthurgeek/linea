@@ -112,7 +112,11 @@ fn main() -> Result[UInt8, DemoError] {
         return .Ok(show_ascii()?)
     }
     let simd = argument == .Some("--simd")
-    let display = if simd { env.args().at(2) } else { argument }
+    let display = if simd {
+        env.args().at(2)
+    } else {
+        argument
+    }
     let presentation: sdl.Presentation = if display == .Some("--headless") {
         .Headless
     } else if display == .Some("--once") {
@@ -120,7 +124,11 @@ fn main() -> Result[UInt8, DemoError] {
     } else {
         .Window
     }
-    defer let pixels = if simd { simd_pixels()? } else { gpu_pixels()? }
+    defer let pixels = if simd {
+        simd_pixels()?
+    } else {
+        gpu_pixels()?
+    }
     sdl.show_rgba(pixels.as_slice(), width, height, presentation)?
     .Ok(0)
 }
