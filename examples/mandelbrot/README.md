@@ -192,6 +192,12 @@ conjugate rows. The other views computed every drawable pixel.
 | Interior 2,400× | 2.44 ms | 8.14 ms | 9.25 ms | 119.90 FPS |
 | Exterior 2,400× | 3.37 ms | 8.00 ms | 9.05 ms | 120.00 FPS |
 
+Forward-only row and column loops let LLVM remove six unsigned bounds
+comparisons from the optimized color worker. In two matched runs, the
+maximum-zoom boundary measured 61.29–61.40 FPS, compared with
+60.93–60.95 FPS for the range-iterator loops. The opening view remained
+near 120 FPS.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching

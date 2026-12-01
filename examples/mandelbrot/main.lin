@@ -248,8 +248,15 @@ fn row_work(axes: FrameAxes, width: UInt64, height: UInt64, index: UInt64) -> Ro
 }
 
 fn for_each_column[F: inout fn(index: UInt64)](columns: UInt64, inout apply: F) {
-    for column in UInt64(0)..columns {
+    let end = if columns < tile_width {
+        columns
+    } else {
+        tile_width
+    }
+    var column = UInt64(0)
+    while column < end {
         &apply(column)
+        column += 1
     }
 }
 
@@ -258,7 +265,13 @@ fn color_work(sink work: RowWork, colors: Palette, simd: Bool, profile: Bool) ->
     var bytes: [UInt8; bytes_per_work] = mem.filled(0)
     var escape_ns = UInt64(0)
     var palette_ns = UInt64(0)
-    for row in UInt64(0)..rows {
+    let end = if rows < rows_per_work {
+        rows
+    } else {
+        rows_per_work
+    }
+    var row = UInt64(0)
+    while row < end {
         let started: Option[time.Instant] = if profile {
             .Some(time.Instant.now())
         } else {
@@ -298,6 +311,7 @@ fn color_work(sink work: RowWork, colors: Palette, simd: Bool, profile: Bool) ->
             },
             None => {},
         }
+        row += 1
     }
     PixelWork { bytes = bytes, escape_ns = escape_ns, palette_ns = palette_ns }
 }
