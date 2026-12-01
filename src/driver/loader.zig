@@ -11671,7 +11671,12 @@ test "slow: simd associated nested read and admission closure release every fail
     try AssociatedAdmissionFailureTest.run(measured.allocator(), context);
     try testing.expectEqual(@as(usize, 0), measured.live);
     std.debug.print("associated consumer successful run: allocations={d}, allocated_bytes={d}, peak_live_bytes={d}, live_after_deinit={d}\n", .{ measured.allocations, measured.bytes, measured.peak, measured.live });
-    try testing.checkAllAllocationFailures(testing.allocator, AssociatedAdmissionFailureTest.run, .{context});
+    // The failure injector records the failed site's trace. Recording another
+    // trace for every successful allocation/free repeats stack unwinding across
+    // the exhaustive loop without adding an ownership or failure-position check.
+    var injection_backing: std.heap.DebugAllocator(.{ .stack_trace_frames = 0, .safety = true }) = .init;
+    defer if (injection_backing.deinit() != .ok) @panic("associated request allocation leak");
+    try testing.checkAllAllocationFailures(injection_backing.allocator(), AssociatedAdmissionFailureTest.run, .{context});
 }
 
 test "simd explicit generic function values preserve their already selected type requests" {
