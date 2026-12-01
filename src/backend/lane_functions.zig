@@ -120,7 +120,15 @@ fn exactCount(value: f64) ?u32 {
 /// Bound the emitted divergent steps, including the final visit to the
 /// header which records a lane's exit. Every taken backedge must increment
 /// the same exact counter by one, and the false edge must leave the loop.
-pub fn divergentStepBound(module: *const mir.Module, plan: *const FunctionPlan, loop: local_values.Loop) ?u32 {
+pub const DivergentInduction = struct {
+    counter: JoinId,
+    update: mir.InstId,
+    guard: mir.InstId,
+    limit: u32,
+    steps: u32,
+};
+
+pub fn divergentInduction(module: *const mir.Module, plan: *const FunctionPlan, loop: local_values.Loop) ?DivergentInduction {
     const f = module.functionOf(plan.function);
     const terminal = f.terminatorOf(loop.header);
     if (f.tagOf(terminal) != .branch) return null;
@@ -152,7 +160,13 @@ pub fn divergentStepBound(module: *const mir.Module, plan: *const FunctionPlan, 
         break :call floatLiteral(callee, .{ .instruction = callee.unaryOf(ret) }) orelse return null;
     };
     const end = exactCount(limit) orelse return null;
-    return (end -| first) + 1;
+    return .{
+        .counter = counter.join,
+        .update = back.value.instruction,
+        .guard = branch.cond,
+        .limit = end,
+        .steps = (end -| first) + 1,
+    };
 }
 
 pub const Recipe = struct {
