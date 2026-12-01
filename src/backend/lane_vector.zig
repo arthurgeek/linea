@@ -1027,11 +1027,53 @@ const Function = struct {
         return result;
     }
 
+    const DivergentState = enum(usize) {
+        active,
+        result,
+        failed,
+        budget,
+        carries,
+
+        fn index(self: @This()) usize {
+            return @intFromEnum(self);
+        }
+    };
+
+    /// Advance one packet using only its own incoming snapshots. Scheduling
+    /// the step and passing state around the backedge belong to the loop
+    /// emitter, so this step can be emitted for each packet in a schedule.
+    fn stepDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop, carried: []const lanes.JoinId, state: []Value, one: Value, remaining: Value) Error!void {
+        self.active = state[DivergentState.active.index()];
+        self.masks[loop.header.index()] = self.active;
+        self.result = state[DivergentState.result.index()];
+        self.failed = state[DivergentState.failed.index()];
+        const budget = state[DivergentState.budget.index()];
+        try self.w.print("    {s} = arith.subi {s}, {s} : i64\n", .{ remaining.text(), budget.text(), one.text() });
+        self.budget = remaining;
+        const snapshots = state[DivergentState.carries.index()..];
+        for (carried, snapshots) |id, value| self.joins[id.index()] = value;
+        for (self.plan.blocks[1..]) |block| {
+            if (block != loop.header) try self.beginBlock(block);
+            for (self.f.instsOf(block)) |id| try self.instruction(id);
+            try self.endBlock(block);
+        }
+        state[DivergentState.active.index()] = self.edge(loop.latch, loop.header);
+        state[DivergentState.result.index()] = self.result.?;
+        state[DivergentState.failed.index()] = self.failed.?;
+        state[DivergentState.budget.index()] = self.budget.?;
+        for (carried, snapshots) |id, *next| {
+            const join = self.plan.joins[id.index()];
+            const back = self.plan.incoming[join.end - 1];
+            std.debug.assert(back.predecessor == loop.latch);
+            next.* = try self.promote(self.source(back.value), .varying);
+        }
+    }
+
     fn runDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop) Error!void {
         try self.beginBlock(self.f.entry);
         for (self.f.instsOf(self.f.entry)) |id| try self.instruction(id);
         const carried = self.plan.block_joins[self.plan.join_offsets[loop.header.index()]..self.plan.join_offsets[loop.header.index() + 1]];
-        const first_join = 4;
+        const first_join = DivergentState.carries.index();
         const state = try self.gpa.alloc(Value, first_join + carried.len);
         defer self.gpa.free(state);
         var operations = self.primitiveEmitter();
@@ -1079,29 +1121,14 @@ const Function = struct {
             try self.w.print("{s}: {s}", .{ divergentValue("body", i, value).text(), self.valueType(&buffer, value) });
         }
         try self.w.writeAll("):\n");
-        self.active = divergentValue("body", 0, state[0]);
-        self.masks[loop.header.index()] = self.active;
-        self.result = divergentValue("body", 1, state[1]);
-        self.failed = divergentValue("body", 2, state[2]);
-        try self.w.writeAll("    %div_remaining = arith.subi %div_body3, %div_one : i64\n");
-        self.budget = Value.named("%div_remaining", .{}, .u64, .uniform);
-        for (carried, state[first_join..], first_join..) |id, value, i|
-            self.joins[id.index()] = divergentValue("body", i, value);
-        for (self.plan.blocks[1..]) |block| {
-            if (block != loop.header) try self.beginBlock(block);
-            for (self.f.instsOf(block)) |id| try self.instruction(id);
-            try self.endBlock(block);
-        }
-        state[0] = self.edge(loop.latch, loop.header);
-        state[1] = self.result.?;
-        state[2] = self.failed.?;
-        state[3] = self.budget.?;
-        for (carried, state[first_join..]) |id, *next| {
-            const join = self.plan.joins[id.index()];
-            const back = self.plan.incoming[join.end - 1];
-            std.debug.assert(back.predecessor == loop.latch);
-            next.* = try self.promote(self.source(back.value), .varying);
-        }
+        for (state, 0..) |*value, i| value.* = divergentValue("body", i, value.*);
+        try self.stepDivergent(
+            loop,
+            carried,
+            state,
+            Value.named("%div_one", .{}, .u64, .uniform),
+            Value.named("%div_remaining", .{}, .u64, .uniform),
+        );
         try self.w.writeAll("      scf.yield ");
         try self.writeCarries(state, false);
         try self.w.writeAll(" : ");
