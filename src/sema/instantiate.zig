@@ -6043,6 +6043,12 @@ const RequestBody = struct {
                 }
                 const value = try self.expr(ast.unaryOperand(id));
                 try self.join(value, result);
+                if (ast.exprTag(id) == .try_) {
+                    const mark = self.changes.items.len;
+                    try self.schedulesAt(id);
+                    // The deferred writes on failure do not reach success.
+                    try self.restore(mark);
+                }
             },
             .try_ => {
                 const operand = try self.expr(ast.unaryOperand(id));

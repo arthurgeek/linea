@@ -15614,34 +15614,8 @@ test "slow: simd known task map callbacks retain managed element request inputs"
     defer arena.deinit();
     const gpa = arena.allocator();
     var sink = Sink.init(gpa);
-    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
-        \\import std.mem
-        \\import std.task
-        \\fn evolve(values: [Float32; 4]) -> [Float32; 4] { values + Float32(2.0) }
-        \\fn plain_inputs() -> mem.Vec[[Float32; 4]] {
-        \\ var rows: mem.Vec[[Float32; 4]] = mem.Vec.new()
-        \\ &rows.push([1.0, 2.0, 3.0, 4.0]).unwrap()
-        \\ rows
-        \\}
-        \\fn requested_inputs() -> mem.Vec[@simd [Float32; 4]] {
-        \\ var rows: mem.Vec[@simd [Float32; 4]] = mem.Vec.new()
-        \\ let requested: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
-        \\ &rows.push(requested).unwrap()
-        \\ rows
-        \\}
-        \\fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
-        \\ var pending = rows.drain()
-        \\ for _row in &pending {}
-        \\ pending.finish().unwrap()
-        \\}
-        \\fn main() -> UInt8 {
-        \\ let plain = task.map(plain_inputs(), |sink values| evolve(values), policy: .Sequential)
-        \\ let requested = task.map(requested_inputs(), |sink values| evolve(values), policy: .Sequential)
-        \\ defer discard_rows(plain)
-        \\ defer discard_rows(requested)
-        \\ if plain[0][0] == Float32(3.0) && requested[0][0] == Float32(3.0) { 0 } else { 1 }
-        \\}
-    );
+    const source = try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/simd_task_source_domains.lin");
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
     defer semantics.deinit(gpa);
     if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}\n", .{diagnostic.message});
     try testing.expect(!sink.hasErrors());

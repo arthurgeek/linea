@@ -23,7 +23,7 @@ short row with a tail, a complete frame and the CPU SDL path.
   >     linea run --check-storage "-O$opt" "$fixtures/divergent_updates.lin" || exit 1
   >     linea run --check-storage "-O$opt" divergent_f64.lin || exit 1
   > done
-  $ linea run -O3 "$example" -- --simd --headless
+  $ linea run -O3 "$example" -- --headless
 
 Both ordinary contiguous benchmarks reach the scalar row. The corresponding
 SIMD benchmarks reach the masked recurrence, including through the worker callback.

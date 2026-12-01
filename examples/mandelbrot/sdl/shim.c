@@ -48,7 +48,7 @@ int32_t mandelbrot_sdl_show_rgba(const uint8_t *pixels, uint64_t length, uint64_
         if (surface) renderer = SDL_CreateSoftwareRenderer(surface);
         ok = renderer != NULL;
     } else {
-        ok = SDL_CreateWindowAndRenderer("Mandelbrot | Linea GPU", (int)width, (int)height,
+        ok = SDL_CreateWindowAndRenderer("Mandelbrot | Linea", (int)width, (int)height,
                                         0, &window, &renderer);
     }
 

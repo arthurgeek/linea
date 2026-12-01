@@ -120,9 +120,7 @@ owner && /%(div|pair)_result:[0-9]+ = scf[.]while/ { divergent[owner] = 1 }
 END {
     if (window) {
         entry = find_callee("@source.main", "^@source[.]show_window([.]instance[0-9]+)?$", 0)
-        buffered = check_window_worker(entry, "color_work")
-        full = check_window_worker(entry, "write_view_rows")
-        exit !(buffered && full)
+        exit !check_window_worker(entry, "write_view_rows")
     }
     ok = check("Mandelbrot CPU contiguous", 0)
     ok = check("Mandelbrot CPU four workers contiguous rows", 0) && ok

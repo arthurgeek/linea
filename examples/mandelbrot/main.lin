@@ -566,17 +566,6 @@ fn cpu_pixels(view: fractal.Viewport, width: UInt64, height: UInt64, simd: Bool)
     .Ok(pixels)
 }
 
-fn render_pixels(view: fractal.Viewport, width: UInt64, height: UInt64, mode: sdl.RenderMode, device: Result[gpu.Device, gpu.GpuError]) -> Result[mem.Vec[UInt8], DemoError] {
-    match mode {
-        Cpu => .Ok(cpu_pixels(view, width, height, false)?),
-        Vulkan => match read device {
-            Ok(available) => gpu_pixels(available, view, width, height),
-            Err(error) => .Err(.Device(copy(error))),
-        },
-        Simd => .Ok(cpu_pixels(view, width, height, true)?),
-    }
-}
-
 // Decide whether the extra per-pixel cycle proof is worth trying.
 fn probe_cycles(view: fractal.Viewport, size: Dimensions) -> Bool {
     var repeats = UInt64(0)
@@ -772,7 +761,7 @@ fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[P
     )
 }
 
-fn show_window(initial_mode: sdl.RenderMode, profile: Bool) -> Result[(), DemoError] {
+fn show_window(profile: Bool) -> Result[(), DemoError] {
     defer var window = sdl.Window.open()?
     defer let device = gpu.Device.open()
     defer var axes = empty_axes()
@@ -791,11 +780,7 @@ fn show_window(initial_mode: sdl.RenderMode, profile: Bool) -> Result[(), DemoEr
     let worker_limit = env.available_parallelism()
     var cpu_execution: Option[io.Io] = .None
     var view = fractal.Viewport.initial()
-    var mode = initial_mode
-    if mode == .Vulkan && device.is_err() {
-        io.eprintln("Vulkan unavailable. Using CPU SIMD.")
-        mode = .Simd
-    }
+    var mode: sdl.RenderMode = .Simd
 
     var wait_ms = UInt32(0)
     while true {
@@ -905,17 +890,12 @@ fn show_window(initial_mode: sdl.RenderMode, profile: Bool) -> Result[(), DemoEr
 
 fn main() -> Result[UInt8, DemoError] {
     let args = env.args()
-    var mode: sdl.RenderMode = .Vulkan
     var presentation: Option[sdl.Presentation] = .None
     var profile = false
     for index in UInt64(1)..args.count() {
         let flag = args.at(index)
         if flag == .Some("--ascii") {
             return .Ok(show_ascii()?)
-        } else if flag == .Some("--simd") {
-            mode = .Simd
-        } else if flag == .Some("--cpu") {
-            mode = .Cpu
         } else if flag == .Some("--headless") {
             presentation = .Some(.Headless)
         } else if flag == .Some("--once") {
@@ -923,21 +903,15 @@ fn main() -> Result[UInt8, DemoError] {
         } else if flag == .Some("--profile") {
             profile = true
         } else {
-            io.eprintln("Usage: mandelbrot [--cpu | --simd] [--profile] [--once | --headless | --ascii]")
+            io.eprintln("Usage: mandelbrot [--profile] [--once | --headless | --ascii]")
             return .Ok(2)
         }
     }
     let output = presentation else {
-        show_window(mode, profile)?
+        show_window(profile)?
         return .Ok(0)
     }
-    let device: Result[gpu.Device, gpu.GpuError] = if mode == .Vulkan {
-        gpu.Device.open()
-    } else {
-        .Err(.Unavailable)
-    }
-    defer let available = device
-    defer let pixels = render_pixels(fractal.Viewport.initial(), width, height, mode, available)?
+    defer let pixels = cpu_pixels(fractal.Viewport.initial(), width, height, true)?
     sdl.show_rgba(pixels.as_slice(), width, height, output)?
     .Ok(0)
 }

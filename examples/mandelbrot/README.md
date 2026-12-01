@@ -30,19 +30,16 @@ root with a built Linea compiler, run:
 nix develop -c linea run -O3 examples/mandelbrot
 ```
 
-Add `-- --once` to present one frame and exit, or `-- --headless` to render
-the GPU frame into an SDL memory surface and verify the result without a
-display. Use `-- --ascii` to draw the terminal view on the CPU.
-
-Use `-- --simd` to start with the CPU SIMD renderer. The CPU
-path can also present one frame with `-- --simd --once` or render to an SDL
-memory surface with `-- --simd --headless`. Both modes use the same ordinary
-escape function, including its per-pixel early exit. If Vulkan is unavailable,
-the interactive window starts in CPU SIMD mode.
+The window starts in CPU SIMD mode. Add `-- --once` to present one SIMD frame
+and exit, or `-- --headless` to render and verify it on an SDL memory surface.
+Use `-- --ascii` for the terminal view. Press **2** in the window to select
+Vulkan when a device is available.
 
 `--profile` reports CPU preparation, worker and palette timings, GPU grid
 creation, transfer, compute and unpack timings, and SDL upload and
-presentation timings. Worker sums measure time across all workers.
+presentation timings. Worker sums measure time across all workers. Leave
+profiling off when comparing frame rates, because the worker timers and
+per-frame logging add overhead.
 
 The application drains queued input before computing the next frame. The last
 complete image stays on screen while the next one is prepared. The CPU path

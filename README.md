@@ -11,7 +11,7 @@ calling code, and device execution admits a supported numerical subset.
 The compiler is written in Zig and produces native code through MLIR and LLVM,
 with Vulkan compute for GPU execution. Linea is unreleased and changes without notice.
 
-## Showcase: GPU Mandelbrot in an SDL window
+## Showcase: Interactive Mandelbrot
 
 The [Mandelbrot example](examples/mandelbrot/) opens in SIMD mode and renders
 at the SDL3 window's physical pixel size, including on HiDPI displays.
@@ -64,16 +64,15 @@ pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
 }
 ```
 
-The [windowed application](examples/mandelbrot/main.lin) calls the ordinary
-`shade` function across two device-resident coordinate grids. `shade` calls
-`escape_color` and chooses a color on the GPU. The application downloads the
-result, unpacks it to RGBA, and passes borrowed bytes through the example's
-[SDL3 C binding](examples/mandelbrot/sdl/sdl.lin). The `defer let` bindings settle
+The windowed application applies `visible_escape_rounds` across two
+device-resident coordinate grids. Linea compiles the ordinary numerical
+function to SPIR-V. The application downloads the counts, looks up their RGBA
+colors, and lends the pixel bytes to SDL. The `defer let` bindings settle
 the owned device and host buffers.
 
 ```linea
-defer let image = real.zip_with(imaginary, shade)?
-defer let colors = gpu.download(image)?
+defer let image = real.zip_with(imaginary, fractal.visible_escape_rounds)?
+defer let counts = gpu.download(image)?
 ```
 
 Mandelbrot was measured at `-O3` on an Apple M1 Pro with macOS 27.0
