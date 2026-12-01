@@ -117,6 +117,19 @@ The ordinary CPU control took 24.56–25.02 ms in the shared-induction runs and
 25.49–28.28 ms in the controls, so these runs show the current frame time
 more clearly than they isolate the size of the speedup.
 
+The next paired-loop change counts each lane's completed steps with integer
+arithmetic and checks the shared iteration limit once per loop step. Two
+interleaved runs per build at 1920 × 1536 measured frame generation as follows.
+
+| Viewport and mode | Shared induction | Integer lane counts and shared limit |
+| --- | ---: | ---: |
+| Initial CPU | 26.31–29.51 ms | 25.74–28.35 ms |
+| Initial CPU SIMD | 6.11–7.00 ms | 5.36–6.53 ms |
+| Maximum-zoom boundary CPU SIMD | 20.27–20.58 ms | 17.62–20.67 ms |
+
+The ranges overlap. A separate run of the new build measured 16.50 ms at
+the boundary, with a p90 of 17.86 ms, before SDL upload and presentation.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching

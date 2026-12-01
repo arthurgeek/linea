@@ -35,6 +35,8 @@ speculation limit. Include the iteration that observes the false guard.
   $ ! grep -q '%pair_remaining = arith.subi' bounded.mlir
   $ test "$(grep -Ec '%pair_counter_next = arith[.]addf .* : f32$' bounded.mlir)" -eq 1
   $ test "$(grep -Ec '%pair_counter_in_range = arith[.]cmpf olt, .* : f32$' bounded.mlir)" -eq 1
+  $ test "$(grep -Ec '%p[01]_lane_rounds_next = arith[.]subi .* : vector<[0-9]+xi32>$' bounded.mlir)" -eq 2
+  $ grep -Eq '%pair_counter_in_range = arith[.]cmpf olt, %div_test[0-9]+,' bounded.mlir
   $ sed 's/64\.0/16383.0/' "$fixtures/paired_bounded.lin" > exact.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir exact.lin > exact.mlir
   $ grep -Eq '%pair_result:[0-9]+ = scf[.]while' exact.mlir
@@ -49,8 +51,22 @@ speculation limit. Include the iteration that observes the false guard.
   $ sed 's/var round = Float32(0\.0)/var round = Float32(65.0)/' "$fixtures/paired_bounded.lin" > empty.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir empty.lin > empty.mlir
   $ grep -Eq '%pair_counter_next = arith[.]addf .* : f32$' empty.mlir
+  $ sed 's/^    round$/    round + 10.0/' "$fixtures/paired_bounded.lin" > expression.lin
+  $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir expression.lin > expression.mlir
+  $ grep -Eq '%pair_counter_next = arith[.]addf .* : f32$' expression.mlir
+  $ ! grep -q '_lane_rounds_next' expression.mlir
+  $ grep -Eq '%pair_counter_in_range = arith[.]cmpf olt, %div_body[0-9]+,' expression.mlir
+  $ sed 's/var round = Float32(0\.0)/var round = Float32(-0.0)/' "$fixtures/paired_bounded.lin" > signed-zero.lin
+  $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir signed-zero.lin > signed-zero.mlir
+  $ ! grep -q '_lane_rounds_next' signed-zero.mlir
+  $ sed 's/Float32/Float64/g' "$fixtures/paired_bounded.lin" > bounded-f64.lin
+  $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir bounded-f64.lin > bounded-f64.mlir
+  $ test "$(grep -Ec '%p[01]_lane_rounds_next = arith[.]subi .* : vector<[0-9]+xi64>$' bounded-f64.mlir)" -eq 2
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 "$fixtures/paired_bounded.lin"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$fixtures/paired_bounded.lin"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 exact.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 over.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 empty.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 expression.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 signed-zero.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 bounded-f64.lin

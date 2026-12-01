@@ -161,22 +161,32 @@ const UniformDivergentStep = struct {
     update: Value,
     guard: Value,
 
+    fn compare(operations: *Operations, limit: u32, counter: Value) Error!Value {
+        var buffer: [40]u8 = undefined;
+        const ty = operations.valueType(&buffer, counter);
+        const in_range = Value.named("%pair_counter_in_range", .{}, .bool_, .uniform);
+        try operations.w.print("      %pair_counter_limit = arith.constant {d}.0 : {s}\n", .{ limit, ty });
+        try operations.w.print("      {s} = arith.cmpf olt, {s}, %pair_counter_limit : {s}\n", .{ in_range.text(), counter.text(), ty });
+        return in_range;
+    }
+
     fn emit(operations: *Operations, proof: lanes.DivergentInduction, counter: Value) Error!UniformDivergentStep {
         std.debug.assert(counter.role == .uniform);
         var buffer: [40]u8 = undefined;
         const ty = operations.valueType(&buffer, counter);
         const next = Value.named("%pair_counter_next", .{}, counter.ty, .uniform);
-        const in_range = Value.named("%pair_counter_in_range", .{}, .bool_, .uniform);
-        try operations.w.print("      %pair_counter_limit = arith.constant {d}.0 : {s}\n", .{ proof.limit, ty });
         try operations.w.print("      %pair_counter_one = arith.constant 1.0 : {s}\n", .{ty});
-        try operations.w.print("      {s} = arith.cmpf olt, {s}, %pair_counter_limit : {s}\n", .{ in_range.text(), counter.text(), ty });
         try operations.w.print("      {s} = arith.addf {s}, %pair_counter_one : {s}\n", .{ next.text(), counter.text(), ty });
+        const guard = if (proof.count_result_initial != null)
+            try operations.allLanes()
+        else
+            try operations.promote(try compare(operations, proof.limit, counter), .varying);
         return .{
             .proof = proof,
             .snapshot = try operations.promote(counter, .varying),
             .next = next,
             .update = try operations.promote(next, .varying),
-            .guard = try operations.promote(in_range, .varying),
+            .guard = guard,
         };
     }
 };
@@ -187,13 +197,14 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     // one iterative call. No caller can spend this budget before the leaf.
     const induction = lanes.divergentInduction(first.module, first.plan, loop);
     const bounded = if (induction) |proof| proof.steps <= speculation_budget else false;
-    const counter = if (bounded) induction.?.counter else null;
+    const exact = if (bounded) induction else null;
+    const counter = if (exact) |proof| proof.counter else null;
     const carried = first.plan.block_joins[first.plan.join_offsets[loop.header.index()]..first.plan.join_offsets[loop.header.index() + 1]];
     const stride = Function.DivergentState.carries.index() + carried.len;
     const state = try gpa.alloc(Value, 2 * stride);
     defer gpa.free(state);
     for (packets, 0..) |*packet, ordinal|
-        try packet.initializeDivergent(carried, state[ordinal * stride ..][0..stride], counter);
+        try packet.initializeDivergent(carried, state[ordinal * stride ..][0..stride], exact);
     const counter_slot = if (counter) |id| Function.DivergentState.carries.index() + std.mem.indexOfScalar(lanes.JoinId, carried, id).? else null;
     if (counter_slot) |slot| state[stride + slot] = state[slot];
     try w.print("    %pair_result:{d} = scf.while (", .{state.len});
@@ -209,9 +220,21 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     var operations = first.primitiveEmitter();
     const active = try first.boolean("ori", Function.divergentValue("test", 0, state[0]), Function.divergentValue("test", stride, state[stride]));
     const any = try operations.anyLane(active);
-    if (!bounded)
+    const enter = within: {
+        if (exact) |proof| {
+            if (proof.count_result_initial != null) {
+                // The integer carries already hold the answer on the false
+                // guard, so the body need not visit its return edge.
+                const slot = counter_slot.?;
+                const in_range = try UniformDivergentStep.compare(&operations, proof.limit, Function.divergentValue("test", slot, state[slot]));
+                break :within try first.boolean("andi", any, in_range);
+            }
+            break :within any;
+        }
         try w.print("      %pair_zero = arith.constant 0 : i64\n      %pair_more = arith.cmpi ne, %div_test3, %pair_zero : i64\n      %pair_enter = arith.andi {s}, %pair_more : i1\n", .{any.text()});
-    try w.print("      scf.condition({s}) ", .{if (bounded) any.text() else "%pair_enter"});
+        break :within Value.named("%pair_enter", .{}, .bool_, .uniform);
+    };
+    try w.print("      scf.condition({s}) ", .{enter.text()});
     for (state, 0..) |value, i| {
         if (i != 0) try w.writeAll(", ");
         try w.writeAll(Function.divergentValue("test", i, value).text());
@@ -243,10 +266,19 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     }
     for (packets, 0..) |*packet, ordinal| {
         const offset = ordinal * stride;
-        returns[ordinal * 2] = Value.named("%pair_result#{d}", .{offset + 1}, packet.f.return_type, .varying);
         var active_mask = Value.named("%pair_result#{d}", .{offset}, .bool_, .varying);
         active_mask.predicate_bits = state[offset].predicate_bits;
         var packet_operations = packet.primitiveEmitter();
+        const answer = state[offset + 1];
+        var stored = Value.named("%pair_result#{d}", .{offset + 1}, answer.ty, answer.role);
+        stored.integer_bits = answer.integer_bits;
+        if (exact != null and exact.?.count_result_initial != null) {
+            const value = packet_operations.fresh(packet.f.return_type, .varying);
+            var from: [40]u8 = undefined;
+            var to: [40]u8 = undefined;
+            try w.print("    {s} = arith.uitofp {s} : {s} to {s}\n", .{ value.text(), stored.text(), packet_operations.valueType(&from, stored), packet_operations.valueType(&to, value) });
+            returns[ordinal * 2] = value;
+        } else returns[ordinal * 2] = stored;
         if (bounded) {
             returns[ordinal * 2 + 1] = try packet_operations.constantZero(.bool_, .varying);
             continue;
@@ -349,6 +381,7 @@ pub const Value = struct {
     ty: TypeId,
     role: lanes.Role,
     predicate_bits: u8 = 1,
+    integer_bits: u8 = 64,
 
     pub fn named(comptime format: []const u8, args: anytype, ty: TypeId, role: lanes.Role) Value {
         var result: Value = .{ .len = 0, .ty = ty, .role = role };
@@ -629,7 +662,7 @@ pub const Operations = struct {
             32 => "i32",
             64 => "i64",
             else => unreachable,
-        } else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else "i64";
+        } else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else if (value.integer_bits == 32) "i32" else "i64";
         return floating.shapedType(buffer, element, if (value.role == .varying) .{ .vector = width } else .scalar);
     }
     pub fn promote(self: *Operations, value: Value, role: lanes.Role) ComputationError!Value {
@@ -637,6 +670,7 @@ pub const Operations = struct {
         std.debug.assert(value.role == .uniform and role == .varying);
         var result = self.fresh(value.ty, role);
         result.predicate_bits = value.predicate_bits;
+        result.integer_bits = value.integer_bits;
         var from: [40]u8 = undefined;
         var to: [40]u8 = undefined;
         try self.w.print("    {s} = vector.broadcast {s} : {s} to {s}\n", .{ result.text(), value.text(), self.valueType(&from, value), self.valueType(&to, result) });
@@ -1354,6 +1388,7 @@ const Function = struct {
     fn divergentValue(prefix: []const u8, index: usize, value: Value) Value {
         var result = Value.named("%div_{s}{d}", .{ prefix, index }, value.ty, value.role);
         result.predicate_bits = value.predicate_bits;
+        result.integer_bits = value.integer_bits;
         return result;
     }
 
@@ -1373,6 +1408,7 @@ const Function = struct {
     /// the step and passing state around the backedge belong to the loop
     /// emitter, so this step can be emitted for each packet in a schedule.
     fn stepDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop, carried: []const lanes.JoinId, state: []Value, remaining: Value, uniform: ?UniformDivergentStep) Error!void {
+        const count_result = uniform != null and uniform.?.proof.count_result_initial != null;
         self.active = state[DivergentState.active.index()];
         self.masks[loop.header.index()] = self.active;
         self.result = state[DivergentState.result.index()];
@@ -1392,10 +1428,21 @@ const Function = struct {
                 }
                 try self.instruction(id);
             }
+            if (count_result and self.f.tagOf(self.f.terminatorOf(block)) == .ret) continue;
             try self.endBlock(block);
         }
         state[DivergentState.active.index()] = self.edge(loop.latch, loop.header);
-        state[DivergentState.result.index()] = self.result.?;
+        if (count_result) {
+            const prior = self.result.?;
+            var operations = self.primitiveEmitter();
+            const active = try operations.maskAs(state[DivergentState.active.index()], prior.integer_bits);
+            var next = Value.named("%p{d}_lane_rounds_next", .{self.packet.?}, prior.ty, prior.role);
+            next.integer_bits = prior.integer_bits;
+            var buffer: [40]u8 = undefined;
+            // A continuing lane's all-ones mask subtracts minus one.
+            try self.w.print("    {s} = arith.subi {s}, {s} : {s}\n", .{ next.text(), prior.text(), active.text(), self.valueType(&buffer, prior) });
+            state[DivergentState.result.index()] = next;
+        } else state[DivergentState.result.index()] = self.result.?;
         state[DivergentState.failed.index()] = self.failed.?;
         state[DivergentState.budget.index()] = self.budget.?;
         for (carried, snapshots) |id, *next| {
@@ -1412,21 +1459,42 @@ const Function = struct {
         }
     }
 
-    fn initializeDivergent(self: *Function, carried: []const lanes.JoinId, state: []Value, counter: ?lanes.JoinId) Error!void {
+    fn initializeDivergent(self: *Function, carried: []const lanes.JoinId, state: []Value, induction: ?lanes.DivergentInduction) Error!void {
         try self.beginBlock(self.f.entry);
         for (self.f.instsOf(self.f.entry)) |id| try self.instruction(id);
         var operations = self.primitiveEmitter();
         // Status crossing a lifted ABI remains i1. Within this loop, use
         // masks of the floating result width for bit-exact result blending.
         state[0] = try operations.maskAs(self.active.?, self.f.return_type.floatBits() orelse 1);
-        state[1] = try operations.constantZero(self.f.return_type, .varying);
+        const initial_result = if (induction) |proof| proof.count_result_initial else null;
+        state[1] = if (initial_result) |initial| try self.initialDivergentCount(initial, &operations) else try operations.constantZero(self.f.return_type, .varying);
         state[2] = try self.failureMask();
         state[3] = self.budget.?;
+        const counter = if (induction) |proof| proof.counter else null;
         for (carried, state[DivergentState.carries.index()..]) |id, *initial| {
             const join = self.plan.joins[id.index()];
             std.debug.assert(join.end == join.start + 2 and self.plan.incoming[join.start].predecessor == self.f.entry);
             initial.* = try self.promote(self.source(self.plan.incoming[join.start].value), if (id == counter) .uniform else .varying);
         }
+    }
+
+    fn initialDivergentCount(self: *Function, initial: u32, operations: *Operations) Error!Value {
+        const bits = self.f.return_type.floatBits().?;
+        var count = operations.fresh(if (bits == 32) .u32 else .u64, .varying);
+        count.integer_bits = bits;
+        var count_buffer: [40]u8 = undefined;
+        const ty = self.valueType(&count_buffer, count);
+        try self.w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ count.text(), initial, ty });
+        if (initial == 0) return count;
+        var zero = operations.fresh(count.ty, .varying);
+        zero.integer_bits = bits;
+        var selected = operations.fresh(count.ty, .varying);
+        selected.integer_bits = bits;
+        const active = try operations.maskAs(self.active.?, 1);
+        var mask_buffer: [40]u8 = undefined;
+        try self.w.print("    {s} = arith.constant dense<0> : {s}\n", .{ zero.text(), ty });
+        try self.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ selected.text(), active.text(), count.text(), zero.text(), self.valueType(&mask_buffer, active), ty });
+        return selected;
     }
 
     fn runDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop) Error!void {

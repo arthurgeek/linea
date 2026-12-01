@@ -33,5 +33,6 @@ fn main() -> UInt8 {
     }
     let ordinary = apply(bench.black_box(copy(values)))
     let requested: @simd [Float32; 33] = bench.black_box(values)
-    if apply(requested) == ordinary { 0 } else { 1 }
+    let packed = apply(requested)
+    if packed == ordinary && packed[20].to_bits() == ordinary[20].to_bits() { 0 } else { 1 }
 }

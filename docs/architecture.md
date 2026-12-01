@@ -302,8 +302,13 @@ bound includes the step that records the false guard. A leaf proved to
 finish within the initial budget needs only the activity test. Every lane
 that reaches the header then has the same induction value. The emitter
 shares its scalar increment and limit comparison across both packets.
-Per-lane masks still select the correct exit result. Other paired leaves
-keep the countdown and ordered replay.
+When every return reads the current counter, a lane can instead accumulate
+its successful backedges and convert that integer count at the exit. The
+proof requires an initial value whose bits survive the integer round trip,
+which excludes negative zero. The counts are already complete when the
+uniform guard becomes false, so that guard can stop the paired loop directly.
+Other result expressions retain the masked exit blend. Paired leaves without
+a sufficient bound keep the countdown and ordered replay.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns

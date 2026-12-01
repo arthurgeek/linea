@@ -126,6 +126,7 @@ pub const DivergentInduction = struct {
     guard: mir.InstId,
     limit: u32,
     steps: u32,
+    count_result_initial: ?u32,
 };
 
 pub fn divergentInduction(module: *const mir.Module, plan: *const FunctionPlan, loop: local_values.Loop) ?DivergentInduction {
@@ -142,7 +143,8 @@ pub fn divergentInduction(module: *const mir.Module, plan: *const FunctionPlan, 
     const initial = plan.incoming[join.start];
     const back = plan.incoming[join.start + 1];
     if (initial.predecessor != f.entry or back.predecessor != loop.latch) return null;
-    const first = exactCount(floatLiteral(f, initial.value) orelse return null) orelse return null;
+    const initial_float = floatLiteral(f, initial.value) orelse return null;
+    const first = exactCount(initial_float) orelse return null;
     if (back.value != .instruction or f.tagOf(back.value.instruction) != .add) return null;
     const update = f.binaryOf(back.value.instruction);
     const lhs = instructionSource(f, plan, update.lhs);
@@ -166,7 +168,18 @@ pub fn divergentInduction(module: *const mir.Module, plan: *const FunctionPlan, 
         .guard = branch.cond,
         .limit = end,
         .steps = (end -| first) + 1,
+        .count_result_initial = if (@as(u64, @bitCast(initial_float)) >> 63 == 0 and returnsCurrentCounter(f, plan, counter.join)) first else null,
     };
+}
+
+fn returnsCurrentCounter(f: *const mir.Mir, plan: *const FunctionPlan, counter: JoinId) bool {
+    for (plan.blocks) |block| {
+        const terminal = f.terminatorOf(block);
+        if (f.tagOf(terminal) != .ret) continue;
+        const source = instructionSource(f, plan, f.unaryOf(terminal));
+        if (source != .join or source.join != counter) return false;
+    }
+    return true;
 }
 
 pub const Recipe = struct {
