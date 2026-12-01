@@ -313,6 +313,11 @@ that guard can stop the paired loop directly.
 The shared induction also uses an integer in this case. Any source use of
 the induction before or after its update receives the corresponding exact
 floating-point value.
+If the exact trip bound is positive and even, the paired loop checks
+activity once per two steps. Each step uses its own lane masks and exact
+induction snapshots. Extra arithmetic after all lanes finish has no
+observable effects, and the uniform limit always falls between two-step
+groups. Odd bounds use one step between activity checks.
 Other result expressions retain the masked exit blend. Paired leaves without
 a sufficient bound keep the countdown and ordered replay.
 Checked float-to-integer conversions use the same truncation bounds as scalar

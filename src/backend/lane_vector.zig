@@ -225,19 +225,21 @@ const UniformDivergentStep = struct {
         return in_range;
     }
 
-    fn emit(operations: *Operations, proof: lanes.DivergentInduction, counter: Value, float_type: TypeId) Error!UniformDivergentStep {
+    fn emit(operations: *Operations, proof: lanes.DivergentInduction, counter: Value, float_type: TypeId, second_step: bool) Error!UniformDivergentStep {
         std.debug.assert(counter.role == .uniform);
         var buffer: [40]u8 = undefined;
         const ty = operations.valueType(&buffer, counter);
-        var next = Value.named("%pair_counter_next", .{}, counter.ty, .uniform);
+        const suffix = stepSuffix(second_step);
+        const one = Value.named("%pair_counter_one{s}", .{suffix}, counter.ty, .uniform);
+        var next = Value.named("%pair_counter_next{s}", .{suffix}, counter.ty, .uniform);
         next.integer_bits = counter.integer_bits;
         if (proof.count_result != null) {
-            const snapshot = Value.named("%pair_counter_snapshot", .{}, float_type, .uniform);
-            const update = Value.named("%pair_counter_update", .{}, float_type, .uniform);
+            const snapshot = Value.named("%pair_counter_snapshot{s}", .{suffix}, float_type, .uniform);
+            const update = Value.named("%pair_counter_update{s}", .{suffix}, float_type, .uniform);
             var float_buffer: [40]u8 = undefined;
             const float_ty = operations.valueType(&float_buffer, snapshot);
-            try operations.w.print("      %pair_counter_one = arith.constant 1 : {s}\n", .{ty});
-            try operations.w.print("      {s} = arith.addi {s}, %pair_counter_one : {s}\n", .{ next.text(), counter.text(), ty });
+            try operations.w.print("      {s} = arith.constant 1 : {s}\n", .{ one.text(), ty });
+            try operations.w.print("      {s} = arith.addi {s}, {s} : {s}\n", .{ next.text(), counter.text(), one.text(), ty });
             // A source use of the counter still sees the original float.
             // The exact range proof covers both snapshots of each taken step.
             try operations.w.print("      {s} = arith.uitofp {s} : {s} to {s}\n", .{ snapshot.text(), counter.text(), ty, float_ty });
@@ -250,8 +252,8 @@ const UniformDivergentStep = struct {
                 .guard = try operations.allLanes(),
             };
         }
-        try operations.w.print("      %pair_counter_one = arith.constant 1.0 : {s}\n", .{ty});
-        try operations.w.print("      {s} = arith.addf {s}, %pair_counter_one : {s}\n", .{ next.text(), counter.text(), ty });
+        try operations.w.print("      {s} = arith.constant 1.0 : {s}\n", .{ one.text(), ty });
+        try operations.w.print("      {s} = arith.addf {s}, {s} : {s}\n", .{ next.text(), counter.text(), one.text(), ty });
         return .{
             .proof = proof,
             .snapshot = try operations.promote(counter, .varying),
@@ -261,6 +263,10 @@ const UniformDivergentStep = struct {
         };
     }
 };
+
+fn stepSuffix(second_step: bool) []const u8 {
+    return if (second_step) "_second" else "";
+}
 
 fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Function, loop: @import("../mir/local_values.zig").Loop, returns: *[4]Value, integer_count: bool, reduction: PairedReduction) Error!void {
     const first = &packets[0];
@@ -331,9 +337,23 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     if (!bounded)
         try w.writeAll("      %pair_one = arith.constant 1 : i64\n      %pair_remaining = arith.subi %div_body3, %pair_one : i64\n");
     const remaining = if (bounded) state[Function.DivergentState.budget.index()] else Value.named("%pair_remaining", .{}, .u64, .uniform);
-    const uniform = if (counter_slot) |slot| try UniformDivergentStep.emit(&operations, exact.?, state[slot], counter_type) else null;
-    for (packets, 0..) |*packet, ordinal|
-        try packet.stepDivergent(loop, carried, state[ordinal * stride ..][0..stride], remaining, uniform);
+    const step_count: usize = steps: {
+        const proof = exact orelse break :steps 1;
+        const count = proof.count_result orelse break :steps 1;
+        const trips = proof.limit -| count.initial;
+        // Only enter on a complete pair of steps. The helper has no effects
+        // or checked operations, and each step retains its own activity mask
+        // for lane results, even if all lanes finish on the first step.
+        break :steps if (trips != 0 and trips % 2 == 0) 2 else 1;
+    };
+    for (0..step_count) |step| {
+        const second_step = step != 0;
+        const uniform = if (counter_slot) |slot| try UniformDivergentStep.emit(&operations, exact.?, state[slot], counter_type, second_step) else null;
+        for (packets, 0..) |*packet, ordinal| {
+            packet.second_step = second_step;
+            try packet.stepDivergent(loop, carried, state[ordinal * stride ..][0..stride], remaining, uniform);
+        }
+    }
     try w.writeAll("      scf.yield ");
     try first.writeCarries(state, false);
     try w.writeAll(" : ");
@@ -1173,6 +1193,7 @@ const Function = struct {
     width: u32,
     namespace: ?Namespace,
     packet: ?u8 = null,
+    second_step: bool = false,
     observed_float_bits: []const bool,
     values: []?Value,
     joins: []?Value,
@@ -1351,7 +1372,7 @@ const Function = struct {
         if (tag == .constant and self.f.typeOf(id) == .unit) return;
         const role = self.recipe.instructions[id.index()];
         const result = if (self.packet) |packet|
-            Value.named("%p{d}_v{d}", .{ packet, id.index() }, self.f.typeOf(id), role)
+            Value.named("%p{d}_v{d}{s}", .{ packet, id.index(), stepSuffix(self.second_step) }, self.f.typeOf(id), role)
         else
             Value.named("%v{d}", .{id.index()}, self.f.typeOf(id), role);
         switch (tag) {
@@ -1592,7 +1613,7 @@ const Function = struct {
                 .entry => entered,
             };
             const active = try operations.maskAs(incremented, prior.integer_bits);
-            var next = Value.named("%p{d}_lane_rounds_next", .{self.packet.?}, prior.ty, prior.role);
+            var next = Value.named("%p{d}_lane_rounds_next{s}", .{ self.packet.?, stepSuffix(self.second_step) }, prior.ty, prior.role);
             next.integer_bits = prior.integer_bits;
             var buffer: [40]u8 = undefined;
             // Each lane that incremented contributes minus one.

@@ -241,6 +241,12 @@ The deepest view still takes about 14 ms to generate each frame. The
 overlap reduces the time between frames by moving most of the upload
 off that interval.
 
+Checking activity every two bounded SIMD steps improved mean cadence at
+the deepest boundary from 69.17–70.40 FPS to 71.54–72.26 FPS over three
+quiet runs per build at 1920 × 1536. The two-step build's frame intervals
+measured 16.03–16.58 ms at p90. In the matched pair that also covered the
+opening and maximally zoomed exterior views, both builds held 120 FPS.
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching

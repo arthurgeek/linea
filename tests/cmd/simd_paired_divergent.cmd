@@ -46,6 +46,17 @@ speculation limit. Include the iteration that observes the false guard.
   $ test "$(grep -Ec '%pair_counter_in_range = arith[.]cmpi ult, .* : i32$' bounded.mlir)" -eq 1
   $ test "$(grep -Ec '%p[01]_lane_rounds_next = arith[.]subi .* : vector<[0-9]+xi32>$' bounded.mlir)" -eq 2
   $ grep -Eq '%pair_counter_in_range = arith[.]cmpi ult, %div_test[0-9]+,' bounded.mlir
+
+A proven even number of steps can check packet activity every second step.
+Odd bounds retain a single step so a lane cannot pass the uniform limit.
+
+  $ grep -Eq '%pair_counter_next_second = arith[.]addi %pair_counter_next, .* : i32$' bounded.mlir
+  $ test "$(grep -Ec '%p[01]_lane_rounds_next_second = arith[.]subi %p[01]_lane_rounds_next,' bounded.mlir)" -eq 2
+  $ sed 's/64[.]0/63.0/' "$fixtures/paired_bounded.lin" > odd-bound.lin
+  $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir odd-bound.lin > odd-bound.mlir
+  $ ! grep -q '%pair_counter_next_second' odd-bound.mlir
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 odd-bound.lin
+
   $ sed 's/64\.0/16383.0/' "$fixtures/paired_bounded.lin" > exact.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir exact.lin > exact.mlir
   $ grep -Eq '%pair_result:[0-9]+ = scf[.]while' exact.mlir
@@ -65,9 +76,10 @@ speculation limit. Include the iteration that observes the false guard.
   $ grep -Eq '%pair_counter_next = arith[.]addf .* : f32$' expression.mlir
   $ ! grep -q '_lane_rounds_next' expression.mlir
   $ grep -Eq '%pair_counter_in_range = arith[.]cmpf olt, %div_body[0-9]+,' expression.mlir
-  $ sed -e 's/x += 1\.0/x += round + 1.0/' -e 's/var round = Float32(0\.0)/var round = Float32(7.0)/' "$fixtures/paired_bounded.lin" > observed.lin
+  $ sed -e 's/x += 1\.0/x += round + 1.0/' -e 's/var round = Float32(0\.0)/var round = Float32(8.0)/' "$fixtures/paired_bounded.lin" > observed.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir observed.lin > observed.mlir
   $ grep -Eq '%pair_counter_snapshot = arith[.]uitofp %div_body[0-9]+ : i32 to f32$' observed.mlir
+  $ grep -Eq '%pair_counter_snapshot_second = arith[.]uitofp %pair_counter_next : i32 to f32$' observed.mlir
   $ sed 's/var round = Float32(0\.0)/var round = Float32(-0.0)/' "$fixtures/paired_bounded.lin" > signed-zero.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir signed-zero.lin > signed-zero.mlir
   $ ! grep -q '_lane_rounds_next' signed-zero.mlir
@@ -94,6 +106,8 @@ floating-point result selection.
   $ ! grep -q '%pair_remaining = arith.subi' post-step.mlir
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 "$fixtures/paired_post_step.lin"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$fixtures/paired_post_step.lin"
+  $ sed -e 's/values\[index\] = if index % 3 == 0 {/values[index] = if index < 8 { 20.0 } else if index % 3 == 0 {/' -e 's/packed\[0\] == 64.0/packed[0] == 1.0/' -e 's/packed\[1\] == 16.0/packed[1] == 1.0/' "$fixtures/paired_post_step.lin" > inactive-second-step.lin
+  $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 inactive-second-step.lin
   $ sed -e 's/^        x += 1.0$/        if x == 15.0 { return round }\
   >         x += 1.0/' -e 's/packed\[20\] == 1.0/packed[20] == 0.0/' "$fixtures/paired_post_step.lin" > mixed-step.lin
   $ PATH="$PWD/cross-tools:$PATH" linea emit-mlir mixed-step.lin > mixed-step.mlir
