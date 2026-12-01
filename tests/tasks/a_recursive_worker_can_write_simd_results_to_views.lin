@@ -23,10 +23,13 @@ fn fill(inout view: mem.View[Float32], start: Float32, execution: io.Io) {
     }
     let middle = view.length() / 2
     var write = inout [start, middle, execution] |inout left: mem.View[Float32], inout right: mem.View[Float32]| {
-        let first = task.start(sink [inout left, start, execution] |sink me: session.Chan[session.End]| {
-            fill(&left, start, execution)
-            me.close()
-        }, on: execution).unwrap()
+        let first = task.start(
+            sink [inout left, start, execution] |sink me: session.Chan[session.End]| {
+                fill(&left, start, execution)
+                me.close()
+            },
+            on: execution,
+        ).unwrap()
         fill(&right, start + Float32(middle), execution)
         first.close()
     }
@@ -41,7 +44,9 @@ fn main() -> UInt8 {
     }
     &words.split(9, &write)
     for i in UInt64(0)..9 {
-        if words[i] != Float32(i + 1) * 2.0 { return 1 }
+        if words[i] != Float32(i + 1) * 2.0 {
+            return 1
+        }
     }
     0
 }

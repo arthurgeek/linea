@@ -12,10 +12,13 @@ fn put(inout view: mem.View[UInt32], start: UInt32) {
 fn halves(inout parent: mem.View[UInt32], start: UInt32, execution: io.Io) {
     let middle = parent.length() / 2
     var write = inout [start, middle, execution] |inout left: mem.View[UInt32], inout right: mem.View[UInt32]| {
-        let first = task.start(sink [inout left, start] |sink me: session.Chan[session.End]| {
-            put(&left, start)
-            me.close()
-        }, on: execution).unwrap()
+        let first = task.start(
+            sink [inout left, start] |sink me: session.Chan[session.End]| {
+                put(&left, start)
+                me.close()
+            },
+            on: execution,
+        ).unwrap()
         put(&right, start + UInt32(middle))
         first.close()
     }
@@ -26,13 +29,20 @@ fn main() -> UInt8 {
     let execution = io.Loop.open(carriers: 4).unwrap()
     defer var words = mem.Vec.filled(9, UInt32(0)).unwrap()
     var write = inout [execution] |inout left: mem.View[UInt32], inout right: mem.View[UInt32]| {
-        let first = task.start(sink [inout left, execution] |sink me: session.Chan[session.End]| {
-            halves(&left, 1, execution)
-            me.close()
-        }, on: execution).unwrap()
+        let first = task.start(
+            sink [inout left, execution] |sink me: session.Chan[session.End]| {
+                halves(&left, 1, execution)
+                me.close()
+            },
+            on: execution,
+        ).unwrap()
         halves(&right, 5, execution)
         first.close()
     }
     &words.split(4, &write)
-    if words.as_slice() == [UInt32(1), 2, 3, 4, 5, 6, 7, 8, 9].as_slice() { 0 } else { 1 }
+    if words.as_slice() == [UInt32(1), 2, 3, 4, 5, 6, 7, 8, 9].as_slice() {
+        0
+    } else {
+        1
+    }
 }
