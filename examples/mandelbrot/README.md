@@ -178,6 +178,20 @@ and measured the next 120.
 The boundary median complete frame fell from 16.84–16.94 ms to
 16.09–16.66 ms. The sixteen-row p90 ranged from 17.41 to 18.23 ms.
 
+One native-window sweep with the sixteen-row renderer used five warmups and
+120 measured frames per view. The opening and interior views reused
+conjugate rows. The other views computed every drawable pixel.
+
+| Viewport | Median generation | Median complete frame | Complete-frame p90 | Mean cadence |
+| --- | ---: | ---: | ---: | ---: |
+| Initial | 2.93 ms | 8.48 ms | 8.71 ms | 120.00 FPS |
+| Boundary 4× | 4.68 ms | 8.05 ms | 9.14 ms | 118.97 FPS |
+| Boundary 16× | 4.96 ms | 8.13 ms | 9.10 ms | 120.12 FPS |
+| Boundary 100× | 8.30 ms | 10.04 ms | 10.61 ms | 98.13 FPS |
+| Boundary 2,400× | 14.66 ms | 16.41 ms | 18.07 ms | 59.90 FPS |
+| Interior 2,400× | 2.44 ms | 8.14 ms | 9.25 ms | 119.90 FPS |
+| Exterior 2,400× | 3.37 ms | 8.00 ms | 9.05 ms | 120.00 FPS |
+
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
 the start measured 33.63–33.71 ms. In a second comparison, dispatching
