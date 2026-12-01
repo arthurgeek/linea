@@ -31,6 +31,15 @@ pub const NotYet = struct {
 
 pub const not_yet_generated = [_]NotYet{
     .{
+        .why = "SIMD execution admission has authored command cases; generated programs do not request this execution domain.",
+        .rules = &.{.t_simd_execution},
+    },
+    .{
+        .why = "Entry preconditions have authored scalar, generic, trait and runtime cases; " ++
+            "no current generated part writes a `requires` clause.",
+        .rules = &.{.t_precondition},
+    },
+    .{
         .why = "A syntax rule is reached by a form written almost right. Every generator part writes " ++
             "complete forms, and no mutation removes or swaps a token.",
         .rules = &.{

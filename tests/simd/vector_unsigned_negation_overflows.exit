@@ -1,0 +1,2 @@
+trap
+linea: integer overflow at tests/simd/vector_unsigned_negation_overflows.lin:5:20

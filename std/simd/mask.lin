@@ -1,0 +1,130 @@
+import std.mem
+import std.testing
+
+// Compare corresponding lanes. Ordinary array equality remains one Bool;
+// this helper returns a Bool for each pair of elements.
+pub fn equal[T: Equatable, let n: UInt64](left: [T; n], right: [T; n]) -> [Bool; n] {
+    var result: [Bool; n] = mem.filled(false)
+    for index in UInt64(0)..n {
+        result[index] = left[index] == right[index]
+    }
+    result
+}
+
+// Incomparable elements, including floating NaNs, are not less.
+pub fn less[T: Comparable, let n: UInt64](left: [T; n], right: [T; n]) -> [Bool; n] {
+    var result: [Bool; n] = mem.filled(false)
+    for index in UInt64(0)..n {
+        result[index] = left[index] < right[index]
+    }
+    result
+}
+
+pub fn less_equal[T: Comparable, let n: UInt64](left: [T; n], right: [T; n]) -> [Bool; n] {
+    var result: [Bool; n] = mem.filled(false)
+    for index in UInt64(0)..n {
+        result[index] = left[index] <= right[index]
+    }
+    result
+}
+
+// Copy the selected element without arithmetic, preserving its exact bits.
+// The Copyable bound includes permission to discard the replaced lane.
+pub fn select[T: Copyable, let n: UInt64](mask: [Bool; n], when_true: [T; n], when_false: [T; n]) -> [T; n] where carries(when_true, when_false) {
+    var result = copy(when_false)
+    for index in UInt64(0)..n {
+        if mask[index] {
+            result[index] = copy(when_true[index])
+        }
+    }
+    result
+}
+
+// The empty mask satisfies every lane and contains no true lane.
+pub fn all[let n: UInt64](mask: [Bool; n]) -> Bool {
+    for index in UInt64(0)..n {
+        if !mask[index] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn any[let n: UInt64](mask: [Bool; n]) -> Bool {
+    for index in UInt64(0)..n {
+        if mask[index] {
+            return true
+        }
+    }
+    false
+}
+
+test "lane comparisons return independent ordinary Bool elements" {
+    let left = [Int32(-3), 2, 7]
+    let right = [Int32(-3), 5, 1]
+    testing.assert_eq(equal(left, right), [true, false, false], "equality mask changed a lane")?
+    testing.assert_eq(less(left, right), [false, true, false], "less mask changed a lane")?
+    testing.assert_eq(less_equal(left, right), [true, true, false], "less-equal mask changed a lane")?
+    let nan = Float32.from_bits(2141192193)
+    let floating = [nan, Float32.from_bits(2147483648), 2.0]
+    let other = [1.0, 0.0, 1.0]
+    testing.assert_eq(equal(floating, other), [false, true, false], "floating equality changed NaN or zero semantics")?
+    testing.assert_eq(less(floating, other), [false, false, false], "floating less ordered an incomparable lane")?
+    testing.assert_eq(less_equal(floating, other), [false, true, false], "floating less-equal ordered an incomparable lane")?
+    let empty: [Float32; 0] = []
+    testing.assert_eq(equal(empty, empty).length(), UInt64(0), "empty equality added a lane")?
+}
+
+test "selection preserves chosen bits and empty masks have identities" {
+    let left = [Float32.from_bits(2141192193), Float32.from_bits(2147483648), 1.0]
+    let right = [0.0, 0.0, Float32.from_bits(4288675841)]
+    let selected = select([true, true, false], left, right)
+    for index in UInt64(0)..3 {
+        let expected = if index < 2 {
+            left[index]
+        } else {
+            right[index]
+        }
+        testing.assert_eq(selected[index].to_bits(), expected.to_bits(), "selection changed chosen floating bits")?
+    }
+    let empty: [Bool; 0] = []
+    testing.assert(all(empty), "all rejected the empty mask")?
+    testing.assert(!any(empty), "any accepted the empty mask")?
+    testing.assert(all([true, true, true]), "all rejected a true lane")?
+    testing.assert(!all([true, false, true]), "all missed a false lane")?
+    testing.assert(any([false, true, false]), "any missed a true lane")?
+    testing.assert(!any([false, false, false]), "any invented a true lane")?
+    let no_values: [Float32; 0] = []
+    testing.assert_eq(select(empty, no_values, no_values).length(), UInt64(0), "empty selection added a lane")?
+}
+
+// A nonnumeric comparator has observable work. A lowering request must keep
+// these ordinary trait calls rather than interpreting the record as lanes.
+@(copyable)
+struct ObservedEquality {
+    value: UInt8,
+    log: mem.TestHandle[mem.SystemAllocator],
+}
+
+impl Equatable for ObservedEquality {
+    fn equals(self: Self, other: Self) -> Bool {
+        let probe = mem.Allocator.acquire(self.log, UInt64(self.value) + 1).unwrap()
+        probe.release()
+        self.value == other.value
+    }
+}
+
+test "qualified nonnumeric lane equality preserves custom comparator effects" {
+    defer let log = testing.TestAllocator.open(mem.system()).unwrap()
+    let first = ObservedEquality { value = 1, log = log.handle() }
+    let second = ObservedEquality { value = 2, log = log.handle() }
+    let plain = [copy(first), copy(second), copy(first)]
+    let requested: @simd [ObservedEquality; 3] = [copy(first), copy(second), copy(first)]
+    let other = [copy(first), first, second]
+    let plain_result = equal(plain, other)
+    let requested_result = equal(requested, other)
+    testing.assert_eq(plain_result, [true, false, false], "ordinary custom equality changed a lane")?
+    testing.assert_eq(requested_result, plain_result, "requested custom equality changed its meaning")?
+    testing.assert_eq(log.acquired(), UInt64(6), "a custom comparator call was skipped or duplicated")?
+    testing.assert_eq(log.disposed(), UInt64(6), "a comparator probe was not released")?
+}

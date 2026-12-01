@@ -39,15 +39,43 @@ in `SampleError.Work`, or reports a refused sample allocation in
 `SampleError.Allocation`. An explicit benchmark result type can carry those
 errors to the runner.
 
-The runner starts with one iteration and probes for a batch lasting at least
-one millisecond, up to 1,048,576 iterations. After a separate warmup it
-records nine batches. Each result line prints the median duration per iteration, the minimum and
-p90, the sample count, and iterations per batch. Durations use readable units
-from nanoseconds through minutes. Divide elapsed batch time by that count to
-obtain per-iteration numbers, including fractions of a nanosecond. Work below the
-clock's resolution may still report zero. The measured and failed counts
-follow all selected cases. A failure prints its original error and makes the
-command exit unsuccessfully.
+Automatic sampling starts with one iteration per batch. It observes the minimum
+until a full second passes without a **strictly lower** reading. Equal readings
+do not restart that quiet window. An expensive operation may correctly stay at
+one iteration per batch: hundreds of measured batches still mean hundreds of
+invocations, not one invocation in total.
+
+The separate batch calibration target remains one millisecond, up to 1,048,576
+iterations. A later faster reading can grow the batch after cold startup. When
+that happens, earlier observations are discarded so all reported samples use
+the same repetition count. A warmup batch precedes those samples. Calibration
+and discarded samples still count toward the overall limits.
+
+The default overall limit is thirty seconds, with a finite cap of 10,000
+completed trials, including calibration and warmup. `bench.Automatic.new(quiet,
+overall, max_trials)` accepts positive `time.Duration` values and a positive
+trial cap whose maximum invocation count fits `UInt64`, returning `None` for
+invalid limits. Pass the result with `automatic: .Some(options)` to `iter`,
+`try_iter`, or their allocator variants. `Automatic.defaults()` returns the
+defaults. An explicit `schedule: .Some(plan)` retains its fixed counts and takes
+precedence over automatic options.
+
+`Measurement.completion()` distinguishes `Fixed`, `Stable`, `TimeLimit`,
+`SampleLimit` and `ClockLimit`. Only `Stable` establishes the quiet window.
+Automatic limit exits return a valid partial measurement, clearly marked
+**NOT stabilized**. If a limit is reached on the first trial, that completed
+batch is retained rather than producing an empty summary. A clock that moves
+backwards, or never advances before the trial cap, produces `ClockLimit`.
+Limits are checked between batches; a batch already running is not interrupted.
+
+Reports retain median, minimum and p90 per iteration, with readable units from
+nanoseconds through minutes and fractions of a nanosecond. Automatic reports
+also state the sample count, repetitions per batch, **total measured
+iterations**, and total completed invocations including discarded calibration
+and warmup work. The same counts are available through `measured_iterations()`
+and `total_iterations()`. Statistics remain raw nanoseconds per batch. The
+measured and failed case counts follow all selected cases. A failure prints
+its original error and makes the command exit unsuccessfully.
 
 ## Warmup and raw samples
 
@@ -98,114 +126,121 @@ puts every case in every position once. Set up reusable inputs before timing.
 If a device operation runs asynchronously, explicitly wait for completion
 inside the callback to include execution.
 
-## The same algorithm on CPU and GPU
+## CPU, SIMD and GPU: one computation
 
-`examples/benchmark_cpu_gpu` applies a nonlinear recurrence to 65,536
-`Float32` elements (256 KiB of input and another 256 KiB of output). Each
-output uses 32 dependent stages. The element function is ordinary Linea:
+`examples/benchmark_execution` maps one scalar computation over 65,536
+Float32 values, using ordinary CPU arrays, SIMD-requested CPU arrays, CPU
+workers and a resident GPU tensor. Import `num.Mappable` to use fixed-array
+mapping; tensors already provide their storage-aware `map` operation.
 
-<!-- guide: excerpt examples/benchmark_cpu_gpu/main.lin -->
+Every path uses the same function. This expression follows ordinary Float32
+rounding, and `four_steps` and `compute` compose it into 32 stages:
+
+<!-- guide: excerpt examples/benchmark_execution/main.lin -->
 ```linea
-fn evolve_value(initial: Float32) -> Float32 {
-    let first = four_stages(four_stages(initial))
-    let second = four_stages(four_stages(first))
-    let third = four_stages(four_stages(second))
-    four_stages(four_stages(third))
+fn step(value: Float32) -> Float32 {
+    value * 0.75 + (value * value) * 0.125
 }
 ```
 
-`stage` computes `value * 0.75 + (value * value) * 0.125`, and
-`four_stages` composes four calls to it. The fixed composition applies exactly
-32 stages on both backends. Ordinary `Range` iteration over `UInt64` is outside
-the current device admission profile; this example uses admitted direct
-function calls instead. Compiler-generated counted index loops have a separate
-checked device admission path.
+The CPU array benchmarks differ only in the input's SIMD request:
 
-The tensor algorithm has one definition too. Storage selects a sequential CPU
-map or a GPU dispatch; both call `evolve_value`, with the same strict
-`Float32` operations and order.
-
-<!-- guide: excerpt examples/benchmark_cpu_gpu/main.lin -->
+<!-- guide: excerpt examples/benchmark_execution/main.lin -->
 ```linea
-fn evolve[S: tensor.Storage[Float32]](input: tensor.Vector[Float32, S]) -> Result[tensor.Vector[Float32, S], S.Error] where carries(.Ok: input) {
-    input.map(evolve_value)
+bench "CPU ordinary" -> Result[bench.Measurement, mem.Oom] {
+    let values = bench.black_box(inputs())
+    bench.iter(
+        [values] |_iteration| bench.black_box(values.map(compute)),
+    )
 }
 ```
 
-Run `linea test examples/benchmark_cpu_gpu` for the CPU and GPU correctness
-tests. The GPU test reports an explicit skip when no device is available.
-Use `linea test --deny-skips --filter GPU examples/benchmark_cpu_gpu` to
-require actual GPU execution: a skipped test makes that command fail.
-From a checkout, run `nix develop -c zig build run -j2 -- test -O 3 examples/benchmark_cpu_gpu --deny-skips`.
-This builds and uses that checkout's compiler and bundled standard library.
-A `linea` found through `PATH` may be an older installation with different
-bundled library APIs.
-Run `linea bench --filter CPU examples/benchmark_cpu_gpu` to measure only
-the CPU cases, including on a compiler built with `-Dgpu=false`.
-`linea test --deny-skips --filter CPU examples/benchmark_cpu_gpu` likewise
-qualifies the CPU tests without selecting the GPU test. Run
-`linea bench examples/benchmark_cpu_gpu` on a machine with a supported GPU
-to measure all six named cases. A GPU case reports `Gpu(Unavailable)` and
-fails if no device is available; it never substitutes CPU work. Unsupported
-device functions and other GPU errors also fail the case.
+<!-- guide: excerpt examples/benchmark_execution/main.lin -->
+```linea
+bench "CPU @simd" -> Result[bench.Measurement, mem.Oom] {
+    let values: @simd [Float32; count] = bench.black_box(inputs())
+    bench.iter(
+        [values] |_iteration| bench.black_box(values.map(compute)),
+    )
+}
+```
 
-Before sampling, each GPU case compares **every output's raw bits** against
-the CPU instantiation, outside the timed region. The original tensor CPU
-case checks every output against a direct call of the element function. Input generation,
-opening the device, and these checks happen once per case. The resident GPU
-case also uploads its input before timing.
+Setup runs once, before sampling. `black_box` observes the complete input and
+output arrays. Ordinary code can also be auto-vectorized at `-O3`; these labels
+identify the source request rather than guaranteeing scalar machine instructions.
+All four cases use the library's default automatic sampler: one second without
+a strictly lower minimum, with the overall time and trial limits described
+above. Each case adapts its own batch size; an expensive case can stay at one
+invocation per batch while accumulating many measured invocations. Read the
+reported measured total and completion status alongside per-iteration times.
+The sampler's batches are separate from task scheduling batches.
 
-Each reported iteration processes the whole tensor: 65,536 elements with
-32 stages each. The displayed duration is for that complete iteration, not
-for one element or one stage; the formatter chooses readable time units.
-The cases include:
+The parallel case passes owned items to `task.map`. Its small closure adapts
+item consumption to the same `compute` function. The task library distributes
+batches automatically among at most four workers; the application does not
+construct batches or manage worker queues.
 
-- **CPU sequential:** output allocation, sequential computation, observation
-  of the owned result and a runtime-selected output word, and release.
-- **CPU chunks sequential:** 64 owned chunks of 1,024 elements through
-  `task.map(.Sequential, ...)`, including result-vector allocation and chunk
-  movement. Each chunk retains its input and a separate output array.
-- **CPU chunks 4 OS threads:** the same chunks through `task.map(.Threads(4), ...)`
-  on system I/O, including worker startup, dispatch, result collection and
-  joining. Four is the worker limit, not a request to use every machine core.
-- **CPU chunks 4 fibers 4 carriers:** the same policy on a persistent
-  `io.Loop.open(carriers: 4)`. The four carrier threads permit CPU work to run
-  in parallel. Loop creation and the root fiber's startup are outside timing;
-  worker fiber preparation, scheduling, result collection and joining are inside.
-- **GPU resident:** output allocation, kernel/pipeline preparation, dispatch,
-  waiting for completion, observation of the owned result, and release.
-- **GPU upload compute download:** input upload, the same resident computation,
-  output download, observation of the owned host result and a runtime-selected
-  output word, and release of all per-iteration resources. Device opening and
-  input generation remain outside.
+<!-- guide: excerpt examples/benchmark_execution/main.lin -->
+```linea
+bench "CPU parallel automatic batches" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let values = bench.black_box(inputs())
+    bench.try_iter(
+        [values] |_iteration| -> Result[(), mem.Oom] {
+            let items = mem.Vec.from_fn(count, [values] |index| values[index])?
+            defer let output = bench.black_box(task.map(.Threads(4), items, |sink value| compute(value)))
+            .Ok(())
+        },
+    )
+}
+```
 
-`map` already waits for completion before returning. Observing a device
-buffer's descriptor alone would not wait for asynchronous work. Here the
-completed owned output passes through `bench.black_box` and is explicitly
-released inside the callback. Downloaded host output is observed and released
-inside the transfer case as well.
+This case includes allocating and filling the input vector, worker setup,
+result allocation and release. Array mapping needs no heap allocation. Those
+are different application costs, so compare the measurements with their
+boundaries in mind. Automatic scheduling batches do not themselves request
+SIMD arithmetic.
 
-These are elapsed host times for complete operations, including allocation
-and runtime overhead. They are not isolated GPU kernel timestamps. GPU
-pipeline caches may be warm after correctness checking and calibration. The
-transfer case makes the cost of crossing the host/device boundary visible;
-compare it with the resident case when deciding whether keeping data on the
-GPU helps. This workload and size may favor either backend. Inspect the
-minimum, median and p90 across repeated quiet runs before drawing a speedup
-conclusion; do not use timings as a correctness golden.
+The GPU benchmark makes capability acquisition and upload explicit. It maps
+`compute` directly, and measures completed computation, output allocation and
+release. Upload happens before timing:
 
-The chunk cases preserve input arrays across iterations and overwrite output
-arrays from those unchanged inputs. Setup copies the input into chunks once.
-Every iteration transfers ownership of the same chunks into `task.map` and
-retains the returned chunks for the next iteration. Any copying needed to move
-those records, plus task and result-vector allocation, counts toward the time.
-The sequential chunk case provides the matching data-handling baseline; the
-original sequential tensor case has a different allocation and layout path.
-All CPU cases use the same `evolve_value` function, and every chunk result is
-checked against the tensor CPU reference before sampling.
+<!-- guide: excerpt examples/benchmark_execution/main.lin -->
+```linea
+bench "GPU resident" -> Result[bench.Measurement, BenchmarkError] {
+    let values = inputs()
+    defer let device = gpu.Device.open()?
+    defer let input = device.upload(values.as_slice(), [count])?
+    .Ok(
+        bench.try_iter(
+            [input] |_iteration| -> Result[(), gpu.GpuError] {
+                // Timing includes output allocation, completed computation and release.
+                defer let output = bench.black_box(input.map(compute)?)
+                .Ok(())
+            },
+        )?,
+    )
+}
+```
 
-The CPU tests run both system-thread and four-carrier fiber maps twice, checking
-all 65,536 results' raw bits, original input bits and chunk order after each
-round. Test-only callbacks check the actual worker route through
-`task.current_carrier()`. The fiber loop has process lifetime; it is opened once
-per named benchmark's process, rather than once per measured iteration.
+Run the comparison and its correctness tests with the compiler from your checkout:
+
+```sh
+nix develop -c zig build
+zig-out/bin/linea bench -O3 examples/benchmark_execution
+zig-out/bin/linea test -O3 --deny-skips examples/benchmark_execution
+```
+
+The tests check independently rounded CPU reference words and every downloaded
+GPU result. Without a GPU, the GPU test reports a skip; `--deny-skips` makes that
+qualification fail. The GPU benchmark reports an error and never substitutes
+CPU work. To select only CPU work, add `--filter CPU` to either command.
+
+One reported iteration processes the full input through all 32 stages. GPU
+resident results include dispatch and waiting for completion; input upload and
+output download are outside that benchmark's timer. These timings describe
+those boundaries, not isolated GPU instruction throughput. SIMD or GPU execution
+is not promised to win for every workload; use repeated quiet runs on your hardware.
+
+The separate [execution-policy benchmark](../../bench/execution_policies/main.lin)
+compares OS threads, fibers, batching and transfer costs. It is optional advanced
+performance investigation, not setup needed to use SIMD or fibers.

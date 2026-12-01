@@ -1,0 +1,31 @@
+fn independent[V: Owned + Copyable](left: V, right: V) -> (V, V) {
+    (copy(left), copy(right))
+}
+
+fn main() -> UInt8 {
+    let ordinary: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let qualified: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+    let forward = independent(qualified, ordinary)
+    let reverse = independent(ordinary, qualified)
+    let fq = forward._0 + forward._0
+    let fp = forward._1 + forward._1
+    let rp = reverse._0 + reverse._0
+    let rq = reverse._1 + reverse._1
+    for index in UInt64(0)..4 {
+        let q = qualified[index] + qualified[index]
+        let p = ordinary[index] + ordinary[index]
+        if fq[index].to_bits() != q.to_bits() {
+            return 1
+        }
+        if fp[index].to_bits() != p.to_bits() {
+            return 2
+        }
+        if rp[index].to_bits() != p.to_bits() {
+            return 3
+        }
+        if rq[index].to_bits() != q.to_bits() {
+            return 4
+        }
+    }
+    0
+}

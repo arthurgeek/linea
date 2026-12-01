@@ -1,0 +1,1038 @@
+//! Explicit vector SSA for admitted scalar lane functions. This consumes lane
+//! recipes, not source names, collection identities or LLVM vectorizer hints.
+//! Memory-region legality and target shape selection belong to its callers.
+const std = @import("std");
+const mir = @import("../mir/mir.zig");
+const lanes = @import("lane_functions.zig");
+const floating = @import("floating.zig");
+const TypeId = @import("../sema/types.zig").TypeId;
+
+pub const ComputationError = std.mem.Allocator.Error || std.Io.Writer.Error;
+pub const Error = ComputationError || error{
+    InvalidShape,
+    RefusedRecipe,
+    UnsupportedRecipe,
+};
+
+pub const CapabilityRefusal = struct {
+    recipe: lanes.RecipeId,
+    source: lanes.Refusal,
+};
+
+/// Multiple requested regions can own different role graphs in one module.
+/// This identifies the source region, not an alternative admission rule.
+pub const Namespace = struct { function: mir.FunctionId, header: mir.BlockId };
+
+pub fn emitScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32, namespace: Namespace, bounded: bool) Error!void {
+    return emitIn(gpa, w, module, report, width, namespace, bounded);
+}
+
+/// Internal clone identity is the admitted role context and selected shape.
+/// Source display names and ordinary linkage never participate in admission.
+pub fn writeSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32) std.Io.Writer.Error!void {
+    try writeScopedSymbol(w, recipe, width, null);
+}
+
+pub fn writeScopedSymbol(w: *std.Io.Writer, recipe: lanes.RecipeId, width: u32, namespace: ?Namespace) std.Io.Writer.Error!void {
+    try w.writeAll("@linea.lanes.");
+    if (namespace) |scope| try w.print("f{d}.b{d}.", .{ scope.function.index(), scope.header.index() });
+    try w.print("r{d}.w{d}", .{ recipe.index(), width });
+}
+
+/// Writes private lane variants only; it does not change the ordinary array
+/// ABI or replace a surrounding loop without an independent region proof.
+/// `width` is supplied by target planning, never chosen by this emitter.
+pub fn emit(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32) Error!void {
+    return emitIn(gpa, w, module, report, width, null, false);
+}
+
+fn emitIn(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, width: u32, namespace: ?Namespace, bounded: bool) Error!void {
+    if (width < 2 or !std.math.isPowerOfTwo(width)) return error.InvalidShape;
+    if (report.outcome != .accepted) return error.RefusedRecipe;
+    if (unsupported(module, report) != null) return error.UnsupportedRecipe;
+    if (!bounded) for (report.plans) |plan| {
+        if (plan.divergent != null) return error.UnsupportedRecipe;
+    };
+    for (report.recipes, 0..) |*recipe, ordinal| {
+        var function = try Function.init(gpa, w, module, report, recipe, width, namespace, bounded);
+        defer function.deinit();
+        try function.run(.at(ordinal));
+    }
+}
+
+/// Located capability refusal, distinct from the lane analysis and from cost.
+/// No unsupported operation can leave a partially emitted graph of clones.
+pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?CapabilityRefusal {
+    for (report.recipes, 0..) |recipe, ordinal| {
+        const f = module.functionOf(recipe.function);
+        for (f.locals[0..f.param_count]) |ty| if (!lanes.scalarValue(ty)) return .{ .recipe = .at(ordinal), .source = .{ .reason = .unsupported_abi, .function = recipe.function, .instruction = .none } };
+        const plan = &report.plans[recipe.plan.index()];
+        for (plan.blocks) |block| for (f.instsOf(block)) |id| {
+            if (plan.omits(id)) continue;
+            const supported = switch (f.tagOf(id)) {
+                .load => lanes.scalarValue(f.typeOf(id)),
+                .constant => lanes.scalarValue(f.typeOf(id)) or f.typeOf(id) == .unit,
+                .store, .call, .call_indirect => true,
+                .add, .sub, .mul, .div, .rem, .neg => f.typeOf(id).isFloat() or lanes.integerArithmetic(f, id),
+                .check => lanes.packetCheck(f, id),
+                .int_to_float, .float_extend, .float_truncate, .bit_cast => true,
+                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => lanes.scalarValue(f.typeOf(f.binaryOf(id).lhs)),
+                else => false,
+            };
+            if (!supported) return .{ .recipe = .at(ordinal), .source = .{ .reason = .unsupported_operation, .function = recipe.function, .instruction = id } };
+        };
+    }
+    return null;
+}
+
+/// Names alias already computed snapshots; a MIR local never implies a stack
+/// slot here. Only the normalizing producer decides which definition a load sees.
+pub const Value = struct {
+    bytes: [40]u8 = undefined,
+    len: u8,
+    ty: TypeId,
+    role: lanes.Role,
+
+    pub fn named(comptime format: []const u8, args: anytype, ty: TypeId, role: lanes.Role) Value {
+        var result: Value = .{ .len = 0, .ty = ty, .role = role };
+        const rendered = std.fmt.bufPrint(&result.bytes, format, args) catch @panic("bounded lane SSA name exceeded its buffer");
+        result.len = @intCast(rendered.len);
+        return result;
+    }
+    pub fn text(self: *const Value) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    fn callResult(self: Value, ordinal: u8, ty: TypeId, role: lanes.Role) Value {
+        return Value.named("{s}#{d}", .{ self.text(), ordinal }, ty, role);
+    }
+};
+
+const CallResult = struct { value: Value, failure: ?Value, budget: ?Value = null };
+
+pub fn integerPredicate(tag: mir.Inst.Tag, ty: TypeId) []const u8 {
+    const signed = if (ty.integerInfo()) |integer| integer.signed else false;
+    return switch (tag) {
+        .cmp_eq => "eq",
+        .cmp_ne => "ne",
+        .cmp_lt => if (signed) "slt" else "ult",
+        .cmp_le => if (signed) "sle" else "ule",
+        .cmp_gt => if (signed) "sgt" else "ugt",
+        .cmp_ge => if (signed) "sge" else "uge",
+        else => unreachable,
+    };
+}
+
+/// Shared primitive vector/scalar text for lifted functions and loop bodies.
+/// Semantic admission, SSA operands and target shape are supplied by consumers.
+pub const Operations = struct {
+    w: *std.Io.Writer,
+    width: u32,
+    temporary: *u64,
+    prefix: ?mir.BlockId = null,
+
+    pub fn fresh(self: *Operations, ty: TypeId, role: lanes.Role) Value {
+        const result = if (self.prefix) |header|
+            Value.named("%l{d}_t{d}", .{ header.index(), self.temporary.* }, ty, role)
+        else
+            Value.named("%t{d}", .{self.temporary.*}, ty, role);
+        self.temporary.* += 1;
+        return result;
+    }
+    pub fn shape(self: *const Operations, role: lanes.Role) floating.Shape {
+        return if (role == .varying) .{ .vector = self.width } else .scalar;
+    }
+
+    fn answerType(self: *const Operations, answer: Value, may_fail: bool, bounded: bool) std.Io.Writer.Error!void {
+        var buffer: [40]u8 = undefined;
+        if (!may_fail) return self.w.writeAll(self.valueType(&buffer, answer));
+        const mask: Value = .{ .len = 0, .ty = .bool_, .role = .varying };
+        var mask_buffer: [40]u8 = undefined;
+        try self.w.print("({s}, {s}{s})", .{ self.valueType(&buffer, answer), self.valueType(&mask_buffer, mask), if (bounded) ", i64" else "" });
+    }
+
+    fn constantZero(self: *Operations, ty: TypeId, role: lanes.Role) std.Io.Writer.Error!Value {
+        const value = self.fresh(ty, role);
+        var buffer: [40]u8 = undefined;
+        const zero = if (ty.isFloat()) "0x0" else "0";
+        const value_type = self.valueType(&buffer, value);
+        if (role == .varying)
+            try self.w.print("    {s} = arith.constant dense<{s}> : {s}\n", .{ value.text(), zero, value_type })
+        else
+            try self.w.print("    {s} = arith.constant {s} : {s}\n", .{ value.text(), zero, value_type });
+        return value;
+    }
+
+    fn allLanes(self: *Operations) std.Io.Writer.Error!Value {
+        const mask = self.fresh(.bool_, .varying);
+        var buffer: [40]u8 = undefined;
+        try self.w.print("    {s} = arith.constant dense<true> : {s}\n", .{ mask.text(), self.valueType(&buffer, mask) });
+        return mask;
+    }
+
+    fn anyLane(self: *Operations, mask: Value) std.Io.Writer.Error!Value {
+        const any = self.fresh(.bool_, .uniform);
+        var buffer: [40]u8 = undefined;
+        try self.w.print("    {s} = vector.reduction <or>, {s} : {s} into i1\n", .{ any.text(), mask.text(), self.valueType(&buffer, mask) });
+        return any;
+    }
+
+    fn results(answer: Value, may_fail: bool, bounded: bool) CallResult {
+        return if (may_fail) .{
+            .value = answer.callResult(0, answer.ty, answer.role),
+            .failure = answer.callResult(1, .bool_, .varying),
+            .budget = if (bounded) answer.callResult(2, .u64, .uniform) else null,
+        } else .{ .value = answer, .failure = null };
+    }
+
+    fn invoke(self: *Operations, recipe: lanes.RecipeId, scope: ?Namespace, answer: Value, args: []const Value, active: ?Value, budget: ?Value) std.Io.Writer.Error!CallResult {
+        const may_fail = active != null;
+        const result_count: []const u8 = if (budget != null) ":3" else if (may_fail) ":2" else "";
+        try self.w.print("    {s}{s} = func.call ", .{ answer.text(), result_count });
+        try writeScopedSymbol(self.w, recipe, self.width, scope);
+        try self.w.writeByte('(');
+        for (args, 0..) |arg, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            try self.w.writeAll(arg.text());
+        }
+        if (active) |mask| {
+            if (args.len != 0) try self.w.writeAll(", ");
+            try self.w.writeAll(mask.text());
+        }
+        if (budget) |remaining| try self.w.print(", {s}", .{remaining.text()});
+        try self.w.writeAll(") : (");
+        for (args, 0..) |arg, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.writeAll(self.valueType(&buffer, arg));
+        }
+        if (active) |mask| {
+            if (args.len != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.writeAll(self.valueType(&buffer, mask));
+        }
+        if (budget != null) try self.w.writeAll(", i64");
+        try self.w.writeAll(") -> ");
+        try self.answerType(answer, may_fail, budget != null);
+        try self.w.writeByte('\n');
+        return results(answer, may_fail, budget != null);
+    }
+
+    fn yieldAnswer(self: *Operations, returned: CallResult) std.Io.Writer.Error!void {
+        var buffer: [40]u8 = undefined;
+        const ty = self.valueType(&buffer, returned.value);
+        if (returned.failure) |failure| {
+            var failed_buffer: [40]u8 = undefined;
+            const mask_type = self.valueType(&failed_buffer, failure);
+            if (returned.budget) |remaining| {
+                try self.w.print("      scf.yield {s}, {s}, {s} : {s}, {s}, i64\n", .{ returned.value.text(), failure.text(), remaining.text(), ty, mask_type });
+            } else try self.w.print("      scf.yield {s}, {s} : {s}, {s}\n", .{ returned.value.text(), failure.text(), ty, mask_type });
+        } else try self.w.print("      scf.yield {s} : {s}\n", .{ returned.value.text(), ty });
+    }
+
+    pub fn call(self: *Operations, recipe: lanes.RecipeId, scope: ?Namespace, answer: Value, args: []const Value, plan: *const lanes.FunctionPlan, active: ?Value, prior_failure: ?Value, budget: ?Value) std.Io.Writer.Error!CallResult {
+        const remaining = if (plan.may_iterate) budget else null;
+        const may_fail = plan.may_fail or remaining != null;
+        const incoming = if (may_fail) active orelse try self.allLanes() else null;
+        if (!plan.may_iterate or (active == null and prior_failure == null)) return self.invoke(recipe, scope, answer, args, incoming, remaining);
+
+        // A speculative scalar result can be a later loop bound. Stay out of
+        // dynamic work once replay is certain, or when no lane takes the call.
+        var run = if (active) |mask| try self.anyLane(mask) else null;
+        if (prior_failure) |mask| {
+            const failed = try self.anyLane(mask);
+            const false_value = try self.constantZero(.bool_, .uniform);
+            const passed = self.fresh(.bool_, .uniform);
+            try self.w.print("    {s} = arith.cmpi eq, {s}, {s} : i1\n", .{ passed.text(), failed.text(), false_value.text() });
+            if (run) |entered| {
+                const both = self.fresh(.bool_, .uniform);
+                try self.w.print("    {s} = arith.andi {s}, {s} : i1\n", .{ both.text(), entered.text(), passed.text() });
+                run = both;
+            } else run = passed;
+        }
+        const result_count: []const u8 = if (remaining != null) ":3" else if (may_fail) ":2" else "";
+        try self.w.print("    {s}{s} = scf.if {s} -> ", .{ answer.text(), result_count, run.?.text() });
+        if (!may_fail) try self.w.writeByte('(');
+        try self.answerType(answer, may_fail, remaining != null);
+        if (!may_fail) try self.w.writeByte(')');
+        try self.w.writeAll(" {\n");
+        const inner = self.fresh(answer.ty, answer.role);
+        try self.yieldAnswer(try self.invoke(recipe, scope, inner, args, incoming, remaining));
+        try self.w.writeAll("    } else {\n");
+        try self.yieldAnswer(.{
+            .value = try self.constantZero(answer.ty, answer.role),
+            .failure = if (may_fail) try self.constantZero(.bool_, .varying) else null,
+            .budget = remaining,
+        });
+        try self.w.writeAll("    }\n");
+        return results(answer, may_fail, remaining != null);
+    }
+
+    pub fn valueType(self: *const Operations, buffer: *[40]u8, value: Value) []const u8 {
+        return typeName(buffer, value, self.width);
+    }
+    pub fn typeName(buffer: *[40]u8, value: Value, width: u32) []const u8 {
+        const element = if (value.ty == .bool_) "i1" else if (value.ty.isFloat()) floating.floatType(value.ty.floatBits().?) else "i64";
+        return floating.shapedType(buffer, element, if (value.role == .varying) .{ .vector = width } else .scalar);
+    }
+    pub fn promote(self: *Operations, value: Value, role: lanes.Role) ComputationError!Value {
+        if (value.role == role) return value;
+        std.debug.assert(value.role == .uniform and role == .varying);
+        const result = self.fresh(value.ty, role);
+        var from: [40]u8 = undefined;
+        var to: [40]u8 = undefined;
+        try self.w.print("    {s} = vector.broadcast {s} : {s} to {s}\n", .{ result.text(), value.text(), self.valueType(&from, value), self.valueType(&to, result) });
+        return result;
+    }
+
+    pub fn canonical(self: *Operations, result: Value, raw: Value) ComputationError!void {
+        const unordered = self.fresh(.bool_, result.role);
+        const quiet = self.fresh(result.ty, result.role);
+        try floating.writeCanonicalNan(self.w, .{ .raw = raw.text()[1..], .result = result.text()[1..], .unordered = unordered.text()[1..], .quiet = quiet.text()[1..] }, result.ty.floatBits().?, .{ .shape = self.shape(result.role), .select_types = .predicate_and_value }, {}, newline);
+    }
+    pub fn write(self: *Operations, f: *const mir.Mir, id: mir.InstId, result: Value, operands: [2]?Value) ComputationError!void {
+        const tag = f.tagOf(id);
+        const role = result.role;
+        var buffer: [40]u8 = undefined;
+        const ty = self.valueType(&buffer, result);
+        switch (f.tagOf(id)) {
+            .constant => {
+                if (result.ty == .bool_) {
+                    try self.w.print("    {s} = arith.constant {d} : i1\n", .{ result.text(), @intFromBool(f.constantOf(id) != 0) });
+                } else if (result.ty.isFloat()) {
+                    try self.w.print("    {s} = arith.constant 0x{X} : {s}\n", .{ result.text(), floating.constantBits(f.floatConstantOf(id), result.ty.floatBits().?), ty });
+                } else {
+                    // Scalar MIR holds checked integers in widened words;
+                    // preserve that reading until a conversion boundary.
+                    const word: i64 = @truncate(f.constantOf(id));
+                    try self.w.print("    {s} = arith.constant {d} : {s}\n", .{ result.text(), word, ty });
+                }
+            },
+            .int_to_float => {
+                const value = operands[0].?;
+                const integer = value.ty.integerInfo().?;
+                var from_buffer: [40]u8 = undefined;
+                const from = self.valueType(&from_buffer, value);
+                var narrowed: [40]u8 = undefined;
+                var element_buffer: [8]u8 = undefined;
+                var element_writer = std.Io.Writer.fixed(&element_buffer);
+                try element_writer.print("i{d}", .{integer.bits});
+                const storage_type = floating.shapedType(&narrowed, element_writer.buffered(), self.shape(value.role));
+                const operand = if (integer.bits < 64) make: {
+                    const temporary = self.fresh(value.ty, value.role);
+                    try self.w.print("    {s} = arith.trunci {s} : {s} to {s}\n", .{ temporary.text(), value.text(), from, storage_type });
+                    break :make temporary;
+                } else value;
+                try self.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ result.text(), if (integer.signed) "sitofp" else "uitofp", operand.text(), storage_type, ty });
+            },
+            .float_extend, .float_truncate => {
+                const value = operands[0].?;
+                const raw = self.fresh(result.ty, role);
+                var from_buffer: [40]u8 = undefined;
+                try self.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ raw.text(), if (tag == .float_extend) "extf" else "truncf", value.text(), self.valueType(&from_buffer, value), ty });
+                try self.canonical(result, raw);
+            },
+            .bit_cast => {
+                const value = operands[0].?;
+                var from_buffer: [40]u8 = undefined;
+                const from = self.valueType(&from_buffer, value);
+                var word_buffer: [40]u8 = undefined;
+                const narrow = floating.shapedType(&word_buffer, "i32", self.shape(role));
+                // Verified MIR pairs each float with its exact unsigned
+                // word. Integer computation slots are widened separately.
+                if (value.ty == .f32) {
+                    const bits = self.fresh(result.ty, role);
+                    try self.w.print("    {s} = arith.bitcast {s} : {s} to {s}\n", .{ bits.text(), value.text(), from, narrow });
+                    try self.w.print("    {s} = arith.extui {s} : {s} to {s}\n", .{ result.text(), bits.text(), narrow, ty });
+                } else if (result.ty == .f32) {
+                    const bits = self.fresh(value.ty, role);
+                    try self.w.print("    {s} = arith.trunci {s} : {s} to {s}\n", .{ bits.text(), value.text(), from, narrow });
+                    try self.w.print("    {s} = arith.bitcast {s} : {s} to {s}\n", .{ result.text(), bits.text(), narrow, ty });
+                } else {
+                    try self.w.print("    {s} = arith.bitcast {s} : {s} to {s}\n", .{ result.text(), value.text(), from, ty });
+                }
+            },
+            .add, .sub, .mul, .div => {
+                const a = try self.promote(operands[0].?, role);
+                const b = try self.promote(operands[1].?, role);
+                if (!result.ty.isFloat()) {
+                    // The region proves affine arithmetic or checks the
+                    // widened result before committing the packet.
+                    std.debug.assert(result.ty.integerInfo() != null);
+                    const operation = switch (tag) {
+                        .add => "addi",
+                        .sub => "subi",
+                        .mul => "muli",
+                        else => unreachable,
+                    };
+                    try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), operation, a.text(), b.text(), ty });
+                    return;
+                }
+                const raw = self.fresh(result.ty, role);
+                const operation = switch (tag) {
+                    .add => "addf",
+                    .sub => "subf",
+                    .mul => "mulf",
+                    .div => "divf",
+                    else => unreachable,
+                };
+                try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ raw.text(), operation, a.text(), b.text(), ty });
+                try self.canonical(result, raw);
+            },
+            .neg => try self.w.print("    {s} = arith.negf {s} : {s}\n", .{ result.text(), operands[0].?.text(), ty }),
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                const a = try self.promote(operands[0].?, role);
+                const b = try self.promote(operands[1].?, role);
+                const predicate = if (a.ty.isFloat()) switch (tag) {
+                    .cmp_eq => "oeq",
+                    .cmp_ne => "une",
+                    .cmp_lt => "olt",
+                    .cmp_le => "ole",
+                    .cmp_gt => "ogt",
+                    .cmp_ge => "oge",
+                    else => unreachable,
+                } else integerPredicate(tag, a.ty);
+                var operand_buffer: [40]u8 = undefined;
+                try self.w.print("    {s} = arith.cmp{s} {s}, {s}, {s} : {s}\n", .{ result.text(), if (a.ty.isFloat()) "f" else "i", predicate, a.text(), b.text(), self.valueType(&operand_buffer, a) });
+            },
+            else => unreachable, // Admission supplies a primitive numerical instruction.
+        }
+    }
+};
+
+pub fn combineMask(operations: *Operations, op: []const u8, lhs: Value, rhs: Value) std.Io.Writer.Error!Value {
+    const result = operations.fresh(.bool_, .varying);
+    var buffer: [40]u8 = undefined;
+    try operations.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), op, lhs.text(), rhs.text(), operations.valueType(&buffer, result) });
+    return result;
+}
+
+pub fn addIncomingMask(operations: *Operations, destination: *?Value, mask: Value) std.Io.Writer.Error!void {
+    destination.* = if (destination.*) |prior| try combineMask(operations, "ori", prior, mask) else mask;
+}
+
+pub fn recordFailure(operations: *Operations, failed: *?Value, active: ?Value, bad: Value) ComputationError!void {
+    const lanes_bad = try operations.promote(bad, .varying);
+    const failure = if (active) |mask| try combineMask(operations, "andi", mask, lanes_bad) else lanes_bad;
+    try addIncomingMask(operations, failed, failure);
+}
+
+fn rangeFailure(operations: *Operations, raw: Value, target: TypeId, kind: mir.TrapKind) ComputationError!Value {
+    const signed = raw.ty.integerInfo().?.signed;
+    const bounds = target.bounds().?;
+    // Overflow checks inspect the widened arithmetic result. Conversion
+    // checks inspect an already valid value of its declared source type.
+    const source_bounds = if (kind == .conversion_out_of_range) raw.ty.bounds().? else TypeId.boundsOf(signed, 64);
+    const low = if (source_bounds.min < bounds.min)
+        try integerCompare(operations, "slt", raw, try integerConstant(operations, raw, @intCast(bounds.min)))
+    else
+        null;
+    const high = if (source_bounds.max > bounds.max)
+        try integerCompare(operations, if (signed) "sgt" else "ugt", raw, try integerConstant(operations, raw, @intCast(bounds.max)))
+    else
+        null;
+    if (low == null) return high orelse operations.constantZero(.bool_, raw.role);
+    if (high == null) return low.?;
+    const failure = operations.fresh(.bool_, raw.role);
+    var buffer: [40]u8 = undefined;
+    try operations.w.print("    {s} = arith.ori {s}, {s} : {s}\n", .{ failure.text(), high.?.text(), low.?.text(), operations.valueType(&buffer, failure) });
+    return failure;
+}
+
+fn fullWidthFailure(operations: *Operations, tag: mir.Inst.Tag, value: Value, operands: [2]?Value) ComputationError!Value {
+    // The LLVM overflow operations produce a wrapped value and a failure bit
+    // for each lane. The packet still decides whether any failure was active.
+    const lhs = try operations.promote(operands[0].?, value.role);
+    const rhs = try operations.promote(operands[1].?, value.role);
+    const flag = operations.fresh(.bool_, value.role);
+    const aggregate = operations.fresh(value.ty, value.role);
+    var value_buffer: [40]u8 = undefined;
+    var mask_buffer: [40]u8 = undefined;
+    const ty = operations.valueType(&value_buffer, value);
+    const mask = operations.valueType(&mask_buffer, flag);
+    try operations.w.print("    {s} = \"llvm.intr.{s}{s}.with.overflow\"({s}, {s}) : ({s}, {s}) -> !llvm.struct<({s}, {s})>\n", .{
+        aggregate.text(), if (value.ty.integerInfo().?.signed) "s" else "u", @tagName(tag), lhs.text(), rhs.text(), ty, ty, ty, mask,
+    });
+    try operations.w.print("    {s} = llvm.extractvalue {s}[0] : !llvm.struct<({s}, {s})>\n", .{ value.text(), aggregate.text(), ty, mask });
+    try operations.w.print("    {s} = llvm.extractvalue {s}[1] : !llvm.struct<({s}, {s})>\n", .{ flag.text(), aggregate.text(), ty, mask });
+    return flag;
+}
+
+fn integerConstant(operations: *Operations, like: Value, number: i64) std.Io.Writer.Error!Value {
+    const result = operations.fresh(like.ty, like.role);
+    var buffer: [40]u8 = undefined;
+    const ty = operations.valueType(&buffer, result);
+    if (result.role == .varying)
+        try operations.w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ result.text(), number, ty })
+    else
+        try operations.w.print("    {s} = arith.constant {d} : {s}\n", .{ result.text(), number, ty });
+    return result;
+}
+
+fn integerCompare(operations: *Operations, predicate: []const u8, lhs: Value, rhs: Value) std.Io.Writer.Error!Value {
+    const result = operations.fresh(.bool_, lhs.role);
+    var buffer: [40]u8 = undefined;
+    try operations.w.print("    {s} = arith.cmpi {s}, {s}, {s} : {s}\n", .{ result.text(), predicate, lhs.text(), rhs.text(), operations.valueType(&buffer, lhs) });
+    return result;
+}
+
+fn safeDivisor(operations: *Operations, divisor: Value, bad: Value) std.Io.Writer.Error!Value {
+    const result = operations.fresh(divisor.ty, divisor.role);
+    const one = try integerConstant(operations, divisor, 1);
+    var buffer: [40]u8 = undefined;
+    const ty = operations.valueType(&buffer, divisor);
+    var predicate_buffer: [40]u8 = undefined;
+    if (bad.role == .varying)
+        try operations.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ result.text(), bad.text(), one.text(), divisor.text(), operations.valueType(&predicate_buffer, bad), ty })
+    else
+        try operations.w.print("    {s} = arith.select {s}, {s}, {s} : {s}\n", .{ result.text(), bad.text(), one.text(), divisor.text(), ty });
+    return result;
+}
+
+fn integerDivision(operations: *Operations, tag: mir.Inst.Tag, result: Value, operands: [2]?Value) ComputationError!?Value {
+    const integer = result.ty.integerInfo().?;
+    const lhs = try operations.promote(operands[0].?, result.role);
+    var divisor = try operations.promote(operands[1].?, result.role);
+    var failure: ?Value = null;
+    if (integer.signed) {
+        const minimum: i64 = @intCast(@import("../sema/types.zig").TypeId.boundsOf(true, integer.bits).min);
+        // The widened minimum can reach this instruction after an earlier
+        // overflow in the same lane. The lower bound covers it as well.
+        const min_value = try integerConstant(operations, lhs, minimum);
+        const minus_one = try integerConstant(operations, divisor, -1);
+        const low = try integerCompare(operations, "sle", lhs, min_value);
+        const negative_unit = try integerCompare(operations, "eq", divisor, minus_one);
+        const overflow = operations.fresh(.bool_, result.role);
+        var mask_buffer: [40]u8 = undefined;
+        try operations.w.print("    {s} = arith.andi {s}, {s} : {s}\n", .{ overflow.text(), low.text(), negative_unit.text(), operations.valueType(&mask_buffer, overflow) });
+        failure = overflow;
+        divisor = try safeDivisor(operations, divisor, overflow);
+    }
+    const op = if (tag == .div) (if (integer.signed) "divsi" else "divui") else (if (integer.signed) "remsi" else "remui");
+    var buffer: [40]u8 = undefined;
+    try operations.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), op, lhs.text(), divisor.text(), operations.valueType(&buffer, result) });
+    return failure;
+}
+
+pub fn checkedValue(operations: *Operations, kind: mir.TrapKind, raw: Value, ty: TypeId, overflow: ?Value) ComputationError!struct { value: Value, failure: Value } {
+    var value = raw;
+    value.ty = ty;
+    if (kind == .division_by_zero) {
+        const failure = try integerCompare(operations, "eq", raw, try integerConstant(operations, raw, 0));
+        return .{ .value = try safeDivisor(operations, raw, failure), .failure = failure };
+    }
+    return .{ .value = value, .failure = overflow orelse try rangeFailure(operations, raw, ty, kind) };
+}
+
+/// Primitive arithmetic shared by both the loop packet and lifted callees.
+/// The failure bit is consumed at the corresponding MIR check, except for
+/// signed division where the overflowing quotient itself must be avoided.
+pub fn computation(operations: *Operations, f: *const mir.Mir, id: mir.InstId, result: Value, operands: [2]?Value, overflow: ?*?Value) ComputationError!?Value {
+    const tag = f.tagOf(id);
+    if (result.ty.integerInfo() != null) {
+        if (tag == .div or tag == .rem) return integerDivision(operations, tag, result, operands);
+        if (tag == .neg) {
+            const zero = try integerConstant(operations, result, 0);
+            if (overflow) |flag| {
+                flag.* = try fullWidthFailure(operations, .sub, result, .{ zero, operands[0] });
+            } else {
+                var buffer: [40]u8 = undefined;
+                try operations.w.print("    {s} = arith.subi {s}, {s} : {s}\n", .{ result.text(), zero.text(), operands[0].?.text(), operations.valueType(&buffer, result) });
+            }
+            return null;
+        }
+    }
+    if (overflow) |flag| {
+        flag.* = try fullWidthFailure(operations, tag, result, operands);
+    } else {
+        try operations.write(f, id, result, operands);
+    }
+    return null;
+}
+
+const Function = struct {
+    gpa: std.mem.Allocator,
+    w: *std.Io.Writer,
+    module: *const mir.Module,
+    report: *const lanes.Report,
+    recipe: *const lanes.Recipe,
+    plan: *const lanes.FunctionPlan,
+    f: *const mir.Mir,
+    width: u32,
+    namespace: ?Namespace,
+    values: []?Value,
+    joins: []?Value,
+    masks: []?Value,
+    true_edges: []?Value,
+    false_edges: []?Value,
+    temporary: u64 = 0,
+    result: ?Value = null,
+    active: ?Value = null,
+    failed: ?Value = null,
+    budget: ?Value = null,
+    arithmetic_failures: std.AutoHashMapUnmanaged(mir.InstId, ?Value) = .empty,
+
+    fn init(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, recipe: *const lanes.Recipe, width: u32, namespace: ?Namespace, bounded: bool) !Function {
+        const f = module.functionOf(recipe.function);
+        const plan = &report.plans[recipe.plan.index()];
+        var result: Function = .{ .gpa = gpa, .w = w, .module = module, .report = report, .recipe = recipe, .plan = plan, .f = f, .width = width, .namespace = namespace, .values = &.{}, .joins = &.{}, .masks = &.{}, .true_edges = &.{}, .false_edges = &.{} };
+        errdefer result.deinit();
+        if (bounded and plan.may_iterate) result.budget = Value.named("%lane_budget", .{}, .u64, .uniform);
+        result.values = try gpa.alloc(?Value, f.insts.len);
+        @memset(result.values, null);
+        result.joins = try gpa.alloc(?Value, plan.joins.len);
+        @memset(result.joins, null);
+        inline for (.{ "masks", "true_edges", "false_edges" }) |field| {
+            @field(result, field) = try gpa.alloc(?Value, f.blockCount());
+            @memset(@field(result, field), null);
+        }
+        if (plan.may_fail) for (plan.blocks) |block| for (f.instsOf(block)) |id| {
+            if (plan.omits(id) or f.tagOf(id) != .check or lanes.redundantDivisionCheck(f, id)) continue;
+            const check = f.checkOf(id);
+            if (check.kind == .overflow and f.typeOf(id).integerInfo().?.bits == 64)
+                try result.arithmetic_failures.put(gpa, check.value, null);
+        };
+        return result;
+    }
+    fn deinit(self: *Function) void {
+        self.arithmetic_failures.deinit(self.gpa);
+        inline for (.{ "values", "joins", "masks", "true_edges", "false_edges" }) |field| self.gpa.free(@field(self, field));
+    }
+    fn mayReplay(self: *const Function) bool {
+        return self.plan.may_fail or self.budget != null;
+    }
+
+    fn primitiveEmitter(self: *Function) Operations {
+        return .{ .w = self.w, .width = self.width, .temporary = &self.temporary };
+    }
+    fn fresh(self: *Function, ty: TypeId, role: lanes.Role) Value {
+        var operations = self.primitiveEmitter();
+        return operations.fresh(ty, role);
+    }
+    fn valueType(self: *const Function, buffer: *[40]u8, value: Value) []const u8 {
+        return Operations.typeName(buffer, value, self.width);
+    }
+    fn parameter(self: *const Function, id: mir.LocalId) Value {
+        return Value.named("%a{d}", .{id.index()}, self.f.locals[id.index()], self.recipe.parameters[id.index()]);
+    }
+    fn source(self: *const Function, value: lanes.SourceValue) Value {
+        return switch (value) {
+            .parameter => |id| self.parameter(id),
+            .instruction => |id| self.values[id.index()].?,
+            .join => |id| self.joins[id.index()].?,
+        };
+    }
+    fn promote(self: *Function, value: Value, role: lanes.Role) Error!Value {
+        var operations = self.primitiveEmitter();
+        return operations.promote(value, role);
+    }
+    fn boolean(self: *Function, operation: []const u8, a: Value, b: Value) Error!Value {
+        const result = self.fresh(.bool_, a.role);
+        var buffer: [40]u8 = undefined;
+        try self.w.print("    {s} = arith.{s} {s}, {s} : {s}\n", .{ result.text(), operation, a.text(), b.text(), self.valueType(&buffer, result) });
+        return result;
+    }
+    fn scalarMask(self: *Function, mask: Value, role: lanes.Role) Error!Value {
+        if (role == .varying or mask.role == .uniform) return mask;
+        const result = self.fresh(.bool_, .uniform);
+        var buffer: [40]u8 = undefined;
+        // Uniform candidates agree for all participating lanes. An edge can
+        // carry the selected value even when lane zero is inactive.
+        try self.w.print("    {s} = vector.reduction <or>, {s} : {s} into i1\n", .{ result.text(), mask.text(), self.valueType(&buffer, mask) });
+        return result;
+    }
+    fn select(self: *Function, mask: Value, yes: Value, no: Value, role: lanes.Role) Error!Value {
+        const predicate = try self.scalarMask(mask, role);
+        const a = try self.promote(yes, role);
+        const b = try self.promote(no, role);
+        const result = self.fresh(a.ty, role);
+        var predicate_buffer: [40]u8 = undefined;
+        var buffer: [40]u8 = undefined;
+        try self.w.print("    {s} = arith.select {s}, {s}, {s} : {s}, {s}\n", .{ result.text(), predicate.text(), a.text(), b.text(), self.valueType(&predicate_buffer, predicate), self.valueType(&buffer, result) });
+        return result;
+    }
+    fn edge(self: *const Function, from: mir.BlockId, to: mir.BlockId) Value {
+        const terminal = self.f.terminatorOf(from);
+        if (self.f.tagOf(terminal) != .branch) return self.masks[from.index()].?;
+        const branch = self.f.branchOf(terminal);
+        // Parallel edges to the same block jointly carry the entire mask.
+        if (branch.then_block == branch.else_block) return self.masks[from.index()].?;
+        return if (branch.then_block == to) self.true_edges[from.index()].? else self.false_edges[from.index()].?;
+    }
+    fn beginBlock(self: *Function, block: mir.BlockId) Error!void {
+        if (block == self.f.entry) {
+            var operations = self.primitiveEmitter();
+            self.masks[block.index()] = if (self.mayReplay()) self.active.? else try operations.allLanes();
+        } else {
+            var predecessors = self.plan.flow.predecessors(block);
+            var mask: ?Value = null;
+            while (predecessors.next()) |predecessor| {
+                const incoming = self.edge(predecessor, block);
+                mask = if (mask) |prior| try self.boolean("ori", prior, incoming) else incoming;
+            }
+            self.masks[block.index()] = mask.?;
+        }
+        self.active = if (block != self.f.entry or self.mayReplay()) self.masks[block.index()] else null;
+        for (self.plan.block_joins[self.plan.join_offsets[block.index()]..self.plan.join_offsets[block.index() + 1]]) |id| {
+            const join = self.plan.joins[id.index()];
+            const inputs = self.plan.incoming[join.start..join.end];
+            const role = self.recipe.join_roles[id.index()];
+            var value = try self.promote(self.source(inputs[0].value), role);
+            for (inputs[1..]) |input| value = try self.select(self.edge(input.predecessor, block), self.source(input.value), value, role);
+            self.joins[id.index()] = value;
+        }
+    }
+    fn endBlock(self: *Function, block: mir.BlockId) Error!void {
+        const terminal = self.f.terminatorOf(block);
+        switch (self.f.tagOf(terminal)) {
+            .jump => {},
+            .branch => {
+                const condition = try self.promote(self.values[self.f.branchOf(terminal).cond.index()].?, .varying);
+                const mask = self.masks[block.index()].?;
+                self.true_edges[block.index()] = try self.boolean("andi", mask, condition);
+                const ones = self.fresh(.bool_, .varying);
+                var buffer: [40]u8 = undefined;
+                try self.w.print("    {s} = arith.constant dense<true> : {s}\n", .{ ones.text(), self.valueType(&buffer, ones) });
+                const inverse = try self.boolean("xori", condition, ones);
+                self.false_edges[block.index()] = try self.boolean("andi", mask, inverse);
+            },
+            .ret => {
+                const value = try self.promote(self.values[self.f.unaryOf(terminal).index()].?, self.recipe.result);
+                self.result = if (self.result) |prior| try self.select(self.masks[block.index()].?, value, prior, self.recipe.result) else value;
+            },
+            else => unreachable, // The immutable lane proof excludes these.
+        }
+    }
+    fn instruction(self: *Function, id: mir.InstId) Error!void {
+        if (self.plan.omits(id)) return;
+        const tag = self.f.tagOf(id);
+        // Statement bookkeeping can leave a Unit constant after a scalar
+        // assignment. The lane proof forbids Unit loads, arguments and returns;
+        // these constants carry no numerical snapshot or executable operation.
+        if (tag == .constant and self.f.typeOf(id) == .unit) return;
+        const role = self.recipe.instructions[id.index()];
+        const result = Value.named("%v{d}", .{id.index()}, self.f.typeOf(id), role);
+        switch (tag) {
+            .load => {
+                self.values[id.index()] = self.source(self.plan.loads[id.index()].?);
+                return;
+            },
+            .store => return,
+            .check => {
+                const check = self.f.checkOf(id);
+                const raw = self.values[check.value.index()].?;
+                if (lanes.redundantDivisionCheck(self.f, id) or lanes.redundantConversionCheck(self.f, id)) {
+                    self.values[id.index()] = raw;
+                    self.values[id.index()].?.ty = result.ty;
+                    return;
+                }
+                var operations = self.primitiveEmitter();
+                const tested = try checkedValue(&operations, check.kind, raw, result.ty, if (self.arithmetic_failures.get(check.value)) |flag| flag.? else null);
+                self.values[id.index()] = tested.value;
+                try recordFailure(&operations, &self.failed, self.active, tested.failure);
+                return;
+            },
+            .call, .call_indirect => {
+                const call = self.report.calls[self.recipe.call_ids[id.index()].?.index()];
+                const callee = &self.report.recipes[call.callee.index()];
+                const arguments = if (tag == .call) self.f.callOf(id).args else self.f.indirectCallOf(id).args;
+                const values = try self.gpa.alloc(Value, arguments.len);
+                defer self.gpa.free(values);
+                for (arguments, values, callee.parameters) |arg, *value, desired| value.* = try self.promote(self.values[arg.index()].?, desired);
+                var operations = self.primitiveEmitter();
+                const answer = try operations.call(call.callee, self.namespace, result, values, &self.report.plans[callee.plan.index()], self.active, self.failed, self.budget);
+                if (answer.budget) |remaining| self.budget = remaining;
+                self.values[id.index()] = answer.value;
+                if (answer.failure) |failure| try recordFailure(&operations, &self.failed, self.active, failure);
+                return;
+            },
+            else => {
+                const operands: [2]?Value = switch (tag) {
+                    .constant => .{ null, null },
+                    .neg, .int_to_float, .float_extend, .float_truncate, .bit_cast => .{ self.values[self.f.unaryOf(id).index()].?, null },
+                    else => blk: {
+                        const pair = self.f.binaryOf(id);
+                        break :blk .{ self.values[pair.lhs.index()].?, self.values[pair.rhs.index()].? };
+                    },
+                };
+                var operations = self.primitiveEmitter();
+                if (try computation(&operations, self.f, id, result, operands, self.arithmetic_failures.getPtr(id))) |failure|
+                    try recordFailure(&operations, &self.failed, self.active, failure);
+            },
+        }
+        self.values[id.index()] = result;
+    }
+
+    fn failureMask(self: *Function) Error!Value {
+        if (self.failed) |failure| return failure;
+        var operations = self.primitiveEmitter();
+        return operations.constantZero(.bool_, .varying);
+    }
+    fn writeCarries(self: *Function, values: []const Value, types_only: bool) Error!void {
+        for (values, 0..) |value, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.writeAll(if (types_only) self.valueType(&buffer, value) else value.text());
+        }
+    }
+
+    fn beginCounted(self: *Function, upper: Value, carried: []const lanes.JoinId, state: []const Value) Error!void {
+        try self.w.print("    %loop_result:{d} = scf.while (%loop_cursor = %loop_first", .{state.len + 1});
+        for (state, 0..) |initial, i| try self.w.print(", %loop_probe{d} = {s}", .{ i, initial.text() });
+        try self.w.writeAll(") : (i64");
+        if (state.len != 0) {
+            try self.w.writeAll(", ");
+            try self.writeCarries(state, true);
+        }
+        try self.w.writeAll(") -> (i64");
+        if (state.len != 0) {
+            try self.w.writeAll(", ");
+            try self.writeCarries(state, true);
+        }
+        try self.w.writeAll(") {\n");
+        try self.w.print("      %loop_more = arith.cmpi ult, %loop_cursor, {s} : i64\n", .{upper.text()});
+        var buffer: [40]u8 = undefined;
+        if (self.mayReplay()) {
+            try self.w.print("      %loop_any_failure = vector.reduction <or>, %loop_probe{d} : {s} into i1\n", .{ carried.len, self.valueType(&buffer, state[carried.len]) });
+            try self.w.writeAll("      %loop_false = arith.constant false\n      %loop_no_failure = arith.cmpi eq, %loop_any_failure, %loop_false : i1\n      %loop_keep = arith.andi %loop_more, %loop_no_failure : i1\n");
+        }
+        try self.w.print("      scf.condition({s}) %loop_cursor", .{if (self.mayReplay()) "%loop_keep" else "%loop_more"});
+        for (0..state.len) |i| try self.w.print(", %loop_probe{d}", .{i});
+        try self.w.writeAll(" : i64");
+        if (state.len != 0) {
+            try self.w.writeAll(", ");
+            try self.writeCarries(state, true);
+        }
+        try self.w.writeAll("\n    } do {\n    ^bb0(%loop_index: i64");
+        for (carried, state[0..carried.len]) |id, value| {
+            try self.w.print(", {s}: {s}", .{ self.joins[id.index()].?.text(), self.valueType(&buffer, value) });
+        }
+        if (self.mayReplay()) try self.w.print(", %loop_failed: {s}", .{self.valueType(&buffer, state[carried.len])});
+        if (self.budget != null) try self.w.writeAll(", %loop_budget: i64");
+        try self.w.writeAll("):\n");
+    }
+
+    /// Reserve this loop's unsigned trip count before running any iterations.
+    /// A checked packet shares one remaining budget across every counted call.
+    /// Reservations are conservative when a check or a nested call stops early.
+    fn reserveCounted(self: *Function, upper: Value, remaining: Value) Error!void {
+        try self.w.print("    %loop_nonempty = arith.cmpi ult, %loop_first, {s} : i64\n", .{upper.text()});
+        try self.w.print("    %loop_masked_end = arith.select %loop_nonempty, {s}, %loop_first : i64\n", .{upper.text()});
+        try self.w.writeAll("    %loop_cost = arith.subi %loop_masked_end, %loop_first : i64\n");
+        try self.w.print("    %loop_over_budget = arith.cmpi ugt, %loop_cost, {s} : i64\n", .{remaining.text()});
+        try self.w.print("    %loop_reserve = arith.select %loop_over_budget, {s}, %loop_cost : i64\n", .{remaining.text()});
+        try self.w.print("    %loop_remainder = arith.subi {s}, %loop_reserve : i64\n", .{remaining.text()});
+        self.budget = Value.named("%loop_remainder", .{}, .u64, .uniform);
+        var operations = self.primitiveEmitter();
+        try recordFailure(&operations, &self.failed, self.active, Value.named("%loop_over_budget", .{}, .bool_, .uniform));
+    }
+
+    fn runCounted(self: *Function, loop: lanes.CountedLoop) Error!void {
+        for (self.f.instsOf(self.f.entry)) |id| try self.instruction(id);
+        const carried = self.plan.block_joins[self.plan.join_offsets[loop.header.index()]..self.plan.join_offsets[loop.header.index() + 1]];
+        const replay = self.mayReplay();
+        const bounded = self.budget != null;
+        const budget_index = carried.len + @as(usize, @intFromBool(replay));
+        const state = try self.gpa.alloc(Value, budget_index + @intFromBool(bounded));
+        defer self.gpa.free(state);
+        const numerical = state[0..carried.len];
+        for (carried, numerical) |id, *initial| {
+            const join = self.plan.joins[id.index()];
+            const inputs = self.plan.incoming[join.start..join.end];
+            std.debug.assert(inputs.len == 2 and inputs[0].predecessor == self.f.entry and inputs[1].predecessor == loop.latch);
+            initial.* = try self.promote(self.source(inputs[0].value), self.recipe.join_roles[id.index()]);
+            self.joins[id.index()] = Value.named("%carry{d}", .{id.index()}, initial.ty, initial.role);
+        }
+        const cursor = Value.named("%loop_index", .{}, .u64, .uniform);
+        for (loop.payloads) |id| self.values[id.index()] = cursor;
+        const upper = switch (loop.limit) {
+            .known => |value| known: {
+                try self.w.print("    %loop_limit = arith.constant {d} : i64\n", .{@as(i64, @bitCast(value))});
+                break :known Value.named("%loop_limit", .{}, .u64, .uniform);
+            },
+            .parameter => |id| self.parameter(id),
+        };
+        try self.w.print("    %loop_first = arith.constant {d} : i64\n    %loop_one = arith.constant 1 : i64\n", .{@as(i64, @bitCast(loop.first))});
+        if (self.budget) |remaining| {
+            try self.reserveCounted(upper, remaining);
+            state[budget_index] = self.budget.?;
+        }
+        if (replay) {
+            state[carried.len] = try self.failureMask();
+            self.failed = Value.named("%loop_failed", .{}, .bool_, .varying);
+        }
+        if (bounded) self.budget = Value.named("%loop_budget", .{}, .u64, .uniform);
+        try self.beginCounted(upper, carried, state);
+        for (self.f.instsOf(loop.latch)) |id| try self.instruction(id);
+        for (carried, numerical) |id, *value| {
+            const join = self.plan.joins[id.index()];
+            value.* = try self.promote(self.source(self.plan.incoming[join.end - 1].value), value.role);
+        }
+        if (replay) state[carried.len] = self.failed.?;
+        if (bounded) state[budget_index] = self.budget.?;
+        try self.w.writeAll("      %loop_next = arith.addi %loop_index, %loop_one : i64\n      scf.yield %loop_next");
+        if (state.len != 0) {
+            try self.w.writeAll(", ");
+            try self.writeCarries(state, false);
+        }
+        try self.w.writeAll(" : i64");
+        if (state.len != 0) {
+            try self.w.writeAll(", ");
+            try self.writeCarries(state, true);
+        }
+        try self.w.writeAll("\n    }\n");
+        for (carried, numerical, 1..) |id, value, i|
+            self.joins[id.index()] = Value.named("%loop_result#{d}", .{i}, value.ty, value.role);
+        if (replay) self.failed = Value.named("%loop_result#{d}", .{1 + carried.len}, .bool_, .varying);
+        if (bounded) self.budget = Value.named("%loop_result#{d}", .{1 + budget_index}, .u64, .uniform);
+        for (self.plan.blocks[3..]) |block| {
+            for (self.f.instsOf(block)) |id| try self.instruction(id);
+            const terminal = self.f.terminatorOf(block);
+            if (self.f.tagOf(terminal) == .ret)
+                self.result = try self.promote(self.values[self.f.unaryOf(terminal).index()].?, self.recipe.result);
+        }
+    }
+
+    fn divergentValue(prefix: []const u8, index: usize, value: Value) Value {
+        return Value.named("%div_{s}{d}", .{ prefix, index }, value.ty, value.role);
+    }
+
+    fn runDivergent(self: *Function, loop: @import("../mir/local_values.zig").Loop) Error!void {
+        try self.beginBlock(self.f.entry);
+        for (self.f.instsOf(self.f.entry)) |id| try self.instruction(id);
+        const carried = self.plan.block_joins[self.plan.join_offsets[loop.header.index()]..self.plan.join_offsets[loop.header.index() + 1]];
+        const first_join = 4;
+        const state = try self.gpa.alloc(Value, first_join + carried.len);
+        defer self.gpa.free(state);
+        var operations = self.primitiveEmitter();
+        state[0] = self.active.?;
+        state[1] = try operations.constantZero(self.f.return_type, .varying);
+        state[2] = try self.failureMask();
+        state[3] = self.budget.?;
+        for (carried, state[first_join..]) |id, *initial| {
+            const join = self.plan.joins[id.index()];
+            std.debug.assert(join.end == join.start + 2 and self.plan.incoming[join.start].predecessor == self.f.entry);
+            initial.* = try self.promote(self.source(self.plan.incoming[join.start].value), .varying);
+        }
+        const zero = try operations.constantZero(.u64, .uniform);
+        try self.w.writeAll("    %div_one = arith.constant 1 : i64\n");
+        try self.w.writeAll("    %div_true = arith.constant true\n");
+        try self.w.print("    %div_result:{d} = scf.while (", .{state.len});
+        for (state, 0..) |value, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            try self.w.print("{s} = {s}", .{ divergentValue("test", i, value).text(), value.text() });
+        }
+        try self.w.writeAll(") : (");
+        try self.writeCarries(state, true);
+        try self.w.writeAll(") -> (");
+        try self.writeCarries(state, true);
+        try self.w.writeAll(") {\n");
+        const active = try operations.anyLane(divergentValue("test", 0, state[0]));
+        const failed = try operations.anyLane(divergentValue("test", 2, state[2]));
+        const ok = try self.boolean("xori", failed, Value.named("%div_true", .{}, .bool_, .uniform));
+        const remaining = self.fresh(.bool_, .uniform);
+        try self.w.print("      {s} = arith.cmpi ne, %div_test3, {s} : i64\n", .{ remaining.text(), zero.text() });
+        const entered = try self.boolean("andi", try self.boolean("andi", active, ok), remaining);
+        try self.w.print("      scf.condition({s}) ", .{entered.text()});
+        for (state, 0..) |value, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            try self.w.writeAll(divergentValue("test", i, value).text());
+        }
+        try self.w.writeAll(" : ");
+        try self.writeCarries(state, true);
+        try self.w.writeAll("\n    } do {\n    ^bb0(");
+        for (state, 0..) |value, i| {
+            if (i != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.print("{s}: {s}", .{ divergentValue("body", i, value).text(), self.valueType(&buffer, value) });
+        }
+        try self.w.writeAll("):\n");
+        self.active = divergentValue("body", 0, state[0]);
+        self.masks[loop.header.index()] = self.active;
+        self.result = divergentValue("body", 1, state[1]);
+        self.failed = divergentValue("body", 2, state[2]);
+        try self.w.writeAll("    %div_remaining = arith.subi %div_body3, %div_one : i64\n");
+        self.budget = Value.named("%div_remaining", .{}, .u64, .uniform);
+        for (carried, state[first_join..], first_join..) |id, value, i|
+            self.joins[id.index()] = divergentValue("body", i, value);
+        for (self.plan.blocks[1..]) |block| {
+            if (block != loop.header) try self.beginBlock(block);
+            for (self.f.instsOf(block)) |id| try self.instruction(id);
+            try self.endBlock(block);
+        }
+        state[0] = self.edge(loop.latch, loop.header);
+        state[1] = self.result.?;
+        state[2] = self.failed.?;
+        state[3] = self.budget.?;
+        for (carried, state[first_join..]) |id, *next| {
+            const join = self.plan.joins[id.index()];
+            const back = self.plan.incoming[join.end - 1];
+            std.debug.assert(back.predecessor == loop.latch);
+            next.* = try self.promote(self.source(back.value), .varying);
+        }
+        try self.w.writeAll("      scf.yield ");
+        try self.writeCarries(state, false);
+        try self.w.writeAll(" : ");
+        try self.writeCarries(state, true);
+        try self.w.writeAll("\n    }\n");
+        self.result = Value.named("%div_result#1", .{}, self.f.return_type, .varying);
+        self.failed = Value.named("%div_result#2", .{}, .bool_, .varying);
+        self.budget = Value.named("%div_result#3", .{}, .u64, .uniform);
+        const exhausted = self.fresh(.bool_, .uniform);
+        try self.w.print("    {s} = arith.cmpi eq, %div_result#3, {s} : i64\n", .{ exhausted.text(), zero.text() });
+        try recordFailure(&operations, &self.failed, Value.named("%div_result#0", .{}, .bool_, .varying), exhausted);
+    }
+
+    fn run(self: *Function, id: lanes.RecipeId) Error!void {
+        try self.w.writeAll("  func.func private ");
+        try writeScopedSymbol(self.w, id, self.width, self.namespace);
+        try self.w.writeByte('(');
+        for (0..self.f.param_count) |i| {
+            if (i != 0) try self.w.writeAll(", ");
+            const value = self.parameter(.at(@intCast(i)));
+            var buffer: [40]u8 = undefined;
+            try self.w.print("{s}: {s}", .{ value.text(), self.valueType(&buffer, value) });
+        }
+        const result_type: Value = .{ .len = 0, .ty = self.f.return_type, .role = self.recipe.result };
+        var operations = self.primitiveEmitter();
+        if (self.mayReplay()) {
+            const active = Value.named("%lane_active", .{}, .bool_, .varying);
+            self.active = active;
+            if (self.f.param_count != 0) try self.w.writeAll(", ");
+            var buffer: [40]u8 = undefined;
+            try self.w.print("{s}: {s}", .{ active.text(), self.valueType(&buffer, active) });
+        }
+        // These variants are compiler-owned and every call is in this module.
+        // MLIR private visibility alone becomes external LLVM linkage.
+        if (self.budget) |budget| try self.w.print(", {s}: i64", .{budget.text()});
+        try self.w.writeAll(") -> ");
+        try operations.answerType(result_type, self.mayReplay(), self.budget != null);
+        try self.w.writeAll(" attributes {llvm.linkage = #llvm.linkage<internal>} {\n");
+        if (self.plan.counted) |loop| {
+            try self.runCounted(loop);
+        } else if (self.plan.divergent) |loop| {
+            try self.runDivergent(loop);
+        } else {
+            for (self.plan.blocks) |block| {
+                try self.beginBlock(block);
+                for (self.f.instsOf(block)) |inst| try self.instruction(inst);
+                try self.endBlock(block);
+            }
+        }
+        const answer = self.result.?;
+        var returned: [3]Value = undefined;
+        returned[0] = answer;
+        if (self.mayReplay()) returned[1] = try self.failureMask();
+        if (self.budget) |remaining| returned[2] = remaining;
+        const values = returned[0 .. 1 + @as(usize, @intFromBool(self.mayReplay())) + @as(usize, @intFromBool(self.budget != null))];
+        try self.w.writeAll("    func.return ");
+        try self.writeCarries(values, false);
+        try self.w.writeAll(" : ");
+        try self.writeCarries(values, true);
+        try self.w.writeAll("\n  }\n");
+    }
+};
+
+fn newline(w: *std.Io.Writer, _: void) std.Io.Writer.Error!void {
+    try w.writeByte('\n');
+}

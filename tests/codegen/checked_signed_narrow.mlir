@@ -32,7 +32,7 @@ module {
     %v4 = arith.extsi %lw4 : i8 to i64 loc("tests/codegen/checked_signed_narrow.lin":4:11)
     %lw5 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/codegen/checked_signed_narrow.lin":4:15)
     %v5 = arith.extsi %lw5 : i8 to i64 loc("tests/codegen/checked_signed_narrow.lin":4:15)
-    %v6 = arith.subi %v4, %v5 : i64 loc("tests/codegen/checked_signed_narrow.lin":4:11)
+    %v6 = arith.subi %v4, %v5 : i64 loc("tests/codegen/checked_signed_narrow.lin":4:13)
     %k1m = arith.constant 127 : i64 loc("tests/codegen/checked_signed_narrow.lin":4:13)
     %k1 = arith.cmpi sgt, %v6, %k1m : i64 loc("tests/codegen/checked_signed_narrow.lin":4:13)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/codegen/checked_signed_narrow.lin":4:13)

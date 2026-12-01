@@ -1,0 +1,75 @@
+import std.bench
+import std.testing
+
+fn negative(value: Float32) -> Bool {
+    value < 0.0
+}
+
+fn first_negative(values: [Float32; 5]) -> UInt8 {
+    for index in UInt64(0)..5 {
+        let value = values[index]
+        if negative(value) || value == 99.0 {
+            return UInt8(index)
+        }
+    }
+    5
+}
+
+fn same_prefix(values: [Float32; 5], expected: [Float32; 2]) -> Bool {
+    for index in UInt64(0)..2 {
+        if values[index].to_bits() != expected[index].to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+test "an ordered scan returns the first index and preserves the input bits" {
+    let values: @simd [Float32; 5] = bench.black_box([Float32(3.0), -4.0, -5.0, 1.0, 0.0])
+    testing.assert_eq(first_negative(values), UInt8(1), "first negative index")?
+    testing.assert(same_prefix(values, [Float32(3.0), -4.0]), "ordered observation")?
+}
+
+fn first_matching(values: [Float32; 5], predicate: fn(value: Float32) -> Bool) -> UInt8 {
+    for index in UInt64(0)..5 {
+        if predicate(values[index]) {
+            return UInt8(index)
+        }
+    }
+    5
+}
+
+test "an ordered scan resolves a transported predicate" {
+    let values: @simd [Float32; 5] = bench.black_box([Float32(3.0), -4.0, -5.0, 1.0, 0.0])
+    testing.assert_eq(first_matching(values, negative), UInt8(1), "first negative index")?
+}
+
+struct Observation {
+    matches: Bool,
+}
+
+struct Evidence { observation: Observation }
+
+fn describe(value: Float32) -> Evidence {
+    var answer: Evidence = .{ observation = .{ matches = false } }
+    answer.observation.matches = negative(value)
+    answer
+}
+
+fn classify(value: Float32) -> Evidence {
+    describe(value)
+}
+
+fn first_classified(values: [Float32; 5]) -> UInt8 {
+    for index in UInt64(0)..5 {
+        if classify(values[index]).observation.matches {
+            return UInt8(index)
+        }
+    }
+    5
+}
+
+test "an ordered scan accepts a pure aggregate predicate" {
+    let values: @simd [Float32; 5] = bench.black_box([Float32(3.0), -4.0, -5.0, 1.0, 0.0])
+    testing.assert_eq(first_classified(values), UInt8(1), "first matching observation")?
+}

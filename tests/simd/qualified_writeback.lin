@@ -1,0 +1,22 @@
+fn replace(inout target: [Float32; 4], source: [Float32; 4]) {
+    target = copy(source)
+}
+
+fn main() -> UInt8 {
+    let ordinary: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let qualified: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
+    var value: [Float32; 4] = copy(ordinary)
+    replace(&value, qualified)
+    let promoted = value + value
+    replace(&value, ordinary)
+    let overwritten = value + value
+    for index in UInt64(0)..4 {
+        if promoted[index].to_bits() != (qualified[index] + qualified[index]).to_bits() {
+            return 1
+        }
+        if overwritten[index].to_bits() != (ordinary[index] + ordinary[index]).to_bits() {
+            return 2
+        }
+    }
+    0
+}

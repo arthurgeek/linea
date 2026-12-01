@@ -1,0 +1,20 @@
+import std.bench
+
+fn repeated(left: @simd [Int32; 1], right: [Int32; 1]) -> Int32 {
+    var sum: Int32 = 0
+    for _index in UInt64(0)..1000000 {
+        let result = left + right
+        sum += result[0]
+    }
+    sum
+}
+
+fn main() -> UInt8 {
+    let left = bench.black_box([Int32(3)])
+    let right = bench.black_box([Int32(2)])
+    if repeated(left, right) == 5000000 {
+        0
+    } else {
+        1
+    }
+}

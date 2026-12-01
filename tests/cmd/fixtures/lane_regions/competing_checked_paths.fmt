@@ -1,0 +1,35 @@
+import std.bench
+import std.mem
+
+fn slow(value: Int64, rounds: UInt64) -> Int64 {
+    var current = value
+    for _i in UInt64(0)..rounds {
+        current = 20 / current
+    }
+    current
+}
+
+fn evaluate(value: Int64, rounds: UInt64) -> Int64 {
+    if value == 0 {
+        return 20 / value
+    }
+    slow(value, rounds)
+}
+
+fn transform(inputs: [Int64; 5], rounds: UInt64) -> [Int64; 5] {
+    var output: [Int64; 5] = mem.filled(0)
+    for i in UInt64(0)..5 {
+        output[i] = evaluate(inputs[i], rounds)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let input: @simd [Int64; 5] = bench.black_box([Int64(0), 1, 1, 1, 1])
+    let rounds = bench.black_box(UInt64(9223372036854775807))
+    if transform(input, rounds)[0] == 20 {
+        0
+    } else {
+        1
+    }
+}

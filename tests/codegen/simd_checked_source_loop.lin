@@ -1,0 +1,31 @@
+import std.bench
+import std.mem
+
+fn transform(values: [Int32; 9]) -> [Int32; 9] {
+    var output: [Int32; 9] = mem.filled(0)
+    for index in UInt64(0)..9 {
+        let shifted = values[index] + 1
+        output[index] = shifted * 100
+    }
+    output
+}
+
+fn transform_masked(values: [Int32; 9]) -> [Int32; 9] {
+    var output: [Int32; 9] = mem.filled(0)
+    for index in UInt64(0)..9 {
+        if values[index] < 10 {
+            output[index] = (values[index] + 1) * 100
+        }
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Int32; 9] = bench.black_box([Int32(1), 2, 3, 4, 5, 6, 7, 8, 9])
+    let masked: @simd [Int32; 9] = bench.black_box([Int32(2147483647), 2, 3, 4, 5, 6, 7, 8, 9])
+    if transform(values) == [Int32(200), 300, 400, 500, 600, 700, 800, 900, 1000] && transform_masked(masked) == [Int32(0), 300, 400, 500, 600, 700, 800, 900, 1000] {
+        0
+    } else {
+        1
+    }
+}

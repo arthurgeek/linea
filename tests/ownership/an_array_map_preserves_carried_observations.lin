@@ -1,0 +1,33 @@
+import std.num
+
+use num.Mappable
+
+@copyable
+struct Item { value: UInt8 }
+
+fn same(value: borrow Item) -> borrow Item where carries(value) {
+    copy(value)
+}
+
+fn through_elements(owner: Item) -> [borrow Item; 1] where borrows(owner) {
+    let items = [borrow owner]
+    items.map(same)
+}
+
+fn through_capture(first: Item, second: Item) -> [borrow Item; 1] where borrows(first, second) {
+    let items = [borrow first]
+    let selected = borrow second
+    items.map([sink selected] |_value| copy(selected))
+}
+
+fn main() -> UInt8 {
+    let first = Item { value = 3 }
+    let second = Item { value = 7 }
+    let elements = through_elements(first)
+    let captured = through_capture(first, second)
+    if elements[0].value == 3 && captured[0].value == 7 {
+        0
+    } else {
+        1
+    }
+}

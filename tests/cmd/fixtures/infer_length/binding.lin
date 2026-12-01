@@ -1,0 +1,12 @@
+import std.bench
+import std.mem
+
+fn main() -> UInt8 {
+    let input: [Float32; 4] = mem.filled(1.0)
+    let values = bench.black_box(input)
+    if values[0] == 1.0 {
+        0
+    } else {
+        1
+    }
+}

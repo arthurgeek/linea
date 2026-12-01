@@ -39,7 +39,7 @@ module {
     %lw0 = llvm.load %s0 : !llvm.ptr -> i32 loc("tests/library/an_export_reaches_its_private_implementation/main.lin":2:5)
     %v0 = arith.extsi %lw0 : i32 to i64 loc("tests/library/an_export_reaches_its_private_implementation/main.lin":2:5)
     %v1 = arith.constant 1 : i64 loc("tests/library/an_export_reaches_its_private_implementation/main.lin":2:11)
-    %v2 = arith.addi %v0, %v1 : i64 loc("tests/library/an_export_reaches_its_private_implementation/main.lin":2:5)
+    %v2 = arith.addi %v0, %v1 : i64 loc("tests/library/an_export_reaches_its_private_implementation/main.lin":2:9)
     %k1m = arith.constant 2147483647 : i64 loc("tests/library/an_export_reaches_its_private_implementation/main.lin":2:9)
     %k1 = arith.cmpi sgt, %v2, %k1m : i64 loc("tests/library/an_export_reaches_its_private_implementation/main.lin":2:9)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/library/an_export_reaches_its_private_implementation/main.lin":2:9)

@@ -68,6 +68,7 @@ static const char *const what[] = {
     "index out of bounds",
     "misaligned access",
     "not a number",
+    "precondition failed",
 };
 
 /* Writes a runtime failure and aborts. Written through `report_bytes` rather

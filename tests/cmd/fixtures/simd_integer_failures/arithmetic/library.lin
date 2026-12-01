@@ -1,0 +1,63 @@
+pub fn add_i8(values: [Int8; 17], other: [Int8; 17]) -> [Int8; 17] {
+    values + other
+}
+
+pub fn divide_i8(values: [Int8; 17], other: [Int8; 17]) -> [Int8; 17] {
+    values / other
+}
+
+pub fn add_i16(values: [Int16; 9], other: [Int16; 9]) -> [Int16; 9] {
+    values + other
+}
+
+pub fn divide_i16(values: [Int16; 9], other: [Int16; 9]) -> [Int16; 9] {
+    values / other
+}
+
+pub fn add_i32(values: [Int32; 5], other: [Int32; 5]) -> [Int32; 5] {
+    values + other
+}
+
+pub fn divide_i32(values: [Int32; 5], other: [Int32; 5]) -> [Int32; 5] {
+    values / other
+}
+
+pub fn add_i64(values: [Int64; 3], other: [Int64; 3]) -> [Int64; 3] {
+    values + other
+}
+
+pub fn divide_i64(values: [Int64; 3], other: [Int64; 3]) -> [Int64; 3] {
+    values / other
+}
+
+pub fn add_u8(values: [UInt8; 17], other: [UInt8; 17]) -> [UInt8; 17] {
+    values + other
+}
+
+pub fn divide_u8(values: [UInt8; 17], other: [UInt8; 17]) -> [UInt8; 17] {
+    values / other
+}
+
+pub fn add_u16(values: [UInt16; 9], other: [UInt16; 9]) -> [UInt16; 9] {
+    values + other
+}
+
+pub fn divide_u16(values: [UInt16; 9], other: [UInt16; 9]) -> [UInt16; 9] {
+    values / other
+}
+
+pub fn add_u32(values: [UInt32; 5], other: [UInt32; 5]) -> [UInt32; 5] {
+    values + other
+}
+
+pub fn divide_u32(values: [UInt32; 5], other: [UInt32; 5]) -> [UInt32; 5] {
+    values / other
+}
+
+pub fn add_u64(values: [UInt64; 3], other: [UInt64; 3]) -> [UInt64; 3] {
+    values + other
+}
+
+pub fn divide_u64(values: [UInt64; 3], other: [UInt64; 3]) -> [UInt64; 3] {
+    values / other
+}

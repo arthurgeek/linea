@@ -28,7 +28,7 @@ module {
     %v3 = arith.constant 40 : i64 loc("tests/enums/payload_returned.lin":18:31)
     func.call @"lin.;make"(%rs4, %v3) : (!llvm.ptr, i64) -> () loc("tests/enums/payload_returned.lin":18:26)
     %v5 = func.call @"lin.;size"(%rs4) : (!llvm.ptr) -> i64 loc("tests/enums/payload_returned.lin":18:21)
-    %v6 = arith.addi %v2, %v5 : i64 loc("tests/enums/payload_returned.lin":18:5)
+    %v6 = arith.addi %v2, %v5 : i64 loc("tests/enums/payload_returned.lin":18:19)
     %k1m = arith.constant 255 : i64 loc("tests/enums/payload_returned.lin":18:19)
     %k1 = arith.cmpi ugt, %v6, %k1m : i64 loc("tests/enums/payload_returned.lin":18:19)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/enums/payload_returned.lin":18:19)

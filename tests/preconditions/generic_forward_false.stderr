@@ -1,0 +1,5 @@
+error[T-Precondition]: constant arguments do not satisfy the function's precondition
+ --> tests/preconditions/generic_forward_false.lin:7:5
+  |
+7 |     limited[count](values)
+  |     ^^^^^^^^^^^^^^^^^^^^^^ this call makes a required predicate false

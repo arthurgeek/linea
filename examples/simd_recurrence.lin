@@ -1,0 +1,56 @@
+// Run: linea run examples/simd_recurrence.lin
+// Benchmark: linea bench -O3 examples/simd_recurrence.lin
+import std.bench
+import std.io
+import std.mem
+
+fn step(value: Float32) -> Float32 {
+    value * 0.75 + (value * value) * 0.125
+}
+
+fn evolve(value: Float32, rounds: UInt64) -> Float32 {
+    var current = value
+    for _round in UInt64(0)..rounds {
+        current = step(current)
+    }
+    current
+}
+
+fn transform[let n: UInt64](values: [Float32; n], rounds: UInt64) -> [Float32; n] {
+    var output: [Float32; n] = mem.filled(0.0)
+    for index in UInt64(0)..n {
+        output[index] = evolve(values[index], rounds)
+    }
+    output
+}
+
+fn main() -> Result[UInt8, io.IoError] {
+    let values: @simd [Float32; 4] = [-2.0, -1.0, 1.0, 2.0]
+    let output = transform(values, 4)
+    io.println("After four rounds: [{output[0]}, {output[1]}, {output[2]}, {output[3]}]")?
+    .Ok(0)
+}
+
+let benchmark_count: UInt64 = 65536
+
+fn inputs() -> [Float32; benchmark_count] {
+    var values: [Float32; benchmark_count] = mem.filled(0.0)
+    for index in UInt64(0)..benchmark_count {
+        values[index] = Float32(index) / 32768.0 - 1.0
+    }
+    bench.black_box(values)
+}
+
+// Each element depends on its previous round. The elements are independent,
+// so the loop can advance several elements through each round together.
+bench "CPU ordinary" -> Result[bench.Measurement, mem.Oom] {
+    let values = inputs()
+    let rounds = bench.black_box(UInt64(32))
+    bench.iter([values, rounds] |_iteration| bench.black_box(transform(values, rounds)))
+}
+
+bench "CPU @simd" -> Result[bench.Measurement, mem.Oom] {
+    let values: @simd [Float32; benchmark_count] = inputs()
+    let rounds = bench.black_box(UInt64(32))
+    bench.iter([values, rounds] |_iteration| bench.black_box(transform(values, rounds)))
+}

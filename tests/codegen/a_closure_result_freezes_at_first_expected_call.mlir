@@ -38,7 +38,7 @@ module {
     %v8 = arith.extui %lw8 : i8 to i64 loc("tests/codegen/a_closure_result_freezes_at_first_expected_call.lin":5:5)
     %lw9 = llvm.load %s2 : !llvm.ptr -> i8 loc("tests/codegen/a_closure_result_freezes_at_first_expected_call.lin":5:13)
     %v9 = arith.extui %lw9 : i8 to i64 loc("tests/codegen/a_closure_result_freezes_at_first_expected_call.lin":5:13)
-    %v10 = arith.addi %v8, %v9 : i64 loc("tests/codegen/a_closure_result_freezes_at_first_expected_call.lin":5:5)
+    %v10 = arith.addi %v8, %v9 : i64 loc("tests/codegen/a_closure_result_freezes_at_first_expected_call.lin":5:11)
     %k1m = arith.constant 255 : i64 loc("tests/codegen/a_closure_result_freezes_at_first_expected_call.lin":5:11)
     %k1 = arith.cmpi ugt, %v10, %k1m : i64 loc("tests/codegen/a_closure_result_freezes_at_first_expected_call.lin":5:11)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/codegen/a_closure_result_freezes_at_first_expected_call.lin":5:11)

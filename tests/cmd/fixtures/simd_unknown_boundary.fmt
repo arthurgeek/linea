@@ -1,0 +1,26 @@
+fn plain_values() -> [Float32; 4] {
+    [1.0, 2.0, 3.0, 4.0]
+}
+
+fn consume[let _tag: UInt64](values: [Float32; 4]) -> Float32 {
+    let shifted = values + Float32(1.0)
+    shifted[0]
+}
+
+fn unknown_root(callback: fn() -> [Float32; 4]) -> Float32 {
+    consume[0](callback())
+}
+
+fn requested_root() -> Float32 {
+    let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    consume[0](values)
+}
+
+test "opaque function parameter keeps its result profile unavailable" {
+    let callback: fn() -> [Float32; 4] = plain_values
+    let _value = unknown_root(callback)
+}
+
+test "independent requested source still specializes its consumer" {
+    let _value = requested_root()
+}

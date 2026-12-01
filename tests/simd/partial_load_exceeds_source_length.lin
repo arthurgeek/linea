@@ -1,0 +1,7 @@
+import std.simd
+
+fn main() -> UInt8 {
+    let source = [UInt32(11), 13, 17]
+    let loaded: [UInt32; 9] = simd.load_partial(source.as_slice(), 4, UInt32(0))
+    UInt8(loaded[0])
+}

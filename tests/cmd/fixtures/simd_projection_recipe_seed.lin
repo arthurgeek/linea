@@ -1,0 +1,7 @@
+fn entry() -> UInt8 {
+    0
+}
+
+fn main() -> UInt8 {
+    entry()
+}

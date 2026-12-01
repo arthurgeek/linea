@@ -1,6 +1,6 @@
 # 256. `run` and `test` compile unoptimised; `build` ships optimised
 
-Status: Accepted — 2026-11-03. Builds on
+Status: Accepted — 2026-11-03; extended by 0324. Builds on
 [0090](0090-the-backend-is-mlir-printed-rather-than-constructed.md), which
 hands `cc` the translated IR at a stated level, and
 [0091](0091-the-optimiser-is-given-proofs-not-premises.md), which makes every

@@ -1,0 +1,15 @@
+fn probe() -> UInt64 {
+    var total: UInt64 = 0
+    for value in UInt64(0)..UInt64(0) {
+        total += value
+    }
+    total
+}
+
+fn main() -> UInt8 {
+    if probe() == 0 {
+        0
+    } else {
+        1
+    }
+}

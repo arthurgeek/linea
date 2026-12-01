@@ -22,7 +22,7 @@ module {
   ^b0:
     %v0 = func.call @"lin.a;open"() : () -> i64 loc("tests/modules/same_name_two_modules/main.lin":9:5)
     %v1 = func.call @"lin.b;open"() : () -> i64 loc("tests/modules/same_name_two_modules/main.lin":9:16)
-    %v2 = arith.addi %v0, %v1 : i64 loc("tests/modules/same_name_two_modules/main.lin":9:5)
+    %v2 = arith.addi %v0, %v1 : i64 loc("tests/modules/same_name_two_modules/main.lin":9:14)
     %k1m = arith.constant 255 : i64 loc("tests/modules/same_name_two_modules/main.lin":9:14)
     %k1 = arith.cmpi ugt, %v2, %k1m : i64 loc("tests/modules/same_name_two_modules/main.lin":9:14)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/modules/same_name_two_modules/main.lin":9:14)

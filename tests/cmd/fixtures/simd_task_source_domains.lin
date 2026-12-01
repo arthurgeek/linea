@@ -1,0 +1,37 @@
+import std.mem
+import std.task
+
+fn evolve(values: [Float32; 4]) -> [Float32; 4] {
+    values + Float32(2.0)
+}
+
+fn plain_inputs() -> mem.Vec[[Float32; 4]] {
+    var rows: mem.Vec[[Float32; 4]] = mem.Vec.new()
+    &rows.push([1.0, 2.0, 3.0, 4.0]).unwrap()
+    rows
+}
+
+fn requested_inputs() -> mem.Vec[@simd [Float32; 4]] {
+    var rows: mem.Vec[@simd [Float32; 4]] = mem.Vec.new()
+    let requested: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    &rows.push(requested).unwrap()
+    rows
+}
+
+fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
+    var pending = rows.drain()
+    for _row in &pending {}
+    pending.finish().unwrap()
+}
+
+fn main() -> UInt8 {
+    let plain = task.map(.Sequential, plain_inputs(), |sink values| evolve(values))
+    let requested = task.map(.Sequential, requested_inputs(), |sink values| evolve(values))
+    defer discard_rows(plain)
+    defer discard_rows(requested)
+    if plain[0][0] == Float32(3.0) && requested[0][0] == Float32(3.0) {
+        0
+    } else {
+        1
+    }
+}

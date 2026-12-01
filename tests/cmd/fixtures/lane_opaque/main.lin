@@ -1,0 +1,23 @@
+extern fn observe(value: Float64) -> Float64
+
+fn compute(value: Float64) -> Float64 {
+    observe(value)
+}
+
+fn transform(values: [Float64; 5]) -> [Float64; 5] {
+    var output = copy(values)
+    for inout value in output {
+        value = compute(value)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Float64; 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    let answer = transform(values)
+    if answer[0] > 0.0 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,5 @@
+error[T-Precondition]: constant arguments do not satisfy the function's precondition
+ --> tests/preconditions/generic_conversion_false.lin:6:5
+  |
+6 |     bounded[UInt8](4)
+  |     ^^^^^^^^^^^^^^^^^ this call makes a required predicate false

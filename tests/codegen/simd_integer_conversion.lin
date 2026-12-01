@@ -1,0 +1,28 @@
+import std.bench
+import std.mem
+
+fn transform(values: [Int32; 5]) -> [UInt8; 5] {
+    var output: [UInt8; 5] = mem.filled(0)
+    for index in UInt64(0)..5 {
+        output[index] = UInt8(-values[index])
+    }
+    output
+}
+
+fn wide(values: [UInt64; 5]) -> [Int64; 5] {
+    var output: [Int64; 5] = mem.filled(0)
+    for index in UInt64(0)..5 {
+        output[index] = -Int64(values[index])
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let input: @simd [Int32; 5] = bench.black_box([Int32(-1), -2, -255, 0, -127])
+    let large: @simd [UInt64; 5] = bench.black_box([UInt64(0), 3, 9223372036854775807, 2, 9])
+    if transform(input) == [UInt8(1), 2, 255, 0, 127] && wide(large) == [Int64(0), -3, -9223372036854775807, -2, -9] {
+        0
+    } else {
+        1
+    }
+}

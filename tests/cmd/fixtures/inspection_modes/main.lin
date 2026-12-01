@@ -1,0 +1,10 @@
+import std.bench
+import std.mem
+
+fn main() -> UInt8 {
+    0
+}
+
+bench "selected benchmark" -> Result[bench.Measurement, mem.Oom] {
+    bench.iter(|_iteration| bench.black_box(UInt64(37)))
+}

@@ -131,6 +131,12 @@ pub fn dumpMono(
     typing: *const Typing,
     module: *const mir.Module,
 ) !void {
+    return dumpMonoSelected(gpa, w, program, typing, module, null, null);
+}
+
+/// Select already materialized bodies; types remain available as supporting
+/// declarations. Presentation names apply to both definitions and call notes.
+pub fn dumpMonoSelected(gpa: std.mem.Allocator, w: *std.Io.Writer, program: *const ExpandedProgram, typing: *const Typing, module: *const mir.Module, definitions: ?[]const bool, display_names: ?[]const ?[]const u8) !void {
     const ast = &program.ast;
     const tokens = try gpa.alloc([]const u8, ast.tokens.len);
     defer gpa.free(tokens);
@@ -213,7 +219,9 @@ pub fn dumpMono(
     // past its end. The handle asks each table whether it covers this function,
     // and those checks are written out in the module and survive every build.
     for (0..module.functions.len) |i| {
+        if (definitions) |included| if (!included[i]) continue;
         const id = mir.FunctionId.at(@intCast(i));
+        const instance_name = if (display_names) |names| names[i] orelse module.nameOf(id) else module.nameOf(id);
         const origin = module.originOf(id);
 
         try notes.settle(gpa, ast, &module.types, &pool, origin, tokens);
@@ -226,25 +234,26 @@ pub fn dumpMono(
             .closure => |closure| ast.exprTokens(typing.closureOf(closure).body),
             .constructor => |constructor| ast.exprTokens(constructor.expr),
         };
-        try notes.noteCallees(ast, module, module.functionOf(id), tokens, extent);
+        try notes.noteCalleesNamed(ast, module, module.functionOf(id), tokens, extent, display_names);
         try notes.noteConstructors(gpa, ast, typing, &pool, origin, extent, tokens, &sites);
 
         switch (origin.body) {
             .closure_release, .erased_entry, .erased_settle, .built_in => {
                 if (wrote_one) try w.writeAll("\n");
                 wrote_one = true;
-                try w.print("generated MIR function {s}\n", .{module.nameOf(id)});
+                try w.print("generated MIR function {s}\n", .{instance_name});
                 const generated = module.functionOf(id);
                 for (0..generated.blockCount()) |block| {
                     for (generated.instsOf(.at(@intCast(block)))) |instruction| {
                         if (generated.tagOf(instruction) != .call) continue;
                         const target = generated.callOf(instruction).func;
-                        try w.print("callee @f{d} = {s}\n", .{ target.index(), module.nameOf(target) });
+                        const target_name = if (display_names) |names| names[target.index()] orelse module.nameOf(target) else module.nameOf(target);
+                        try w.print("callee @f{d} = {s}\n", .{ target.index(), target_name });
                     }
                 }
                 try @import("../mir/dump.zig").dumpMir(w, module, generated);
             },
-            .declaration => try writeMono(gpa, ast, &indexes, w, from, module.nameOf(id), tokens, receivers, &wrote_one),
+            .declaration => try writeMono(gpa, ast, &indexes, w, from, instance_name, tokens, receivers, &wrote_one),
             .constructor => |constructor| {
                 if (wrote_one) try w.writeAll("\n");
                 wrote_one = true;
@@ -253,7 +262,7 @@ pub fn dumpMono(
                 const signature = pool.get(signature_type).callable;
                 const parameter = pool.callableParams(signature)[0];
                 try w.print("fn {s}(sink {s}: {s}) -> {s} {{\n    {s}.{s}({s})\n}}\n", .{
-                    module.nameOf(id),             parameter.spelling,                                                           pool.nameOf(parameter.ty), pool.nameOf(signature.result),
+                    instance_name,                 parameter.spelling,                                                           pool.nameOf(parameter.ty), pool.nameOf(signature.result),
                     pool.nameOf(signature.result), pool.view().variantName(signature.result, @intFromEnum(constructor.ordinal)), parameter.spelling,
                 });
             },
@@ -263,7 +272,7 @@ pub fn dumpMono(
                 const descriptor = typing.closureOf(closure);
                 // The symbol lowering gave the instance, which every call of
                 // it in the dump also reads.
-                const body_name = module.nameOf(id);
+                const body_name = instance_name;
                 const signature_type = try origin.through(&pool, descriptor.signature);
                 const signature = pool.get(signature_type).callable;
                 const params = pool.callableParams(signature);

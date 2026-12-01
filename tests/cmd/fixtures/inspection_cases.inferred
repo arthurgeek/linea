@@ -1,0 +1,20 @@
+import std.bench
+import work
+
+bench "visible workload" {
+    bench.iter[UInt64, closure@;"visible workload"#0[]](|value: UInt64| work.twice(value))
+}
+
+test "separate correctness body" {
+    if work.test_only(2) != 3 {
+        panic("test helper changed")
+    }
+}
+
+pub fn twice(value: UInt64) -> UInt64 {
+    value * 2
+}
+
+pub fn test_only(value: UInt64) -> UInt64 {
+    value + 1
+}

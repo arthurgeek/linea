@@ -45,6 +45,31 @@ pub const Reach = union(enum) {
 /// what the answer has to say for a conversion to be worth something.
 pub const Range = struct { min: i128, max: i128 };
 
+/// The checked primitive operation at an expression. Integer payloads alone
+/// cannot identify an operation: a nominal type may select a written method.
+/// The caller supplies this only from its canonical checked operator decision.
+/// A verified scalar input supplied by an already normalized call. Aggregate
+/// IDs cannot cross into a fresh evaluation memo through this seam. A runtime
+/// input is admitted syntax with no compile-time value, not invalid syntax.
+pub const ScalarInput = union(enum) {
+    integer: i128,
+    truth: bool,
+    unavailable,
+
+    fn folded(self: ScalarInput) Value {
+        return switch (self) {
+            .integer => |number| .{ .integer = number },
+            .truth => |truth| .{ .truth = truth },
+            .unavailable => .absent,
+        };
+    }
+};
+
+pub const ScalarOperation = union(enum) {
+    integer: Range,
+    truth,
+};
+
 /// The postfix call that reports an array's length. Its value is the count
 /// of the constant array it is called on.
 pub const array_length_name = "length";
@@ -91,6 +116,30 @@ pub const Names = struct {
     /// refused it. A refused embed is still a constant expression, one whose
     /// value does not exist, so the refusal is reported once.
     embedded: *const fn (ctx: *const anyopaque, expression: ExprId) ?[]const u8,
+
+    /// Separate transient evaluation context; ordinary name answers keep
+    /// using ctx. Neither pointer is retained by the folding memo.
+    scalar_ctx: ?*const anyopaque = null,
+
+    /// Scalar formal/count substitutions for this evaluation only. The caller
+    /// uses a fresh Memo for every substitution environment.
+    scalar_input: ?*const fn (ctx: *const anyopaque, expression: ExprId) ?ScalarInput = null,
+
+    /// Optional checked scalar semantics. Comparisons are folded only with
+    /// this certification; untyped resolution does not guess their supplier.
+    scalar_operation: ?*const fn (ctx: *const anyopaque, expression: ExprId) ?ScalarOperation = null,
+
+    /// A checked primitive conversion at this call expression, after the
+    /// caller's existing type substitution. Unchecked callers leave it absent.
+    scalar_conversion: ?*const fn (ctx: *const anyopaque, expression: ExprId) ?Range = null,
+
+    fn scalarConversionAt(self: Names, id: ExprId) ?Range {
+        return if (self.scalar_conversion) |conversion| conversion(self.scalar_ctx orelse self.ctx, id) else null;
+    }
+
+    fn scalarOperationAt(self: Names, id: ExprId) ?ScalarOperation {
+        return if (self.scalar_operation) |operation| operation(self.scalar_ctx orelse self.ctx, id) else null;
+    }
 
     fn of(self: Names, id: ExprId) Reach {
         return self.reaches(self.ctx, id);
@@ -422,6 +471,9 @@ fn step(
 ) !Step {
     if (id == ExprId.none) return .{ .done = .not_constant };
     if (memo.worthOf(id)) |v| return .{ .done = v };
+    if (names.scalar_input) |input| {
+        if (input(names.scalar_ctx orelse names.ctx, id)) |value| return .{ .done = try memo.note(gpa, id, value.folded()) };
+    }
 
     switch (ast.exprTag(id)) {
         .int_literal => {
@@ -455,7 +507,35 @@ fn step(
                 .waits => |w| return .{ .waits = w },
                 .done => |v| v,
             };
-            return .{ .done = try memo.note(gpa, id, try negatedValue(gpa, &memo.pool, inner)) };
+            const value = try negatedValue(gpa, &memo.pool, inner);
+            return .{ .done = try memo.note(gpa, id, checkedScalarResult(names, id, value)) };
+        },
+        .not => {
+            const operation = names.scalarOperationAt(id);
+            if (operation == null or operation.? != .truth)
+                return .{ .done = try memo.note(gpa, id, .not_constant) };
+            const operand = switch (try step(gpa, ast, names, memo, ast.unaryOperand(id))) {
+                .waits => |waiting| return .{ .waits = waiting },
+                .done => |value| value,
+            };
+            const value: Value = switch (operand) {
+                .not_constant => .not_constant,
+                .truth => |truth| .{ .truth = !truth },
+                else => .absent,
+            };
+            return .{ .done = try memo.note(gpa, id, value) };
+        },
+        .eq, .ne, .lt, .le, .gt, .ge, .logical_and, .logical_or => {
+            const pair = ast.binary(id);
+            const left = switch (try step(gpa, ast, names, memo, pair.lhs)) {
+                .waits => |waiting| return .{ .waits = waiting },
+                .done => |value| value,
+            };
+            const right = switch (try step(gpa, ast, names, memo, pair.rhs)) {
+                .waits => |waiting| return .{ .waits = waiting },
+                .done => |value| value,
+            };
+            return .{ .done = try memo.note(gpa, id, booleanValue(ast.exprTag(id), names.scalarOperationAt(id), left, right)) };
         },
         .add, .sub, .mul, .div, .rem => {
             const b = ast.binary(id);
@@ -467,7 +547,17 @@ fn step(
                 .waits => |w| return .{ .waits = w },
                 .done => |v| v,
             };
-            return .{ .done = try memo.note(gpa, id, try combinedValue(gpa, &memo.pool, ast.exprTag(id), lhs, rhs)) };
+            var value = try combinedValue(gpa, &memo.pool, ast.exprTag(id), lhs, rhs);
+            if (names.scalarOperationAt(id)) |operation| {
+                if (operation == .integer and (ast.exprTag(id) == .div or ast.exprTag(id) == .rem)) {
+                    // Signed division and remainder share the quotient check;
+                    // MIN % -1 traps even though its mathematical remainder fits.
+                    const range = operation.integer;
+                    if (range.min < 0 and lhs == .integer and rhs == .integer and
+                        lhs.integer == range.min and rhs.integer == -1) value = .absent;
+                }
+            }
+            return .{ .done = try memo.note(gpa, id, checkedScalarResult(names, id, value)) };
         },
         // A conversion or a newtype construction of a constant expression.
         // Which names head one is the caller's answer, so a call to anything
@@ -493,7 +583,10 @@ fn step(
             if (c.args.len != 1 or ast.callFallible(id)) {
                 return .{ .done = try memo.note(gpa, id, .not_constant) };
             }
-            const call = names.constantCallAt(ast, c.callee) orelse {
+            const call = (if (names.scalarConversionAt(id)) |range|
+                @as(?ConstantCall, .{ .into = range })
+            else
+                names.constantCallAt(ast, c.callee)) orelse {
                 return .{ .done = try memo.note(gpa, id, .not_constant) };
             };
             const inner = switch (try step(gpa, ast, names, memo, c.args[0])) {
@@ -752,6 +845,48 @@ fn converted(v: Value, range: Range) Value {
     };
 }
 
+/// Legacy untyped arithmetic retains its wide mathematical value. A checked
+/// scalar evaluation additionally obeys the actual primitive result range.
+fn checkedScalarResult(names: Names, id: ExprId, value: Value) Value {
+    if (names.scalar_operation == null) return value;
+    const operation = names.scalarOperationAt(id) orelse return .not_constant;
+    return switch (operation) {
+        .integer => |range| converted(value, range),
+        .truth => .not_constant,
+    };
+}
+
+/// Membership is syntactic on both operands; an inactive admitted operand's
+/// missing value does not change the short-circuit result.
+fn booleanValue(op: node.Expr.Tag, operation: ?ScalarOperation, left: Value, right: Value) Value {
+    if (left == .not_constant or right == .not_constant) return .not_constant;
+    if (op == .logical_and or op == .logical_or) {
+        if (operation == null or operation.? != .truth) return .not_constant;
+        if (left != .truth) return .absent;
+        const inactive = if (op == .logical_and) !left.truth else left.truth;
+        if (inactive) return .{ .truth = left.truth };
+        return if (right == .truth) right else .absent;
+    }
+    const primitive = operation orelse return .not_constant;
+    if (left == .absent or right == .absent) return .absent;
+    if (primitive == .integer and (left != .integer or right != .integer)) return .absent;
+    if (primitive == .truth and (left != .truth or right != .truth)) return .absent;
+    const order: std.math.Order = switch (left) {
+        .integer => |number| if (right == .integer) std.math.order(number, right.integer) else return .absent,
+        .truth => |truth| if (right == .truth and (op == .eq or op == .ne)) std.math.order(@intFromBool(truth), @intFromBool(right.truth)) else return .absent,
+        else => return .not_constant,
+    };
+    return .{ .truth = switch (op) {
+        .eq => order == .eq,
+        .ne => order != .eq,
+        .lt => order == .lt,
+        .le => order != .gt,
+        .gt => order == .gt,
+        .ge => order != .lt,
+        else => unreachable,
+    } };
+}
+
 /// An operation over two folds. An operand off the list leaves the operation
 /// off it; an operand on the list with no value, or one that is not a number,
 /// leaves an operation with no value.
@@ -807,6 +942,8 @@ fn remainder(a: i128, b: i128) ?i128 {
 /// tables.
 const Spelled = struct {
     ast: *const Ast,
+    operation_model: ?ScalarOperation = null,
+    inputs: std.AutoHashMapUnmanaged(ExprId, ScalarInput) = .empty,
     bindings: std.AutoHashMapUnmanaged(StringId, Reach) = .empty,
 
     const widths = [_]struct { name: []const u8, signed: bool, bits: u8 }{
@@ -840,10 +977,26 @@ const Spelled = struct {
 
     fn deinit(self: *Spelled, gpa: std.mem.Allocator) void {
         self.bindings.deinit(gpa);
+        self.inputs.deinit(gpa);
     }
 
     fn names(self: *const Spelled) Names {
-        return .{ .ctx = self, .reaches = reaches, .constant_call = constantCall, .integer_property = integerProperty, .variant = spelledVariant, .tuple_component = spelledTupleComponent, .embedded = noEmbeds };
+        return .{ .ctx = self, .reaches = reaches, .constant_call = constantCall, .integer_property = integerProperty, .variant = spelledVariant, .tuple_component = spelledTupleComponent, .embedded = noEmbeds, .scalar_operation = if (self.operation_model != null) scalarOperation else null, .scalar_input = scalarInput };
+    }
+
+    fn scalarInput(ctx: *const anyopaque, id: ExprId) ?ScalarInput {
+        const self: *const Spelled = @ptrCast(@alignCast(ctx));
+        return self.inputs.get(id);
+    }
+
+    // A test-provided checked answer, deliberately independent of syntax.
+    fn scalarOperation(ctx: *const anyopaque, id: ExprId) ?ScalarOperation {
+        const self: *const Spelled = @ptrCast(@alignCast(ctx));
+        if (self.operation_model == null) return null;
+        return switch (self.ast.exprTag(id)) {
+            .not, .logical_and, .logical_or => .truth,
+            else => self.operation_model,
+        };
     }
 
     /// The tests fold source alone, which no loader read a file for.
@@ -1180,10 +1333,10 @@ test "a form the definition does not admit is worth nothing" {
     defer arena.deinit();
     const gpa = arena.allocator();
 
-    const logical: Source = .{ .path = "t.lin", .text = "let K: Bool = true && false\n" };
+    const logical: Source = .{ .path = "t.lin", .text = "let K: Bool = true && unknown()\n" };
     try testing.expectEqual(Value.not_constant, try worth(gpa, &logical));
 
-    const compared: Source = .{ .path = "t.lin", .text = "let K: Bool = 1 < 2\n" };
+    const compared: Source = .{ .path = "t.lin", .text = "let K: Bool = 1 < unknown\n" };
     try testing.expectEqual(Value.not_constant, try worth(gpa, &compared));
 }
 
@@ -1376,4 +1529,93 @@ test "array arithmetic constants retain values and release failed allocations" {
     };
     const ast = try treeOf(arena.allocator(), &source);
     try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{&ast});
+}
+
+test "precondition Boolean constant expressions share comparisons and short circuit values" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { expression: []const u8, expected: Value, operation: ScalarOperation = .{ .integer = .{ .min = std.math.minInt(i128), .max = std.math.maxInt(i128) } } }{
+        .{ .expression = "1 < 2 && !false", .expected = .{ .truth = true } },
+        .{ .expression = "3 <= 3 && 4 >= 3", .expected = .{ .truth = true } },
+        .{ .expression = "3 > 3 || 4 != 4", .expected = .{ .truth = false } },
+        .{ .expression = "true == !false", .expected = .{ .truth = true }, .operation = .truth },
+        .{ .expression = "false && 1 / 0 == 0", .expected = .{ .truth = false } },
+        .{ .expression = "true || 1 / 0 == 0", .expected = .{ .truth = true } },
+        .{ .expression = "true && 1 / 0 == 0", .expected = .absent },
+        .{ .expression = "false && unknown()", .expected = .not_constant },
+        .{ .expression = "true || unknown", .expected = .not_constant },
+    };
+    for (cases) |case| {
+        const text = try std.fmt.allocPrint(arena.allocator(), "let K: Bool = {s}\n", .{case.expression});
+        const source: Source = .{ .path = "requires-fold.lin", .text = text };
+        const ast = try treeOf(arena.allocator(), &source);
+        var spelled = try Spelled.init(arena.allocator(), &ast);
+        defer spelled.deinit(arena.allocator());
+        spelled.operation_model = case.operation;
+        var memo: Memo = .empty;
+        defer memo.deinit(arena.allocator());
+        try testing.expectEqual(case.expected, try foldConstant(arena.allocator(), &ast, spelled.names(), &memo, lastInitialiser(&ast)));
+    }
+}
+
+test "precondition comparisons do not invent newtype operator semantics" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const source: Source = .{ .path = "newtype-comparison.lin", .text =
+        \\type Count = UInt8
+        \\let K: Bool = Count(1) == Count(1)
+    };
+    // Construction may retain an integer payload without certifying the
+    // implementation of a comparison on that nominal type.
+    try testing.expectEqual(Value.not_constant, try worth(arena.allocator(), &source));
+}
+
+test "precondition substituted arithmetic respects its checked integer range" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { text: []const u8, range: Range, expected: Value }{
+        .{ .text = "let K = UInt8(255) + 1", .range = .{ .min = 0, .max = 255 }, .expected = .absent },
+        .{ .text = "let K = UInt8(254) + 1", .range = .{ .min = 0, .max = 255 }, .expected = .{ .integer = 255 } },
+        .{ .text = "let K = -Int8(-128)", .range = .{ .min = -128, .max = 127 }, .expected = .absent },
+        .{ .text = "let K = Int8(-128) / Int8(-1)", .range = .{ .min = -128, .max = 127 }, .expected = .absent },
+        .{ .text = "let K = Int8(-128) % Int8(-1)", .range = .{ .min = -128, .max = 127 }, .expected = .absent },
+    };
+    for (cases) |case| {
+        const source: Source = .{ .path = "checked-predicate.lin", .text = case.text };
+        const ast = try treeOf(arena.allocator(), &source);
+        var spelled = try Spelled.init(arena.allocator(), &ast);
+        defer spelled.deinit(arena.allocator());
+        spelled.operation_model = .{ .integer = case.range };
+        var memo: Memo = .empty;
+        defer memo.deinit(arena.allocator());
+        try testing.expectEqual(case.expected, try foldConstant(arena.allocator(), &ast, spelled.names(), &memo, lastInitialiser(&ast)));
+    }
+}
+
+test "precondition scalar input environments remain independent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: Source = .{ .path = "inputs.lin", .text =
+        \\fn bounded(active: UInt8) -> UInt8
+        \\where requires(active + 1 <= 3) { active }
+    };
+    const ast = try treeOf(gpa, &source);
+    const condition = ast.declPreconditions(DeclId.at(0))[0].condition;
+    var spelled = try Spelled.init(gpa, &ast);
+    defer spelled.deinit(gpa);
+    spelled.operation_model = .{ .integer = .{ .min = 0, .max = 255 } };
+    const active = nameWritten(&ast, "active");
+    const cases = [_]struct { input: i128, expected: Value }{
+        .{ .input = 2, .expected = .{ .truth = true } },
+        .{ .input = 3, .expected = .{ .truth = false } },
+        .{ .input = 255, .expected = .absent },
+        .{ .input = 2, .expected = .{ .truth = true } },
+    };
+    for (cases) |case| {
+        try spelled.inputs.put(gpa, active, .{ .integer = case.input });
+        var memo: Memo = .empty;
+        defer memo.deinit(gpa);
+        try testing.expectEqual(case.expected, try foldConstant(gpa, &ast, spelled.names(), &memo, condition));
+    }
 }

@@ -1,0 +1,4 @@
+// Both ordinary and partial-helper results use this unchanged array API.
+pub fn twice[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    values * Float32(2.0)
+}

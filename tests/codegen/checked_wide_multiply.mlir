@@ -28,8 +28,8 @@ module {
     llvm.store %v2, %s1 : i64, !llvm.ptr loc("tests/codegen/checked_wide_multiply.lin":3:5)
     %v4 = llvm.load %s0 : !llvm.ptr -> i64 loc("tests/codegen/checked_wide_multiply.lin":4:11)
     %v5 = llvm.load %s1 : !llvm.ptr -> i64 loc("tests/codegen/checked_wide_multiply.lin":4:15)
-    %m6 = "llvm.intr.smul.with.overflow"(%v4, %v5) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("tests/codegen/checked_wide_multiply.lin":4:11)
-    %v6 = llvm.extractvalue %m6[0] : !llvm.struct<(i64, i1)> loc("tests/codegen/checked_wide_multiply.lin":4:11)
+    %m6 = "llvm.intr.smul.with.overflow"(%v4, %v5) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("tests/codegen/checked_wide_multiply.lin":4:13)
+    %v6 = llvm.extractvalue %m6[0] : !llvm.struct<(i64, i1)> loc("tests/codegen/checked_wide_multiply.lin":4:13)
     %k1 = llvm.extractvalue %m6[1] : !llvm.struct<(i64, i1)> loc("tests/codegen/checked_wide_multiply.lin":4:13)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/codegen/checked_wide_multiply.lin":4:13)
   ^t1:

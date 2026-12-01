@@ -1,0 +1,5 @@
+error[T-Precondition]: a precondition must use only scalar integer and Boolean operations
+ --> tests/preconditions/count_literal_rejects_aggregate_places.lin:1:56
+  |
+1 | fn bounded(values: [UInt8; 3]) -> Bool where requires(([values]).length() == 1) {
+  |                                                        ^^^^^^^^ arbitrary calls, mutation and effects are outside preconditions

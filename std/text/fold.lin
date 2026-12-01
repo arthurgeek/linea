@@ -1,3 +1,4 @@
+import std.mem
 import std.testing
 
 // Map an ASCII capital letter to its lowercase form, and leave every other
@@ -33,6 +34,24 @@ impl Str {
         testing.assert(!"[".equals_ascii_folded(r"{"), "punctuation folded")?
         testing.assert(!"@".equals_ascii_folded("`"), "the byte below A folded with the byte below a")?
         testing.assert(!"A".equals_ascii_folded("@"), "A folded with the byte just below it")?
+        .Ok(())
+    }
+
+    test "ascii folding agrees with the letter pair relation at chunk boundaries" {
+        for at in [UInt64(0), 15, 16, 31, 32] {
+            for first in UInt64(0)..128 {
+                for second in UInt64(0)..128 {
+                    var left: [UInt8; 33] = mem.filled(65)
+                    var right: [UInt8; 33] = mem.filled(97)
+                    left[at] = UInt8(first)
+                    right[at] = UInt8(second)
+                    let a = Str.from_bytes(left.as_slice()).unwrap()
+                    let b = Str.from_bytes(right.as_slice()).unwrap()
+                    let same = first == second || (first >= 65 && first <= 90 && first + 32 == second) || (second >= 65 && second <= 90 && second + 32 == first)
+                    testing.assert_eq(a.equals_ascii_folded(b), same, "folding changed the ASCII letter pair relation")?
+                }
+            }
+        }
         .Ok(())
     }
 }

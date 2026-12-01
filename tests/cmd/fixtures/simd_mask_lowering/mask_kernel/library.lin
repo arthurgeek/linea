@@ -1,0 +1,17 @@
+import std.simd
+
+pub fn equal(left: [Float32; 4], right: [Float32; 4]) -> [Bool; 4] {
+    simd.equal(left, right)
+}
+
+pub fn less(left: [Float32; 4], right: [Float32; 4]) -> [Bool; 4] {
+    simd.less(left, right)
+}
+
+pub fn less_equal(left: [Float32; 4], right: [Float32; 4]) -> [Bool; 4] {
+    simd.less_equal(left, right)
+}
+
+pub fn select(mask: [Bool; 4], left: [Float32; 4], right: [Float32; 4]) -> [Float32; 4] {
+    simd.select(mask, left, right)
+}

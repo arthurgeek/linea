@@ -1,0 +1,8 @@
+alias Packed = @simd [Float32; 5]
+//              ^ keyword.storage.modifier
+//                    ^ type.builtin
+fn simd(simd: UInt64) -> UInt64 { simd }
+// ^ function
+fn other(simd: UInt64) -> UInt64 { simd }
+//       ^ variable.parameter
+//                                 ^ variable

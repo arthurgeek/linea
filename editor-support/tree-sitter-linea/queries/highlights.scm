@@ -93,6 +93,7 @@
 
 ; -- Types and literals ----------------------------------------------------
 (self_type) @type.builtin
+(simd_type "simd" @keyword.storage.modifier)
 (array_type length: "_" @constant.builtin)
 ["true" "false"] @constant.builtin.boolean
 
@@ -182,5 +183,6 @@
 "borrows" @keyword.storage.modifier
 "carries" @keyword.storage.modifier
 "retains" @keyword.storage.modifier
+"requires" @keyword.storage.modifier
 
 (benchmark_declaration "bench" @keyword.function)

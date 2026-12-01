@@ -1,0 +1,8 @@
+import std.env
+import std.simd
+
+fn main() -> UInt8 {
+    let source = [UInt32(11), 13, 17, 19]
+    let loaded: [UInt32; 3] = simd.load_partial(source.as_slice(), env.args().count() + 3, UInt32(0))
+    UInt8(loaded[0])
+}

@@ -1,0 +1,69 @@
+import std.bench
+import std.env
+import std.num
+
+use num.Mappable
+
+extern fn observer_reset(visible: UInt8)
+
+extern fn observe_visit(value: UInt8)
+
+extern fn observer_finished(expected: UInt64) -> UInt8
+
+fn observed(value: UInt8) -> UInt8 {
+    observe_visit(value)
+    value + 1
+}
+
+fn ordinary(failing: Bool) -> Bool {
+    let input: [UInt8; 5] = bench.black_box(
+        if failing {
+            [UInt8(0), 1, 255, 3, 4]
+        } else {
+            [UInt8(0), 1, 2, 3, 4]
+        },
+    )
+    let output = input.map(observed)
+    output == [UInt8(1), 2, 3, 4, 5] && input == [UInt8(0), 1, 2, 3, 4]
+}
+
+fn requested(failing: Bool) -> Bool {
+    let input: @simd [UInt8; 5] = bench.black_box(
+        if failing {
+            [UInt8(0), 1, 255, 3, 4]
+        } else {
+            [UInt8(0), 1, 2, 3, 4]
+        },
+    )
+    let output = input.map(observed)
+    output == [UInt8(1), 2, 3, 4, 5] && input == [UInt8(0), 1, 2, 3, 4]
+}
+
+fn main() -> UInt8 {
+    let arguments = env.args().count()
+    observer_reset(
+        if arguments == 1 {
+            UInt8(0)
+        } else {
+            UInt8(1)
+        },
+    )
+    let correct = match arguments {
+        1 => ordinary(false) && requested(false),
+        2 => ordinary(false),
+        3 => requested(false),
+        4 => ordinary(true),
+        5 => requested(true),
+        _ => false,
+    }
+    let visits = if arguments == 1 {
+        UInt64(10)
+    } else {
+        UInt64(5)
+    }
+    if correct && observer_finished(visits) == 1 {
+        0
+    } else {
+        1
+    }
+}

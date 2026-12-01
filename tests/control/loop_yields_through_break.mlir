@@ -32,7 +32,7 @@ module {
     %lw3 = llvm.load %s0 : !llvm.ptr -> i8 loc("tests/control/loop_yields_through_break.lin":4:13)
     %v3 = arith.extui %lw3 : i8 to i64 loc("tests/control/loop_yields_through_break.lin":4:13)
     %v4 = arith.constant 1 : i64 loc("tests/control/loop_yields_through_break.lin":4:17)
-    %v5 = arith.addi %v3, %v4 : i64 loc("tests/control/loop_yields_through_break.lin":4:13)
+    %v5 = arith.addi %v3, %v4 : i64 loc("tests/control/loop_yields_through_break.lin":4:15)
     %k1m = arith.constant 255 : i64 loc("tests/control/loop_yields_through_break.lin":4:15)
     %k1 = arith.cmpi ugt, %v5, %k1m : i64 loc("tests/control/loop_yields_through_break.lin":4:15)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/control/loop_yields_through_break.lin":4:15)

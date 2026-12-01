@@ -1,0 +1,40 @@
+pub alias Requested = @simd [Float32; 4]
+
+pub fn ordinary_result(values: [Float32; 4]) -> [Float32; 4] {
+    copy(values)
+}
+
+pub fn requested_result(values: [Float32; 4]) -> @simd [Float32; 4] {
+    copy(values)
+}
+
+pub fn choose(flag: Bool, left: [Float32; 4], right: [Float32; 4]) -> [Float32; 4] {
+    if flag {
+        return copy(left)
+    }
+    copy(right)
+}
+
+pub fn independent[V: Owned + Copyable](left: V, right: V) -> (V, V) {
+    (copy(left), copy(right))
+}
+
+pub fn alias_consumer(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}
+
+pub fn result_consumer(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}
+
+pub fn returned_consumer(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}
+
+pub fn generic_consumer(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}
+
+pub fn capture_consumer(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}

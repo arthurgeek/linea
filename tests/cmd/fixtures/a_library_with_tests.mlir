@@ -79,7 +79,7 @@ module {
     %v31 = arith.extui %iw31 : i8 to i64 loc("tests/cmd/fixtures/a_library_with_tests/main.lin":8:22)
     %lw32 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/cmd/fixtures/a_library_with_tests/main.lin":8:13)
     %v32 = arith.extui %lw32 : i8 to i64 loc("tests/cmd/fixtures/a_library_with_tests/main.lin":8:13)
-    %v33 = arith.addi %v32, %v31 : i64 loc("tests/cmd/fixtures/a_library_with_tests/main.lin":8:13)
+    %v33 = arith.addi %v32, %v31 : i64 loc("tests/cmd/fixtures/a_library_with_tests/main.lin":8:19)
     %k1m = arith.constant 255 : i64 loc("tests/cmd/fixtures/a_library_with_tests/main.lin":8:19)
     %k1 = arith.cmpi ugt, %v33, %k1m : i64 loc("tests/cmd/fixtures/a_library_with_tests/main.lin":8:19)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/cmd/fixtures/a_library_with_tests/main.lin":8:19)

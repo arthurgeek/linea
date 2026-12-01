@@ -1,0 +1,46 @@
+import std.iter
+
+use iter.Iterator
+
+struct Mark { flag: Bool }
+
+struct Positions { cursor: UInt64, limit: UInt64, mark: Mark }
+
+fn overwrite(inout target: Mark) {
+    target = Mark { flag = true }
+}
+
+impl Iterator for Positions {
+    type Item = UInt64
+
+    fn next(inout self: Self) -> Option[UInt64] where carries() {
+        if self.cursor < self.limit {
+            overwrite(&self.mark)
+            if !self.mark.flag {
+                return .None
+            }
+            let old = self.cursor
+            self.cursor += 1
+            .Some(old)
+        } else {
+            .None
+        }
+    }
+}
+
+fn compute() -> UInt64 {
+    var total: UInt64 = 0
+    let positions = Positions { cursor = 0, limit = 5, mark = Mark { flag = false } }
+    for item in positions {
+        total += item
+    }
+    total
+}
+
+fn main() -> UInt8 {
+    if compute() == 10 {
+        0
+    } else {
+        1
+    }
+}

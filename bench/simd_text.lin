@@ -1,0 +1,324 @@
+// Public text baselines. Setup and correctness checks are outside timing.
+// Each iteration performs one public operation; no scalar reference is timed.
+import std.bench
+import std.mem
+import std.testing
+
+@copyable
+struct FoldCase { left: Str, right: Str, equal: Bool }
+
+@copyable
+struct SearchCase { haystack: Str, needle: Str, start: UInt64, found: Option[UInt64] }
+
+// Compare the ASCII letter-pair relation directly, rather than mapping either
+// text through the library's folding helper. Other bytes must be identical.
+fn same_ascii_pair(a: UInt8, b: UInt8) -> Bool {
+    a == b || (a >= 65 && a <= 90 && UInt16(a) + 32 == UInt16(b)) || (b >= 65 && b <= 90 && UInt16(b) + 32 == UInt16(a))
+}
+
+fn scalar_fold_difference(left: Str, right: Str) -> Option[UInt64] {
+    let a = left.as_bytes()
+    let b = right.as_bytes()
+    let common = if a.length() < b.length() {
+        a.length()
+    } else {
+        b.length()
+    }
+    for index in UInt64(0)..common {
+        if !same_ascii_pair(a[index], b[index]) {
+            return .Some(index)
+        }
+    }
+    if a.length() == b.length() {
+        .None
+    } else {
+        .Some(common)
+    }
+}
+
+fn scalar_fold_equal(left: Str, right: Str) -> Bool {
+    scalar_fold_difference(left, right).is_none()
+}
+
+// Enumerate UTF-8 character boundaries and compare complete candidate spans.
+// This reference uses no public search, slice, or ASCII-folding operation.
+fn scalar_find(haystack: Str, needle: Str, start: UInt64) -> Option[UInt64] where carries() {
+    let hay = haystack.as_bytes()
+    let wanted = needle.as_bytes()
+    if start > hay.length() {
+        return .None
+    }
+    if start < hay.length() && hay[start] / 64 == 2 {
+        return .None
+    }
+    if wanted.length() > hay.length() - start {
+        return .None
+    }
+    let last = hay.length() - wanted.length()
+    var position = start
+    while position <= last {
+        if position == hay.length() || hay[position] / 64 != 2 {
+            var matches = true
+            for offset in UInt64(0)..wanted.length() {
+                if hay[position + offset] != wanted[offset] {
+                    matches = false
+                    break
+                }
+            }
+            if matches {
+                return .Some(position)
+            }
+        }
+        if position == last {
+            break
+        }
+        position += 1
+    }
+    .None
+}
+
+fn fold_fixtures() -> [FoldCase; 13] {
+    [
+        .{ left = "", right = "", equal = true },
+        .{ left = "C", right = "c", equal = true },
+        .{ left = "Con", right = "con", equal = true },
+        .{ left = "Content", right = "content", equal = true },
+        .{ left = "Content-Length_", right = "content-length_", equal = true },
+        .{ left = "Content-Length_X", right = "content-length_x", equal = true },
+        .{ left = "Content-Length_X-", right = "content-length_x-", equal = true },
+        .{ left = "Content-Length_X-Request-ID;Cac", right = "content-length_x-request-id;cac", equal = true },
+        .{ left = "Content-Length_X-Request-ID;Cach", right = "content-length_x-request-id;cach", equal = true },
+        .{ left = "Content-Length_X-Request-ID;Cache", right = "content-length_x-request-id;cache", equal = true },
+        .{ left = "Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456", right = "content-length_x-request-id;cache-control=max-age:abcdef0123456", equal = true },
+        .{ left = "Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef01234567", right = "content-length_x-request-id;cache-control=max-age:abcdef01234567", equal = true },
+        .{ left = "Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef012345678", right = "content-length_x-request-id;cache-control=max-age:abcdef012345678", equal = true },
+    ]
+}
+
+fn fold_utf8_fixtures() -> [FoldCase; 9] {
+    [
+        .{ left = "[", right = r"{", equal = false },
+        .{ left = "@", right = "`", equal = false },
+        .{ left = "^", right = "~", equal = false },
+        .{ left = "_", right = "_", equal = true },
+        .{ left = "É", right = "é", equal = false },
+        .{ left = "Olá ÁGUA", right = "olá Água", equal = true },
+        .{ left = "πHELLO☃", right = "πhello☃", equal = true },
+        .{ left = "é", right = "é", equal = false },
+        .{ left = "Header", right = "headers", equal = false },
+    ]
+}
+
+fn long_fold_input() -> Str {
+    "Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Request-ID;Cache-Control=MAX-AGE:ABCdef0123456789-Content-Length_X-Req"
+}
+
+fn fold_equal() -> [FoldCase; 1] {
+    [
+        .{ left = long_fold_input(), right = "content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-req", equal = true },
+    ]
+}
+
+fn fold_early() -> [FoldCase; 1] {
+    [
+        .{ left = long_fold_input(), right = "!ontent-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-req", equal = false },
+    ]
+}
+
+fn fold_middle() -> [FoldCase; 1] {
+    [
+        .{ left = long_fold_input(), right = "content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=m!x-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-req", equal = false },
+    ]
+}
+
+fn fold_late() -> [FoldCase; 1] {
+    [
+        .{ left = long_fold_input(), right = "content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-request-id;cache-control=max-age:abcdef0123456789-content-length_x-re!", equal = false },
+    ]
+}
+
+fn search_fixtures() -> [SearchCase; 17] {
+    [
+        .{ haystack = "", needle = "", start = 0, found = .Some(0) },
+        .{ haystack = "", needle = "x", start = 0, found = .None },
+        .{ haystack = "a", needle = "", start = 1, found = .Some(1) },
+        .{ haystack = "a", needle = "", start = 2, found = .None },
+        .{ haystack = "aaaaa", needle = "aaa", start = 0, found = .Some(0) },
+        .{ haystack = "aaaaa", needle = "aaa", start = 1, found = .Some(1) },
+        .{ haystack = "ababa", needle = "aba", start = 1, found = .Some(2) },
+        .{ haystack = "Abc", needle = "abc", start = 0, found = .None },
+        .{ haystack = "AéB", needle = "é", start = 0, found = .Some(1) },
+        .{ haystack = "AéB", needle = "é", start = 1, found = .Some(1) },
+        .{ haystack = "AéB", needle = "", start = 2, found = .None },
+        .{ haystack = "AéB", needle = "B", start = 2, found = .None },
+        .{ haystack = "AéB", needle = "", start = 4, found = .Some(4) },
+        .{ haystack = "café", needle = "é", start = 0, found = .None },
+        .{ haystack = "a\u{0}b", needle = "\u{0}", start = 0, found = .Some(1) },
+        .{ haystack = "π☃π", needle = "π", start = 2, found = .Some(5) },
+        .{ haystack = "π☃π", needle = "π", start = 3, found = .None },
+    ]
+}
+
+fn search_tail_fixtures() -> [SearchCase; 12] {
+    [
+        .{ haystack = "needlez", needle = "needle", start = 0, found = .Some(0) },
+        .{ haystack = "xneedlez", needle = "needle", start = 0, found = .Some(1) },
+        .{ haystack = "xxxxxxxneedlez", needle = "needle", start = 0, found = .Some(7) },
+        .{ haystack = "xxxxxxxxxxxxxxxneedlez", needle = "needle", start = 0, found = .Some(15) },
+        .{ haystack = "xxxxxxxxxxxxxxxxneedlez", needle = "needle", start = 0, found = .Some(16) },
+        .{ haystack = "xxxxxxxxxxxxxxxxxneedlez", needle = "needle", start = 0, found = .Some(17) },
+        .{ haystack = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedlez", needle = "needle", start = 0, found = .Some(31) },
+        .{ haystack = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedlez", needle = "needle", start = 0, found = .Some(32) },
+        .{ haystack = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedlez", needle = "needle", start = 0, found = .Some(33) },
+        .{ haystack = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedlez", needle = "needle", start = 0, found = .Some(63) },
+        .{ haystack = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedlez", needle = "needle", start = 0, found = .Some(64) },
+        .{ haystack = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedlez", needle = "needle", start = 0, found = .Some(65) },
+    ]
+}
+
+fn search_first() -> [SearchCase; 1] {
+    [
+        .{ haystack = "needleaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", needle = "needle", start = 0, found = .Some(0) },
+    ]
+}
+
+fn search_late() -> [SearchCase; 1] {
+    [
+        .{ haystack = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaneedle", needle = "needle", start = 0, found = .Some(1019) },
+    ]
+}
+
+fn search_absent() -> [SearchCase; 1] {
+    [
+        .{ haystack = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", needle = "needle", start = 0, found = .None },
+    ]
+}
+
+fn search_overlapping() -> [SearchCase; 1] {
+    [
+        .{ haystack = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", needle = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", start = 0, found = .None },
+    ]
+}
+
+fn check_fold[let count: UInt64](cases: [FoldCase; count]) -> Result[(), testing.Failure] {
+    for one in copy(cases) {
+        testing.assert_eq(scalar_fold_equal(one.left, one.right), one.equal, "fold reference disagrees with fixture")?
+        testing.assert_eq(one.left.equals_ascii_folded(one.right), one.equal, "public fold disagrees with fixture")?
+    }
+    .Ok(())
+}
+
+fn check_search[let count: UInt64](cases: [SearchCase; count]) -> Result[(), testing.Failure] {
+    for one in copy(cases) {
+        testing.assert_eq(scalar_find(one.haystack, one.needle, one.start), one.found, "search reference disagrees with fixture")?
+        testing.assert_eq(one.haystack.find(one.needle, start: one.start), one.found, "public search disagrees with fixture")?
+    }
+    .Ok(())
+}
+
+fn main() -> Result[UInt8, testing.Failure] {
+    check_fold(fold_fixtures())?
+    check_search(search_fixtures())?
+    .Ok(0)
+}
+
+test "fold fixtures agree with independent byte equality and known answers" {
+    check_fold(fold_fixtures())?
+    check_fold(fold_utf8_fixtures())?
+    check_fold(fold_equal())?
+    check_fold(fold_early())?
+    check_fold(fold_middle())?
+    check_fold(fold_late())?
+}
+
+test "fold fixtures retain requested tail lengths and mismatch positions" {
+    let sizes = [UInt64(0), 1, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65]
+    let short = fold_fixtures()
+    for index in UInt64(0)..sizes.length() {
+        testing.assert_eq(short[index].left.as_bytes().length(), sizes[index], "left fixture length changed")?
+        testing.assert_eq(short[index].right.as_bytes().length(), sizes[index], "right fixture length changed")?
+    }
+    testing.assert_eq(long_fold_input().as_bytes().length(), UInt64(1025), "long fixture length changed")?
+    testing.assert_eq(scalar_fold_difference(fold_early()[0].left, fold_early()[0].right), .Some(UInt64(0)), "early mismatch moved")?
+    testing.assert_eq(scalar_fold_difference(fold_middle()[0].left, fold_middle()[0].right), .Some(UInt64(512)), "middle mismatch moved")?
+    testing.assert_eq(scalar_fold_difference(fold_late()[0].left, fold_late()[0].right), .Some(UInt64(1024)), "late mismatch moved")?
+}
+
+test "search fixtures agree with independent byte search and known offsets" {
+    check_search(search_fixtures())?
+    check_search(search_tail_fixtures())?
+    check_search(search_first())?
+    check_search(search_late())?
+    check_search(search_absent())?
+    check_search(search_overlapping())?
+}
+
+fn measure_fold[let count: UInt64](cases: [FoldCase; count]) -> Result[bench.Measurement, mem.Oom] {
+    let inputs = bench.black_box(copy(cases))
+    check_fold(inputs).unwrap()
+    bench.iter(
+        [inputs] |iteration| {
+            let at = iteration % count
+            inputs[at].left.equals_ascii_folded(inputs[at].right)
+        },
+    )
+}
+
+fn measure_search[let count: UInt64](cases: [SearchCase; count]) -> Result[bench.Measurement, mem.Oom] {
+    let inputs = bench.black_box(copy(cases))
+    check_search(inputs).unwrap()
+    bench.iter(
+        [inputs] |iteration| {
+            let at = iteration % count
+            inputs[at].haystack.find(inputs[at].needle, start: inputs[at].start)
+        },
+    )
+}
+
+bench "fold short odd tails" {
+    measure_fold(fold_fixtures())
+}
+
+bench "fold punctuation UTF8" {
+    measure_fold(fold_utf8_fixtures())
+}
+
+bench "fold equal 1025" {
+    measure_fold(fold_equal())
+}
+
+bench "fold mismatch early 1025" {
+    measure_fold(fold_early())
+}
+
+bench "fold mismatch middle 1025" {
+    measure_fold(fold_middle())
+}
+
+bench "fold mismatch late 1025" {
+    measure_fold(fold_late())
+}
+
+bench "find short UTF8 boundary cases" {
+    measure_search(search_fixtures())
+}
+
+bench "find matches crossing tails" {
+    measure_search(search_tail_fixtures())
+}
+
+bench "find first 1025" {
+    measure_search(search_first())
+}
+
+bench "find late 1025" {
+    measure_search(search_late())
+}
+
+bench "find absent 1025" {
+    measure_search(search_absent())
+}
+
+bench "find overlapping prefixes 1025" {
+    measure_search(search_overlapping())
+}

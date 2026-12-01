@@ -54,7 +54,7 @@ module {
     llvm.store %v23, %v25 : i64, !llvm.ptr loc("tests/text/a_literal_written_twice_is_one_blob.lin":11:18)
     %v28 = func.call @"lin.std.text;Str.length"(%s0) : (!llvm.ptr) -> i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:11)
     %v30 = func.call @"lin.std.text;Str.length"(%s1) : (!llvm.ptr) -> i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:27)
-    %v31 = arith.addi %v28, %v30 : i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:11)
+    %v31 = arith.addi %v28, %v30 : i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:25)
     %k1 = arith.cmpi ult, %v31, %v28 : i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:25)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:25)
   ^t1:
@@ -69,7 +69,7 @@ module {
     %p32 = arith.constant 0 : i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:25)
     %v32 = arith.addi %v31, %p32 : i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:25)
     %v34 = func.call @"lin.std.text;Str.length"(%s2) : (!llvm.ptr) -> i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:43)
-    %v35 = arith.addi %v32, %v34 : i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:11)
+    %v35 = arith.addi %v32, %v34 : i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:41)
     %k2 = arith.cmpi ult, %v35, %v32 : i64 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:41)
     cf.cond_br %k2, ^t2, ^c2 loc("tests/text/a_literal_written_twice_is_one_blob.lin":12:41)
   ^t2:

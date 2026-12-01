@@ -1,0 +1,15 @@
+import std.bench
+
+fn transform(values: [Int32; 5], factor: Int32) -> [Int32; 5] {
+    -(values * factor)
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Int32; 5] = bench.black_box([Int32(1), 2, -3, 4, 5])
+    let factor = bench.black_box(Int32(2))
+    if transform(values, factor) == [Int32(-2), -4, 6, -8, -10] {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,59 @@
+import std.bench
+import std.io
+import std.mem
+import std.num
+import std.task
+import std.session
+
+use session.Chan
+use session.Send
+use session.End
+use num.Mappable
+
+fn step(value: Float64) -> Float64 {
+    value * 0.75 + (value * value) * 0.125
+}
+
+fn compute(value: Float64) -> Float64 {
+    step(step(step(value)))
+}
+
+// Expected IEEE-754 words were computed independently, rounding and
+// canonicalizing NaNs after every scalar multiply and addition.
+fn verify[let count: UInt64](_shape: [UInt8; count]) -> UInt8 {
+    let words: [UInt64; 17] = [0, 9223372036854775808, 1, 9223372036854775809, 4503599627370496, 9227875636482146304, 9218868437227405312, 18442240474082181120, 9218868437227405313, 18442240474082181121, 4607182418800017408, 13830554455654793216, 4602678819172646912, 13826050856027422720, 4611686018427387904, 13835058055282163712, 9218868437227405311]
+    let expected: [UInt64; 17] = [0, 0, 1, 9223372036854775809, 1899956092796928, 9225271992947572736, 9218868437227405312, 9221120237041090560, 9221120237041090560, 9221120237041090560, 4603891584793051136, 13822320067045490688, 4598305228775751680, 13818841415125303296, 4611686018427387904, 13824608296771780608, 9218868437227405312]
+    var values: [Float64; count] = mem.filled(0.0)
+    for index in UInt64(0)..count {
+        values[index] = Float64.from_bits(words[index % 17])
+    }
+    let ordinary = bench.black_box(copy(values)).map(compute)
+    let qualified: @simd [Float64; count] = bench.black_box(values)
+    let packed = qualified.map(compute)
+    for index in UInt64(0)..count {
+        if ordinary[index].to_bits() != expected[index % 17] || packed[index].to_bits() != expected[index % 17] {
+            return 1
+        }
+    }
+    0
+}
+
+fn main() -> UInt8 {
+    if verify[0](mem.filled[UInt8, 0](0)) != 0 || verify[1](mem.filled[UInt8, 1](0)) != 0 || verify[3](mem.filled[UInt8, 3](0)) != 0 || verify[17](mem.filled[UInt8, 17](0)) != 0 || verify[129](mem.filled[UInt8, 129](0)) != 0 {
+        return 2
+    }
+    let execution = io.Loop.open(carriers: 1).unwrap()
+    let body = sink [] |sink me: Chan[Send[UInt8, End]]| {
+        let result = if task.current_carrier().is_some() {
+            verify[65536](mem.filled[UInt8, 65536](0))
+        } else {
+            UInt8(3)
+        }
+        me.send(result).close()
+    }
+    // This case intentionally keeps multiple 512 KiB aggregate snapshots live.
+    // The explicit stack tests real fiber execution without exceeding its budget.
+    let (result, done) = task.start_in(mem.system(), body, stack: 8388608, on: execution).unwrap().recv()
+    done.close()
+    result
+}

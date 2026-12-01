@@ -331,13 +331,18 @@ pub fn noteCallees(
     tokens: [][]const u8,
     extent: token.TokenRange,
 ) !void {
+    return noteCalleesNamed(ast, module, f, tokens, extent, null);
+}
+
+pub fn noteCalleesNamed(ast: *const Ast, module: *const mir.Module, f: *const mir.Mir, tokens: [][]const u8, extent: token.TokenRange, display_names: ?[]const ?[]const u8) !void {
     for (f.call_sites) |site| {
         // The callee's own main token, which for a path is the name it
         // selects -- so the note replaces the whole path rather than its last
         // element.
         const main = ast.exprMain(ast.call(site.expr).callee);
         if (main.index() < extent.start.index() or main.index() >= extent.end.index()) continue;
-        tokens[main.index()] = module.nameOf(f.callOf(site.call).func);
+        const target = f.callOf(site.call).func;
+        tokens[main.index()] = if (display_names) |names| names[target.index()] orelse module.nameOf(target) else module.nameOf(target);
     }
 }
 

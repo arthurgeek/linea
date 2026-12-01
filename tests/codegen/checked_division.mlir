@@ -46,7 +46,7 @@ module {
   ^c1:
     %p6 = arith.constant 0 : i64 loc("tests/codegen/checked_division.lin":4:7)
     %v6 = arith.addi %v5, %p6 : i64 loc("tests/codegen/checked_division.lin":4:7)
-    %v7 = arith.divsi %v4, %v6 : i64 loc("tests/codegen/checked_division.lin":4:5)
+    %v7 = arith.divsi %v4, %v6 : i64 loc("tests/codegen/checked_division.lin":4:7)
     %k2m = arith.constant 255 : i64 loc("tests/codegen/checked_division.lin":4:7)
     %k2 = arith.cmpi ugt, %v7, %k2m : i64 loc("tests/codegen/checked_division.lin":4:7)
     cf.cond_br %k2, ^t2, ^c2 loc("tests/codegen/checked_division.lin":4:7)

@@ -1,0 +1,151 @@
+import std.testing
+
+struct Level0 { values: [Float32; 4] }
+
+fn make0() -> Level0 {
+    let values: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    Level0 { values = values }
+}
+
+struct Level1 { left: Level0, right: Level0 }
+
+fn make1() -> Level1 {
+    Level1 { left = make0(), right = make0() }
+}
+
+struct Level2 { left: Level1, right: Level1 }
+
+fn make2() -> Level2 {
+    Level2 { left = make1(), right = make1() }
+}
+
+struct Level3 { left: Level2, right: Level2 }
+
+fn make3() -> Level3 {
+    Level3 { left = make2(), right = make2() }
+}
+
+struct Level4 { left: Level3, right: Level3 }
+
+fn make4() -> Level4 {
+    Level4 { left = make3(), right = make3() }
+}
+
+struct Level5 { left: Level4, right: Level4 }
+
+fn make5() -> Level5 {
+    Level5 { left = make4(), right = make4() }
+}
+
+struct Level6 { left: Level5, right: Level5 }
+
+fn make6() -> Level6 {
+    Level6 { left = make5(), right = make5() }
+}
+
+struct Level7 { left: Level6, right: Level6 }
+
+fn make7() -> Level7 {
+    Level7 { left = make6(), right = make6() }
+}
+
+struct Level8 { left: Level7, right: Level7 }
+
+fn make8() -> Level8 {
+    Level8 { left = make7(), right = make7() }
+}
+
+fn forward0(sink value: Level8) -> Level8 where carries(value) {
+    value
+}
+
+fn forward1(sink value: Level8) -> Level8 where carries(value) {
+    value
+}
+
+fn forward2(sink value: Level8) -> Level8 where carries(value) {
+    value
+}
+
+fn forward3(sink value: Level8) -> Level8 where carries(value) {
+    value
+}
+
+fn forward4(sink value: Level8) -> Level8 where carries(value) {
+    value
+}
+
+fn forward5(sink value: Level8) -> Level8 where carries(value) {
+    value
+}
+
+fn forward6(sink value: Level8) -> Level8 where carries(value) {
+    value
+}
+
+fn forward7(sink value: Level8) -> Level8 where carries(value) {
+    value
+}
+
+fn ordinary_root() -> Float32 {
+    let tree0 = make8()
+    let tree1 = forward0(tree0)
+    let tree2 = forward1(tree1)
+    let tree3 = forward2(tree2)
+    let tree4 = forward3(tree3)
+    let tree5 = forward4(tree4)
+    let tree6 = forward5(tree5)
+    let tree7 = forward6(tree6)
+    let tree8 = forward7(tree7)
+    var total = Float32(0.0)
+    let sum0 = tree8.left.left.left.left.left.left.left.left.values + Float32(1.0)
+    total += sum0[0]
+    let sum1 = tree8.left.left.left.left.left.left.right.left.values + Float32(1.0)
+    total += sum1[0]
+    let sum2 = tree8.left.left.left.left.left.right.left.left.values + Float32(1.0)
+    total += sum2[0]
+    let sum3 = tree8.left.left.left.left.left.right.right.left.values + Float32(1.0)
+    total += sum3[0]
+    let sum4 = tree8.left.left.left.left.right.left.left.left.values + Float32(1.0)
+    total += sum4[0]
+    let sum5 = tree8.left.left.left.left.right.left.right.left.values + Float32(1.0)
+    total += sum5[0]
+    let sum6 = tree8.left.left.left.left.right.right.left.left.values + Float32(1.0)
+    total += sum6[0]
+    let sum7 = tree8.left.left.left.left.right.right.right.left.values + Float32(1.0)
+    total += sum7[0]
+    let sum8 = tree8.left.left.left.right.left.left.left.left.values + Float32(1.0)
+    total += sum8[0]
+    let sum9 = tree8.left.left.left.right.left.left.right.left.values + Float32(1.0)
+    total += sum9[0]
+    let sum10 = tree8.left.left.left.right.left.right.left.left.values + Float32(1.0)
+    total += sum10[0]
+    let sum11 = tree8.left.left.left.right.left.right.right.left.values + Float32(1.0)
+    total += sum11[0]
+    let sum12 = tree8.left.left.left.right.right.left.left.left.values + Float32(1.0)
+    total += sum12[0]
+    let sum13 = tree8.left.left.left.right.right.left.right.left.values + Float32(1.0)
+    total += sum13[0]
+    let sum14 = tree8.left.left.left.right.right.right.left.left.values + Float32(1.0)
+    total += sum14[0]
+    let sum15 = tree8.left.left.left.right.right.right.right.left.values + Float32(1.0)
+    total += sum15[0]
+    total + shift([1.0, 2.0, 3.0, 4.0])[0]
+}
+
+fn shift(values: [Float32; 4]) -> [Float32; 4] {
+    values + Float32(1.0)
+}
+
+fn requested_root() -> Float32 {
+    let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    shift(values)[0]
+}
+
+test "ordinary tree stays independent of the requested root" {
+    testing.assert_eq(ordinary_root(), Float32(34.0), "ordinary forwarding changed")?
+}
+
+test "requested root retains its shared helper specialization" {
+    testing.assert_eq(requested_root(), Float32(2.0), "requested forwarding changed")?
+}

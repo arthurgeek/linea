@@ -1,0 +1,9 @@
+import std.bench
+
+fn nested_work(value: UInt64) -> UInt64 {
+    value + 3
+}
+
+bench "unimported workload" {
+    bench.iter(|value: UInt64| nested_work(value))
+}

@@ -1,0 +1,21 @@
+==================
+Function entry preconditions
+==================
+fn bounded(active: UInt64, lanes: UInt64) -> UInt64 where requires(active <= lanes) { active }
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameter_list
+      (parameter (identifier) (type_identifier))
+      (parameter (identifier) (type_identifier)))
+    (type_identifier)
+    (where_clause
+      (precondition
+        (binary_expression
+          (identifier)
+          (identifier))))
+    (block
+      (expression_statement (identifier)))))

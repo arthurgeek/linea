@@ -1,0 +1,46 @@
+import mask_kernel
+import std.bench
+import std.env
+import std.simd
+
+fn main() -> UInt8 {
+    let seed = Float32(env.args().count())
+    let left: [Float32; 4] = bench.black_box([seed, seed + 2.0, seed + 3.0, seed + 4.0])
+    let requested: @simd [Float32; 4] = copy(left)
+    let right: [Float32; 4] = bench.black_box([seed, seed + 3.0, seed + 2.0, seed + 4.0])
+    let plain_equal = mask_kernel.equal(left, right)
+    let requested_equal = mask_kernel.equal(requested, right)
+    let plain_less = mask_kernel.less(left, right)
+    let requested_less = mask_kernel.less(requested, right)
+    let plain_less_equal = mask_kernel.less_equal(left, right)
+    let requested_less_equal = mask_kernel.less_equal(requested, right)
+    let plain_selected = mask_kernel.select(plain_less, left, right)
+    let requested_selected = mask_kernel.select(requested_less, left, right)
+    for lane in UInt64(0)..4 {
+        if plain_equal[lane] != (left[lane] == right[lane]) || requested_equal[lane] != plain_equal[lane] {
+            return 1
+        }
+        if plain_less[lane] != (left[lane] < right[lane]) || requested_less[lane] != plain_less[lane] {
+            return 2
+        }
+        if plain_less_equal[lane] != (left[lane] <= right[lane]) || requested_less_equal[lane] != plain_less_equal[lane] {
+            return 3
+        }
+        let expected = if left[lane] < right[lane] {
+            left[lane]
+        } else {
+            right[lane]
+        }
+        if plain_selected[lane].to_bits() != expected.to_bits() || requested_selected[lane].to_bits() != expected.to_bits() {
+            return 4
+        }
+    }
+    if !simd.any(requested_less) || simd.all(requested_less) || !simd.all(requested_equal) && !simd.any(requested_equal) {
+        return 5
+    }
+    let empty: [Bool; 0] = []
+    if !simd.all(empty) || simd.any(empty) {
+        return 6
+    }
+    0
+}

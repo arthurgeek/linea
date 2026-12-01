@@ -1,0 +1,42 @@
+import std.bench
+import std.mem
+import std.num
+
+use num.Mappable
+
+fn square(value: Float32) -> Float32 {
+    value * value
+}
+
+fn compute(value: Float32) -> Float32 {
+    value * 0.75 + square(value) * 0.125
+}
+
+fn user_map[let n: UInt64, F: fn(value: Float32) -> Float32](values: [Float32; n], body: F) -> [Float32; n] where carries(values, body) {
+    var output: [Float32; n] = mem.filled(0.0)
+    for index in UInt64(0)..n {
+        let value = values[index]
+        let result = body(value)
+        output[index] = result
+    }
+    output
+}
+
+fn forwarded[let n: UInt64, F: fn(value: Float32) -> Float32](values: [Float32; n], body: F) -> [Float32; n] where carries(values, body) {
+    user_map(values, body)
+}
+
+fn matches(a: Float32, b: Float32, c: Float32, d: Float32, e: Float32) -> Bool {
+    a == -1.0 && b == -0.625 && c == 0.0 && d == 0.40625 && e == 2.0
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Float32; 5] = bench.black_box([-2.0, -1.0, 0.0, 0.5, 2.0])
+    let mapped = values.map(compute)
+    let custom = forwarded(values, compute)
+    if matches(mapped[0], mapped[1], mapped[2], mapped[3], mapped[4]) && matches(custom[0], custom[1], custom[2], custom[3], custom[4]) {
+        0
+    } else {
+        1
+    }
+}

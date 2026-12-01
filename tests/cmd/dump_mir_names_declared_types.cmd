@@ -1,6 +1,6 @@
 Dump mir names declared types.
 
-  $ linea dump-mir "$LINEA_ROOT"/tests/cmd/fixtures/declared_types_in_mir.lin > out
+  $ linea dump-mir --scope=all --detail=full "$LINEA_ROOT"/tests/cmd/fixtures/declared_types_in_mir.lin > out
   $ cat out
   function ;main
   local $0 Coins value storage=bytes

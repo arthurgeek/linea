@@ -1,0 +1,9 @@
+fn twice[let n: UInt64](value: [Float32; n]) -> [Float32; n] {
+    value + value
+}
+
+fn main() -> UInt8 {
+    let empty: @simd [Float32; 0] = []
+    let _result = twice(empty)
+    0
+}

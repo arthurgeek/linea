@@ -63,3 +63,16 @@ pub const ClosureId = enum(u32) {
         return @intFromEnum(self);
     }
 };
+
+/// One demanded concrete body, minted during instance discovery. Kept below
+/// discovery so its retained representation facts can name call targets.
+pub const InstanceId = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+    pub fn index(self: InstanceId) u32 {
+        return @intFromEnum(self);
+    }
+    pub fn at(i: u32) InstanceId {
+        return @enumFromInt(i);
+    }
+};

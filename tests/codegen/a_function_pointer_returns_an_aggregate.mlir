@@ -40,7 +40,7 @@ module {
     %v14 = llvm.getelementptr %s1[%v13] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/codegen/a_function_pointer_returns_an_aggregate.lin":9:18)
     %iw15 = llvm.load %v14 : !llvm.ptr -> i8 loc("tests/codegen/a_function_pointer_returns_an_aggregate.lin":9:18)
     %v15 = arith.extui %iw15 : i8 to i64 loc("tests/codegen/a_function_pointer_returns_an_aggregate.lin":9:18)
-    %v16 = arith.addi %v11, %v15 : i64 loc("tests/codegen/a_function_pointer_returns_an_aggregate.lin":9:5)
+    %v16 = arith.addi %v11, %v15 : i64 loc("tests/codegen/a_function_pointer_returns_an_aggregate.lin":9:16)
     %k1m = arith.constant 255 : i64 loc("tests/codegen/a_function_pointer_returns_an_aggregate.lin":9:16)
     %k1 = arith.cmpi ugt, %v16, %k1m : i64 loc("tests/codegen/a_function_pointer_returns_an_aggregate.lin":9:16)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/codegen/a_function_pointer_returns_an_aggregate.lin":9:16)

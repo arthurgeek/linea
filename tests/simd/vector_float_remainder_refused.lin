@@ -1,0 +1,5 @@
+fn main() -> UInt8 {
+    let input: @simd [Float64; 2] = [Float64(1.0), 2.0]
+    let _result = input % input
+    0
+}

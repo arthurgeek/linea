@@ -1,0 +1,5 @@
+error[T-Precondition]: constant arguments do not satisfy the function's precondition
+ --> tests/simd/partial_load_exceeds_lane_count.lin:5:31
+  |
+5 |     let loaded: [UInt32; 3] = simd.load_partial(source.as_slice(), 4, UInt32(0))
+  |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this call makes a required predicate false

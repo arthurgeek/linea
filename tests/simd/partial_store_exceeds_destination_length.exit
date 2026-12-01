@@ -1,0 +1,2 @@
+trap
+linea: panic: SIMD partial store: active count exceeds destination length at std/simd/memory.lin:L:C

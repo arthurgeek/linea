@@ -1,0 +1,9 @@
+fn main() -> UInt8 {
+    defer {
+        let same: fn(left: UInt8, right: UInt8) -> Bool = Equatable.equals
+        if !same(1, 1) {
+            panic("equality changed")
+        }
+    }
+    0
+}

@@ -1,0 +1,3 @@
+pub fn twice(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}

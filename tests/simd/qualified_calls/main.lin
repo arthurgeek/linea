@@ -1,0 +1,120 @@
+import array_library
+import std.bench
+
+fn raw_equal[let n: UInt64](actual: [Float32; n], expected: [Float32; n]) -> Bool {
+    for index in UInt64(0)..n {
+        if actual[index].to_bits() != expected[index].to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    let ordinary: [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+    let qualified: @simd [Float32; 4] = bench.black_box([5.0, 6.0, 7.0, 8.0])
+    let plain_result = array_library.double(ordinary)
+    let qualified_result = array_library.double(qualified)
+    let after_chain = array_library.outer(qualified) + Float32(1.0)
+    let left_qualified = array_library.independent(qualified, ordinary)
+    let right_qualified = array_library.independent(ordinary, qualified)
+    let left_component = left_qualified._0 + Float32(1.0)
+    let right_component = left_qualified._1 + Float32(1.0)
+    let swapped_left_component = right_qualified._0 + Float32(1.0)
+    let swapped_right_component = right_qualified._1 + Float32(1.0)
+    let plain_added = array_library.add(ordinary, ordinary)
+    let left_added = array_library.add(qualified, ordinary)
+    let right_added = array_library.add(ordinary, qualified)
+    let plain_three: [Float32; 3] = bench.black_box([1.0, 2.0, 3.0])
+    let plain_nine: [Float32; 9] = bench.black_box([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+    let generic_plain_three = array_library.generic(plain_three)
+    let generic_plain_four = array_library.generic(ordinary)
+    let generic_plain_nine = array_library.generic(plain_nine)
+    let three: @simd [Float32; 3] = bench.black_box([1.0, 2.0, 3.0])
+    let nine: @simd [Float32; 9] = bench.black_box([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+    let generic_three = array_library.generic(three)
+    let generic_four = array_library.generic(qualified)
+    let generic_nine = array_library.generic(nine)
+    var ordinary_mutable: [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+    let ordinary_observed = array_library.bump_and_observe(&ordinary_mutable)
+    if !raw_equal(*ordinary_observed, [Float32(2.0), 4.0, 6.0, 8.0]) {
+        return 1
+    }
+    array_library.bump(&ordinary_mutable)
+    var mutable: @simd [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+    let observed = array_library.bump_and_observe(&mutable)
+    if !raw_equal(*observed, [Float32(2.0), 4.0, 6.0, 8.0]) {
+        return 1
+    }
+    array_library.bump(&mutable)
+    if !raw_equal(plain_result, [Float32(2.0), 4.0, 6.0, 8.0]) {
+        return 2
+    }
+    if !raw_equal(qualified_result, [Float32(10.0), 12.0, 14.0, 16.0]) {
+        return 3
+    }
+    if !raw_equal(after_chain, [Float32(11.0), 13.0, 15.0, 17.0]) {
+        return 4
+    }
+    if !raw_equal(left_qualified._0, [Float32(10.0), 12.0, 14.0, 16.0]) {
+        return 5
+    }
+    if !raw_equal(left_qualified._1, [Float32(2.0), 4.0, 6.0, 8.0]) {
+        return 6
+    }
+    if !raw_equal(right_qualified._0, [Float32(2.0), 4.0, 6.0, 8.0]) {
+        return 7
+    }
+    if !raw_equal(right_qualified._1, [Float32(10.0), 12.0, 14.0, 16.0]) {
+        return 8
+    }
+    if !raw_equal(left_component, [Float32(11.0), 13.0, 15.0, 17.0]) {
+        return 9
+    }
+    if !raw_equal(right_component, [Float32(3.0), 5.0, 7.0, 9.0]) {
+        return 10
+    }
+    if !raw_equal(swapped_left_component, [Float32(3.0), 5.0, 7.0, 9.0]) {
+        return 11
+    }
+    if !raw_equal(swapped_right_component, [Float32(11.0), 13.0, 15.0, 17.0]) {
+        return 12
+    }
+    if !raw_equal(plain_added, [Float32(2.0), 4.0, 6.0, 8.0]) {
+        return 13
+    }
+    if !raw_equal(left_added, [Float32(6.0), 8.0, 10.0, 12.0]) {
+        return 14
+    }
+    if !raw_equal(right_added, [Float32(6.0), 8.0, 10.0, 12.0]) {
+        return 15
+    }
+    if !raw_equal(generic_plain_three, [Float32(2.0), 4.0, 6.0]) {
+        return 16
+    }
+    if !raw_equal(generic_plain_four, [Float32(2.0), 4.0, 6.0, 8.0]) {
+        return 17
+    }
+    if !raw_equal(generic_plain_nine, [Float32(2.0), 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0]) {
+        return 18
+    }
+    if !raw_equal(generic_three, [Float32(2.0), 4.0, 6.0]) {
+        return 19
+    }
+    if !raw_equal(generic_four, [Float32(10.0), 12.0, 14.0, 16.0]) {
+        return 20
+    }
+    if !raw_equal(generic_nine, [Float32(2.0), 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0]) {
+        return 21
+    }
+    if !raw_equal(ordinary_mutable, [Float32(3.0), 6.0, 9.0, 12.0]) {
+        return 22
+    }
+    if !raw_equal(mutable, [Float32(3.0), 6.0, 9.0, 12.0]) {
+        return 23
+    }
+    if array_library.total(plain_result) != 20.0 || array_library.total(qualified_result) != 52.0 || array_library.total(after_chain) != 56.0 {
+        return 24
+    }
+    0
+}

@@ -1,0 +1,2 @@
+trap
+linea: precondition failed at tests/preconditions/generic_conversion_indirect.lin:1:55

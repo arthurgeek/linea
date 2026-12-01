@@ -1,0 +1,52 @@
+import std.iter
+
+use iter.Iterator
+
+struct Cursor { closed: Bool, stop: UInt64, cursor: UInt64 }
+
+fn advance(inout cell: UInt64) -> UInt64 {
+    let old = cell
+    let updated = old + 1
+    cell = updated
+    old
+}
+
+impl Iterator for Cursor {
+    type Item = UInt64
+
+    fn next(inout self: Self) -> Option[UInt64] where carries() {
+        if self.closed {
+            return .None
+        }
+        if self.cursor < self.stop {
+            .Some(advance(&self.cursor))
+        } else {
+            .None
+        }
+    }
+}
+
+fn standard() -> UInt64 {
+    var total: UInt64 = 0
+    for value in UInt64(0)..UInt64(5) {
+        total += value
+    }
+    total
+}
+
+fn renamed() -> UInt64 {
+    var total: UInt64 = 0
+    let source = Cursor { closed = false, stop = 5, cursor = 0 }
+    for value in source {
+        total += value
+    }
+    total
+}
+
+fn main() -> UInt8 {
+    if standard() == 10 && renamed() == 10 {
+        0
+    } else {
+        1
+    }
+}

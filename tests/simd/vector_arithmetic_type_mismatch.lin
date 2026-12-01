@@ -1,0 +1,6 @@
+fn main() -> UInt8 {
+    let left: @simd [UInt32; 2] = [UInt32(1), 2]
+    let right: @simd [UInt64; 2] = [UInt64(3), 4]
+    let _result = left + right
+    0
+}

@@ -28,7 +28,7 @@ module {
     %v0 = arith.extsi %lw0 : i32 to i64 loc("tests/library/a_library_declares_no_entry_point/main.lin":2:5)
     %lw1 = llvm.load %s0 : !llvm.ptr -> i32 loc("tests/library/a_library_declares_no_entry_point/main.lin":2:11)
     %v1 = arith.extsi %lw1 : i32 to i64 loc("tests/library/a_library_declares_no_entry_point/main.lin":2:11)
-    %v2 = arith.muli %v0, %v1 : i64 loc("tests/library/a_library_declares_no_entry_point/main.lin":2:5)
+    %v2 = arith.muli %v0, %v1 : i64 loc("tests/library/a_library_declares_no_entry_point/main.lin":2:9)
     %k1m = arith.constant 2147483647 : i64 loc("tests/library/a_library_declares_no_entry_point/main.lin":2:9)
     %k1 = arith.cmpi sgt, %v2, %k1m : i64 loc("tests/library/a_library_declares_no_entry_point/main.lin":2:9)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/library/a_library_declares_no_entry_point/main.lin":2:9)

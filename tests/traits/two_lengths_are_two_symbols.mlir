@@ -74,7 +74,7 @@ module {
     %v42 = arith.extui %lw42 : i8 to i64 loc("tests/traits/two_lengths_are_two_symbols.lin":22:5)
     %lw43 = llvm.load %s4 : !llvm.ptr -> i8 loc("tests/traits/two_lengths_are_two_symbols.lin":22:9)
     %v43 = arith.extui %lw43 : i8 to i64 loc("tests/traits/two_lengths_are_two_symbols.lin":22:9)
-    %v44 = arith.addi %v42, %v43 : i64 loc("tests/traits/two_lengths_are_two_symbols.lin":22:5)
+    %v44 = arith.addi %v42, %v43 : i64 loc("tests/traits/two_lengths_are_two_symbols.lin":22:7)
     %k1m = arith.constant 255 : i64 loc("tests/traits/two_lengths_are_two_symbols.lin":22:7)
     %k1 = arith.cmpi ugt, %v44, %k1m : i64 loc("tests/traits/two_lengths_are_two_symbols.lin":22:7)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/traits/two_lengths_are_two_symbols.lin":22:7)

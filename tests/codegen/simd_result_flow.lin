@@ -1,0 +1,32 @@
+import std.bench
+import std.mem
+import std.simd
+
+fn compare(left: Float32, right: Float32) -> Bool {
+    left < right
+}
+
+fn user_less(left: [Float32; 4], right: [Float32; 4]) -> [Bool; 4] {
+    var flags: [Bool; 4] = mem.filled(false)
+    for index in UInt64(0)..4 {
+        let picked = compare(left[index], right[index])
+        flags[index] = picked
+    }
+    flags
+}
+
+fn main() -> UInt8 {
+    let left: @simd [Float32; 4] = bench.black_box([Float32(0.0), 1.0, 2.0, 3.0])
+    let ordinary_left = bench.black_box([Float32(0.0), 1.0, 2.0, 3.0])
+    let right: [Float32; 4] = bench.black_box([Float32(3.0), 2.0, 1.0, 0.0])
+    let user = user_less(left, right)
+    let library = simd.less(left, right)
+    let first = simd.select(user, [Float32(1.0), 2.0, 3.0, 4.0], right)
+    let second = simd.select(library, [Float32(1.0), 2.0, 3.0, 4.0], right)
+    let ordinary = simd.select(user_less(ordinary_left, right), [Float32(1.0), 2.0, 3.0, 4.0], right)
+    if first == second && ordinary == first {
+        0
+    } else {
+        1
+    }
+}

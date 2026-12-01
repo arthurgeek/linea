@@ -1,0 +1,22 @@
+import array_kernel
+import std.bench
+import std.env
+
+fn main() -> UInt8 {
+    let offset = Float32(env.args().count())
+    let plain: [Float32; 4] = bench.black_box([offset + 1.0, offset + 2.0, offset + 3.0, offset + 4.0])
+    let qualified: @simd [Float32; 4] = bench.black_box([offset + 1.0, offset + 2.0, offset + 3.0, offset + 4.0])
+    let factors: [Float32; 4] = bench.black_box([2.0, 3.0, 4.0, 5.0])
+    let ordinary_result = array_kernel.multiply(plain, factors)
+    let qualified_result = array_kernel.multiply(qualified, factors)
+    let expected = [(offset + 1.0) * 2.0, (offset + 2.0) * 3.0, (offset + 3.0) * 4.0, (offset + 4.0) * 5.0]
+    for lane in UInt64(0)..4 {
+        if ordinary_result[lane].to_bits() != expected[lane].to_bits() {
+            return 1
+        }
+        if qualified_result[lane].to_bits() != expected[lane].to_bits() {
+            return 2
+        }
+    }
+    0
+}

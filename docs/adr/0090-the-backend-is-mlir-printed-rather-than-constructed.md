@@ -1,6 +1,6 @@
 # 90. The backend is MLIR, printed rather than constructed
 
-Status: Accepted — 2026-08-18; extended by 0116. Proposed 2026-08-17; accepted when everything
+Status: Accepted — 2026-08-18; extended by 0116 and 0324. Proposed 2026-08-17; accepted when everything
 *What acceptance requires* names came to hold, recorded there.
 
 ## Context

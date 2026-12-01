@@ -1,0 +1,7 @@
+pub fn scale(values: [Float32; 17], factor: Float32) -> [Float32; 17] {
+    values * factor
+}
+
+pub fn checked_add(values: [UInt8; 17], amount: UInt8) -> [UInt8; 17] {
+    values + amount
+}

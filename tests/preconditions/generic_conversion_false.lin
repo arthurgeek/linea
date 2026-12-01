@@ -1,0 +1,7 @@
+fn bounded[T: Integer](active: T) -> T where requires(active < T(3)) {
+    copy(active)
+}
+
+fn main() -> UInt8 {
+    bounded[UInt8](4)
+}

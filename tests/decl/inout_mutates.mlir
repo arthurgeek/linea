@@ -46,7 +46,7 @@ module {
     %v1 = arith.extui %iw1 : i8 to i64 loc("tests/decl/inout_mutates.lin":2:9)
     %lw2 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/decl/inout_mutates.lin":2:13)
     %v2 = arith.extui %lw2 : i8 to i64 loc("tests/decl/inout_mutates.lin":2:13)
-    %v3 = arith.addi %v1, %v2 : i64 loc("tests/decl/inout_mutates.lin":2:9)
+    %v3 = arith.addi %v1, %v2 : i64 loc("tests/decl/inout_mutates.lin":2:11)
     %k1m = arith.constant 255 : i64 loc("tests/decl/inout_mutates.lin":2:11)
     %k1 = arith.cmpi ugt, %v3, %k1m : i64 loc("tests/decl/inout_mutates.lin":2:11)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/decl/inout_mutates.lin":2:11)

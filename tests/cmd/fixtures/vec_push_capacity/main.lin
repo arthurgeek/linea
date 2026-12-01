@@ -1,0 +1,69 @@
+import std.iter
+import std.mem
+import std.release
+import std.testing
+
+use iter.Sequence
+use mem.PushFailure
+use release.Release
+
+extern fn observer_reset()
+
+extern fn observer_created(value: UInt64) -> UInt64
+
+extern fn observer_released(value: UInt64)
+
+extern fn observer_complete()
+
+@linear
+struct Token { value: UInt64 }
+
+impl Release for Token {
+    fn release(sink self: Self) {
+        let Token { value } = self
+        observer_released(value)
+    }
+}
+
+fn main() -> UInt8 {
+    let attempts = testing.each_allocation_failure(
+        mem.system(),
+        |allocator: testing.TestHandle[mem.SystemAllocator]| -> Result[(), testing.Failure] {
+            observer_reset()
+            defer {
+                observer_complete()
+            }
+            defer var values: mem.Vec[Token, testing.TestHandle[mem.SystemAllocator]] = mem.Vec.new_in(allocator)
+            testing.allocated(&values.reserve(4), "initial reserve refused")?
+            for index in UInt64(0)..5 {
+                let token = Token { value = observer_created(index) }
+                match &values.push(token) {
+                    Ok(_) => {},
+                    Err(failure) => {
+                        let PushFailure { reason: _, value: returned } = failure
+                        let unchanged = returned.value == index
+                        returned.release()
+                        testing.assert(unchanged, "a refused push changed its original linear value")?
+                        return .Err(testing.refused("growth refused"))
+                    },
+                }
+            }
+            testing.assert_eq(values.length(), UInt64(5), "token length changed")?
+            defer var units: mem.Vec[(), testing.TestHandle[mem.SystemAllocator]] = mem.Vec.new_in(allocator)
+            testing.allocated(&units.reserve(4), "unit reserve refused")?
+            for _index in UInt64(0)..5 {
+                match &units.push(()) {
+                    Ok(_) => {},
+                    Err(_) => return .Err(testing.refused("unit growth refused")),
+                }
+            }
+            testing.assert_eq(units.length(), UInt64(5), "zero-sized elements changed length")
+        },
+        |failure: testing.Failure| failure.is_refusal(),
+    ).unwrap()
+    if attempts == 4 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,17 @@
+fn limited[let lanes: UInt64](_values: [UInt8; lanes]) -> UInt64
+where requires(lanes <= 3) {
+    lanes
+}
+
+fn relay[let count: UInt64](values: [UInt8; count]) -> UInt64 {
+    limited[count](values)
+}
+
+fn main() -> UInt8 {
+    let answer = relay[3]([1, 2, 3])
+    if answer == 3 {
+        0
+    } else {
+        1
+    }
+}

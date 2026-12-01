@@ -1,0 +1,42 @@
+import std.bench
+import std.mem
+
+fn count_down(start: Float32) -> Float32 {
+    var remaining = start
+    var steps = Float32(0.0)
+    while remaining > 0.0 {
+        remaining -= 1.0
+        steps += 1.0
+    }
+    steps
+}
+
+fn twice(start: Float32) -> Float32 {
+    let first = count_down(start)
+    first + count_down(start)
+}
+
+fn transform(values: [Float32; 7]) -> [Float32; 7] {
+    var output: [Float32; 7] = mem.filled(0.0)
+    for index in UInt64(0)..7 {
+        output[index] = twice(values[index])
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let short: @simd [Float32; 7] = bench.black_box([Float32(2.0), 1.0, 0.0, 3.0, 4.0, 1.5, -1.0])
+    if transform(short) != [Float32(4.0), 2.0, 0.0, 6.0, 8.0, 4.0, 0.0] {
+        return 1
+    }
+    let exact: @simd [Float32; 7] = bench.black_box([Float32(8191.0), 1.0, 0.0, 3.0, 4.0, 1.5, -1.0])
+    if transform(exact) != [Float32(16382.0), 2.0, 0.0, 6.0, 8.0, 4.0, 0.0] {
+        return 2
+    }
+    let long: @simd [Float32; 7] = bench.black_box([Float32(8192.0), 1.0, 0.0, 3.0, 4.0, 1.5, -1.0])
+    if transform(long) == [Float32(16384.0), 2.0, 0.0, 6.0, 8.0, 4.0, 0.0] {
+        0
+    } else {
+        3
+    }
+}

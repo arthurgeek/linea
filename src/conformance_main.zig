@@ -13481,9 +13481,9 @@ const WrittenTypePurpose = enum { display, identity };
 /// records it; the point of the property this serves is to compare that record
 /// against the program, so here the program is read again and independently.
 ///
-/// Null where the text alone does not say which type is meant: an array, whose
-/// name the pool builds from a length the source writes as an expression, and a
-/// settled reference, which is what a settled type may not be and the checker
+/// Null where the text alone does not say which type is meant: an array whose
+/// length cannot be read as a source constant within the bounded alias reading,
+/// and a settled reference, which is what a settled type may not be and the checker
 /// refuses.
 ///
 /// **Owned by the caller, always.** A name with no arguments is a slice of the
@@ -13506,8 +13506,31 @@ fn writtenTypeName(
     self_is: []const u8,
     purpose: WrittenTypePurpose,
 ) !?[]const u8 {
-    if (ref.kind == .callable) {
-        const callable = ast.callableType(ref);
+    return writtenTypeNameWithin(gpa, ast, res, memo, ref, self_is, purpose, null, 0);
+}
+
+fn writtenTypeNameWithin(
+    gpa: std.mem.Allocator,
+    ast: *const Ast,
+    res: *const Resolution,
+    memo: *constfold.Memo,
+    ref: node_mod.TypeRef,
+    self_is: []const u8,
+    purpose: WrittenTypePurpose,
+    reading: ?*const SourceReading,
+    depth: u32,
+) !?[]const u8 {
+    if (depth > source_alias_depth) return null;
+    const current = switch (sourceReadingStep(ast, res, ref, reading)) {
+        .substitute => |next| return writtenTypeNameWithin(gpa, ast, res, memo, next.reference, self_is, purpose, next.reading, depth + 1),
+        .alias => |next| {
+            const through = next;
+            return writtenTypeNameWithin(gpa, ast, res, memo, ast.declReturnRef(through.alias), self_is, purpose, &through, depth + 1);
+        },
+        .ready => |written| written,
+    };
+    if (current.kind == .callable) {
+        const callable = ast.callableType(current);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
         try out.appendSlice(gpa, "fn(");
@@ -13516,7 +13539,7 @@ fn writtenTypeName(
             // A parameter's name is not part of the type it spells.
             try out.appendSlice(gpa, @tagName(param.convention));
             try out.append(gpa, ' ');
-            const ty = try writtenTypeName(gpa, ast, res, memo, param.written, self_is, purpose) orelse {
+            const ty = try writtenTypeNameWithin(gpa, ast, res, memo, param.written, self_is, purpose, reading, depth + 1) orelse {
                 out.deinit(gpa);
                 return null;
             };
@@ -13542,7 +13565,7 @@ fn writtenTypeName(
         // without one as the checker names it.
         if (!callable.result.wasWritten()) return try out.toOwnedSlice(gpa);
         try out.appendSlice(gpa, " -> ");
-        const result = try writtenTypeName(gpa, ast, res, memo, callable.result, self_is, purpose) orelse {
+        const result = try writtenTypeNameWithin(gpa, ast, res, memo, callable.result, self_is, purpose, reading, depth + 1) orelse {
             out.deinit(gpa);
             return null;
         };
@@ -13550,16 +13573,33 @@ fn writtenTypeName(
         try out.appendSlice(gpa, result);
         return try out.toOwnedSlice(gpa);
     }
-    if (ref.kind != .named) return null;
-    if (ref.name == TokenId.none) return null;
+    if (current.kind == .array) {
+        if (current.inferred_length != .none) return null;
+        const elements = ast.typeArgs(current.args);
+        if (elements.len != 1) return null;
+        const element = try writtenTypeNameWithin(gpa, ast, res, memo, elements[0], self_is, purpose, reading, depth + 1) orelse return null;
+        defer gpa.free(element);
+        const length = try writtenTypeNameWithin(gpa, ast, res, memo, node_mod.lengthArgument(ast, current.at, current.length), self_is, purpose, reading, depth + 1) orelse return null;
+        defer gpa.free(length);
+        return try std.fmt.allocPrint(gpa, "[{s}; {s}]", .{ element, length });
+    }
+    if (current.kind == .length_argument) {
+        const folded = (try constfold.foldConstant(gpa, ast, res.nameSites(), memo, current.length)).checked() orelse return null;
+        return switch (folded) {
+            .integer => |n| try std.fmt.allocPrint(gpa, "{d}", .{n}),
+            else => null,
+        };
+    }
+    if (current.kind != .named) return null;
+    if (current.name == TokenId.none) return null;
 
-    const spelled = ast.tokenText(ref.name);
+    const spelled = ast.tokenText(current.name);
     // `Self` is an ordinary identifier, so the spelling is what tells it from a
     // declared type -- and inside an implementation it stands for the type that
     // implementation is for.
     const head = if (std.mem.eql(u8, spelled, "Self")) self_is else spelled;
 
-    const args = ast.typeArgs(ref.args);
+    const args = ast.typeArgs(current.args);
     if (args.len == 0) return try gpa.dupe(u8, head);
 
     var out: std.ArrayList(u8) = .empty;
@@ -13568,7 +13608,7 @@ fn writtenTypeName(
     try out.append(gpa, '[');
     for (args, 0..) |a, i| {
         if (i > 0) try out.appendSlice(gpa, ", ");
-        const name = try writtenTypeName(gpa, ast, res, memo, a, self_is, purpose) orelse {
+        const name = try writtenTypeNameWithin(gpa, ast, res, memo, a, self_is, purpose, reading, depth + 1) orelse {
             out.deinit(gpa);
             return null;
         };
@@ -13858,6 +13898,9 @@ fn checkSettledRefs(
             // `where` clause: `H: http.Handler[mem.SystemAllocator, ()]`
             // writes a settled reference as an argument, and the argument
             // table the population counts from holds it.
+            // Supertrait requirements own type arguments too, independently
+            // counted from the flat table by settledRefsWritten.
+            try heldBoundArguments(gpa, &work, ast, program, typing, in_library, d, ast.declBounds(d));
             for (ast.declTypeParams(d)) |parameter| {
                 try heldBoundArguments(gpa, &work, ast, program, typing, in_library, d, ast.boundsOf(parameter));
             }
@@ -14844,6 +14887,35 @@ const SourceReading = struct {
     outer: ?*const SourceReading,
 };
 
+const SourceReadingStep = union(enum) {
+    substitute: struct { reference: node_mod.TypeRef, reading: ?*const SourceReading },
+    alias: SourceReading,
+    ready: node_mod.TypeRef,
+};
+
+/// Both source oracles read aliases and their lexical argument bindings here.
+/// No checked type answer or associated selection participates in this step.
+fn sourceReadingStep(ast: *const Ast, res: *const Resolution, ref: node_mod.TypeRef, reading: ?*const SourceReading) SourceReadingStep {
+    const x = ast.withoutTypeGroups(ref);
+    if (reading) |read| {
+        if ((x.kind == .named or x.kind == .length_argument) and x.args.len() == 0 and x.name != .none and ast.tokenTag(x.name) == .identifier) {
+            for (ast.declTypeParams(read.alias), 0..) |param, i| {
+                if (ast.tokenName(param.name) != ast.tokenName(x.name)) continue;
+                if (i < read.args.len)
+                    return .{ .substitute = .{ .reference = read.args[i], .reading = read.outer } };
+                // An omitted alias argument reads its declared default in the
+                // alias's lexical scope; an explicit argument reads outside it.
+                if (param.default.wasWritten())
+                    return .{ .substitute = .{ .reference = param.default, .reading = reading } };
+            }
+        }
+    }
+    if ((x.kind == .named or x.kind == .selection) and x.name != .none) {
+        if (res.aliasReachedBy(x.name)) |alias| return .{ .alias = .{ .alias = alias, .args = ast.typeArgs(x.args), .outer = reading } };
+    }
+    return .{ .ready = x };
+}
+
 /// The deepest alias nesting the oracle reads; a program nesting more is one
 /// the oracle cannot canonicalise, and `writeSourceType` fails with
 /// `error.TooDeep` rather than writing a text that two different types share.
@@ -14861,22 +14933,15 @@ fn writeSourceType(
     reading: ?*const SourceReading,
     depth: u32,
 ) SourceTypeError!void {
-    const x = ast.withoutTypeGroups(ref);
     if (depth > source_alias_depth) return error.TooDeep;
-    if (reading) |read| {
-        if ((x.kind == .named or x.kind == .length_argument) and x.args.len() == 0 and x.name != .none and ast.tokenTag(x.name) == .identifier) {
-            for (ast.declTypeParams(read.alias), 0..) |param, i| {
-                if (ast.tokenName(param.name) != ast.tokenName(x.name) or i >= read.args.len) continue;
-                return writeSourceType(gpa, ast, res, memo, out, read.args[i], read.outer, depth + 1);
-            }
-        }
-    }
-    if ((x.kind == .named or x.kind == .selection) and x.name != TokenId.none) {
-        if (res.aliasReachedBy(x.name)) |alias| {
-            const through: SourceReading = .{ .alias = alias, .args = ast.typeArgs(x.args), .outer = reading };
-            return writeSourceType(gpa, ast, res, memo, out, ast.declReturnRef(alias), &through, depth + 1);
-        }
-    }
+    const x = switch (sourceReadingStep(ast, res, ref, reading)) {
+        .substitute => |next| return writeSourceType(gpa, ast, res, memo, out, next.reference, next.reading, depth + 1),
+        .alias => |next| {
+            const through = next;
+            return writeSourceType(gpa, ast, res, memo, out, ast.declReturnRef(through.alias), &through, depth + 1);
+        },
+        .ready => |written| written,
+    };
     switch (x.kind) {
         .named, .selection => {
             // A type is the declaration a name reached, however it was
@@ -15082,6 +15147,9 @@ test "source bound identity answers unknown past its depth, never same" {
     // A chain the oracle cannot read to the end is unknown against itself too:
     // equal spellings past the depth are not evidence of one type.
     try testing.expectEqual(Sameness.unknown, try sameSourceBoundArgs(gpa, &ast, &res.resolution, &memo, a, c));
+    const spelled = try writtenTypeName(gpa, &ast, &res.resolution, &memo, ast.typeArgs(a)[0], "", .identity);
+    defer if (spelled) |name| gpa.free(name);
+    try testing.expect(spelled == null);
 }
 
 /// `pct.Thing`: the reference whose head names a module, held to the type that
@@ -16763,7 +16831,7 @@ test "layout oracle deduplication reports every rejected original case" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const scratch = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
-    const cache: OutcomeCache = .{ .dir = scratch, .salt = 0 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = scratch, .salt = 0 };
     var libraries: Libraries = .{ .backing = testing.allocator, .io = testing.io, .environ = .empty, .prelude = test_library.get() };
     defer libraries.deinit();
     const settings: Settings = .{
@@ -18927,6 +18995,9 @@ const OutcomeStats = struct {
 /// it.
 const OutcomeCache = struct {
     dir: []const u8,
+    /// Absent canonical target facts disable both reuse and publication.
+    /// A later successful build cannot certify this runner's earlier salt.
+    target: ?u64 = null,
     /// Owned by one runner invocation and shared by its workers. Counts cover
     /// outcomeOf; command fixtures launch the compiler independently.
     stats: ?*OutcomeStats = null,
@@ -18941,15 +19012,18 @@ const OutcomeCache = struct {
     /// How one of the programs a build runs is identified.
     ///
     /// Where it resolved to on `PATH`, and what the file there is. Not its
-    /// bytes: a C compiler is a hundred megabytes, hashing it would cost more
-    /// than the runs the cache saves, and the three fields below move whenever
-    /// the binary does -- a store path changes under Nix, and a size or a
+    /// bytes for general tools: a C compiler is a hundred megabytes, hashing
+    /// it would cost more than the runs the cache saves. The fields below move
+    /// when the binary does -- a store path changes under Nix, and a size or a
     /// modification time changes under an in-place upgrade.
     const ToolStamp = struct {
         name: []const u8,
         path: ?[]const u8,
         size: u64,
         mtime: i96,
+        /// The small planner is copied out of the Nix store on installation,
+        /// so its timestamp changes without its executable changing.
+        content: ?[32]u8 = null,
     };
 
     /// Everything a case's outcome depends on beyond the emitted IR.
@@ -18964,6 +19038,7 @@ const OutcomeCache = struct {
         /// two would agree only until someone edited one of them.
         commands: []const u8,
         tools: []const ToolStamp,
+        target: ?u64 = null,
     };
 
     /// The key every outcome is filed under, beside the program's own IR.
@@ -18981,6 +19056,11 @@ const OutcomeCache = struct {
         if (in.runtime) |bytes| salt ^= std.hash.Wyhash.hash(0, bytes);
         if (in.sanitize) |name| salt ^= std.hash.Wyhash.hash(1, name);
         salt ^= std.hash.Wyhash.hash(2, in.commands);
+        var target_hash: std.hash.Wyhash = .init(5);
+        const described: u8 = @intFromBool(in.target != null);
+        target_hash.update(std.mem.asBytes(&described));
+        if (in.target) |target| target_hash.update(std.mem.asBytes(&target));
+        salt ^= target_hash.final();
 
         for (in.tools) |t| {
             var h: std.hash.Wyhash = .init(3);
@@ -18988,13 +19068,17 @@ const OutcomeCache = struct {
             hashCount(&h, @intFromBool(t.path != null));
             if (t.path) |path| hashText(&h, path);
             h.update(std.mem.asBytes(&t.size));
-            // Widened first. A modification time is 96 bits in a 128-bit slot,
-            // so its own bytes carry four the value does not reach, and a key
-            // reading those is a function of the memory a stamp was built in as
-            // well as of the toolchain. One call per process hides that; two in
-            // one process disagree about a toolchain neither of them touched.
-            const mtime: i128 = t.mtime;
-            h.update(std.mem.asBytes(&mtime));
+            if (t.content) |digest| {
+                h.update(&digest);
+            } else {
+                // Widened first. A modification time is 96 bits in a 128-bit slot,
+                // so its own bytes carry four the value does not reach, and a key
+                // reading those is a function of the memory a stamp was built in as
+                // well as of the toolchain. One call per process hides that; two in
+                // one process disagree about a toolchain neither of them touched.
+                const mtime: i128 = t.mtime;
+                h.update(std.mem.asBytes(&mtime));
+            }
             salt ^= h.final();
         }
         return salt;
@@ -19030,11 +19114,33 @@ const OutcomeCache = struct {
             try stamps.append(gpa, try stampOf(gpa, io, search_path, tool));
         }
 
+        var target_key: ?u64 = null;
+        for (stamps.items) |stamp| {
+            if (!std.mem.eql(u8, stamp.name, toolchain.Tool.cc.command())) continue;
+            const cc = stamp.path orelse break;
+            try std.Io.Dir.cwd().createDirPath(io, scratch);
+            const prefix = try std.fs.path.join(gpa, &.{ scratch, "target-probe" });
+            defer gpa.free(prefix);
+            const described_target = toolchain.describeTarget(gpa, io, prefix, cc) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => break,
+            };
+            switch (described_target) {
+                .target => |target| {
+                    defer target.deinit(gpa);
+                    target_key = target.cacheKey();
+                },
+                .failure => |failure| gpa.free(failure.output),
+            }
+            break;
+        }
+
         const salt = saltOf(.{
             .runtime = runtime_bytes,
             .sanitize = sanitize,
-            .commands = @embedFile("driver/toolchain.zig"),
+            .commands = @embedFile("driver/toolchain.zig") ++ @embedFile("driver/target_info.zig") ++ @embedFile("backend/loops.zig"),
             .tools = stamps.items,
+            .target = target_key,
         });
 
         std.debug.print("conformance: outcome cache [{s}]: salt {x}\n", .{ scratch, salt });
@@ -19050,11 +19156,12 @@ const OutcomeCache = struct {
         }
 
         const dir = try std.fs.path.join(gpa, &.{ scratch, "outcomes" });
-        std.Io.Dir.cwd().createDirPath(io, dir) catch |err| {
+        if (target_key != null) std.Io.Dir.cwd().createDirPath(io, dir) catch |err| {
             std.debug.print("conformance: cannot create '{s}': {s}\n", .{ dir, @errorName(err) });
             return err;
         };
-        return .{ .dir = dir, .salt = salt };
+        if (target_key == null) std.debug.print("conformance: canonical CC target unavailable; native outcomes are uncached\n", .{});
+        return .{ .dir = dir, .salt = salt, .target = target_key };
     }
 
     /// Finds the program a build runs for `tool`, through the resolution the
@@ -19074,11 +19181,26 @@ const OutcomeCache = struct {
             return .{ .name = name, .path = null, .size = 0, .mtime = 0 };
         errdefer gpa.free(path);
         const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+        const content: ?[32]u8 = if (tool == .target_plan) blk: {
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+            var buffer: [4096]u8 = undefined;
+            while (true) {
+                const count = file.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    else => return err,
+                };
+                hash.update(buffer[0..count]);
+            }
+            break :blk hash.finalResult();
+        } else null;
         return .{
             .name = name,
             .path = path,
             .size = stat.size,
             .mtime = stat.mtime.nanoseconds,
+            .content = content,
         };
     }
 
@@ -19131,6 +19253,7 @@ const OutcomeCache = struct {
     }
 
     fn get(self: *const OutcomeCache, gpa: std.mem.Allocator, io: std.Io, key: OutcomeKey) !?[]u8 {
+        if (self.target == null) return null;
         const path = try self.pathFor(gpa, key);
         defer gpa.free(path);
         return readIfExists(io, gpa, path);
@@ -19160,6 +19283,7 @@ const OutcomeCache = struct {
         text: []const u8,
         diagnostics: ?*std.Io.Writer,
     ) !void {
+        if (self.target == null) return;
         const path = try self.pathFor(gpa, key);
         defer gpa.free(path);
 
@@ -19297,6 +19421,53 @@ test "a tool is stamped from the file the search path leads to" {
     try testing.expect(nowhere.path == null);
 }
 
+test "target planner outcome stamps survive identical reinstalls and notice same sized replacements" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var bin = testing.tmpDir(.{});
+    defer bin.cleanup();
+    const directory = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &bin.sub_path });
+    defer gpa.free(directory);
+    const source = "planner-source";
+    const installed = toolchain.Tool.target_plan.command();
+    try bin.dir.writeFile(io, .{ .sub_path = source, .data = "planner-A", .flags = .{ .permissions = .executable_file } });
+    const original = try bin.dir.openFile(io, source, .{});
+    defer original.close(io);
+    try original.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    try bin.dir.copyFile(source, bin.dir, installed, io, .{});
+    const copied = try bin.dir.statFile(io, installed, .{});
+    // This is the build's install operation: bytes and permissions are copied,
+    // while the destination receives a fresh timestamp on each clean runner.
+    try testing.expect(copied.mtime.nanoseconds != (try original.stat(io)).mtime.nanoseconds);
+    const previous = try bin.dir.openFile(io, installed, .{});
+    defer previous.close(io);
+    try previous.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    const before = try OutcomeCache.stampOf(gpa, io, directory, .target_plan);
+    defer if (before.path) |p| gpa.free(p);
+    try bin.dir.copyFile(source, bin.dir, installed, io, .{});
+    const reinstalled = try OutcomeCache.stampOf(gpa, io, directory, .target_plan);
+    defer if (reinstalled.path) |p| gpa.free(p);
+    try testing.expect(before.mtime != reinstalled.mtime);
+    const inputs: OutcomeCache.Inputs = .{ .runtime = null, .sanitize = null, .commands = "commands", .tools = &.{before} };
+    var same = inputs;
+    same.tools = &.{reinstalled};
+    try testing.expectEqual(OutcomeCache.saltOf(inputs), OutcomeCache.saltOf(same));
+
+    // An upgrade may retain its size and Nix's normalized timestamp.
+    try bin.dir.writeFile(io, .{ .sub_path = source, .data = "planner-B", .flags = .{ .permissions = .executable_file } });
+    try bin.dir.copyFile(source, bin.dir, installed, io, .{});
+    const replacement = try bin.dir.openFile(io, installed, .{});
+    defer replacement.close(io);
+    try replacement.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = reinstalled.mtime } } });
+    const changed = try OutcomeCache.stampOf(gpa, io, directory, .target_plan);
+    defer if (changed.path) |p| gpa.free(p);
+    try testing.expectEqual(reinstalled.size, changed.size);
+    try testing.expectEqual(reinstalled.mtime, changed.mtime);
+    var different = inputs;
+    different.tools = &.{changed};
+    try testing.expect(OutcomeCache.saltOf(inputs) != OutcomeCache.saltOf(different));
+}
+
 test "a tool is stamped from the file a run of it executes, not the first of its name" {
     const gpa = testing.allocator;
 
@@ -19398,7 +19569,7 @@ test "outcome telemetry distinguishes valid hits from absent and malformed recor
     defer tmp.cleanup();
     const root = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     var stats: OutcomeStats = .{};
-    const cache: OutcomeCache = .{ .dir = root, .salt = 0, .stats = &stats };
+    const cache: OutcomeCache = .{ .target = 0, .dir = root, .salt = 0, .stats = &stats };
     try testing.expect(try cache.lookup(gpa, testing.io, .{ .ir = "absent" }) == null);
     try cache.put(gpa, testing.io, .{ .ir = "malformed" }, "not an outcome", null);
     try testing.expect(try cache.lookup(gpa, testing.io, .{ .ir = "malformed" }) == null);
@@ -19409,7 +19580,7 @@ test "outcome telemetry distinguishes valid hits from absent and malformed recor
     try testing.expectEqual(@as(u64, 2), stats.misses.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), stats.native_nanoseconds.load(.monotonic));
     var separate: OutcomeStats = .{};
-    const other: OutcomeCache = .{ .dir = root, .salt = 0, .stats = &separate };
+    const other: OutcomeCache = .{ .target = 0, .dir = root, .salt = 0, .stats = &separate };
     _ = try other.lookup(gpa, testing.io, .{ .ir = "valid" });
     try testing.expectEqual(@as(u64, 1), stats.hits.load(.monotonic));
     try testing.expectEqual(@as(u64, 1), separate.hits.load(.monotonic));
@@ -19422,7 +19593,7 @@ test "outcome cache write diagnostics can be retained" {
     defer testing.allocator.free(root);
     const missing = try std.fs.path.join(testing.allocator, &.{ root, "missing", "outcomes" });
     defer testing.allocator.free(missing);
-    const cache: OutcomeCache = .{ .dir = missing, .salt = 0 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = missing, .salt = 0 };
     var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diagnostics.deinit();
 
@@ -21459,12 +21630,12 @@ test "a program is filed under the bytes it embeds" {
         ir.* = written.written();
         try testing.expect(std.mem.indexOf(u8, ir.*, motd) != null);
     }
-    const cache: OutcomeCache = .{ .dir = "outcomes", .salt = 7 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = "outcomes", .salt = 7 };
     try testing.expect(!std.mem.eql(u8, try cache.pathFor(a, .{ .ir = irs[0] }), try cache.pathFor(a, .{ .ir = irs[1] })));
 }
 
 test "one module built at two levels is filed as two outcomes" {
-    const cache: OutcomeCache = .{ .dir = "outcomes", .salt = 7 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = "outcomes", .salt = 7 };
     const at_default = try cache.pathFor(testing.allocator, .{ .ir = "module" });
     defer testing.allocator.free(at_default);
     const at_zero = try cache.pathFor(testing.allocator, .{ .ir = "module", .opt = "0" });
@@ -21476,7 +21647,7 @@ test "two builds that differ only in where one name ends are filed as two outcom
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cache: OutcomeCache = .{ .dir = "outcomes", .salt = 7 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = "outcomes", .salt = 7 };
     const files = [_]InMemoryFile{
         .{ .path = "app/a.c", .text = "one" },
         .{ .path = "app/b.c", .text = "" },
@@ -21661,7 +21832,7 @@ test "native outcome: builds sharing a scratch name each record their own progra
     const runtime = try std.fs.path.join(testing.allocator, &.{ root, "runtime.c" });
     defer testing.allocator.free(runtime);
     try writeFile(testing.io, runtime, "int native_outcome_runtime;\n");
-    const cache: OutcomeCache = .{ .dir = root, .salt = 0 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = root, .salt = 0 };
 
     const Build = struct {
         status: u8,
@@ -22861,7 +23032,7 @@ test "recorded MLIR verification accepts native cache proof but retains invalid 
     var directory = testing.tmpDir(.{});
     defer directory.cleanup();
     const root = try directory.dir.realPathFileAlloc(testing.io, ".", gpa);
-    const cache: OutcomeCache = .{ .dir = root, .salt = 0 };
+    const cache: OutcomeCache = .{ .target = 0, .dir = root, .salt = 0 };
     const valid = "module {}\n";
     try cache.put(gpa, testing.io, .{ .ir = valid }, "said 0\nprinted 0\nexit 0\n", null);
     const cached = try outcomeOf(gpa, testing.io, &cache, .{
@@ -23377,6 +23548,8 @@ fn checkCase(
     // the fuzzer is unlikely to synthesise a nested `impl` or an arm that
     // binds what its variant carries, and the corpus holds them on purpose.
     const fmt_golden = try std.mem.concat(gpa, u8, &.{ stem, ".fmt" });
+    const fmt_module_entry = try std.fs.path.join(gpa, &.{ case.entry, "main.lin" });
+    const fmt_expected = if (env.corpus_properties) try readIfExists(io, gpa, fmt_golden) else null;
     if (env.corpus_properties) for (case.files) |f| {
         // Every file of every case reaches both calls, and each answers for
         // that file on one side of its tally or the other. This loop
@@ -23427,7 +23600,12 @@ fn checkCase(
         // layout is its own subject opts out through the language's escape
         // hatch.
         if (formatted) |canonical| {
-            if (try readIfExists(io, gpa, fmt_golden)) |expected| {
+            // A module's one formatter golden describes its entry file.
+            // Imported files still have to be in normal form; comparing
+            // their different contents against the entry records no useful
+            // property and makes every multi-file formatter case fail.
+            const expected_entry = if (std.mem.eql(u8, f.path, case.entry) or std.mem.eql(u8, f.path, fmt_module_entry)) fmt_expected else null;
+            if (expected_entry) |expected| {
                 if (try compare(gpa, io, &w.failures, display_path, "fmt", fmt_golden, expected, canonical, env.update, false)) {
                     std.debug.print("updated {s}\n", .{fmt_golden});
                 }
@@ -24305,4 +24483,220 @@ test "derive arguments receive every selected reference oracle visit" {
     try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
     try testing.expectEqual(@as(usize, 0), failures.items.len);
     try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));
+}
+
+test "settled reference source aliases retain exact array element and extent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var checked = try lsp_analysis.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text =
+        \\alias Packed[T = Float32] = @simd [T; 4]
+        \\trait Provider {
+        \\    type Values
+        \\    fn echo(sink value: Self.Values) -> Self.Values
+        \\}
+        \\struct Requested {}
+        \\impl Provider for Requested {
+        \\    type Values = Packed
+        \\    fn echo(sink value: Self.Values) -> Self.Values { value }
+        \\}
+        \\fn _wrong_shapes(_element: [Float64; 4], _extent: [Float32; 3]) {}
+        \\fn main() -> UInt8 {
+        \\    let value: Requested.Values = [1.0, 2.0, 3.0, 4.0]
+        \\    let answer = Requested.echo(value)
+        \\    if answer[0] == 1.0 { 0 } else { 1 }
+        \\}
+    }}, "main.lin");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    var failures: std.ArrayList(Failure) = .empty;
+    var properties: std.EnumMap(Property, u32) = .{};
+    var passed_over: std.EnumMap(Property, u32) = .{};
+    var declined: PassedSettledRefs = .{};
+    const in_library = try libraryFiles(gpa, &checked.program);
+    try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
+    try testing.expectEqual(@as(usize, 0), failures.items.len);
+    try testing.expect((properties.get(.settled_refs) orelse 0) > 0);
+    const ast = &checked.program.ast;
+    var selected_token: TokenId = .none;
+    var wrong_types: [2]@import("sema/types.zig").TypeId = .{ .poison, .poison };
+    for (0..ast.declCount()) |ordinal| {
+        const declaration = node_mod.DeclId.at(@intCast(ordinal));
+        const name = ast.tokenText(ast.declName(declaration));
+        if (std.mem.eql(u8, name, "echo") and ast.declBody(declaration) != .none)
+            selected_token = ast.declParams(declaration)[0].written.name;
+        if (std.mem.eql(u8, name, "_wrong_shapes")) {
+            const parameters = checked.semantics.res.parametersOf(declaration);
+            for (&wrong_types, parameters) |*wrong, binding| wrong.* = checked.semantics.typing.bindingType(binding);
+        }
+    }
+    try testing.expect(selected_token != .none);
+    const observed = &@constCast(checked.semantics.typing.written_types)[selected_token.index()];
+    const original = observed.*;
+    defer observed.* = original;
+    for (wrong_types) |wrong| {
+        try testing.expect(wrong != .poison);
+        observed.* = wrong;
+        var mutant_failures: std.ArrayList(Failure) = .empty;
+        var mutant_properties: std.EnumMap(Property, u32) = .{};
+        var mutant_passed_over: std.EnumMap(Property, u32) = .{};
+        var mutant_declined: PassedSettledRefs = .{};
+        try checkSettledRefs(gpa, &mutant_failures, &mutant_properties, &mutant_passed_over, &mutant_declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
+        try testing.expectEqual(@as(usize, 1), mutant_failures.items.len);
+        try testing.expectEqualStrings("[Float32; 4]", mutant_failures.items[0].expected);
+        try testing.expectEqualStrings(checked.semantics.typing.nameOf(wrong), mutant_failures.items[0].actual);
+    }
+}
+
+test "settled reference source supertrait bounds receive every oracle visit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var checked = try lsp_analysis.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text =
+        \\trait Element { type Item }
+        \\trait Parent[phantom X] {}
+        \\trait Child[T: Element]: Parent[T.Item] {}
+        \\fn _use[X: Element, _P: Child[X]]() {}
+        \\fn main() -> UInt8 { 0 }
+    }}, "main.lin");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    var failures: std.ArrayList(Failure) = .empty;
+    var properties: std.EnumMap(Property, u32) = .{};
+    var passed_over: std.EnumMap(Property, u32) = .{};
+    var declined: PassedSettledRefs = .{};
+    const in_library = try libraryFiles(gpa, &checked.program);
+    const written = settledRefsWritten(&checked.program.ast, &checked.program, in_library);
+    try testing.expectEqual(@as(u32, 1), written);
+    try checkSettledRefs(gpa, &failures, &properties, &passed_over, &declined, "main.lin", &checked.program, &checked.semantics.res, &checked.semantics.typing, in_library);
+    try testing.expectEqual(@as(usize, 0), failures.items.len);
+    try testing.expectEqual(written, (properties.get(.settled_refs) orelse 0) + (passed_over.get(.settled_refs) orelse 0));
+}
+
+test "settled reference source alias arguments and names have independent ownership" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: Source = .{ .path = "source-alias-names.lin", .text =
+        \\alias Row[T, let n: UInt64] = @simd [T; n]
+        \\alias Four[A] = Row[A, 4]
+        \\alias Packed = Four[Float32]
+        \\fn main() -> UInt8 { 0 }
+        \\fn _probe(_value: Packed) {}
+    };
+    var sink = Sink.init(gpa);
+    var names: Interner = .empty;
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &names);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    const resolved = try resolveTree(gpa, &ast, &sink);
+    try testing.expect(!sink.hasErrors());
+    const probe = node_mod.DeclId.at(@intCast(ast.declCount() - 1));
+    const written = ast.declParams(probe)[0].written;
+    const Exercise = struct {
+        fn run(allocator: std.mem.Allocator, tree: *const Ast, resolution: *const Resolution, ref: node_mod.TypeRef) !void {
+            var memo: constfold.Memo = .empty;
+            defer memo.deinit(allocator);
+            const display = (try writtenTypeName(allocator, tree, resolution, &memo, ref, "", .display)).?;
+            defer allocator.free(display);
+            const identity = (try writtenTypeName(allocator, tree, resolution, &memo, ref, "", .identity)).?;
+            defer allocator.free(identity);
+            try testing.expect(display.ptr != identity.ptr);
+            try testing.expectEqualStrings("[Float32; 4]", display);
+            try testing.expectEqualStrings(display, identity);
+        }
+    };
+    var counted = testing.FailingAllocator.init(testing.allocator, .{});
+    try Exercise.run(counted.allocator(), &ast, &resolved.resolution, written);
+    try testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    try testing.checkAllAllocationFailures(testing.allocator, Exercise.run, .{ &ast, &resolved.resolution, written });
+}
+
+test "settled reference source alias defaults retain lexical parameter bindings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: Source = .{ .path = "source-alias-defaults.lin", .text =
+        \\alias Row[T = Float32, let n: UInt64 = 4] = @simd [T; n]
+        \\alias Packed = Row
+        \\alias Explicit = Row[Float64]
+        \\fn main() -> UInt8 { 0 }
+        \\fn _probe(_default: Packed, _explicit: Explicit) {}
+    };
+    var sink = Sink.init(gpa);
+    var names: Interner = .empty;
+    const tokens = try tokenize(gpa, &source, .from(0), &sink, &names);
+    var ast = try parse(gpa, &source, .from(0), tokens, &sink);
+    const resolved = try resolveTree(gpa, &ast, &sink);
+    try testing.expect(!sink.hasErrors());
+    const probe = node_mod.DeclId.at(@intCast(ast.declCount() - 1));
+    var memo: constfold.Memo = .empty;
+    defer memo.deinit(gpa);
+    const expected = [_][]const u8{ "[Float32; 4]", "[Float64; 4]" };
+    for (ast.declParams(probe), expected) |parameter, want| {
+        const actual = try writtenTypeName(gpa, &ast, &resolved.resolution, &memo, parameter.written, "", .identity);
+        defer if (actual) |name| gpa.free(name);
+        try testing.expect(actual != null);
+        try testing.expectEqualStrings(want, actual.?);
+    }
+}
+
+test "outcome salts distinguish canonical CC target facts with identical tools and commands" {
+    const command = "unchanged selective pipeline";
+    const a = OutcomeCache.saltOf(.{ .runtime = null, .sanitize = null, .commands = command, .tools = &.{}, .target = 11 });
+    const b = OutcomeCache.saltOf(.{ .runtime = null, .sanitize = null, .commands = command, .tools = &.{}, .target = 12 });
+    const missing = OutcomeCache.saltOf(.{ .runtime = null, .sanitize = null, .commands = command, .tools = &.{} });
+    try testing.expect(a != b);
+    try testing.expect(a != missing);
+}
+
+test "outcome cache stays disabled when the initial target probe fails" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = testing.io;
+    var bin = testing.tmpDir(.{});
+    defer bin.cleanup();
+    const directory = try bin.dir.realPathFileAlloc(io, ".", gpa);
+    const cc = try std.fs.path.join(gpa, &.{ directory, "cc" });
+    try bin.dir.writeFile(io, .{ .sub_path = "cc", .flags = .{ .permissions = .executable_file }, .data =
+        \\#!/bin/sh
+        \\if test ! -f "${0}.ready"; then
+        \\  : > "${0}.ready"
+        \\  exit 1
+        \\fi
+        \\printf '%s\n' 'target datalayout = "e"' 'target triple = "aarch64-unknown-linux-gnu"' 'define void @__linea_target_probe() { ret void }'
+        \\
+    });
+    const scratch = try std.fs.path.join(gpa, &.{ directory, "scratch" });
+    const unknown = try OutcomeCache.init(gpa, io, directory, scratch, null, null);
+    // The same unchanged CC now succeeds, as a later real build may. This
+    // cannot retroactively certify the earlier cache's missing target key.
+    const prefix = try std.fs.path.join(gpa, &.{ directory, "later-build" });
+    switch (try toolchain.describeTarget(gpa, io, prefix, cc)) {
+        .target => |target| target.deinit(gpa),
+        .failure => return error.TargetDidNotRecover,
+    }
+    const key: OutcomeKey = .{ .ir = "same emitted program", .opt = "0" };
+    const record = "said 0\nprinted 0\nexit 0\n";
+    try unknown.put(gpa, io, key, record, null);
+    const path = try unknown.pathFor(gpa, key);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    // Refuse pre-existing records filed under an unknown target too.
+    try std.Io.Dir.cwd().createDirPath(io, unknown.dir);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = record });
+    try testing.expect(try unknown.lookup(gpa, io, key) == null);
+    const known = try OutcomeCache.init(gpa, io, directory, scratch, null, null);
+    try known.put(gpa, io, key, record, null);
+    const hit = (try known.lookup(gpa, io, key)).?;
+    try testing.expectEqualStrings("exit 0\n", hit.text);
+}
+
+test "source loop preparation is part of the native outcome identity" {
+    const gpa = testing.allocator;
+    const cache: OutcomeCache = .{ .target = 0, .dir = "outcomes", .salt = 7 };
+    const ordinary = try cache.pathFor(gpa, .{ .ir = "module {\n}\n", .opt = "0" });
+    defer gpa.free(ordinary);
+    const requested = try cache.pathFor(gpa, .{ .ir = @import("backend/loops.zig").Preparation.source_header ++ "\n}\n", .opt = "0" });
+    defer gpa.free(requested);
+    try testing.expect(!std.mem.eql(u8, ordinary, requested));
 }

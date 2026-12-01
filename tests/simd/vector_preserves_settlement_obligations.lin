@@ -1,0 +1,10 @@
+@linear
+struct Ticket { number: UInt8 }
+
+fn _discard(sink lanes: @simd [Ticket; 1]) {
+    let _ = lanes
+}
+
+fn main() -> UInt8 {
+    0
+}

@@ -1,0 +1,57 @@
+==================
+Self is a static head and a selected type argument
+==================
+trait Factory {
+    type Values
+    fn make(input: UInt64) { fresh[Self.Values](input); Self.create(input) }
+}
+
+fn cloned(self: Self) -> Self { Self { value = 1, ..self } }
+
+---
+
+(source_file
+  (trait_declaration
+    (type_identifier)
+    (associated_type
+      (type_identifier))
+    (provided_operation
+      (identifier)
+      (parameter_list
+        (parameter
+          (identifier)
+          (type_identifier)))
+      (block
+        (expression_statement
+          (call_expression
+            (index_expression
+              (identifier)
+              (field_expression
+                (self_type)
+                (identifier)))
+            (argument_list
+              (identifier))))
+        (expression_statement
+          (call_expression
+            (field_expression
+              (self_type)
+              (identifier))
+            (argument_list
+              (identifier)))))))
+  (function_declaration
+    (identifier)
+    (parameter_list
+      (parameter
+        (identifier)
+        (self_type)))
+    (self_type)
+    (block
+      (expression_statement
+        (struct_literal
+          (literal_type
+            (type_identifier))
+          (field_initialiser
+            (identifier)
+            (integer_literal))
+          (struct_base
+            (identifier)))))))

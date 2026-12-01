@@ -1,0 +1,2 @@
+trap
+linea: precondition failed at std/simd/memory.lin:L:C

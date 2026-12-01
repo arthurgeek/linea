@@ -1,0 +1,39 @@
+@copyable
+struct Holder { values: @simd [Float32; 4] }
+
+fn double(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}
+
+fn observe(inout values: [Float32; 4]) -> borrow [Float32; 4] where borrows(values) {
+    borrow values
+}
+
+fn inspect(values: borrow [Float32; 4]) -> Float32 {
+    (*values)[0]
+}
+
+fn increment(inout values: [Float32; 4]) {
+    values += Float32(1.0)
+}
+
+fn main() -> UInt8 {
+    var holder = Holder { values = [Float32(1.0), 2.0, 3.0, 4.0] }
+    let viewed = observe(&holder.values)
+    if inspect(viewed).to_bits() != Float32(1.0).to_bits() {
+        return 3
+    }
+    let before = double(*viewed)
+    increment(&holder.values)
+    let after = double(holder.values)
+    for index in UInt64(0)..4 {
+        let value = Float32(index + 1)
+        if before[index].to_bits() != (value + value).to_bits() {
+            return 1
+        }
+        if after[index].to_bits() != ((value + Float32(1.0)) * Float32(2.0)).to_bits() {
+            return 2
+        }
+    }
+    0
+}

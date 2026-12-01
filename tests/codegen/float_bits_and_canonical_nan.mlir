@@ -57,10 +57,10 @@ module {
   ^b0:
     %v0 = llvm.load %s0 : !llvm.ptr -> f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:5)
     %v1 = llvm.load %s1 : !llvm.ptr -> f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:12)
-    %nr2 = arith.divf %v0, %v1 : f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:5)
-    %nu2 = arith.cmpf uno, %nr2, %nr2 : f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:5)
-    %nq2 = arith.constant 0x7FF8000000000000 : f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:5)
-    %v2 = arith.select %nu2, %nq2, %nr2 : f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:5)
+    %nr2 = arith.divf %v0, %v1 : f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:10)
+    %nu2 = arith.cmpf uno, %nr2, %nr2 : f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:10)
+    %nq2 = arith.constant 0x7FF8000000000000 : f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:10)
+    %v2 = arith.select %nu2, %nq2, %nr2 : f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:10)
     func.return %v2 : f64 loc("tests/codegen/float_bits_and_canonical_nan.lin":2:5)
   }
   func.func private @"lin.;flipped"(%a0: f64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {

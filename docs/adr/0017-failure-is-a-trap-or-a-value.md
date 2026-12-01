@@ -1,6 +1,9 @@
 # 17. Failure is either a trap or a value, never both
 
-Status: Accepted — 2026-07-25
+Status: Accepted — 2026-07-25. Refined by
+[0106](0106-a-non-completing-expression-has-type-never.md); extended by
+[0305](0305-a-call-site-is-a-parameter-default-the-compiler-fills.md) and
+[0325](0325-function-preconditions-are-declaration-local-entry-checks.md).
 
 ## Context
 

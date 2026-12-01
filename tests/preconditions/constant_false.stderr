@@ -1,0 +1,5 @@
+error[T-Precondition]: constant arguments do not satisfy the function's precondition
+ --> tests/preconditions/constant_false.lin:7:8
+  |
+7 |     if bounded(active: 4, lanes: 3) == 4 {
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this call makes a required predicate false

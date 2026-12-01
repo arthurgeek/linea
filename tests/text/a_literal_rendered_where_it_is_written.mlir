@@ -265,7 +265,7 @@ module {
     %v2 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("tests/text/a_literal_rendered_where_it_is_written.lin":20:9)
     %v3 = arith.constant 0 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":20:9)
     %v5 = llvm.load %v2 : !llvm.ptr -> i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":20:9)
-    %v6 = arith.addi %v5, %v1 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":20:9)
+    %v6 = arith.addi %v5, %v1 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":20:20)
     %k1 = arith.cmpi ult, %v6, %v5 : i64 loc("tests/text/a_literal_rendered_where_it_is_written.lin":20:20)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/text/a_literal_rendered_where_it_is_written.lin":20:20)
   ^t1:
@@ -1661,7 +1661,8 @@ module {
   ^c5:
     %v35 = arith.ori %v34, %v34 : i1 loc("std/text/str.lin":L:C)
     %v36 = arith.addi %v21, %v29 : i64 loc("std/text/str.lin":L:C)
-    %v37 = llvm.inttoptr %v36 : i64 to !llvm.ptr loc("std/text/str.lin":L:C)
+    %ib37 = llvm.inttoptr %v21 : i64 to !llvm.ptr loc("std/text/str.lin":L:C)
+    %v37 = llvm.getelementptr %ib37[%v29] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/text/str.lin":L:C)
     %iw38 = llvm.load %v37 : !llvm.ptr -> i8 loc("std/text/str.lin":L:C)
     %v38 = arith.extui %iw38 : i8 to i64 loc("std/text/str.lin":L:C)
     %iw39 = arith.trunci %v38 : i64 to i8 loc("std/text/str.lin":L:C)

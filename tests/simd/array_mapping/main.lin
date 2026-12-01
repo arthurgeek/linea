@@ -1,0 +1,30 @@
+import std.bench
+import std.env
+import std.iter
+import std.num
+
+use iter.Sequence
+use num.Mappable
+
+fn double(value: Float32) -> Float32 {
+    value + value
+}
+
+fn transform(values: [Float32; 4]) -> [Float32; 4] {
+    values.map(double)
+}
+
+fn main() -> UInt8 {
+    let seed = Float32(env.args().count())
+    let values: [Float32; 4] = bench.black_box([seed, -0.0, Float32.from_bits(1), Float32.from_bits(2139095041)])
+    let requested: @simd [Float32; 4] = copy(values)
+    let plain = transform(values)
+    let packed = transform(requested)
+    for lane in UInt64(0)..4 {
+        let expected = double(values[lane]).to_bits()
+        if plain[lane].to_bits() != expected || packed[lane].to_bits() != expected {
+            return 1
+        }
+    }
+    0
+}

@@ -518,6 +518,22 @@ pub const WherePredicateRange = struct {
     }
 };
 
+/// A declaration's ordered executable requirements.
+pub const PreconditionRange = struct {
+    start: u32,
+    end: u32,
+    pub const empty: PreconditionRange = .{ .start = 0, .end = 0 };
+    pub fn len(self: PreconditionRange) u32 {
+        return self.end - self.start;
+    }
+};
+
+pub const Precondition = struct {
+    at: TokenId,
+    condition: ExprId,
+    close: TokenId,
+};
+
 /// One requirement in a trailing `where` clause.
 ///
 /// The subject is a whole written type so a projected subject can use the same
@@ -867,6 +883,7 @@ pub const TypeRef = struct {
     /// What was written. A tag rather than an absent name: an absent name
     /// leaves every reader compiling unchanged while meaning something new.
     kind: Kind = .named,
+    simd: bool = false,
     /// Where it begins. Every written type occupies tokens and the first is a
     /// fact about it, which `name` is not: an array names nothing, and a
     /// reader that wants a position rather than a name had nothing to point
@@ -1028,6 +1045,7 @@ pub const Decl = struct {
     /// The trailing requirements written after a callable result.
     where_predicates: WherePredicateRange = WherePredicateRange.empty,
     contracts: ContractRange = .{},
+    preconditions: PreconditionRange = .empty,
     /// The `where` keyword, retained so formatting preserves whether the
     /// clause begins on the callable head's line or its own.
     where_at: TokenId = TokenId.none,

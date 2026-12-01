@@ -1,0 +1,49 @@
+// SDL owns the window and copies the borrowed bytes into its texture.
+import std.ffi
+import std.mem
+import std.testing
+
+@(copyable, derive(Debug, Display, Equatable, Release))
+pub enum WindowError {
+    InvalidFrame,
+    Unavailable,
+    PresentationFailed,
+}
+
+@copyable
+pub enum Presentation {
+    Window,
+    Once,
+    Headless,
+}
+
+extern fn mandelbrot_sdl_show_rgba(pixels: ffi.Bytes, length: UInt64, width: UInt64, height: UInt64, presentation: UInt8) -> Int32
+
+pub fn show_rgba(pixels: mem.Slice[UInt8], width: UInt64, height: UInt64, presentation: Presentation) -> Result[(), WindowError] {
+    // SDL takes signed 32-bit dimensions and a byte pitch.
+    if width == 0 || width > 536870911 || height == 0 || height > 2147483647 || pixels.length() != width * height * 4 {
+        return .Err(.InvalidFrame)
+    }
+
+    let mode: UInt8 = match presentation {
+        Window => 0,
+        Once => 1,
+        Headless => 2,
+    }
+    match mandelbrot_sdl_show_rgba(ffi.bytes_of(pixels), pixels.length(), width, height, mode) {
+        0 => .Ok(()),
+        1 => .Err(.Unavailable),
+        _ => .Err(.PresentationFailed),
+    }
+}
+
+test "the SDL wrapper rejects a short frame before visiting SDL" {
+    let pixels = [UInt8(1), 2, 3]
+    let expected: Result[(), WindowError] = .Err(.InvalidFrame)
+    testing.assert_eq(show_rgba(pixels.as_slice(), 1, 1, .Headless), expected, "partial RGBA pixel was accepted")?
+}
+
+test "SDL renders the exact RGBA bytes without a display" {
+    let pixels: [UInt8; 16] = [1, 2, 3, 4, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+    testing.assert_eq(show_rgba(pixels.as_slice(), 2, 2, .Headless), .Ok(()), "SDL changed the frame")?
+}

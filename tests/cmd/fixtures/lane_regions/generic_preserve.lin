@@ -1,0 +1,21 @@
+fn preserve[T](sink value: T) -> T where carries(value) {
+    let temporary = value
+    let saved = temporary
+    saved
+}
+
+fn compute() -> UInt64 {
+    var total: UInt64 = 0
+    for item in preserve(UInt64(0)..UInt64(5)) {
+        total += item
+    }
+    total
+}
+
+fn main() -> UInt8 {
+    if compute() == 10 {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,46 @@
+import std.bench
+import std.mem
+
+fn double_and_observe(inout values: [Float32; 4]) -> borrow [Float32; 4] where borrows(values) {
+    values = values + values
+    borrow values
+}
+
+fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
+    var pending = rows.drain()
+    for _row in &pending {}
+    pending.finish().unwrap()
+}
+
+fn main() -> UInt8 {
+    var ordinary: mem.Vec[[Float32; 4]] = mem.Vec.new()
+    defer discard_rows(ordinary)
+    var requested: mem.Vec[@simd [Float32; 4]] = mem.Vec.new()
+    defer discard_rows(requested)
+    let plain: [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+    let packed: @simd [Float32; 4] = bench.black_box([5.0, 6.0, 7.0, 8.0])
+    &ordinary.push(plain).unwrap()
+    &requested.push(packed).unwrap()
+    let ordinary_view = double_and_observe(&ordinary[0])
+    let requested_view = double_and_observe(&requested[0])
+    for lane in UInt64(0)..4 {
+        if (*ordinary_view)[lane].to_bits() != (Float32(lane + 1) * 2.0).to_bits() {
+            return 1
+        }
+        if (*requested_view)[lane].to_bits() != (Float32(lane + 5) * 2.0).to_bits() {
+            return 2
+        }
+    }
+    // Both observations end above. Growing each owner is now permitted.
+    &ordinary.reserve(64).unwrap()
+    &requested.reserve(64).unwrap()
+    for lane in UInt64(0)..4 {
+        if ordinary[0][lane].to_bits() != (Float32(lane + 1) * 2.0).to_bits() {
+            return 3
+        }
+        if requested[0][lane].to_bits() != (Float32(lane + 5) * 2.0).to_bits() {
+            return 4
+        }
+    }
+    0
+}

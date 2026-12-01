@@ -2867,6 +2867,76 @@ pub const TypeSelection = struct {
     head_definition: bool = false,
 };
 
+/// The accepted trait key of one authored associated-type reference. Arguments
+/// remain symbolic in their declaration's scope; instances substitute them.
+pub const BoundAdmissionId = enum(u32) {
+    _,
+    pub fn index(self: BoundAdmissionId) usize {
+        return @intFromEnum(self);
+    }
+};
+pub const BoundAdmissionOwner = union(enum) {
+    parameter: struct { declaration: DeclId, ordinal: u32 },
+    declaration: DeclId,
+    constraint: struct { declaration: DeclId, ordinal: u32 },
+};
+/// Original callable-bound sources accepted for one semantic owner. Logical
+/// signature deduplication must not discard distinct representation templates.
+pub const CallableBoundSource = struct {
+    signature: TypeId,
+    written: node.TraitBound,
+    within: DeclId,
+    /// Exact admitted trait environment for an inherited callable bound.
+    via: ?BoundAdmissionId = null,
+};
+pub const BoundAdmissionLanes = struct {
+    ordinary: ?BoundAdmissionId = null,
+    grown: ?BoundAdmissionId = null,
+};
+/// An occurrence from the original admitted list, prior to candidate dedup.
+pub const BoundAdmissionOccurrence = struct { source: BoundAdmissionOwner, row: u32 };
+pub const BoundAdmission = struct {
+    owner: BoundAdmissionOwner,
+    /// Representative chosen by the original admitted-key table, not a rematch.
+    representative: TokenId,
+    trait: DeclId,
+    args: []const TypeId,
+    through_growing: bool,
+};
+pub const BoundAdmissionInput = struct {
+    to: BoundAdmissionId,
+    source: union(enum) {
+        root: struct { within: DeclId, written: node.TraitBound },
+        inherited: struct { from: BoundAdmissionId, within: DeclId, written: node.TraitBound },
+    },
+};
+
+pub const AssociatedSelection = struct {
+    trait: DeclId,
+    receiver: TypeId,
+    member: DeclId,
+    within: DeclId,
+    args: []const TypeId,
+    source_bound: ?AssociatedBoundSource = null,
+    admissions: []const BoundAdmissionId = &.{},
+};
+
+pub const AssociatedBoundSource = struct {
+    trait: DeclId,
+    within: DeclId,
+    written: node.TraitBound,
+};
+
+pub const AssociatedSelectionRecord = struct {
+    trait: DeclId,
+    receiver: TypeId,
+    member: DeclId,
+    within: DeclId,
+    arguments: struct { start: u32, end: u32 },
+    source_bound: ?AssociatedBoundSource = null,
+    admissions: struct { start: u32, end: u32 } = .{ .start = 0, .end = 0 },
+};
+
 pub const FieldOrdinal = enum(u32) {
     _,
     pub fn index(self: FieldOrdinal) u32 {
@@ -2922,6 +2992,8 @@ pub const ReceiverAdjustment = struct {
 
 /// One complete checked call, including parameter-order arguments.
 pub const NormalizedCall = struct {
+    /// Accepted bound occurrences which supplied the trait argument list.
+    trait_bound_admissions: []const BoundAdmissionId = &.{},
     callee_convention: Convention = .read,
     at: ExprId,
     target: CallTarget,
@@ -2943,6 +3015,7 @@ pub const NormalizedCall = struct {
     }
 
     pub fn deinit(self: NormalizedCall, gpa: std.mem.Allocator) void {
+        gpa.free(self.trait_bound_admissions);
         gpa.free(self.args);
         gpa.free(self.receiver_adjustments);
         if (self.selection.own_args.len > 0) gpa.free(self.selection.own_args);
@@ -3150,6 +3223,16 @@ pub const Implementation = struct {
     /// alone.
     pub fn ofATrait(self: Implementation) bool {
         return self.trait != no_trait;
+    }
+
+    /// Releases the payloads owned by a collected or finished row.
+    pub fn deinit(self: Implementation, gpa: std.mem.Allocator) void {
+        if (self.args.len > 0) gpa.free(self.args);
+        for (self.predicates) |predicate| {
+            freeBoundTraits(gpa, predicate.demand.traits);
+            if (predicate.demand.callables.len > 0) gpa.free(predicate.demand.callables);
+        }
+        if (self.predicates.len > 0) gpa.free(self.predicates);
     }
 };
 
@@ -6087,6 +6170,8 @@ pub const Standin = struct {
 
 /// One complete bound promise active while a declaration is checked.
 pub const ContextualConstraint = struct {
+    /// Canonical normalized source preparation, never part of logical identity.
+    admission_source: ?BoundAdmissionOwner = null,
     subject: TypeId,
     demand: Demand,
 };
@@ -6205,6 +6290,35 @@ pub const ContextualConstraints = struct {
         return self.items[self.starts[owner.index()]..self.starts[owner.index() + 1]];
     }
 
+    /// Borrow the accepted constraints on this subject in the same own-then-
+    /// enclosing scope order used by contextual bound queries. Sources remain
+    /// distinct even when their logical demands are identical.
+    pub fn on(self: *const ContextualConstraints, owner: DeclId, subject: TypeId) Iterator {
+        return .{ .constraints = self, .owners = .{ owner, self.parentOf(owner) }, .subject = subject };
+    }
+
+    pub const Iterator = struct {
+        constraints: *const ContextualConstraints,
+        owners: [2]DeclId,
+        subject: TypeId,
+        scope: usize = 0,
+        cursor: usize = 0,
+
+        pub fn next(self: *Iterator) ?*const ContextualConstraint {
+            while (self.scope < self.owners.len) {
+                const rows = self.constraints.run(self.owners[self.scope]);
+                while (self.cursor < rows.len) {
+                    const row = &rows[self.cursor];
+                    self.cursor += 1;
+                    if (row.subject == self.subject) return row;
+                }
+                self.scope += 1;
+                self.cursor = 0;
+            }
+            return null;
+        }
+    };
+
     /// The declaration whose bounds `owner` is checked under besides its
     /// own: the `impl` or trait that encloses it, or none.
     pub fn parentOf(self: *const ContextualConstraints, owner: DeclId) DeclId {
@@ -6229,14 +6343,11 @@ pub const ContextualConstraints = struct {
         trait: u32,
         args: ?[]const TypeId,
     ) bool {
-        const owners = [_]DeclId{ owner, self.parentOf(owner) };
-        for (owners) |scope| {
-            for (self.run(scope)) |constraint| {
-                if (constraint.subject != subject) continue;
-                for (constraint.demand.traits) |held| {
-                    if (held.trait.index() != trait) continue;
-                    if (args == null or std.mem.eql(TypeId, held.args, args.?)) return true;
-                }
+        var constraints = self.on(owner, subject);
+        while (constraints.next()) |constraint| {
+            for (constraint.demand.traits) |held| {
+                if (held.trait.index() != trait) continue;
+                if (args == null or std.mem.eql(TypeId, held.args, args.?)) return true;
             }
         }
         return false;
@@ -6252,50 +6363,39 @@ pub const ContextualConstraints = struct {
         trait: u32,
         out: *std.ArrayList([]const TypeId),
     ) std.mem.Allocator.Error!void {
-        const owners = [_]DeclId{ owner, self.parentOf(owner) };
-        for (owners) |scope| {
-            for (self.run(scope)) |constraint| {
-                if (constraint.subject != subject) continue;
-                for (constraint.demand.traits) |held| {
-                    if (held.trait.index() == trait) try out.append(gpa, held.args);
-                }
+        var constraints = self.on(owner, subject);
+        while (constraints.next()) |constraint| {
+            for (constraint.demand.traits) |held| {
+                if (held.trait.index() == trait) try out.append(gpa, held.args);
             }
         }
     }
 
     pub fn requiresInteger(self: *const ContextualConstraints, owner: DeclId, subject: TypeId) bool {
-        const owners = [_]DeclId{ owner, self.parentOf(owner) };
-        for (owners) |scope| {
-            for (self.run(scope)) |constraint| {
-                if (constraint.subject == subject and constraint.demand.integer) return true;
-            }
+        var constraints = self.on(owner, subject);
+        while (constraints.next()) |constraint| {
+            if (constraint.demand.integer) return true;
         }
         return false;
     }
 
     pub fn carriesCallable(self: *const ContextualConstraints, typing: *const Typing, owner: DeclId, subject: TypeId, signature: TypeId) bool {
-        const owners = [_]DeclId{ owner, self.parentOf(owner) };
-        for (owners) |scope| {
-            for (self.run(scope)) |constraint| {
-                if (constraint.subject != subject) continue;
-                for (constraint.demand.callables) |held| if (typing.callableSatisfies(held, signature)) return true;
-            }
+        var constraints = self.on(owner, subject);
+        while (constraints.next()) |constraint| {
+            for (constraint.demand.callables) |held| if (typing.callableSatisfies(held, signature)) return true;
         }
         return false;
     }
 
     pub fn singleCallable(self: *const ContextualConstraints, owner: DeclId, subject: TypeId) ?TypeId {
         var found: ?TypeId = null;
-        const owners = [_]DeclId{ owner, self.parentOf(owner) };
-        for (owners) |scope| {
-            for (self.run(scope)) |constraint| {
-                if (constraint.subject != subject) continue;
-                for (constraint.demand.callables) |held| {
-                    if (found) |known| {
-                        if (known != held) return null;
-                    } else {
-                        found = held;
-                    }
+        var constraints = self.on(owner, subject);
+        while (constraints.next()) |constraint| {
+            for (constraint.demand.callables) |held| {
+                if (found) |known| {
+                    if (known != held) return null;
+                } else {
+                    found = held;
                 }
             }
         }
@@ -7065,10 +7165,97 @@ pub const PiecePosition = enum {
     moved,
 };
 
+/// The accepted source context supplying a construction's type. Source
+/// occurrences and parent component IDs retain information logical types erase.
+pub const ConstructionContext = union(enum) {
+    written: struct { reference: node.TypeRef, within: DeclId },
+    component: struct { construction: ExprId, part: Part },
+    /// Read the accepted normalized call, not a speculative target or slot.
+    /// `argument` is the exact argument root retained in that call's args.
+    argument: struct { call: ExprId, argument: ExprId },
+
+    pub const Part = union(enum) {
+        field: FieldOrdinal,
+        element,
+        payload: struct { variant: VariantOrdinal, field: FieldOrdinal },
+        callable_result,
+    };
+};
+
+/// The source arguments accepted at one written type application. This
+/// retains the checker's declaration/default choice after logical TypeIds
+/// erase code-generation requests. Syntax references stay immutable; normalized
+/// logical arguments occupy one separately owned run in Typing.
+pub const TypeApplication = struct {
+    declaration: DeclId,
+    within: DeclId,
+    written: node.TypeRefRange,
+    parameter_count: u32,
+    logical_arguments: ?struct { start: u32, end: u32 } = null,
+
+    pub const Argument = struct {
+        reference: node.TypeRef,
+        within: DeclId,
+        origin: enum { supplied, defaulted },
+    };
+
+    pub fn argumentAt(self: TypeApplication, ast: *const @import("../syntax/ast.zig").Ast, ordinal: u32) Argument {
+        std.debug.assert(ordinal < self.parameter_count);
+        const arguments = ast.typeArgs(self.written);
+        if (ordinal < arguments.len) return .{ .reference = arguments[ordinal], .within = self.within, .origin = .supplied };
+        const default = ast.declTypeParams(self.declaration)[ordinal].default;
+        std.debug.assert(default.wasWritten());
+        return .{ .reference = default, .within = self.declaration, .origin = .defaulted };
+    }
+};
+
+/// One type parameter of one checked call, including an enclosing
+/// implementation's parameters independently of the member's own parameters.
+pub const CallTypeArgumentKey = struct {
+    call: ExprId,
+    owner: DeclId,
+    ordinal: u32,
+};
+
+/// The declaration whose written default supplied a checked call argument.
+/// This may differ from the parameter's owner when an implementation forwards
+/// a nominal type's default through its head.
+/// The lexical parameter identity decided while checking a synthetic Self
+/// reference. It is independent of a later context-selected concrete type.
+pub const WrittenParameterSource = struct {
+    owner: DeclId,
+    ordinal: u32,
+};
+
+pub const WrittenParameterSite = struct {
+    at: TokenId,
+    within: DeclId,
+};
+
+/// The checked symbolic role of the body moved into a task's kept bytes.
+/// These ordinals describe the certified operation, never a concrete value's
+/// requests or the address bits crossing the runtime ABI.
+pub const KeptBodyContract = struct {
+    body_parameter: u32,
+    body_address: FieldOrdinal,
+};
+
+pub const DefaultSource = struct {
+    declaration: DeclId,
+    ordinal: u32,
+};
+
 /// What the type checker produces: the pool of types, and the type of each
 /// expression. Named `Typing` rather than `Types` because only the first of
 /// those is types.
+/// Potential authored request sources, keyed by their checked lexical owner.
+/// Presence is conservative; it is never a qualified semantic TypeId.
+pub const RepresentationSourceOwners = std.AutoHashMapUnmanaged(DeclId, void);
+
 pub const Typing = struct {
+    /// Null is unavailable/partial source tracking, so consumers must retain
+    /// the full request solver. Only the completed checker publishes a map.
+    representation_source_owners: ?RepresentationSourceOwners = null,
     capabilities: []const Capability = &.{},
     /// The builder's watch, in a view taken while declared answers are being
     /// settled; null in every other view and in the finished typing.
@@ -7176,6 +7363,7 @@ pub const Typing = struct {
     open_types: ?*OpenTypes = null,
     /// Private storage declarations resolved once for this compilation.
     raw_accesses: @import("intrinsics.zig").RawAccesses = .{},
+    kept_body_contract: ?KeptBodyContract = null,
     /// The prelude's `Tuple2` through `Tuple8`, by arity, or `.none` where it
     /// publishes none. An instantiation of one is spelled `(A, B)`, and a
     /// builder reopened from this pool spells the instances it mints the same
@@ -7189,6 +7377,8 @@ pub const Typing = struct {
     /// The aggregate a literal was constructing even when an operand made the
     /// literal itself `Never`.
     construction_types: []const TypeId = &.{},
+    construction_contexts: std.AutoHashMapUnmanaged(ExprId, ConstructionContext) = .empty,
+    written_parameter_sources: std.AutoHashMapUnmanaged(WrittenParameterSite, WrittenParameterSource) = .empty,
     /// One complete semantic row per accepted call to an existing callable.
     calls: []const NormalizedCall = &.{},
     /// Written argument facts retained only for resolved calls checking refused.
@@ -7255,6 +7445,9 @@ pub const Typing = struct {
     /// Each implementation member written without a clause, with the trait
     /// signature whose contract it adopts.
     adopted_contracts: std.AutoHashMapUnmanaged(DeclId, DeclId) = .empty,
+    /// Members omitting declaration predicates, with the accepted signature
+    /// whose entry predicates they inherit. Independent of borrow clauses.
+    adopted_preconditions: std.AutoHashMapUnmanaged(DeclId, DeclId) = .empty,
     /// Each function a written callable type or a callable bound received as
     /// a value, with that type, whether or not the function fit it: the
     /// function answers to that type's signature, so its own cannot gain a
@@ -7403,6 +7596,19 @@ pub const Typing = struct {
     /// wrote it. `.poison` where that token wrote no type, which is also what
     /// a refused one settles to -- neither has a name worth printing.
     written_types: []const TypeId = &.{},
+    type_applications: std.AutoHashMapUnmanaged(TokenId, TypeApplication) = .empty,
+    type_application_arguments: []const TypeId = &.{},
+    associated_selections: std.AutoHashMapUnmanaged(TokenId, AssociatedSelectionRecord) = .empty,
+    associated_arguments: []const TypeId = &.{},
+    associated_admissions: []const BoundAdmissionId = &.{},
+    bound_admissions: []const BoundAdmission = &.{},
+    bound_admission_inputs: []const BoundAdmissionInput = &.{},
+    bound_admission_starts: []const u32 = &.{},
+    bound_admission_sources: std.AutoHashMapUnmanaged(BoundAdmissionOwner, []const BoundAdmissionLanes) = .empty,
+    callable_bound_sources: std.AutoHashMapUnmanaged(BoundAdmissionOwner, []const CallableBoundSource) = .empty,
+    /// Sparse: only parameters for which checking actually took a default.
+    /// Logical type equality cannot distinguish a default from inference.
+    call_type_defaults: std.AutoHashMapUnmanaged(CallTypeArgumentKey, DefaultSource) = .empty,
     /// Where the program first writes each array type, which no declaration
     /// names, and for an array type the check made by substitution, where the
     /// array it was made from is written.
@@ -7435,6 +7641,42 @@ pub const Typing = struct {
         return arm.drops_payload;
     }
 
+    /// The canonical declaration and supplied/default boundary retained at
+    /// a written type's head, before source requests are erased from TypeIds.
+    pub fn typeApplicationAt(self: *const Typing, at: TokenId) ?TypeApplication {
+        return self.type_applications.get(at);
+    }
+
+    pub fn typeApplicationArgumentsAt(self: *const Typing, at: TokenId) ?[]const TypeId {
+        const application = self.type_applications.get(at) orelse return null;
+        const range = application.logical_arguments orelse return null;
+        return self.type_application_arguments[range.start..range.end];
+    }
+
+    pub fn admission(self: *const Typing, id: BoundAdmissionId) BoundAdmission {
+        return self.bound_admissions[id.index()];
+    }
+    pub fn admissionInputs(self: *const Typing, id: BoundAdmissionId) []const BoundAdmissionInput {
+        return self.bound_admission_inputs[self.bound_admission_starts[id.index()]..self.bound_admission_starts[id.index() + 1]];
+    }
+
+    pub fn associatedSelectionAt(self: *const Typing, at: TokenId) ?AssociatedSelection {
+        const row = self.associated_selections.get(at) orelse return null;
+        return .{
+            .trait = row.trait,
+            .receiver = row.receiver,
+            .member = row.member,
+            .within = row.within,
+            .args = self.associated_arguments[row.arguments.start..row.arguments.end],
+            .source_bound = row.source_bound,
+            .admissions = self.associated_admissions[row.admissions.start..row.admissions.end],
+        };
+    }
+
+    pub fn callTypeDefault(self: *const Typing, call: ExprId, owner: DeclId, ordinal: u32) ?DefaultSource {
+        return self.call_type_defaults.get(.{ .call = call, .owner = owner, .ordinal = ordinal });
+    }
+
     /// The type a written reference settled to, or null where that token
     /// wrote none.
     ///
@@ -7442,6 +7684,10 @@ pub const Typing = struct {
     /// became is the fixed point the checker ran, and an argument written as
     /// one of the declaration's own parameters was settled before any name was
     /// built from it -- neither is recoverable from the source alone.
+    pub fn writtenParameterSource(self: *const Typing, at: TokenId, within: DeclId) ?WrittenParameterSource {
+        return self.written_parameter_sources.get(.{ .at = at, .within = within });
+    }
+
     pub fn writtenType(self: *const Typing, at: u32) ?TypeId {
         if (at >= self.written_types.len) return null;
         const ty = self.written_types[at];
@@ -7516,6 +7762,10 @@ pub const Typing = struct {
         return self.contextual_constraints.requiresInteger(owner, t);
     }
 
+    pub fn representationSourceOwners(self: *const Typing) ?*const RepresentationSourceOwners {
+        return if (self.representation_source_owners) |*owners| owners else null;
+    }
+
     pub fn conversionTarget(self: *const Typing, expression: ExprId) ?TypeId {
         return self.conversion_targets.get(expression);
     }
@@ -7574,6 +7824,11 @@ pub const Typing = struct {
 
     pub fn deinit(self: *Typing, gpa: std.mem.Allocator) void {
         self.field_name_spellings.deinit(gpa);
+        self.type_applications.deinit(gpa);
+        self.construction_contexts.deinit(gpa);
+        self.written_parameter_sources.deinit(gpa);
+        gpa.free(self.type_application_arguments);
+        self.call_type_defaults.deinit(gpa);
         self.implementation_selections.deinit(gpa);
         self.literal_values.deinit(gpa);
         self.conversion_targets.deinit(gpa);
@@ -7587,6 +7842,19 @@ pub const Typing = struct {
         self.field_names.deinit(gpa);
         self.binding_labels.deinit(gpa);
         self.type_selections.deinit(gpa);
+        gpa.free(self.associated_admissions);
+        for (self.bound_admissions) |state| gpa.free(state.args);
+        gpa.free(self.bound_admissions);
+        gpa.free(self.bound_admission_inputs);
+        gpa.free(self.bound_admission_starts);
+        var admission_sources = self.bound_admission_sources.valueIterator();
+        while (admission_sources.next()) |rows| gpa.free(rows.*);
+        self.bound_admission_sources.deinit(gpa);
+        var callable_sources = self.callable_bound_sources.valueIterator();
+        while (callable_sources.next()) |rows| gpa.free(rows.*);
+        self.callable_bound_sources.deinit(gpa);
+        self.associated_selections.deinit(gpa);
+        gpa.free(self.associated_arguments);
         self.value_names_in_type_slots.deinit(gpa);
         self.contract_variants.deinit(gpa);
         self.readonly_places.deinit(gpa);
@@ -7634,14 +7902,7 @@ pub const Typing = struct {
         gpa.free(self.recovered_calls);
         for (self.function_values) |value| value.deinit(gpa);
         gpa.free(self.function_values);
-        for (self.implementations) |i| {
-            if (i.args.len > 0) gpa.free(i.args);
-            for (i.predicates) |predicate| {
-                freeBoundTraits(gpa, predicate.demand.traits);
-                if (predicate.demand.callables.len > 0) gpa.free(predicate.demand.callables);
-            }
-            if (i.predicates.len > 0) gpa.free(i.predicates);
-        }
+        for (self.implementations) |i| i.deinit(gpa);
         gpa.free(self.implementations);
         gpa.free(self.impl_of_decl);
         gpa.free(self.suppressed_generated_bodies);
@@ -7663,6 +7924,8 @@ pub const Typing = struct {
         self.contract_parameters.deinit(gpa);
         self.declined_contracts.deinit(gpa);
         self.adopted_contracts.deinit(gpa);
+        self.adopted_preconditions.deinit(gpa);
+        if (self.representation_source_owners) |*owners| owners.deinit(gpa);
         self.fixed_functions.deinit(gpa);
         self.refused_members.deinit(gpa);
         self.defaulted_contracts.deinit(gpa);
@@ -8187,6 +8450,12 @@ pub const Typing = struct {
         return self.raw_accesses.contains(d) or self.float_math.operationOf(d) != null;
     }
 
+    /// The authored declaration whose required predicates guard this entry.
+    /// Independent of the entry's adopted ownership contract.
+    pub fn preconditionSource(self: *const Typing, declaration: DeclId) DeclId {
+        return self.adopted_preconditions.get(declaration) orelse declaration;
+    }
+
     /// What a declaration written inside an implementation is a member of, or
     /// null where none encloses it.
     ///
@@ -8372,6 +8641,24 @@ pub const Typing = struct {
     /// the number of instantiations times the number of questions asked of it.
     pub fn instanceOf(self: *const Typing, t: TypeId) ?Instance {
         return lookupInstance(self.instance_of, self.instances, t);
+    }
+
+    pub const NumericArrayInfo = struct {
+        element: TypeId,
+        lanes: u32,
+    };
+
+    /// Certifies the physical builtin shape of an explicitly selected numeric
+    /// SIMD operation. Success alone does not select SIMD for ordinary arrays.
+    pub fn numericArrayInfo(self: *const Typing, t: TypeId) ?NumericArrayInfo {
+        const array = switch (self.get(t)) {
+            .array => |value| value,
+            else => return null,
+        };
+        if (array.element.integerInfo() == null and !array.element.isFloat()) return null;
+        const count = self.arrayCount(array.length) orelse return null;
+        if (count == 0) return null;
+        return .{ .element = array.element, .lanes = count };
     }
 
     pub const MatrixInfo = struct {
@@ -8606,11 +8893,31 @@ pub const Typing = struct {
     /// Enumerate normalized promises on this exact subject in one scope.
     /// Returned argument slices borrow the immutable typing.
     pub fn appendBoundsWithin(self: *const Typing, gpa: std.mem.Allocator, owner: DeclId, subject: TypeId, out: *std.ArrayList(BoundTrait)) !void {
-        try out.appendSlice(gpa, self.boundsOn(subject));
+        return self.appendBoundsWithinProvenance(gpa, owner, subject, out, null);
+    }
+
+    /// The same canonical enumeration, with optional parallel source occurrence
+    /// identity for consumers which must retain the selected admitted recipe.
+    pub fn appendBoundsWithinProvenance(self: *const Typing, gpa: std.mem.Allocator, owner: DeclId, subject: TypeId, out: *std.ArrayList(BoundTrait), origins: ?*std.ArrayList(?BoundAdmissionOccurrence)) !void {
+        const own = self.boundsOn(subject);
+        // Preserve the ordinary query's bulk append and allocation pattern.
+        try out.appendSlice(gpa, own);
+        if (origins) |recorded| {
+            const source: ?BoundAdmissionOwner = if (self.standinOf(subject)) |standin|
+                .{ .declaration = standin.member }
+            else switch (self.get(subject)) {
+                .parameter => |parameter| .{ .parameter = .{ .declaration = DeclId.at(parameter.owner), .ordinal = parameter.index } },
+                else => null,
+            };
+            for (0..own.len) |row| try recorded.append(gpa, if (source) |key| .{ .source = key, .row = @intCast(row) } else null);
+        }
         var scope = owner;
         while (scope != .none) : (scope = self.contextual_constraints.parentOf(scope)) {
             for (self.contextual_constraints.run(scope)) |constraint| {
-                if (constraint.subject == subject) try out.appendSlice(gpa, constraint.demand.traits);
+                if (constraint.subject != subject) continue;
+                try out.appendSlice(gpa, constraint.demand.traits);
+                if (origins) |recorded| for (0..constraint.demand.traits.len) |row|
+                    try recorded.append(gpa, if (constraint.admission_source) |key| .{ .source = key, .row = @intCast(row) } else null);
             }
         }
     }
@@ -9614,6 +9921,17 @@ pub const Typing = struct {
         return self.construction_types[id.index()];
     }
 
+    /// Authored templates from the canonical declaration/parameter bound set.
+    /// Contextual rereads at calls do not replace these sources. Several rows
+    /// may share a logical signature; consumers must retain their joined facts.
+    pub fn callableBoundSourcesOf(self: *const Typing, owner: BoundAdmissionOwner) []const CallableBoundSource {
+        return self.callable_bound_sources.get(owner) orelse &.{};
+    }
+
+    pub fn constructionContextOf(self: *const Typing, id: ExprId) ?ConstructionContext {
+        return self.construction_contexts.get(id);
+    }
+
     /// What a declaration was written to return, before substitution. Poison
     /// where the annotation was not readable, which is already reported.
     pub fn declReturn(self: *const Typing, decl: DeclId) TypeId {
@@ -10220,6 +10538,11 @@ pub const Typing = struct {
         /// where the type is not one.
         pub fn instanceOf(self: *const Builder, t: TypeId) ?Instance {
             return lookupInstance(self.instance_of.items, self.instances.items, t);
+        }
+
+        pub fn numericArrayInfo(self: *const Builder, t: TypeId) ?Typing.NumericArrayInfo {
+            const typing = self.view();
+            return typing.numericArrayInfo(t);
         }
 
         pub fn matrixInfo(self: *const Builder, t: TypeId) ?Typing.MatrixInfo {
@@ -18301,4 +18624,117 @@ test "retained typing preserves certified matrix identity and generic representa
     defer reopened.deinit();
     try testing.expectEqual(decl, reopened.matrix_decl);
     try testing.expectEqual(info, reopened.matrixInfo(matrix).?);
+}
+
+test "simd numeric array certificate recognizes only builtin numerical shape" {
+    const gpa = testing.allocator;
+    var builder = try Typing.Builder.init(gpa);
+    defer builder.deinit();
+    const three = try builder.lengthOf(3);
+    for (TypeId.integers ++ TypeId.floats) |scalar| {
+        const plain = try builder.arrayOfLength(scalar, three);
+        const a = builder.view().numericArrayInfo(plain).?;
+        try testing.expectEqual(scalar, a.element);
+        try testing.expectEqual(@as(u32, 3), a.lanes);
+    }
+    const boolean = try builder.arrayOfLength(.bool_, three);
+    const empty = try builder.arrayOf(.f32, 0);
+    const nested = try builder.arrayOf(try builder.arrayOf(.f32, 3), 3);
+    const record = try builder.addStruct("LooksLikeAnArray", .copyable, &.{.{ .name = "data", .ty = try builder.arrayOf(.f32, 3) }});
+    const symbolic = try builder.intern(.{ .parameter = .{ .name = "n", .owner = 9, .index = 0, .length = true } });
+    const generic = try builder.arrayOfLength(.f32, symbolic);
+    for ([_]TypeId{ boolean, empty, nested, record, generic, .f32 }) |unsupported|
+        try testing.expect(builder.view().numericArrayInfo(unsupported) == null);
+}
+
+test "precondition source metadata is independent of ownership adoption" {
+    var typing: Typing = undefined;
+    typing.adopted_preconditions = .empty;
+    defer typing.adopted_preconditions.deinit(testing.allocator);
+    typing.adopted_contracts = .empty;
+    defer typing.adopted_contracts.deinit(testing.allocator);
+    const entry = DeclId.at(3);
+    try testing.expectEqual(entry, typing.preconditionSource(entry));
+    try typing.adopted_contracts.put(testing.allocator, entry, .at(4));
+    try testing.expectEqual(entry, typing.preconditionSource(entry));
+    try typing.adopted_preconditions.put(testing.allocator, entry, .at(5));
+    try testing.expectEqual(DeclId.at(5), typing.preconditionSource(entry));
+}
+
+test "contextual constraint source query preserves scope order and source identities" {
+    const parent = DeclId.at(0);
+    const member = DeclId.at(1);
+    const sources = [_]ContextualConstraint{
+        .{ .subject = .u8, .demand = .{ .integer = true }, .admission_source = .{ .constraint = .{ .declaration = parent, .ordinal = 4 } } },
+        .{ .subject = .u16, .demand = .{} },
+        .{ .subject = .u8, .demand = .{ .owned = true }, .admission_source = .{ .constraint = .{ .declaration = member, .ordinal = 7 } } },
+        .{ .subject = .u8, .demand = .{ .shareable = true } },
+    };
+    const constraints: ContextualConstraints = .{ .starts = &.{ 0, 2, 4 }, .parents = &.{ .none, parent }, .items = &sources };
+    var selected = constraints.on(member, .u8);
+    try testing.expect(selected.next().? == &sources[2]);
+    try testing.expect(selected.next().? == &sources[3]);
+    try testing.expect(selected.next().? == &sources[0]);
+    try testing.expect(selected.next() == null);
+    try testing.expect(selected.next() == null);
+    var other = constraints.on(member, .u16);
+    try testing.expect(other.next().? == &sources[1]);
+    try testing.expect(other.next() == null);
+    var absent = constraints.on(.none, .u8);
+    try testing.expect(absent.next() == null);
+    var outside = constraints.on(DeclId.at(99), .u8);
+    try testing.expect(outside.next() == null);
+}
+
+test "contextual constraint source query keeps existing callable ambiguity rules" {
+    const gpa = testing.allocator;
+    var builder = try Typing.Builder.init(gpa);
+    defer builder.deinit();
+    const signature = try builder.internCallable(&.{}, .u8, &.{}, .read);
+    const different = try builder.internCallable(&.{}, .u16, &.{}, .read);
+    const parent_signatures = [_]TypeId{signature};
+    var child_signatures = [_]TypeId{signature};
+    const typing = builder.view();
+    const sources = [_]ContextualConstraint{
+        .{ .subject = .u64, .demand = .{ .callables = &parent_signatures, .integer = true } },
+        .{ .subject = .u64, .demand = .{ .callables = &child_signatures } },
+    };
+    const constraints: ContextualConstraints = .{ .starts = &.{ 0, 1, 2 }, .parents = &.{ .none, DeclId.at(0) }, .items = &sources };
+    try testing.expectEqual(signature, constraints.singleCallable(DeclId.at(1), .u64).?);
+    try testing.expect(constraints.carriesCallable(&typing, DeclId.at(1), .u64, signature));
+    try testing.expect(constraints.requiresInteger(DeclId.at(1), .u64));
+    try testing.expect(!constraints.requiresInteger(DeclId.at(1), .u32));
+    child_signatures[0] = different;
+    try testing.expect(constraints.singleCallable(DeclId.at(1), .u64) == null);
+    try testing.expect(constraints.carriesCallable(&typing, DeclId.at(1), .u64, signature));
+    try testing.expect(constraints.carriesCallable(&typing, DeclId.at(1), .u64, different));
+}
+
+test "contextual constraint source query keeps trait argument filtering and order" {
+    const parent = DeclId.at(0);
+    const member = DeclId.at(1);
+    const trait = DeclId.at(9);
+    const sources = [_]ContextualConstraint{
+        .{ .subject = .u64, .demand = .{ .traits = &.{.{ .trait = trait, .args = &.{.u8} }} } },
+        .{ .subject = .u8, .demand = .{ .traits = &.{.{ .trait = trait, .args = &.{.u32} }} } },
+        .{ .subject = .u64, .demand = .{ .traits = &.{.{ .trait = trait, .args = &.{.u16} }} } },
+    };
+    const constraints: ContextualConstraints = .{ .starts = &.{ 0, 2, 3 }, .parents = &.{ .none, parent }, .items = &sources };
+    try testing.expect(constraints.boundsCarry(member, .u64, trait.index(), null));
+    try testing.expect(constraints.boundsCarry(member, .u64, trait.index(), &.{.u8}));
+    try testing.expect(constraints.boundsCarry(member, .u64, trait.index(), &.{.u16}));
+    try testing.expect(!constraints.boundsCarry(member, .u64, trait.index(), &.{.u32}));
+    var arguments: std.ArrayList([]const TypeId) = .empty;
+    defer arguments.deinit(testing.allocator);
+    try constraints.boundArguments(testing.allocator, member, .u64, trait.index(), &arguments);
+    try testing.expectEqual(@as(usize, 2), arguments.items.len);
+    try testing.expectEqualSlices(TypeId, &.{.u16}, arguments.items[0]);
+    try testing.expectEqualSlices(TypeId, &.{.u8}, arguments.items[1]);
+}
+
+test "representation source availability is not supplied by an open pool view" {
+    var pool = try Typing.Builder.init(testing.allocator);
+    defer pool.deinit();
+    const view = pool.view();
+    try testing.expect(view.representationSourceOwners() == null);
 }

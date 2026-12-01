@@ -1,0 +1,36 @@
+import std.bench
+import std.mem
+
+fn choose(value: Float32, rounds: UInt64, lower: Int8, upper: UInt16, enabled: Bool) -> Float32 {
+    if enabled && rounds > 0 && lower < 0 && upper > 32768 {
+        value * 2.0
+    } else {
+        value
+    }
+}
+
+fn transform(values: [Float32; 5], rounds: UInt64, lower: Int8, upper: UInt16, enabled: Bool) -> [Float32; 5] {
+    var output: [Float32; 5] = mem.filled(0.0)
+    for index in UInt64(0)..5 {
+        output[index] = choose(values[index], rounds, lower, upper, enabled)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let default: [Float32; 5] = [2.0, -2.0, 0.0, 0.5, 2.0]
+    let values: @simd [Float32; 5] = bench.black_box(copy(default))
+    let rounds = bench.black_box(UInt64(32))
+    let lower = bench.black_box(Int8(-3))
+    let upper = bench.black_box(UInt16(32769))
+    let enabled = bench.black_box(true)
+    let disabled = bench.black_box(false)
+    let output = transform(values, rounds, lower, upper, enabled)
+    let unchanged = transform(values, rounds, lower, upper, disabled)
+    let expected: [Float32; 5] = [4.0, -4.0, 0.0, 1.0, 4.0]
+    if output == expected && unchanged == default {
+        0
+    } else {
+        1
+    }
+}

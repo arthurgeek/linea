@@ -1,0 +1,23 @@
+import std.bench
+import std.mem
+
+fn transform(values: [Float32; 5]) -> [Float32; 5] {
+    var output: [Float32; 5] = mem.filled(0.0)
+    for index in UInt64(0)..5 {
+        if values[index] < 0.0 {
+            return output
+        }
+        output[index] = values[index] * 2.0
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Float32; 5] = bench.black_box([Float32(3.0), -4.0, -5.0, 1.0, 0.0])
+    let output = transform(values)
+    if output[0] == 6.0 {
+        0
+    } else {
+        1
+    }
+}

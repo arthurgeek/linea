@@ -63,6 +63,66 @@ base; retain modified and untracked inputs or a complete source manifest for a
 dirty build. The executable and compiler hashes identify the measured artifacts.
 Keep the machine/OS description and timing conditions with the raw output.
 
+For a new run, `bench/capture.zig` records this provenance automatically
+from an explicit JSON build manifest. It runs the existing executable with the
+arguments after `--`, without a shell or any workload changes. All paths in the
+manifest are relative to that manifest's directory. For example, place
+`cpu-build.json` at the repository root, replacing the machine and tool paths
+with the actual ones used for the build:
+
+```json
+{
+  "version": 1,
+  "executable": ".scratch/matrix-benchmark/cpu",
+  "compiler": "zig-out/bin/linea",
+  "runtime": "zig-out/lib/liblinea_rt.a",
+  "sources": ["bench/matrix_layout.lin"],
+  "shaders": [],
+  "build_argv": ["zig-out/bin/linea", "build", "-O", "3", "--keep", "bench/matrix_layout.lin", "-o", ".scratch/matrix-benchmark/cpu"],
+  "cwd": ".",
+  "machine": {"description": "record actual CPU, memory and OS here"},
+  "device": {"kind": "cpu", "description": "record actual CPU model here"},
+  "tools": [{"path": "/absolute/path/to/cc", "version_argv": ["--version"]}],
+  "conditions": "record power, load and measurement conditions here"
+}
+```
+
+List every source dependency (including the embedded standard-library files),
+actual build tool and retained shader, not just the example entries. Use the
+archive actually linked, including a checked or sanitized archive when selected;
+the capture helper cannot infer it from an executable. For GPU runs, `device`
+must contain `kind: "gpu"`, a description, explicit `driver` facts and an `icd`
+path to the selected ICD JSON; `shaders` must list the retained SPIR-V files.
+Supply these facts using the discovery commands above before measurement.
+The manifest records the exact build argument vector; the helper does not build
+or modify the executable, discover a device, or verify a user-supplied machine
+description. Complete source/dependency enumeration is the build author's
+responsibility.
+
+```sh
+zig build-exe bench/capture.zig -femit-bin=.scratch/matrix-benchmark/capture
+.scratch/matrix-benchmark/capture --manifest cpu-build.json --output .scratch/matrix-benchmark/cpu-run-17 -- 17
+zig test bench/capture.zig
+```
+
+Build the capture executable before starting a quiet measurement window.
+The helper also hashes its own executable; it streams the measured output directly
+to files rather than retaining it in memory.
+
+The output directory must be new. It holds byte-exact `stdout` and `stderr`,
+the original manifest, and an atomically replaced `provenance.json` (version 1).
+The record links output hashes and the command exit to source, compiler,
+executable, runtime, shader, ICD and tool hashes, tool versions, Git identity and
+status, host information, selected public build environment variables, and the
+run's UTC interval. Identity discovery and version probes finish before the
+child starts. Hashes are checked again after it exits; changed or missing inputs
+make the capture fail even if the child succeeded. The child's nonzero exit is
+preserved. A record left in `state: "running"` after interruption is incomplete
+and must not be used as successful measurement evidence. Its outer elapsed time
+includes program setup and output; benchmark durations remain those emitted by
+the unmodified program. This capture format does not retroactively qualify
+historical files.
+
 Current output begins with `schema,matrix_layout,2` or
 `schema,matrix_values_gpu,2`. CPU schema 2 adds complete-result observation;
 both programs identify their independent validation corpus. This is a harness
@@ -91,3 +151,26 @@ and its 2026-11-27 raw files describe the earlier benchmark revision.
 order statistics. The label preceding each group specifies nanoseconds per
 batch, item, or session round trip. Each task benchmark uses the caller's
 execution context.
+
+## Execution policies
+
+Start with `examples/benchmark_execution` for one computation on ordinary CPU
+arrays, SIMD-requested arrays and the GPU. `bench/execution_policies` retains
+the deeper comparison formerly shown in that example: matching 1,024-element
+work batches under sequential, OS-thread and fiber policies, direct array
+loads, tensor mapping and resident/transfer GPU costs. Batches expose task
+granularity for this experiment; callers do not need a custom batch type to
+use fibers or `@simd`.
+
+The direct SIMD-block measurement includes output allocation and zero
+initialization, input loading and bounded output stores in each iteration.
+
+```sh
+linea bench -O3 bench/execution_policies
+linea test -O3 --filter CPU bench/execution_policies
+linea test -O3 --deny-skips --filter GPU bench/execution_policies
+```
+
+The first command needs a supported GPU for its GPU cases. Keep comparisons
+between matching policies and data-handling boundaries; changing granularity
+also changes scheduling and copy overhead.

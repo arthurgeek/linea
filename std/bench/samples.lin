@@ -9,9 +9,83 @@ import std.time
 struct Measurement {
     plan: Schedule,
     distribution: Summary,
+    completion: Completion,
+    measured_invocations: UInt64,
+    total_invocations: UInt64,
+}
+
+// Fixed schedules finish at their chosen count. Only Stable establishes the
+// automatic minimum's quiet window; every limit is a partial measurement.
+@(copyable, derive(Equatable, Debug))
+pub enum Completion {
+    Fixed,
+    Stable,
+    TimeLimit,
+    SampleLimit,
+    ClockLimit,
+}
+
+impl Completion {
+    fn description(self: Self) -> Str {
+        match self {
+            Fixed => "fixed schedule",
+            Stable => "stabilized",
+            TimeLimit => "NOT stabilized: overall time limit",
+            SampleLimit => "NOT stabilized: trial limit",
+            ClockLimit => "NOT stabilized: clock limit",
+        }
+    }
+}
+
+// Automatic limits include calibration and warmup trials. They never restart
+// when repetitions grow. The one-millisecond batch target is independent.
+@(opaque, copyable)
+struct Automatic {
+    quiet_nanoseconds: UInt64,
+    overall_nanoseconds: UInt64,
+    trial_limit: UInt64,
+}
+
+impl Automatic {
+    pub fn new(quiet: time.Duration, overall: time.Duration, max_trials: UInt64) -> Option[Self] {
+        if quiet.nanoseconds() == 0 || overall.nanoseconds() == 0 || max_trials == 0 || max_trials > UInt64.max / 1048576 {
+            return .None
+        }
+        .Some(.{ quiet_nanoseconds = quiet.nanoseconds(), overall_nanoseconds = overall.nanoseconds(), trial_limit = max_trials })
+    }
+
+    pub fn defaults() -> Self {
+        Automatic.new(time.Duration.from_seconds(1), time.Duration.from_seconds(30), 10000).unwrap()
+    }
+
+    pub fn quiet(self: Self) -> time.Duration {
+        time.Duration.from_nanoseconds(self.quiet_nanoseconds)
+    }
+
+    pub fn overall(self: Self) -> time.Duration {
+        time.Duration.from_nanoseconds(self.overall_nanoseconds)
+    }
+
+    pub fn max_trials(self: Self) -> UInt64 {
+        self.trial_limit
+    }
 }
 
 impl Measurement {
+    pub fn completion(self: Self) -> Completion {
+        self.completion
+    }
+
+    // Only invocations contributing to the reported, uniformly sized batches.
+    pub fn measured_iterations(self: Self) -> UInt64 {
+        self.measured_invocations
+    }
+
+    // All completed invocations, including discarded calibration and warmup.
+    pub fn total_iterations(self: Self) -> UInt64 {
+        self.total_invocations
+    }
+
     pub fn schedule(self: Self) -> Schedule {
         copy(self.plan)
     }
@@ -30,7 +104,13 @@ impl Display for Measurement {
         let median = Float64(self.distribution.median) / scale
         let low = Float64(self.distribution.minimum) / scale
         let high = Float64(self.distribution.p90) / scale
-        "{median:.3} {unit}/iter (min {low:.3} {unit}, p90 {high:.3} {unit}; {samples} samples x {repetitions} iterations)".fmt(&w)
+        if self.completion == .Fixed {
+            return "{median:.3} {unit}/iter (min {low:.3} {unit}, p90 {high:.3} {unit}; {samples} samples x {repetitions} iterations)".fmt(&w)
+        }
+        let measured = self.measured_invocations
+        let total = self.total_invocations
+        let completion = self.completion.description()
+        "{median:.3} {unit}/iter (min {low:.3} {unit}, p90 {high:.3} {unit}; {samples} samples x {repetitions} iterations = {measured} measured iterations; {total} total invocations; {completion})".fmt(&w)
     }
 }
 
@@ -40,82 +120,190 @@ pub enum SampleError[E] {
     Allocation(mem.Oom),
 }
 
-// The probe history and measured round count live outside the callback.
+@(copyable, derive(Equatable, Debug))
+enum SampleAction {
+    Discard,
+    Reset,
+    Keep,
+}
+
+// Scalar policy state stays outside the timed callback and owns no storage.
 struct Sampling {
     plan: Schedule,
-    probing: Bool,
+    automatic: Bool,
+    options: Automatic,
     round: UInt64,
+    trials: UInt64,
+    samples: UInt64,
+    total_invocations: UInt64,
+    minimum: UInt64,
+    minimum_at: UInt64,
+    last_clock: UInt64,
+    warmup: Bool,
+    completed: Option[Completion],
 }
 
 impl Sampling {
-    fn start(requested: Option[Schedule]) -> Self {
-        match read requested {
-            Some(plan) => .{ plan = copy(plan), probing = false, round = 0 },
-            None => .{ plan = Schedule.new(1, 1, 9, 1).unwrap(), probing = true, round = 0 },
+    fn start(requested: Option[Schedule], options: Option[Automatic] = .None) -> Self {
+        let configured = match read options { Some(value) => copy(value), None => Automatic.defaults() }
+        let (plan, automatic) = match read requested {
+            Some(value) => (copy(value), false),
+            None => (Schedule.new(1, 1, 1, 1).unwrap(), true),
+        }
+        .{ plan, automatic, options = configured, round = 0, trials = 0, samples = 0, total_invocations = 0, minimum = UInt64.max, minimum_at = 0, last_clock = 0, warmup = true, completed = .None }
+    }
+
+    fn capacity(self: Self) -> UInt64 {
+        if self.automatic {
+            self.options.trial_limit
+        } else {
+            self.plan.samples()
         }
     }
 
-    // A probe aims for a millisecond, up to 1,048,576 iterations. Every
-    // probe and warmup is excluded from the samples.
-    fn measured(inout self: Self, ns: UInt64) -> Bool {
-        if self.probing {
-            let reps = self.plan.repetitions()
-            if ns >= 1000000 || reps == 1048576 {
-                self.probing = false
-            } else {
-                let next: UInt64 = if reps > 1048576 / 8 {
-                    1048576
-                } else {
-                    reps * 8
-                }
-                self.plan = Schedule.new(1, next, 9, 1).unwrap()
+    fn keep(inout self: Self, ns: UInt64, now: UInt64) -> SampleAction {
+        if self.samples == 0 || ns < self.minimum {
+            self.minimum = ns
+            self.minimum_at = now
+        }
+        self.samples += 1
+        .Keep
+    }
+
+    // now is elapsed monotonic wall time since the automatic run began.
+    // Limits win before adaptation, preserving a completed batch even when
+    // the very first trial exhausts a limit. No empty summary is produced.
+    fn measured(inout self: Self, ns: UInt64, now: UInt64) -> SampleAction {
+        self.trials += 1
+        self.total_invocations += self.plan.repetitions()
+        if !self.automatic {
+            let keep = self.plan.sample_index(self.round).is_some()
+            self.round += 1
+            if self.round == self.plan.rounds() {
+                self.completed = .Some(.Fixed)
             }
-            return false
+            return if keep {
+                &self.keep(ns, now)
+            } else {
+                .Discard
+            }
         }
-        let keep = self.plan.sample_index(self.round).is_some()
-        self.round += 1
-        keep
+        if now < self.last_clock {
+            self.completed = .Some(.ClockLimit)
+            return &self.keep(ns, now)
+        }
+        self.last_clock = now
+        if now >= self.options.overall_nanoseconds {
+            self.completed = .Some(.TimeLimit)
+            return &self.keep(ns, now)
+        }
+        if self.trials >= self.options.trial_limit {
+            self.completed = .Some(
+                if now == 0 {
+                    .ClockLimit
+                } else {
+                    .SampleLimit
+                },
+            )
+            return &self.keep(ns, now)
+        }
+        let reps = self.plan.repetitions()
+        if ns < 1000000 && reps < 1048576 {
+            let next: UInt64 = if reps > 1048576 / 8 {
+                1048576
+            } else {
+                reps * 8
+            }
+            self.plan = Schedule.new(1, next, 1, 1).unwrap()
+            self.samples = 0
+            self.minimum = UInt64.max
+            self.minimum_at = now
+            self.warmup = true
+            return .Reset
+        }
+        if self.warmup {
+            self.warmup = false
+            return .Discard
+        }
+        let action = &self.keep(ns, now)
+        if now - self.minimum_at >= self.options.quiet_nanoseconds {
+            self.completed = .Some(.Stable)
+        }
+        action
+    }
+
+    fn result[A: Allocator](inout self: Self, inout elapsed: mem.Vec[UInt64, A]) -> Measurement {
+        let plan = if self.automatic {
+            Schedule.new(
+                if self.warmup {
+                    0
+                } else {
+                    1
+                },
+                self.plan.repetitions(),
+                self.samples,
+                1,
+            ).unwrap()
+        } else {
+            copy(self.plan)
+        }
+        .{ plan, distribution = summarize(&elapsed).unwrap(), completion = copy(self.completed).unwrap(), measured_invocations = self.samples * self.plan.repetitions(), total_invocations = self.total_invocations }
     }
 }
 
-// Return a measurement of an ordinary function or closure. The callback's
-// result is observed at every iteration. A linear result must be settled
-// explicitly inside the callback. Supply a schedule to skip calibration.
-pub fn iter[T: Discardable, F: inout fn(iteration: UInt64) -> T](inout work: F, schedule: Option[Schedule] = .None) -> Result[Measurement, mem.Oom] {
-    iter_in(mem.system(), &work, schedule)
+// Explicit schedules retain their fixed counts. Automatic limits can be
+// customized independently; a supplied schedule takes precedence over them.
+pub fn iter[T: Discardable, F: inout fn(iteration: UInt64) -> T](inout work: F, schedule: Option[Schedule] = .None, automatic: Option[Automatic] = .None) -> Result[Measurement, mem.Oom] {
+    iter_in(mem.system(), &work, schedule, automatic)
 }
 
-pub fn iter_in[A: Allocator, T: Discardable, F: inout fn(iteration: UInt64) -> T](allocator: A, inout work: F, schedule: Option[Schedule] = .None) -> Result[Measurement, mem.Oom] {
-    var sampling = Sampling.start(schedule)
+pub fn iter_in[A: Allocator, T: Discardable, F: inout fn(iteration: UInt64) -> T](allocator: A, inout work: F, schedule: Option[Schedule] = .None, automatic: Option[Automatic] = .None) -> Result[Measurement, mem.Oom] {
+    var sampling = Sampling.start(schedule, automatic)
     defer var elapsed: mem.Vec[UInt64, A] = mem.Vec.new_in(allocator)
-    &elapsed.reserve(sampling.plan.samples())?
-    while sampling.round < sampling.plan.rounds() {
+    &elapsed.reserve(sampling.capacity())?
+    let start = time.Instant.now()
+    while sampling.completed.is_none() {
         let ns = sampling.plan.measure(&work)
-        if &sampling.measured(ns) {
-            &elapsed.push(ns).settled()?
+        let now = if sampling.automatic {
+            start.elapsed().nanoseconds()
+        } else {
+            UInt64(0)
+        }
+        match &sampling.measured(ns, now) {
+            Keep => &elapsed.push(ns).settled()?,
+            Reset => &elapsed.clear(),
+            Discard => (),
         }
     }
-    .Ok(.{ plan = copy(sampling.plan), distribution = summarize(&elapsed).unwrap() })
+    .Ok(&sampling.result(&elapsed))
 }
 
-pub fn try_iter[E, T: Discardable, F: inout fn(iteration: UInt64) -> Result[T, E]](inout work: F, schedule: Option[Schedule] = .None) -> Result[Measurement, SampleError[E]] where carries(.Err: work) {
-    try_iter_in(mem.system(), &work, schedule)
+pub fn try_iter[E, T: Discardable, F: inout fn(iteration: UInt64) -> Result[T, E]](inout work: F, schedule: Option[Schedule] = .None, automatic: Option[Automatic] = .None) -> Result[Measurement, SampleError[E]] where carries(.Err: work) {
+    try_iter_in(mem.system(), &work, schedule, automatic)
 }
 
-pub fn try_iter_in[A: Allocator, E, T: Discardable, F: inout fn(iteration: UInt64) -> Result[T, E]](allocator: A, inout work: F, schedule: Option[Schedule] = .None) -> Result[Measurement, SampleError[E]] where carries(.Err: work) {
-    var sampling = Sampling.start(schedule)
+pub fn try_iter_in[A: Allocator, E, T: Discardable, F: inout fn(iteration: UInt64) -> Result[T, E]](allocator: A, inout work: F, schedule: Option[Schedule] = .None, automatic: Option[Automatic] = .None) -> Result[Measurement, SampleError[E]] where carries(.Err: work) {
+    var sampling = Sampling.start(schedule, automatic)
     defer var elapsed: mem.Vec[UInt64, A] = mem.Vec.new_in(allocator)
-    match &elapsed.reserve(sampling.plan.samples()) { Ok(_) => (), Err(e) => return .Err(.Allocation(e)) }
-    while sampling.round < sampling.plan.rounds() {
+    match &elapsed.reserve(sampling.capacity()) { Ok(_) => (), Err(e) => return .Err(.Allocation(e)) }
+    let start = time.Instant.now()
+    while sampling.completed.is_none() {
         let ns = match sampling.plan.try_measure(&work) {
             Ok(value) => value,
             Err(e) => return .Err(.Work(e)),
         }
-        if &sampling.measured(ns) {
-            match &elapsed.push(ns).settled() { Ok(_) => (), Err(e) => return .Err(.Allocation(e)) }
+        let now = if sampling.automatic {
+            start.elapsed().nanoseconds()
+        } else {
+            UInt64(0)
+        }
+        match &sampling.measured(ns, now) {
+            Keep => match &elapsed.push(ns).settled() { Ok(_) => (), Err(e) => return .Err(.Allocation(e)) },
+            Reset => &elapsed.clear(),
+            Discard => (),
         }
     }
-    .Ok(.{ plan = copy(sampling.plan), distribution = summarize(&elapsed).unwrap() })
+    .Ok(&sampling.result(&elapsed))
 }
 
 // Generated benchmark dispatch hands the completed case to this function.
@@ -156,6 +344,7 @@ test "benchmark measured values retain the actual counts and full batch distribu
                 i + 3
             },
             schedule: .Some(plan),
+            automatic: .Some(Automatic.new(time.Duration.from_nanoseconds(1), time.Duration.from_nanoseconds(1), 1).unwrap()),
         ),
         "sample buffer allocation failed",
     )?
@@ -163,20 +352,9 @@ test "benchmark measured values retain the actual counts and full batch distribu
     let stats = result.statistics()
     testing.assert(stats.minimum <= stats.median && stats.median <= stats.p90 && stats.p90 <= stats.maximum, "sample order is inconsistent")?
     testing.assert_eq(result.schedule().repetitions(), UInt64(3), "report lost its batch size")?
-}
-
-test "benchmark calibration bounds the work on a clock that never advances" {
-    var trial = Sampling.start(.None)
-    var probes: UInt64 = 0
-    while trial.probing {
-        testing.assert(!&trial.measured(0), "a calibration probe was recorded")?
-        probes += 1
-    }
-    testing.assert_eq(probes, UInt64(8), "zero readings failed to reach the repetition cap")?
-    testing.assert_eq(trial.plan.repetitions(), UInt64(1048576), "unexpected repetition cap")?
-    testing.assert(!&trial.measured(73) && &trial.measured(11), "the warmup was counted or the first sample lost")?
-    var slow = Sampling.start(.None)
-    testing.assert(!&slow.measured(1000000) && !slow.probing && slow.plan.repetitions() == 1, "slow work repeated during calibration")?
+    testing.assert_eq(result.completion(), Completion.Fixed, "automatic options changed an explicit schedule")?
+    testing.assert_eq(result.measured_iterations(), UInt64(12), "fixed measured work changed")?
+    testing.assert_eq(result.total_iterations(), UInt64(15), "fixed warmup work changed")?
 }
 
 test "benchmark callback failure during calibration stops before any further invocation" {
@@ -203,15 +381,144 @@ test "benchmark callback failure during calibration stops before any further inv
 }
 
 test "benchmark report preserves fractional nanoseconds and names its statistics" {
-    let report: Measurement = .{ plan = Schedule.new(0, 8, 3, 1).unwrap(), distribution = .{ minimum = 0, median = 1, p90 = 3, maximum = 3 } }
+    let report: Measurement = .{ plan = Schedule.new(0, 8, 3, 1).unwrap(), distribution = .{ minimum = 0, median = 1, p90 = 3, maximum = 3 }, completion = .Fixed, measured_invocations = 24, total_invocations = 24 }
     defer var recorder = testing.Recorder.of(256).unwrap()
     let rendered = report.fmt(&recorder).is_ok()
     testing.assert(rendered && recorder.holds("0.125 ns/iter (min 0.000 ns, p90 0.375 ns; 3 samples x 8 iterations)"), "the fractional measurement or statistic labels changed")?
 }
 
 test "benchmark report scales large per iteration durations" {
-    let report: Measurement = .{ plan = Schedule.new(0, 1, 9, 1).unwrap(), distribution = .{ minimum = 11097000, median = 11114000, p90 = 14934000, maximum = 14934000 } }
+    let report: Measurement = .{ plan = Schedule.new(0, 1, 9, 1).unwrap(), distribution = .{ minimum = 11097000, median = 11114000, p90 = 14934000, maximum = 14934000 }, completion = .Fixed, measured_invocations = 9, total_invocations = 9 }
     defer var recorder = testing.Recorder.of(256).unwrap()
     let rendered = report.fmt(&recorder).is_ok()
     testing.assert(rendered && recorder.holds("11.114 ms/iter (min 11.097 ms, p90 14.934 ms; 9 samples x 1 iterations)"), "large durations were not scaled consistently")?
+}
+
+test "benchmark automatic sampling observes a full minimum quiet window" {
+    var trial = Sampling.start(.None)
+    var elapsed: UInt64 = 0
+    while trial.completed.is_none() {
+        elapsed += 2000000
+        let _action = &trial.measured(2000000, elapsed)
+    }
+    testing.assert(elapsed >= 1004000000, "automatic sampling stopped before one second without a lower minimum")?
+    testing.assert_eq(trial.completed, .Some(Completion.Stable), "the quiet window did not stabilize")?
+    testing.assert(trial.samples > 9, "automatic sampling retained the fixed nine rounds")?
+}
+
+test "benchmark automatic strict minima restart quiet time but ties do not" {
+    let options = Automatic.new(time.Duration.from_nanoseconds(100), time.Duration.from_seconds(1), 100).unwrap()
+    var trial = Sampling.start(.None, .Some(options))
+    let _warmup = &trial.measured(3000000, 1)
+    let _first = &trial.measured(3000000, 10)
+    let _lower = &trial.measured(2000000, 100)
+    let _tie = &trial.measured(2000000, 150)
+    testing.assert(trial.completed.is_none(), "a lower minimum did not restart the quiet window")?
+    let _end = &trial.measured(2000000, 200)
+    testing.assert_eq(trial.completed, .Some(Completion.Stable), "equal minima restarted the quiet window")?
+}
+
+test "benchmark automatic adaptation discards old repetitions without restarting limits" {
+    let options = Automatic.new(time.Duration.from_seconds(1), time.Duration.from_seconds(30), 4).unwrap()
+    var trial = Sampling.start(.None, .Some(options))
+    let _warmup = &trial.measured(1100000, 100)
+    let _cold = &trial.measured(1100000, 200)
+    testing.assert_eq(trial.samples, UInt64(1), "the initial measured batch was lost")?
+    testing.assert_eq(&trial.measured(400000, 300), SampleAction.Reset, "a later fast reading did not adapt")?
+    testing.assert_eq(trial.samples, UInt64(0), "old batch sizes remained in the distribution")?
+    testing.assert_eq(trial.plan.repetitions(), UInt64(8), "the batch target changed")?
+    testing.assert_eq(&trial.measured(400000, 400), SampleAction.Keep, "a limit during calibration lost the completed batch")?
+    testing.assert_eq(trial.completed, .Some(Completion.SampleLimit), "rebatching restarted the trial cap")?
+    testing.assert_eq(trial.samples, UInt64(1), "a partial measurement has no samples")?
+    testing.assert_eq(trial.total_invocations, UInt64(11), "discarded invocations were omitted")?
+}
+
+test "benchmark automatic first trial limits keep a valid partial measurement" {
+    let options = Automatic.new(time.Duration.from_seconds(1), time.Duration.from_nanoseconds(1), 1).unwrap()
+    var timed = Sampling.start(.None, .Some(copy(options)))
+    testing.assert_eq(&timed.measured(0, 1), SampleAction.Keep, "the first timed-out batch was discarded")?
+    testing.assert_eq(timed.completed, .Some(Completion.TimeLimit), "the overall limit was ignored")?
+    testing.assert_eq(timed.plan.repetitions(), UInt64(1), "calibration changed repetitions after the limit")?
+    var stopped = Sampling.start(.None, .Some(options))
+    testing.assert_eq(&stopped.measured(0, 0), SampleAction.Keep, "a stopped clock lost its completed batch")?
+    testing.assert_eq(stopped.completed, .Some(Completion.ClockLimit), "a stopped clock was called stabilized")?
+    var backwards = Sampling.start(.None)
+    let _first = &backwards.measured(2000000, 2)
+    let _last = &backwards.measured(2000000, 1)
+    testing.assert_eq(backwards.completed, .Some(Completion.ClockLimit), "a backwards clock was ignored")?
+}
+
+test "benchmark automatic defaults and overrides validate finite work" {
+    let options = Automatic.defaults()
+    testing.assert_eq(options.quiet(), time.Duration.from_seconds(1), "the default quiet window changed")?
+    testing.assert_eq(options.overall(), time.Duration.from_seconds(30), "the overall limit changed")?
+    testing.assert_eq(options.max_trials(), UInt64(10000), "the finite trial cap changed")?
+    testing.assert(Automatic.new(time.Duration.from_nanoseconds(0), time.Duration.from_seconds(1), 1).is_none(), "a zero quiet window was accepted")?
+    testing.assert(Automatic.new(time.Duration.from_seconds(1), time.Duration.from_nanoseconds(0), 1).is_none(), "a zero overall limit was accepted")?
+    testing.assert(Automatic.new(time.Duration.from_seconds(1), time.Duration.from_seconds(1), 0).is_none(), "an unlimited trial count was accepted")?
+    testing.assert(Automatic.new(time.Duration.from_seconds(1), time.Duration.from_seconds(1), UInt64.max).is_none(), "the invocation counter can overflow")?
+}
+
+test "benchmark automatic report identifies total work and partial completion" {
+    let report: Measurement = .{ plan = Schedule.new(1, 1, 2, 1).unwrap(), distribution = .{ minimum = 3000000, median = 4000000, p90 = 4000000, maximum = 4000000 }, completion = .SampleLimit, measured_invocations = 2, total_invocations = 3 }
+    defer var recorder = testing.Recorder.of(512).unwrap()
+    let rendered = report.fmt(&recorder).is_ok()
+    testing.assert(rendered && recorder.holds("4.000 ms/iter (min 3.000 ms, p90 4.000 ms; 2 samples x 1 iterations = 2 measured iterations; 3 total invocations; NOT stabilized: trial limit)"), "partial output hid its work or claimed stability")?
+    testing.assert_eq(report.measured_iterations(), UInt64(2), "measured work was miscounted")?
+    testing.assert_eq(report.total_iterations(), UInt64(3), "warmup work was omitted")?
+    testing.assert_eq(report.completion(), Completion.SampleLimit, "the public stop reason changed")?
+}
+
+test "benchmark automatic runtime first limit returns the completed invocation" {
+    let options = Automatic.new(time.Duration.from_seconds(1), time.Duration.from_nanoseconds(1), 1).unwrap()
+    var calls: UInt64 = 0
+    let result = testing.allocated(
+        iter(
+            inout [inout calls] |index: UInt64| {
+                calls += 1
+                index
+            },
+            automatic: .Some(options),
+        ),
+        "partial sample allocation failed",
+    )?
+    testing.assert_eq(calls, UInt64(1), "a first-trial limit repeated the callback")?
+    testing.assert_eq(result.schedule().samples(), UInt64(1), "the first completed batch was omitted")?
+    testing.assert_eq(result.schedule().warmups(), UInt64(0), "the partial schedule invented a discarded warmup")?
+    testing.assert_eq(result.measured_iterations(), UInt64(1), "the partial distribution has no measured work")?
+    testing.assert_eq(result.total_iterations(), UInt64(1), "the invocation count changed")?
+    testing.assert(result.completion() != .Stable && result.completion() != .Fixed, "a first-trial limit claimed stabilization")?
+}
+
+test "benchmark automatic rebatching keeps only uniformly sized samples" {
+    let options = Automatic.new(time.Duration.from_seconds(1), time.Duration.from_seconds(30), 4).unwrap()
+    var trial = Sampling.start(.None, .Some(options))
+    defer var elapsed: mem.Vec[UInt64] = mem.Vec.new()
+    let readings: [UInt64; 4] = [1100000, 1100000, 400000, 400000]
+    for index in UInt64(0)..4 {
+        let ns = readings[index]
+        match &trial.measured(ns, index + 1) {
+            Keep => &elapsed.push(ns).settled().unwrap(),
+            Reset => &elapsed.clear(),
+            Discard => (),
+        }
+    }
+    let report = &trial.result(&elapsed)
+    testing.assert_eq(report.schedule().samples(), UInt64(1), "rebatching retained old samples")?
+    testing.assert_eq(report.schedule().repetitions(), UInt64(8), "the final batch size was lost")?
+    testing.assert_eq(report.statistics().minimum, UInt64(400000), "the old distribution survived a reset")?
+    testing.assert_eq(report.statistics().maximum, UInt64(400000), "mixed batch sizes reached the summary")?
+    testing.assert_eq(report.measured_iterations(), UInt64(8), "retained work used an old repetition count")?
+    testing.assert_eq(report.total_iterations(), UInt64(11), "discarded work disappeared from total invocations")?
+}
+
+test "benchmark automatic stalled clocks exhaust a finite trial budget" {
+    let options = Automatic.new(time.Duration.from_seconds(1), time.Duration.from_seconds(30), 12).unwrap()
+    var trial = Sampling.start(.None, .Some(options))
+    while trial.completed.is_none() {
+        let _action = &trial.measured(0, 0)
+    }
+    testing.assert_eq(trial.completed, .Some(Completion.ClockLimit), "a zero clock did not terminate as a clock limit")?
+    testing.assert_eq(trial.trials, UInt64(12), "calibration restarted the finite trial budget")?
+    testing.assert(trial.samples > 0 && trial.plan.repetitions() <= 1048576, "stalled-clock partial statistics are invalid")?
 }

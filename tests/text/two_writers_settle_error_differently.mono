@@ -573,10 +573,10 @@ fn std.option.Option[std.mem.Buffer[std.mem.SystemAllocator]];std.release;Releas
         None => {
             {}
         },
-        Some(_linea_derive_3138_1_0_0) => {
+        Some(_linea_derive_3155_1_0_0) => {
             {
                 {
-                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3138_1_0_0)
+                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3155_1_0_0)
                 }
             }
         },
@@ -865,7 +865,7 @@ pub fn std.mem;Vec[UInt8,std.mem.SystemAllocator].reserve(inout self: std.mem.Ve
         return .Err(Oom.Exhausted)
     }
     let required = self.len + additional
-    let capacity = std.mem;Storage[UInt8,std.mem.SystemAllocator].capacity(self.storage) / stride
+    let capacity = std.mem;Vec[UInt8,std.mem.SystemAllocator].capacity_for_stride(self, stride)
     if required <= capacity {
         return .Ok(())
     }
@@ -957,8 +957,8 @@ fn std.fmt;format_unsigned[std.io.core.Gathered](value: UInt64, inout w: std.io.
     .Ok(())
 }
 
-fn std.mem;Storage[UInt8,std.mem.SystemAllocator].capacity(self: std.mem.Storage[UInt8,std.mem.SystemAllocator]) -> UInt64 {
-    self.len
+fn std.mem;Vec[UInt8,std.mem.SystemAllocator].capacity_for_stride(self: std.mem.Vec[UInt8,std.mem.SystemAllocator], stride: UInt64) -> UInt64 {
+    std.mem;Storage[UInt8,std.mem.SystemAllocator].capacity(self.storage) / stride
 }
 
 fn std.mem;Storage[UInt8,std.mem.SystemAllocator].allocator(self: std.mem.Storage[UInt8,std.mem.SystemAllocator]) -> std.mem.SystemAllocator where carries(self) {
@@ -1060,6 +1060,10 @@ fn std.fmt;scale_unsigned(n: UInt64) -> UInt64 {
         p = p * 100
     }
     p
+}
+
+fn std.mem;Storage[UInt8,std.mem.SystemAllocator].capacity(self: std.mem.Storage[UInt8,std.mem.SystemAllocator]) -> UInt64 {
+    self.len
 }
 
 extern fn linea_alloc(size: UInt64, align: UInt64) -> UInt64

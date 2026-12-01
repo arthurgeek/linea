@@ -669,6 +669,12 @@ impl[T, A: Allocator] Vec[T, A] {
         testing.assert_eq(*values.last().unwrap(), UInt64(6), "last borrowed another element")?
     }
 
+    // Shared element-count view of the storage's byte capacity. Slot strides
+    // are positive; callers use the same shape answer for writes and growth.
+    fn capacity_for_stride(self: Self, stride: UInt64) -> UInt64 {
+        self.storage.capacity() / stride
+    }
+
     // Reserve room for additional elements without changing the live prefix.
     // Allocate before moving elements so refusal leaves the vector intact.
     pub fn reserve(inout self: Self, additional: UInt64) -> Result[(), Oom] where carries() {
@@ -679,7 +685,7 @@ impl[T, A: Allocator] Vec[T, A] {
             return .Err(Oom.Exhausted)
         }
         let required = self.len + additional
-        let capacity = self.storage.capacity() / stride
+        let capacity = self.capacity_for_stride(stride)
         if required <= capacity {
             return .Ok(())
         }
@@ -737,12 +743,16 @@ impl[T, A: Allocator] Vec[T, A] {
     // allocation returns `value` in the failure and leaves the vector
     // unchanged.
     pub fn push(inout self: Self, sink value: T) -> Result[(), PushFailure[T]] where carries(.Err.value: value), retains(self: value) {
-        match &self.reserve(1) {
-            Ok(_) => {},
-            Err(reason) => return .Err(.{ reason, value }),
-        }
         let shape: SlotType[T] = .Type
         let stride = slot_stride(shape)
+        // Vec is opaque and keeps len <= byte_capacity / stride. Spare room
+        // therefore also proves the checked increment and offset fit.
+        if self.len >= self.capacity_for_stride(stride) {
+            match &self.reserve(1) {
+                Ok(_) => {},
+                Err(reason) => return .Err(.{ reason, value }),
+            }
+        }
         slot_put(&self.storage, self.len * stride, value)
         self.len += 1
         .Ok(())

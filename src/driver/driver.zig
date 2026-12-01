@@ -2,13 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 
-/// Whether the tree- and token-dump subcommands are reachable from the command
-/// line. Their output has no stability guarantee, and confining them to debug
-/// builds keeps a released binary from offering a surface anyone could come to
-/// depend on.
-///
-/// The dump functions themselves always compile: the conformance suite calls
-/// them directly rather than through the command line.
+/// Syntax-only dumps stay Debug-only. Semantic/native inspection is available
+/// in every compiler mode and is grouped separately in command help.
 const expose_dumps = builtin.mode == .Debug;
 
 const source_mod = @import("../support/source.zig");
@@ -28,6 +23,18 @@ const lower = @import("../mir/lower.zig").lowerProgram;
 const Purpose = @import("../mir/lower.zig").Purpose;
 const runner = @import("runner.zig");
 
+/// Preserve ordinary entry-point loading. A case-only inspection then asks the
+/// existing loader to discover all owned case modules, including unimported
+/// ones for a directory. A named file retains the loader's file-only contract.
+fn loadInspection(gpa: std.mem.Allocator, io: std.Io, table: *FileTable, sink: *Sink, interner: *Interner, path: []const u8) !@import("../syntax/program.zig").Program {
+    var program = try loader.loadFromDisk(gpa, io, table, sink, interner, path, .program, true);
+    if (sink.hasErrors() or inspection.hasEntryPoint(&program)) return program;
+    program.deinit(gpa);
+    table.deinit(gpa);
+    table.* = .empty;
+    return loader.loadFromDisk(gpa, io, table, sink, interner, path, .benchmarks, true);
+}
+
 /// Where a test binary, or the program `run` executes, is built.
 ///
 /// Not beside the source: a root is a directory somebody wrote, and for a
@@ -42,11 +49,19 @@ fn scratchDir(environ: std.process.Environ) []const u8 {
 }
 const mir = @import("../mir/mir.zig");
 
-const dumpMir = @import("../mir/dump.zig").dumpModule;
 const mlir_backend = @import("../backend/mlir.zig");
-const emitMlir = mlir_backend.emit;
+fn emitMlir(gpa: std.mem.Allocator, io: std.Io, environ: std.process.Environ, writer: *std.Io.Writer, module: *const mir.Module, table: *FileTable, sink: *Sink, options: mlir_backend.Options) !?u8 {
+    if (!try @import("../mir/verify.zig").verify(gpa, module, sink)) return exit_defect;
+    var preparation = try @import("simd.zig").prepare(gpa, io, environ, scratchDir(environ), module, table, sink);
+    defer preparation.deinit(gpa);
+    if (!preparation.ready) return if (preparation.failure == .source) exit_diagnostics else exit_io;
+    var selected = options;
+    selected.vector_regions = preparation.selections;
+    return if (try mlir_backend.emit(gpa, writer, module, table, sink, selected)) null else exit_defect;
+}
 const toolchain = @import("toolchain.zig");
 const inspection = @import("inspection.zig");
+const native_inspection = @import("native_inspection.zig");
 const gpu_driver = @import("gpu.zig");
 const gpu_backend = @import("../backend/gpu.zig");
 const runtime_symbols = @import("../support/runtime_symbols.zig");
@@ -83,15 +98,17 @@ pub const exit_io: u8 = 74;
 /// classified before this is asked.
 fn refusalStatus(tool: toolchain.Tool) u8 {
     return switch (tool) {
-        .mlir_opt, .mlir_translate, .spirv_val => exit_defect,
-        .cc => exit_io,
+        .mlir_opt, .mlir_translate, .llvm_opt, .spirv_val => exit_defect,
+        .cc, .target_plan => exit_io,
     };
 }
 
 test "a refusal of generated text is a defect, and a link failure is not" {
     try std.testing.expectEqual(exit_defect, refusalStatus(.mlir_opt));
     try std.testing.expectEqual(exit_defect, refusalStatus(.mlir_translate));
+    try std.testing.expectEqual(exit_defect, refusalStatus(.llvm_opt));
     try std.testing.expectEqual(exit_io, refusalStatus(.cc));
+    try std.testing.expectEqual(exit_io, refusalStatus(.target_plan));
 }
 
 /// Whether a level is one a build offers. The value is passed through as
@@ -272,37 +289,53 @@ const init = @import("init.zig");
 
 /// The debugging aids, described whether or not this build offers them: a
 /// build that hides one still has to be able to say which name it hid.
-const dump_commands = [_]cli.Command{
+const debug_commands = [_]cli.Command{
     .{ .tag = .dump_tokens, .debug = true, .name = "dump-tokens", .operand = "<file>", .help = "print the token stream" },
     .{ .tag = .dump_ast, .debug = true, .name = "dump-ast", .operand = "<file>", .help = "print the syntax tree" },
-    .{ .tag = .dump_expanded, .debug = true, .name = "dump-expanded", .operand = "<file>", .help = "print generated derive files" },
-    .{ .tag = .dump_mir, .debug = true, .name = "dump-mir", .operand = "<file>", .help = "print the code that will be generated" },
-    .{ .tag = .dump_inferred, .debug = true, .name = "dump-inferred", .operand = "<file>", .help = "print the source with what the checker settled written in" },
-    .{ .tag = .dump_mono, .debug = true, .name = "dump-mono", .operand = "<file>", .help = "print the program with its generics gone" },
+};
+
+const inspection_entry_options = [_]cli.Option{
+    .{ .name = "--tests", .arity = .flag, .help = "inspect the test executable, even when main is declared" },
+    .{ .name = "--benchmarks", .arity = .flag, .help = "inspect the benchmark executable, even when main is declared" },
+};
+const source_inspection_options = [_]cli.Option{
+    .{ .name = "--scope", .arity = .value, .metavar = "user|all", .help = "source definitions to show (default: user)" },
+    .{ .name = "--function", .arity = .value, .metavar = "<qualified-source-function>", .help = "show this declaration's concrete instances" },
+    .{ .name = "--detail", .arity = .value, .metavar = "compact|full", .help = "presentation detail (default: compact)" },
+} ++ inspection_entry_options;
+const native_inspection_options = source_inspection_options ++ [_]cli.Option{optLevelOption(toolchain.build_level)};
+const inspection_commands = [_]cli.Command{
+    .{ .tag = .dump_expanded, .inspection = true, .name = "dump-expanded", .operand = "<path>", .help = "print generated derive files" },
+    .{ .tag = .dump_mir, .inspection = true, .name = "dump-mir", .operand = "<path>", .help = "print the code that will be generated", .options = &source_inspection_options },
+    .{ .tag = .dump_inferred, .inspection = true, .name = "dump-inferred", .operand = "<path>", .help = "print the source with what the checker settled written in" },
+    .{ .tag = .dump_mono, .inspection = true, .name = "dump-mono", .operand = "<path>", .help = "print the program with its generics gone", .options = &source_inspection_options },
     .{
         .tag = .dump_mlir,
-        .debug = true,
+        .inspection = true,
         .name = "dump-mlir",
         .operand = "<path>",
         .help = "inspect source-focused MLIR (not a standalone executable)",
-        .options = &.{
-            .{ .name = "--scope", .arity = .value, .metavar = "user|all", .help = "definitions to show (default: user; all primary project modules)" },
+        .options = &(source_inspection_options ++ [_]cli.Option{
             .{ .name = "--target", .arity = .value, .metavar = "host|gpu", .help = "backend to inspect (default: host)" },
             .{ .name = "--stage", .arity = .value, .metavar = "lowered|spirv", .help = "stop at this stage (default: lowered; spirv requires gpu)" },
-            .{ .name = "--function", .arity = .value, .metavar = "<qualified-source-function>", .help = "show this source function's concrete instances" },
-            .{ .name = "--detail", .arity = .value, .metavar = "compact|full", .help = "presentation detail (default: compact)" },
             .{ .name = "--locations", .arity = .flag, .help = "include inline source locations (default: off)" },
-        },
+        }),
+    },
+    .{
+        .tag = .dump_llvm,
+        .inspection = true,
+        .name = "dump-llvm",
+        .operand = "<path>",
+        .help = "inspect optimized LLVM IR (all/full preserves the raw artifact)",
+        .options = &native_inspection_options,
     },
     .{
         .tag = .dump_asm,
-        .debug = true,
+        .inspection = true,
         .name = "dump-asm",
-        .operand = "<file>",
-        .help = "print the assembly the build would ship",
-        .options = &.{
-            optLevelOption(toolchain.build_level),
-        },
+        .operand = "<path>",
+        .help = "inspect optimized assembly (all/full preserves the raw artifact)",
+        .options = &native_inspection_options,
     },
 };
 
@@ -315,7 +348,7 @@ const dump_commands = [_]cli.Command{
 /// keeping its own list of the aids, so a name that moves between the two
 /// groups cannot leave the two disagreeing.
 pub fn isDebuggingAid(name: []const u8) bool {
-    for (dump_commands) |c| {
+    for (debug_commands) |c| {
         if (std.mem.eql(u8, c.name, name)) return true;
     }
     return false;
@@ -343,7 +376,7 @@ fn defaultOptLevel(tag: cli.Tag) []const u8 {
 /// The switch names every command, so a new one is decided here.
 fn holdsCDeclarations(tag: cli.Tag) bool {
     return switch (tag) {
-        .check, .run, .build, .@"test", .bench, .emit_mlir, .dump_mlir, .dump_asm => true,
+        .check, .run, .build, .@"test", .bench, .emit_mlir, .dump_mlir, .dump_llvm, .dump_asm => true,
         .fmt, .lsp, .init, .dump_tokens, .dump_ast, .dump_expanded, .dump_mir, .dump_inferred, .dump_mono => false,
     };
 }
@@ -374,9 +407,7 @@ pub const spec: cli.Spec = .{
             .name = "emit-mlir",
             .operand = "<path>",
             .help = "write MLIR to standard output",
-            .options = &.{
-                .{ .name = "--tests", .arity = .flag, .help = "build what the tests reach, with the entry point that runs one" },
-            },
+            .options = &inspection_entry_options,
         },
         .{
             .tag = .build,
@@ -433,7 +464,7 @@ pub const spec: cli.Spec = .{
                 .{ .name = "--yes", .arity = .flag, .help = "start in a nonempty directory without prompting" },
             },
         },
-    } ++ if (expose_dumps) dump_commands else [_]cli.Command{}),
+    } ++ inspection_commands ++ if (expose_dumps) debug_commands else [_]cli.Command{}),
     .common = &.{
         .{ .name = "--color", .arity = .value, .metavar = "auto|always|never", .help = "colour output (default: auto)" },
         .{ .name = "--error-format", .arity = .value, .metavar = "human|json", .help = "diagnostic format (default: human)" },
@@ -778,12 +809,12 @@ fn prepareArtifact(
         // A module the backend refuses leaves an empty file rather than half a
         // program: it wrote nothing, and what it wrote nothing about is in the
         // sink for the renderer at the end of the run.
-        if (!try emitMlir(gpa, if (callable_proof) &hashed.writer else writer, req.mir, req.table, req.sink, .{
+        if (try emitMlir(gpa, io, environ, if (callable_proof) &hashed.writer else writer, req.mir, req.table, req.sink, .{
             .gpu_images = gpu_images,
             .sanitize = mlir_backend.Sanitizer.named(sanitize),
             .migratable_task_entries = req.artifact == .executable,
             .foreign_symbols = req.foreign_symbols,
-        })) return .{ .stop = exit_defect };
+        })) |status| return .{ .stop = status };
         if (callable_proof) try hashed.writer.flush();
         try out.flush();
         if (callable_proof) {
@@ -923,10 +954,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     var filter: []const u8 = "";
     var deny_skips = false;
     var storage: toolchain.Storage = if (cmd.tag == .@"test") .checked else .unchecked;
-    // What a lowering is for. Only `emit-mlir` offers the choice today, and
-    // it offers it so that a test binary's generated entry point can be read
-    // before anything trusts it.
+    // Inspection uses the authored entry or a case-only root's production
+    // harness, unless an explicit case flag selects its execution purpose.
     var purpose: Purpose = if (cmd.tag == .@"test") .tests else if (cmd.tag == .bench) .benchmarks else .program;
+    var explicit_purpose: ?Purpose = null;
     var path: ?[]const u8 = null;
     var inspect: inspection.Request = .{};
 
@@ -982,8 +1013,14 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                 filter = o.value;
             } else if (std.mem.eql(u8, o.name, "--check-storage")) {
                 storage = .checked;
-            } else if (std.mem.eql(u8, o.name, "--tests")) {
-                purpose = .tests;
+            } else if (std.mem.eql(u8, o.name, "--tests") or std.mem.eql(u8, o.name, "--benchmarks")) {
+                const requested: Purpose = if (std.mem.eql(u8, o.name, "--tests")) .tests else .benchmarks;
+                if (explicit_purpose != null and explicit_purpose.? != requested) {
+                    try stderr_w.writeAll("error: choose either --tests or --benchmarks\n");
+                    return exit_usage;
+                }
+                explicit_purpose = requested;
+                purpose = requested;
             } else if (std.mem.eql(u8, o.name, "--color")) {
                 color = parseColor(o.value) orelse {
                     try stderr_w.writeAll("error: invalid --color value\n");
@@ -1003,7 +1040,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
         return exit_usage;
     }
 
-    if (cmd.tag == .dump_mlir) {
+    if (cmd.tag == .dump_mlir or cmd.tag == .dump_asm or cmd.tag == .dump_llvm or cmd.tag == .dump_mir or cmd.tag == .dump_mono) {
         if (inspect.problem()) |problem| {
             try stderr_w.print("error: {s}\n", .{problem});
             return exit_usage;
@@ -1035,15 +1072,16 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     const is_run = cmd.tag == .run;
     const is_dump_tokens = expose_dumps and cmd.tag == .dump_tokens;
     const is_dump_ast = expose_dumps and cmd.tag == .dump_ast;
-    const is_dump_expanded = expose_dumps and cmd.tag == .dump_expanded;
-    const is_dump_mir = expose_dumps and cmd.tag == .dump_mir;
-    const is_dump_asm = expose_dumps and cmd.tag == .dump_asm;
-    const is_dump_inferred = expose_dumps and cmd.tag == .dump_inferred;
-    const is_dump_mono = expose_dumps and cmd.tag == .dump_mono;
+    const is_dump_expanded = cmd.tag == .dump_expanded;
+    const is_dump_mir = cmd.tag == .dump_mir;
+    const is_dump_asm = cmd.tag == .dump_asm;
+    const is_dump_llvm = cmd.tag == .dump_llvm;
+    const is_dump_inferred = cmd.tag == .dump_inferred;
+    const is_dump_mono = cmd.tag == .dump_mono;
     // Not a debugging aid: this is the compiler's output in another form,
     // and the shape a person reads when generated code misbehaves.
     const is_emit_mlir = cmd.tag == .emit_mlir;
-    const is_dump_mlir = expose_dumps and cmd.tag == .dump_mlir;
+    const is_dump_mlir = cmd.tag == .dump_mlir;
     const is_test = cmd.tag == .@"test" or cmd.tag == .bench;
     const is_build = cmd.tag == .build;
     const is_check = cmd.tag == .check;
@@ -1059,6 +1097,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     // from the sink because it decides a status of its own: everything else in
     // there is a rule this program broke, and this is a rule the compiler did.
     var defect = false;
+    var emission_failure: ?u8 = null;
 
     // `check`, `run`, `build` and `test` resume from the checked standard
     // library the cache holds, where the program allows it. The dumps and
@@ -1079,7 +1118,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
 
     // Every root loads from disk, the standard library's included: its
     // manifest is what makes it the library, wherever it sits.
-    const loaded = if (checked_library) |checked|
+    const inspection_roots = is_dump_mlir or is_dump_asm or is_dump_llvm or is_dump_mir or is_dump_mono;
+    const loaded = if (inspection_roots)
+        loadInspection(gpa, io, &table, &sink, &interner, file_path)
+    else if (checked_library) |checked|
         checked.loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose)
     else
         loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose, true);
@@ -1187,6 +1229,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
         }
         return if (named_std) exit_usage else exit_io;
     };
+    if (inspection_roots) purpose = explicit_purpose orelse inspection.defaultPurpose(&program);
     const ast = program.ast;
 
     // A library has nothing to run: it declares no entry point, and [M-Entry]
@@ -1278,30 +1321,33 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                     try annotated.dumpInferred(gpa, stdout_w, &ast, res, typing, program.ownDeclarations());
                 }
 
-                if (is_dump_mono and !sink.hasErrors()) {
-                    if (try lower(gpa, &settled.expanded, res, typing, disposals, &sink, .program)) |m| {
+                if ((is_dump_mono or is_dump_mir) and !sink.hasErrors()) {
+                    if (try lower(gpa, &settled.expanded, res, typing, disposals, &sink, purpose)) |lowered| {
+                        const definitions = inspection.select(gpa, &settled.expanded, &lowered, inspect) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => |selection_error| {
+                                try stderr_w.print("error: {s}: '{s}'\n", .{ inspection.selectionProblem(selection_error), inspect.function orelse "" });
+                                return exit_usage;
+                            },
+                        };
+                        defer gpa.free(definitions);
+                        const display_names = if (inspect.detail == .compact) try inspection.displayNames(gpa, &settled.expanded, &lowered) else null;
+                        defer if (display_names) |names| inspection.deinitNames(gpa, names);
                         const stdout_file = std.Io.File.stdout();
                         var stdout: Out = .{};
                         const stdout_w = stdout.open(io, stdout_file);
                         defer stdout.flush() catch {};
-
-                        try annotated.dumpMono(gpa, stdout_w, &settled.expanded, typing, &m);
+                        if (inspect.detail == .compact) try inspection.writeHeader(stdout_w, &settled.expanded, &lowered, definitions);
+                        if (is_dump_mono) {
+                            try annotated.dumpMonoSelected(gpa, stdout_w, &settled.expanded, typing, &lowered, definitions, display_names);
+                        } else {
+                            try @import("../mir/dump.zig").dumpModuleSelected(stdout_w, &lowered, definitions, display_names);
+                        }
                     }
                 }
 
-                if (is_dump_mir and !sink.hasErrors()) {
-                    if (try lower(gpa, &settled.expanded, res, typing, disposals, &sink, .program)) |lowered| {
-                        const stdout_file = std.Io.File.stdout();
-                        var stdout: Out = .{};
-                        const stdout_w = stdout.open(io, stdout_file);
-                        defer stdout.flush() catch {};
-
-                        try dumpMir(stdout_w, &lowered);
-                    }
-                }
-
-                if (is_dump_asm and !sink.hasErrors()) {
-                    if (try lower(gpa, &settled.expanded, res, typing, disposals, &sink, .program)) |lowered| {
+                if ((is_dump_asm or is_dump_llvm) and !sink.hasErrors()) {
+                    if (try lower(gpa, &settled.expanded, res, typing, disposals, &sink, purpose)) |lowered| {
                         // In the scratch directory and named for the run, for
                         // the reasons the test build is: nothing lands beside
                         // anything the user wrote, and two dumps at once do
@@ -1316,7 +1362,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                         };
                         defer gpu_driver.deinitImages(gpa, gpu_images);
                         defer gpu_driver.removeInputs(gpa, io, target, gpu_images);
-                        const asm_path = try std.fmt.allocPrint(gpa, "{s}.s", .{target});
+                        const asm_path = try std.fmt.allocPrint(gpa, "{s}{s}", .{ target, if (is_dump_llvm) ".optimized.ll" else ".s" });
                         defer {
                             mid.remove(io);
                             std.Io.Dir.cwd().deleteFile(io, asm_path) catch {};
@@ -1329,11 +1375,18 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             };
                             defer file.close(io);
                             var out: Out = .{};
-                            if (!try emitMlir(gpa, out.open(io, file), &lowered, &table, &sink, .{ .gpu_images = gpu_images, .foreign_symbols = foreign_symbols })) return exit_defect;
+                            if (try emitMlir(gpa, io, process.minimal.environ, out.open(io, file), &lowered, &table, &sink, .{ .gpu_images = gpu_images, .foreign_symbols = foreign_symbols })) |status| {
+                                try report.emit(&table, &sink);
+                                return status;
+                            }
                             try out.flush();
                         }
 
-                        if (try toolchain.assemble(gpa, io, mid, asm_path, opt_level)) |f| {
+                        const native_failure = if (is_dump_llvm)
+                            try toolchain.optimizedLlvm(gpa, io, mid, asm_path, opt_level)
+                        else
+                            try toolchain.assemble(gpa, io, mid, asm_path, opt_level);
+                        if (native_failure) |f| {
                             if (f.missing) {
                                 try stderr_w.print("error: {s} is not installed\n", .{f.tool.command()});
                                 return exit_io;
@@ -1351,13 +1404,30 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                         var stdout: Out = .{};
                         const stdout_w = stdout.open(io, stdout_file);
                         defer stdout.flush() catch {};
-                        try stdout_w.writeAll(text);
+                        const symbols = (try mlir_backend.nativeSymbols(gpa, &lowered, &sink, foreign_symbols)) orelse {
+                            defect = true;
+                            return exit_defect;
+                        };
+                        defer symbols.deinit(gpa);
+                        native_inspection.write(gpa, stdout_w, &settled.expanded, &lowered, symbols, text, inspect, if (is_dump_llvm) .llvm else .assembly) catch |err| switch (err) {
+                            error.OutOfMemory, error.WriteFailed => return err,
+                            error.UnknownFunction, error.AmbiguousFunction, error.FunctionOutsideScope, error.UnmaterializedFunction => |selection_error| {
+                                try stderr_w.print("error: {s}: '{s}'\n", .{ inspection.selectionProblem(selection_error), inspect.function orelse "" });
+                                return exit_usage;
+                            },
+                            error.UnsupportedNativeText => {
+                                try stderr_w.writeAll("error: native text boundaries are unsupported; use --scope=all --detail=full for the raw artifact\n");
+                                return exit_io;
+                            },
+                        };
                     }
                 }
 
                 if (is_test) {
                     if (!sink.hasErrors()) {
-                        if (try lower(gpa, &settled.expanded, res, typing, disposals, &sink, purpose)) |lowered| {
+                        const case_roots = try runner.selectCases(gpa, res.tests, filter);
+                        defer gpa.free(case_roots);
+                        if (try @import("../mir/lower.zig").lowerProgramCases(gpa, &settled.expanded, res, typing, disposals, &sink, purpose, case_roots)) |lowered| {
                             // Beside nothing the user wrote. `run` builds next
                             // to the source so an interrupted one leaves
                             // something recognisable, and that is wrong here
@@ -1394,7 +1464,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             }, .{ .tests = .{ .all = res.tests, .root = file_path, .filter = filter, .benchmarks = cmd.tag == .bench, .deny_skips = deny_skips } });
                             switch (prepared) {
                                 .stop => |status| {
-                                    if (status != exit_defect) return status;
+                                    if (status != exit_defect) {
+                                        try report.emit(&table, &sink);
+                                        return status;
+                                    }
                                     defect = true;
                                 },
                                 .ready => |action| {
@@ -1465,7 +1538,10 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             }, if (is_run) .{ .program = .{ .args = program_args, .output = run_output } } else .build);
                             switch (prepared) {
                                 .stop => |status| {
-                                    if (status != exit_defect) return status;
+                                    if (status != exit_defect) {
+                                        try report.emit(&table, &sink);
+                                        return status;
+                                    }
                                     defect = true;
                                 },
                                 .ready => |action| {
@@ -1482,12 +1558,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             const definitions = inspection.select(gpa, &settled.expanded, &lowered, inspect) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 else => |selection_error| {
-                                    const description: []const u8 = switch (selection_error) {
-                                        error.UnknownFunction => "unknown source function",
-                                        error.AmbiguousFunction => "ambiguous source function",
-                                        error.FunctionOutsideScope => "source function outside --scope=user",
-                                        error.UnmaterializedFunction => "source function has no materialized implementation",
-                                    };
+                                    const description = inspection.selectionProblem(selection_error);
                                     try stderr_w.print("error: {s}: '{s}'\n", .{ description, inspect.function orelse "" });
                                     return exit_usage;
                                 },
@@ -1501,7 +1572,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             defer stdout.flush() catch {};
                             if (inspect.target == .host) {
                                 try inspection.writeHeader(stdout_w, &settled.expanded, &lowered, definitions);
-                                if (!try emitMlir(gpa, stdout_w, &lowered, &table, &sink, .{ .definitions = definitions, .foreign_symbols = foreign_symbols, .display_names = display_names, .compact = inspect.detail == .compact, .locations = inspect.locations })) defect = true;
+                                if (try emitMlir(gpa, io, process.minimal.environ, stdout_w, &lowered, &table, &sink, .{ .definitions = definitions, .foreign_symbols = foreign_symbols, .display_names = display_names, .compact = inspect.detail == .compact, .locations = inspect.locations })) |status| emission_failure = status;
                             } else {
                                 if (try dumpGpuInspection(gpa, io, &lowered, &sink, definitions, &settled.expanded, inspect, display_names, scratchDir(process.minimal.environ), stdout_w, stderr_w)) |status| return status;
                             }
@@ -1527,8 +1598,8 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                             };
                             defer gpu_driver.deinitImages(gpa, gpu_images);
                             defer gpu_driver.removeInputs(gpa, io, gpu_target, gpu_images);
-                            if (!try emitMlir(gpa, stdout_w, &lowered, &table, &sink, .{ .gpu_images = gpu_images, .foreign_symbols = foreign_symbols })) {
-                                defect = true;
+                            if (try emitMlir(gpa, io, process.minimal.environ, stdout_w, &lowered, &table, &sink, .{ .gpu_images = gpu_images, .foreign_symbols = foreign_symbols })) |status| {
+                                emission_failure = status;
                             }
                         }
                     }
@@ -1539,6 +1610,7 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
 
     try report.emit(&table, &sink);
 
+    if (emission_failure) |status| return status;
     if (defect) return exit_defect;
     return if (sink.hasErrors()) exit_diagnostics else exit_ok;
 }
@@ -1573,21 +1645,20 @@ test "dumpTokens escapes newlines, tabs, quotes and backslashes" {
     try testing.expectEqualStrings("a\\nb\\tc\\\"d\\\\e", out.written());
 }
 
-test "inspection command follows debugging exposure" {
-    try testing.expect(isDebuggingAid("dump-mlir"));
-    try testing.expectEqual(expose_dumps, spec.find("dump-mlir") != null);
+test "semantic inspection is independent of debugging exposure" {
+    try testing.expect(!isDebuggingAid("dump-mlir"));
+    try testing.expect(spec.find("dump-mlir") != null);
 }
 
 test "inspection command owns its selection options" {
     const cmd = spec.find("dump-mlir");
-    try testing.expectEqual(expose_dumps, cmd != null);
-    if (!expose_dumps) return;
+    try testing.expect(cmd != null);
     for ([_][]const u8{ "--scope", "--target", "--stage", "--function", "--detail", "--locations" }) |name| {
-        try testing.expectEqualStrings("dump-mlir", spec.declaredBy(name).?.name);
+        if (std.mem.eql(u8, name, "--target") or std.mem.eql(u8, name, "--stage") or std.mem.eql(u8, name, "--locations")) try testing.expectEqualStrings("dump-mlir", spec.declaredBy(name).?.name);
         for ([_][]const u8{ "emit-mlir", "check", "run", "build" }) |other| {
             var it: cli.Iterator = .{ .spec = spec, .command = spec.find(other).?, .args = &.{name} };
             try testing.expect(it.next() == null);
-            try testing.expectEqualStrings("dump-mlir", it.problem.?.wrong_command.belongs_to);
+            try testing.expectEqualStrings(spec.declaredBy(name).?.name, it.problem.?.wrong_command.belongs_to);
         }
     }
 }
@@ -1909,4 +1980,13 @@ test "driver compilation failed handoff settles test artifacts and preserves fai
             } else try std.Io.Dir.cwd().access(io, path, .{});
         }
     }
+}
+
+test "semantic inspection is available independently of compiler optimization mode" {
+    for ([_][]const u8{ "dump-expanded", "dump-inferred", "dump-mono", "dump-mir", "dump-mlir", "dump-llvm", "dump-asm" }) |name| {
+        try testing.expect(!isDebuggingAid(name));
+        try testing.expect(spec.find(name) != null);
+    }
+    try testing.expect(isDebuggingAid("dump-tokens"));
+    try testing.expect(isDebuggingAid("dump-ast"));
 }

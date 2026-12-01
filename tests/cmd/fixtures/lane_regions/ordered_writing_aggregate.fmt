@@ -1,0 +1,27 @@
+import std.bench
+
+struct Observation { matches: Bool }
+
+fn record(inout seen: UInt8) {
+    seen = 7
+}
+
+fn classify(inout seen: UInt8, value: Float32) -> Observation {
+    record(&seen)
+    .{ matches = value < 0.0 }
+}
+
+fn first_matching(inout seen: UInt8, values: [Float32; 5]) -> UInt8 {
+    for index in UInt64(0)..5 {
+        if classify(&seen, values[index]).matches {
+            return UInt8(index)
+        }
+    }
+    5
+}
+
+fn main() -> UInt8 {
+    let values: @simd [Float32; 5] = bench.black_box([Float32(3.0), -4.0, -5.0, 1.0, 0.0])
+    var seen: UInt8 = 0
+    first_matching(&seen, values)
+}

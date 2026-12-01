@@ -1,0 +1,25 @@
+fn choose(flag: Bool, value: Float32) -> Float32 {
+    if flag {
+        value + 1.0
+    } else {
+        value - 1.0
+    }
+}
+
+fn subject(values: [Float32; 5]) -> [Float32; 5] {
+    var output = copy(values)
+    for inout value in output {
+        value = choose(true, value)
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let answer = subject([Float32(0), 1.0, 2.0, 3.0, 4.0])
+    for i in UInt64(0)..5 {
+        if answer[i] != Float32(i + 1) {
+            return 1
+        }
+    }
+    0
+}

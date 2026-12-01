@@ -1,0 +1,41 @@
+import std.mem
+
+fn square(value: Float32) -> Float32 {
+    value * value
+}
+
+fn compute(value: Float32) -> Float32 {
+    value * 0.75 + square(value) * 0.125
+}
+
+fn transform[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    var output: [Float32; n] = mem.filled(0.0)
+    for i in UInt64(0)..n {
+        output[i] = compute(values[i])
+    }
+    output
+}
+
+fn rewritten[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
+    var output: [Float32; n] = mem.filled(0.0)
+    for i in UInt64(0)..n {
+        let original = values[i]
+        let answer = compute(original)
+        output[i] = answer
+    }
+    output
+}
+
+fn main() -> UInt8 {
+    let input: [Float32; 5] = [-2.0, -1.0, 0.0, 0.5, 2.0]
+    let packed: @simd [Float32; 5] = copy(input)
+    let ordinary = transform(input)
+    let vectorized = transform(packed)
+    let temporary = rewritten(packed)
+    let expected: [Float32; 5] = [-1.0, -0.625, 0.0, 0.40625, 2.0]
+    if ordinary == expected && vectorized == expected && temporary == expected {
+        0
+    } else {
+        1
+    }
+}

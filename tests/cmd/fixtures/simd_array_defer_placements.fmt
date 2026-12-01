@@ -1,0 +1,25 @@
+import std.bench
+
+fn observe(values: [Float32; 4]) -> [Float32; 4] {
+    values + values
+}
+
+fn exits(flag: Bool, plain: [Float32; 4], requested: @simd [Float32; 4]) -> UInt8 {
+    var current: [Float32; 4] = copy(plain)
+    defer {
+        let observed = observe(current)
+        if observed[0].to_bits() != (current[0] + current[0]).to_bits() || observed[1].to_bits() != (current[1] + current[1]).to_bits() || observed[2].to_bits() != (current[2] + current[2]).to_bits() || observed[3].to_bits() != (current[3] + current[3]).to_bits() {
+            panic("deferred array result changed")
+        }
+    }
+    if flag {
+        return 0
+    }
+    current = copy(requested)
+    0
+}
+
+fn main() -> UInt8 {
+    let plain: [Float32; 4] = bench.black_box([1.0, 2.0, 3.0, 4.0])
+    exits(bench.black_box(true), plain, plain) + exits(bench.black_box(false), plain, plain)
+}

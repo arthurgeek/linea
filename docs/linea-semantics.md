@@ -112,7 +112,8 @@ external     ::= "extern" signature
 projsig      ::= "proj" name generics? "(" parameters? ")" "->" result function_where?
 result       ::= type_name
 function_where ::= "where" function_where_item ("," function_where_item)* ","?
-function_where_item ::= predicate | source_contract
+function_where_item ::= predicate | source_contract | precondition
+precondition ::= "requires" "(" expression ")"
 source_where ::= "where" source_contract ("," source_contract)* ","?
 lambda_result ::= "->" (result source_where? | source_where)
 source_contract ::= "carries" "(" ")"
@@ -521,8 +522,9 @@ measurement, an ordinary success value or an invalid declaration is [S-Test].
 Tests and benchmarks in the same module share the rule for duplicate names.
 
 `linea bench ROOT` discovers the root's benchmark cases, including its nested
-modules. It compiles with `-O 3` by default, accepts an explicit optimization
-level, and executes each selected case in a separate process, serially.
+modules. It uses the same default optimization level as `linea build`
+(`-O 2`), accepts an explicit level, and executes each selected case in a
+separate process, serially.
 `--filter TEXT` selects qualified names containing the text; an empty selection
 reports zero measured cases and exits successfully. An ordinary test runs
 through `linea test`; neither command runs the other kind of case. Code in a
@@ -2742,6 +2744,73 @@ ordinary tuple-key Index protocol and runtime bounds checks. The compiler
 certifies the standard declaration and its generic representation; a same-named
 user type has no built-in arithmetic
 ([ADR 0314](adr/0314-fixed-matrices-have-nominal-arithmetic-and-ordered-products.md)).
+
+`@simd [T; lanes]` requests SIMD lowering for an ordinary fixed array. It is
+not another type: qualified and unqualified arrays with the same element type
+and length have the same logical identity, storage layout and scalar alignment.
+Construction uses ordinary array literals, copies and generic functions. There
+is no separate vector wrapper, constructor, conversion or compatibility API.
+
+**[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
+operations independently of automatic vectorization. If its operations cannot
+be lowered while preserving their scalar semantics, compilation diagnoses the
+blocking operation and provides a remedy. If a request reaches the standard
+library through a written application call, the report points to that call
+and identifies the blocking operation where applicable. When the target
+planner cannot supply a cost estimate, the driver reports a toolchain failure.
+Ordinary scalar bookkeeping, genuinely
+sequential computation, remainder handling and target legalization remain
+permitted; failure to lower is not evidence of a sequential dependency.
+For example, a read-only scan that uses each observation to decide whether
+to return can preserve the first matching index or first reported failure
+through scalar execution. The compiler must account for the effects of the
+scan's predicate helpers, including helpers called transitively. This exception
+requires a read-only scan whose result or failure depends on traversal order.
+An unproved predicate effect still prevents admission under this exception.
+
+After the compiler has constructed an explicit vector implementation, it may
+check borrowed memory extents and overlap at runtime. If those checks establish
+bounds and independence, complete packets execute as vectors. Otherwise the
+original scalar traversal preserves its access and failure order. A compiler
+that cannot construct the vector implementation must still diagnose the request.
+When a lifted loop has a lane-dependent exit, each lane preserves its own
+iteration order, state and exit result. A packet can stage writes until its
+checks succeed. A checked failure or exhaustion of the speculative loop budget
+discards the staged writes and replays from the first uncommitted element in
+scalar order. Replay retains the original success and failure behavior
+([ADR 0327](adr/0327-callers-request-a-general-simd-execution-domain.md)).
+
+The qualifier does not change typing, inference, constant folding, indexing,
+swizzles, ownership, trait selection or settlement. The existing array rules
+above determine which operations are valid, including empty arrays, nonnumeric
+elements and compile-time arithmetic errors. `@simd [Bool; lanes]` has ordinary
+Boolean-array semantics; it does not make Boolean values numeric.
+
+An ordinary function accepting `[T; lanes]` accepts either form without an
+adapter. Concrete compilation retains SIMD requests separately from logical
+types, through statically known arguments, results, components and control-flow
+joins. Distinct argument and component positions remain independent. An opaque
+foreign boundary uses its declared ABI and does not promise specialization of
+an unavailable body. No runtime request tag or hidden transfer is introduced
+([ADR 0323](adr/0323-simd-qualifies-an-ordinary-array.md)).
+
+A requested nonempty numerical array lowers to actual vector operations for
+Float32, Float64 and the eight fixed-width integer types. Each operation retains
+its scalar semantics: integer checks precede unsafe machine operations, and the
+first invalid element in increasing order determines the failure kind. Floating
+operations round separately, canonicalize computed NaNs and preserve subnormal
+values. Negation and copying preserve the scalar bit rules. No reassociation or
+contraction is permitted.
+
+CPU lowering proves requested execution over the exact logical extent, then
+selects vector widths from the compilation target separately from source
+qualification. Admitted computations become vector operations before automatic
+vectorization; the target backend legalizes those operations and exact tails.
+It never rounds a three-element object's access up to four elements. Checked
+integer intermediates retain enough information to detect the original scalar
+operation's overflow. The backend may use widened arithmetic, overflow-reporting
+operations or equivalent legal instructions. Physical vector register alignment
+does not change the array's public storage alignment.
 
 A numeric array selects components with one to four letters from `xyzw` or
 `rgba`; the two naming families cannot mix in one selection. The letters
@@ -5085,6 +5154,45 @@ holds for `Self` in a trait signature, where it is a parameter bounded by that
 trait ([T-Bound]). A trait operation declares defaults only on its signature
 ([T-Impl]); every call uses that declaration.
 
+**[T-Precondition]** A function declaration, including a trait function method,
+may write `where requires(predicate)`. A place projection has no function entry
+and cannot declare a requirement. Test, benchmark, lambda and written
+callable-type headers do not admit requirements. A
+predicate must be a `Bool` expression over scalar integer or Boolean parameters,
+integer counts, constants and integer properties, checked integer arithmetic,
+comparisons, and short-circuit Boolean logic. Primitive integer conversions and
+a fixed array's length are admitted; arbitrary calls, mutation, effects and
+record scalar-field predicates are not. A fixed-array length can read a pure
+parameter or field path without admitting other operations on that aggregate.
+An array literal used as a count receiver may contain admitted scalar leaves
+and recursively grouped or nested fresh array literals. Placing an existing
+aggregate value in that literal would introduce an ownership operation and is
+outside this initial domain.
+
+A direct call with an accepted declared target is rejected when its scalar
+inputs make a required predicate provably false. This includes generic counts
+made concrete by the caller's accepted instantiation. Borrowing an array does
+not make its fixed extent dynamic. A count still evaluates its receiver; an
+unknown or failing literal computation does not prove a predicate false.
+Otherwise predicates run
+at function entry, after arguments have been evaluated once in declaration
+parameter order. A false predicate raises the normal located `precondition
+failed` trap. Arithmetic and short circuit retain their ordinary behavior. An
+inherited predicate and its arithmetic operators retain their authored source
+locations.
+
+This restricted value proof does not enlarge the general constant-expression
+domain ([§4.1](#41-constant-expressions)). An actual argument that is not
+provably known remains a runtime input; its effects and normal language rules
+are unchanged. An indirect structural-callable invocation has no declared
+target requirement in its callable type and retains the actual body's entry
+checks, even when its arguments are literals.
+
+Requirements belong to declarations, not callable type identity. Trait
+implementations inherit omitted requirements. Explicit requirements must match
+the signature's normalized parameter-position template; different formulas
+are not compared by implication. Extern requirements are not admitted.
+
 **[T-Caller]** A parameter declared `at: Location = caller` defaults to the
 location of the call: every call that leaves the argument out receives a
 `Location` naming the file, line and column of the name of what it calls, the
@@ -6997,7 +7105,9 @@ the function, so no clause lets anything observe its place past the return, and
 names them. A clause whose source, destination or target is refused is likewise the only
 error: the body is not checked against what remains of the clause. A trait
 implementation's member cannot promise more than its signature. Bodies must obey
-these signature contracts.
+these signature contracts. A clause help cannot replace a `where` clause that
+also holds type predicates or entry requirements, or contains a comment; it
+explains why the reader must place the clause beside those existing parts.
 
 **[O-Borrow]** A place observed by a live read-only borrow cannot be mutated,
 reassigned, moved, disposed, or relocated before that observation's last use. A

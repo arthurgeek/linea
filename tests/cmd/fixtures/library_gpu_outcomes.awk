@@ -1,5 +1,6 @@
 # Only the named GPU results vary with host capability. Preserve every other byte.
 BEGIN {
+    gpu["gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits"] = 1
     gpu["gpu.an arena handle copies rows directly without changing their bits"] = 1
     gpu["gpu.an arena opens without committing bytes and rejects a zero budget reservation"] = 1
     gpu["gpu.reset permits another epoch after the last observation"] = 1

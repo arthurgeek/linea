@@ -1,0 +1,2 @@
+trap
+linea: precondition failed at tests/preconditions/argument_order_false/main.lin:6:16

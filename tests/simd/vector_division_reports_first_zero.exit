@@ -1,0 +1,2 @@
+trap
+linea: division by zero at tests/simd/vector_division_reports_first_zero.lin:6:24

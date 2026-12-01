@@ -53,7 +53,7 @@ module {
     %v14 = arith.extui %lw14 : i8 to i64 loc("tests/control/if_bound_to_a_name.lin":8:20)
     %lw15 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/control/if_bound_to_a_name.lin":8:24)
     %v15 = arith.extui %lw15 : i8 to i64 loc("tests/control/if_bound_to_a_name.lin":8:24)
-    %v16 = arith.subi %v14, %v15 : i64 loc("tests/control/if_bound_to_a_name.lin":8:20)
+    %v16 = arith.subi %v14, %v15 : i64 loc("tests/control/if_bound_to_a_name.lin":8:22)
     %k1m = arith.constant 255 : i64 loc("tests/control/if_bound_to_a_name.lin":8:22)
     %k1 = arith.cmpi ugt, %v16, %k1m : i64 loc("tests/control/if_bound_to_a_name.lin":8:22)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/control/if_bound_to_a_name.lin":8:22)

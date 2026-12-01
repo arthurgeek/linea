@@ -1,6 +1,6 @@
 A dump reads one files regions.
 
-  $ linea dump-mono "$LINEA_ROOT"/tests/fmt/hatch_in_a_variant_payload.lin > out
+  $ linea dump-mono --scope=all --detail=full "$LINEA_ROOT"/tests/fmt/hatch_in_a_variant_payload.lin > out
   $ cat out
   enum Pair {
       Both(

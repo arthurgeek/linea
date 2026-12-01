@@ -1,0 +1,15 @@
+fn twice(values: [Float32; 4]) -> [Float32; 4] {
+    values * 2.0
+}
+
+fn main() -> UInt8 {
+    let values: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let packed: @simd [Float32; 4] = copy(values)
+    let ordinary = twice(values)
+    let vectorized = twice(packed)
+    if ordinary[0] == 2.0 && vectorized[0] == 2.0 {
+        0
+    } else {
+        1
+    }
+}

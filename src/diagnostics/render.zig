@@ -134,9 +134,10 @@ fn render(
     try paint(w, opts, reset);
     try w.writeByte('\n');
 
-    // A diagnostic with no primary label has no place to point at, so the
-    // header is the whole message.
-    const primary = d.primaryLabel() orelse return;
+    const primary = d.primaryLabel() orelse {
+        try writeGuidance(w, opts, d, 0);
+        return;
+    };
     const primary_map = table.mapOf(primary.file);
     const primary_pos = primary_map.lineCol(primary.span.start);
 
@@ -181,8 +182,12 @@ fn render(
         try writeMarker(w, window, l, gutter, opts);
     }
 
+    try writeGuidance(w, opts, d, gutter);
+}
+
+fn writeGuidance(w: *std.Io.Writer, opts: Options, d: *const Diagnostic, gutter: usize) std.Io.Writer.Error!void {
     if (d.notes.len > 0 or d.remarks.len > 0) {
-        try writeGutterBar(w, gutter);
+        if (gutter > 0) try writeGutterBar(w, gutter);
         for (d.remarks) |remark| {
             try w.splatByteAll(' ', gutter);
             try paint(w, opts, severityColor(.note));

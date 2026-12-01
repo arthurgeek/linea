@@ -61,7 +61,7 @@ module {
     %v0 = arith.extui %lw0 : i8 to i64 loc("tests/traits/a_callable_bound_specialises_a_lambda.lin":6:30)
     %lw1 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/traits/a_callable_bound_specialises_a_lambda.lin":6:36)
     %v1 = arith.extui %lw1 : i8 to i64 loc("tests/traits/a_callable_bound_specialises_a_lambda.lin":6:36)
-    %v2 = arith.addi %v0, %v1 : i64 loc("tests/traits/a_callable_bound_specialises_a_lambda.lin":6:30)
+    %v2 = arith.addi %v0, %v1 : i64 loc("tests/traits/a_callable_bound_specialises_a_lambda.lin":6:34)
     %k1m = arith.constant 255 : i64 loc("tests/traits/a_callable_bound_specialises_a_lambda.lin":6:34)
     %k1 = arith.cmpi ugt, %v2, %k1m : i64 loc("tests/traits/a_callable_bound_specialises_a_lambda.lin":6:34)
     cf.cond_br %k1, ^t1, ^c1 loc("tests/traits/a_callable_bound_specialises_a_lambda.lin":6:34)

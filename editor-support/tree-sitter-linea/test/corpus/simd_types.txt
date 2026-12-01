@@ -1,0 +1,77 @@
+==================
+Representation requests in type positions and explicit applications
+==================
+alias Packed = @simd [Float32; 5]
+struct Holder[T = @simd [Float64; 1]] { value: @simd T }
+fn convert(values: borrow @simd [Float32; 5]) -> @simd [Float32; 5] {
+    let result: @simd [Float32; 5] = copy(values)
+    consume[@simd [Float32; 5]](result)
+}
+fn simd(simd: UInt64) -> UInt64 { simd }
+
+---
+
+(source_file
+  (alias_declaration
+    (type_identifier)
+    (simd_type
+      (array_type
+        (type_identifier)
+        (integer_literal))))
+  (struct_declaration
+    (type_identifier)
+    (type_parameters
+      (type_parameter
+        (type_identifier)
+        (simd_type
+          (array_type
+            (type_identifier)
+            (integer_literal)))))
+    (field_list
+      (field
+        (identifier)
+        (simd_type
+          (type_identifier)))))
+  (function_declaration
+    (identifier)
+    (parameter_list
+      (parameter
+        (identifier)
+        (borrow_type
+          (simd_type
+            (array_type
+              (type_identifier)
+              (integer_literal))))))
+    (simd_type
+      (array_type
+        (type_identifier)
+        (integer_literal)))
+    (block
+      (let_statement
+        (identifier)
+        (simd_type
+          (array_type
+            (type_identifier)
+            (integer_literal)))
+        (copy_expression
+          (identifier)))
+      (expression_statement
+        (call_expression
+          (identifier)
+          (type_arguments
+            (simd_type
+              (array_type
+                (type_identifier)
+                (integer_literal))))
+          (argument_list
+            (identifier))))))
+  (function_declaration
+    (identifier)
+    (parameter_list
+      (parameter
+        (identifier)
+        (type_identifier)))
+    (type_identifier)
+    (block
+      (expression_statement
+        (identifier)))))

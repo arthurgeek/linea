@@ -1,0 +1,46 @@
+import flow_kernel
+import std.bench
+
+fn same(values: [Float32; 4], expected: [Float32; 4]) -> Bool {
+    for index in UInt64(0)..4 {
+        if values[index].to_bits() != expected[index].to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    let ordinary: [Float32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let requested: @simd [Float32; 4] = copy(ordinary)
+    let other: [Float32; 4] = [10.0, 20.0, 30.0, 40.0]
+    let first_result: [Float32; 4] = [2.0, 4.0, 6.0, 8.0]
+    let second_result: [Float32; 4] = [20.0, 40.0, 60.0, 80.0]
+    let choose_first = bench.black_box(true)
+    let count = bench.black_box(UInt64(2))
+    if !same(flow_kernel.joined(ordinary, other, choose_first), first_result) || !same(flow_kernel.joined(requested, other, choose_first), first_result) {
+        return 1
+    }
+    if !same(flow_kernel.overwritten(ordinary, other), second_result) || !same(flow_kernel.overwritten(requested, other), second_result) {
+        return 2
+    }
+    if !same(flow_kernel.loop_carried(ordinary, other, count), first_result) || !same(flow_kernel.loop_carried(requested, other, count), first_result) {
+        return 3
+    }
+    if !same(flow_kernel.matched(ordinary, other, choose_first), first_result) || !same(flow_kernel.matched(requested, other, choose_first), first_result) {
+        return 4
+    }
+    if !same(flow_kernel.constructed_field(ordinary), first_result) || !same(flow_kernel.constructed_field(requested), first_result) {
+        return 5
+    }
+    if !same(flow_kernel.written_field(ordinary, other), first_result) || !same(flow_kernel.written_field(requested, other), first_result) {
+        return 6
+    }
+    if !same(flow_kernel.deferred_write(ordinary, other), first_result) || !same(flow_kernel.deferred_write(requested, other), first_result) {
+        return 7
+    }
+    if !same(flow_kernel.early_return(ordinary, other, choose_first), first_result) || !same(flow_kernel.early_return(requested, other, choose_first), first_result) {
+        return 8
+    }
+    0
+}
