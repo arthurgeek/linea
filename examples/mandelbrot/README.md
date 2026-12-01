@@ -46,8 +46,9 @@ complete image stays on screen while the next one is prepared. The CPU path
 prepares axis coordinates once per viewport and sample size and uses a prepared
 RGBA palette. CPU frames reuse the OS threads in a Linea fiber loop. At native
 resolution, worker fibers copy finished tiles to a retained framebuffer using
-owned write handles. The window thread uploads the frame after the workers
-join. Supersampling assembles the larger sample buffer before downsampling.
+owned write handles. Writers lock the row bands their tiles touch. The window
+thread uploads the frame after the workers join. Supersampling assembles the
+larger sample buffer before downsampling.
 SDL reuses its streaming texture at the same drawable size.
 When the viewport is centered on the real axis, conjugate rows share their
 escape counts. The renderer computes one half and writes both halves at
@@ -197,6 +198,11 @@ comparisons from the optimized color worker. In two matched runs, the
 maximum-zoom boundary measured 61.29–61.40 FPS, compared with
 60.93–60.95 FPS for the range-iterator loops. The opening view remained
 near 120 FPS.
+
+Row-band locking reduced the opening-view median generation from
+2.70–2.86 ms to 2.04–2.05 ms in two matched runs per build. Window cadence
+stayed near 120 FPS. The 100× and deepest boundary views showed no repeatable
+cadence improvement from locking alone.
 
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from

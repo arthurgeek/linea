@@ -1,6 +1,7 @@
 // SDL owns the window and copies the borrowed bytes into its texture.
 import std.ffi
 import std.mem
+import std.task
 import std.testing
 
 @(copyable, derive(Debug, Display, Equatable, Release))
@@ -162,6 +163,44 @@ impl Release for FrameWriter {
         let FrameWriter { handle } = self
         mandelbrot_frame_release(handle)
     }
+}
+
+struct WholeFrameWrite {
+    writer: FrameWriter,
+    mirror: Bool,
+}
+
+test "overlapping mirrored and full-frame writes keep each tile together" {
+    defer var frame = FrameBuffer.empty()
+    &frame.resize(17, 35).unwrap()
+    let work = mem.Vec.from_fn(
+        32,
+        [frame] |index| WholeFrameWrite { writer = frame.writer(), mirror = index % 2 == 0 },
+    ).unwrap()
+    defer let finished = task.map(
+        work,
+        |sink item| {
+            let WholeFrameWrite { writer, mirror } = item
+            let byte = if mirror {
+                UInt8(17)
+            } else {
+                UInt8(34)
+            }
+            let pixels: [UInt8; 17 * 35 * 4] = mem.filled(byte)
+            let rows = if mirror {
+                UInt64(18)
+            } else {
+                UInt64(35)
+            }
+            writer.write(0, 0, 17, rows, pixels.as_slice(), 17 * 4, mirror)
+            writer.release()
+            UInt8(0)
+        },
+    )
+    testing.assert_eq(finished.length(), 32, "a framebuffer writer did not finish")?
+    let mirrored: [UInt8; 17 * 35 * 4] = mem.filled(17)
+    let direct: [UInt8; 17 * 35 * 4] = mem.filled(34)
+    testing.assert(frame.matches(mirrored.as_slice()) || frame.matches(direct.as_slice()), "frame contains rows from different writes")?
 }
 
 extern fn mandelbrot_sdl_event(handle: WindowHandle, inout x: UInt32, inout y: UInt32, wait_ms: UInt32) -> Int32

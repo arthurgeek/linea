@@ -236,15 +236,40 @@ int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t len
     return 0;
 }
 
-/* Owning handles and worker leases retain the same pixel allocation. A worker
-   only holds the mutex during its tile copy. SDL's graphics calls stay on the
-   window thread. */
+/* A worker locks the row bands it will write, including any reflected rows.
+   Full-frame readers lock all bands. Every acquisition visits the bands in
+   the same order. SDL graphics calls stay on the window thread. */
+enum { frame_stripes = 8, all_frame_stripes = (1u << frame_stripes) - 1 };
+
 typedef struct {
     SDL_AtomicInt references;
-    SDL_Mutex *mutex;
+    SDL_Mutex *stripes[frame_stripes];
     size_t width, height, pitch;
     uint8_t *pixels;
 } MandelbrotFrame;
+
+static unsigned frame_stripe_mask(const MandelbrotFrame *frame, size_t first, size_t rows) {
+    const size_t stripe_height = (frame->height + frame_stripes - 1) / frame_stripes;
+    const unsigned begin = first / stripe_height;
+    const unsigned end = (first + rows - 1) / stripe_height;
+    return ((1u << (end - begin + 1)) - 1) << begin;
+}
+
+static void frame_lock(MandelbrotFrame *frame, unsigned mask) {
+    while (mask) {
+        const unsigned stripe = SDL_MostSignificantBitIndex32(mask);
+        SDL_LockMutex(frame->stripes[stripe]);
+        mask &= ~(1u << stripe);
+    }
+}
+
+static void frame_unlock(MandelbrotFrame *frame, unsigned mask) {
+    while (mask) {
+        const unsigned stripe = SDL_MostSignificantBitIndex32(mask);
+        SDL_UnlockMutex(frame->stripes[stripe]);
+        mask &= ~(1u << stripe);
+    }
+}
 
 uint64_t mandelbrot_frame_open(uint64_t width, uint64_t height) {
     if (!width || width > INT_MAX / 4 || !height || height > INT_MAX ||
@@ -255,12 +280,18 @@ uint64_t mandelbrot_frame_open(uint64_t width, uint64_t height) {
     frame->height = (size_t)height;
     frame->pitch = (size_t)width * 4;
     frame->pixels = SDL_calloc(frame->height, frame->pitch);
-    frame->mutex = SDL_CreateMutex();
-    if (!frame->pixels || !frame->mutex) {
-        SDL_free(frame->pixels);
-        if (frame->mutex) SDL_DestroyMutex(frame->mutex);
+    if (!frame->pixels) {
         SDL_free(frame);
         return 0;
+    }
+    for (unsigned stripe = 0; stripe < frame_stripes; ++stripe) {
+        frame->stripes[stripe] = SDL_CreateMutex();
+        if (!frame->stripes[stripe]) {
+            while (stripe) SDL_DestroyMutex(frame->stripes[--stripe]);
+            SDL_free(frame->pixels);
+            SDL_free(frame);
+            return 0;
+        }
     }
     SDL_SetAtomicInt(&frame->references, 1);
     return (uint64_t)(uintptr_t)frame;
@@ -279,7 +310,7 @@ uint64_t mandelbrot_frame_retain(uint64_t handle) {
 void mandelbrot_frame_release(uint64_t handle) {
     MandelbrotFrame *frame = (MandelbrotFrame *)(uintptr_t)handle;
     if (SDL_AtomicDecRef(&frame->references)) {
-        SDL_DestroyMutex(frame->mutex);
+        for (unsigned stripe = 0; stripe < frame_stripes; ++stripe) SDL_DestroyMutex(frame->stripes[stripe]);
         SDL_free(frame->pixels);
         SDL_free(frame);
     }
@@ -294,7 +325,9 @@ int32_t mandelbrot_frame_write(uint64_t handle, uint64_t x, uint64_t y, uint64_t
     const size_t bytes = (size_t)columns * 4;
     if (pitch < bytes || length < bytes || (rows - 1) > (length - bytes) / pitch) return 2;
     if (reflect && (y + rows > (frame->height + 1) / 2)) return 2;
-    SDL_LockMutex(frame->mutex);
+    unsigned stripes = frame_stripe_mask(frame, y, rows);
+    if (reflect) stripes |= frame_stripe_mask(frame, frame->height - y - rows, rows);
+    frame_lock(frame, stripes);
     for (uint64_t row = 0; row < rows; ++row) {
         memcpy(frame->pixels + (y + row) * frame->pitch + x * 4, source + row * pitch, bytes);
         if (reflect && y + row != frame->height - 1 - y - row) {
@@ -302,16 +335,16 @@ int32_t mandelbrot_frame_write(uint64_t handle, uint64_t x, uint64_t y, uint64_t
                    source + row * pitch, bytes);
         }
     }
-    SDL_UnlockMutex(frame->mutex);
+    frame_unlock(frame, stripes);
     return 0;
 }
 
 uint8_t mandelbrot_frame_matches(uint64_t handle, const uint8_t *source, uint64_t length) {
     MandelbrotFrame *frame = (MandelbrotFrame *)(uintptr_t)handle;
     if (!source || length != frame->pitch * frame->height) return 0;
-    SDL_LockMutex(frame->mutex);
+    frame_lock(frame, all_frame_stripes);
     const bool equal = memcmp(frame->pixels, source, (size_t)length) == 0;
-    SDL_UnlockMutex(frame->mutex);
+    frame_unlock(frame, all_frame_stripes);
     return equal;
 }
 
@@ -319,11 +352,11 @@ int32_t mandelbrot_sdl_draw_frame(uint64_t window, uint64_t handle, uint8_t mode
                                   uint64_t samples, uint64_t generation_ns, uint64_t worker_limit,
                                   uint8_t flags) {
     MandelbrotFrame *frame = (MandelbrotFrame *)(uintptr_t)handle;
-    SDL_LockMutex(frame->mutex);
+    frame_lock(frame, all_frame_stripes);
     int32_t result = mandelbrot_sdl_draw(window, frame->pixels, frame->pitch * frame->height,
                                          frame->width, frame->height, mode, samples, generation_ns,
                                          worker_limit, flags);
-    SDL_UnlockMutex(frame->mutex);
+    frame_unlock(frame, all_frame_stripes);
     return result;
 }
 
