@@ -706,7 +706,10 @@ fn appendShapeUsing(gpa: std.mem.Allocator, module: *const mir.Module, function:
             } else {
                 const destination = places.at(store.lhs, f.typeOf(id)) orelse return null;
                 if (sameProjection(destination, prefix)) {
-                    if (increment != .none or value == .none or f.tagOf(value) != .add) return null;
+                    // The dense stages read the prefix the scalar walk filled.
+                    // Prove that the current element is written before the
+                    // prefix advances, so its address uses the old prefix.
+                    if (stored == .none or increment != .none or value == .none or f.tagOf(value) != .add) return null;
                     const add = f.binaryOf(value);
                     const previous = places.read(add.lhs) orelse return null;
                     const one = places.scalar.scalar(add.rhs);
