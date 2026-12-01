@@ -4138,7 +4138,7 @@ const DynamicProofEdit = struct {
     }
 };
 
-const DynamicNativeExpectation = enum { direct_ieee, indirect_effects, indirect_refusal, task_ieee, memory };
+const DynamicNativeExpectation = enum { direct_ieee, indirect_effects, indirect_refusal, task_ieee, memory, cursor_conversion_first, cursor_division_first, cursor_post_update };
 
 fn dynamicStageNativeFixture(path: []const u8, artifact: []const u8, expectation: DynamicNativeExpectation) !void {
     var prefix = try LibraryPrefix.init(testing.allocator);
@@ -4162,6 +4162,68 @@ fn dynamicStageNativeFixture(path: []const u8, artifact: []const u8, expectation
     defer instances.deinit();
     var module = try @import("../mir/lower.zig").lower(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &instances, &semantics.disposals, &sink, .program);
     defer module.deinit(gpa);
+    var cursor_edit: ?DynamicProofEdit = null;
+    defer if (cursor_edit) |*edit| edit.deinit();
+    var checked_mapper: @import("../mir/mir.zig").FunctionId = .none;
+    const cursor_probe = expectation == .cursor_conversion_first or expectation == .cursor_division_first or expectation == .cursor_post_update;
+    // Staging keeps the original cursor walk, then processes its private output.
+    // Cursor checks and the actual values it yields must remain observable.
+    if (cursor_probe) {
+        const mir = @import("../mir/mir.zig");
+        const dynamic = @import("../backend/dynamic.zig");
+        for (module.functions, 0..) |*body, ordinal| {
+            const owner = mir.FunctionId.at(@intCast(ordinal));
+            const walk = (try dynamic.discover(gpa, &module, owner)) orelse continue;
+            const element = body.typeOf(walk.callback);
+            if (element != .f32) continue;
+            const next = body.callOf(walk.next).func;
+            const shape = (try dynamic.cursorShape(gpa, &module, next, element, walk.payload_offset)) orelse continue;
+            const cursor = &module.functions[next.index()];
+            const increment = cursor.checkOf(cursor.binaryOf(shape.increment).rhs).value;
+            if (expectation == .cursor_post_update) {
+                // Change execution order without changing any instruction ID:
+                // storage indexing now observes the already advanced field.
+                const raw = cursor.rawAddressOf(cursor.rawAccessOf(shape.checked_address)).?;
+                const scaled = cursor.checkOf(raw.byte_offset).value;
+                const storage_index = cursor.binaryOf(scaled).lhs;
+                const one = cursor.binaryOf(increment).rhs;
+                const ids = cursor.instsOf(shape.some_block);
+                const read_at = std.mem.indexOfScalar(mir.InstId, ids, storage_index).?;
+                const update_begin = std.mem.indexOfScalar(mir.InstId, ids, one).?;
+                const update_end = std.mem.indexOfScalar(mir.InstId, ids, shape.increment).? + 1;
+                try testing.expect(read_at < update_begin and update_begin < update_end);
+                var edit = try DynamicProofEdit.insert(gpa, cursor, shape.some_block, ids[0], &.{}, &.{});
+                const range = cursor.blocks[shape.some_block.index()];
+                const destination = edit.sequence[range.start..range.end];
+                var at: usize = 0;
+                for ([_][]const mir.InstId{ ids[0..read_at], ids[update_begin..update_end], ids[read_at..update_begin], ids[update_end..] }) |part| {
+                    @memcpy(destination[at..][0..part.len], part);
+                    at += part.len;
+                }
+                try testing.expectEqual(destination.len, at);
+                cursor_edit = edit;
+                checked_mapper = owner;
+                break;
+            }
+            const current = cursor.binaryOf(increment).lhs;
+            const first = cursor.insts.len;
+            const maximum = mir.InstId.at(@intCast(first));
+            const sum = mir.InstId.at(@intCast(first + 1));
+            const span = cursor.spanOf(increment);
+            const conversion: mir.Inst = .{ .tag = .check, .ty = .u8, .span = span, .data = .{ .check = .{ .value = sum, .kind = .conversion_out_of_range } } };
+            const division: mir.Inst = .{ .tag = .check, .ty = .u64, .span = span, .data = .{ .check = .{ .value = current, .kind = .division_by_zero } } };
+            const added = [_]mir.Inst{
+                .{ .tag = .constant, .ty = .u64, .span = span, .data = .{ .constant = std.math.maxInt(u64) } },
+                .{ .tag = .add, .ty = .u64, .span = span, .data = .{ .binary = .{ .lhs = current, .rhs = maximum } } },
+                if (expectation == .cursor_conversion_first) conversion else division,
+                if (expectation == .cursor_conversion_first) division else conversion,
+            };
+            cursor_edit = try DynamicProofEdit.insert(gpa, cursor, shape.some_block, increment, &added, &.{});
+            checked_mapper = owner;
+            break;
+        }
+        try testing.expect(checked_mapper != .none);
+    }
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
     const output = try std.fmt.allocPrint(gpa, ".zig-cache/dynamic-stage-native-{s}", .{artifact});
     var mir_text: std.Io.Writer.Allocating = .init(gpa);
@@ -4173,6 +4235,7 @@ fn dynamicStageNativeFixture(path: []const u8, artifact: []const u8, expectation
     var plans = try bulk.Plans.init(gpa, &module);
     defer plans.deinit(gpa);
     try plans.enableDynamic(gpa, &module, @import("../backend/mlir.zig").DynamicTest.measure);
+    if (cursor_probe) try testing.expect(plans.getDynamic(checked_mapper) != null);
     var admitted = plans.index.dynamic_maps.keyIterator();
     while (admitted.next()) |function_id| {
         const plan = plans.getDynamic(function_id.*) orelse continue;
@@ -4241,6 +4304,18 @@ fn dynamicStageNativeFixture(path: []const u8, artifact: []const u8, expectation
         std.debug.print("dynamic native MLIR: {s}\n", .{failure.output});
         return error.InvalidDynamicNativeMlir;
     }
+    if (cursor_probe) {
+        var scalar: std.Io.Writer.Allocating = .init(gpa);
+        defer scalar.deinit();
+        try testing.expect(try mlir.emit(gpa, &scalar.writer, &module, &table, &sink, .{ .dynamic_stages = false, .sanitize = mlir.Sanitizer.named(runtime.sanitize) }));
+        const expected: DynamicCursorObservation = if (expectation == .cursor_post_update)
+            // The iterator yields 2, 3, 0; the leaf adds one thirty-two times.
+            .{ .output = "1107820544\n1108082688\n1107296256\n" }
+        else
+            .{ .failure = if (expectation == .cursor_conversion_first) "value out of range for its type" else "division by zero" };
+        try dynamicCursorCheckExecutions(gpa, scalar.written(), emitted.written(), output, expected);
+        return;
+    }
     if (expectation == .memory) return dynamicMemoryExecutions(gpa, &module, &plans, emitted.written(), output);
     if (expectation == .task_ieee) try dynamicPackedWorkers(gpa, &module, &plans, &sink, emitted.written(), output);
     for ([_][]const u8{ "0", "3" }) |level| {
@@ -4276,6 +4351,51 @@ fn dynamicStageNativeFixture(path: []const u8, artifact: []const u8, expectation
                 try testing.expectEqualStrings(expected.written(), result.stdout);
             }
             std.debug.print("dynamic native {s} O{s} argv{d} verified exit0 +exact stdout +empty stderr\n", .{ artifact, level, which });
+        }
+    }
+}
+
+const DynamicCursorObservation = union(enum) { failure: []const u8, output: []const u8 };
+
+fn dynamicCursorCheckExecutions(gpa: std.mem.Allocator, scalar: []const u8, staged: []const u8, output: []const u8, expected: DynamicCursorObservation) !void {
+    const io = testing.io;
+    const tools = @import("toolchain.zig");
+    const runtime = @import("runtime_test_options");
+    for ([_][]const u8{ "0", "3" }) |level| {
+        var original: ?std.process.RunResult = null;
+        for ([_][]const u8{ scalar, staged }, 0..) |text, variant| {
+            const executable = try std.fmt.allocPrint(gpa, "{s}-{d}-O{s}", .{ output, variant, level });
+            const mid = try tools.Intermediates.of(gpa, executable);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mid.ir, .data = text });
+            if (try tools.build(gpa, io, .{ .mid = mid, .out_path = executable, .runtime_path = runtime.checked_runtime, .opt = level, .sanitize = runtime.sanitize })) |failure| {
+                std.debug.print("dynamic cursor check O{s}: {s}\n", .{ level, failure.output });
+                return error.DynamicCursorNativeBuildFailed;
+            }
+            const result = try std.process.run(gpa, io, .{ .argv = &.{executable} });
+            switch (expected) {
+                .failure => |message| {
+                    switch (result.term) {
+                        .exited => |code| try testing.expect(code != 0),
+                        .signal => {},
+                        else => return error.ExpectedCursorCheckFailure,
+                    }
+                    try testing.expectEqualStrings("", result.stdout);
+                    try testing.expect(std.mem.indexOf(u8, result.stderr, message) != null);
+                },
+                .output => |text_output| {
+                    switch (result.term) {
+                        .exited => |code| try testing.expectEqual(@as(u8, 0), code),
+                        else => return error.ExpectedCursorReadSuccess,
+                    }
+                    try testing.expectEqualStrings(text_output, result.stdout);
+                    try testing.expectEqualStrings("", result.stderr);
+                },
+            }
+            if (original) |baseline| {
+                try testing.expectEqualDeep(baseline.term, result.term);
+                try testing.expectEqualStrings(baseline.stderr, result.stderr);
+                try testing.expectEqualStrings(baseline.stdout, result.stdout);
+            } else original = result;
         }
     }
 }
@@ -14747,6 +14867,17 @@ test "dynamic staged plan emits guarded ordinary loops" {
 test "slow: dynamic staged native IEEE tails preserve independent Float32 Float64 words" {
     try slow_tests.skipUnlessRun();
     try dynamicStageNativeFixture("tests/cmd/fixtures/dynamic_numeric_map_ieee/main.lin", "ieee", .direct_ieee);
+}
+
+test "slow: dynamic staged cursor retains unrelated checks and their first failure order" {
+    try slow_tests.skipUnlessRun();
+    try dynamicStageNativeFixture("tests/cmd/fixtures/dynamic_numeric_map/main.lin", "cursor-conversion-first", .cursor_conversion_first);
+    try dynamicStageNativeFixture("tests/cmd/fixtures/dynamic_numeric_map/main.lin", "cursor-division-first", .cursor_division_first);
+}
+
+test "slow: dynamic staged cursor preserves post-update storage reads" {
+    try slow_tests.skipUnlessRun();
+    try dynamicStageNativeFixture("tests/cmd/fixtures/dynamic_numeric_cursor_reads/main.lin", "cursor-post-update", .cursor_post_update);
 }
 
 test "dynamic staged native guarded unknown callback preserves effects" {
