@@ -40,19 +40,17 @@ memory surface with `-- --simd --headless`. Both modes use the same ordinary
 escape function, including its per-pixel early exit. If Vulkan is unavailable,
 the interactive window starts in CPU SIMD mode.
 
-- `--supersample` averages four subpixel samples for each output pixel.
-- `--profile` reports CPU preparation, worker, palette and assembly timings,
-  GPU grid creation, transfer, compute and unpack timings, and SDL upload and
-  presentation timings. Worker sums measure time across all workers.
+`--profile` reports CPU preparation, worker and palette timings, GPU grid
+creation, transfer, compute and unpack timings, and SDL upload and
+presentation timings. Worker sums measure time across all workers.
 
 The application drains queued input before computing the next frame. The last
 complete image stays on screen while the next one is prepared. The CPU path
-prepares axis coordinates once per viewport and sample size and uses a prepared
-RGBA palette. CPU frames reuse the OS threads in a Linea fiber loop. At native
-resolution, worker fibers compute directly into disjoint mutable views of the
-next framebuffer and join before it can be uploaded. Supersampling assembles
-the larger sample buffer before downsampling. SDL reuses its streaming texture
-at the same drawable size. On a viewport change, the native CPU renderer uses
+prepares axis coordinates once per viewport and drawable size and uses a prepared
+RGBA palette. CPU frames reuse the OS threads in a Linea fiber loop. Worker
+fibers compute directly into disjoint mutable views of the next framebuffer and
+join before upload. SDL reuses its streaming texture at the same drawable size.
+On a viewport change, the native CPU renderer uses
 Float32 bounds to check whether every pixel reaches the 64-round limit.
 When the bounds prove it, workers fill the framebuffer with the limit color
 and the HUD reports zero per-pixel samples. Other viewports use the regular

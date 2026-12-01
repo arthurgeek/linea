@@ -79,7 +79,7 @@ extern fn mandelbrot_sdl_close(sink handle: WindowHandle) -> Int32
 
 extern fn mandelbrot_sdl_dimensions(handle: WindowHandle, inout width: UInt64, inout height: UInt64) -> Int32
 
-extern fn mandelbrot_sdl_draw(handle: WindowHandle, pixels: ffi.Bytes, length: UInt64, width: UInt64, height: UInt64, mode: UInt8, samples: UInt64, generation_ns: UInt64, worker_limit: UInt64, flags: UInt8) -> Int32
+extern fn mandelbrot_sdl_draw(handle: WindowHandle, pixels: ffi.Bytes, length: UInt64, width: UInt64, height: UInt64, mode: UInt8, samples: UInt64, generation_ns: UInt64, worker_limit: UInt64, profile: UInt8) -> Int32
 
 extern fn mandelbrot_frame_open(width: UInt64, height: UInt64) -> UInt64
 
@@ -90,8 +90,6 @@ extern fn mandelbrot_frame_release(handle: UInt64)
 extern fn mandelbrot_frame_write(handle: UInt64, x: UInt64, y: UInt64, columns: UInt64, rows: UInt64, bytes: ffi.Bytes, length: UInt64, pitch: UInt64, mirror_rows: UInt8) -> Int32
 
 extern fn mandelbrot_frame_matches(handle: UInt64, bytes: ffi.Bytes, length: UInt64) -> UInt8
-
-extern fn mandelbrot_sdl_draw_frame(window: WindowHandle, frame: UInt64, mode: UInt8, samples: UInt64, generation_ns: UInt64, worker_limit: UInt64, flags: UInt8) -> Int32
 
 @(opaque, linear)
 struct FrameBuffer {
@@ -209,7 +207,6 @@ pub struct FrameStats {
     samples: UInt64,
     generation_ns: UInt64,
     worker_limit: UInt64,
-    supersample: Bool,
     profile: Bool,
 }
 
@@ -219,20 +216,6 @@ fn mode_code(mode: RenderMode) -> UInt8 {
         Vulkan => 1,
         Simd => 2,
     }
-}
-
-fn frame_flags(stats: FrameStats) -> UInt8 {
-    let supersample: UInt8 = if stats.supersample {
-        1
-    } else {
-        0
-    }
-    let profile: UInt8 = if stats.profile {
-        2
-    } else {
-        0
-    }
-    supersample + profile
 }
 
 impl Window {
@@ -255,14 +238,12 @@ impl Window {
     }
 
     pub fn draw(inout self: Self, pixels: mem.Slice[UInt8], width: UInt64, height: UInt64, mode: RenderMode, stats: FrameStats) -> Result[(), WindowError] {
-        if mandelbrot_sdl_draw(self.handle, ffi.bytes_of(pixels), pixels.length(), width, height, mode_code(mode), stats.samples, stats.generation_ns, stats.worker_limit, frame_flags(stats)) != 0 {
-            return .Err(.PresentationFailed)
+        let profile: UInt8 = if stats.profile {
+            1
+        } else {
+            0
         }
-        .Ok(())
-    }
-
-    pub fn draw_frame(inout self: Self, frame: FrameBuffer, mode: RenderMode, stats: FrameStats) -> Result[(), WindowError] {
-        if frame.handle == 0 || mandelbrot_sdl_draw_frame(self.handle, frame.handle, mode_code(mode), stats.samples, stats.generation_ns, stats.worker_limit, frame_flags(stats)) != 0 {
+        if mandelbrot_sdl_draw(self.handle, ffi.bytes_of(pixels), pixels.length(), width, height, mode_code(mode), stats.samples, stats.generation_ns, stats.worker_limit, profile) != 0 {
             return .Err(.PresentationFailed)
         }
         .Ok(())

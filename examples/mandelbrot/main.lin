@@ -29,15 +29,6 @@ struct Dimensions {
     height: UInt64,
 }
 
-fn sample_dimensions(drawable: Dimensions, supersample: Bool) -> Dimensions {
-    let scale: UInt64 = if supersample {
-        2
-    } else {
-        1
-    }
-    Dimensions { width = drawable.width * scale, height = drawable.height * scale }
-}
-
 @derive(Display, Release, From[mem.Oom], From[gpu.GpuError], From[io.IoError], From[sdl.WindowError])
 enum DemoError {
     Allocation(mem.Oom),
@@ -586,49 +577,6 @@ fn render_pixels(view: fractal.Viewport, width: UInt64, height: UInt64, mode: sd
     }
 }
 
-fn downsample(samples: mem.Slice[UInt8], width: UInt64, height: UInt64) -> Result[mem.Vec[UInt8], mem.Oom] {
-    var pixels: mem.Vec[UInt8] = mem.Vec.new()
-    let _ = downsample_into(&pixels, samples, width, height) else |error| {
-        pixels.release()
-        return .Err(error)
-    }
-    .Ok(pixels)
-}
-
-fn downsample_into(inout pixels: mem.Vec[UInt8], samples: mem.Slice[UInt8], width: UInt64, height: UInt64) -> Result[(), mem.Oom] {
-    let pitch = width * 8
-    let length = width * height * 4
-    &pixels.clear()
-    &pixels.reserve(length)?
-    for byte in UInt64(0)..length {
-        let pixel = byte / 4
-        let top_left = (pixel / width) * 2 * pitch + (pixel % width) * 8 + byte % 4
-        let bottom_left = top_left + pitch
-        let sum = UInt32(samples[top_left]) + UInt32(samples[top_left + 4]) + UInt32(samples[bottom_left]) + UInt32(samples[bottom_left + 4])
-        &pixels.push(UInt8((sum + 2) / 4)).settled()?
-    }
-    .Ok(())
-}
-
-fn window_pixels(view: fractal.Viewport, width: UInt64, height: UInt64, supersample: Bool, mode: sdl.RenderMode, device: Result[gpu.Device, gpu.GpuError]) -> Result[mem.Vec[UInt8], DemoError] {
-    if supersample {
-        defer let samples = render_pixels(view, width * 2, height * 2, mode, device)?
-        return .Ok(downsample(samples.as_slice(), width, height)?)
-    }
-    render_pixels(view, width, height, mode, device)
-}
-
-fn render_cached(inout pixels: mem.Vec[UInt8], axes: FrameAxes, colors: Palette, size: Dimensions, mode: sdl.RenderMode, device: Result[gpu.Device, gpu.GpuError], profile: Bool, execution: io.Io, periodic: Bool) -> Result[(), DemoError] {
-    if mode == .Vulkan {
-        return match read device {
-            Ok(available) => write_gpu_pixels(&pixels, available, axes, colors, size.width, size.height, profile),
-            Err(error) => .Err(.Device(copy(error))),
-        }
-    }
-    write_cpu_pixels(&pixels, axes, colors, size.width, size.height, mode == .Simd, profile, execution: execution, periodic: periodic)?
-    .Ok(())
-}
-
 // Decide whether the extra per-pixel cycle proof is worth trying.
 fn probe_cycles(view: fractal.Viewport, size: Dimensions) -> Bool {
     var repeats = UInt64(0)
@@ -808,7 +756,6 @@ fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[P
                     samples = samples,
                     generation_ns = elapsed,
                     worker_limit = workers,
-                    supersample = false,
                     profile = profile,
                 }
                 &window.draw(previous.as_slice().flatten(), size.width, size.height, mode, stats)
@@ -825,11 +772,10 @@ fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[P
     )
 }
 
-fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -> Result[(), DemoError] {
+fn show_window(initial_mode: sdl.RenderMode, profile: Bool) -> Result[(), DemoError] {
     defer var window = sdl.Window.open()?
     defer let device = gpu.Device.open()
     defer var axes = empty_axes()
-    defer var samples: mem.Vec[UInt8] = mem.Vec.new()
     defer var pixels: mem.Vec[UInt8] = mem.Vec.new()
     var view_first: mem.Vec[Pixel] = mem.Vec.new()
     defer release_view_pixels(view_first)
@@ -896,36 +842,35 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
 
         wait_ms = 0
         let started = time.Instant.now()
-        let sample = sample_dimensions(drawable, supersample)
-        let key = (copy(view), copy(sample))
+        let key = (copy(view), copy(drawable))
         let refill = axes_for != .Some(copy(key))
         if refill {
-            prepare_coordinates(&axes, view, sample.width, sample.height)?
-            uniform_limit = !supersample && view.reaches_round_limit(sample.width, sample.height)
-            periodic = !uniform_limit && probe_cycles(view, sample)
+            prepare_coordinates(&axes, view, width, height)?
+            uniform_limit = view.reaches_round_limit(width, height)
+            periodic = !uniform_limit && probe_cycles(view, drawable)
             axes_for = .Some(key)
         }
-        let axes_ns = started.elapsed().nanoseconds()
-        if mode != .Vulkan && cpu_execution.is_none() {
-            cpu_execution = .Some(io.Loop.open(carriers: worker_limit).unwrap_or(io.system()))
+        if profile {
+            let axes_ns = started.elapsed().nanoseconds()
+            io.eprintln("Frame profile ns: axes {axes_ns}, axes rebuilt {refill}")
         }
-        let execution = copy(cpu_execution).unwrap_or(io.system())
-        if !supersample && mode != .Vulkan {
-            if profile {
-                io.eprintln("Frame profile ns: axes {axes_ns}, axes rebuilt {refill}")
+        if mode != .Vulkan {
+            if cpu_execution.is_none() {
+                cpu_execution = .Some(io.Loop.open(carriers: worker_limit).unwrap_or(io.system()))
             }
-            if view_size != .Some(copy(sample)) {
+            let execution = copy(cpu_execution).unwrap_or(io.system())
+            if view_size != .Some(copy(drawable)) {
                 resize_view_pixels(&view_first, width * height)?
                 resize_view_pixels(&view_second, width * height)?
-                view_size = .Some(copy(sample))
+                view_size = .Some(copy(drawable))
                 completed = .None
             }
             let kernel = FrameKernel { uniform_limit = uniform_limit, periodic = periodic, profile = profile }
             let work_started = time.Instant.now()
             let (presented, timing, finished) = if render_first {
-                draw_previous_while_writing(&view_first, view_second, &window, completed, axes, colors, sample, worker_limit, mode, kernel, execution)
+                draw_previous_while_writing(&view_first, view_second, &window, completed, axes, colors, drawable, worker_limit, mode, kernel, execution)
             } else {
-                draw_previous_while_writing(&view_second, view_first, &window, completed, axes, colors, sample, worker_limit, mode, kernel, execution)
+                draw_previous_while_writing(&view_second, view_first, &window, completed, axes, colors, drawable, worker_limit, mode, kernel, execution)
             }
             presented?
             if profile {
@@ -943,25 +888,17 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
             continue
         }
         completed = .None
-        render_cached(&samples, axes, colors, sample, mode, device, profile, execution, periodic)?
-        if profile {
-            io.eprintln("Frame profile ns: axes {axes_ns}, axes rebuilt {refill}")
+        match read device {
+            Ok(available) => write_gpu_pixels(&pixels, available, axes, colors, width, height, profile)?,
+            Err(error) => return .Err(.Device(copy(error))),
         }
-        if supersample {
-            let downsampled = time.Instant.now()
-            downsample_into(&pixels, samples.as_slice(), width, height)?
-            if profile {
-                let downsample_ns = downsampled.elapsed().nanoseconds()
-                io.eprintln("Frame profile ns: downsample {downsample_ns}")
-            }
-            let elapsed = started.elapsed().nanoseconds()
-            let stats = sdl.FrameStats { samples = sample.width * sample.height, generation_ns = elapsed, worker_limit = worker_limit, supersample = true, profile = profile }
-            &window.draw(pixels.as_slice(), width, height, mode, stats)?
-        } else {
-            let elapsed = started.elapsed().nanoseconds()
-            let stats = sdl.FrameStats { samples = sample.width * sample.height, generation_ns = elapsed, worker_limit = worker_limit, supersample = false, profile = profile }
-            &window.draw(samples.as_slice(), width, height, mode, stats)?
+        let stats = sdl.FrameStats {
+            samples = width * height,
+            generation_ns = started.elapsed().nanoseconds(),
+            worker_limit = worker_limit,
+            profile = profile,
         }
+        &window.draw(pixels.as_slice(), width, height, mode, stats)?
     }
     .Ok(())
 }
@@ -970,7 +907,6 @@ fn main() -> Result[UInt8, DemoError] {
     let args = env.args()
     var mode: sdl.RenderMode = .Vulkan
     var presentation: Option[sdl.Presentation] = .None
-    var supersample = false
     var profile = false
     for index in UInt64(1)..args.count() {
         let flag = args.at(index)
@@ -984,17 +920,15 @@ fn main() -> Result[UInt8, DemoError] {
             presentation = .Some(.Headless)
         } else if flag == .Some("--once") {
             presentation = .Some(.Once)
-        } else if flag == .Some("--supersample") {
-            supersample = true
         } else if flag == .Some("--profile") {
             profile = true
         } else {
-            io.eprintln("Usage: mandelbrot [--cpu | --simd] [--supersample] [--profile] [--once | --headless | --ascii]")
+            io.eprintln("Usage: mandelbrot [--cpu | --simd] [--profile] [--once | --headless | --ascii]")
             return .Ok(2)
         }
     }
     let output = presentation else {
-        show_window(mode, supersample, profile)?
+        show_window(mode, profile)?
         return .Ok(0)
     }
     let device: Result[gpu.Device, gpu.GpuError] = if mode == .Vulkan {
@@ -1003,7 +937,7 @@ fn main() -> Result[UInt8, DemoError] {
         .Err(.Unavailable)
     }
     defer let available = device
-    defer let pixels = window_pixels(fractal.Viewport.initial(), width, height, supersample, mode, available)?
+    defer let pixels = render_pixels(fractal.Viewport.initial(), width, height, mode, available)?
     sdl.show_rgba(pixels.as_slice(), width, height, output)?
     .Ok(0)
 }
@@ -1051,50 +985,6 @@ test "the GPU shader selects the expected colors" {
     .Ok(())
 }
 
-test "supersampling averages the four subpixels of each output channel" {
-    let samples: [UInt8; 32] = [
-        0,
-        0,
-        0,
-        255,
-        0,
-        8,
-        0,
-        255,
-        128,
-        32,
-        16,
-        255,
-        128,
-        32,
-        16,
-        255,
-        0,
-        16,
-        0,
-        255,
-        255,
-        24,
-        0,
-        255,
-        128,
-        32,
-        16,
-        255,
-        128,
-        32,
-        16,
-        255,
-    ]
-    let expected: [UInt8; 8] = [64, 12, 0, 255, 128, 32, 16, 255]
-    defer let filtered = downsample(samples.as_slice(), 2, 1).unwrap()
-    testing.assert_eq(filtered.length(), expected.length(), "the filtered extent changed")?
-    for index in UInt64(0)..expected.length() {
-        testing.assert_eq(filtered[index], expected[index], "the filter selected the wrong subpixels")?
-    }
-    .Ok(())
-}
-
 test "distinct escape counts have distinct palette colors" {
     for rounds in UInt64(1)..64 {
         let color = escape_rgba(rounds)
@@ -1104,13 +994,6 @@ test "distinct escape counts have distinct palette colors" {
         }
     }
     .Ok(())
-}
-
-test "window samples use the drawable and optional supersampling doubles each axis" {
-    let drawable = Dimensions { width = 1920, height = 1536 }
-    let doubled = Dimensions { width = 3840, height = 3072 }
-    testing.assert_eq(sample_dimensions(drawable, false), drawable, "normal rendering samples at drawable resolution")?
-    testing.assert_eq(sample_dimensions(drawable, true), doubled, "supersampling adds four samples per pixel")?
 }
 
 test "direct frame writes match the ordinary renderer across partial tiles and reuse" {

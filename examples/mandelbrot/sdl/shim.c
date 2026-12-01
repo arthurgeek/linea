@@ -177,7 +177,7 @@ int32_t mandelbrot_sdl_dimensions(uint64_t handle, uint64_t *width, uint64_t *he
 int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t length,
                             uint64_t width, uint64_t height, uint8_t mode,
                             uint64_t samples, uint64_t generation_ns, uint64_t worker_limit,
-                            uint8_t flags) {
+                            uint8_t profile) {
     static const char *modes[] = { "CPU", "Vulkan", "CPU SIMD" };
     MandelbrotWindow *view = (MandelbrotWindow *)(uintptr_t)handle;
     if (!pixels || !width || !height || width > INT_MAX / 4 || height > INT_MAX ||
@@ -228,11 +228,10 @@ int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t len
     SDL_snprintf(view->overlay, sizeof(view->overlay), "%s | %.1f render FPS | %.2f ms | %dx%d",
                  renderer, cadence_ns ? 1e9 / (double)cadence_ns : 0.0, (double)cadence_ns / 1e6,
                  drawable_width, drawable_height);
-    SDL_snprintf(view->detail, sizeof(view->detail), "Generate %.2f ms | Upload %.2f ms | %" PRIu64 " samples%s",
-                 (double)generation_ns / 1e6, (double)upload_ns / 1e6, samples,
-                 flags & 1 ? " (4x SSAA)" : "");
+    SDL_snprintf(view->detail, sizeof(view->detail), "Generate %.2f ms | Upload %.2f ms | %" PRIu64 " samples",
+                 (double)generation_ns / 1e6, (double)upload_ns / 1e6, samples);
     view->hud_dirty = true;
-    if (flags & 2) {
+    if (profile) {
         fprintf(stderr, "SDL profile ns: upload %" PRIu64 ", present %" PRIu64 ", total frame %" PRIu64
                 " | %dx%d drawable | %" PRIu64 " samples\n",
                 upload_ns, present_ns, frame_ns, drawable_width, drawable_height, samples);
@@ -350,18 +349,6 @@ uint8_t mandelbrot_frame_matches(uint64_t handle, const uint8_t *source, uint64_
     const bool equal = memcmp(frame->pixels, source, (size_t)length) == 0;
     frame_unlock(frame, all_frame_stripes);
     return equal;
-}
-
-int32_t mandelbrot_sdl_draw_frame(uint64_t window, uint64_t handle, uint8_t mode,
-                                  uint64_t samples, uint64_t generation_ns, uint64_t worker_limit,
-                                  uint8_t flags) {
-    MandelbrotFrame *frame = (MandelbrotFrame *)(uintptr_t)handle;
-    frame_lock(frame, all_frame_stripes);
-    int32_t result = mandelbrot_sdl_draw(window, frame->pixels, frame->pitch * frame->height,
-                                         frame->width, frame->height, mode, samples, generation_ns,
-                                         worker_limit, flags);
-    frame_unlock(frame, all_frame_stripes);
-    return result;
 }
 
 static int32_t pointer_event(MandelbrotWindow *view, float x, float y, bool position,
