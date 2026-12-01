@@ -20771,6 +20771,49 @@ test "lane function vector emitter materializes every general DAG and branch rec
     try checkLaneFunctionRecipes(checkLaneVectorRecipes);
 }
 
+test "divergent lane emitter yields the packet's remaining budget on the backedge" {
+    const mir = @import("../mir/mir.zig");
+    const lanes = @import("../backend/lane_functions.zig");
+    const emitter = @import("../backend/lane_vector.zig");
+    var prefix = try LibraryPrefix.init(testing.allocator);
+    defer prefix.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var sink = Sink.init(gpa);
+    const source = try source_mod.readFileAlloc(testing.io, gpa, "tests/cmd/fixtures/lane_regions/divergent_replay.lin");
+    var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
+    defer semantics.deinit(gpa);
+    try testing.expect(!sink.hasErrors());
+    var module = (try @import("../mir/lower.zig").lowerProgram(gpa, &semantics.expanded, &semantics.res, &semantics.typing, &semantics.disposals, &sink, .program)) orelse return error.TestUnexpectedResult;
+    defer module.deinit(gpa);
+    const ast = &semantics.expanded.ast;
+    const owner: mir.FunctionId = for (module.origins, 0..) |origin, ordinal| {
+        if (origin.decl != .none and std.mem.eql(u8, ast.tokenText(ast.declName(origin.decl)), "count_down")) break .at(@intCast(ordinal));
+    } else return error.MissingDivergentHelper;
+    var report = try lanes.analyze(gpa, &module, owner, &.{.varying}, .{});
+    defer report.deinit();
+    try testing.expect(report.outcome == .accepted);
+    try testing.expect(report.plans[report.recipes[report.roots[0].index()].plan.index()].divergent != null);
+
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    try emitter.emitScoped(gpa, &output.writer, &module, &report, 4, .{ .function = owner, .header = module.functionOf(owner).entry }, true);
+    const charge = "%div_remaining = arith.subi %div_body3, %div_one : i64";
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, output.written(), charge));
+    const start = std.mem.indexOf(u8, output.written(), "scf.yield ") orelse return error.MissingDivergentBackedge;
+    const operands = output.written()[start + "scf.yield ".len ..];
+    const end = std.mem.indexOf(u8, operands, " : ") orelse return error.MissingDivergentBackedgeTypes;
+    var carried = std.mem.splitSequence(u8, operands[0..end], ", ");
+    _ = carried.next() orelse return error.MissingActivityMask;
+    _ = carried.next() orelse return error.MissingDivergentResult;
+    try testing.expectEqualStrings("%div_body2", carried.next() orelse return error.MissingFailureMask);
+    try testing.expectEqualStrings("%div_remaining", carried.next() orelse return error.MissingDivergentBudget);
+    try testing.expect(carried.next() != null);
+    try testing.expect(carried.next() != null);
+    try testing.expectEqual(null, carried.next());
+}
+
 fn checkLaneVectorRecipes(gpa: std.mem.Allocator, module: *const @import("../mir/mir.zig").Module, report: *const @import("../backend/lane_functions.zig").Report, _: *const Semantics) anyerror!void {
     const emitter = @import("../backend/lane_vector.zig");
     var output: std.Io.Writer.Allocating = .init(gpa);
