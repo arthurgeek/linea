@@ -6,7 +6,7 @@ short row with a tail, a complete frame and the CPU SDL path.
   $ fixtures="$LINEA_ROOT/tests/cmd/fixtures/lane_regions"
   $ linea dump-mlir --target=host --scope=all "$example" > frame.mlir
   $ grep -Eq '%(div|pair)_result:[0-9]+ = scf.while' frame.mlir
-  $ grep -Eq 'vector[.]reduction <or>, %(div_test0|p0_t[0-9]+) : vector<[0-9]+xi32> into i32' frame.mlir
+  $ grep -Eq 'vector[.]reduction <(or|maxui)>, %(div_test0|p0_t[0-9]+) : vector<[0-9]+xi32> into i32' frame.mlir
   $ grep -Eq 'scf.yield .*vector<[0-9]+xf32>' frame.mlir
   $ awk -v window=1 -f "$fixtures/mandelbrot_benchmarks.awk" frame.mlir
   $ sed 's/Float32/Float64/g' "$fixtures/divergent_updates.lin" > divergent_f64.lin

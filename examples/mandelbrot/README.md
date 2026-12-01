@@ -14,10 +14,12 @@ cardioid and period-2 bulb.
 - Press **Escape** or close the window to quit.
 
 The HUD reports the active backend, CPU worker limit, physical drawable size,
-sample count, and generation and upload times. Render FPS is the reciprocal
-of the last completed frame's generation, upload, and presentation time.
-The renderer generates native-resolution frames continuously while the window
-is visible. Rendering pauses when minimized.
+sample count, and generation and upload times. Render FPS measures the
+interval between presentations of newly computed frames. At native resolution,
+CPU rendering uses two framebuffers so workers can compute the next frame
+while SDL uploads and presents the previous one. The renderer generates
+native-resolution frames continuously while the window is visible. Rendering
+pauses when minimized.
 
 The development shell supplies SDL3 and the Vulkan tools. From the repository
 root with a built Linea compiler, run:
@@ -223,6 +225,21 @@ replaced the bitwise OR reduction. In three matched LLVM-level trials, the
 100× boundary improved from 96.55–100.96 FPS to 101.58–102.52 FPS. The
 deepest-boundary cadence ranges overlapped at 61.09–62.77 FPS and
 62.42–63.12 FPS respectively.
+
+Two retained CPU framebuffers let SDL upload and present one completed
+frame while the workers compute the next. At 1920 × 1536, two matched
+runs per build measured the interval between presentations of freshly
+computed frames.
+
+| Viewport | Serial mean cadence | Overlapped mean cadence | Overlapped interval p90 |
+| --- | ---: | ---: | ---: |
+| Initial | 119.89–119.94 FPS | 119.89–120.02 FPS | 8.87–8.94 ms |
+| Boundary 100× | 101.54–102.12 FPS | 119.90–120.16 FPS | 8.75–9.01 ms |
+| Boundary 2,400× | 62.11–62.71 FPS | 68.67–69.91 FPS | 16.57–16.85 ms |
+
+The deepest view still takes about 14 ms to generate each frame. The
+overlap reduces the time between frames by moving most of the upload
+off that interval.
 
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from

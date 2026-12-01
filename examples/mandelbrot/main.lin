@@ -336,19 +336,31 @@ fn append_rows(inout pixels: mem.Vec[UInt8], blocks: mem.Vec[PixelWork], width: 
     .Ok(())
 }
 
-fn map_on[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R](sink work: mem.Vec[T], sink transform: F, execution: io.Io) -> mem.Vec[R] {
+fn map_on_while[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R, H, Present: inout fn() -> H](sink work: mem.Vec[T], sink transform: F, execution: io.Io, inout present: Present) -> (mem.Vec[R], H, time.Instant) {
     if execution == io.inherited || execution == io.current() {
-        return task.map(work, transform)
+        let mapped = task.map(work, transform)
+        let finished = time.Instant.now()
+        return (mapped, &present(), finished)
     }
-    let coordinator = sink [sink transform = copy(transform)] |sink me: Chan[Recv[mem.Vec[T], Send[mem.Vec[R], End]]]| {
+    let coordinator = sink [sink transform = copy(transform)] |sink me: Chan[Recv[mem.Vec[T], Send[(mem.Vec[R], time.Instant), End]]]| {
         let (queued, reply) = me.recv()
-        reply.send(task.map(queued, transform)).close()
+        let mapped = task.map(queued, transform)
+        reply.send((mapped, time.Instant.now())).close()
     }
     let started = task.start(coordinator, on: execution) else |_error| {
-        return task.map(work, transform)
+        let mapped = task.map(work, transform)
+        let finished = time.Instant.now()
+        return (mapped, &present(), finished)
     }
-    let (mapped, done) = started.send(work).recv()
+    let queued = started.send(work)
+    let presented = &present()
+    let ((mapped, finished), done) = queued.recv()
     done.close()
+    (mapped, presented, finished)
+}
+
+fn map_on[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R](sink work: mem.Vec[T], sink transform: F, execution: io.Io) -> mem.Vec[R] {
+    let (mapped, _, _) = map_on_while(work, transform, execution, || ())
     mapped
 }
 
@@ -435,7 +447,7 @@ fn sampled_rows(height: UInt64, mirror_rows: Bool) -> UInt64 {
     }
 }
 
-fn write_cpu_frame(frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, size: Dimensions, simd: Bool, profile: Bool, execution: io.Io, mirror_rows: Bool) -> Result[(), mem.Oom] {
+fn write_cpu_frame_while[H, Present: inout fn() -> H](frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, size: Dimensions, simd: Bool, profile: Bool, execution: io.Io, mirror_rows: Bool, inout present: Present) -> Result[(H, time.Instant), mem.Oom] {
     let start = time.Instant.now()
     let tiles = axes.real.length()
     let rows = sampled_rows(size.height, mirror_rows)
@@ -452,16 +464,18 @@ fn write_cpu_frame(frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, siz
         },
     )?
     let mapped = time.Instant.now()
-    defer let times = map_on(
+    let (times, presented, finished) = map_on_while(
         work,
         [sink colors = copy(colors), sink simd = simd, sink profile = profile, sink mirror_rows = mirror_rows] |sink item| {
             write_direct_tile(item, colors, simd, profile, mirror_rows)
         },
         execution,
+        &present,
     )
+    defer times.release()
     if profile {
         let work_ns = mapped.since(start).nanoseconds()
-        let task_ns = mapped.elapsed().nanoseconds()
+        let task_ns = finished.since(mapped).nanoseconds()
         var escape_ns = UInt64(0)
         var palette_ns = UInt64(0)
         for index in UInt64(0)..times.length() {
@@ -470,6 +484,11 @@ fn write_cpu_frame(frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, siz
         }
         io.eprintln("CPU profile ns: prepare work {work_ns}, task wall {task_ns}, escape worker sum {escape_ns}, palette worker sum {palette_ns}, direct tile writes")
     }
+    .Ok((presented, finished))
+}
+
+fn write_cpu_frame(frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, size: Dimensions, simd: Bool, profile: Bool, execution: io.Io, mirror_rows: Bool) -> Result[(), mem.Oom] {
+    let _ = write_cpu_frame_while(frame, axes, colors, size, simd, profile, execution, mirror_rows, || ())?
     .Ok(())
 }
 
@@ -544,7 +563,10 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
     defer var axes = empty_axes()
     defer var samples: mem.Vec[UInt8] = mem.Vec.new()
     defer var pixels: mem.Vec[UInt8] = mem.Vec.new()
-    defer var direct_frame = sdl.FrameBuffer.empty()
+    defer var direct_first = sdl.FrameBuffer.empty()
+    defer var direct_second = sdl.FrameBuffer.empty()
+    var render_first = true
+    var completed: Option[(UInt64, UInt64, sdl.RenderMode)] = .None
     var direct_size: Option[Dimensions] = .None
     let colors = make_palette()
     var axes_for: Option[(fractal.Viewport, Dimensions)] = .None
@@ -616,17 +638,53 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
         let execution = copy(cpu_execution).unwrap_or(io.system())
         if !supersample && mode != .Vulkan {
             if direct_size != .Some(copy(sample)) {
-                &direct_frame.resize(width, height)?
+                &direct_first.resize(width, height)?
+                &direct_second.resize(width, height)?
                 direct_size = .Some(copy(sample))
+                completed = .None
             }
-            // Conjugate coordinates have identical escape counts.
+            let (target, previous) = if render_first {
+                (borrow direct_first, borrow direct_second)
+            } else {
+                (borrow direct_second, borrow direct_first)
+            }
             let mirror_rows = view.reflects_rows()
-            write_cpu_frame(direct_frame, axes, colors, sample, mode == .Simd, profile, execution, mirror_rows)?
-            let elapsed = started.elapsed().nanoseconds()
-            let stats = sdl.FrameStats { samples = width * sampled_rows(height, mirror_rows), generation_ns = elapsed, worker_limit = worker_limit, supersample = false, profile = profile }
-            &window.draw_frame(direct_frame, mode, stats)?
+            let samples_drawn = width * sampled_rows(height, mirror_rows)
+            let (present, finished) = write_cpu_frame_while(
+                *target,
+                axes,
+                colors,
+                sample,
+                mode == .Simd,
+                profile,
+                execution,
+                mirror_rows,
+                inout [inout window, previous, completed, mode, worker_limit, profile] || -> Result[(), sdl.WindowError] {
+                    match copy(completed) {
+                        Some((samples_drawn, elapsed, completed_mode)) => {
+                            if completed_mode != mode {
+                                return .Ok(())
+                            }
+                            let stats = sdl.FrameStats {
+                                samples = samples_drawn,
+                                generation_ns = elapsed,
+                                worker_limit = worker_limit,
+                                supersample = false,
+                                profile = profile,
+                            }
+                            &window.draw_frame(*previous, completed_mode, stats)
+                        },
+                        None => .Ok(()),
+                    }
+                },
+            )?
+            present?
+            let elapsed = finished.since(started).nanoseconds()
+            completed = .Some((samples_drawn, elapsed, mode))
+            render_first = !render_first
             continue
         }
+        completed = .None
         render_cached(&samples, axes, colors, sample, mode, device, profile, execution)?
         if profile {
             io.eprintln("Frame profile ns: axes {axes_ns}, axes rebuilt {refill}")
@@ -836,4 +894,23 @@ test "a reused output drops the previous frame's row tails" {
     defer let expected_reset = cpu_pixels(initial, 5, 3, false).unwrap()
     testing.assert_eq(output.as_slice(), expected_reset.as_slice(), "overwriting a frame of the same size left old pixels")?
     .Ok(())
+}
+
+test "work overlap runs once and preserves the mapped result" {
+    let execution = io.Loop.open(carriers: env.available_parallelism()).unwrap()
+    let values = mem.Vec.from_fn(5, |index| index + 1).unwrap()
+    var visits = UInt64(0)
+    let (mapped, observed, _) = map_on_while(
+        values,
+        |sink value| value * 2,
+        execution,
+        inout [inout visits] || {
+            visits += 1
+            visits
+        },
+    )
+    defer mapped.release()
+    testing.assert_eq(observed, UInt64(1), "the overlapped operation lost its result")?
+    testing.assert_eq(visits, UInt64(1), "the overlapped operation ran at the wrong frequency")?
+    testing.assert_eq(mapped.as_slice(), [UInt64(2), 4, 6, 8, 10].as_slice(), "overlap changed the mapped results")?
 }

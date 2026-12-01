@@ -80,6 +80,7 @@ typedef struct {
     SDL_Texture *texture;
     uint64_t texture_width;
     uint64_t texture_height;
+    uint64_t last_frame_finished;
     SDL_WindowID id;
     uint8_t mode;
     bool watched;
@@ -219,10 +220,13 @@ int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t len
     view->mode = mode;
     uint64_t present_started = SDL_GetTicksNS();
     if (!draw_window(view)) return 2;
-    uint64_t present_ns = SDL_GetTicksNS() - present_started;
+    uint64_t finished = SDL_GetTicksNS();
+    uint64_t present_ns = finished - present_started;
     uint64_t frame_ns = generation_ns + upload_ns + present_ns;
+    uint64_t cadence_ns = view->last_frame_finished ? finished - view->last_frame_finished : frame_ns;
+    view->last_frame_finished = finished;
     SDL_snprintf(view->overlay, sizeof(view->overlay), "%s | %.1f render FPS | %.2f ms | %dx%d",
-                 renderer, frame_ns ? 1e9 / (double)frame_ns : 0.0, (double)frame_ns / 1e6,
+                 renderer, cadence_ns ? 1e9 / (double)cadence_ns : 0.0, (double)cadence_ns / 1e6,
                  drawable_width, drawable_height);
     SDL_snprintf(view->detail, sizeof(view->detail), "Generate %.2f ms | Upload %.2f ms | %" PRIu64 " samples%s",
                  (double)generation_ns / 1e6, (double)upload_ns / 1e6, samples,
