@@ -96,6 +96,13 @@ On the M1 Pro with `-O3`, the framebuffer cases measured:
 | Initial | 24.321 ms | 6.125 ms |
 | Maximum-zoom boundary | | 26.977 ms |
 
+In two matched scheduling pairs at the boundary, the existing task map
+measured 32.06–32.84 ms, and handing out its existing smaller chunks from
+the start measured 33.63–33.71 ms. In a second comparison, dispatching
+four rows at a time measured 30.91–31.22 ms against a 28.87–29.54 ms control.
+The experiments used the retained framebuffer path and the same task
+transport throughout.
+
 At that size, the retained-output SIMD case on the eight-worker M1 Pro took
 21.49 ms with per-frame OS threads and 14.07 ms with reused fiber carriers.
 Both runs used the integer palette and interior shortcuts. The timings
