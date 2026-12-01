@@ -634,9 +634,9 @@ fn resize_view_pixels(inout output: mem.Vec[Pixel], length: UInt64) -> Result[()
     .Ok(())
 }
 
-// Use multiple ready row ranges per carrier so that a long orbit in one
-// range does not leave the faster carriers without a range to run.
-let batches_per_worker: UInt64 = 4
+// Keep several row ranges ready per carrier so longer orbits do not
+// leave the faster carriers idle. The number of carriers is automatic.
+let batches_per_worker: UInt64 = 12
 
 @copyable
 struct FrameKernel {
@@ -1217,14 +1217,15 @@ test "joined framebuffer views preserve scalar pixels across resize and mode cha
     let sizes = [Dimensions { width = 539, height = 17 }, Dimensions { width = 7, height = 3 }]
     var output: mem.Vec[Pixel] = mem.Vec.new()
     defer release_view_pixels(output)
-    let execution = io.Loop.open(carriers: 4).unwrap()
+    let workers: UInt64 = 4
+    let execution = io.Loop.open(carriers: workers).unwrap()
     for size in sizes {
         defer let axes = frame_coordinates(view, size.width, size.height).unwrap()
         defer let expected = cpu_pixels(view, size.width, size.height, false).unwrap()
         resize_view_pixels(&output, size.width * size.height).unwrap()
         for simd in [false, true] {
             let kernel = FrameKernel { simd = simd, periodic = false, profile = simd }
-            let _ = fill_frame_views(&output, axes, make_palette(), size, 16, kernel, execution)
+            let _ = fill_frame_views(&output, axes, make_palette(), size, workers * batches_per_worker, kernel, execution)
             testing.assert_eq(output.as_slice().flatten(), expected.as_slice(), "a concurrent view wrote the wrong pixels")?
         }
     }

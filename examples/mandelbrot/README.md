@@ -302,18 +302,24 @@ measurements.
 
 Two later quiet window runs of the current renderer measured 102.68–102.78
 FPS at the 2,400× boundary, with 9.54–9.56 ms median generation and a
-10.99–11.24 ms frame-cadence p90. A prototype that lent disjoint framebuffer
+10.99–11.24 ms p90 between frame log arrivals. A prototype that lent disjoint framebuffer
 regions directly to workers measured 108.76–108.98 FPS with four row batches
 per available worker. Median generation was 9.16–9.18 ms and the
-frame-cadence p90 was 12.49–13.35 ms. Both paths stayed near 120 FPS at the
+p90 between frame log arrivals was 12.49–13.35 ms. Both paths stayed near 120 FPS at the
 100× boundary and at the 2,400× period-3 bulb.
 
 Two matched runs after integrating whole-pixel stores into the window
 measured 107.45–113.26 FPS at the 2,400× boundary, with 8.79–9.04 ms median
 generation. The tile-copy controls measured 100.76–102.84 FPS and
-9.51–9.63 ms median generation. Frame-cadence p90 increased from
+9.51–9.63 ms median generation. The p90 between frame log arrivals increased from
 11.12–11.95 ms to 13.45–14.03 ms. Both other tested views remained near
 120 FPS.
+
+A later scheduling sweep used SDL's own presentation timestamps. At the
+2,400× boundary, four row batches per available worker measured
+112.00–112.42 FPS, with a presentation-interval p90 of 9.17–9.21 ms.
+Twelve batches measured 113.97–114.38 FPS and 8.89–9.00 ms p90.
+The 100× boundary stayed near 120 FPS throughout.
 
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from
