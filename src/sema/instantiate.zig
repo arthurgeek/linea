@@ -10761,7 +10761,10 @@ const RequestProfileBuilder = struct {
                             try frame.dependencies.append(self.gpa, .{ .field = .{ .parent = template, .step = query.step } });
                         } else {
                             const environment = self.environments.items[@intFromEnum(family.environment) - 1];
-                            const argument = flow.views.by_fact.get(family.arguments[recurrence.parameter]).?;
+                            const argument = flow.views.by_fact.get(family.arguments[recurrence.parameter]) orelse {
+                                frame.direct = try self.annotation(try self.unavailable(child), child, fixed);
+                                return;
+                            };
                             try frame.dependencies.append(self.gpa, .{ .source = .{ .view = argument, .owner = environment.owner, .environment = family.environment } });
                             frame.project_after = true;
                         }
