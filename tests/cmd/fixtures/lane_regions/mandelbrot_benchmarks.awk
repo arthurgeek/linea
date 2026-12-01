@@ -72,9 +72,13 @@ END {
         entry = find_callee("@source.main", "^@source[.]show_window([.]instance[0-9]+)?$", 0)
         worker = find_callee(entry, "^@source[.]color_work([.]instance[0-9]+)?$", 0)
         packed = find_callee(worker, "^@linea[.]lanes[.]", 1)
+        periodic = find_callee(worker, "^@source[.]escape_tile_periodic([.]instance[0-9]+)?$", 0)
+        periodic_packed = find_callee(periodic, "^@linea[.]lanes[.]", 1)
         if (packed == "")
             print "window worker does not reach the packed escape recurrence" > "/dev/stderr"
-        exit (packed == "")
+        if (periodic_packed == "")
+            print "window worker does not reach the packed periodic escape recurrence" > "/dev/stderr"
+        exit (packed == "" || periodic_packed == "")
     }
     ok = check("Mandelbrot CPU contiguous", 0)
     ok = check("Mandelbrot CPU four workers contiguous rows", 0) && ok

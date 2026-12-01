@@ -205,6 +205,14 @@ fn escape_tile(real: RealTile, imaginary: Float32) -> [UInt8; tile_width] {
     escapes
 }
 
+fn escape_tile_periodic(real: RealTile, imaginary: Float32) -> [UInt8; tile_width] {
+    var escapes: [UInt8; tile_width] = mem.filled(0)
+    for x in UInt64(0)..tile_width {
+        escapes[x] = UInt8(fractal.visible_escape_rounds_periodic(real[x], imaginary))
+    }
+    escapes
+}
+
 struct RowWork {
     real: RealTile,
     imaginary: [Float32; rows_per_work],
@@ -260,7 +268,7 @@ fn for_each_column[F: inout fn(index: UInt64)](columns: UInt64, inout apply: F) 
     }
 }
 
-fn color_work(sink work: RowWork, colors: Palette, simd: Bool, profile: Bool) -> PixelWork {
+fn color_work(sink work: RowWork, colors: Palette, simd: Bool, profile: Bool, periodic: Bool = false) -> PixelWork {
     let RowWork { real, imaginary, rows, columns } = work
     var bytes: [UInt8; bytes_per_work] = mem.filled(0)
     var escape_ns = UInt64(0)
@@ -279,7 +287,11 @@ fn color_work(sink work: RowWork, colors: Palette, simd: Bool, profile: Bool) ->
         }
         let escapes = if simd {
             let requested: @simd [Float32; tile_width] = copy(real)
-            escape_tile(requested, imaginary[row])
+            if periodic {
+                escape_tile_periodic(requested, imaginary[row])
+            } else {
+                escape_tile(requested, imaginary[row])
+            }
         } else {
             escape_tile(real, imaginary[row])
         }
@@ -428,11 +440,11 @@ struct TileTiming {
     palette_ns: UInt64,
 }
 
-fn write_direct_tile(sink work: DirectWork, colors: Palette, simd: Bool, profile: Bool, mirror_rows: Bool) -> TileTiming {
+fn write_direct_tile(sink work: DirectWork, colors: Palette, simd: Bool, profile: Bool, mirror_rows: Bool, periodic: Bool) -> TileTiming {
     let DirectWork { tile, writer, x, y } = work
     let columns = tile.columns
     let rows = tile.rows
-    let block = color_work(tile, colors, simd, profile)
+    let block = color_work(tile, colors, simd, profile, periodic)
     writer.write(x, y, columns, rows, block.bytes.as_slice(), bytes_per_row, mirror_rows)
     writer.release()
     let PixelWork { bytes: _, escape_ns, palette_ns } = block
@@ -465,7 +477,7 @@ fn distributed_band(slot: UInt64, bands: UInt64, streams: UInt64) -> UInt64 {
     stream * complete + offset + slot / streams
 }
 
-fn write_cpu_frame_while[H, Present: inout fn() -> H](frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, size: Dimensions, simd: Bool, profile: Bool, execution: io.Io, mirror_rows: Bool, inout present: Present) -> Result[(H, time.Instant), mem.Oom] {
+fn write_cpu_frame_while[H, Present: inout fn() -> H](frame: sdl.FrameBuffer, axes: FrameAxes, colors: Palette, size: Dimensions, simd: Bool, profile: Bool, execution: io.Io, mirror_rows: Bool, inout present: Present, periodic: Bool = false) -> Result[(H, time.Instant), mem.Oom] {
     let start = time.Instant.now()
     let tiles = axes.real.length()
     let rows = sampled_rows(size.height, mirror_rows)
@@ -492,8 +504,8 @@ fn write_cpu_frame_while[H, Present: inout fn() -> H](frame: sdl.FrameBuffer, ax
     let mapped = time.Instant.now()
     let (times, presented, finished) = map_on_while(
         work,
-        [sink colors = copy(colors), sink simd = simd, sink profile = profile, sink mirror_rows = mirror_rows] |sink item| {
-            write_direct_tile(item, colors, simd, profile, mirror_rows)
+        [sink colors = copy(colors), sink simd = simd, sink profile = profile, sink mirror_rows = mirror_rows, sink periodic = periodic] |sink item| {
+            write_direct_tile(item, colors, simd, profile, mirror_rows, periodic)
         },
         execution,
         &present,
@@ -583,6 +595,21 @@ fn render_cached(inout pixels: mem.Vec[UInt8], axes: FrameAxes, colors: Palette,
     }
 }
 
+// Decide whether the extra per-pixel cycle proof is worth trying.
+fn probe_cycles(view: fractal.Viewport, size: Dimensions) -> Bool {
+    var repeats = UInt64(0)
+    for y in UInt64(0)..4 {
+        let imaginary = view.imaginary((2 * y + 1) * size.height / 8, size.height)
+        for x in UInt64(0)..4 {
+            let real = view.real((2 * x + 1) * size.width / 8, size.width, size.height)
+            if !fractal.in_analytic_interior(real, imaginary) && fractal.repeats_after_three(real, imaginary) {
+                repeats += 1
+            }
+        }
+    }
+    repeats >= 12
+}
+
 fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -> Result[(), DemoError] {
     defer var window = sdl.Window.open()?
     defer let device = gpu.Device.open()
@@ -595,6 +622,7 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
     var completed: Option[(UInt64, UInt64, sdl.RenderMode)] = .None
     var direct_size: Option[Dimensions] = .None
     let colors = make_palette()
+    var periodic = false
     var axes_for: Option[(fractal.Viewport, Dimensions)] = .None
     let worker_limit = env.available_parallelism()
     var cpu_execution: Option[io.Io] = .None
@@ -655,6 +683,7 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
         let refill = axes_for != .Some(copy(key))
         if refill {
             prepare_coordinates(&axes, view, sample.width, sample.height)?
+            periodic = probe_cycles(view, sample)
             axes_for = .Some(key)
         }
         let axes_ns = started.elapsed().nanoseconds()
@@ -703,6 +732,7 @@ fn show_window(initial_mode: sdl.RenderMode, supersample: Bool, profile: Bool) -
                         None => .Ok(()),
                     }
                 },
+                periodic: periodic,
             )?
             present?
             let elapsed = finished.since(started).nanoseconds()
@@ -958,6 +988,26 @@ test "distributed bands visit every partial and complete stream once" {
                 seen[band] = true
             }
         }
+    }
+    .Ok(())
+}
+
+test "exact cycles preserve the direct framebuffer for repeating and escaping lanes" {
+    let size = Dimensions { width = 259, height = 199 }
+    let bulb = fractal.Viewport { center_real = -0.1225611668766536, center_imaginary = 0.7448617666197442, span = 0.001 }
+    let boundary = fractal.Viewport { center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.001 }
+    let central_bulb = fractal.Viewport { center_real = 0.0, center_imaginary = 0.0, span = 0.001 }
+    testing.assert(probe_cycles(bulb, size) && !probe_cycles(boundary, size), "the cycle probe did not separate the two workloads")?
+    testing.assert(!probe_cycles(central_bulb, size), "the cycle probe chose extra work for the analytical interior")?
+    let execution = io.Loop.open(carriers: env.available_parallelism()).unwrap()
+    let colors = make_palette()
+    defer var frame = sdl.FrameBuffer.empty()
+    &frame.resize(size.width, size.height).unwrap()
+    for view in [bulb, boundary] {
+        defer let axes = frame_coordinates(view, size.width, size.height).unwrap()
+        let _ = write_cpu_frame_while(frame, axes, colors, size, true, false, execution, false, || (), periodic: true).unwrap()
+        defer let expected = cpu_pixels(view, size.width, size.height, false).unwrap()
+        testing.assert(frame.matches(expected.as_slice()), "the exact cycle check changed a pixel")?
     }
     .Ok(())
 }

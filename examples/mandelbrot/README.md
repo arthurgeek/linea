@@ -84,8 +84,8 @@ vector. The framebuffer CPU and SIMD cases call the interactive renderer's
 `write_cpu_frame`, retaining the axes, palette, framebuffer and CPU carriers
 between frames. They compute every row, including at the initial viewport.
 The boundary case uses the maximum-zoom viewport described below. The
-period-3 bulb case covers another maximum-zoom viewport, where every pixel
-executes all 64 recurrence steps with the current kernel. Each framebuffer
+period-3 bulb case covers another maximum-zoom viewport, where the benchmark
+kernel executes all 64 recurrence steps for every pixel. Each framebuffer
 case runs five warmups and 30 measured frames, with SDL upload and
 presentation outside the benchmark.
 
@@ -270,6 +270,21 @@ workload. In two runs at the same resolution and with the compiler suite
 still active, generation took 12.53–12.79 ms and frame cadence was
 76.90–77.25 FPS. The same build measured 89.32–92.30 FPS at the
 maximum-zoom boundary in the runs immediately before and after.
+
+The interactive CPU SIMD renderer checks 16 samples when the viewport
+or drawable changes. It tries cycle detection when at least 12 samples
+repeat and fall outside the regions covered by the analytical shortcut.
+Each pixel must separately prove that both Float32 components repeat
+bit for bit at steps eight and eleven and that the orbit has stayed in
+the escape disk. A proven cycle yields the 64-step color. Other points
+use the usual escape calculation.
+
+In two matched native-resolution runs, the interactive cycle check reduced
+period-3 generation from 12.32–12.68 ms to 6.53–6.61 ms. Actual window
+cadence rose from 76.92–80.31 FPS to approximately 120 FPS. The boundary
+probe kept using the usual escape calculation and measured 92.03–92.83 FPS
+on the same build. A separate compiler suite was active during these
+measurements.
 
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from

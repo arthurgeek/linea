@@ -26,16 +26,71 @@ pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
     rounds
 }
 
-pub fn visible_escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
+pub fn in_analytic_interior(real: Float32, imaginary: Float32) -> Bool {
     let a = real - 0.25
     let y_squared = imaginary * imaginary
     let q = a * a + y_squared
     let b = real + 1.0
     // Leave a margin around the analytical boundaries for Float32 rounding.
-    if q * (q + a) < 0.25 * y_squared - 0.0000001 || b * b + y_squared < 0.0625 - 0.0000001 {
+    q * (q + a) < 0.25 * y_squared - 0.0000001 || b * b + y_squared < 0.0625 - 0.0000001
+}
+
+pub fn visible_escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
+    if in_analytic_interior(real, imaginary) {
         return round_limit()
     }
     escape_rounds(real, imaginary)
+}
+
+// Keep the recurrence operations in the same order as escape_rounds.
+fn real_step(zr: Float32, zi: Float32, real: Float32) -> Float32 {
+    zr * zr - zi * zi + real
+}
+
+fn imaginary_step(zr: Float32, zi: Float32, imaginary: Float32) -> Float32 {
+    2.0 * zr * zi + imaginary
+}
+
+fn in_escape_disk(zr: Float32, zi: Float32) -> Bool {
+    zr * zr + zi * zi <= 4.0
+}
+
+// The first eight steps allow an orbit to settle. A state repeated three
+// steps later determines the same future orbit, provided every state in
+// the prefix was inside the escape disk.
+pub fn repeats_after_three(real: Float32, imaginary: Float32) -> Bool {
+    let r0 = Float32(0.0)
+    let i0 = Float32(0.0)
+    let r1 = real_step(r0, i0, real)
+    let i1 = imaginary_step(r0, i0, imaginary)
+    let r2 = real_step(r1, i1, real)
+    let i2 = imaginary_step(r1, i1, imaginary)
+    let r3 = real_step(r2, i2, real)
+    let i3 = imaginary_step(r2, i2, imaginary)
+    let r4 = real_step(r3, i3, real)
+    let i4 = imaginary_step(r3, i3, imaginary)
+    let r5 = real_step(r4, i4, real)
+    let i5 = imaginary_step(r4, i4, imaginary)
+    let r6 = real_step(r5, i5, real)
+    let i6 = imaginary_step(r5, i5, imaginary)
+    let r7 = real_step(r6, i6, real)
+    let i7 = imaginary_step(r6, i6, imaginary)
+    let r8 = real_step(r7, i7, real)
+    let i8 = imaginary_step(r7, i7, imaginary)
+    let r9 = real_step(r8, i8, real)
+    let i9 = imaginary_step(r8, i8, imaginary)
+    let r10 = real_step(r9, i9, real)
+    let i10 = imaginary_step(r9, i9, imaginary)
+    let r11 = real_step(r10, i10, real)
+    let i11 = imaginary_step(r10, i10, imaginary)
+    r8.to_bits() == r11.to_bits() && i8.to_bits() == i11.to_bits() && in_escape_disk(r1, i1) && in_escape_disk(r2, i2) && in_escape_disk(r3, i3) && in_escape_disk(r4, i4) && in_escape_disk(r5, i5) && in_escape_disk(r6, i6) && in_escape_disk(r7, i7) && in_escape_disk(r8, i8) && in_escape_disk(r9, i9) && in_escape_disk(r10, i10) && in_escape_disk(r11, i11)
+}
+
+pub fn visible_escape_rounds_periodic(real: Float32, imaginary: Float32) -> Float32 {
+    if repeats_after_three(real, imaginary) {
+        return round_limit()
+    }
+    visible_escape_rounds(real, imaginary)
 }
 
 pub fn escape_row[let count: UInt64](real: [Float32; count], imaginary: Float32) -> [Float32; count] {
