@@ -83,9 +83,11 @@ The original window cases measure RGBA generation and assembly into a
 vector. The framebuffer CPU and SIMD cases call the interactive renderer's
 `write_cpu_frame`, retaining the axes, palette, framebuffer and CPU carriers
 between frames. They compute every row, including at the initial viewport.
-The boundary case uses the maximum-zoom viewport described below. Each
-framebuffer case runs five warmups and 30 measured frames, with SDL upload
-and presentation outside the benchmark.
+The boundary case uses the maximum-zoom viewport described below. The
+period-3 bulb case covers another maximum-zoom viewport, where every pixel
+executes all 64 recurrence steps with the current kernel. Each framebuffer
+case runs five warmups and 30 measured frames, with SDL upload and
+presentation outside the benchmark.
 
 ```sh
 nix develop -c linea bench -O3 --filter 'Mandelbrot window' examples/mandelbrot
@@ -262,6 +264,12 @@ intervals of 12.13–12.33 ms at p90. The initial, 4×, 16×, maximum-zoom
 interior and maximum-zoom exterior views each measured about 120 FPS
 in a single run. A separate compiler suite was running on the machine
 during the comparison.
+
+The maximum-zoom period-3 bulb fills the drawable with a full 64-step
+workload. In two runs at the same resolution and with the compiler suite
+still active, generation took 12.53–12.79 ms and frame cadence was
+76.90–77.25 FPS. The same build measured 89.32–92.30 FPS at the
+maximum-zoom boundary in the runs immediately before and after.
 
 In two matched scheduling pairs at the boundary, the existing task map
 measured 32.06–32.84 ms, and handing out its existing smaller chunks from

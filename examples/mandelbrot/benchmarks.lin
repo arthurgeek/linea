@@ -325,6 +325,11 @@ bench "Mandelbrot window framebuffer SIMD boundary (1920 x 1536)" -> Result[benc
     bench_window_frame(bench.black_box(view), true)
 }
 
+bench "Mandelbrot window framebuffer SIMD period-3 bulb (1920 x 1536)" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+    let view = fractal.Viewport { center_real = -0.1225611668766536, center_imaginary = 0.7448617666197442, span = 0.001 }
+    bench_window_frame(bench.black_box(view), true)
+}
+
 @derive(Display, Release, From[gpu.GpuError], From[bench.SampleError[DemoError]])
 enum WindowBenchmarkError {
     Device(gpu.GpuError),
