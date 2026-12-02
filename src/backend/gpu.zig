@@ -606,25 +606,26 @@ fn writeNativeEntry(w: *std.Io.Writer, root: FunctionId, binary: bool) !void {
     try w.writeAll("      %bits = arith.bitcast %value : f32 to i32\n      return %bits : i32\n    }\n");
 }
 
-fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId) !void {
+fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, binary: bool) !void {
+    const second_argument = if (binary) ", %y" else "";
+    const second_type = if (binary) ", f32" else "";
+    try w.print("    func.func @linea_replayed_kernel(%a: i32{s}) -> i32 {{\n", .{if (binary) ", %b: i32" else ""});
+    try w.writeAll("      spirv.FunctionCall @linea_replay_begin() : () -> ()\n      %x = arith.bitcast %a : i32 to f32\n");
+    if (binary) try w.writeAll("      %y = arith.bitcast %b : i32 to f32\n");
     try w.print(
-        \\    func.func @linea_replayed_kernel(%a: i32, %b: i32) -> i32 {{
-        \\      spirv.FunctionCall @linea_replay_begin() : () -> ()
-        \\      %x = arith.bitcast %a : i32 to f32
-        \\      %y = arith.bitcast %b : i32 to f32
-        \\      %candidate = func.call @linea_replay_dev{d}(%x, %y) : (f32, f32) -> f32
+        \\      %candidate = func.call @linea_replay_dev{d}(%x{s}) : (f32{s}) -> f32
         \\      %exact = spirv.FunctionCall @linea_replay_can_continue() : () -> i1
         \\      cf.cond_br %exact, ^valid, ^fallback
         \\    ^valid:
         \\      %candidate_bits = arith.bitcast %candidate : f32 to i32
         \\      return %candidate_bits : i32
         \\    ^fallback:
-        \\      %result = func.call @linea_dev{d}(%x, %y) : (f32, f32) -> f32
+        \\      %result = func.call @linea_dev{d}(%x{s}) : (f32{s}) -> f32
         \\      %result_bits = arith.bitcast %result : f32 to i32
         \\      return %result_bits : i32
         \\    }}
         \\
-    , .{ root.index(), root.index() });
+    , .{ root.index(), second_argument, second_type, root.index(), second_argument, second_type });
 }
 
 fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8) !void {
@@ -648,7 +649,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     const staged = kind != .matmul;
     const launch = if (projection) |view| view.launch_support else true;
     const software = if (projection) |view| view.software_bodies else true;
-    const replay = projection == null and profile == .guarded and kind == .reduce and try prepareReplay(plan);
+    const replay = projection == null and profile == .guarded and staged and try prepareReplay(plan);
     if (staged and projection != null) {
         try w.print("module {{\n  gpu.module @linea_device{d} attributes {{sym_visibility = \"private\", spirv.target_env = #spirv.target_env<#spirv.vce<v1.3, [Shader], []>, #spirv.resource_limits<>>}} {{\n", .{root.index()});
     } else {
@@ -673,7 +674,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         try arithmetic.writeReplayHelpers(w);
         for (plan.bodies.items) |id|
             try writeFunction(gpa, w, module, id, plan.functions.get(id).?, null, usage, profile, true);
-        try writeReplayWrapper(w, root);
+        try writeReplayWrapper(w, root, kind == .reduce);
     }
     if (profile != .software) {
         var ops = usage.unobserved.iterator();
@@ -709,9 +710,10 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         const native_entry = staged and profile != .software;
         if (native_entry) try writeNativeEntry(w, root, kind == .reduce);
         const entry = if (native_entry) "@linea_native_entry" else name.written();
-        try writeEntryTemplate(gpa, w, template, entry);
+        const map_entry = if (replay) "@linea_replayed_kernel" else entry;
+        try writeEntryTemplate(gpa, w, template, if (kind == .map) map_entry else entry);
         if (kind == .reduce)
-            try writeEntryTemplate(gpa, w, @embedFile("gpu/binary_map.mlir"), if (replay) "@linea_replayed_kernel" else entry);
+            try writeEntryTemplate(gpa, w, @embedFile("gpu/binary_map.mlir"), map_entry);
         const entries: []const []const u8 = switch (kind) {
             .map => &.{"linea_map"},
             .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip" },

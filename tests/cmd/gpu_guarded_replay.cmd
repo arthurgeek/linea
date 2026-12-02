@@ -7,6 +7,12 @@ The entry runs both the speculative body and the exact fallback.
   $ grep -q 'OpFunctionCall .* %linea_replay_f32_mul ' guarded.dis
   $ grep -q 'OpFunctionCall .* %linea_guarded_f32_mul ' guarded.dis
 
+Both unary and uniform maps use guarded replay for eligible scalar loops.
+The tree reduction keeps its ordinary strict binary callback.
+
+  $ for entry in linea_map linea_uniform linea_zip; do awk -v entry="$entry" '$1 == "%" entry && $3 == "OpFunction" { body = 1 } body && /OpFunctionCall .* %linea_replayed_kernel / { found = 1 } /OpFunctionEnd/ { body = 0 } END { exit !found }' guarded.dis || exit; done
+  $ awk '$1 == "%linea_reduce" && $3 == "OpFunction" { body = 1; found = 1 } body && /OpFunctionCall .* %linea_replayed_kernel / { replay = 1 } /OpFunctionEnd/ { body = 0 } END { exit !found || replay }' guarded.dis
+
 A device supporting strict explicit FMA can run the same guarded kernel with
 each written arithmetic operation still rounded separately.
 

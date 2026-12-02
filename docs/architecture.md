@@ -2931,10 +2931,10 @@ reassociation with an empty fast-math mask. The driver validates that image too.
 Every tool invocation belongs to toolchain code, and failed builds retain their
 inputs for diagnosis.
 
-Guarded binary maps can accumulate arithmetic proofs across an entire scalar
-invocation. The emitter admits this form when every reachable helper is pure
-scalar code and each cyclic helper has a single header that can take an
-existing loop exit. Native operations accumulate their proofs in an
+Guarded unary, uniform and binary maps can accumulate arithmetic proofs across
+an entire scalar invocation. The emitter admits this form when every reachable
+helper is pure scalar code and each cyclic helper has a single header that can
+take an existing loop exit. Native operations accumulate their proofs in an
 invocation-local flag. Each verified header exits if that flag is false,
 so a value computed outside the proof cannot enter an unbounded loop. A
 false flag discards the result and reexecutes the original arguments through

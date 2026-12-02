@@ -1,4 +1,5 @@
 import std.gpu
+import std.tensor
 
 fn product_until_nonzero(value: Float32, factor: Float32) -> Float32 {
     var product = Float32(0.0)
@@ -35,7 +36,24 @@ fn main() -> Result[UInt8, gpu.GpuError] {
             return .Ok(2)
         }
     }
+    defer let mapped = scaled_input.map(double_value)?
+    defer let mapped_bits = gpu.download(mapped)?
+    let uniform_values = [Float32.from_bits(2), Float32.from_bits(8388608), 1.0, -2.0]
+    defer let uniform_input = device.upload(uniform_values.as_slice(), [UInt64(4)])?
+    defer let uniform = uniform_input.map(tensor.uniform(product_until_nonzero, 0.5))?
+    defer let uniform_bits = gpu.download(uniform)?
+    // A half-scale keeps the minimum normal input nonzero but subnormal.
+    let doubled = [UInt32(2), 16777216, 1073741824, 3229614080]
+    let halved = [UInt32(1), 4194304, 1056964608, 3212836864]
+    for i in UInt64(0)..4 {
+        if mapped_bits[i].to_bits() != doubled[i] { return .Ok(3) }
+        if uniform_bits[i].to_bits() != halved[i] { return .Ok(4) }
+    }
     .Ok(0)
+}
+
+fn double_value(value: Float32) -> Float32 {
+    double_until_nonzero(value, 0.0)
 }
 
 fn double_until_nonzero(value: Float32, _unused: Float32) -> Float32 {
