@@ -2915,8 +2915,12 @@ negation and all reachable stores to observed scalar slots. Addition,
 subtraction and multiplication can propagate a zero sign, and division can
 turn a zero sign into an infinity sign. Native helpers omit NaN canonicalization
 or multiplication sign repair only when their respective bits are unobservable.
-Division uses the reference in all profiles because Vulkan permits a larger
-error than correctly rounded binary32 division. Copies and transfers retain bits and
+General division uses the reference because Vulkan permits a larger error than
+correctly rounded binary32 division. Division by a signed power of two with a
+normal, exact reciprocal uses strict multiplication. Both operations round the
+same exact result once. Guarded profiles use the reciprocal's exponent to qualify
+the multiplication and preserve subnormal results through the exact path.
+Copies and transfers retain bits and
 negation flips the sign bit. Matrix products call strict multiply and add
 separately. In native profiles their accumulator is Float32, with NaN
 canonicalization at the final storage write. Reduction uses the fixed
@@ -2974,8 +2978,8 @@ take an existing loop exit. Native operations accumulate failures in an
 invocation-local integer mask. Each verified header exits if the mask is
 nonzero, so a value computed outside the proof cannot enter an unbounded
 loop. A nonzero mask discards the result and reexecutes the original
-arguments through the individually guarded implementation. Division uses the strict helper
-throughout. Reduction continues to use the original binary body.
+arguments through the individually guarded implementation. Reduction continues
+to use the original binary body.
 
 An admitted replay loop can store a Float32 counter in an integer slot.
 The proof requires a private scalar initialized once to a nonnegative exact

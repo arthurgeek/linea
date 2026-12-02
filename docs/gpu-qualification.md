@@ -1088,3 +1088,23 @@ boundary. The medians of the boundary minima were 3.058 and 3.029 ms,
 so the effect was small. The independent recurrence moved from 1.615
 to 1.560 ms on ordinary inputs and from 3.298 to 3.167 ms on subnormal
 inputs. The shader and raw-bit regressions passed.
+
+### Exact power-of-two division
+
+For a binary32 divisor that is a signed power of two with a normal, exact
+reciprocal, strict multiplication rounds the same real quotient. The
+guarded shader uses the reciprocal's exponent to select native multiplication
+or the exact path for values that may involve a subnormal. General division
+keeps the correctly rounded software helper. SPIR-V inspection checks both
+lowerings. The physical GPU oracle checks both zero signs, subnormal rounding
+ties, the normal boundary, overflow, infinities and NaNs. A separate host
+comparison matched 2,072,576 results across all eligible exponents and both
+divisor signs.
+
+On the M1 Pro, a 16-step recurrence repeatedly evaluated
+`(value + right) / -2.0`. The same retained buffers and workgroups ran both
+guarded FMA images in alternating order, 129 measured submissions per image
+in each of three trials. Submission-and-wait medians went from 8.112 to
+1.343 ms for normal inputs and from 7.277 to 1.303 ms for subnormal inputs.
+All 2,949,120 output words matched in every pair. These timings exclude
+readback. The Mandelbrot recurrence does not use division.

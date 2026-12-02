@@ -96,6 +96,15 @@ fn constantBits(f: *const mir.Mir, value: InstId) ?u32 {
     return if (negated) bits ^ 0x80000000 else bits;
 }
 
+/// Division and multiplication by its exact reciprocal round the same real
+/// result. Admit signed powers of two whose reciprocal is finite and normal.
+pub fn exactDivisionReciprocal(f: *const mir.Mir, divisor: InstId) ?u32 {
+    const bits = constantBits(f, divisor) orelse return null;
+    const exponent = (bits & 0x7f800000) >> 23;
+    if (bits & 0x007fffff != 0 or exponent == 0 or exponent > 253) return null;
+    return (bits & 0x80000000) | ((254 - exponent) << 23);
+}
+
 /// A replay body owns private scalar slots. A load from an unchanged
 /// parameter slot carries the entry operand's exact bit representation.
 pub fn addendParam(f: *const mir.Mir, inst: InstId, parameters: []const bool) ?usize {

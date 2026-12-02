@@ -146,12 +146,35 @@ fn writeExactBits(w: *std.Io.Writer, inst: InstId, exact: replay_facts.ExactBits
     } else try w.print("      %v{d} = arith.bitcast %{s}{d} : i32 to f32\n", .{ n, input, bits });
 }
 
+fn writeGuardedScale(w: *std.Io.Writer, n: u32, replay: bool, suffix: []const u8, other: InstId, literal: []const u8, literal_index: u32, threshold: u32) !void {
+    try w.print("      %threshold{d} = arith.constant {d} : i32\n", .{ n, threshold });
+    try w.print("      %v{d} = spirv.FunctionCall @linea_{s}f32_mul_scale{s}(%v{d}, %{s}{d}, %threshold{d}) : (f32, f32, i32) -> f32\n", .{
+        n, if (replay) "replay_" else "", suffix, other.index(), literal, literal_index, n,
+    });
+}
+
 fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool, observed: arithmetic.Observation, checked_operands: replay_facts.CheckedOperands) !void {
     if (helper == .add or helper == .sub or helper == .mul) {
         if (replay_facts.exactBitsOf(f, inst)) |exact| return writeExactBits(w, inst, exact, profile, observed);
     }
-    usage.helpers.insert(helper);
     const pair = f.binaryOf(inst);
+    const n = inst.index();
+    if (helper == .div) {
+        if (replay_facts.exactDivisionReciprocal(f, pair.rhs)) |bits| {
+            usage.helpers.insert(.mul);
+            if (profile == .software) {
+                try w.print("      %reciprocal{d} = arith.constant {d} : i32\n", .{ n, @as(i32, @bitCast(bits)) });
+                try w.print("      %v{d} = spirv.FunctionCall @linea_f32_mul(%v{d}, %reciprocal{d}) : (i32, i32) -> i32\n", .{ n, pair.lhs.index(), n });
+                return;
+            }
+            try w.print("      %reciprocal{d} = arith.constant 0x{X:0>8} : f32\n", .{ n, bits });
+            if (profile == .guarded)
+                return writeGuardedScale(w, n, replay, "", pair.lhs, "reciprocal", n, arithmetic.scaleThreshold(bits).?);
+            try w.print("      %v{d} = spirv.FunctionCall @linea_native_f32_mul(%v{d}, %reciprocal{d}) : (f32, f32) -> f32\n", .{ n, pair.lhs.index(), n });
+            return;
+        }
+    }
+    usage.helpers.insert(helper);
     const observation: arithmetic.Observation = if (profile == .software or helper == .div or observed == .all)
         .all
     else if (helper == .mul and observed == .zero_sign)
@@ -164,7 +187,6 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
         .all => {},
     }
     const suffix = observation.suffix();
-    const n = inst.index();
     const name = @tagName(helper);
     if (profile == .software) {
         try w.print("      %v{d} = spirv.FunctionCall @linea_f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{
@@ -189,11 +211,7 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
         if (known != .none) {
             const other = if (known == pair.lhs) pair.rhs else pair.lhs;
             const threshold = if (scale) |s| s.threshold else arithmetic.multiplication_operand_minimum;
-            try w.print("      %threshold{d} = arith.constant {d} : i32\n", .{ n, threshold });
-            try w.print("      %v{d} = spirv.FunctionCall @linea_{s}f32_mul_scale{s}(%v{d}, %v{d}, %threshold{d}) : (f32, f32, i32) -> f32\n", .{
-                n, if (replay) "replay_" else "", suffix, other.index(), known.index(), n,
-            });
-            return;
+            return writeGuardedScale(w, n, replay, suffix, other, "v", known.index(), threshold);
         }
     }
     const proven = checked_operands == .both or profile == .preserve or for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
