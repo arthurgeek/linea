@@ -636,6 +636,46 @@ fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []con
     try w.writeAll(entry);
 }
 
+fn writeMatrixProduct(w: *std.Io.Writer, profile: Profile) !void {
+    const Field = enum { value_type, initialize, step, store };
+    const native = profile != .software;
+    var parts = std.mem.splitScalar(u8, @embedFile("gpu/matmul.mlir"), '$');
+    try w.writeAll(parts.first());
+    while (parts.next()) |field| {
+        switch (std.meta.stringToEnum(Field, field).?) {
+            .value_type => try w.writeAll(if (native) "f32" else "i32"),
+            .initialize => try w.writeAll(if (native)
+                \\      %initial = spirv.Constant 0.0 : f32
+                \\      spirv.Store "Function" %acc, %initial : f32
+            else
+                \\      spirv.Store "Function" %acc, %z : i32
+            ),
+            .step => if (native) {
+                const variant = if (profile == .guarded) "guarded" else "native";
+                try w.print(
+                    \\        %x = spirv.Bitcast %a : i32 to f32
+                    \\        %y = spirv.Bitcast %b : i32 to f32
+                    \\        %product = spirv.FunctionCall @linea_{s}_f32_mul{s}(%x, %y) : (f32, f32) -> f32
+                    \\        %sum = spirv.FunctionCall @linea_{s}_f32_add{s}(%old, %product) : (f32, f32) -> f32
+                , .{ variant, arithmetic.Observation.zero_sign.suffix(), variant, arithmetic.Observation.none.suffix() });
+            } else try w.writeAll(
+                \\        %product = spirv.FunctionCall @linea_f32_mul(%a, %b) : (i32, i32) -> i32
+                \\        %sum = spirv.FunctionCall @linea_f32_add(%old, %product) : (i32, i32) -> i32
+            ),
+            .store => try w.writeAll(if (native)
+                \\      %nan = spirv.IsNan %answer : f32
+                \\      %canonical = spirv.Constant 2143289344 : i32
+                \\      %bits = spirv.Bitcast %answer : f32 to i32
+                \\      %word = spirv.Select %nan, %canonical, %bits : i1, i32
+                \\      spirv.Store "StorageBuffer" %cp, %word : i32
+            else
+                \\      spirv.Store "StorageBuffer" %cp, %answer : i32
+            ),
+        }
+        try w.writeAll(parts.next().?);
+    }
+}
+
 /// An unavailable device profile writes nothing. Its caller can preserve a
 /// host function without pretending that function has a device implementation.
 fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
@@ -677,6 +717,12 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         try writeReplayWrapper(w, root, kind == .reduce);
     }
     if (profile != .software) {
+        if (kind == .matmul and launch) {
+            // Only the stored sum exposes its NaN bits. Keep multiplication
+            // sign repair and the same separate rounding and denormal guards.
+            usage.unobserved.insert(.add);
+            usage.mul_observes_zero_sign = true;
+        }
         var ops = usage.unobserved.iterator();
         while (ops.next()) |helper|
             try arithmetic.writeUnobservedHelpers(w, profile, @tagName(helper), replay, .none);
@@ -698,22 +744,25 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         }
         if (launch) try writeGlobals(w, kind);
     }
-    if (launch) {
+    if (launch and kind == .matmul) try writeMatrixProduct(w, profile);
+    if (launch and staged) {
         var name: std.Io.Writer.Allocating = .init(gpa);
         defer name.deinit();
         try writeDeviceName(&name.writer, root, projection);
         const template = switch (kind) {
             .map => @embedFile("gpu/map.mlir"),
             .reduce => @embedFile("gpu/reduce.mlir"),
-            .matmul => @embedFile("gpu/matmul.mlir"),
+            .matmul => unreachable,
         };
-        const native_entry = staged and profile != .software;
+        const native_entry = profile != .software;
         if (native_entry) try writeNativeEntry(w, root, kind == .reduce);
         const entry = if (native_entry) "@linea_native_entry" else name.written();
         const map_entry = if (replay) "@linea_replayed_kernel" else entry;
         try writeEntryTemplate(gpa, w, template, if (kind == .map) map_entry else entry);
         if (kind == .reduce)
             try writeEntryTemplate(gpa, w, @embedFile("gpu/binary_map.mlir"), map_entry);
+    }
+    if (launch) {
         const entries: []const []const u8 = switch (kind) {
             .map => &.{"linea_map"},
             .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip" },

@@ -494,3 +494,17 @@ generation or presentation.
 | Mandelbrot reset, 1920 × 1536 | 1.722 | 1.732 |
 | Mandelbrot maximum-zoom boundary, 1920 × 1536 | 4.495 | 4.237 |
 | Repeated guarded multiplication, 2,949,120 pairs | 0.741 | 0.707 |
+
+## Native matrix accumulation
+
+Native matrix products keep the accumulator as Float32 and canonicalize the
+final sum once per output. Each product and addition still rounds separately.
+The guarded profile keeps its denormal checks, and multiplication retains
+zero-sign repair.
+
+On the M1 Pro, three paired runs multiplied the same two resident 256 × 256
+matrices. Each run alternated the two guarded explicit-FMA images over 129
+submissions per image after four warmups. The median of run medians went from
+1.601 to 1.554 ms for dispatch through completion. All 65,536 result words
+matched in every pair, and the results matched an exact reference. The
+repository suite overlapped part of the measurement.

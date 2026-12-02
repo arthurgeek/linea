@@ -2883,9 +2883,11 @@ turn a zero sign into an infinity sign. Native helpers omit NaN canonicalization
 or multiplication sign repair only when their respective bits are unobservable.
 Division uses the reference in all profiles because Vulkan permits a larger
 error than correctly rounded binary32 division. Copies and transfers retain bits and
-negation flips the sign bit. Matrix products call strict
-multiply and add separately. Reduction uses the fixed strided/halving order
-specified in the language definition, with explicit absent-lane state.
+negation flips the sign bit. Matrix products call strict multiply and add
+separately. In native profiles their accumulator is Float32, with NaN
+canonicalization at the final storage write. Reduction uses the fixed
+strided/halving order specified in the language definition, with explicit
+absent-lane state.
 
 Whole-array Float32 arithmetic uses ordinary scalar MIR and the same private
 storage and aggregate call ABI. Device admission checks the generated counted
