@@ -83,6 +83,57 @@ pub fn canUseNativeWithOperand(profile: Profile, name: []const u8, bits: u32) bo
     return bits & mask != 0;
 }
 
+/// The magnitude of a normal literal is at least 2^e. With a positive e,
+/// the other operand need only be normal. With a negative e it needs at least
+/// exponent -126-e, so its finite product is normal before rounding.
+/// Signed zeros are independently exact, and subnormals still use software.
+pub fn scaleThreshold(bits: u32) ?u32 {
+    const exponent = (bits & exponent_mask) >> 23;
+    if (exponent == 0 or exponent == 255) return null;
+    return (if (exponent < 127) 128 - exponent else 1) << 23;
+}
+
+fn writeScaleHelper(w: *std.Io.Writer, replay: bool) !void {
+    try w.print("spirv.func @linea_{s}f32_mul_scale", .{if (replay) "replay_" else ""});
+    try w.writeAll(
+        \\(%other: i32, %literal: i32, %threshold: i32) -> i32 "None" attributes {sym_visibility = "private"} {
+        \\  %mask = spirv.Constant 2147483647 : i32
+        \\  %one = spirv.Constant 1 : i32
+        \\  %abs = spirv.BitwiseAnd %other, %mask : i32
+        \\  %lowered = spirv.ISub %abs, %one : i32
+        \\  %minimum = spirv.ISub %threshold, %one : i32
+        \\  %safe = spirv.UGreaterThanEqual %lowered, %minimum : i32
+        \\
+    );
+    if (replay) {
+        try w.writeAll(
+            \\  %flag = spirv.mlir.addressof @linea_replay_exact : !spirv.ptr<i1, Private>
+            \\  %prior = spirv.Load "Private" %flag : i1
+            \\  %valid = spirv.LogicalAnd %prior, %safe : i1
+            \\  spirv.Store "Private" %flag, %valid : i1
+            \\
+        );
+    } else {
+        try w.writeAll(
+            \\  spirv.mlir.selection {
+            \\    spirv.BranchConditional %safe, ^merge, ^software
+            \\  ^software:
+            \\    %slow = spirv.FunctionCall @linea_soft_f32_mul(%other, %literal) : (i32, i32) -> i32
+            \\    spirv.ReturnValue %slow : i32
+            \\  ^merge:
+            \\    spirv.mlir.merge
+            \\  }
+            \\
+        );
+    }
+    try w.writeAll(
+        \\  %computed = spirv.FunctionCall @linea_native_f32_mul(%other, %literal) : (i32, i32) -> i32
+        \\  spirv.ReturnValue %computed : i32
+        \\}
+        \\
+    );
+}
+
 pub fn writeHelpers(w: *std.Io.Writer, profile: Profile) !void {
     const software = @embedFile("float32.mlir");
     if (profile == .software) return w.writeAll(software);
@@ -140,6 +191,7 @@ pub fn writeHelpers(w: *std.Io.Writer, profile: Profile) !void {
         try w.print("  %fast = spirv.FunctionCall @linea_native_f32_{s}(%a, %b) : (i32, i32) -> {s}\n", .{ @tagName(op), result });
         try w.print("  spirv.ReturnValue %fast : {s}\n}}\n", .{result});
     }
+    if (profile == .guarded) try writeScaleHelper(w, false);
 }
 
 pub fn writeReplayHelpers(w: *std.Io.Writer) !void {
@@ -181,6 +233,7 @@ pub fn writeReplayHelpers(w: *std.Io.Writer) !void {
         try w.print("  %computed = spirv.FunctionCall @linea_native_f32_{s}(%a, %b) : (i32, i32) -> {s}\n", .{ name, result });
         try w.print("  spirv.ReturnValue %computed : {s}\n}}\n", .{result});
     }
+    try writeScaleHelper(w, true);
 }
 
 fn writeGuard(w: *std.Io.Writer, op: Operation) !void {
@@ -253,6 +306,29 @@ test "guarded shader additive and comparison proofs tolerate a flushed subnormal
                     try std.testing.expectEqual(known == 0.0, known == tiny);
                 }
             }
+        }
+    }
+}
+
+test "literal multiplication threshold admits normal products without flushing their input" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?u32, 0x00800000), scaleThreshold(0x40000000));
+    try testing.expectEqual(@as(?u32, 0x01000000), scaleThreshold(0xbf000000));
+    try testing.expectEqual(@as(?u32, null), scaleThreshold(0x007fffff));
+    try testing.expectEqual(@as(?u32, null), scaleThreshold(0x7f800000));
+    for (1..255) |exponent| {
+        const power: u32 = @as(u32, @intCast(exponent)) << 23;
+        const threshold = scaleThreshold(power).?;
+        const first: f32 = @bitCast(threshold);
+        for ([_]u32{ power, power | 0x007fffff, power | 0x807fffff }) |bits| {
+            const factor: f32 = @bitCast(bits);
+            const positive = @as(f64, first) * @abs(@as(f64, factor));
+            try testing.expect(positive >= std.math.floatMin(f32));
+        }
+        if (exponent < 127) {
+            const below: f32 = @bitCast(threshold - 1);
+            const factor: f32 = @bitCast(power);
+            try testing.expect(@as(f64, below) * @as(f64, factor) < std.math.floatMin(f32));
         }
     }
 }

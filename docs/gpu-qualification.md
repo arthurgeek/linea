@@ -303,3 +303,17 @@ An isolated memory-to-register pass before structured lowering produced
 Float32 phi instructions in the recurrence. The paired boundary measurement
 rose from 6.206 to 7.227 ms despite matching all result bits. This pass is
 excluded from the production pipeline pending analysis of that cost.
+
+## Guard thresholds for literal multiplication
+
+The guarded backend derives the minimum safe magnitude of the unknown operand
+from a normal literal multiplier's exponent. A finite product on the fast path
+is normal or signed zero. Inputs below the threshold use the existing exact
+implementation. The replay regression checks both paths with the smallest
+subnormal and the smallest normal input.
+
+An ordinary kernel evaluating `left * 1.0e-20 + right * 1.0e-20` exercised the
+proof independently of Mandelbrot. The median dispatch time fell from
+0.787 to 0.542 ms across three paired runs on the M1 Pro. Each used the same
+2,949,120 input pairs, retained buffers and workgroup shape, and all output
+bits matched.

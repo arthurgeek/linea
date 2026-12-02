@@ -109,6 +109,23 @@ fn writeDeviceName(w: *std.Io.Writer, id: FunctionId, projection: ?Projection) !
 fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool) !void {
     usage.helpers.insert(helper);
     const pair = f.binaryOf(inst);
+    if (profile == .guarded and helper == .mul) {
+        for ([_][2]InstId{ .{ pair.lhs, pair.rhs }, .{ pair.rhs, pair.lhs } }) |operands| {
+            const constant, const other = operands;
+            if (f.tagOf(constant) != .constant) continue;
+            const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(constant))));
+            const threshold = arithmetic.scaleThreshold(bits) orelse continue;
+            const n = inst.index();
+            try w.print("      %other_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, other.index() });
+            try w.print("      %literal_bits{d} = arith.constant {d} : i32\n", .{ n, @as(i32, @bitCast(bits)) });
+            try w.print("      %threshold{d} = arith.constant {d} : i32\n", .{ n, threshold });
+            try w.print("      %result_bits{d} = spirv.FunctionCall @linea_{s}f32_mul_scale(%other_bits{d}, %literal_bits{d}, %threshold{d}) : (i32, i32, i32) -> i32\n", .{
+                n, if (replay) "replay_" else "", n, n, n,
+            });
+            try w.print("      %v{d} = arith.bitcast %result_bits{d} : i32 to f32\n", .{ n, n });
+            return;
+        }
+    }
     const proven = for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
         if (f.tagOf(value) == .constant) {
             const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(value))));

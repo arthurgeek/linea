@@ -24,5 +24,24 @@ fn main() -> Result[UInt8, gpu.GpuError] {
             return .Ok(1)
         }
     }
+    let scales = [
+        Float32.from_bits(1), Float32.from_bits(8388608), 1.0, -2.0,
+    ]
+    defer let scaled_input = device.upload(scales.as_slice(), [UInt64(4)])?
+    defer let scaled = scaled_input.zip_with(scaled_input, double_until_nonzero)?
+    defer let scaled_bits = gpu.download(scaled)?
+    for i in UInt64(0)..4 {
+        if scaled_bits[i].to_bits() != double_until_nonzero(scales[i], scales[i]).to_bits() {
+            return .Ok(2)
+        }
+    }
     .Ok(0)
+}
+
+fn double_until_nonzero(value: Float32, _unused: Float32) -> Float32 {
+    var product = Float32(0.0)
+    while product == 0.0 {
+        product = value * 2.0
+    }
+    product
 }
