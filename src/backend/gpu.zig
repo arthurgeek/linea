@@ -20,6 +20,7 @@ const writeString = @import("text.zig").writeString;
 pub const Kind = enum(u64) { map, reduce, matmul };
 pub const Format = enum { spirv, staging };
 const arithmetic = @import("gpu/arithmetic.zig");
+const matmul = @import("gpu/matmul.zig");
 pub const Profile = arithmetic.Profile;
 pub const Source = struct { profile: Profile = .software, function: FunctionId, mlir: []const u8, kind: Kind = .map, format: Format = .spirv };
 pub const Image = struct {
@@ -636,46 +637,6 @@ fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []con
     try w.writeAll(entry);
 }
 
-fn writeMatrixProduct(w: *std.Io.Writer, profile: Profile) !void {
-    const Field = enum { value_type, initialize, step, store };
-    const native = profile != .software;
-    var parts = std.mem.splitScalar(u8, @embedFile("gpu/matmul.mlir"), '$');
-    try w.writeAll(parts.first());
-    while (parts.next()) |field| {
-        switch (std.meta.stringToEnum(Field, field).?) {
-            .value_type => try w.writeAll(if (native) "f32" else "i32"),
-            .initialize => try w.writeAll(if (native)
-                \\      %initial = spirv.Constant 0.0 : f32
-                \\      spirv.Store "Function" %acc, %initial : f32
-            else
-                \\      spirv.Store "Function" %acc, %z : i32
-            ),
-            .step => if (native) {
-                const variant = if (profile == .guarded) "guarded" else "native";
-                try w.print(
-                    \\        %x = spirv.Bitcast %a : i32 to f32
-                    \\        %y = spirv.Bitcast %b : i32 to f32
-                    \\        %product = spirv.FunctionCall @linea_{s}_f32_mul{s}(%x, %y) : (f32, f32) -> f32
-                    \\        %sum = spirv.FunctionCall @linea_{s}_f32_add{s}(%old, %product) : (f32, f32) -> f32
-                , .{ variant, arithmetic.Observation.zero_sign.suffix(), variant, arithmetic.Observation.none.suffix() });
-            } else try w.writeAll(
-                \\        %product = spirv.FunctionCall @linea_f32_mul(%a, %b) : (i32, i32) -> i32
-                \\        %sum = spirv.FunctionCall @linea_f32_add(%old, %product) : (i32, i32) -> i32
-            ),
-            .store => try w.writeAll(if (native)
-                \\      %nan = spirv.IsNan %answer : f32
-                \\      %canonical = spirv.Constant 2143289344 : i32
-                \\      %bits = spirv.Bitcast %answer : f32 to i32
-                \\      %word = spirv.Select %nan, %canonical, %bits : i1, i32
-                \\      spirv.Store "StorageBuffer" %cp, %word : i32
-            else
-                \\      spirv.Store "StorageBuffer" %cp, %answer : i32
-            ),
-        }
-        try w.writeAll(parts.next().?);
-    }
-}
-
 /// An unavailable device profile writes nothing. Its caller can preserve a
 /// host function without pretending that function has a device implementation.
 fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
@@ -744,7 +705,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         }
         if (launch) try writeGlobals(w, kind);
     }
-    if (launch and kind == .matmul) try writeMatrixProduct(w, profile);
+    if (launch and kind == .matmul) try matmul.write(w, profile);
     if (launch and staged) {
         var name: std.Io.Writer.Allocating = .init(gpa);
         defer name.deinit();

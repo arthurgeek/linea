@@ -11,6 +11,7 @@ const Shader = struct {
 };
 
 const fp = @import("../src/backend/gpu/arithmetic.zig");
+const matrix_product = @import("../src/backend/gpu/matmul.zig");
 const helpers = @embedFile("../src/backend/gpu/float32.mlir");
 const pair_template = @embedFile("../runtime/tests/gpu_float32/pair.mlir");
 
@@ -43,8 +44,11 @@ fn numericalSource(b: *std.Build, reduction: ?[]const u8, extra: []const u8) []c
         @embedFile("../src/backend/gpu/matmul_globals.mlir");
     const wrapper = if (reduction) |root|
         std.mem.replaceOwned(u8, b.allocator, @embedFile("../src/backend/gpu/reduce.mlir") ++ @embedFile("../src/backend/gpu/binary_map.mlir"), "ROOT", root) catch @panic("OOM")
-    else
-        @embedFile("../src/backend/gpu/matmul.mlir");
+    else blk: {
+        var source = std.Io.Writer.Allocating.init(b.allocator);
+        matrix_product.write(&source.writer, .software) catch @panic("OOM");
+        break :blk source.written();
+    };
     const dispatch = @embedFile("../src/backend/gpu/dispatch.mlir");
     return b.fmt("spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {{\n{s}\n{s}\n{s}\n{s}\n{s}\n}}\n", .{ globals, dispatch, helpers, extra, wrapper });
 }
