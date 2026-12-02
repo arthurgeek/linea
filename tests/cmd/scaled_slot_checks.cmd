@@ -13,3 +13,5 @@ distinguishes overflow from an offset outside storage.
   $ ./access
   $ if sh -c './access past_end 2> failed.log; exit "$?"' 2>/dev/null; then exit 1; fi
   $ grep -q 'index out of bounds' failed.log
+  $ if sh -c './access huge index 2> huge.log; exit "$?"' 2>/dev/null; then exit 1; fi
+  $ cmp failed.log huge.log

@@ -564,3 +564,28 @@ These are medians of the run medians and medians of their p90 values.
 | --- | ---: | ---: | ---: | ---: |
 | Reset | 6.859 | 2.700 | 7.606 | 3.126 |
 | Maximum-zoom boundary | 9.671 | 10.254 | 10.358 | 12.504 |
+
+Combining the live-index predicate with the scaled storage predicate in one
+branch increased median palette time from 5.187 to 5.807 ms at reset and
+from 5.162 to 5.763 ms at the boundary in paired 65-frame profiles. In the
+ARM64 output, the read changed from separate branches with a shifted compare
+operand to an explicit shift and a dependent conditional compare. The compiler
+retains the earlier lowering. The regression also checks that a dead index
+reports a bounds error even when scaling it would overflow.
+
+### Output buffer lifetime
+
+An M1 Pro Vulkan timing probe alternated fresh and retained 11.25 MiB output
+buffers for the same guarded FMA reset kernel. Inputs, command path and host
+destination lifetime were held fixed. Each trial measured 129 submissions per
+variant after four warmups. The median of the three run medians was:
+
+| Output storage | Allocation, ms | Submit and wait, ms | Readback, ms | Release, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh | 0.446 | 1.147 | 1.167 | 0.016 |
+| Retained | — | 1.149 | 0.287 | — |
+
+The first and last paired readbacks in every run matched all 2,949,120
+words. This probe excludes palette conversion and SDL. The submit-and-wait
+cost was similar, while allocation and mapped readback accounted for the
+measured difference. The production output lifetime is unchanged.
