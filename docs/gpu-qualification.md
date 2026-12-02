@@ -460,3 +460,9 @@ diagnostic, skipping the Vulkan cache-management calls changed the median
 download from 0.282 to 0.283 ms and the median upload from 0.286 to 0.284 ms.
 These are medians of three trials, each with 129 alternating measurements
 per version. The copies matched byte for byte.
+
+A scratch rewrite used a descending byte offset in the generic release
+routine. LLVM unrolled its bounds checks but still emitted a traversal.
+The production routine is unchanged. Removing the traversal requires a
+proof that the selected element release is inert and that the checked
+storage range covers every slot it would visit.
