@@ -818,3 +818,20 @@ coordinates and without SDL presentation. The medians were 5.566 and
 
 The exact-counter compiler passed `zig build test-gpu` and
 `zig build test-cpu-only -Dgpu=false` inside the Nix shell.
+
+### Replay checks in short counted loops
+
+A compiler variant omitted the loop-header flag check when the exact integer
+counter could advance at most 64 times and its increment dominated every
+backedge. The wrapper still checked the flag before exposing the output. A
+loop with a `continue` that bypasses the increment retained its header check.
+Both Retina frames matched the CPU bit for bit. A physical GPU fixture also
+verified the exact result of repeatedly scaling a subnormal.
+
+Three alternating profile pairs reduced median dispatch and completion
+from 1.177 to 1.142 ms at reset and from 4.070 to 4.017 ms at the boundary.
+In a separate 16-step recurrence with retained device buffers, the median
+of three paired runs moved from 1.177 to 1.218 ms on normal inputs and from
+2.309 to 3.077 ms on subnormal inputs. Both variants returned identical
+bits for all 2,949,120 outputs in each trial. Production keeps the header
+check because it stops rejected candidates promptly.

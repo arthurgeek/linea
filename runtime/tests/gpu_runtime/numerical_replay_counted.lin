@@ -37,6 +37,29 @@ fn signed_zero(stop: Float32) -> Float32 {
     round
 }
 
+fn replay_after_limit(value: Float32) -> Float32 {
+    var round = Float32(0.0)
+    var result = value
+    while round < 13.0 {
+        result *= 2.0
+        round += 1.0
+    }
+    result
+}
+
+fn bypass(value: Float32) -> Float32 {
+    var round = Float32(0.0)
+    var skipped = false
+    while round < 11.0 {
+        if !skipped && value < 0.0 {
+            skipped = true
+            continue
+        }
+        round += 1.0
+    }
+    round
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     let samples = [Float32(0.0), 0.5, 15.3, 64.0, -1.0, Float32.from_bits(1), Float32.from_bits(2143289344)]
     defer let device = gpu.Device.open()?
@@ -44,16 +67,26 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let a = input.map(count)?
     defer let b = input.map(edge)?
     defer let c = input.map(signed_zero)?
+    defer let d = input.map(replay_after_limit)?
+    defer let e = input.map(bypass)?
+    defer let fourth = gpu.download(d)?
+    defer let fifth = gpu.download(e)?
     defer let first = gpu.download(a)?
     defer let second = gpu.download(b)?
     defer let third = gpu.download(c)?
     for i in UInt64(0)..7 {
+        if fourth[i].to_bits() != replay_after_limit(samples[i]).to_bits() || fifth[i].to_bits() != bypass(samples[i]).to_bits() {
+            return .Ok(3)
+        }
         if first[i].to_bits() != count(samples[i]).to_bits() || second[i].to_bits() != edge(samples[i]).to_bits() || third[i].to_bits() != signed_zero(samples[i]).to_bits() {
             return .Ok(1)
         }
     }
     if third[0].to_bits() != 2147483648 {
         return .Ok(2)
+    }
+    if fourth[5].to_bits() != 8192 {
+        return .Ok(4)
     }
     .Ok(0)
 }
