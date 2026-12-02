@@ -1,0 +1,45 @@
+import std.bench
+import std.mem
+
+fn transform(left: [Float32; 9], right: [Float32; 9], scale: [Float32; 9], bias: [Float32; 9]) -> [Float32; 9] {
+    var result: [Float32; 9] = mem.filled(0.0)
+    for i in UInt64(0)..9 {
+        result[i] = (left[i] - right[i]) * scale[i] + bias[i]
+    }
+    result
+}
+
+fn less(left: [Float32; 9], right: [Float32; 9]) -> [Bool; 9] {
+    var result: [Bool; 9] = mem.filled(false)
+    for i in UInt64(0)..9 {
+        result[i] = left[i] < right[i]
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    let normal = Float32.from_bits(8388608)
+    let next = Float32.from_bits(8388609)
+    let inf = Float32.from_bits(2139095040)
+    let payload = Float32.from_bits(4286578689)
+    // The first two differences are +/- the least subnormal. In lane two,
+    // the product rounds to one before the addition cancels it.
+    let left: [Float32; 9] = bench.black_box([next, normal, Float32.from_bits(1065353217), -0.0, inf, payload, Float32.from_bits(3), inf, 2.0])
+    let right: [Float32; 9] = bench.black_box([normal, next, 0.0, 0.0, inf, 1.0, 0.0, 1.0, 3.0])
+    let scale: [Float32; 9] = bench.black_box([Float32(1.0), 1.0, Float32.from_bits(1065353215), 1.0, 1.0, 1.0, 0.5, -1.0, 2.0])
+    let bias: [Float32; 9] = bench.black_box([Float32(0.0), 0.0, -1.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.5])
+    let packed: @simd [Float32; 9] = copy(left)
+    let ordinary = transform(left, right, scale, bias)
+    let vectorized = transform(packed, right, scale, bias)
+    let bits: [UInt32; 9] = [1, 2147483649, 0, 2147483648, 2143289344, 2143289344, 2, 4286578688, 3217031168]
+    for i in UInt64(0)..9 {
+        if ordinary[i].to_bits() != bits[i] || vectorized[i].to_bits() != bits[i] {
+            return 1
+        }
+    }
+    let ordered: [Bool; 9] = [false, true, false, false, false, false, false, false, true]
+    if less(left, right) != ordered || less(packed, right) != ordered {
+        return 2
+    }
+    0
+}
