@@ -5,6 +5,7 @@ static VkResult VKAPI_CALL fake_EnumerateInstanceExtensionProperties(const char*
 }
 static VkResult VKAPI_CALL fake_CreateInstance(const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance) {
     (void)pCreateInfo; (void)pAllocator; (void)pInstance;
+    state.application_version = pCreateInfo->pApplicationInfo->apiVersion;
     VkResult r = tick("CreateInstance"); *pInstance = HANDLE(VkInstance, r == VK_SUCCESS ? acquired(INSTANCE, 0) : 0xdead); return r;
 }
 static void VKAPI_CALL fake_DestroyInstance(VkInstance instance, const VkAllocationCallbacks* pAllocator) {
@@ -17,7 +18,17 @@ static VkResult VKAPI_CALL fake_EnumeratePhysicalDevices(VkInstance instance, ui
 }
 static void VKAPI_CALL fake_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties) {
     (void)physicalDevice; (void)pProperties;
-    memset(pProperties, 0, sizeof(*pProperties)); pProperties->apiVersion = VK_API_VERSION_1_1; pProperties->vendorID = 0x106b; pProperties->deviceType = state.unsuitable_device ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; pProperties->limits.maxStorageBufferRange = 1048576; pProperties->limits.minStorageBufferOffsetAlignment = state.descriptor_align; pProperties->limits.nonCoherentAtomSize = state.atom; pProperties->limits.maxComputeWorkGroupCount[0] = 65535; pProperties->limits.maxComputeWorkGroupInvocations = 64; pProperties->limits.maxComputeWorkGroupSize[0] = 64;
+    memset(pProperties, 0, sizeof(*pProperties)); pProperties->apiVersion = state.device_version ? state.device_version : VK_API_VERSION_1_1; pProperties->vendorID = 0x106b; pProperties->deviceType = state.unsuitable_device ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; pProperties->limits.maxStorageBufferRange = 1048576; pProperties->limits.minStorageBufferOffsetAlignment = state.descriptor_align; pProperties->limits.nonCoherentAtomSize = state.atom; pProperties->limits.maxComputeWorkGroupCount[0] = 65535; pProperties->limits.maxComputeWorkGroupInvocations = 64; pProperties->limits.maxComputeWorkGroupSize[0] = 64;
+}
+static void VKAPI_CALL fake_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *properties) {
+    REQUIRE(properties->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+    fake_GetPhysicalDeviceProperties(physicalDevice, &properties->properties);
+    VkPhysicalDeviceFloatControlsProperties *controls = properties->pNext;
+    REQUIRE(controls && controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES);
+    ++state.controls_queries;
+    controls->shaderRoundingModeRTEFloat32 = state.rte;
+    controls->shaderSignedZeroInfNanPreserveFloat32 = state.preserve_special;
+    controls->shaderDenormPreserveFloat32 = state.preserve_denorm;
 }
 static void VKAPI_CALL fake_GetPhysicalDeviceMemoryProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties) {
     (void)physicalDevice; (void)pMemoryProperties;
@@ -29,10 +40,27 @@ static void VKAPI_CALL fake_GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDev
 }
 static VkResult VKAPI_CALL fake_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
     (void)physicalDevice; (void)pLayerName; (void)pPropertyCount; (void)pProperties;
-    VkResult r = tick("EnumerateDeviceExtensionProperties"); *pPropertyCount = 0; return r;
+    VkResult r = tick("EnumerateDeviceExtensionProperties");
+    uint32_t count = 0;
+    if (state.float_extension) {
+        if (pProperties) strcpy(pProperties[count].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+        ++count;
+    }
+    if (state.subset_extension) {
+        if (pProperties) strcpy(pProperties[count].extensionName, "VK_KHR_portability_subset");
+        ++count;
+    }
+    *pPropertyCount = count;
+    return r;
 }
 static VkResult VKAPI_CALL fake_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
     (void)physicalDevice; (void)pCreateInfo; (void)pAllocator; (void)pDevice;
+    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+        const char *name = pCreateInfo->ppEnabledExtensionNames[i];
+        if (!strcmp(name, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME)) ++state.enabled_float_extension;
+        else if (!strcmp(name, "VK_KHR_portability_subset")) ++state.enabled_subset;
+        else REQUIRE(0);
+    }
     VkResult r = tick("CreateDevice"); *pDevice = HANDLE(VkDevice, r == VK_SUCCESS ? acquired(DEVICE, 0) : 0xdead); return r;
 }
 static void VKAPI_CALL fake_DestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
@@ -89,6 +117,8 @@ static VkResult VKAPI_CALL fake_InvalidateMappedMemoryRanges(VkDevice device, ui
 }
 static VkResult VKAPI_CALL fake_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkShaderModule* pShaderModule) {
     (void)device; (void)pCreateInfo; (void)pAllocator; (void)pShaderModule;
+    REQUIRE(pCreateInfo->codeSize >= 5 * sizeof(uint32_t));
+    state.shader_bound = pCreateInfo->pCode[3]; state.shader_bytes = pCreateInfo->codeSize;
     VkResult r = tick("CreateShaderModule"); *pShaderModule = HANDLE(VkShaderModule, r == VK_SUCCESS ? acquired(SHADER, 0) : 0xdead); return r;
 }
 static void VKAPI_CALL fake_DestroyShaderModule(VkDevice device, VkShaderModule shaderModule, const VkAllocationCallbacks* pAllocator) {
@@ -242,6 +272,7 @@ static void *test_dlsym(void *library, const char *name) {
     if (!strcmp(name, "vkDestroyInstance")) { PFN_vkDestroyInstance function = fake_DestroyInstance; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkEnumeratePhysicalDevices")) { PFN_vkEnumeratePhysicalDevices function = fake_EnumeratePhysicalDevices; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkGetPhysicalDeviceProperties")) { PFN_vkGetPhysicalDeviceProperties function = fake_GetPhysicalDeviceProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
+    if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) { PFN_vkGetPhysicalDeviceProperties2 function = fake_GetPhysicalDeviceProperties2; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkGetPhysicalDeviceMemoryProperties")) { PFN_vkGetPhysicalDeviceMemoryProperties function = fake_GetPhysicalDeviceMemoryProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties")) { PFN_vkGetPhysicalDeviceQueueFamilyProperties function = fake_GetPhysicalDeviceQueueFamilyProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) { PFN_vkEnumerateDeviceExtensionProperties function = fake_EnumerateDeviceExtensionProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }

@@ -13,6 +13,7 @@
 #include <string.h>
 
 typedef char linea_gpu_kernel_width[sizeof(struct linea_gpu_kernel) == 24 ? 1 : -1];
+typedef char linea_gpu_variants_width[sizeof(struct linea_gpu_kernel_variants) == 56 ? 1 : -1];
 
 #if defined(__APPLE__)
 #define GPU_VULKAN_SONAME "libvulkan.1.dylib"
@@ -23,7 +24,7 @@ typedef char linea_gpu_kernel_width[sizeof(struct linea_gpu_kernel) == 24 ? 1 : 
 #define GPU_FUNCTIONS(X) \
     X(EnumerateInstanceExtensionProperties) \
     X(CreateInstance) X(DestroyInstance) X(EnumeratePhysicalDevices) \
-    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceMemoryProperties) \
+    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceMemoryProperties) \
     X(GetPhysicalDeviceQueueFamilyProperties) X(EnumerateDeviceExtensionProperties) \
     X(CreateDevice) X(DestroyDevice) X(GetDeviceQueue) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) \
@@ -62,6 +63,7 @@ struct gpu_device {
     VkDevice logical;
     VkQueue queue;
     uint32_t family;
+    enum { f32_software, f32_guarded, f32_native } float_mode;
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceMemoryProperties memory;
     pthread_mutex_t references_lock;
@@ -195,7 +197,7 @@ long linea_gpu_open(void) {
     int portable = has_extension(extensions, count, portability);
     free(extensions); extensions = NULL;
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-        .pApplicationName = "Linea", .apiVersion = VK_API_VERSION_1_1 };
+        .pApplicationName = "Linea", .apiVersion = VK_API_VERSION_1_2 };
     VkInstanceCreateInfo instance = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &app, .enabledExtensionCount = portable ? 1u : 0u,
         .ppEnabledExtensionNames = &portability,
@@ -247,14 +249,29 @@ long linea_gpu_open(void) {
     r = d->api.EnumerateDeviceExtensionProperties(d->physical, NULL, &count, extensions);
     if (r != VK_SUCCESS) { error = gpu_error(r); goto fail; }
     const char *subset = "VK_KHR_portability_subset";
-    int needs_subset = has_extension(extensions, count, subset);
+    const char *float_controls = VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME;
+    const char *enabled[2];
+    uint32_t enabled_count = 0;
+    if (has_extension(extensions, count, subset)) enabled[enabled_count++] = subset;
+    int core_float_controls = d->properties.apiVersion >= VK_API_VERSION_1_2;
+    if (core_float_controls || has_extension(extensions, count, float_controls)) {
+        VkPhysicalDeviceFloatControlsProperties controls = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES };
+        VkPhysicalDeviceProperties2 properties = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &controls };
+        d->api.GetPhysicalDeviceProperties2(d->physical, &properties);
+        if (controls.shaderRoundingModeRTEFloat32 && controls.shaderSignedZeroInfNanPreserveFloat32) {
+            d->float_mode = controls.shaderDenormPreserveFloat32 ? f32_native : f32_guarded;
+            if (!core_float_controls) enabled[enabled_count++] = float_controls;
+        }
+    }
     free(extensions); extensions = NULL;
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queue = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = d->family, .queueCount = 1, .pQueuePriorities = &priority };
     VkDeviceCreateInfo device = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
-        .enabledExtensionCount = needs_subset ? 1u : 0u, .ppEnabledExtensionNames = &subset };
+        .enabledExtensionCount = enabled_count, .ppEnabledExtensionNames = enabled };
     VkDevice made_device;
     r = d->api.CreateDevice(d->physical, &device, NULL, &made_device);
     if (r != VK_SUCCESS) { error = gpu_error(r); goto fail; }
@@ -845,56 +862,70 @@ long linea_gpu_download(unsigned long buffer, unsigned long at, unsigned long by
     return linea_gpu_buffer_read(buffer, (void *)(uintptr_t)at, bytes);
 }
 
+static int kernel_image(struct gpu_device *d, unsigned long handle, unsigned long kind,
+                        struct linea_gpu_image *image) {
+    const struct linea_gpu_kernel *kernel = (const struct linea_gpu_kernel *)(uintptr_t)handle;
+    if ((kernel->kind & ~LINEA_GPU_KERNEL_VARIANTS) != kind) return 0;
+    *image = (struct linea_gpu_image){ kernel->image, kernel->bytes };
+    if (kernel->kind & LINEA_GPU_KERNEL_VARIANTS) {
+        const struct linea_gpu_kernel_variants *variants = (const struct linea_gpu_kernel_variants *)kernel;
+        if (d->float_mode == f32_native && variants->native.image) *image = variants->native;
+        else if (d->float_mode >= f32_guarded && variants->guarded.image) *image = variants->guarded;
+    }
+    return 1;
+}
+
 long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count) {
-    const struct linea_gpu_kernel *image = (const struct linea_gpu_kernel *)(uintptr_t)kernel;
-    if (image->kind != 0) return -EINVAL;
-    return linea_gpu_submit(input, output, image->image, image->bytes, count);
+    struct linea_gpu_image image;
+    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
+    if (!kernel_image(a->device, kernel, 0, &image)) return -EINVAL;
+    return linea_gpu_submit(input, output, image.image, image.bytes, count);
 }
 
 long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long kernel,
                       unsigned long count, unsigned long initial_bits) {
-    const struct linea_gpu_kernel *image = (const struct linea_gpu_kernel *)(uintptr_t)kernel;
+    struct linea_gpu_image image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
-    if (image->kind != 1 || count > UINT32_MAX || initial_bits > UINT32_MAX ||
+    if (!kernel_image(a->device, kernel, 1, &image) || count > UINT32_MAX || initial_bits > UINT32_MAX ||
         count > a->bytes / 4 || b->bytes < 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, (uint32_t)initial_bits, 0, 0 };
-    return gpu_dispatch(input, input, output, image->image, image->bytes, "linea_reduce", push, 8, 1);
+    return gpu_dispatch(input, input, output, image.image, image.bytes, "linea_reduce", push, 8, 1);
 }
 
 long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned long kernel,
                            unsigned long count, unsigned long uniform_bits) {
-    const struct linea_gpu_kernel *image = (const struct linea_gpu_kernel *)(uintptr_t)kernel;
+    struct linea_gpu_image image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
-    if (image->kind != 1 || count > UINT32_MAX || uniform_bits > UINT32_MAX ||
+    if (!kernel_image(a->device, kernel, 1, &image) || count > UINT32_MAX || uniform_bits > UINT32_MAX ||
         count > a->bytes / 4 || count > b->bytes / 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, (uint32_t)uniform_bits, 0, 0 };
-    return gpu_dispatch(input, input, output, image->image, image->bytes, "linea_uniform", push, 8,
+    return gpu_dispatch(input, input, output, image.image, image.bytes, "linea_uniform", push, 8,
                         count / 64 + (count % 64 != 0));
 }
 
 long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output,
                    unsigned long kernel, unsigned long count) {
-    const struct linea_gpu_kernel *image = (const struct linea_gpu_kernel *)(uintptr_t)kernel;
+    struct linea_gpu_image image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
-    if (image->kind != 1 || count > UINT32_MAX || count > a->bytes / 4 ||
+    if (!kernel_image(a->device, kernel, 1, &image) || count > UINT32_MAX || count > a->bytes / 4 ||
         count > b->bytes / 4 || count > c->bytes / 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
-    return gpu_dispatch(left, right, output, image->image, image->bytes, "linea_zip", push, 4,
+    return gpu_dispatch(left, right, output, image.image, image.bytes, "linea_zip", push, 4,
                         count / 64 + (count % 64 != 0));
 }
 
 long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,
                       unsigned long kernel, unsigned long rows, unsigned long inner,
                       unsigned long columns) {
-    const struct linea_gpu_kernel *image = (const struct linea_gpu_kernel *)(uintptr_t)kernel;
+    struct linea_gpu_image image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
-    if (image->kind != 2) return -EINVAL;
+    if (!kernel_image(a->device, kernel, 2, &image)) return -EINVAL;
     if (rows > UINT32_MAX || inner > UINT32_MAX || columns > UINT32_MAX ||
         (inner && rows > UINT32_MAX / inner) ||
         (columns && inner > UINT32_MAX / columns) ||
@@ -902,6 +933,6 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
     const unsigned long ac = rows * inner, bc = inner * columns, cc = rows * columns;
     if (ac > a->bytes / 4 || bc > b->bytes / 4 || cc > c->bytes / 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)cc, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
-    return gpu_dispatch(left, right, output, image->image, image->bytes, "linea_matmul", push, 16,
+    return gpu_dispatch(left, right, output, image.image, image.bytes, "linea_matmul", push, 16,
                         cc / 64 + (cc % 64 != 0));
 }

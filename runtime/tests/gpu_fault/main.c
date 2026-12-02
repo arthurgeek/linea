@@ -78,6 +78,12 @@ struct fake_state {
     unsigned loader_calls, memory_calls;
     VkDeviceSize requirement_round, requirement_extra, descriptor_align, atom;
     VkMappedMemoryRange last_flush, last_invalidate;
+    uint32_t device_version, application_version;
+    int float_extension, subset_extension, enabled_float_extension, enabled_subset;
+    VkBool32 rte, preserve_special, preserve_denorm;
+    unsigned controls_queries;
+    uint32_t shader_bound;
+    size_t shader_bytes;
     int standard_only, pinned_only;
     int library_live, fail_loader, no_devices, unsuitable_device, no_queues, no_host_memory;
     int allow_completion, wait_entered, gpu_pending, partial_pipeline;
@@ -246,6 +252,59 @@ static void accessible(long handle) {
     uint32_t word = 0; REQUIRE(linea_gpu_buffer_read((unsigned long)handle, &word, 4) == 0);
 }
 static void inject(const char *name, unsigned nth) { state.fail_name = name; state.fail_nth = nth; state.named_calls = 0; }
+static void float_images(void) {
+    static const uint32_t guarded[6] = {0x07230203, 0x00010300, 0, 2, 0, 1};
+    static const uint32_t native[7] = {0x07230203, 0x00010300, 0, 3, 0, 1, 2};
+    static const uint32_t raw_words[5] = {0x07230203, 0x00010300, 0, 4, 0};
+    const struct {
+        uint32_t version;
+        int extension;
+        VkBool32 rte, special, denorm;
+        int queried, enabled;
+        const uint32_t *expected;
+    } devices[] = {
+        {VK_API_VERSION_1_1, 0, 1, 1, 1, 0, 0, image_words},
+        {VK_API_VERSION_1_1, 1, 1, 1, 0, 1, 1, guarded},
+        {VK_API_VERSION_1_1, 1, 1, 1, 1, 1, 1, native},
+        {VK_API_VERSION_1_2, 0, 1, 1, 0, 1, 0, guarded},
+        {VK_API_VERSION_1_2, 1, 1, 1, 1, 1, 0, native},
+        {VK_API_VERSION_1_2, 0, 0, 1, 1, 1, 0, image_words},
+        {VK_API_VERSION_1_2, 0, 1, 0, 1, 1, 0, image_words},
+    };
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); ++i) {
+        reset(); state.device_version = devices[i].version;
+        state.float_extension = devices[i].extension; state.subset_extension = 1;
+        state.rte = devices[i].rte; state.preserve_special = devices[i].special;
+        state.preserve_denorm = devices[i].denorm;
+        long d = device(), a = buffer(d), b = buffer(d);
+        REQUIRE(state.controls_queries == (unsigned)devices[i].queried);
+        REQUIRE(state.enabled_float_extension == devices[i].enabled);
+        REQUIRE(state.enabled_subset == 1);
+        if (state.device_version >= VK_API_VERSION_1_2) REQUIRE(state.application_version >= VK_API_VERSION_1_2);
+        struct linea_gpu_kernel_variants images = {
+            {image_words, sizeof(image_words), LINEA_GPU_KERNEL_VARIANTS},
+            {guarded, sizeof(guarded)}, {native, sizeof(native)}
+        };
+        long job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&images, 1);
+        REQUIRE(job > 0);
+        REQUIRE(state.shader_bound == devices[i].expected[3]);
+        REQUIRE(state.shader_bytes == (devices[i].expected == guarded ? sizeof(guarded) :
+                                      devices[i].expected == native ? sizeof(native) : sizeof(image_words)));
+        linea_gpu_submission_drop((unsigned long)job);
+        if (devices[i].expected == native) {
+            images.native.image = NULL;
+            job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&images, 1);
+            REQUIRE(job > 0 && state.shader_bound == guarded[3]); linea_gpu_submission_drop((unsigned long)job);
+            images.guarded.image = NULL;
+            job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&images, 1);
+            REQUIRE(job > 0 && state.shader_bound == image_words[3]); linea_gpu_submission_drop((unsigned long)job);
+            struct linea_gpu_kernel raw = {raw_words, sizeof(raw_words), 0};
+            job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&raw, 1);
+            REQUIRE(job > 0 && state.shader_bound == raw_words[3]); linea_gpu_submission_drop((unsigned long)job);
+        }
+        owners(d, a, b, 0); clean();
+    }
+}
 static void loader_policy(void) {
     /* An installed loader works even after the build host's store is gone. */
     reset(); state.standard_only = 1; long d = device();
@@ -909,6 +968,7 @@ int main(int argc, char **argv) {
     }
     fatal_fence_policy(argv[0], 0);
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
+    float_images();
     pipeline_reuse();
     evict_in_flight_pipeline();
     system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown(); arena_submission_paths(); arena_alias_pins(); arena_independent_completion(); loader_policy(); constructors(); dispatch_failures(); transfers(); concurrent_host_access(); narrowing(); pending_and_aliases(); single_carrier();

@@ -56,8 +56,22 @@ long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kern
 struct linea_gpu_kernel {
     const void *image;
     unsigned long bytes;
-    /* 0: unary map, 1: binary callable, 2: matrix multiplication. */
+    /* Unary map (0), binary callable (1), or matrix multiplication (2),
+     * optionally combined with LINEA_GPU_KERNEL_VARIANTS. */
     unsigned long kind;
+};
+
+/* Only a tagged descriptor carries these two optional SPIR-V images. Both
+ * request Float32 RTE and preservation of signed zero, infinities and NaNs.
+ * The native image additionally requests Float32 denormal preservation. */
+#define LINEA_GPU_KERNEL_VARIANTS 4ul
+struct linea_gpu_image {
+    const void *image;
+    unsigned long bytes;
+};
+struct linea_gpu_kernel_variants {
+    struct linea_gpu_kernel base;
+    struct linea_gpu_image guarded, native;
 };
 
 /* Reduction dispatches one fixed 64-lane tree, writes one word, and combines

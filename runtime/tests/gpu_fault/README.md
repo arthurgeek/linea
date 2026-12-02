@@ -19,6 +19,11 @@ The isolated cases check:
   fallback after an opened loader fails symbol validation.
 - Every dynamic symbol lookup and discovery result call; each discovery CPU
   allocation; missing/unsuitable devices and compute queues; device mutexes.
+- Shader image selection at the Vulkan boundary. Vulkan 1.1 devices need the
+  float-controls extension, and Vulkan 1.2 devices expose it through core.
+  The advertised Float32 properties select software, guarded or native images.
+  A missing variant falls back to the next supported image. Raw descriptors
+  supply one image on every device.
 - Buffer creation, allocation, bind and mapping failures. Failed output handles
   are poisoned, so publishing a failed constructor's output fails immediately.
 - Arena physical caps, rounded memory requirements, aligned view ranges and
