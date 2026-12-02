@@ -175,8 +175,8 @@ static void VKAPI_CALL fake_CmdPipelineBarrier(VkCommandBuffer commandBuffer, Vk
     }
 }
 static void VKAPI_CALL fake_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline) {
-    (void)commandBuffer; (void)pipelineBindPoint; (void)pipeline;
-
+    (void)pipelineBindPoint;
+    state.objects[ID(commandBuffer)].pipeline = ID(pipeline);
 }
 static void VKAPI_CALL fake_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets, uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets) {
     (void)pipelineBindPoint; (void)layout; (void)firstSet; (void)dynamicOffsetCount; (void)pDynamicOffsets;
@@ -208,6 +208,8 @@ static void VKAPI_CALL fake_DestroyFence(VkDevice device, VkFence fence, const V
 static void pending_resources(unsigned fence, int delta) {
     struct object *command = &state.objects[state.objects[fence].bound];
     struct object *set = &state.objects[command->bound];
+    REQUIRE(state.objects[command->pipeline].alive);
+    state.objects[command->pipeline].pending += delta;
     command->pending += delta; state.objects[command->owner].pending += delta;
     set->pending += delta; state.objects[set->owner].pending += delta;
     for (unsigned i = 0; i < 3; ++i) {
