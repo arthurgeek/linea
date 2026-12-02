@@ -727,4 +727,29 @@ The middle of three 65-run medians was 1.939 ms for separate scalar checks,
 1.931 ms for a combined scalar predicate, and 1.036 ms for four-lane checked
 packets. All output words matched. The packet probe validates the full
 packet before converting any lane and calls the scalar checks in source
-order on failure. Production packet lowering for this shape remains open.
+order on failure.
+
+### Checked lookup packet lowering
+
+The compiler now applies the packet path to eligible guarded slot loops.
+The packet test verifies both the scalar tail and original trap order when
+two lanes fail in the same packet. The renderer reaches the path from its
+original source, and its 1920 × 1536 reset and maximum-zoom boundary frames
+match every CPU pixel using the storage-checking runtime.
+
+Three alternating 65-frame profiles on the M1 Pro put reset palette time
+at 1.982 ms before and 1.059 ms after, and the boundary at 1.983 and
+1.048 ms. Dispatch time also varied between runs, so the isolated palette
+figures are the direct comparison for this lowering.
+
+Three separate uninstrumented reset pairs took 2.679, 2.647 and 2.571 ms on
+GPU and 2.499, 2.239 and 2.415 ms on SIMD. The medians were 2.647 and 2.415
+ms. The GPU figures include dispatch, readback and coloring. A single
+offscreen boundary run took 5.550 ms on GPU and 11.658 ms on SIMD.
+
+In a separate resident-buffer recurrence, the same GPU image ran twice
+with alternating submission order across three trials of 129 frames.
+Median time in the dispatch call, including host setup and queue submission,
+was 0.037–0.038 ms. The wait after submission took 1.130–1.150 ms. Every
+output word matched. Even eliminating the measured host setup would leave
+most of the reset gap above.
