@@ -2844,10 +2844,24 @@ CPU fallback.
 
 Float32 values travel as raw `i32` bits and Boolean registers as `i1`. Local
 slots use Function-storage memrefs; Boolean slots use `i32`, encoded and decoded
-at their stores and loads. The production `gpu/float32.mlir` functions implement
-arithmetic and comparisons with integer32 and Boolean operations only, retaining
-binary32 rounding, subnormals and canonical computed NaNs. Copies and transfers
-retain bits and negation flips the sign bit. Matrix products call strict
+at their stores and loads. Every admitted kernel has a portable image that uses
+the integer binary32 reference in `gpu/float32.mlir`. Kernels with addition,
+subtraction, multiplication or comparisons also get two device-specific
+arithmetic profiles from `gpu/arithmetic.zig`. Both request Float32
+round-to-nearest-even and signed-zero, infinity and NaN preservation at every
+entry point. The full native profile also requires denormal preservation.
+
+The guarded profile checks operand magnitudes in their original bit
+representation. For example, an addition with a sufficiently large operand
+cannot produce a subnormal through cancellation, and flushing a subnormal
+second operand cannot change its rounded result. Two adjacent small normals
+can subtract to a subnormal and take the software path. A known operand may
+establish the guard during emission. Native multiplication restores the sign
+from the operands, including for zero products. Arithmetic canonicalizes
+computed NaNs and requests separate rounding with `NoContraction`. Division
+uses the reference in all profiles because Vulkan permits a larger error than
+correctly rounded binary32 division. Copies and transfers retain bits and
+negation flips the sign bit. Matrix products call strict
 multiply and add separately. Reduction uses the fixed strided/halving order
 specified in the language definition, with explicit absent-lane state.
 
@@ -2880,8 +2894,12 @@ root SPIR-V module and `spirv-val` validates it for Vulkan 1.1 before its bytes
 are handed to CPU emission. Every tool invocation belongs to toolchain code;
 failed builds retain their inputs for diagnosis.
 
-The host embeds 24-byte immutable descriptors containing image address, byte
-length and kind. The runtime uses storage bindings input/left 0, output 1 and
+The host embeds immutable kernel descriptors. Each has the portable image
+address, length and operation kind. A tagged kind adds two address/length
+pairs for the guarded and full native images. On device creation the runtime
+queries Vulkan float-control properties (core in 1.2, or the enabled
+`VK_KHR_shader_float_controls` extension on 1.1). Submission chooses a
+compatible image before the pipeline lookup. The runtime uses storage bindings input/left 0, output 1 and
 right 2, a 16-byte push-constant range and local size 64. Map uses the count
 word; binary images also expose uniform-map and zip entry points. Uniform map
 uses count and uniform bits; zip uses count and right binding 2; reduction uses
@@ -3233,7 +3251,7 @@ uses a FunctionId-indexed source-name view, emits bodies before support and
 omits backend presentation attributes. Full retains backend symbols and
 attributes. `--locations` opts into inline locations independently and defaults
 to off. User scope omits generated derive bodies unless explicitly selected.
-The device software arithmetic library is externalized for user scope and
+Device inspection shows the portable profile. The software arithmetic library is externalized for user scope and
 retained for all scope, regardless of detail. Typed imports are held to the
 actual production helper headers. An explicit scalar selection needs no launch
 wrapper or its globals. No presentation option adds optimization passes.
