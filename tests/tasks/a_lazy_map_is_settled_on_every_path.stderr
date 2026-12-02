@@ -1,14 +1,14 @@
 error[O-LinearWalk]: walking a `task.LazyMap[Range[UInt64], UInt64, <closure>, mem.SystemAllocator]` abandons it where the walk ends, and it is linear
  --> tests/tasks/a_lazy_map_is_settled_on_every_path.lin:7:20
   |
-7 |     for doubled in task.lazy_map(.Threads(4), UInt64(1)..=limit, |sink n| n * 2) {
-  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ it holds storage from `mem.SystemAllocator`, which must be released
+7 |     for doubled in task.lazy_map(UInt64(1)..=limit, |sink n| n * 2, policy: .Threads(4)) {
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ it holds storage from `mem.SystemAllocator`, which must be released
   |
-  = help: bind it, `var pending = task.lazy_map(.Threads(4), UInt64(1)..=limit, |sink n| n * 2)`, walk it lent with `for doubled in &pending`, then settle `pending` with `release()`
+  = help: bind it, `var pending = task.lazy_map(UInt64(1)..=limit, |sink n| n * 2, policy: .Threads(4))`, walk it lent with `for doubled in &pending`, then settle `pending` with `release()`
 error[O-Leak]: `doubled` (a linear `task.LazyMap[Range[UInt64], UInt64, <closure>, mem.SystemAllocator]`) is still owned when this path leaves
   --> tests/tasks/a_lazy_map_is_settled_on_every_path.lin:19:13
    |
-16 |     var doubled = task.lazy_map(.Threads(4), UInt64(1)..=100, |sink n| n * 2)
+16 |     var doubled = task.lazy_map(UInt64(1)..=100, |sink n| n * 2, policy: .Threads(4))
    |         ------- acquired here
 19 |             return value
    |             ^^^^^^ still owned here

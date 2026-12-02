@@ -1,0 +1,7 @@
+error[O-Borrow]: this operation invalidates a place that a later observation still needs
+ --> tests/ownership/a_flattened_slice_keeps_the_original_array_borrowed.lin:4:5
+  |
+4 |     pixels[1][0] = 9
+  |     ^^^^^^^^^^^^ keep this place available until the last use of its observation
+5 |     flattened[4]
+  |     ------------ the observation is still used here

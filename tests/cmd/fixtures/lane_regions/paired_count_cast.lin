@@ -1,0 +1,53 @@
+import std.bench
+import std.mem
+
+fn limit() -> Float32 {
+    64.0
+}
+
+fn advance(start: Float32) -> Float32 {
+    var x = start
+    var round = Float32(0.0)
+    while round < limit() {
+        if x > 11.0 {
+            break
+        }
+        x += 1.0
+        round += 1.0
+    }
+    round
+}
+
+fn wrapped(start: Float32) -> Float32 {
+    if start == 0.0 {
+        return limit()
+    }
+    advance(start)
+}
+
+fn apply(values: [Float32; 33]) -> [UInt8; 33] {
+    var result: [UInt8; 33] = mem.filled(0)
+    for index in UInt64(0)..33 {
+        result[index] = UInt8(wrapped(values[index]))
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    var values: [Float32; 33] = mem.filled(0.0)
+    for index in UInt64(0)..33 {
+        values[index] = if index % 3 == 0 {
+            -100000.0
+        } else {
+            Float32(index) - 5.0
+        }
+    }
+    let ordinary = apply(bench.black_box(copy(values)))
+    let requested: @simd [Float32; 33] = bench.black_box(values)
+    let packed = apply(requested)
+    if packed == ordinary && packed[20] == ordinary[20] {
+        0
+    } else {
+        1
+    }
+}

@@ -26,6 +26,73 @@ pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
     rounds
 }
 
+pub fn in_analytic_interior(real: Float32, imaginary: Float32) -> Bool {
+    let a = real - 0.25
+    let y_squared = imaginary * imaginary
+    let q = a * a + y_squared
+    let b = real + 1.0
+    // Leave a margin around the analytical boundaries for Float32 rounding.
+    q * (q + a) < 0.25 * y_squared - 0.0000001 || b * b + y_squared < 0.0625 - 0.0000001
+}
+
+pub fn visible_escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
+    if in_analytic_interior(real, imaginary) {
+        return round_limit()
+    }
+    escape_rounds(real, imaginary)
+}
+
+// Keep the recurrence operations in the same order as escape_rounds.
+fn real_step(zr: Float32, zi: Float32, real: Float32) -> Float32 {
+    zr * zr - zi * zi + real
+}
+
+fn imaginary_step(zr: Float32, zi: Float32, imaginary: Float32) -> Float32 {
+    2.0 * zr * zi + imaginary
+}
+
+fn in_escape_disk(zr: Float32, zi: Float32) -> Bool {
+    zr * zr + zi * zi <= 4.0
+}
+
+// The first eight steps allow an orbit to settle. A state repeated three
+// steps later determines the same future orbit, provided every state in
+// the prefix was inside the escape disk.
+pub fn repeats_after_three(real: Float32, imaginary: Float32) -> Bool {
+    let r0 = Float32(0.0)
+    let i0 = Float32(0.0)
+    let r1 = real_step(r0, i0, real)
+    let i1 = imaginary_step(r0, i0, imaginary)
+    let r2 = real_step(r1, i1, real)
+    let i2 = imaginary_step(r1, i1, imaginary)
+    let r3 = real_step(r2, i2, real)
+    let i3 = imaginary_step(r2, i2, imaginary)
+    let r4 = real_step(r3, i3, real)
+    let i4 = imaginary_step(r3, i3, imaginary)
+    let r5 = real_step(r4, i4, real)
+    let i5 = imaginary_step(r4, i4, imaginary)
+    let r6 = real_step(r5, i5, real)
+    let i6 = imaginary_step(r5, i5, imaginary)
+    let r7 = real_step(r6, i6, real)
+    let i7 = imaginary_step(r6, i6, imaginary)
+    let r8 = real_step(r7, i7, real)
+    let i8 = imaginary_step(r7, i7, imaginary)
+    let r9 = real_step(r8, i8, real)
+    let i9 = imaginary_step(r8, i8, imaginary)
+    let r10 = real_step(r9, i9, real)
+    let i10 = imaginary_step(r9, i9, imaginary)
+    let r11 = real_step(r10, i10, real)
+    let i11 = imaginary_step(r10, i10, imaginary)
+    r8.to_bits() == r11.to_bits() && i8.to_bits() == i11.to_bits() && in_escape_disk(r1, i1) && in_escape_disk(r2, i2) && in_escape_disk(r3, i3) && in_escape_disk(r4, i4) && in_escape_disk(r5, i5) && in_escape_disk(r6, i6) && in_escape_disk(r7, i7) && in_escape_disk(r8, i8) && in_escape_disk(r9, i9) && in_escape_disk(r10, i10) && in_escape_disk(r11, i11)
+}
+
+pub fn visible_escape_rounds_periodic(real: Float32, imaginary: Float32) -> Float32 {
+    if repeats_after_three(real, imaginary) {
+        return round_limit()
+    }
+    visible_escape_rounds(real, imaginary)
+}
+
 pub fn escape_row[let count: UInt64](real: [Float32; count], imaginary: Float32) -> [Float32; count] {
     var row: [Float32; count] = mem.filled(0.0)
     for column in UInt64(0)..count {
@@ -65,4 +132,200 @@ test "the grid covers the viewport in screen order" {
     testing.assert_eq(imaginary_at(0, 3), Float32(1.2), "the first row is on the top edge")?
     testing.assert_eq(imaginary_at(1, 3), Float32(0.0), "the middle row is on the real axis")?
     testing.assert_eq(imaginary_at(2, 3), Float32(-1.2), "the last row is on the bottom edge")?
+}
+
+test "resizing keeps equal real and imaginary pixel spacing" {
+    let view = Viewport.initial()
+    let real_step = view.real(3, 8, 4) - view.real(2, 8, 4)
+    let imaginary_step = view.imaginary(1, 4) - view.imaginary(2, 4)
+    testing.assert(real_step - imaginary_step < 0.000001 && imaginary_step - real_step < 0.000001, "the resized view stretches the fractal")?
+}
+
+test "off-center zoom keeps the same point under the cursor" {
+    let view = Viewport.initial()
+    let zoomed = view.zoom(0.75, 0.125, 2.0, true)
+    let real_error = zoomed.real_at_fraction(0.75, 2.0) - view.real_at_fraction(0.75, 2.0)
+    let imaginary_error = zoomed.imaginary_at_fraction(0.125) - view.imaginary_at_fraction(0.125)
+    testing.assert(real_error < 0.000001 && real_error > -0.000001, "the real cursor coordinate moved")?
+    testing.assert(imaginary_error < 0.000001 && imaginary_error > -0.000001, "the imaginary cursor coordinate moved")?
+    testing.assert(zoomed.real_at_fraction(0.0, 2.0) > view.real_at_fraction(0.0, 2.0), "the visible interval did not shrink")?
+}
+
+struct Interval {
+    low: Float32,
+    high: Float32,
+}
+
+fn smaller(a: Float32, b: Float32) -> Float32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn larger(a: Float32, b: Float32) -> Float32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn square_bounds(x: Interval) -> Interval {
+    let low_squared = x.low * x.low
+    let high_squared = x.high * x.high
+    let low = if x.low <= 0.0 && x.high >= 0.0 {
+        0.0
+    } else {
+        smaller(low_squared, high_squared)
+    }
+    Interval { low = low, high = larger(low_squared, high_squared) }
+}
+
+fn imaginary_bounds(zr: Interval, zi: Interval, c: Interval) -> Interval {
+    let doubled_low = 2.0 * zr.low
+    let doubled_high = 2.0 * zr.high
+    let ll = doubled_low * zi.low
+    let lh = doubled_low * zi.high
+    let hl = doubled_high * zi.low
+    let hh = doubled_high * zi.high
+    Interval {
+        low = smaller(smaller(ll, lh), smaller(hl, hh)) + c.low,
+        high = larger(larger(ll, lh), larger(hl, hh)) + c.high,
+    }
+}
+
+@(copyable, derive(Equatable))
+pub struct Viewport {
+    center_real: Float64,
+    center_imaginary: Float64,
+    span: Float64,
+}
+
+impl Viewport {
+    pub fn initial() -> Self {
+        Viewport { center_real = -0.65, center_imaginary = 0.0, span = 2.4 }
+    }
+
+    pub fn reflects_rows(self: Self) -> Bool {
+        self.center_imaginary == 0.0
+    }
+
+    fn real_at_fraction(self: Self, x: Float64, aspect: Float64) -> Float64 {
+        self.center_real + (x - 0.5) * aspect * self.span
+    }
+
+    fn imaginary_at_fraction(self: Self, y: Float64) -> Float64 {
+        self.center_imaginary + (0.5 - y) * self.span
+    }
+
+    pub fn real(self: Self, column: UInt64, width: UInt64, height: UInt64) -> Float32 {
+        let step = self.span / Float64(height)
+        Float32(self.center_real + (Float64(column) + 0.5 - Float64(width) * 0.5) * step)
+    }
+
+    pub fn imaginary(self: Self, row: UInt64, height: UInt64) -> Float32 {
+        let step = self.span / Float64(height)
+        Float32(self.center_imaginary - (Float64(row) + 0.5 - Float64(height) * 0.5) * step)
+    }
+
+    // For a positive finite span the sampled axes are monotone. Each rounded
+    // operation encloses the corresponding Float32 recurrence when evaluated
+    // at its extrema, in the same order as escape_rounds.
+    pub fn reaches_round_limit(self: Self, width: UInt64, height: UInt64) -> Bool {
+        if width == 0 || height == 0 || !(self.span > 0.0) {
+            return false
+        }
+        let cr = Interval { low = self.real(0, width, height), high = self.real(width - 1, width, height) }
+        let ci = Interval { low = self.imaginary(height - 1, height), high = self.imaginary(0, height) }
+        if !(cr.low >= -2.0 && cr.high <= 2.0 && cr.low <= cr.high && ci.low >= -2.0 && ci.high <= 2.0 && ci.low <= ci.high) {
+            return false
+        }
+        var zr = Interval { low = 0.0, high = 0.0 }
+        var zi = Interval { low = 0.0, high = 0.0 }
+        for _round in UInt64(0)..UInt64(round_limit()) {
+            let r = square_bounds(zr)
+            let i = square_bounds(zi)
+            if !(r.high + i.high <= 4.0) {
+                return false
+            }
+            zi = imaginary_bounds(zr, zi, ci)
+            zr = Interval { low = r.low - i.high + cr.low, high = r.high - i.low + cr.high }
+        }
+        true
+    }
+
+    pub fn pan(self: Self, dx: Float32, dy: Float32, aspect: Float64) -> Self {
+        Viewport {
+            center_real = self.center_real - Float64(dx) * aspect * self.span,
+            center_imaginary = self.center_imaginary + Float64(dy) * self.span,
+            span = self.span,
+        }
+    }
+
+    pub fn zoom(self: Self, x: Float32, y: Float32, aspect: Float64, inward: Bool) -> Self {
+        let proposed = if inward {
+            self.span * 0.8
+        } else {
+            self.span / 0.8
+        }
+        // The finite range keeps ordinary Float32 coordinates useful.
+        let span = if proposed < 0.001 {
+            0.001
+        } else if proposed > 12.0 {
+            12.0
+        } else {
+            proposed
+        }
+        let change = self.span - span
+        Viewport {
+            center_real = self.center_real + (Float64(x) - 0.5) * aspect * change,
+            center_imaginary = self.center_imaginary + (0.5 - Float64(y)) * change,
+            span = span,
+        }
+    }
+}
+
+test "Retina coordinates match the expected Float32 bits" {
+    let view = Viewport.initial()
+    testing.assert_eq(view.real(959, 1920, 1536).to_bits(), UInt32(3206977946), "center column differs")?
+    testing.assert_eq(view.real(1919, 1920, 1536).to_bits(), UInt32(1062823526), "last column differs")?
+    testing.assert_eq(view.imaginary(767, 1536).to_bits(), UInt32(978111693), "center row differs")?
+    testing.assert_eq(view.imaginary(1535, 1536).to_bits(), UInt32(3214508032), "last row differs")?
+}
+
+test "interior rejection agrees with the full recurrence across a viewport" {
+    let view = Viewport.initial()
+    for y in UInt64(0)..47 {
+        for x in UInt64(0)..67 {
+            let real = view.real(x, 67, 47)
+            let imaginary = view.imaginary(y, 47)
+            testing.assert_eq(visible_escape_rounds(real, imaginary), escape_rounds(real, imaginary), "interior shortcut changed an escape count")?
+        }
+    }
+    .Ok(())
+}
+
+test "dragging moves the original point by the cursor displacement" {
+    let before = Viewport.initial()
+    let after = before.pan(0.25, 0.125, 1.5)
+    let real_error = before.real_at_fraction(0.25, 1.5) - after.real_at_fraction(0.5, 1.5)
+    let imaginary_error = before.imaginary_at_fraction(0.375) - after.imaginary_at_fraction(0.5)
+    testing.assert(real_error < 0.000001 && real_error > -0.000001, "dragging moved a point by the wrong horizontal distance")?
+    testing.assert(imaginary_error < 0.000001 && imaginary_error > -0.000001, "dragging moved a point by the wrong vertical distance")?
+}
+
+test "whole viewport proof covers the cusp and period-3 bulb" {
+    let cusp = Viewport { center_real = 0.25, center_imaginary = 0.0, span = 0.001 }
+    let bulb = Viewport { center_real = -0.1225611668766536, center_imaginary = 0.7448617666197442, span = 0.001 }
+    let boundary = Viewport { center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.001 }
+    let exterior = Viewport { center_real = 2.01, center_imaginary = 0.0, span = 0.001 }
+    testing.assert(cusp.reaches_round_limit(1920, 1536), "every cusp pixel reaches the limit")?
+    testing.assert(bulb.reaches_round_limit(1920, 1536), "every period-3 bulb pixel reaches the limit")?
+    testing.assert(!boundary.reaches_round_limit(1920, 1536), "mixed boundary pixels need individual evaluation")?
+    testing.assert(!exterior.reaches_round_limit(1920, 1536), "exterior pixels escape")?
+    testing.assert(!Viewport.initial().reaches_round_limit(1920, 1536), "the opening view has many escape counts")?
+    testing.assert(!cusp.reaches_round_limit(0, 1536), "an empty viewport has no sample bounds")?
+    .Ok(())
 }

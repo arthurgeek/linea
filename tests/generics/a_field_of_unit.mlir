@@ -26,8 +26,6 @@ module {
     %s3 = llvm.alloca %z3 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %z4 = arith.constant 1 : i64
     %s4 = llvm.alloca %z4 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %rz7 = arith.constant 1 : i64
-    %rs7 = llvm.alloca %rz7 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
     %v0 = arith.constant -81985529216486896 : i64 loc("tests/generics/a_field_of_unit.lin":14:25)
@@ -38,9 +36,7 @@ module {
     %lw5 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/generics/a_field_of_unit.lin":16:18)
     %v5 = arith.extui %lw5 : i8 to i64 loc("tests/generics/a_field_of_unit.lin":16:18)
     %v6 = arith.constant 0 : i64 loc("tests/generics/a_field_of_unit.lin":16:21)
-    func.call @"lin.;both[UInt8,$28$29]"(%rs7, %v5, %v6) : (!llvm.ptr, i64, i64) -> () loc("tests/generics/a_field_of_unit.lin":16:13)
-    %cl8 = arith.constant 1 : i64 loc("tests/generics/a_field_of_unit.lin":16:5)
-    "llvm.intr.memcpy"(%s2, %rs7, %cl8) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/generics/a_field_of_unit.lin":16:5)
+    func.call @"lin.;both[UInt8,$28$29]"(%s2, %v5, %v6) : (!llvm.ptr, i64, i64) -> () loc("tests/generics/a_field_of_unit.lin":16:13)
     %v10 = arith.constant 1 : i64 loc("tests/generics/a_field_of_unit.lin":17:25)
     %v11 = llvm.getelementptr %s2[%v10] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/generics/a_field_of_unit.lin":17:25)
     %v12 = arith.constant 0 : i64 loc("tests/generics/a_field_of_unit.lin":17:25)

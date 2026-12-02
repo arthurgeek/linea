@@ -1,13 +1,12 @@
 // Time `task.map` and `task.all` over cheap items against fixed chunks, the
-// items cut into eight equal shares and each share mapped by a task of its
-// own started with `task.start`, and time a lazy map that hands each item to
+// items split into equal shares across available processors and each share
+// mapped by its own `task.start`. Also time a lazy map that hands each item to
 // a worker and takes its result back. Every round times the three designs in
 // a rotating order, so a change in the machine's load reaches all three. The
 // figures are medians over the rounds, and the ratios are of the medians, in
 // thousandths. Each measurement runs twice: on the system Io, where every
-// task is a thread of its own, and inside a task on a loop of eight carriers,
-// and of as many carriers as the machine has processors where that differs,
-// where every task is a fiber of that loop. A last measurement times session
+// task is a thread of its own, and inside a task on a loop sized to the
+// available processors, where each task is a fiber. A last measurement times session
 // round trips: two tasks pass a number back and forth, so each round trip is
 // two handoffs. On a loop the two tasks may share a carrier or not, and a
 // round trip between carriers waits for the kernel to wake one, so its
@@ -128,6 +127,12 @@ fn summary(name: Str, inout samples: mem.Vec[UInt64]) -> Result[UInt64, BenchErr
 
 // Time the three designs over `count` items, `rounds` times each.
 fn measure(count: UInt64, rounds: UInt64) -> Result[(), BenchError] {
+    let available = env.available_parallelism()
+    let workers = if count < available {
+        count
+    } else {
+        available
+    }
     defer var fixed: mem.Vec[UInt64] = mem.Vec.new()
     defer var mapped: mem.Vec[UInt64] = mem.Vec.new()
     defer var gathered: mem.Vec[UInt64] = mem.Vec.new()
@@ -138,26 +143,26 @@ fn measure(count: UInt64, rounds: UInt64) -> Result[(), BenchError] {
             let which = schedule.case_at(round, turn).unwrap()
             let items = numbers(count)
             if which == 0 {
-                let (elapsed, results) = bench.measure_once(sink [sink items] || fixed_chunks(items, 8))
+                let (elapsed, results) = bench.measure_once(sink [sink items, workers] || fixed_chunks(items, workers))
                 check += results[count - 1]
                 results.release()
                 &fixed.push(elapsed).settled()?
             } else if which == 1 {
-                let (elapsed, results) = bench.measure_once(sink [sink items] || task.map(.Threads(8), items, plus_one))
+                let (elapsed, results) = bench.measure_once(sink [sink items] || task.map(items, plus_one))
                 check += results[count - 1]
                 results.release()
                 &mapped.push(elapsed).settled()?
             } else {
                 items.release()
                 let all_jobs = jobs(count)
-                let (elapsed, results) = bench.measure_once(sink [sink all_jobs] || -> mem.Vec[UInt64] task.all(.Threads(8), all_jobs))
+                let (elapsed, results) = bench.measure_once(sink [sink all_jobs] || -> mem.Vec[UInt64] task.all(all_jobs))
                 check += results[count - 1]
                 results.release()
                 &gathered.push(elapsed).settled()?
             }
         }
     }
-    println("{count} items, {rounds} rounds (check {check}):")?
+    println("{count} items, {workers} workers, {rounds} rounds (check {check}):")?
     let base = summary("fixed chunks", &fixed)?
     let map = summary("task.map", &mapped)?
     let all = summary("task.all", &gathered)?
@@ -165,20 +170,20 @@ fn measure(count: UInt64, rounds: UInt64) -> Result[(), BenchError] {
     .Ok(())
 }
 
-// Walk a lazy map over `count` items on two workers: every item is one
+// Walk a lazy map over `count` items with automatic scheduling: each item is one
 // handoff to a worker and one answer back.
 fn handoffs(count: UInt64, rounds: UInt64) -> Result[(), BenchError] {
     defer var times: mem.Vec[UInt64] = mem.Vec.new()
     var total = UInt64(0)
     for _ in 0..rounds {
         let started = time.Instant.now()
-        defer var walked = task.lazy_map(.Threads(2), UInt64(0)..count, plus_one)
+        defer var walked = task.lazy_map(UInt64(0)..count, plus_one)
         for result in &walked {
             total += result
         }
         &times.push((time.Instant.now().since(started).nanoseconds()) / count).settled()?
     }
-    println("lazy_map at max 2, {count} items (check {total}), ns per item:")?
+    println("lazy_map with automatic scheduling, {count} items (check {total}), ns per item:")?
     let _median = summary("lazy_map", &times)?
     .Ok(())
 }
@@ -265,10 +270,6 @@ fn measure_on_loop(carriers: UInt64) -> Result[(), BenchError] {
 fn main() -> Result[UInt8, BenchError] {
     println("on the system Io, a thread per task:")?
     measure_all()?
-    measure_on_loop(8)?
-    let processors = env.available_parallelism()
-    if processors != 8 {
-        measure_on_loop(processors)?
-    }
+    measure_on_loop(env.available_parallelism())?
     .Ok(0)
 }

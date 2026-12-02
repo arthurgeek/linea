@@ -426,7 +426,7 @@ instead is refused: when the second start fails, `?` would leave with the
 first task still running and its handle unclosed.
 
 Three jobs that take nothing they must give back and talk to no one need none
-of this by hand: `task.join3(.Threads(3), f1, f2, f3)` starts and joins them in
+of this by hand: `task.join3(f1, f2, f3)` starts and joins them in
 one call and answers the three results, though it stops the program where a
 task cannot be started, where the code above hands the reason on.
 [Independent work](#independent-work-taskall-taskmap-tasklazy_map-and-taskjoin)
@@ -1553,12 +1553,13 @@ compute independent, value-producing jobs: they take inputs, run to completion
 without a back-and-forth conversation, and return owned results.
 
 Linea provides four combinators for independent work:
-- `task.all(policy, jobs)` runs a collection of homogeneous jobs (like `Promise.all` in JavaScript or `futures::future::join_all` in Rust) and returns a `Vec[T]` in job order.
-- `task.map(policy, items, f)` applies `f` to every element of a `Vec[T]`, a bounded number at a time, and returns the results in the items' order.
-- `task.lazy_map(policy, items, f)` does the same for any sequence, but hands the results back one at a time, as you ask for them, in the items' order or, with `order: .Completion`, as each finishes (see [Results one at a time](#results-one-at-a-time-tasklazy_map)).
-- `task.join(policy, f1, f2)` (and `join3`, `join4`) gathers distinct computations of different types into a tuple `(T1, T2)` (like `tokio::join!` in Rust).
+- `task.all(jobs)` runs a collection of homogeneous jobs (like `Promise.all` in JavaScript or `futures::future::join_all` in Rust) and returns a `Vec[T]` in job order.
+- `task.map(items, f)` applies `f` to every element of a `Vec[T]`, a bounded number at a time, and returns the results in the items' order.
+- `task.lazy_map(items, f)` does the same for any sequence, but hands the results back one at a time, as you ask for them, in the items' order or, with `order: .Completion`, as each finishes (see [Results one at a time](#results-one-at-a-time-tasklazy_map)).
+- `task.join(f1, f2)` (and `join3`, `join4`) gathers distinct computations of different types into a tuple `(T1, T2)` (like `tokio::join!` in Rust).
 
-Each takes a `policy: task.Policy`:
+Each accepts an optional `policy: task.Policy` argument:
+- `Policy.Automatic` is the default and sizes the worker limit to the processors available to the process.
 - `Policy.Sequential`: runs every job on the caller, one after another, starts no task and is completely deterministic.
 - `Policy.Threads(max)`: runs at most `max` jobs at once, on tasks of their own. `map`, `all` and `lazy_map` start at most `max` worker tasks, and a worker that finishes takes the next items at once, so a call starts no more tasks however many items it maps; `join`, `join3` and `join4` run up to `max` jobs at once, on `max - 1` tasks of their own and the caller. `.Threads(1)` runs the jobs in turn on the caller, and a `max` of 0 stops the program.
 
@@ -1578,16 +1579,15 @@ fn seven() -> UInt64 {
 }
 
 fn main() -> Result[UInt8, io.IoError] {
-    // `join` runs two jobs at once and answers both results, in order.
-    let (sum, product) = task.join(.Threads(2), sink [] || UInt64(2 + 3), sink [] || UInt64(2 * 3))
+    // `join` schedules two jobs and answers both results, in order.
+    let (sum, product) = task.join(sink [] || UInt64(2 + 3), sink [] || UInt64(2 * 3))
     io.println("join: {sum} and {product}")?
-    // `map` applies `square` to every item, at most two at once, and keeps
-    // the items' order.
+    // `map` applies `square` with automatic scheduling and keeps the items' order.
     var items: mem.Vec[UInt64, mem.SystemAllocator] = mem.Vec.new()
     for n in 1..=4 {
         &items.push(n).unwrap()
     }
-    defer let squares = task.map(.Threads(2), items, square)
+    defer let squares = task.map(items, square)
     for squared in squares.as_slice() {
         io.println("map: {*squared}")?
     }
@@ -1596,7 +1596,7 @@ fn main() -> Result[UInt8, io.IoError] {
     for _ in 0..3 {
         &jobs.push(seven).unwrap()
     }
-    defer let sevens: mem.Vec[UInt64, mem.SystemAllocator] = task.all(.Sequential, jobs)
+    defer let sevens: mem.Vec[UInt64, mem.SystemAllocator] = task.all(jobs, policy: .Sequential)
     io.println("all: {sevens.length()} results")?
     .Ok(0)
 }
@@ -1672,7 +1672,7 @@ fn collatz_steps(sink start: UInt64) -> UInt64 {
 fn main() -> Result[UInt8, io.IoError] {
     // Nothing runs yet: each step of the walk asks for the next result, and
     // at most four numbers are worked on at once.
-    defer var steps = task.lazy_map(.Threads(4), UInt64(1)..=1000000, collatz_steps)
+    defer var steps = task.lazy_map(UInt64(1)..=1000000, collatz_steps, policy: .Threads(4))
     var start = UInt64(0)
     for count in &steps {
         start += 1
@@ -1705,7 +1705,7 @@ import std.io
 import std.task
 
 fn main() -> Result[UInt8, io.IoError] {
-    for doubled in task.lazy_map(.Threads(4), UInt64(1)..=3, |sink n| n * 2) {
+    for doubled in task.lazy_map(UInt64(1)..=3, |sink n| n * 2, policy: .Threads(4)) {
         io.println("{doubled}")?
     }
     .Ok(0)
@@ -1716,10 +1716,10 @@ fn main() -> Result[UInt8, io.IoError] {
 error[O-LinearWalk]: walking a `task.LazyMap[Range[UInt64], UInt64, <closure>, mem.SystemAllocator]` abandons it where the walk ends, and it is linear
  --> abandoned_map.lin:5:20
   |
-5 |     for doubled in task.lazy_map(.Threads(4), UInt64(1)..=3, |sink n| n * 2) {
-  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ it holds storage from `mem.SystemAllocator`, which must be released
+5 |     for doubled in task.lazy_map(UInt64(1)..=3, |sink n| n * 2, policy: .Threads(4)) {
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ it holds storage from `mem.SystemAllocator`, which must be released
   |
-  = help: bind it, `var pending = task.lazy_map(.Threads(4), UInt64(1)..=3, |sink n| n * 2)`, walk it lent with `for doubled in &pending`, then settle `pending` with `release()`
+  = help: bind it, `var pending = task.lazy_map(UInt64(1)..=3, |sink n| n * 2, policy: .Threads(4))`, walk it lent with `for doubled in &pending`, then settle `pending` with `release()`
 ```
 
 Walk it lent, `for count in &steps`, and settle it after. `release()` stops
@@ -1778,7 +1778,7 @@ fn fetch_fastest_first(sink pages: mem.Vec[String, mem.SystemAllocator]) -> mem.
     let started = time.Instant.now()
     var arrived: mem.Vec[Arrival, mem.SystemAllocator] = mem.Vec.new()
     // Each page comes back as soon as its fetch finishes.
-    defer var fetched = task.lazy_map(.Threads(2), pages.drain(), fetch, order: .Completion)
+    defer var fetched = task.lazy_map(pages.drain(), fetch, order: .Completion, policy: .Threads(2))
     for page in &fetched {
         &arrived.push(Arrival { page, after_ms = started.elapsed().nanoseconds() / 1000000 }).unwrap()
     }
@@ -1898,7 +1898,7 @@ fn main() -> Result[UInt8, io.IoError] {
     }
     // Each worker's bytes, the map's places and the results all come from
     // the arena, so the results go when the arena does.
-    let cubes = task.map_in(arena.handle(), .Threads(2), items, cube)
+    let cubes = task.map_in(arena.handle(), items, cube, policy: .Threads(2))
     for cubed in cubes.as_slice() {
         io.println("{*cubed}")?
     }

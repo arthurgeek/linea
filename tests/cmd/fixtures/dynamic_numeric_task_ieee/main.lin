@@ -43,7 +43,7 @@ fn verify32(count: UInt64, edge: Bool) {
             },
         ),
     ).unwrap()
-    defer let output = bench.black_box(task.map(.Threads(4), input, |sink value: Float32| compute32(value)))
+    defer let output = bench.black_box(task.map(input, |sink value: Float32| compute32(value), policy: .Threads(4)))
     if output.length() != length {
         panic("dynamic numeric extent")
     }
@@ -91,7 +91,7 @@ fn verify64(count: UInt64, edge: Bool) {
             },
         ),
     ).unwrap()
-    defer let output = bench.black_box(task.map(.Threads(4), input, |sink value: Float64| compute64(value)))
+    defer let output = bench.black_box(task.map(input, |sink value: Float64| compute64(value), policy: .Threads(4)))
     if output.length() != length {
         panic("dynamic numeric extent")
     }

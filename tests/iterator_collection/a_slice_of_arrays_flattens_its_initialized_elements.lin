@@ -1,0 +1,16 @@
+fn main() -> UInt8 {
+    let rows: [[UInt32; 2]; 3] = [[1, 2], [3, 4], [5, 6]]
+    let tail = rows.as_slice().subspan(start: 1, count: 2).unwrap()
+    if tail.flatten() != [UInt32(3), 4, 5, 6].as_slice() {
+        return 1
+    }
+    let no_rows: [[UInt8; 2]; 0] = []
+    if no_rows.as_slice().flatten().length() != 0 {
+        return 2
+    }
+    let no_columns: [[UInt8; 0]; 2] = [[], []]
+    if no_columns.as_slice().flatten().length() != 0 {
+        return 3
+    }
+    0
+}

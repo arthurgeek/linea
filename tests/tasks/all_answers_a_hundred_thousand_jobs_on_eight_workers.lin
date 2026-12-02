@@ -14,7 +14,7 @@ fn main() -> Result[UInt8, io.IoError] {
     for _ in 0..100000 {
         &jobs.push(one).unwrap()
     }
-    let results: mem.Vec[UInt64] = task.all(.Threads(8), jobs)
+    let results: mem.Vec[UInt64] = task.all(jobs, policy: .Threads(8))
     var total = UInt64(0)
     for answer in results.as_slice() {
         total += *answer

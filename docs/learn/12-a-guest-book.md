@@ -688,8 +688,6 @@ and each carrier can hold its poller, wake descriptor and completion queue.
 <!-- guide: excerpt examples/guest-book/main.lin -->
 ```linea
 // HTTP fibers share one database connection on a dedicated system-thread owner.
-let serving_tasks: UInt64 = 128
-
 let serving_carriers: UInt64 = 2
 
 // Active and idle clients share this connection budget. An idle client's
@@ -960,7 +958,7 @@ fn main() -> UInt8 {
             },
         )
     }
-    let _ = http.listen_and_serve(net.loopback(port), serving, limits: limits(), policy: .Threads(serving_tasks), on: execution) else |error| {
+    let _ = http.listen_and_serve(net.loopback(port), serving, limits: limits(), on: execution) else |error| {
         io.eprintln("guest-book: {error}")
         error.release()
         return 1

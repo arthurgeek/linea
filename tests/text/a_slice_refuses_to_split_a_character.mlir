@@ -776,13 +776,13 @@ module {
     %v31 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/mem/slice.lin":L:C)
     %v32 = llvm.load %s1 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
     %v33 = llvm.load %s2 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
-    %v34 = arith.constant 1 : i64 loc("std/mem/slice.lin":L:C)
-    %v35 = arith.constant 0 : i64 loc("std/mem/slice.lin":L:C)
-    %v37 = llvm.load %v31 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
-    %v38 = arith.constant 8 : i64 loc("std/mem/slice.lin":L:C)
-    %v39 = llvm.getelementptr %v31[%v38] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/slice.lin":L:C)
-    %v40 = llvm.load %v39 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
-    %v41 = arith.cmpi ule, %v32, %v40 : i64 loc("std/mem/slice.lin":L:C)
+    %v34 = arith.constant 0 : i64 loc("std/mem/slice.lin":L:C)
+    %v36 = llvm.load %v31 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
+    %v37 = arith.constant 8 : i64 loc("std/mem/slice.lin":L:C)
+    %v38 = llvm.getelementptr %v31[%v37] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/slice.lin":L:C)
+    %v39 = llvm.load %v38 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
+    %v40 = arith.constant 1 : i64 loc("std/mem/slice.lin":L:C)
+    %v41 = arith.cmpi ule, %v32, %v39 : i64 loc("std/mem/slice.lin":L:C)
     %k2z = arith.constant true loc("std/mem/slice.lin":L:C)
     %k2 = arith.xori %v41, %k2z : i1 loc("std/mem/slice.lin":L:C)
     cf.cond_br %k2, ^t2, ^c2 loc("std/mem/slice.lin":L:C)
@@ -796,7 +796,7 @@ module {
     llvm.unreachable loc("std/mem/slice.lin":L:C)
   ^c2:
     %v42 = arith.ori %v41, %v41 : i1 loc("std/mem/slice.lin":L:C)
-    %v43 = arith.subi %v40, %v32 : i64 loc("std/mem/slice.lin":L:C)
+    %v43 = arith.subi %v39, %v32 : i64 loc("std/mem/slice.lin":L:C)
     %v44 = arith.cmpi ule, %v33, %v43 : i64 loc("std/mem/slice.lin":L:C)
     %k3z = arith.constant true loc("std/mem/slice.lin":L:C)
     %k3 = arith.xori %v44, %k3z : i1 loc("std/mem/slice.lin":L:C)
@@ -811,7 +811,7 @@ module {
     llvm.unreachable loc("std/mem/slice.lin":L:C)
   ^c3:
     %v45 = arith.ori %v44, %v44 : i1 loc("std/mem/slice.lin":L:C)
-    %m46 = "llvm.intr.umul.with.overflow"(%v32, %v34) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
+    %m46 = "llvm.intr.umul.with.overflow"(%v32, %v40) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
     %v46 = llvm.extractvalue %m46[0] : !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
     %k4 = llvm.extractvalue %m46[1] : !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
     cf.cond_br %k4, ^t4, ^c4 loc("std/mem/slice.lin":L:C)
@@ -826,8 +826,8 @@ module {
   ^c4:
     %p47 = arith.constant 0 : i64 loc("std/mem/slice.lin":L:C)
     %v47 = arith.addi %v46, %p47 : i64 loc("std/mem/slice.lin":L:C)
-    %v48 = arith.addi %v37, %v46 : i64 loc("std/mem/slice.lin":L:C)
-    %k5 = arith.cmpi ult, %v48, %v37 : i64 loc("std/mem/slice.lin":L:C)
+    %v48 = arith.addi %v36, %v46 : i64 loc("std/mem/slice.lin":L:C)
+    %k5 = arith.cmpi ult, %v48, %v36 : i64 loc("std/mem/slice.lin":L:C)
     cf.cond_br %k5, ^t5, ^c5 loc("std/mem/slice.lin":L:C)
   ^t5:
     %tk5 = arith.constant 0 : i32 loc("std/mem/slice.lin":L:C)
@@ -950,16 +950,12 @@ module {
     %z3 = arith.constant 40 : i64
     %s3 = llvm.alloca %z3 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     llvm.store %a0, %s0 : !llvm.ptr, !llvm.ptr
-    %rz2 = arith.constant 80 : i64
-    %rs2 = llvm.alloca %rz2 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz8 = arith.constant 48 : i64
     %rs8 = llvm.alloca %rz8 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
     %v1 = func.call @"lin.std.io.core;stderr"() : () -> i64 loc("std/io/core/output.lin":L:C)
-    func.call @"lin.std.io.core;Gathered.into"(%rs2, %v1) : (!llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
-    %cl3 = arith.constant 80 : i64 loc("std/io/core/output.lin":L:C)
-    "llvm.intr.memcpy"(%s1, %rs2, %cl3) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
+    func.call @"lin.std.io.core;Gathered.into"(%s1, %v1) : (!llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
     %v4 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/io/core/output.lin":L:C)
     %v6 = func.call @"lin.std.io.core;eprint_to[std.text.Str,std.io.core.Gathered]"(%v4, %s1) : (!llvm.ptr, !llvm.ptr) -> i64 loc("std/io/core/output.lin":L:C)
     func.call @"lin.std.io.core;Gathered.finish"(%rs8, %s1) : (!llvm.ptr, !llvm.ptr) -> () loc("std/io/core/output.lin":L:C)
@@ -995,16 +991,12 @@ module {
     %z3 = arith.constant 40 : i64
     %s3 = llvm.alloca %z3 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     llvm.store %a0, %s0 : !llvm.ptr, !llvm.ptr
-    %rz2 = arith.constant 80 : i64
-    %rs2 = llvm.alloca %rz2 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz8 = arith.constant 48 : i64
     %rs8 = llvm.alloca %rz8 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
     %v1 = func.call @"lin.std.io.core;stderr"() : () -> i64 loc("std/io/core/output.lin":L:C)
-    func.call @"lin.std.io.core;Gathered.into"(%rs2, %v1) : (!llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
-    %cl3 = arith.constant 80 : i64 loc("std/io/core/output.lin":L:C)
-    "llvm.intr.memcpy"(%s1, %rs2, %cl3) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
+    func.call @"lin.std.io.core;Gathered.into"(%s1, %v1) : (!llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
     %v4 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/io/core/output.lin":L:C)
     %v6 = func.call @"lin.std.io.core;eprintln_to[std.io.core.IoError,std.io.core.Gathered]"(%v4, %s1) : (!llvm.ptr, !llvm.ptr) -> i64 loc("std/io/core/output.lin":L:C)
     func.call @"lin.std.io.core;Gathered.finish"(%rs8, %s1) : (!llvm.ptr, !llvm.ptr) -> () loc("std/io/core/output.lin":L:C)
@@ -1058,13 +1050,13 @@ module {
     %v14 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/text/str.lin":L:C)
     %v15 = arith.constant 0 : i64 loc("std/text/str.lin":L:C)
     %v17 = llvm.load %s1 : !llvm.ptr -> i64 loc("std/text/str.lin":L:C)
-    %v18 = arith.constant 1 : i64 loc("std/text/str.lin":L:C)
-    %v19 = arith.constant 0 : i64 loc("std/text/str.lin":L:C)
-    %v21 = llvm.load %v14 : !llvm.ptr -> i64 loc("std/text/str.lin":L:C)
-    %v22 = arith.constant 8 : i64 loc("std/text/str.lin":L:C)
-    %v23 = llvm.getelementptr %v14[%v22] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/text/str.lin":L:C)
-    %v24 = llvm.load %v23 : !llvm.ptr -> i64 loc("std/text/str.lin":L:C)
-    %v25 = arith.cmpi ult, %v17, %v24 : i64 loc("std/text/str.lin":L:C)
+    %v18 = arith.constant 0 : i64 loc("std/text/str.lin":L:C)
+    %v20 = llvm.load %v14 : !llvm.ptr -> i64 loc("std/text/str.lin":L:C)
+    %v21 = arith.constant 8 : i64 loc("std/text/str.lin":L:C)
+    %v22 = llvm.getelementptr %v14[%v21] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/text/str.lin":L:C)
+    %v23 = llvm.load %v22 : !llvm.ptr -> i64 loc("std/text/str.lin":L:C)
+    %v24 = arith.constant 1 : i64 loc("std/text/str.lin":L:C)
+    %v25 = arith.cmpi ult, %v17, %v23 : i64 loc("std/text/str.lin":L:C)
     %k1z = arith.constant true loc("std/text/str.lin":L:C)
     %k1 = arith.xori %v25, %k1z : i1 loc("std/text/str.lin":L:C)
     cf.cond_br %k1, ^t1, ^c1 loc("std/text/str.lin":L:C)
@@ -1078,7 +1070,7 @@ module {
     llvm.unreachable loc("std/text/str.lin":L:C)
   ^c1:
     %v26 = arith.ori %v25, %v25 : i1 loc("std/text/str.lin":L:C)
-    %m27 = "llvm.intr.umul.with.overflow"(%v24, %v18) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/text/str.lin":L:C)
+    %m27 = "llvm.intr.umul.with.overflow"(%v23, %v24) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/text/str.lin":L:C)
     %v27 = llvm.extractvalue %m27[0] : !llvm.struct<(i64, i1)> loc("std/text/str.lin":L:C)
     %k2 = llvm.extractvalue %m27[1] : !llvm.struct<(i64, i1)> loc("std/text/str.lin":L:C)
     cf.cond_br %k2, ^t2, ^c2 loc("std/text/str.lin":L:C)
@@ -1093,52 +1085,13 @@ module {
   ^c2:
     %p28 = arith.constant 0 : i64 loc("std/text/str.lin":L:C)
     %v28 = arith.addi %v27, %p28 : i64 loc("std/text/str.lin":L:C)
-    %m29 = "llvm.intr.umul.with.overflow"(%v17, %v18) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/text/str.lin":L:C)
+    %m29 = "llvm.intr.umul.with.overflow"(%v17, %v24) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/text/str.lin":L:C)
     %v29 = llvm.extractvalue %m29[0] : !llvm.struct<(i64, i1)> loc("std/text/str.lin":L:C)
-    %k3 = llvm.extractvalue %m29[1] : !llvm.struct<(i64, i1)> loc("std/text/str.lin":L:C)
-    cf.cond_br %k3, ^t3, ^c3 loc("std/text/str.lin":L:C)
-  ^t3:
-    %tk3 = arith.constant 0 : i32 loc("std/text/str.lin":L:C)
-    %tf3 = llvm.mlir.addressof @linea_file1 : !llvm.ptr loc("std/text/str.lin":L:C)
-    %tl3 = arith.constant L : i32 loc("std/text/str.lin":L:C)
-    %tc3 = arith.constant C : i32 loc("std/text/str.lin":L:C)
-    func.call @linea_fiber_restrict_current() : () -> ()
-    func.call @linea_trap(%tk3, %tf3, %tl3, %tc3) : (i32, !llvm.ptr, i32, i32) -> () loc("std/text/str.lin":L:C)
-    llvm.unreachable loc("std/text/str.lin":L:C)
-  ^c3:
-    %p30 = arith.constant 0 : i64 loc("std/text/str.lin":L:C)
-    %v30 = arith.addi %v29, %p30 : i64 loc("std/text/str.lin":L:C)
     %v31 = arith.constant 1 : i64 loc("std/text/str.lin":L:C)
     %v32 = arith.addi %v29, %v31 : i64 loc("std/text/str.lin":L:C)
-    %k4 = arith.cmpi ult, %v32, %v29 : i64 loc("std/text/str.lin":L:C)
-    cf.cond_br %k4, ^t4, ^c4 loc("std/text/str.lin":L:C)
-  ^t4:
-    %tk4 = arith.constant 0 : i32 loc("std/text/str.lin":L:C)
-    %tf4 = llvm.mlir.addressof @linea_file1 : !llvm.ptr loc("std/text/str.lin":L:C)
-    %tl4 = arith.constant L : i32 loc("std/text/str.lin":L:C)
-    %tc4 = arith.constant C : i32 loc("std/text/str.lin":L:C)
-    func.call @linea_fiber_restrict_current() : () -> ()
-    func.call @linea_trap(%tk4, %tf4, %tl4, %tc4) : (i32, !llvm.ptr, i32, i32) -> () loc("std/text/str.lin":L:C)
-    llvm.unreachable loc("std/text/str.lin":L:C)
-  ^c4:
-    %p33 = arith.constant 0 : i64 loc("std/text/str.lin":L:C)
-    %v33 = arith.addi %v32, %p33 : i64 loc("std/text/str.lin":L:C)
     %v34 = arith.cmpi ule, %v32, %v27 : i64 loc("std/text/str.lin":L:C)
-    %k5z = arith.constant true loc("std/text/str.lin":L:C)
-    %k5 = arith.xori %v34, %k5z : i1 loc("std/text/str.lin":L:C)
-    cf.cond_br %k5, ^t5, ^c5 loc("std/text/str.lin":L:C)
-  ^t5:
-    %tk5 = arith.constant 6 : i32 loc("std/text/str.lin":L:C)
-    %tf5 = llvm.mlir.addressof @linea_file1 : !llvm.ptr loc("std/text/str.lin":L:C)
-    %tl5 = arith.constant L : i32 loc("std/text/str.lin":L:C)
-    %tc5 = arith.constant C : i32 loc("std/text/str.lin":L:C)
-    func.call @linea_fiber_restrict_current() : () -> ()
-    func.call @linea_trap(%tk5, %tf5, %tl5, %tc5) : (i32, !llvm.ptr, i32, i32) -> () loc("std/text/str.lin":L:C)
-    llvm.unreachable loc("std/text/str.lin":L:C)
-  ^c5:
-    %v35 = arith.ori %v34, %v34 : i1 loc("std/text/str.lin":L:C)
-    %v36 = arith.addi %v21, %v29 : i64 loc("std/text/str.lin":L:C)
-    %ib37 = llvm.inttoptr %v21 : i64 to !llvm.ptr loc("std/text/str.lin":L:C)
+    %v36 = arith.addi %v20, %v29 : i64 loc("std/text/str.lin":L:C)
+    %ib37 = llvm.inttoptr %v20 : i64 to !llvm.ptr loc("std/text/str.lin":L:C)
     %v37 = llvm.getelementptr %ib37[%v29] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/text/str.lin":L:C)
     %iw38 = llvm.load %v37 : !llvm.ptr -> i8 loc("std/text/str.lin":L:C)
     %v38 = arith.extui %iw38 : i8 to i64 loc("std/text/str.lin":L:C)
@@ -1215,15 +1168,11 @@ module {
     %s4 = llvm.alloca %z4 x i32 {alignment = 4 : i64} : (i64) -> !llvm.ptr
     %pl0 = arith.constant 80 : i64
     "llvm.intr.memcpy"(%s0, %a0, %pl0) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
-    %rz5 = arith.constant 48 : i64
-    %rs5 = llvm.alloca %rz5 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
     %cl2 = arith.constant 80 : i64 loc("std/io/core/output.lin":L:C)
     "llvm.intr.memcpy"(%s1, %s0, %cl2) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
-    func.call @"lin.std.io.core;Gathered.flush"(%rs5, %s1) : (!llvm.ptr, !llvm.ptr) -> () loc("std/io/core/output.lin":L:C)
-    %cl6 = arith.constant 48 : i64 loc("std/io/core/output.lin":L:C)
-    "llvm.intr.memcpy"(%s2, %rs5, %cl6) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
+    func.call @"lin.std.io.core;Gathered.flush"(%s2, %s1) : (!llvm.ptr, !llvm.ptr) -> () loc("std/io/core/output.lin":L:C)
     %v8 = arith.constant 0 : i64 loc("std/io/core/output.lin":L:C)
     %cl11 = arith.constant 72 : i64 loc("std/io/core/output.lin":L:C)
     "llvm.intr.memcpy"(%s3, %s1, %cl11) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
@@ -1308,8 +1257,6 @@ module {
     llvm.store %a0, %s0 : !llvm.ptr, !llvm.ptr
     %rz7 = arith.constant 16 : i64
     %rs7 = llvm.alloca %rz7 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
-    %rz8 = arith.constant 72 : i64
-    %rs8 = llvm.alloca %rz8 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz29 = arith.constant 40 : i64
     %rs29 = llvm.alloca %rz29 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
@@ -1320,9 +1267,7 @@ module {
     %v4 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/io/core/output.lin":L:C)
     %v5 = arith.constant 0 : i64 loc("std/io/core/output.lin":L:C)
     func.call @"lin.std.mem;Vec[UInt8,std.mem.SystemAllocator].as_slice"(%rs7, %v4) : (!llvm.ptr, !llvm.ptr) -> () loc("std/io/core/output.lin":L:C)
-    func.call @"lin.std.io.core;write_all[std.io.core.Descriptor]"(%rs8, %v3, %rs7) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> () loc("std/io/core/output.lin":L:C)
-    %cl9 = arith.constant 72 : i64 loc("std/io/core/output.lin":L:C)
-    "llvm.intr.memcpy"(%s1, %rs8, %cl9) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/io/core/output.lin":L:C)
+    func.call @"lin.std.io.core;write_all[std.io.core.Descriptor]"(%s1, %v3, %rs7) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> () loc("std/io/core/output.lin":L:C)
     %v10 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/io/core/output.lin":L:C)
     %v11 = arith.constant 0 : i64 loc("std/io/core/output.lin":L:C)
     %v13 = func.call @"lin.std.mem;Vec[UInt8,std.mem.SystemAllocator].clear"(%v10) : (!llvm.ptr) -> i64 loc("std/io/core/output.lin":L:C)
@@ -1592,13 +1537,13 @@ module {
     %v9 = arith.constant 64 : i64 loc("std/mem/vec.lin":L:C)
     %v10 = llvm.getelementptr %v8[%v9] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
     %v11 = llvm.load %v10 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    %v12 = arith.constant 1 : i64 loc("std/mem/vec.lin":L:C)
-    %v13 = arith.constant 48 : i64 loc("std/mem/vec.lin":L:C)
-    %v14 = llvm.getelementptr %v0[%v13] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
-    %v15 = llvm.load %v14 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    %v16 = arith.constant 56 : i64 loc("std/mem/vec.lin":L:C)
-    %v17 = llvm.getelementptr %v0[%v16] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
-    %v18 = llvm.load %v17 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %v12 = arith.constant 48 : i64 loc("std/mem/vec.lin":L:C)
+    %v13 = llvm.getelementptr %v0[%v12] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
+    %v14 = llvm.load %v13 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %v15 = arith.constant 56 : i64 loc("std/mem/vec.lin":L:C)
+    %v16 = llvm.getelementptr %v0[%v15] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
+    %v17 = llvm.load %v16 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %v18 = arith.constant 1 : i64 loc("std/mem/vec.lin":L:C)
     %v19 = arith.cmpi ule, %v7, %v6 : i64 loc("std/mem/vec.lin":L:C)
     %k1z = arith.constant true loc("std/mem/vec.lin":L:C)
     %k1 = arith.xori %v19, %k1z : i1 loc("std/mem/vec.lin":L:C)
@@ -1628,7 +1573,7 @@ module {
     llvm.unreachable loc("std/mem/vec.lin":L:C)
   ^c2:
     %v23 = arith.ori %v22, %v22 : i1 loc("std/mem/vec.lin":L:C)
-    %m24 = "llvm.intr.umul.with.overflow"(%v7, %v12) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
+    %m24 = "llvm.intr.umul.with.overflow"(%v7, %v18) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
     %v24 = llvm.extractvalue %m24[0] : !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
     %k3 = llvm.extractvalue %m24[1] : !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
     cf.cond_br %k3, ^t3, ^c3 loc("std/mem/vec.lin":L:C)
@@ -1643,7 +1588,7 @@ module {
   ^c3:
     %p25 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
     %v25 = arith.addi %v24, %p25 : i64 loc("std/mem/vec.lin":L:C)
-    %m26 = "llvm.intr.umul.with.overflow"(%v6, %v12) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
+    %m26 = "llvm.intr.umul.with.overflow"(%v6, %v18) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
     %v26 = llvm.extractvalue %m26[0] : !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
     %k4 = llvm.extractvalue %m26[1] : !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
     cf.cond_br %k4, ^t4, ^c4 loc("std/mem/vec.lin":L:C)
@@ -1658,7 +1603,7 @@ module {
   ^c4:
     %p27 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
     %v27 = arith.addi %v26, %p27 : i64 loc("std/mem/vec.lin":L:C)
-    %v28 = arith.cmpi ule, %v26, %v18 : i64 loc("std/mem/vec.lin":L:C)
+    %v28 = arith.cmpi ule, %v26, %v17 : i64 loc("std/mem/vec.lin":L:C)
     %k5z = arith.constant true loc("std/mem/vec.lin":L:C)
     %k5 = arith.xori %v28, %k5z : i1 loc("std/mem/vec.lin":L:C)
     cf.cond_br %k5, ^t5, ^c5 loc("std/mem/vec.lin":L:C)
@@ -1672,8 +1617,8 @@ module {
     llvm.unreachable loc("std/mem/vec.lin":L:C)
   ^c5:
     %v29 = arith.ori %v28, %v28 : i1 loc("std/mem/vec.lin":L:C)
-    %v30 = arith.addi %v15, %v24 : i64 loc("std/mem/vec.lin":L:C)
-    %k6 = arith.cmpi ult, %v30, %v15 : i64 loc("std/mem/vec.lin":L:C)
+    %v30 = arith.addi %v14, %v24 : i64 loc("std/mem/vec.lin":L:C)
+    %k6 = arith.cmpi ult, %v30, %v14 : i64 loc("std/mem/vec.lin":L:C)
     cf.cond_br %k6, ^t6, ^c6 loc("std/mem/vec.lin":L:C)
   ^t6:
     %tk6 = arith.constant 0 : i32 loc("std/mem/vec.lin":L:C)
@@ -1730,8 +1675,6 @@ module {
     llvm.store %a1, %s1 : !llvm.ptr, !llvm.ptr
     %rz18 = arith.constant 24 : i64
     %rs18 = llvm.alloca %rz18 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
-    %rz36 = arith.constant 16 : i64
-    %rs36 = llvm.alloca %rz36 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz40 = arith.constant 72 : i64
     %rs40 = llvm.alloca %rz40 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
@@ -1789,9 +1732,7 @@ module {
     %v34 = llvm.getelementptr %s5[%v33] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/io/core/byte_writer.lin":L:C)
     %iw35 = arith.trunci %v32 : i64 to i32 loc("std/io/core/byte_writer.lin":L:C)
     llvm.store %iw35, %v34 : i32, !llvm.ptr loc("std/io/core/byte_writer.lin":L:C)
-    func.call @"lin.std.option;Option[std.mem.Slice[UInt8]].unwrap"(%rs36, %rs18, %s5) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> () loc("std/io/core/byte_writer.lin":L:C)
-    %cl37 = arith.constant 16 : i64 loc("std/io/core/byte_writer.lin":L:C)
-    "llvm.intr.memcpy"(%s4, %rs36, %cl37) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/io/core/byte_writer.lin":L:C)
+    func.call @"lin.std.option;Option[std.mem.Slice[UInt8]].unwrap"(%s4, %rs18, %s5) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> () loc("std/io/core/byte_writer.lin":L:C)
     %v38 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/io/core/byte_writer.lin":L:C)
     func.call @"lin.std.io.core.Descriptor;std.io.core;ByteWriter.write_some"(%rs40, %v38, %s4) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> () loc("std/io/core/byte_writer.lin":L:C)
     %v41 = llvm.load %rs40 : !llvm.ptr -> i64 loc("std/io/core/byte_writer.lin":L:C)
@@ -2750,8 +2691,6 @@ module {
     %s6 = llvm.alloca %z6 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     llvm.store %a0, %s0 : !llvm.ptr, !llvm.ptr
     llvm.store %a1, %s1 : !llvm.ptr, !llvm.ptr
-    %rz36 = arith.constant 40 : i64
-    %rs36 = llvm.alloca %rz36 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
     %v0 = llvm.load %s1 : !llvm.ptr -> !llvm.ptr loc("std/io/core/descriptor.lin":L:C)
@@ -2833,9 +2772,7 @@ module {
     %p34 = arith.constant 0 : i64 loc("std/io/core/descriptor.lin":L:C)
     %v34 = arith.addi %v33, %p34 : i64 loc("std/io/core/descriptor.lin":L:C)
     %v35 = arith.constant 0 : i64 loc("std/io/core/descriptor.lin":L:C)
-    func.call @"lin.std.io.core;IoError.from_os"(%rs36, %v29, %v34, %v35) : (!llvm.ptr, i64, i64, i64) -> () loc("std/io/core/descriptor.lin":L:C)
-    %cl37 = arith.constant 40 : i64 loc("std/io/core/descriptor.lin":L:C)
-    "llvm.intr.memcpy"(%s4, %rs36, %cl37) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/io/core/descriptor.lin":L:C)
+    func.call @"lin.std.io.core;IoError.from_os"(%s4, %v29, %v34, %v35) : (!llvm.ptr, i64, i64, i64) -> () loc("std/io/core/descriptor.lin":L:C)
     %v38 = arith.constant 1 : i64 loc("std/io/core/descriptor.lin":L:C)
     llvm.store %v38, %s5 : i64, !llvm.ptr loc("std/io/core/descriptor.lin":L:C)
     %v41 = arith.constant 8 : i64 loc("std/io/core/descriptor.lin":L:C)
@@ -3953,8 +3890,6 @@ module {
     llvm.store %a1, %s1 : i64, !llvm.ptr
     %rz120 = arith.constant 40 : i64
     %rs120 = llvm.alloca %rz120 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
-    %rz152 = arith.constant 64 : i64
-    %rs152 = llvm.alloca %rz152 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz167 = arith.constant 24 : i64
     %rs167 = llvm.alloca %rz167 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %rz172 = arith.constant 16 : i64
@@ -4193,9 +4128,7 @@ module {
     llvm.store %v145, %s18 : i64, !llvm.ptr loc("std/mem/vec.lin":L:C)
     %cl149 = arith.constant 64 : i64 loc("std/mem/vec.lin":L:C)
     "llvm.intr.memcpy"(%s19, %s17, %cl149) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/mem/vec.lin":L:C)
-    func.call @"lin.std.mem;Storage[UInt8,std.mem.SystemAllocator].from_buffer"(%rs152, %s15) : (!llvm.ptr, !llvm.ptr) -> () loc("std/mem/vec.lin":L:C)
-    %cl153 = arith.constant 64 : i64 loc("std/mem/vec.lin":L:C)
-    "llvm.intr.memcpy"(%s20, %rs152, %cl153) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("std/mem/vec.lin":L:C)
+    func.call @"lin.std.mem;Storage[UInt8,std.mem.SystemAllocator].from_buffer"(%s20, %s15) : (!llvm.ptr, !llvm.ptr) -> () loc("std/mem/vec.lin":L:C)
     %v155 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
     %v157 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
     llvm.store %v157, %s21 : i64, !llvm.ptr loc("std/mem/vec.lin":L:C)
@@ -5676,13 +5609,13 @@ module {
     %v15 = llvm.getelementptr %s2[%v14] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/slice.lin":L:C)
     %v16 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/mem/slice.lin":L:C)
     %v17 = llvm.load %s1 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
-    %v18 = arith.constant 1 : i64 loc("std/mem/slice.lin":L:C)
-    %v19 = arith.constant 0 : i64 loc("std/mem/slice.lin":L:C)
-    %v21 = llvm.load %v16 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
-    %v22 = arith.constant 8 : i64 loc("std/mem/slice.lin":L:C)
-    %v23 = llvm.getelementptr %v16[%v22] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/slice.lin":L:C)
-    %v24 = llvm.load %v23 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
-    %v25 = arith.cmpi ult, %v17, %v24 : i64 loc("std/mem/slice.lin":L:C)
+    %v18 = arith.constant 0 : i64 loc("std/mem/slice.lin":L:C)
+    %v20 = llvm.load %v16 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
+    %v21 = arith.constant 8 : i64 loc("std/mem/slice.lin":L:C)
+    %v22 = llvm.getelementptr %v16[%v21] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/slice.lin":L:C)
+    %v23 = llvm.load %v22 : !llvm.ptr -> i64 loc("std/mem/slice.lin":L:C)
+    %v24 = arith.constant 1 : i64 loc("std/mem/slice.lin":L:C)
+    %v25 = arith.cmpi ult, %v17, %v23 : i64 loc("std/mem/slice.lin":L:C)
     %k1z = arith.constant true loc("std/mem/slice.lin":L:C)
     %k1 = arith.xori %v25, %k1z : i1 loc("std/mem/slice.lin":L:C)
     cf.cond_br %k1, ^t1, ^c1 loc("std/mem/slice.lin":L:C)
@@ -5696,7 +5629,7 @@ module {
     llvm.unreachable loc("std/mem/slice.lin":L:C)
   ^c1:
     %v26 = arith.ori %v25, %v25 : i1 loc("std/mem/slice.lin":L:C)
-    %m27 = "llvm.intr.umul.with.overflow"(%v24, %v18) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
+    %m27 = "llvm.intr.umul.with.overflow"(%v23, %v24) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
     %v27 = llvm.extractvalue %m27[0] : !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
     %k2 = llvm.extractvalue %m27[1] : !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
     cf.cond_br %k2, ^t2, ^c2 loc("std/mem/slice.lin":L:C)
@@ -5711,52 +5644,13 @@ module {
   ^c2:
     %p28 = arith.constant 0 : i64 loc("std/mem/slice.lin":L:C)
     %v28 = arith.addi %v27, %p28 : i64 loc("std/mem/slice.lin":L:C)
-    %m29 = "llvm.intr.umul.with.overflow"(%v17, %v18) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
+    %m29 = "llvm.intr.umul.with.overflow"(%v17, %v24) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
     %v29 = llvm.extractvalue %m29[0] : !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
-    %k3 = llvm.extractvalue %m29[1] : !llvm.struct<(i64, i1)> loc("std/mem/slice.lin":L:C)
-    cf.cond_br %k3, ^t3, ^c3 loc("std/mem/slice.lin":L:C)
-  ^t3:
-    %tk3 = arith.constant 0 : i32 loc("std/mem/slice.lin":L:C)
-    %tf3 = llvm.mlir.addressof @linea_file3 : !llvm.ptr loc("std/mem/slice.lin":L:C)
-    %tl3 = arith.constant L : i32 loc("std/mem/slice.lin":L:C)
-    %tc3 = arith.constant C : i32 loc("std/mem/slice.lin":L:C)
-    func.call @linea_fiber_restrict_current() : () -> ()
-    func.call @linea_trap(%tk3, %tf3, %tl3, %tc3) : (i32, !llvm.ptr, i32, i32) -> () loc("std/mem/slice.lin":L:C)
-    llvm.unreachable loc("std/mem/slice.lin":L:C)
-  ^c3:
-    %p30 = arith.constant 0 : i64 loc("std/mem/slice.lin":L:C)
-    %v30 = arith.addi %v29, %p30 : i64 loc("std/mem/slice.lin":L:C)
     %v31 = arith.constant 1 : i64 loc("std/mem/slice.lin":L:C)
     %v32 = arith.addi %v29, %v31 : i64 loc("std/mem/slice.lin":L:C)
-    %k4 = arith.cmpi ult, %v32, %v29 : i64 loc("std/mem/slice.lin":L:C)
-    cf.cond_br %k4, ^t4, ^c4 loc("std/mem/slice.lin":L:C)
-  ^t4:
-    %tk4 = arith.constant 0 : i32 loc("std/mem/slice.lin":L:C)
-    %tf4 = llvm.mlir.addressof @linea_file3 : !llvm.ptr loc("std/mem/slice.lin":L:C)
-    %tl4 = arith.constant L : i32 loc("std/mem/slice.lin":L:C)
-    %tc4 = arith.constant C : i32 loc("std/mem/slice.lin":L:C)
-    func.call @linea_fiber_restrict_current() : () -> ()
-    func.call @linea_trap(%tk4, %tf4, %tl4, %tc4) : (i32, !llvm.ptr, i32, i32) -> () loc("std/mem/slice.lin":L:C)
-    llvm.unreachable loc("std/mem/slice.lin":L:C)
-  ^c4:
-    %p33 = arith.constant 0 : i64 loc("std/mem/slice.lin":L:C)
-    %v33 = arith.addi %v32, %p33 : i64 loc("std/mem/slice.lin":L:C)
     %v34 = arith.cmpi ule, %v32, %v27 : i64 loc("std/mem/slice.lin":L:C)
-    %k5z = arith.constant true loc("std/mem/slice.lin":L:C)
-    %k5 = arith.xori %v34, %k5z : i1 loc("std/mem/slice.lin":L:C)
-    cf.cond_br %k5, ^t5, ^c5 loc("std/mem/slice.lin":L:C)
-  ^t5:
-    %tk5 = arith.constant 6 : i32 loc("std/mem/slice.lin":L:C)
-    %tf5 = llvm.mlir.addressof @linea_file3 : !llvm.ptr loc("std/mem/slice.lin":L:C)
-    %tl5 = arith.constant L : i32 loc("std/mem/slice.lin":L:C)
-    %tc5 = arith.constant C : i32 loc("std/mem/slice.lin":L:C)
-    func.call @linea_fiber_restrict_current() : () -> ()
-    func.call @linea_trap(%tk5, %tf5, %tl5, %tc5) : (i32, !llvm.ptr, i32, i32) -> () loc("std/mem/slice.lin":L:C)
-    llvm.unreachable loc("std/mem/slice.lin":L:C)
-  ^c5:
-    %v35 = arith.ori %v34, %v34 : i1 loc("std/mem/slice.lin":L:C)
-    %v36 = arith.addi %v21, %v29 : i64 loc("std/mem/slice.lin":L:C)
-    %ib37 = llvm.inttoptr %v21 : i64 to !llvm.ptr loc("std/mem/slice.lin":L:C)
+    %v36 = arith.addi %v20, %v29 : i64 loc("std/mem/slice.lin":L:C)
+    %ib37 = llvm.inttoptr %v20 : i64 to !llvm.ptr loc("std/mem/slice.lin":L:C)
     %v37 = llvm.getelementptr %ib37[%v29] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/slice.lin":L:C)
     llvm.store %v37, %v15 : !llvm.ptr, !llvm.ptr loc("std/mem/slice.lin":L:C)
     cf.br ^b3 loc("std/mem/slice.lin":L:C)

@@ -11,7 +11,7 @@ use session.Send
 // and starts its remaining work there.
 fn main() -> Result[UInt8, io.IoError] {
     let elsewhere = io.Loop.open(carriers: 1)?
-    var doubled = task.lazy_map(.Threads(2), UInt64(1)..=10, |sink n| n * 2)
+    var doubled = task.lazy_map(UInt64(1)..=10, |sink n| n * 2, policy: .Threads(2))
     let first = &doubled.next()
     let body = sink [sink doubled] |sink me: Chan[Send[UInt64, End]]| {
         var rest = doubled

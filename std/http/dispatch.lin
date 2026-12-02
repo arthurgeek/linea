@@ -898,10 +898,10 @@ fn dispatch_serve[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Share
         let _closed = listener.close()
         return .Err(.ArenaTooSmall)
     }
-    let count = match copy(policy) {
-        Sequential => return dispatch_sequential(listener, parent, make_handler, limits, announce, shutdown, secure),
-        Threads(count) => count,
+    if policy == .Sequential {
+        return dispatch_sequential(listener, parent, make_handler, limits, announce, shutdown, secure)
     }
+    let count = policy.worker_limit()
     if count == 0 {
         let _closed = listener.close()
         return .Err(.NoWorkers)

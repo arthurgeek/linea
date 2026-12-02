@@ -1847,6 +1847,7 @@ fn emitFunctionBody(
         const tail = e.tailReturn(block);
         for (mir.instsOf(block)) |iid| {
             if (tail) |returned| if (returned.call == iid) continue;
+            if (e.initializedSlot(iid) != null) continue;
             const result_type = switch (mir.tagOf(iid)) {
                 .call => blk: {
                     const cc = mir.callOf(iid);
@@ -1879,8 +1880,9 @@ fn emitFunctionBody(
         if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.normal_exit) try e.dynamicStages(plan);
         const lanes_at_entry = if (options.region_index) |index| index.at(id, b) else null;
         const overwritten = if (lanes_at_entry) |selection| @import("lane_region_vector.zig").overwrittenEntryStore(mir, selection, b) else null;
-        for (mir.instsOf(b)) |inst_id| {
-            if (overwritten == inst_id) continue;
+        const instructions = mir.instsOf(b);
+        for (instructions, 0..) |inst_id, position| {
+            if (overwritten == inst_id or redundantScaledCheck(mir, instructions, position)) continue;
             if (e.dynamic_plan) |plan| {
                 if (inst_id == plan.candidate.walk.callback) {
                     try e.dynamicCallback(plan);
@@ -1910,6 +1912,48 @@ fn emitFunctionBody(
     }
 
     try w.writeAll("  }\n");
+}
+
+/// The element index and the checked byte extent prove that the scaled
+/// offset and its end fit: for i < n, i * stride + stride <= n * stride.
+/// Keep the verifier's raw-access witnesses in MIR. In emission, omit the
+/// three implied checks only within the canonical same-block sequence.
+fn redundantScaledCheck(mir: *const Mir, instructions: []const InstId, position: usize) bool {
+    const id = instructions[position];
+    if (mir.tagOf(id) != .check) return false;
+    const check = mir.checkOf(id);
+    const at: usize = switch (check.kind) {
+        .overflow => switch (mir.tagOf(check.value)) {
+            .mul => 5,
+            .add => 8,
+            else => return false,
+        },
+        .index_out_of_bounds => 10,
+        else => return false,
+    };
+    if (position < at or instructions.len - (position - at) < 11) return false;
+    const run = instructions[position - at ..][0..11];
+    const tags = [_]mir_mod.Inst.Tag{ .cmp_lt, .check, .mul, .check, .mul, .check, .constant, .add, .check, .cmp_le, .check };
+    for (run, tags) |instruction, tag| if (mir.tagOf(instruction) != tag) return false;
+
+    for ([_]usize{ 1, 3, 5, 8, 10 }, [_]mir_mod.TrapKind{
+        .index_out_of_bounds, .overflow, .overflow, .overflow, .index_out_of_bounds,
+    }) |guard, kind| {
+        const witness = mir.checkOf(run[guard]);
+        const ty: TypeId = if (kind == .overflow) .u64 else .bool_;
+        if (witness.kind != kind or witness.value != run[guard - 1] or
+            mir.typeOf(run[guard]) != ty or mir.typeOf(witness.value) != ty) return false;
+    }
+    const index = mir.binaryOf(run[0]);
+    if (mir.typeOf(index.lhs) != .u64 or mir.typeOf(index.rhs) != .u64) return false;
+    const extent = mir.binaryOf(run[2]);
+    const offset = mir.binaryOf(run[4]);
+    if (extent.lhs != index.rhs or offset.lhs != index.lhs or extent.rhs != offset.rhs or
+        mir.tagOf(extent.rhs) != .constant or mir.typeOf(extent.rhs) != .u64 or mir.typeOf(run[6]) != .u64 or
+        mir.constantOf(extent.rhs) != mir.constantOf(run[6])) return false;
+    const end = mir.binaryOf(run[7]);
+    const fits = mir.binaryOf(run[9]);
+    return end.lhs == run[4] and end.rhs == run[6] and fits.lhs == run[7] and fits.rhs == run[2];
 }
 
 /// Per-function emission state, named for the function because a module holds
@@ -2314,6 +2358,20 @@ const FunctionEmitter = struct {
 
     const TailReturn = struct { call: InstId, exit: InstId };
 
+    /// Lowering records this only for slots an initializer cannot name.
+    /// The verifier checks the transfer. Keep separate result storage when
+    /// the call uses a foreign convention.
+    fn initializedSlot(self: *const FunctionEmitter, id: InstId) ?mir_mod.LocalId {
+        const mir = self.mir;
+        if (mir.tagOf(id) != .call) return null;
+        const called = mir.callOf(id);
+        if (called.initializes == .none or
+            self.module.isExternal(called.func) or !self.module.returnsIndirectly(called.func)) return null;
+        const ty = self.module.functionOf(called.func).return_type;
+        if (mir.typeOf(id) != ty) return null;
+        return mir.callInitializationSlot(id);
+    }
+
     /// Only a final call, optionally copied into an owned slot before an empty
     /// return join, can share the return destination. The destination itself
     /// is never exposed to Linea code: ordinary callers allocate fresh result
@@ -2391,8 +2449,12 @@ const FunctionEmitter = struct {
         try schedule.index(self.w);
         try self.w.writeAll(" : index to i64");
         try self.here(self.sourceAt(loop.position));
-        for (self.mir.instsOf(loop.header)[1..]) |id| try self.inst(id);
-        for (self.mir.instsOf(loop.body)) |id| try self.inst(id);
+        for ([_]BlockId{ loop.header, loop.body }, [_]usize{ 1, 0 }) |block, first| {
+            const instructions = self.mir.instsOf(block)[first..];
+            for (instructions, 0..) |id, ordinal| {
+                if (!redundantScaledCheck(self.mir, instructions, ordinal)) try self.inst(id);
+            }
+        }
         try schedule.end(self.w);
         try self.w.print("    cf.br ^b{d}", .{loop.exit.index()});
         try self.here(self.sourceAt(self.mir.terminatorOf(preheader)));
@@ -2427,8 +2489,10 @@ const FunctionEmitter = struct {
         if (self.mir.resultRoleOf(id) == .managed_address) switch (self.mir.tagOf(id)) {
             .addr_of => return self.w.print("%s{d}", .{self.mir.localOf(id).index()}),
             .field_addr => if (self.zeroOffsetBase(id)) |base| return self.writeValue(base),
-            .call => if (self.module.returnsIndirectly(self.mir.callOf(id).func))
-                return self.w.print("%rs{d}", .{id.index()}),
+            .call => if (self.module.returnsIndirectly(self.mir.callOf(id).func)) {
+                if (self.initializedSlot(id)) |slot| return self.w.print("%s{d}", .{slot.index()});
+                return self.w.print("%rs{d}", .{id.index()});
+            },
             .call_indirect => if (self.module.indirectReturnsByAddress(self.mir, id))
                 return self.w.print("%rs{d}", .{id.index()}),
             .load_indirect => return self.writeValue(self.mir.unaryOf(id)),
@@ -2770,6 +2834,8 @@ const FunctionEmitter = struct {
             // is duplicated implicitly.
             .copy_value, .move_value => {
                 const p = mir.binaryOf(id);
+                if (mir.tagOf(p.rhs) == .call and mir.callOf(p.rhs).initializes == id and
+                    self.initializedSlot(p.rhs) != null) return;
                 const n = id.index();
                 try self.w.print("    %cl{d} = arith.constant {d} : {s}", .{
                     n, self.sizeOf(mir.typeOf(id)), int_type,
@@ -2858,7 +2924,9 @@ const FunctionEmitter = struct {
         } else try writeDisplayedCallee(w, module, self.link_symbols, c.func, self.options.display_names);
         try w.writeAll("(");
         if (indirect) {
-            if (id == self.return_call) try w.writeAll("%sret") else try w.print("%rs{d}", .{n});
+            if (id == self.return_call) try w.writeAll("%sret") else if (self.initializedSlot(id)) |slot| {
+                try w.print("%s{d}", .{slot.index()});
+            } else try w.print("%rs{d}", .{n});
         }
         for (c.args, 0..) |a, i| {
             if (i > 0 or indirect) try w.writeAll(", ");
@@ -3556,7 +3624,7 @@ const FunctionEmitter = struct {
         const width = floatBitsOf(self.module.representationOf(mir.typeOf(operand)).computation) orelse return;
         const float_type = floatType(width);
         const signed = info.signedness == .signed;
-        const bounds = FloatToIntBounds.of(signed, info.bits, width);
+        const bounds = floating.FloatToIntBounds.of(signed, info.bits, width);
 
         const nan = self.fresh();
         try w.print("    %k{d} = arith.cmpf une, %v{d}, %v{d} : {s}", .{ nan, v, v, float_type });
@@ -3781,45 +3849,21 @@ test "emitted locations follow repeated and reordered Unicode source spans" {
     );
 }
 
-/// The values a float of `float_bits` bits truncates into an integer type
-/// from, as two exclusive bounds: the conversion traps at or above `upper`, and
-/// below `lower` -- or at it, unless `lower_inclusive`, where `lower` is the
-/// type's minimum itself because the value one below it is not exact.
-const FloatToIntBounds = struct {
-    upper: f64,
-    lower: f64,
-    lower_inclusive: bool,
-
-    fn of(signed: bool, integer_bits: u8, float_bits: u8) FloatToIntBounds {
-        const limits = TypeId.boundsOf(signed, integer_bits);
-        // `max + 1` and `min` are powers of two (or zero), so both are exact.
-        const upper: f64 = @floatFromInt(limits.max + 1);
-        const min: f64 = @floatFromInt(limits.min);
-        const significand_bits: u8 = if (float_bits == 32) 24 else 53;
-        // `min - 1` needs as many significant bits as the integer's magnitude.
-        const below_is_exact = !signed or integer_bits <= significand_bits;
-        return if (below_is_exact)
-            .{ .upper = upper, .lower = min - 1.0, .lower_inclusive = false }
-        else
-            .{ .upper = upper, .lower = min, .lower_inclusive = true };
-    }
-};
-
 test "a float truncates into an integer between exact bounds" {
-    const int32_from_float32 = FloatToIntBounds.of(true, 32, 32);
+    const int32_from_float32 = floating.FloatToIntBounds.of(true, 32, 32);
     try std.testing.expectEqual(@as(f64, 2147483648.0), int32_from_float32.upper);
     try std.testing.expectEqual(@as(f64, -2147483648.0), int32_from_float32.lower);
     try std.testing.expect(int32_from_float32.lower_inclusive);
-    const int32_from_float64 = FloatToIntBounds.of(true, 32, 64);
+    const int32_from_float64 = floating.FloatToIntBounds.of(true, 32, 64);
     try std.testing.expectEqual(@as(f64, -2147483649.0), int32_from_float64.lower);
     try std.testing.expect(!int32_from_float64.lower_inclusive);
-    try std.testing.expect(FloatToIntBounds.of(true, 64, 64).lower_inclusive);
-    const uint8 = FloatToIntBounds.of(false, 8, 32);
+    try std.testing.expect(floating.FloatToIntBounds.of(true, 64, 64).lower_inclusive);
+    const uint8 = floating.FloatToIntBounds.of(false, 8, 32);
     try std.testing.expectEqual(@as(f64, 256.0), uint8.upper);
     try std.testing.expectEqual(@as(f64, -1.0), uint8.lower);
     // Every bound is exact in the source width.
     for ([_]u8{ 32, 64 }) |float_bits| for ([_]u8{ 8, 16, 32, 64 }) |integer_bits| for ([_]bool{ false, true }) |signed| {
-        const bounds = FloatToIntBounds.of(signed, integer_bits, float_bits);
+        const bounds = floating.FloatToIntBounds.of(signed, integer_bits, float_bits);
         if (float_bits == 32) {
             try std.testing.expectEqual(bounds.upper, @as(f64, @as(f32, @floatCast(bounds.upper))));
             try std.testing.expectEqual(bounds.lower, @as(f64, @as(f32, @floatCast(bounds.lower))));

@@ -20,9 +20,18 @@ struct Slice[phantom T] {
     len: UInt64,
 }
 
+impl[T, let width: UInt64] Slice[[T; width]] {
+    // View the elements of successive arrays in storage order.
+    pub fn flatten(self: Self) -> Slice[T] where carries(self) {
+        slice_flatten(self)
+    }
+}
+
 extern fn slice_place[T](owner: Slice[T], i: UInt64) -> T where carries(owner)
 
 extern fn slice_subspan[T](owner: Slice[T], start: UInt64, count: UInt64) -> Slice[T] where carries(owner)
+
+extern fn slice_flatten[T, let width: UInt64](owner: Slice[[T; width]]) -> Slice[T] where carries(owner)
 
 // The address of a slice's first element, which names values of its element
 // type, for a runtime call that reads the slice's bytes. The address carries

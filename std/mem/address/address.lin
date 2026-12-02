@@ -20,6 +20,12 @@ test "nowhere is the address of no bytes" {
     testing.assert_eq(number, 0, "nowhere named a byte")?
 }
 
+// Advance within an extent already checked by View.split.
+internal fn advance[T](at: Address[T], bytes: UInt64) -> Address[T] where carries(at) {
+    let Address(number) = copy(at)
+    Address(number + bytes)
+}
+
 // The number an address is. [T-RawAddress] accepts a call to it only where
 // the runtime is told what to do with the bytes: as an argument for a runtime
 // parameter that copies them to another task, writes bytes another task sent

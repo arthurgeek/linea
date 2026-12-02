@@ -187,7 +187,7 @@ bench "CPU parallel automatic batches" -> Result[bench.Measurement, bench.Sample
     bench.try_iter(
         [values] |_iteration| -> Result[(), mem.Oom] {
             let items = mem.Vec.from_fn(count, [values] |index| values[index])?
-            defer let output = bench.black_box(task.map(.Threads(4), items, |sink value| compute(value)))
+            defer let output = bench.black_box(task.map(items, |sink value| compute(value), policy: .Threads(4)))
             .Ok(())
         },
     )

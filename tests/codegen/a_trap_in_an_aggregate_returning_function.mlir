@@ -24,14 +24,10 @@ module {
     %s2 = llvm.alloca %z2 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     %z3 = arith.constant 1 : i64
     %s3 = llvm.alloca %z3 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %rz2 = arith.constant 24 : i64
-    %rs2 = llvm.alloca %rz2 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
     %v1 = arith.constant 0 : i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":23:18)
-    func.call @"lin.;grow"(%rs2, %v1) : (!llvm.ptr, i64) -> () loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":23:13)
-    %cl3 = arith.constant 24 : i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":23:5)
-    "llvm.intr.memcpy"(%s0, %rs2, %cl3) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":23:5)
+    func.call @"lin.;grow"(%s0, %v1) : (!llvm.ptr, i64) -> () loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":23:13)
     %v5 = arith.constant 0 : i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":25:8)
     %v7 = llvm.load %s0 : !llvm.ptr -> i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":25:8)
     %v8 = arith.constant 1 : i64 loc("tests/codegen/a_trap_in_an_aggregate_returning_function.lin":25:15)

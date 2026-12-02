@@ -11,8 +11,16 @@ typedef struct {
     uint64_t length;
 } Borrow;
 
-extern uint64_t test_borrowed_packets(Borrow *, const Borrow *, uint64_t);
-extern void test_borrowed_update(Borrow *, const Borrow *, uint64_t);
+extern uint64_t test_borrowed_shifted_packets(Borrow *, const Borrow *, uint64_t, uint64_t);
+extern void test_borrowed_shifted_update(Borrow *, const Borrow *, uint64_t, uint64_t);
+
+static uint64_t test_borrowed_packets(Borrow *view, const Borrow *slice, uint64_t count) {
+    return test_borrowed_shifted_packets(view, slice, count, 0);
+}
+
+static void test_borrowed_update(Borrow *view, const Borrow *slice, uint64_t count) {
+    test_borrowed_shifted_update(view, slice, count, 0);
+}
 
 enum { active = 17, capacity = 64 };
 
@@ -34,22 +42,22 @@ static void require(int condition, const char *name) {
 }
 
 static void compare_update(const char *name, unsigned destination, unsigned source,
-                           int expect_packets) {
+                           unsigned first, int expect_packets) {
     float data[capacity], expected[capacity];
     for (unsigned index = 0; index < capacity; ++index)
         data[index] = expected[index] = (float)(index + 1);
 
     Borrow view = {address(data + destination), capacity - destination};
     const Borrow slice = {address(data + source), capacity - source};
-    const uint64_t packets = test_borrowed_packets(&view, &slice, active);
+    const uint64_t packets = test_borrowed_shifted_packets(&view, &slice, active, first);
     require((packets != 0) == expect_packets, name);
 
     /* Read expected after each store. A forward overlap depends on that
        traversal order, so an incorrectly packed execution differs here. */
     for (unsigned index = 0; index < active; ++index)
-        expected[destination + index] = expected[source + index + 1] * 2.0f;
+        expected[destination + first + index] = expected[source + index + 1] * 2.0f;
     entered_packets = 0;
-    test_borrowed_update(&view, &slice, active);
+    test_borrowed_shifted_update(&view, &slice, active, first);
     require(entered_packets == packets, name);
     require(memcmp(data, expected, sizeof data) == 0, name);
 }
@@ -90,17 +98,25 @@ static void compare_small_ranges(void) {
 }
 
 __attribute__((constructor)) static void check_borrowed_guards(void) {
-    compare_update("disjoint active ranges in one allocation", 22, 0, 1);
-    compare_update("adjacent destination after shifted source", 18, 0, 1);
-    compare_update("adjacent destination before shifted source", 0, 16, 1);
-    compare_update("identical active ranges", 1, 0, 0);
-    compare_update("forward overlap keeps scalar dependence", 2, 0, 0);
-    compare_update("reverse overlap stays scalar", 0, 0, 0);
+    compare_update("disjoint active ranges in one allocation", 22, 0, 0, 1);
+    compare_update("adjacent destination after shifted source", 18, 0, 0, 1);
+    compare_update("adjacent destination before shifted source", 0, 16, 0, 1);
+    compare_update("identical active ranges", 1, 0, 0, 0);
+    compare_update("forward overlap keeps scalar dependence", 2, 0, 0, 0);
+    compare_update("reverse overlap stays scalar", 0, 0, 0, 0);
+
+    compare_update("runtime shift makes adjacent intervals", 0, 0, 18, 1);
+    compare_update("runtime shift introduces forward overlap", 0, 17, 19, 0);
 
     float from[active + 1] = {0}, to[active] = {0};
     Borrow view = {address(to), active};
     Borrow slice = {address(from), active + 1};
     require(test_borrowed_packets(&view, &slice, active) != 0, "separate buffers with exact extents");
+
+    require(test_borrowed_shifted_packets(&view, &slice, active, 1) == 0,
+            "runtime shift puts the end outside the destination");
+    require(test_borrowed_shifted_packets(&view, &slice, active, UINT64_MAX) == 0,
+            "runtime shift wraps the exclusive end");
 
     slice.length = active;
     require(test_borrowed_packets(&view, &slice, active) == 0, "shifted source exceeds extent");

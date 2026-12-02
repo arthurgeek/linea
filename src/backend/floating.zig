@@ -1,6 +1,7 @@
 //! Shared strict floating constants and NaN canonicalization text.
 const std = @import("std");
 const Writer = std.Io.Writer;
+const TypeId = @import("../sema/types.zig").TypeId;
 pub const Shape = union(enum) { scalar, vector: u32 };
 /// SSA names without a leading percent sign; consumed synchronously.
 pub const Names = struct { result: []const u8, raw: []const u8, unordered: []const u8, quiet: []const u8 };
@@ -147,3 +148,27 @@ test "shared floating canonicalization propagates writer and location failures" 
     writer = Writer.fixed(&bytes);
     try std.testing.expectError(error.WriteFailed, writeCanonicalNan(&writer, fixture_names, 64, .{}, {}, Broken.finish));
 }
+
+/// The values a float of `float_bits` bits truncates into an integer type
+/// from, as two exclusive bounds: the conversion traps at or above `upper`, and
+/// below `lower` -- or at it, unless `lower_inclusive`, where `lower` is the
+/// type's minimum itself because the value one below it is not exact.
+pub const FloatToIntBounds = struct {
+    upper: f64,
+    lower: f64,
+    lower_inclusive: bool,
+
+    pub fn of(signed: bool, integer_bits: u8, float_bits: u8) FloatToIntBounds {
+        const limits = TypeId.boundsOf(signed, integer_bits);
+        // `max + 1` and `min` are powers of two (or zero), so both are exact.
+        const upper: f64 = @floatFromInt(limits.max + 1);
+        const min: f64 = @floatFromInt(limits.min);
+        const significand_bits: u8 = if (float_bits == 32) 24 else 53;
+        // `min - 1` needs as many significant bits as the integer's magnitude.
+        const below_is_exact = !signed or integer_bits <= significand_bits;
+        return if (below_is_exact)
+            .{ .upper = upper, .lower = min - 1.0, .lower_inclusive = false }
+        else
+            .{ .upper = upper, .lower = min, .lower_inclusive = true };
+    }
+};

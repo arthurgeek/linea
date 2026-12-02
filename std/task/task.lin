@@ -1,3 +1,4 @@
+import std.env
 import std.mem
 import std.io.core
 import std.mem.address
@@ -284,7 +285,8 @@ impl[P: Protocol, F: sink fn(sink me: Chan[P]), A: Allocator] Slot[P, F, A] {
     }
 }
 
-// Policy says how much independent work runs at once. `.Sequential` runs
+// Policy says how much independent work runs at once. `.Automatic` uses
+// the process's available processors. `.Sequential` runs
 // every job on the caller, one after another, and starts no task.
 // `.Threads(max)` runs at most `max` jobs at once, on tasks started on the
 // caller's Io (a join runs one of them on the caller itself): each is an
@@ -294,8 +296,20 @@ impl[P: Protocol, F: sink fn(sink me: Chan[P]), A: Allocator] Slot[P, F, A] {
 // seed inside a simulation. `.Threads(1)` runs the jobs on the caller.
 @(copyable, derive(Equatable, Equivalent, Display, Debug))
 pub enum Policy {
+    Automatic,
     Sequential,
     Threads(UInt64),
+}
+
+impl Policy {
+    // Bound on jobs before the combinator accounts for its input size.
+    pub fn worker_limit(self: Self) -> UInt64 {
+        match copy(self) {
+            Automatic => env.available_parallelism(),
+            Sequential => 1,
+            Threads(max) => max,
+        }
+    }
 }
 
 // Order says when a lazy map yields each result. `.Input` yields them in the
@@ -312,49 +326,45 @@ pub enum Order {
 // Join two independent calculations according to policy and return both results
 // in parameter order once both have finished. Under `.Threads(max)` with `max`
 // above 1, `f1` runs on a new task while the caller runs `f2`.
-pub fn join[T1: Owned, T2: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2](sink policy: Policy, sink f1: F1, sink f2: F2) -> (T1, T2) {
-    join_in(mem.system(), policy, f1, f2)
+pub fn join[T1: Owned, T2: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2](sink f1: F1, sink f2: F2, sink policy: Policy = .Automatic) -> (T1, T2) {
+    join_in(mem.system(), f1, f2, policy: policy)
 }
 
 test "join runs sequentially" {
-    let (a, b) = join(Policy.Sequential, sink [] || UInt64(10), sink [] || UInt64(20))
+    let (a, b) = join(sink [] || UInt64(10), sink [] || UInt64(20), policy: Policy.Sequential)
     testing.assert_eq(a, 10, "first sequential join result was wrong")?
     testing.assert_eq(b, 20, "second sequential join result was wrong")?
 }
 
 test "join runs on threads" {
-    let (a, b) = join(Policy.Threads(2), sink [] || UInt64(100), sink [] || UInt64(200))
+    let (a, b) = join(sink [] || UInt64(100), sink [] || UInt64(200), policy: Policy.Threads(2))
     testing.assert_eq(a, 100, "first threaded join result was wrong")?
     testing.assert_eq(b, 200, "second threaded join result was wrong")?
 }
 
 // Join as `join` does, taking the bytes each started job is kept in from
 // `allocator`. Under `.Sequential`, or `.Threads(1)`, nothing is allocated.
-pub fn join_in[T1: Owned, T2: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, A: Allocator](allocator: A, sink policy: Policy, sink f1: F1, sink f2: F2) -> (T1, T2) {
-    match policy {
-        Sequential => (f1(), f2()),
-        Threads(max) => {
-            if max == 0 {
-                panic("task.join: policy task limit cannot be 0")
-            }
-            if max == 1 {
-                return (f1(), f2())
-            }
-            let body1 = sink [sink f1] |sink me: Chan[Send[T1, End]]| {
-                me.send(f1()).close()
-            }
-            let h1 = start_in(allocator, body1, default_stack_bytes).unwrap()
-            let r2 = f2()
-            let (r1, done1) = h1.recv()
-            done1.close()
-            (r1, r2)
-        },
+pub fn join_in[T1: Owned, T2: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, A: Allocator](allocator: A, sink f1: F1, sink f2: F2, sink policy: Policy = .Automatic) -> (T1, T2) {
+    let max = policy.worker_limit()
+    if max == 0 {
+        panic("task.join: policy task limit cannot be 0")
     }
+    if max == 1 {
+        return (f1(), f2())
+    }
+    let body1 = sink [sink f1] |sink me: Chan[Send[T1, End]]| {
+        me.send(f1()).close()
+    }
+    let h1 = start_in(allocator, body1, default_stack_bytes).unwrap()
+    let r2 = f2()
+    let (r1, done1) = h1.recv()
+    done1.close()
+    (r1, r2)
 }
 
 test "join_in takes each task from its allocator" {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    let results = join_in(log.handle(), Policy.Threads(2), sink [] || UInt64(3), sink [] || UInt64(4))
+    let results = join_in(log.handle(), sink [] || UInt64(3), sink [] || UInt64(4), policy: Policy.Threads(2))
     let attempts = log.attempts()
     let settled = log.all_disposed()
     log.release()
@@ -365,7 +375,7 @@ test "join_in takes each task from its allocator" {
 
 test "join_in allocates nothing in sequence" {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    let results = join_in(log.handle(), Policy.Sequential, sink [] || UInt64(3), sink [] || UInt64(4))
+    let results = join_in(log.handle(), sink [] || UInt64(3), sink [] || UInt64(4), policy: Policy.Sequential)
     let attempts = log.attempts()
     log.release()
     testing.assert_eq(results, (UInt64(3), UInt64(4)), "the results came back out of order")?
@@ -376,17 +386,17 @@ test "join_in allocates nothing in sequence" {
 // in parameter order once all three have finished. Under `.Threads(max)` no
 // more than `max` of them run at once: the first `max - 1` run on new tasks
 // and the caller runs the rest, one after another.
-pub fn join3[T1: Owned, T2: Owned, T3: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, F3: Owned + Discardable + sink fn() -> T3](sink policy: Policy, sink f1: F1, sink f2: F2, sink f3: F3) -> (T1, T2, T3) {
-    join3_in(mem.system(), policy, f1, f2, f3)
+pub fn join3[T1: Owned, T2: Owned, T3: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, F3: Owned + Discardable + sink fn() -> T3](sink f1: F1, sink f2: F2, sink f3: F3, sink policy: Policy = .Automatic) -> (T1, T2, T3) {
+    join3_in(mem.system(), f1, f2, f3, policy: policy)
 }
 
 test "join3 runs sequentially and on threads" {
-    let (s1, s2, s3) = join3(Policy.Sequential, sink [] || UInt64(1), sink [] || UInt64(2), sink [] || UInt64(3))
+    let (s1, s2, s3) = join3(sink [] || UInt64(1), sink [] || UInt64(2), sink [] || UInt64(3), policy: Policy.Sequential)
     testing.assert_eq(s1, 1, "s1 wrong")?
     testing.assert_eq(s2, 2, "s2 wrong")?
     testing.assert_eq(s3, 3, "s3 wrong")?
 
-    let (t1, t2, t3) = join3(Policy.Threads(3), sink [] || UInt64(10), sink [] || UInt64(20), sink [] || UInt64(30))
+    let (t1, t2, t3) = join3(sink [] || UInt64(10), sink [] || UInt64(20), sink [] || UInt64(30), policy: Policy.Threads(3))
     testing.assert_eq(t1, 10, "t1 wrong")?
     testing.assert_eq(t2, 20, "t2 wrong")?
     testing.assert_eq(t3, 30, "t3 wrong")?
@@ -402,7 +412,7 @@ fn napping(value: UInt64) -> UInt64 {
 
 test "join3 runs no more closures at once than its bound" {
     let started = time.Instant.now()
-    let (a, b, c) = join3(Policy.Threads(2), sink [] || napping(1), sink [] || napping(2), sink [] || napping(3))
+    let (a, b, c) = join3(sink [] || napping(1), sink [] || napping(2), sink [] || napping(3), policy: Policy.Threads(2))
     let took = started.elapsed().nanoseconds()
     testing.assert_eq((a, b, c), (UInt64(1), UInt64(2), UInt64(3)), "the results came back out of order")?
     testing.assert(took >= 200000000, "three closures ran at once under a bound of two")?
@@ -410,44 +420,40 @@ test "join3 runs no more closures at once than its bound" {
 
 // Join as `join3` does, taking the bytes each started job is kept in from
 // `allocator`. Under `.Sequential`, or `.Threads(1)`, nothing is allocated.
-pub fn join3_in[T1: Owned, T2: Owned, T3: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, F3: Owned + Discardable + sink fn() -> T3, A: Allocator](allocator: A, sink policy: Policy, sink f1: F1, sink f2: F2, sink f3: F3) -> (T1, T2, T3) {
-    match policy {
-        Sequential => (f1(), f2(), f3()),
-        Threads(max) => {
-            if max == 0 {
-                panic("task.join3: policy task limit cannot be 0")
-            }
-            if max == 1 {
-                return (f1(), f2(), f3())
-            }
-            let body1 = sink [sink f1] |sink me: Chan[Send[T1, End]]| {
-                me.send(f1()).close()
-            }
-            let h1 = start_in(allocator, body1, default_stack_bytes).unwrap()
-            if max == 2 {
-                let r2 = f2()
-                let r3 = f3()
-                let (r1, done1) = h1.recv()
-                done1.close()
-                return (r1, r2, r3)
-            }
-            let body2 = sink [sink f2] |sink me: Chan[Send[T2, End]]| {
-                me.send(f2()).close()
-            }
-            let h2 = start_in(allocator, body2, default_stack_bytes).unwrap()
-            let r3 = f3()
-            let (r1, done1) = h1.recv()
-            done1.close()
-            let (r2, done2) = h2.recv()
-            done2.close()
-            (r1, r2, r3)
-        },
+pub fn join3_in[T1: Owned, T2: Owned, T3: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, F3: Owned + Discardable + sink fn() -> T3, A: Allocator](allocator: A, sink f1: F1, sink f2: F2, sink f3: F3, sink policy: Policy = .Automatic) -> (T1, T2, T3) {
+    let max = policy.worker_limit()
+    if max == 0 {
+        panic("task.join3: policy task limit cannot be 0")
     }
+    if max == 1 {
+        return (f1(), f2(), f3())
+    }
+    let body1 = sink [sink f1] |sink me: Chan[Send[T1, End]]| {
+        me.send(f1()).close()
+    }
+    let h1 = start_in(allocator, body1, default_stack_bytes).unwrap()
+    if max == 2 {
+        let r2 = f2()
+        let r3 = f3()
+        let (r1, done1) = h1.recv()
+        done1.close()
+        return (r1, r2, r3)
+    }
+    let body2 = sink [sink f2] |sink me: Chan[Send[T2, End]]| {
+        me.send(f2()).close()
+    }
+    let h2 = start_in(allocator, body2, default_stack_bytes).unwrap()
+    let r3 = f3()
+    let (r1, done1) = h1.recv()
+    done1.close()
+    let (r2, done2) = h2.recv()
+    done2.close()
+    (r1, r2, r3)
 }
 
 test "join3_in takes each task from its allocator" {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    let results = join3_in(log.handle(), Policy.Threads(3), sink [] || UInt64(3), sink [] || UInt64(4), sink [] || UInt64(5))
+    let results = join3_in(log.handle(), sink [] || UInt64(3), sink [] || UInt64(4), sink [] || UInt64(5), policy: Policy.Threads(3))
     let attempts = log.attempts()
     let settled = log.all_disposed()
     log.release()
@@ -458,7 +464,7 @@ test "join3_in takes each task from its allocator" {
 
 test "join3_in allocates nothing in sequence" {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    let results = join3_in(log.handle(), Policy.Sequential, sink [] || UInt64(3), sink [] || UInt64(4), sink [] || UInt64(5))
+    let results = join3_in(log.handle(), sink [] || UInt64(3), sink [] || UInt64(4), sink [] || UInt64(5), policy: Policy.Sequential)
     let attempts = log.attempts()
     log.release()
     testing.assert_eq(results, (UInt64(3), UInt64(4), UInt64(5)), "the results came back out of order")?
@@ -469,23 +475,23 @@ test "join3_in allocates nothing in sequence" {
 // in parameter order once all four have finished. Under `.Threads(max)` no
 // more than `max` of them run at once: the first `max - 1` run on new tasks
 // and the caller runs the rest, one after another.
-pub fn join4[T1: Owned, T2: Owned, T3: Owned, T4: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, F3: Owned + Discardable + sink fn() -> T3, F4: Owned + Discardable + sink fn() -> T4](sink policy: Policy, sink f1: F1, sink f2: F2, sink f3: F3, sink f4: F4) -> (T1, T2, T3, T4) {
-    join4_in(mem.system(), policy, f1, f2, f3, f4)
+pub fn join4[T1: Owned, T2: Owned, T3: Owned, T4: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, F3: Owned + Discardable + sink fn() -> T3, F4: Owned + Discardable + sink fn() -> T4](sink f1: F1, sink f2: F2, sink f3: F3, sink f4: F4, sink policy: Policy = .Automatic) -> (T1, T2, T3, T4) {
+    join4_in(mem.system(), f1, f2, f3, f4, policy: policy)
 }
 
 test "join4 runs sequentially and on threads" {
-    let (s1, _, _, s4) = join4(Policy.Sequential, sink [] || UInt64(1), sink [] || UInt64(2), sink [] || UInt64(3), sink [] || UInt64(4))
+    let (s1, _, _, s4) = join4(sink [] || UInt64(1), sink [] || UInt64(2), sink [] || UInt64(3), sink [] || UInt64(4), policy: Policy.Sequential)
     testing.assert_eq(s1, 1, "s1 wrong")?
     testing.assert_eq(s4, 4, "s4 wrong")?
 
-    let (t1, _, _, t4) = join4(Policy.Threads(4), sink [] || UInt64(10), sink [] || UInt64(20), sink [] || UInt64(30), sink [] || UInt64(40))
+    let (t1, _, _, t4) = join4(sink [] || UInt64(10), sink [] || UInt64(20), sink [] || UInt64(30), sink [] || UInt64(40), policy: Policy.Threads(4))
     testing.assert_eq(t1, 10, "t1 wrong")?
     testing.assert_eq(t4, 40, "t4 wrong")?
 }
 
 test "join4 runs no more closures at once than its bound" {
     let started = time.Instant.now()
-    let (a, _, _, d) = join4(Policy.Threads(3), sink [] || napping(1), sink [] || napping(2), sink [] || napping(3), sink [] || napping(4))
+    let (a, _, _, d) = join4(sink [] || napping(1), sink [] || napping(2), sink [] || napping(3), sink [] || napping(4), policy: Policy.Threads(3))
     let took = started.elapsed().nanoseconds()
     testing.assert_eq((a, d), (UInt64(1), UInt64(4)), "the results came back out of order")?
     testing.assert(took >= 200000000, "four closures ran at once under a bound of three")?
@@ -493,60 +499,56 @@ test "join4 runs no more closures at once than its bound" {
 
 // Join as `join4` does, taking the bytes each started job is kept in from
 // `allocator`. Under `.Sequential`, or `.Threads(1)`, nothing is allocated.
-pub fn join4_in[T1: Owned, T2: Owned, T3: Owned, T4: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, F3: Owned + Discardable + sink fn() -> T3, F4: Owned + Discardable + sink fn() -> T4, A: Allocator](allocator: A, sink policy: Policy, sink f1: F1, sink f2: F2, sink f3: F3, sink f4: F4) -> (T1, T2, T3, T4) {
-    match policy {
-        Sequential => (f1(), f2(), f3(), f4()),
-        Threads(max) => {
-            if max == 0 {
-                panic("task.join4: policy task limit cannot be 0")
-            }
-            if max == 1 {
-                return (f1(), f2(), f3(), f4())
-            }
-            let body1 = sink [sink f1] |sink me: Chan[Send[T1, End]]| {
-                me.send(f1()).close()
-            }
-            let h1 = start_in(allocator, body1, default_stack_bytes).unwrap()
-            if max == 2 {
-                let r2 = f2()
-                let r3 = f3()
-                let r4 = f4()
-                let (r1, done1) = h1.recv()
-                done1.close()
-                return (r1, r2, r3, r4)
-            }
-            let body2 = sink [sink f2] |sink me: Chan[Send[T2, End]]| {
-                me.send(f2()).close()
-            }
-            let h2 = start_in(allocator, body2, default_stack_bytes).unwrap()
-            if max == 3 {
-                let r3 = f3()
-                let r4 = f4()
-                let (r1, done1) = h1.recv()
-                done1.close()
-                let (r2, done2) = h2.recv()
-                done2.close()
-                return (r1, r2, r3, r4)
-            }
-            let body3 = sink [sink f3] |sink me: Chan[Send[T3, End]]| {
-                me.send(f3()).close()
-            }
-            let h3 = start_in(allocator, body3, default_stack_bytes).unwrap()
-            let r4 = f4()
-            let (r1, done1) = h1.recv()
-            done1.close()
-            let (r2, done2) = h2.recv()
-            done2.close()
-            let (r3, done3) = h3.recv()
-            done3.close()
-            (r1, r2, r3, r4)
-        },
+pub fn join4_in[T1: Owned, T2: Owned, T3: Owned, T4: Owned, F1: Owned + Discardable + sink fn() -> T1, F2: Owned + Discardable + sink fn() -> T2, F3: Owned + Discardable + sink fn() -> T3, F4: Owned + Discardable + sink fn() -> T4, A: Allocator](allocator: A, sink f1: F1, sink f2: F2, sink f3: F3, sink f4: F4, sink policy: Policy = .Automatic) -> (T1, T2, T3, T4) {
+    let max = policy.worker_limit()
+    if max == 0 {
+        panic("task.join4: policy task limit cannot be 0")
     }
+    if max == 1 {
+        return (f1(), f2(), f3(), f4())
+    }
+    let body1 = sink [sink f1] |sink me: Chan[Send[T1, End]]| {
+        me.send(f1()).close()
+    }
+    let h1 = start_in(allocator, body1, default_stack_bytes).unwrap()
+    if max == 2 {
+        let r2 = f2()
+        let r3 = f3()
+        let r4 = f4()
+        let (r1, done1) = h1.recv()
+        done1.close()
+        return (r1, r2, r3, r4)
+    }
+    let body2 = sink [sink f2] |sink me: Chan[Send[T2, End]]| {
+        me.send(f2()).close()
+    }
+    let h2 = start_in(allocator, body2, default_stack_bytes).unwrap()
+    if max == 3 {
+        let r3 = f3()
+        let r4 = f4()
+        let (r1, done1) = h1.recv()
+        done1.close()
+        let (r2, done2) = h2.recv()
+        done2.close()
+        return (r1, r2, r3, r4)
+    }
+    let body3 = sink [sink f3] |sink me: Chan[Send[T3, End]]| {
+        me.send(f3()).close()
+    }
+    let h3 = start_in(allocator, body3, default_stack_bytes).unwrap()
+    let r4 = f4()
+    let (r1, done1) = h1.recv()
+    done1.close()
+    let (r2, done2) = h2.recv()
+    done2.close()
+    let (r3, done3) = h3.recv()
+    done3.close()
+    (r1, r2, r3, r4)
 }
 
 test "join4_in takes each task from its allocator" {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    let results = join4_in(log.handle(), Policy.Threads(4), sink [] || UInt64(3), sink [] || UInt64(4), sink [] || UInt64(5), sink [] || UInt64(6))
+    let results = join4_in(log.handle(), sink [] || UInt64(3), sink [] || UInt64(4), sink [] || UInt64(5), sink [] || UInt64(6), policy: Policy.Threads(4))
     let attempts = log.attempts()
     let settled = log.all_disposed()
     log.release()
@@ -557,7 +559,7 @@ test "join4_in takes each task from its allocator" {
 
 test "join4_in allocates nothing in sequence" {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    let results = join4_in(log.handle(), Policy.Sequential, sink [] || UInt64(3), sink [] || UInt64(4), sink [] || UInt64(5), sink [] || UInt64(6))
+    let results = join4_in(log.handle(), sink [] || UInt64(3), sink [] || UInt64(4), sink [] || UInt64(5), sink [] || UInt64(6), policy: Policy.Sequential)
     let attempts = log.attempts()
     log.release()
     testing.assert_eq(results, (UInt64(3), UInt64(4), UInt64(5), UInt64(6)), "the results came back out of order")?
@@ -1247,7 +1249,7 @@ where I.Item: Owned {
 
     test "a stopped map yields only what it started" {
         let log = testing.TestAllocator.open(mem.system()).unwrap()
-        var mapped = lazy_map_in(log.handle(), Policy.Threads(2), UInt64(1)..=100, |sink n| n * 10)
+        var mapped = lazy_map_in(log.handle(), UInt64(1)..=100, |sink n| n * 10, policy: Policy.Threads(2))
         let first = &mapped.next()
         &mapped.stop()
         var rest = UInt64(0)
@@ -1369,7 +1371,7 @@ where I.Item: Owned {
     }
 
     test "a map with results to yield does not finish" {
-        var mapped = lazy_map(Policy.Threads(2), UInt64(1)..=6, |sink n| n + 1)
+        var mapped = lazy_map(UInt64(1)..=6, |sink n| n + 1, policy: Policy.Threads(2))
         let first = &mapped.next()
         let refused = match mapped.finish() {
             Ok(_) => false,
@@ -1480,15 +1482,15 @@ fn ahead_of(max: UInt64) -> UInt64 {
 // each `next`, and start no task, so both orders are the items' order there.
 // A `max` of 0 stops the program. The workers' bytes come from the system
 // allocator; `lazy_map_in` says what a refused allocation does.
-pub fn lazy_map[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: S.Iter.Item) -> R](sink policy: Policy, sink items: S, sink f: F, order: Order = .Input) -> LazyMap[S.Iter, R, F, mem.SystemAllocator] where
+pub fn lazy_map[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: S.Iter.Item) -> R](sink items: S, sink f: F, order: Order = .Input, sink policy: Policy = .Automatic) -> LazyMap[S.Iter, R, F, mem.SystemAllocator] where
     carries(items, f),
     S.Iter.Item: Owned
 {
-    lazy_map_in(mem.system(), policy, items, f, order: order)
+    lazy_map_in(mem.system(), items, f, order: order, policy: policy)
 }
 
 test "a lazy_map yields every result in input order" {
-    defer var squares = lazy_map(Policy.Threads(3), UInt64(1)..=20, |sink n| n * n)
+    defer var squares = lazy_map(UInt64(1)..=20, |sink n| n * n, policy: Policy.Threads(3))
     var expected = UInt64(1)
     for square in &squares {
         testing.assert_eq(square, expected * expected, "a result came back out of order")?
@@ -1502,7 +1504,7 @@ test "a lazy_map yields every result in input order" {
 // every one.
 fn lazy_test_take(take: UInt64) -> (UInt64, UInt64, Bool) {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    var mapped = lazy_map_in(log.handle(), Policy.Threads(3), UInt64(1)..=1000, |sink n| n)
+    var mapped = lazy_map_in(log.handle(), UInt64(1)..=1000, |sink n| n, policy: Policy.Threads(3))
     var sum = UInt64(0)
     for _ in 0..take {
         match &mapped.next() {
@@ -1525,7 +1527,7 @@ fn lazy_test_take(take: UInt64) -> (UInt64, UInt64, Bool) {
 // disposed of every allocation.
 fn lazy_test_peak(count: UInt64) -> (UInt64, UInt64, UInt64, Bool) {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    var mapped = lazy_map_in(log.handle(), Policy.Threads(2), UInt64(1)..=count, |sink n| napping(n))
+    var mapped = lazy_map_in(log.handle(), UInt64(1)..=count, |sink n| napping(n), policy: Policy.Threads(2))
     var total = UInt64(0)
     var after_first = UInt64(0)
     for n in &mapped {
@@ -1552,7 +1554,7 @@ struct LazyReceipt {
 // the sum of its results with whether every allocation was disposed of.
 fn lazy_test_refusing(refused: UInt64) -> (UInt64, Bool) {
     let log = testing.TestAllocator.open(mem.system(), fail_at: .Some(refused)).unwrap()
-    var mapped = lazy_map_in(log.handle(), Policy.Threads(2), UInt64(1)..=5, |sink n| n * n)
+    var mapped = lazy_map_in(log.handle(), UInt64(1)..=5, |sink n| n * n, policy: Policy.Threads(2))
     var sum = UInt64(0)
     for n in &mapped {
         sum += n
@@ -1665,7 +1667,7 @@ test "an errand answers its number once the errands it waits for have run" {
 // Walk a lazy map of `count` items on `max` workers, and answer how many
 // busy entries it visited and how many chunks it handed out.
 fn lazy_test_visits(count: UInt64, max: UInt64) -> (UInt64, UInt64) {
-    var mapped = lazy_map(Policy.Threads(max), UInt64(1)..=count, |sink n| n)
+    var mapped = lazy_map(UInt64(1)..=count, |sink n| n, policy: Policy.Threads(max))
     var total = UInt64(0)
     for n in &mapped {
         total += n
@@ -1714,18 +1716,13 @@ fn map_test_visits(count: UInt64, max: UInt64) -> (UInt64, UInt64) {
 // refusal changes where the work runs and never which results are yielded.
 // The items handed to a worker and the results it answers move between
 // tasks in vectors from the system allocator.
-pub fn lazy_map_in[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: S.Iter.Item) -> R, A: Allocator](allocator: A, sink policy: Policy, sink items: S, sink f: F, order: Order = .Input) -> LazyMap[S.Iter, R, F, A] where
+pub fn lazy_map_in[S: Sequence, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: S.Iter.Item) -> R, A: Allocator](allocator: A, sink items: S, sink f: F, order: Order = .Input, sink policy: Policy = .Automatic) -> LazyMap[S.Iter, R, F, A] where
     carries(allocator, items, f),
     S.Iter.Item: Owned
 {
-    let running_at_most = match policy {
-        Sequential => UInt64(0),
-        Threads(max) => {
-            if max == 0 {
-                panic("task.lazy_map: policy task limit cannot be 0")
-            }
-            max
-        },
+    let running_at_most = policy.worker_limit()
+    if running_at_most == 0 {
+        panic("task.lazy_map: policy task limit cannot be 0")
     }
     lazy_window(allocator, items.iterate(), f, running_at_most, ahead_of(running_at_most), 0, order)
 }
@@ -1751,7 +1748,7 @@ test "a slow item fills the window and the places wrap" {
     let (first, after, left) = with_errands(
         waits.as_slice(),
         sink [] |sink errands| {
-            var stopped = lazy_map(Policy.Threads(2), errands.drain(), run_errand)
+            var stopped = lazy_map(errands.drain(), run_errand, policy: Policy.Threads(2))
             let first = &stopped.next()
             &stopped.stop()
             var after = UInt64(0)
@@ -1778,7 +1775,7 @@ test "a slow item fills the window and the places wrap" {
     let (in_order, walked_count) = with_errands(
         waits.as_slice(),
         sink [] |sink errands| {
-            var walked = lazy_map(Policy.Threads(2), errands.drain(), run_errand)
+            var walked = lazy_map(errands.drain(), run_errand, policy: Policy.Threads(2))
             var expected = UInt64(1)
             var in_order = true
             for n in &walked {
@@ -1829,8 +1826,8 @@ test "a lazy_map runs no more jobs at once than its bound" {
 
 test "a sequential lazy_map starts no task and yields the same results" {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    var sequential = lazy_map_in(log.handle(), Policy.Sequential, UInt64(1)..=8, |sink n| n * 3)
-    var threaded = lazy_map_in(log.handle(), Policy.Threads(1), UInt64(1)..=8, |sink n| n * 3)
+    var sequential = lazy_map_in(log.handle(), UInt64(1)..=8, |sink n| n * 3, policy: Policy.Sequential)
+    var threaded = lazy_map_in(log.handle(), UInt64(1)..=8, |sink n| n * 3, policy: Policy.Threads(1))
     var same = true
     var count = UInt64(0)
     for result in &sequential {
@@ -1848,7 +1845,7 @@ test "a sequential lazy_map starts no task and yields the same results" {
     threaded.release()
     let attempts = log.attempts()
     log.release()
-    defer var parallel = lazy_map(Policy.Threads(4), UInt64(1)..=8, |sink n| n * 3)
+    defer var parallel = lazy_map(UInt64(1)..=8, |sink n| n * 3, policy: Policy.Threads(4))
     var position = UInt64(0)
     for result in &parallel {
         position += 1
@@ -1860,7 +1857,7 @@ test "a sequential lazy_map starts no task and yields the same results" {
 }
 
 test "a lazy_map hands linear results to their owner" {
-    var receipts = lazy_map(Policy.Threads(2), UInt64(1)..=9, |sink n| LazyReceipt { number = n })
+    var receipts = lazy_map(UInt64(1)..=9, |sink n| LazyReceipt { number = n }, policy: Policy.Threads(2))
     var seen = UInt64(0)
     for receipt in &receipts {
         let LazyReceipt { number } = receipt
@@ -1895,11 +1892,11 @@ test "a lazy_map hands linear results to their owner" {
 
 test "a lazy_map releases results that own storage" {
     var lists = lazy_map(
-        Policy.Threads(2),
         UInt64(1)..=8,
         |sink n| -> mem.Vec[UInt64, mem.SystemAllocator] {
             mem.Vec.filled(n, n).unwrap()
         },
+        policy: Policy.Threads(2),
     )
     let first = &lists.next().unwrap()
     let length = first.length()
@@ -1910,7 +1907,6 @@ test "a lazy_map releases results that own storage" {
 
 test "a lazy_map keeps every result of a fallible function" {
     defer var checked = lazy_map(
-        Policy.Threads(3),
         UInt64(1)..=6,
         |sink n| -> Result[UInt64, UInt64] {
             if n % 2 == 0 {
@@ -1919,6 +1915,7 @@ test "a lazy_map keeps every result of a fallible function" {
                 .Err(n)
             }
         },
+        policy: Policy.Threads(3),
     )
     var position = UInt64(0)
     for result in &checked {
@@ -1951,7 +1948,7 @@ fn lazy_test_errand_digits(waits: mem.Slice[UInt64], order: Order) -> UInt64 {
     with_errands(
         waits,
         sink [order] |sink errands| {
-            var mapped = lazy_map(Policy.Threads(2), errands.drain(), run_errand, order: order)
+            var mapped = lazy_map(errands.drain(), run_errand, order: order, policy: Policy.Threads(2))
             var digits = UInt64(0)
             for n in &mapped {
                 digits = digits * 10 + n
@@ -1981,7 +1978,7 @@ test "a lazy_map in completion order yields each result as its job finishes" {
 
 test "a lazy_map in completion order runs no more jobs at once than its bound" {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    var mapped = lazy_map_in(log.handle(), Policy.Threads(2), UInt64(1)..=12, |sink n| n, order: .Completion)
+    var mapped = lazy_map_in(log.handle(), UInt64(1)..=12, |sink n| n, order: .Completion, policy: Policy.Threads(2))
     var total = UInt64(0)
     for n in &mapped {
         total += n
@@ -2002,7 +1999,7 @@ test "a refused allocation leaves a lazy_map in completion order settled" {
     let checked = testing.each_allocation_failure(
         outer.handle(),
         |allocator| -> Result[(), testing.Failure] {
-            var mapped = lazy_map_in(allocator, Policy.Threads(2), UInt64(1)..=5, |sink n| n * n, order: .Completion)
+            var mapped = lazy_map_in(allocator, UInt64(1)..=5, |sink n| n * n, order: .Completion, policy: Policy.Threads(2))
             var sum = UInt64(0)
             for n in &mapped {
                 sum += n
@@ -2022,7 +2019,7 @@ test "a refused allocation leaves a lazy_map in completion order settled" {
 // `policy`, and answer the results as the digits of one number, in the
 // order they were yielded.
 fn lazy_test_digits(sink policy: Policy, count: UInt64) -> UInt64 {
-    defer var mapped = lazy_map(policy, UInt64(1)..=count, |sink n| n, order: .Completion)
+    defer var mapped = lazy_map(UInt64(1)..=count, |sink n| n, order: .Completion, policy: policy)
     var digits = UInt64(0)
     for n in &mapped {
         digits = digits * 10 + n
@@ -2036,7 +2033,7 @@ test "a sequential lazy_map in completion order yields in input order" {
     let sequential = lazy_test_digits(Policy.Sequential, 4)
     let one_task = lazy_test_digits(Policy.Threads(1), 4)
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    var mapped = lazy_map_in(log.handle(), Policy.Sequential, UInt64(1)..=8, |sink n| n * 3, order: .Completion)
+    var mapped = lazy_map_in(log.handle(), UInt64(1)..=8, |sink n| n * 3, order: .Completion, policy: Policy.Sequential)
     var position = UInt64(0)
     var same = true
     for result in &mapped {
@@ -2086,8 +2083,8 @@ fn collected[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item:
 // `.Sequential` and `.Threads(1)` run the jobs in turn on the caller. A `max`
 // of 0 stops the program. The results and the workers' bytes come from the
 // system allocator; `all_in` names another.
-pub fn all[T: Owned, F: Owned + Discardable + fn() -> T](sink policy: Policy, sink jobs: mem.Vec[F, mem.SystemAllocator]) -> mem.Vec[T, mem.SystemAllocator] {
-    all_in(mem.system(), policy, jobs)
+pub fn all[T: Owned, F: Owned + Discardable + fn() -> T](sink jobs: mem.Vec[F, mem.SystemAllocator], sink policy: Policy = .Automatic) -> mem.Vec[T, mem.SystemAllocator] {
+    all_in(mem.system(), jobs, policy: policy)
 }
 
 fn job1() -> UInt64 {
@@ -2119,7 +2116,7 @@ test "all runs sequentially and on threads" {
     &jobs_seq.push(job1).unwrap()
     &jobs_seq.push(job2).unwrap()
     &jobs_seq.push(job3).unwrap()
-    var res_seq: mem.Vec[UInt64, mem.SystemAllocator] = all(Policy.Sequential, jobs_seq)
+    var res_seq: mem.Vec[UInt64, mem.SystemAllocator] = all(jobs_seq, policy: Policy.Sequential)
     let seq_len = res_seq.length()
     res_seq.release()
     testing.assert_eq(seq_len, 3, "sequential all length wrong")?
@@ -2128,7 +2125,7 @@ test "all runs sequentially and on threads" {
     &jobs_par.push(job10).unwrap()
     &jobs_par.push(job20).unwrap()
     &jobs_par.push(job30).unwrap()
-    var res_par: mem.Vec[UInt64, mem.SystemAllocator] = all(Policy.Threads(3), jobs_par)
+    var res_par: mem.Vec[UInt64, mem.SystemAllocator] = all(jobs_par, policy: Policy.Threads(3))
     let par_len = res_par.length()
     res_par.release()
     testing.assert_eq(par_len, 3, "threaded all length wrong")?
@@ -2137,15 +2134,10 @@ test "all runs sequentially and on threads" {
 // Run every job as `all` does, taking the results, the window's places and
 // the workers' bytes from `allocator`. Jobs a refused worker would have run
 // run on the caller; a result the vector cannot take stops the program.
-pub fn all_in[T: Owned, F: Owned + Discardable + fn() -> T, A: Allocator, B: Allocator](allocator: A, sink policy: Policy, sink jobs: mem.Vec[F, B]) -> mem.Vec[T, A] where carries(allocator) {
-    let running_at_most = match policy {
-        Sequential => UInt64(0),
-        Threads(max) => {
-            if max == 0 {
-                panic("task.all: policy task limit cannot be 0")
-            }
-            max
-        },
+pub fn all_in[T: Owned, F: Owned + Discardable + fn() -> T, A: Allocator, B: Allocator](allocator: A, sink jobs: mem.Vec[F, B], sink policy: Policy = .Automatic) -> mem.Vec[T, A] where carries(allocator) {
+    let running_at_most = policy.worker_limit()
+    if running_at_most == 0 {
+        panic("task.all: policy task limit cannot be 0")
     }
     collected(
         allocator,
@@ -2163,7 +2155,7 @@ test "all_in takes its results and tasks from its allocator" {
     &jobs.push(job10).unwrap()
     &jobs.push(job20).unwrap()
     &jobs.push(job30).unwrap()
-    let results: mem.Vec[UInt64, testing.TestHandle[mem.SystemAllocator]] = all_in(log.handle(), Policy.Threads(2), jobs)
+    let results: mem.Vec[UInt64, testing.TestHandle[mem.SystemAllocator]] = all_in(log.handle(), jobs, policy: Policy.Threads(2))
     let same = results.as_slice() == [UInt64(10), 20, 30].as_slice()
     let attempts = log.attempts()
     results.release()
@@ -2188,8 +2180,8 @@ test "all_in takes its results and tasks from its allocator" {
 // results and the workers' bytes come from the system allocator; `map_in`
 // names another, and `lazy_map` yields the results one at a time instead of
 // collecting them.
-pub fn map[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R](sink policy: Policy, sink items: mem.Vec[T, mem.SystemAllocator], sink f: F) -> mem.Vec[R, mem.SystemAllocator] {
-    map_in(mem.system(), policy, items, f)
+pub fn map[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R](sink items: mem.Vec[T, mem.SystemAllocator], sink f: F, sink policy: Policy = .Automatic) -> mem.Vec[R, mem.SystemAllocator] {
+    map_in(mem.system(), items, f, policy: policy)
 }
 
 test "map preserves deterministic order" {
@@ -2197,7 +2189,7 @@ test "map preserves deterministic order" {
     for i in 1..=10 {
         &items.push(i).unwrap()
     }
-    var squared = map(Policy.Threads(4), items, |sink x| x * x)
+    var squared = map(items, |sink x| x * x, policy: Policy.Threads(4))
     let len_matches = squared.length() == 10
     var i: UInt64 = 1
     var order_matches = true
@@ -2219,7 +2211,6 @@ test "map keeps every result of a fallible function" {
         &items.push(i).unwrap()
     }
     var results = map(
-        Policy.Threads(3),
         items,
         |sink x| {
             let res: Result[UInt64, UInt64] = if x % 2 == 0 {
@@ -2229,6 +2220,7 @@ test "map keeps every result of a fallible function" {
             }
             res
         },
+        policy: Policy.Threads(3),
     )
     let len_matches = results.length() == 6
     var count: UInt64 = 1
@@ -2262,7 +2254,7 @@ test "map starts the next item as soon as one finishes" {
     // ran out.
     let numbers = with_errands(
         [UInt64(4), 0, 0, 0, 0].as_slice(),
-        sink [] |sink errands| map(Policy.Threads(2), errands, run_errand),
+        sink [] |sink errands| map(errands, run_errand, policy: Policy.Threads(2)),
     )
     let prompt = numbers.as_slice() == [UInt64(1), 2, 3, 4, 5].as_slice()
     numbers.release()
@@ -2274,15 +2266,10 @@ test "map starts the next item as soon as one finishes" {
 // the chunks move between tasks in vectors from the system allocator. Items
 // a refused worker would have mapped are mapped on the caller; a result the
 // vector cannot take stops the program.
-pub fn map_in[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R, A: Allocator, B: Allocator](allocator: A, sink policy: Policy, sink items: mem.Vec[T, B], sink f: F) -> mem.Vec[R, A] where carries(allocator) {
-    let running_at_most = match policy {
-        Sequential => UInt64(0),
-        Threads(max) => {
-            if max == 0 {
-                panic("task.map: policy task limit cannot be 0")
-            }
-            max
-        },
+pub fn map_in[T: Owned, R: Owned, F: Owned + Copyable + Shareable + fn(sink item: T) -> R, A: Allocator, B: Allocator](allocator: A, sink items: mem.Vec[T, B], sink f: F, sink policy: Policy = .Automatic) -> mem.Vec[R, A] where carries(allocator) {
+    let running_at_most = policy.worker_limit()
+    if running_at_most == 0 {
+        panic("task.map: policy task limit cannot be 0")
     }
     collected(allocator, items, f, running_at_most)
 }
@@ -2303,9 +2290,9 @@ fn map_test_refusing(refused: Option[UInt64], named: Bool) -> (Bool, Bool) {
         &items.push(n).unwrap()
     }
     let results = if named {
-        map_in(log.handle(), Policy.Threads(2), items, plus_hundred)
+        map_in(log.handle(), items, plus_hundred, policy: Policy.Threads(2))
     } else {
-        map_in(log.handle(), Policy.Threads(2), items, |sink n| n + 100)
+        map_in(log.handle(), items, |sink n| n + 100, policy: Policy.Threads(2))
     }
     let same = results.as_slice() == [UInt64(101), 102, 103].as_slice()
     results.release()
@@ -2330,4 +2317,10 @@ test "map_in takes its results and tasks from its allocator" {
         testing.assert(named_same, "a refused allocation changed a named function's results")?
         testing.assert(named_settled, "map_in kept an allocation for a named function")?
     }
+}
+
+test "automatic map defaults preserve input order" {
+    let items = mem.Vec.from_fn(5, |i| i + 1).unwrap()
+    defer let result = map(items, |sink value| value * 2)
+    testing.assert_eq(result.as_slice(), [UInt64(2), 4, 6, 8, 10].as_slice(), "automatic map changed order or values")?
 }

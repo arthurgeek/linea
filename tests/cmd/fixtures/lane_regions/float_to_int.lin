@@ -1,0 +1,33 @@
+import std.bench
+import std.mem
+
+fn to_byte(value: Float32) -> UInt8 {
+    UInt8(value)
+}
+
+fn convert(values: [Float32; 17]) -> [UInt8; 17] {
+    var result: [UInt8; 17] = mem.filled(0)
+    for index in UInt64(0)..17 {
+        if index % 2 == 0 {
+            result[index] = UInt8(values[index])
+        } else {
+            result[index] = to_byte(values[index])
+        }
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    var values: [Float32; 17] = mem.filled(42.5)
+    values[0] = -0.75
+    values[1] = 255.75
+    values[2] = 127.25
+    let ordinary = convert(bench.black_box(copy(values)))
+    let requested: @simd [Float32; 17] = bench.black_box(values)
+    let packed = convert(requested)
+    if packed == ordinary && packed[0] == 0 && packed[1] == 255 && packed[2] == 127 {
+        0
+    } else {
+        1
+    }
+}

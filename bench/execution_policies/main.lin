@@ -166,7 +166,7 @@ test "CPU chunk policies preserve inputs order and every result bit" {
     defer let values = inputs().unwrap()
     for policy in [task.Policy.Sequential, .Threads(4)] {
         let jobs = chunk_inputs(values.as_slice()).unwrap()
-        let first = task.map(copy(policy), jobs, checked_system_chunk)
+        let first = task.map(jobs, checked_system_chunk, policy: copy(policy))
         verify_chunks(first, values.as_slice()).unwrap()
         defer let results = run_chunks(policy, first)
         verify_chunks(results, values.as_slice()).unwrap()
@@ -215,11 +215,11 @@ fn evolve_chunk_simd(sink chunk: Chunk) -> Chunk {
 }
 
 fn run_chunks_simd(sink policy: task.Policy, sink chunks: mem.Vec[Chunk]) -> mem.Vec[Chunk] {
-    task.map(policy, chunks, evolve_chunk_simd)
+    task.map(chunks, evolve_chunk_simd, policy: policy)
 }
 
 fn run_chunks(sink policy: task.Policy, sink chunks: mem.Vec[Chunk]) -> mem.Vec[Chunk] {
-    task.map(policy, chunks, evolve_chunk)
+    task.map(chunks, evolve_chunk, policy: policy)
 }
 
 fn verify_chunks(chunks: mem.Vec[Chunk], values: mem.Slice[Float32]) -> Result[(), BenchError] {
@@ -266,7 +266,7 @@ fn verify_fiber_chunks() -> Result[(), BenchError] {
 fn check_fiber_chunks() -> Result[(), BenchError] {
     defer let values = inputs()?
     let jobs = chunk_inputs(values.as_slice())?
-    let first = task.map(.Threads(4), jobs, checked_fiber_chunk)
+    let first = task.map(jobs, checked_fiber_chunk, policy: .Threads(4))
     match verify_chunks(first, values.as_slice()) {
         Err(error) => {
             first.release()
@@ -368,7 +368,7 @@ fn checked_fiber_simd_chunk(sink chunk: Chunk) -> Chunk {
 
 fn check_fiber_simd_chunks() -> Result[(), BenchError] {
     defer let values = inputs()?
-    let first = task.map(.Threads(4), chunk_inputs(values.as_slice())?, checked_fiber_simd_chunk)
+    let first = task.map(chunk_inputs(values.as_slice())?, checked_fiber_simd_chunk, policy: .Threads(4))
     match verify_chunks(first, values.as_slice()) {
         Err(error) => {
             first.release()
@@ -394,7 +394,7 @@ test "CPU SIMD full and chunk policies retain inputs order and every raw result 
     defer let values = inputs().unwrap()
     verify_simd_blocks(values.as_slice()).unwrap()
     for policy in [task.Policy.Sequential, .Threads(4)] {
-        let first = task.map(copy(policy), chunk_inputs(values.as_slice()).unwrap(), checked_system_simd_chunk)
+        let first = task.map(chunk_inputs(values.as_slice()).unwrap(), checked_system_simd_chunk, policy: copy(policy))
         verify_chunks(first, values.as_slice()).unwrap()
         defer let results = run_chunks_simd(policy, first)
         verify_chunks(results, values.as_slice()).unwrap()

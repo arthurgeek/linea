@@ -50,7 +50,7 @@ const Costs = struct {
         try self.add("select", .float, bits, null, null);
     }
 
-    fn instruction(self: *Costs, f: *const mir.Mir, id: mir.InstId) !void {
+    fn instruction(self: *Costs, f: *const mir.Mir, id: mir.InstId, narrow_conversion: bool) !void {
         const tag = f.tagOf(id);
         const ty = f.typeOf(id);
         switch (tag) {
@@ -83,6 +83,14 @@ const Costs = struct {
             .int_to_float => {
                 const source = f.typeOf(f.unaryOf(id)).integerInfo().?;
                 try self.add(if (source.signed) "sitofp" else "uitofp", .float, ty.floatBits().?, null, source.bits);
+            },
+            .float_to_int => {
+                const bits = f.typeOf(f.unaryOf(id)).floatBits().?;
+                const integer = ty.integerInfo().?;
+                try self.add("ge", .float, bits, null, null);
+                try self.add("lt", .float, bits, null, null);
+                try self.add("select", .float, bits, null, null);
+                try self.add(if (integer.signed) "fptosi" else "fptoui", .integer, if (narrow_conversion or integer.bits <= 32) 32 else 64, null, bits);
             },
             .float_extend, .float_truncate => {
                 const bits = ty.floatBits().?;
@@ -141,15 +149,28 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 result.ready = false;
                 continue;
             }
+            var selection: vectors.Selection = .{ .function = owner, .report = report, .width = 0 };
+            selection.exact_count = vectors.exactCount(module, selection);
             var body: Costs = .{ .gpa = retained };
             for (region.accesses) |access| {
                 const kind: target.NumericKind = if (function.typeOf(access.instruction).isFloat()) .float else .integer;
-                try body.add(if (access.writes) "store" else "load", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                if (access.indexed != null) {
+                    try body.add("gather", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                    try body.add("mul", .integer, access.indexedOffsetBits(), null, null);
+                    if (access.guarded) try body.add("and", .integer, 1, null, null);
+                } else {
+                    try body.add(if (access.writes) "store" else "load", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                }
             }
             for (region.blocks) |block| for (function.instsOf(block)) |id| {
-                if (region.roles[id.index()] != null) try body.instruction(function, id);
+                if (region.roles[id.index()] == null) continue;
+                if (selection.exact_count) |count| {
+                    if (count.provesComparison(function, region, id)) continue;
+                }
+                try body.instruction(function, id, if (selection.exact_count) |count| count.conversion == id else false);
             };
             for (region.checked) |id| {
+                if (function.tagOf(id) == .float_to_int) continue;
                 if (function.tagOf(id) != .check) {
                     try body.add("sle", .integer, 64, null, null);
                     try body.add("eq", .integer, 64, null, null);
@@ -161,8 +182,13 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     try body.add("select", .integer, 64, null, null);
                     continue;
                 }
-                const integer = function.typeOf(id).integerInfo().?;
                 const check = function.checkOf(id);
+                if (check.kind == .index_out_of_bounds) {
+                    if (selection.exact_count == null or !selection.exact_count.?.provesIndex(function, region, id))
+                        try body.add("eq", .integer, 1, null, null);
+                    continue;
+                }
+                const integer = function.typeOf(id).integerInfo().?;
                 if (integer.bits == 64) {
                     if (check.kind == .conversion_out_of_range) try body.add("slt", .integer, 64, null, null);
                     continue;
@@ -175,11 +201,11 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 const callee = module.functionOf(recipe.function);
                 const plan = &functions.plans[recipe.plan.index()];
                 for (plan.blocks) |block| for (callee.instsOf(block)) |id| {
-                    if (!plan.omits(id)) try body.instruction(callee, id);
+                    if (!plan.omits(id)) try body.instruction(callee, id, false);
                 };
             };
             try costs.append(retained, .{ .id = @enumFromInt(costs.items.len), .count = region.count, .operations = try body.operations.toOwnedSlice(retained) });
-            try selections.append(retained, .{ .function = owner, .report = report, .width = 0 });
+            try selections.append(retained, selection);
         }
     }
     if (!result.ready or costs.items.len == 0) return result;
@@ -256,6 +282,23 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     if (selection.report.functions == null) continue;
                     if (chains == null) chains = try @import("../backend/bulk.zig").chains(gpa, module);
                     selection.stages = vectors.Stages.plan(module, selection.*, chains.?);
+                    for (answer.outcome.plan.candidates) |candidate| {
+                        if (candidate.vf != selection.width or candidate.max_interleave < 2) continue;
+                        selection.interleave_divergent = vectors.canInterleaveDivergent(module, selection.*);
+                        if (selection.interleave_divergent and selection.exact_count != null and candidate.max_interleave >= 4) {
+                            // The exact count removes the helper's budget
+                            // check. LLVM can legalize each of
+                            // the two wider values into two target packets.
+                            var wider = selection.*;
+                            wider.width *= 2;
+                            if (vectors.canInterleaveDivergent(module, wider)) selection.width = wider.width;
+                        }
+                        selection.paired_reduction = .{
+                            .prefer_umax_i32 = candidate.prefer_umax_i32,
+                            .prefer_umax_i64 = candidate.prefer_umax_i64,
+                        };
+                        break;
+                    }
                 }
             }
         },

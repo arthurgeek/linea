@@ -277,9 +277,66 @@ lanes and their scalar snapshots. The masked exits record completed lane
 results, and the packet charges one budget unit before each loop step. The
 budget also applies to a divergent helper with non-failing arithmetic so
 speculative work cannot delay an earlier scalar effect indefinitely.
+A floating-point divergent helper carries activity masks with the width of
+its result lanes. All-zero and all-one masks can blend same-width results
+while preserving their bits. Lifted calls and recorded failures still use
+one Boolean bit per lane.
 In an acyclic helper, ready blocks without counted calls run before other
 ready blocks. This lets independent checks trigger replay before a long
 counted branch while preserving dependencies between blocks.
+
+The emitter can advance two independent packets in a single divergent loop
+when the selected target width permits interleaving. The eligible call path
+has one divergent loop, and any other numerical helpers are non-iterating and
+non-failing. Acyclic wrappers pass independent activity masks into the paired
+callee. Each packet keeps its own lane activity, numerical snapshots and
+results. A common countdown is sufficient because every active packet charges
+one unit per step. The paired traversal admits immutable fixed-array reads
+and writes to fresh storage or a borrowed view. A borrowed destination
+uses the same whole-interval bounds, overflow and overlap guards before
+starting the paired traversal. A checked addition of an unchanged scalar
+parameter can shift a borrowed interval. The preheader reads the parameter
+slot and checks the shifted end before using the shifted base for packet
+addresses and overlap checks. Checked table reads gather under the lane bounds
+predicate. The traversal stages the group's writes until both packets complete
+and all active checks pass. A failed check or budget exhaustion replays the
+group from its first element in the original scalar traversal. The same planner-selected
+width applies to each of the two independent recurrences.
+When the paired leaf has an exact floating-point induction with a constant
+limit, the header guard and backedge prove how many steps can run. The
+bound includes the step that records the false guard. A leaf proved to
+finish within the initial budget needs only the activity test. Every lane
+that reaches the header then has the same induction value. The emitter
+shares its scalar increment and limit comparison across both packets.
+When every return reads the current counter, a lane can accumulate its
+successful backedges and convert that integer count at the exit. When the
+limit guard alone returns the current counter and every body exit returns
+the exact update, each lane increments on entry to the body, including
+lanes that exit before the backedge. Both cases require an initial value
+whose bits survive the integer round trip, which excludes negative zero.
+The verifier combines the exact counter bound with the counts returned by
+wrappers. A lookup of that converted count uses an all-active gather mask
+when the largest result fits the table. The same proof keeps the conversion
+within 32 bits if the selected width uses a single packet. A gather can use
+a 32-bit signed address displacement when the largest element offset fits
+in that width. Its mask still excludes out-of-range lanes. The target
+planner costs the published conversion and offset widths.
+The counts are already complete when the uniform guard becomes false, so
+that guard can stop the paired loop directly.
+The shared induction also uses an integer in this case. Any source use of
+the induction before or after its update receives the corresponding exact
+floating-point value.
+If the exact trip bound is positive and even, the paired loop checks
+activity once per two steps. Each step uses its own lane masks and exact
+induction snapshots. Extra arithmetic after all lanes finish has no
+observable effects, and the uniform limit always falls between two-step
+groups. Odd bounds use one step between activity checks.
+Other result expressions retain the masked exit blend. Paired leaves without
+a sufficient bound keep the countdown and ordered replay.
+Checked float-to-integer conversions use the same truncation bounds as scalar
+emission. The vector emitter substitutes zero for invalid operands before
+conversion and records failures only for active lanes. A failing packet
+replays scalar execution to report the first NaN or out-of-range conversion.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.
 Its matrix query validates the generic nested-array representation and returns
@@ -2501,8 +2558,15 @@ or bounds witness. It cannot erase a check or widen GPU admission. Verification
 checks block references, jump destinations and unique latches; the storage
 verifier reuses its existing dominator index to distinguish reachable backedges
 from entry edges. Lane region analysis establishes the legality of explicit
-SIMD. The target backend legalizes the resulting vector IR and selects
-instructions.
+SIMD. An unconditional read of a fixed element in a read-only array
+parameter supplies one scalar to the packet. A lane-dependent read of a
+fixed read-only array can gather when the region verifies that the index
+check and address use the same element index and extent. The gather mask
+includes both the checked predicate and the active lanes. A failed active
+lane triggers scalar replay before any packet stores commit. Both forms of
+read participate in the interval guard when the region writes through a
+borrowed view.
+The target backend legalizes the resulting vector IR and selects instructions.
 
 For builtin numeric array lending walks, lowering indexes each active qualified
 element's exact managed address to its owning loop frame. The shared indirect
@@ -2676,6 +2740,13 @@ call. This removes a temporary and copy without changing MIR. Emission computes
 reachability over this resulting graph, whose terminal calls can bypass joins
 that remain reachable in the verifier's MIR graph.
 
+An internal aggregate call initializing a fresh local can also use that local
+as its result buffer. Lowering records the immediate transfer when it knows
+the destination cannot be named by the initializer. Emission checks the exact
+type and transfer, then omits the temporary and move. Initializing and
+replacing an existing place use different paths so a call can still read the
+old value of a place being replaced.
+
 `storage_addr` shares the raw-access address renderer: the verified integer
 base becomes a pointer, and a non-inbounds byte GEP applies the verified offset.
 This retains pointer provenance without promising non-overlap or no-wrap and
@@ -2690,8 +2761,12 @@ that the allocation is at most 512 bytes and contains the complete word.
 Inlining may establish those predicates; unresolved predicates remove the
 proof paths before machine code. These facts permit no allocation elision,
 `nonnull` or `noalias` assumptions. Verified raw accesses use non-inbounds
-byte GEPs over their recorded base and offset, preserving pointer relationships
-and the existing overflow, bounds and alignment checks.
+byte GEPs over their recorded base and offset, preserving pointer relationships.
+MIR verification requires the overflow, bounds and alignment witnesses. In
+scalar emission, an earlier unsigned element-index check and a checked byte
+extent imply the offset, element end and final byte-bound checks when all
+three use the same index, length and constant stride in one block. The
+emitter retains the earlier guards and the alignment check.
 
 A callback an `extern` takes lowers to `foreign_function_addr`, the address of
 a C-callable entry to one concrete function; the verifier refuses the value
@@ -2839,7 +2914,10 @@ and link it with the runtime. Device image preparation also runs `spirv-val`;
 the shared Tool enumeration owns command spelling and outcome-cache stamps.
 Admitted source-loop regions carry explicit vector loads, operations and
 stores before dialect conversion. LLVM can optimize this vector IR at the
-selected `cc` optimization level. Standard-library mask comparisons and
+selected `cc` optimization level. A numerical bitcast reinterprets each
+lane at its scalar bit width, with integer widening outside the bitcast.
+The bitcast observes the canonical representation of any computed NaN.
+Standard-library mask comparisons and
 selection use the same region lowering as user-written loops. Whole-array
 arithmetic enters that lowering through ordinary counted MIR. The GPU backend
 uses its independent device profile on the same verified MIR. Requested and

@@ -2,8 +2,8 @@
 // its own, so the planning runs in parallel: `task.map` plans the morning
 // fleet and collects every route, `task.lazy_map` plans vans one at a time
 // until it finds one that cannot finish within a shift, and `task.join` plans
-// the morning and the afternoon fleets side by side. Every call takes a
-// `task.Policy`, and changing `.Threads(4)` to `.Sequential` gives the same
+// the morning and the afternoon fleets side by side. Automatic scheduling
+// sizes the work to the available processors. `.Sequential` gives the same
 // plan without starting a task.
 import std.io
 import std.mem
@@ -122,7 +122,7 @@ fn fleet(first: UInt64, last: UInt64) -> mem.Vec[UInt64] {
 // most as many plans at once as `policy` allows, starts the next van as soon
 // as one plan finishes, and answers the routes in the fleet's order.
 fn fleet_kilometres(sink policy: task.Policy, sink vans: mem.Vec[UInt64]) -> UInt64 {
-    let routes = task.map(policy, vans, plan)
+    let routes = task.map(vans, plan, policy: policy)
     var total = UInt64(0)
     for route in routes.as_slice() {
         total += route.kilometres
@@ -137,7 +137,7 @@ fn fleet_kilometres(sink policy: task.Policy, sink vans: mem.Vec[UInt64]) -> UIn
 // `defer var` releases the map on every path: it waits for the plans already
 // started and drops their routes.
 fn first_van_over(sink policy: task.Policy, shift: UInt64) -> Option[Route] {
-    defer var routes = task.lazy_map(policy, UInt64(1)..=1000, plan)
+    defer var routes = task.lazy_map(UInt64(1)..=1000, plan, policy: policy)
     for route in &routes {
         if route.kilometres > shift {
             return .Some(route)
@@ -155,7 +155,7 @@ test "the policies plan the same day" {
 
 // Write the day's plan under `policy`.
 fn report(policy: task.Policy) -> Result[(), IoError] {
-    defer let morning = task.map(copy(policy), fleet(1, 6), plan)
+    defer let morning = task.map(fleet(1, 6), plan, policy: copy(policy))
     for route in morning.as_slice() {
         println("van {route.van}: {route.stops} stops, {route.kilometres} km")?
     }
@@ -166,16 +166,16 @@ fn report(policy: task.Policy) -> Result[(), IoError] {
     // `task.join` plans the two fleets at once, each closure taking what it
     // needs with `sink`, and answers both totals in order.
     let (am, pm) = task.join(
-        copy(policy),
         sink [sink policy = copy(policy)] || fleet_kilometres(policy, fleet(1, 6)),
         sink [sink policy = copy(policy)] || fleet_kilometres(policy, fleet(7, 12)),
+        policy: copy(policy),
     )
     println("morning fleet: {am} km, afternoon fleet: {pm} km")?
     .Ok(())
 }
 
 fn report_day() -> Result[UInt8, IoError] {
-    report(.Threads(4))?
+    report(.Automatic)?
     // The same plan with `.Sequential` runs every van on this task, one
     // after another, and arrives at the same distance.
     let whole_day = fleet_kilometres(.Sequential, fleet(1, 12))

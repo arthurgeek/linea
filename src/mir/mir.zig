@@ -396,7 +396,14 @@ pub const Inst = struct {
     };
 
     /// Which function a call names, and where its arguments begin.
-    pub const Call = struct { func: FunctionId, args: ExtraIndex };
+    pub const Call = struct {
+        func: FunctionId,
+        args: ExtraIndex,
+        // The immediately following move into a fresh, unnameable slot, if
+        // lowering offered that slot to the initializer. MIR still describes
+        // the call and move separately.
+        initializes: InstId = .none,
+    };
     pub const IndirectCall = struct { callee: InstId, args: ExtraIndex };
 
     /// Discriminated by `tag`, and read only through `Mir`'s accessors.
@@ -1258,12 +1265,28 @@ pub const Mir = struct {
     }
 
     /// The function a call names, and its arguments.
-    pub fn callOf(self: *const Mir, i: InstId) struct { func: FunctionId, args: []const InstId } {
+    pub fn callOf(self: *const Mir, i: InstId) struct { func: FunctionId, args: []const InstId, initializes: InstId } {
         self.expectPayload(i, .call);
         const c = self.insts.items(.data)[i.index()].call;
         const at = c.args.index();
         const n = self.extra[at].index();
-        return .{ .func = c.func, .args = self.extra[at + 1 ..][0..n] };
+        return .{ .func = c.func, .args = self.extra[at + 1 ..][0..n], .initializes = c.initializes };
+    }
+
+    /// The owned slot which consumes a call result in its initializer.
+    /// Only call this after ordinary operand and local references are valid.
+    pub fn callInitializationSlot(self: *const Mir, id: InstId) ?LocalId {
+        const transfer = self.insts.items(.data)[id.index()].call.initializes;
+        if (transfer == .none or transfer.index() >= self.insts.len or
+            self.tagOf(transfer) != .move_value) return null;
+        const move = self.binaryOf(transfer);
+        const ty = self.typeOf(id);
+        if (move.rhs != id or self.typeOf(transfer) != ty or
+            self.tagOf(move.lhs) != .addr_of or self.typeOf(move.lhs) != ty) return null;
+        const slot = self.localOf(move.lhs);
+        if (slot.index() < self.param_count or self.slotRoleOf(slot) != .value or
+            self.locals[slot.index()] != ty) return null;
+        return slot;
     }
 
     pub fn functionOf(self: *const Mir, i: InstId) FunctionId {

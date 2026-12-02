@@ -224,7 +224,7 @@ impl Book {
         for _ in 0..tasks_at_once {
             &paths.push(path.view().to_owned().unwrap()).unwrap()
         }
-        defer let answered = task.map(.Threads(tasks_at_once), paths, open_alongside_the_others)
+        defer let answered = task.map(paths, open_alongside_the_others, policy: .Threads(tasks_at_once))
         var succeeded: UInt64 = 0
         for read ok in answered.as_slice() {
             if ok {
@@ -249,7 +249,7 @@ impl Book {
         for _ in 0..tasks_at_once {
             &paths.push(path.view().to_owned().unwrap()).unwrap()
         }
-        defer let answered = task.map(.Threads(tasks_at_once), paths, sign_alongside_the_others)
+        defer let answered = task.map(paths, sign_alongside_the_others, policy: .Threads(tasks_at_once))
         var succeeded: UInt64 = 0
         for read ok in answered.as_slice() {
             if ok {

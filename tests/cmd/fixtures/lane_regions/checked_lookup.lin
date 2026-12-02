@@ -1,0 +1,62 @@
+import std.bench
+import std.mem
+
+fn lookup(indices: [UInt8; 17], table: [Int16; 4], inout output: mem.View[Int16]) {
+    for i in UInt64(0)..UInt64(17) {
+        output[i] = table[UInt64(indices[i])]
+    }
+}
+
+fn lookup_masked(indices: [UInt8; 17], table: [Float32; 4]) -> [Float32; 17] {
+    var output: [Float32; 17] = mem.filled(-1.0)
+    for i in UInt64(0)..UInt64(17) {
+        let index = indices[i]
+        if index != 255 {
+            output[i] = table[UInt64(index)]
+        }
+    }
+    output
+}
+
+fn test_masked() -> Bool {
+    let input = bench.black_box([UInt8(0), 255, 2, 3, 2, 1, 0, 255, 1, 2, 0, 1, 2, 255, 0, 3, 1])
+    let indices: @simd [UInt8; 17] = copy(input)
+    let table = bench.black_box([Float32(-12.0), 33.5, -91.25, 307.75])
+    let output = lookup_masked(indices, table)
+    for i in UInt64(0)..UInt64(17) {
+        let expected = if input[i] == 255 {
+            -1.0
+        } else {
+            table[UInt64(input[i])]
+        }
+        if output[i] != expected {
+            return false
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    let input = bench.black_box([UInt8(0), 1, 2, 3, 2, 1, 0, 3, 1, 2, 0, 1, 2, 3, 0, 3, 1])
+    let table = bench.black_box([Int16(-12), 33, -91, 307])
+    defer var output = mem.Vec.filled(UInt64(19), Int16(-777)).unwrap()
+    &output.split(
+        1,
+        inout [read input, read table] |inout _left: mem.View[Int16], inout tail: mem.View[Int16]| {
+            let indices: @simd [UInt8; 17] = copy(input)
+            lookup(indices, table, &tail)
+        },
+    )
+    if output[0] != -777 || output[18] != -777 {
+        return 1
+    }
+    for i in UInt64(0)..UInt64(17) {
+        if output[1 + i] != table[UInt64(input[i])] {
+            return 2
+        }
+    }
+    if !test_masked() {
+        return 3
+    }
+    0
+}
