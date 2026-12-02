@@ -29,6 +29,14 @@ Otherwise the shader checks the operands and takes the integer path when
 needed. Division uses the integer implementation because Vulkan permits a
 larger error than Linea's correctly rounded quotient.
 
+A device can also use strict FMA encodings for either native profile when it
+exposes `VK_KHR_shader_float_controls2` and float32 support in
+`VK_KHR_shader_fma`. Each operation uses its own correctly rounded FMA with
+an exact product for addition or subtraction, or a negative-zero addend for
+multiplication. Written sequences still round separately. The flags forbid
+implicit contraction and arithmetic reassociation. The same guards and
+software helpers apply.
+
 ## Consequences
 
 The additional images cost build time and executable space. They share the

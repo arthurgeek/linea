@@ -14,6 +14,7 @@
 
 typedef char linea_gpu_kernel_width[sizeof(struct linea_gpu_kernel) == 24 ? 1 : -1];
 typedef char linea_gpu_variants_width[sizeof(struct linea_gpu_kernel_variants) == 56 ? 1 : -1];
+typedef char linea_gpu_fma_variants_width[sizeof(struct linea_gpu_kernel_fma_variants) == 88 ? 1 : -1];
 
 #if defined(__APPLE__)
 #define GPU_VULKAN_SONAME "libvulkan.1.dylib"
@@ -24,7 +25,7 @@ typedef char linea_gpu_variants_width[sizeof(struct linea_gpu_kernel_variants) =
 #define GPU_FUNCTIONS(X) \
     X(EnumerateInstanceExtensionProperties) \
     X(CreateInstance) X(DestroyInstance) X(EnumeratePhysicalDevices) \
-    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceMemoryProperties) \
+    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2) X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceMemoryProperties) \
     X(GetPhysicalDeviceQueueFamilyProperties) X(EnumerateDeviceExtensionProperties) \
     X(CreateDevice) X(DestroyDevice) X(GetDeviceQueue) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) \
@@ -64,6 +65,7 @@ struct gpu_device {
     VkQueue queue;
     uint32_t family;
     enum { f32_software, f32_guarded, f32_native } float_mode;
+    int f32_fma;
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceMemoryProperties memory;
     pthread_mutex_t references_lock;
@@ -250,7 +252,7 @@ long linea_gpu_open(void) {
     if (r != VK_SUCCESS) { error = gpu_error(r); goto fail; }
     const char *subset = "VK_KHR_portability_subset";
     const char *float_controls = VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME;
-    const char *enabled[2];
+    const char *enabled[4];
     uint32_t enabled_count = 0;
     if (has_extension(extensions, count, subset)) enabled[enabled_count++] = subset;
     int core_float_controls = d->properties.apiVersion >= VK_API_VERSION_1_2;
@@ -265,11 +267,31 @@ long linea_gpu_open(void) {
             if (!core_float_controls) enabled[enabled_count++] = float_controls;
         }
     }
+    const char *float_controls2 = VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME;
+    const char *shader_fma = VK_KHR_SHADER_FMA_EXTENSION_NAME;
+    VkPhysicalDeviceShaderFmaFeaturesKHR fma = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR };
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR controls2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR, .pNext = &fma };
+    if (d->float_mode != f32_software && has_extension(extensions, count, float_controls2) &&
+        has_extension(extensions, count, shader_fma)) {
+        VkPhysicalDeviceFeatures2 features = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &controls2 };
+        d->api.GetPhysicalDeviceFeatures2(d->physical, &features);
+        if (controls2.shaderFloatControls2 && fma.shaderFmaFloat32) {
+            d->f32_fma = 1;
+            fma.shaderFmaFloat16 = VK_FALSE;
+            fma.shaderFmaFloat64 = VK_FALSE;
+            enabled[enabled_count++] = float_controls2;
+            enabled[enabled_count++] = shader_fma;
+        }
+    }
     free(extensions); extensions = NULL;
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queue = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = d->family, .queueCount = 1, .pQueuePriorities = &priority };
     VkDeviceCreateInfo device = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = d->f32_fma ? &controls2 : NULL,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
         .enabledExtensionCount = enabled_count, .ppEnabledExtensionNames = enabled };
     VkDevice made_device;
@@ -865,12 +887,17 @@ long linea_gpu_download(unsigned long buffer, unsigned long at, unsigned long by
 static int kernel_image(struct gpu_device *d, unsigned long handle, unsigned long kind,
                         struct linea_gpu_image *image) {
     const struct linea_gpu_kernel *kernel = (const struct linea_gpu_kernel *)(uintptr_t)handle;
-    if ((kernel->kind & ~LINEA_GPU_KERNEL_VARIANTS) != kind) return 0;
+    if ((kernel->kind & ~(LINEA_GPU_KERNEL_VARIANTS | LINEA_GPU_KERNEL_FMA_VARIANTS)) != kind) return 0;
     *image = (struct linea_gpu_image){ kernel->image, kernel->bytes };
     if (kernel->kind & LINEA_GPU_KERNEL_VARIANTS) {
         const struct linea_gpu_kernel_variants *variants = (const struct linea_gpu_kernel_variants *)kernel;
         if (d->float_mode == f32_native && variants->native.image) *image = variants->native;
         else if (d->float_mode >= f32_guarded && variants->guarded.image) *image = variants->guarded;
+        if (d->f32_fma && (kernel->kind & LINEA_GPU_KERNEL_FMA_VARIANTS)) {
+            const struct linea_gpu_kernel_fma_variants *fma = (const struct linea_gpu_kernel_fma_variants *)kernel;
+            if (d->float_mode == f32_native && fma->native_fma.image) *image = fma->native_fma;
+            else if (d->float_mode == f32_guarded && fma->guarded_fma.image) *image = fma->guarded_fma;
+        }
     }
     return 1;
 }

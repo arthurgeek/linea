@@ -2894,8 +2894,15 @@ arithmetic helpers are private, so nested DCE removes helpers unreachable from
 the entry point. Top-level symbol DCE removes the private staging module.
 Translation serializes the
 root SPIR-V module and `spirv-val` validates it for Vulkan 1.1 before its bytes
-are handed to CPU emission. Every tool invocation belongs to toolchain code;
-failed builds retain their inputs for diagnosis.
+are handed to CPU emission. While the MLIR serializer lacks the required
+extension encodings, a byte-level finalization step can also produce an image
+using `SPV_KHR_float_controls2` and `SPV_KHR_fma` from each validated native
+arithmetic image. It uses one explicit correctly rounded FMA per source
+addition, subtraction or multiplication. It keeps nearest-even rounding,
+denormal modes and existing guards, and disallows contraction and
+reassociation with an empty fast-math mask. The driver validates that image too.
+Every tool invocation belongs to toolchain code, and failed builds retain their
+inputs for diagnosis.
 
 Guarded binary maps can accumulate arithmetic proofs across an entire scalar
 invocation. The emitter admits this form when every reachable helper is pure
@@ -2911,8 +2918,11 @@ The host embeds immutable kernel descriptors. Each has the portable image
 address, length and operation kind. A tagged kind adds two address/length
 pairs for the guarded and full native images. On device creation the runtime
 queries Vulkan float-control properties (core in 1.2, or the enabled
-`VK_KHR_shader_float_controls` extension on 1.1). Submission chooses a
-compatible image before the pipeline lookup. The runtime uses storage bindings input/left 0, output 1 and
+`VK_KHR_shader_float_controls` extension on 1.1). A further descriptor flag
+adds the corresponding FMA image pair. The runtime enables both extensions
+and checks for FloatControls2 and correctly rounded Float32 FMA before it can
+prefer those images. Submission chooses a compatible image before the pipeline
+lookup. The runtime uses storage bindings input/left 0, output 1 and
 right 2, a 16-byte push-constant range and local size 64. Map uses the count
 word; binary images also expose uniform-map and zip entry points. Uniform map
 uses count and uniform bits; zip uses count and right binding 2; reduction uses

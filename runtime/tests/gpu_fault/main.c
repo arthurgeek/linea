@@ -80,7 +80,9 @@ struct fake_state {
     VkMappedMemoryRange last_flush, last_invalidate;
     uint32_t device_version, application_version;
     int float_extension, subset_extension, enabled_float_extension, enabled_subset;
-    VkBool32 rte, preserve_special, preserve_denorm;
+    int controls2_extension, fma_extension, enabled_controls2, enabled_fma;
+    VkBool32 rte, preserve_special, preserve_denorm, controls2, fma32;
+    unsigned features_queries;
     unsigned controls_queries;
     uint32_t shader_bound;
     size_t shader_bytes;
@@ -301,6 +303,52 @@ static void float_images(void) {
             struct linea_gpu_kernel raw = {raw_words, sizeof(raw_words), 0};
             job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&raw, 1);
             REQUIRE(job > 0 && state.shader_bound == raw_words[3]); linea_gpu_submission_drop((unsigned long)job);
+        }
+        owners(d, a, b, 0); clean();
+    }
+}
+static void fma_images(void) {
+    static const uint32_t guarded[] = {0x07230203, 0x00010300, 0, 2, 0};
+    static const uint32_t native[] = {0x07230203, 0x00010300, 0, 3, 0};
+    static const uint32_t guarded_fma[] = {0x07230203, 0x00010300, 0, 4, 0};
+    static const uint32_t native_fma[] = {0x07230203, 0x00010300, 0, 5, 0};
+    const struct {
+        int controls2_extension, fma_extension;
+        VkBool32 controls2, fma32, denorm, rte;
+        unsigned queried, bound;
+    } devices[] = {
+        {0, 1, 1, 1, 0, 1, 0, 2},
+        {1, 0, 1, 1, 0, 1, 0, 2},
+        {1, 1, 0, 1, 0, 1, 1, 2},
+        {1, 1, 1, 0, 1, 1, 1, 3},
+        {1, 1, 1, 1, 0, 1, 1, 4},
+        {1, 1, 1, 1, 1, 1, 1, 5},
+        {1, 1, 1, 1, 1, 0, 0, image_words[3]},
+    };
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); ++i) {
+        reset(); state.device_version = VK_API_VERSION_1_2;
+        state.controls2_extension = devices[i].controls2_extension;
+        state.fma_extension = devices[i].fma_extension;
+        state.controls2 = devices[i].controls2; state.fma32 = devices[i].fma32;
+        state.rte = devices[i].rte; state.preserve_special = VK_TRUE;
+        state.preserve_denorm = devices[i].denorm;
+        long d = device(), a = buffer(d), b = buffer(d);
+        int enabled = devices[i].bound == 4 || devices[i].bound == 5;
+        REQUIRE(state.features_queries == devices[i].queried);
+        REQUIRE(state.enabled_controls2 == enabled && state.enabled_fma == enabled);
+        struct linea_gpu_kernel_fma_variants images = {
+            {{image_words, sizeof(image_words), LINEA_GPU_KERNEL_VARIANTS | LINEA_GPU_KERNEL_FMA_VARIANTS},
+             {guarded, sizeof(guarded)}, {native, sizeof(native)}},
+            {guarded_fma, sizeof(guarded_fma)}, {native_fma, sizeof(native_fma)}
+        };
+        long job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&images, 1);
+        REQUIRE(job > 0 && state.shader_bound == devices[i].bound);
+        linea_gpu_submission_drop((unsigned long)job);
+        if (enabled) {
+            images.guarded_fma.image = images.native_fma.image = NULL;
+            job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&images, 1);
+            REQUIRE(job > 0 && state.shader_bound == (devices[i].denorm ? 3u : 2u));
+            linea_gpu_submission_drop((unsigned long)job);
         }
         owners(d, a, b, 0); clean();
     }
@@ -968,7 +1016,7 @@ int main(int argc, char **argv) {
     }
     fatal_fence_policy(argv[0], 0);
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
-    float_images();
+    float_images(); fma_images();
     pipeline_reuse();
     evict_in_flight_pipeline();
     system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown(); arena_submission_paths(); arena_alias_pins(); arena_independent_completion(); loader_policy(); constructors(); dispatch_failures(); transfers(); concurrent_host_access(); narrowing(); pending_and_aliases(); single_carrier();

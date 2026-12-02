@@ -220,3 +220,27 @@ The median over 33 samples fell from 7.263 to 5.798 ms at the Retina initial
 viewport and from 49.540 to 25.643 ms at the Retina boundary. The initial
 viewport's device gain did not reduce the complete-frame median in these
 runs. GPU generation remains slower than SIMD.
+
+## Strict explicit FMA encoding
+
+The M1 Pro's Vulkan driver translates ordinary `NoContraction` arithmetic
+into Metal helpers marked `[[clang::optnone]]`. The optional SPIR-V image
+uses correctly rounded `OpFmaKHR` to implement each written operation
+separately. The driver translates those instructions to inline Metal
+arithmetic. All original guards, software replay, nearest-even rounding and
+denormal modes remain in effect.
+
+The arithmetic hardware tests offer both FMA profiles to the production
+selector and compare all 1,048,937 pairs for each of addition, subtraction
+and multiplication. The guarded FMA profile on the M1 Pro returned zero
+differences against the strict CPU oracle. The runtime fault tests cover
+image selection when either extension or feature is missing, as well as
+selection of the denormal-preserving profile.
+
+In an alternating dispatch test of the same emitted replay kernel with
+retained 1920 × 1536 inputs and outputs, changing the SPIR-V arithmetic
+encoding reduced the median wait from 6.302 to 1.479 ms on reset and from
+26.344 to 6.275 ms at the maximum-zoom boundary. Each median covers 33
+samples after four warmups per image. Every escape count matched at both
+viewports. These timings exclude output download, palette conversion and
+presentation.

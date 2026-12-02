@@ -21,7 +21,15 @@ pub const Format = enum { spirv, staging };
 const arithmetic = @import("gpu/arithmetic.zig");
 pub const Profile = arithmetic.Profile;
 pub const Source = struct { profile: Profile = .software, function: FunctionId, mlir: []const u8, kind: Kind = .map, format: Format = .spirv };
-pub const Image = struct { function: FunctionId, bytes: []const u8, kind: Kind = .map, guarded: ?[]const u8 = null, preserve: ?[]const u8 = null };
+pub const Image = struct {
+    function: FunctionId,
+    bytes: []const u8,
+    kind: Kind = .map,
+    guarded: ?[]const u8 = null,
+    preserve: ?[]const u8 = null,
+    guarded_fma: ?[]const u8 = null,
+    preserve_fma: ?[]const u8 = null,
+};
 
 /// Inspection changes symbol presentation and which implementations are
 /// externalized; production calls the same producer without this projection.

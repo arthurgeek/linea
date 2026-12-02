@@ -57,7 +57,7 @@ struct linea_gpu_kernel {
     const void *image;
     unsigned long bytes;
     /* Unary map (0), binary callable (1), or matrix multiplication (2),
-     * optionally combined with LINEA_GPU_KERNEL_VARIANTS. */
+     * optionally combined with flags for additional images. */
     unsigned long kind;
 };
 
@@ -65,6 +65,7 @@ struct linea_gpu_kernel {
  * request Float32 RTE and preservation of signed zero, infinities and NaNs.
  * The native image additionally requests Float32 denormal preservation. */
 #define LINEA_GPU_KERNEL_VARIANTS 4ul
+#define LINEA_GPU_KERNEL_FMA_VARIANTS 8ul
 struct linea_gpu_image {
     const void *image;
     unsigned long bytes;
@@ -72,6 +73,12 @@ struct linea_gpu_image {
 struct linea_gpu_kernel_variants {
     struct linea_gpu_kernel base;
     struct linea_gpu_image guarded, native;
+};
+/* FMA images additionally require FloatControls2 and correctly rounded
+ * Float32 FmaKHR. Each preserves the corresponding profile's guarantees. */
+struct linea_gpu_kernel_fma_variants {
+    struct linea_gpu_kernel_variants variants;
+    struct linea_gpu_image guarded_fma, native_fma;
 };
 
 /* Reduction dispatches one fixed 64-lane tree, writes one word, and combines

@@ -76,7 +76,16 @@ fn shaderFile(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8,
     return .{ .bytes = bytes, .validation = &inspect.step };
 }
 
-fn addPairProfiles(b: *std.Build, checker: *std.Build.Step.Compile, run: *std.Build.Step.Run, shaders: *std.Build.Step, operation: []const u8, comparison: bool) void {
+fn addPairProfiles(
+    b: *std.Build,
+    checker: *std.Build.Step.Compile,
+    run: *std.Build.Step.Run,
+    shaders: *std.Build.Step,
+    operation: []const u8,
+    comparison: bool,
+    fma_probe: ?*std.Build.Step.Compile,
+) void {
+    var fma_images: [2]std.Build.LazyPath = undefined;
     for (std.enums.values(fp.Profile)) |tier| {
         const profile = if (std.mem.eql(u8, operation, "div")) .software else tier;
         const name = b.fmt("float32-{s}-{s}", .{ operation, @tagName(profile) });
@@ -85,7 +94,19 @@ fn addPairProfiles(b: *std.Build, checker: *std.Build.Step.Compile, run: *std.Bu
         run.addFileArg(image.bytes);
         run.step.dependOn(image.validation);
         shaders.dependOn(image.validation);
+        if (fma_probe) |probe| {
+            if (profile == .software) continue;
+            const encode = b.addRunArtifact(probe);
+            encode.addFileArg(image.bytes);
+            const bytes = encode.addOutputFileArg(b.fmt("{s}-fma.spv", .{name}));
+            const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.1" });
+            validate.addFileArg(bytes);
+            run.step.dependOn(&validate.step);
+            shaders.dependOn(&validate.step);
+            fma_images[if (profile == .guarded) 0 else 1] = bytes;
+        }
     }
+    if (fma_probe != null) for (fma_images) |bytes| run.addFileArg(bytes);
 }
 
 fn harness(
@@ -154,13 +175,25 @@ pub fn add(
     shaders.dependOn(half.validation);
     const headers: []const []const u8 = &.{ "runtime/gpu.h", "runtime/tests/gpu_float32/float_cases.h", "runtime/tests/gpu_float32/images.h" };
     const arithmetic = harness(b, archive, target, sanitize, "gpu-float32-arithmetic", "runtime/tests/gpu_float32/main.c", headers);
+    const fma_probe = b.addExecutable(.{
+        .name = "gpu-fma-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build/gpu_fma_probe.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{
+                .name = "spirv_fma",
+                .module = b.createModule(.{ .root_source_file = b.path("src/backend/gpu/spirv_fma.zig") }),
+            }},
+        }),
+    });
     for ([_][]const u8{ "add", "sub", "mul", "div" }) |operation| {
-        addPairProfiles(b, checker, arithmetic, shaders, operation, false);
+        addPairProfiles(b, checker, arithmetic, shaders, operation, false, if (std.mem.eql(u8, operation, "div")) null else fma_probe);
     }
     float32.dependOn(&arithmetic.step);
     const comparisons = harness(b, archive, target, sanitize, "gpu-float32-comparisons", "runtime/tests/gpu_float32/compare.c", headers);
     for ([_][]const u8{ "eq", "ne", "lt", "le", "gt", "ge" }) |operation| {
-        addPairProfiles(b, checker, comparisons, shaders, operation, true);
+        addPairProfiles(b, checker, comparisons, shaders, operation, true, null);
     }
     float32.dependOn(&comparisons.step);
     const matrices = harness(b, archive, target, sanitize, "gpu-numerical", "runtime/tests/gpu_numerical/main.c", &.{"runtime/gpu.h"});

@@ -4976,8 +4976,15 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         const n = image.function.index();
         const variants = image.guarded != null;
         std.debug.assert(variants == (image.preserve != null));
-        const parts = [_]?[]const u8{ image.bytes, image.guarded, image.preserve };
-        const descriptor = if (variants) "!llvm.struct<(ptr, i64, i64, ptr, i64, ptr, i64)>" else "!llvm.struct<(ptr, i64, i64)>";
+        const fma_variants = image.guarded_fma != null or image.preserve_fma != null;
+        std.debug.assert(!fma_variants or variants);
+        const parts = [_]?[]const u8{ image.bytes, image.guarded, image.preserve, image.guarded_fma, image.preserve_fma };
+        const descriptor = if (fma_variants)
+            "!llvm.struct<(ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64)>"
+        else if (variants)
+            "!llvm.struct<(ptr, i64, i64, ptr, i64, ptr, i64)>"
+        else
+            "!llvm.struct<(ptr, i64, i64)>";
         for (parts, 0..) |part, i| {
             const bytes = part orelse continue;
             try w.print("  llvm.mlir.global internal constant @linea_gpu_image{d}_{d}(\"", .{ n, i });
@@ -4985,8 +4992,9 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
             try w.print("\") {{alignment = 4 : i64}} : !llvm.array<{d} x i8>\n", .{bytes.len});
         }
         try w.print("  llvm.mlir.global internal constant @linea_gpu_kernel{d}() {{alignment = 8 : i64}} : {s} {{\n", .{ n, descriptor });
-        try w.print("    %empty = llvm.mlir.undef : {s}\n", .{descriptor});
-        const tag = @as(u64, @intFromEnum(image.kind)) | @as(u64, if (variants) 4 else 0);
+        try w.print("    %empty = llvm.mlir.zero : {s}\n", .{descriptor});
+        const tag = @as(u64, @intFromEnum(image.kind)) | @as(u64, if (variants) 4 else 0) |
+            @as(u64, if (fma_variants) 8 else 0);
         try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n    %field0 = llvm.insertvalue %kind, %empty[2] : {s}\n", .{ tag, descriptor });
         var last: usize = 0;
         for (parts, 0..) |part, i| {

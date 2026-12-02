@@ -659,6 +659,10 @@ fn serializeGpuImage(gpa: std.mem.Allocator, io: std.Io, checked_path: []const u
     if (try runTool(gpa, io, .mlir_translate, &.{
         Tool.mlir_translate.command(), "--no-implicit-module", "--serialize-spirv", checked_path, "-o", image_path,
     })) |failure| return failure;
+    return validateGpuImage(gpa, io, image_path);
+}
+
+pub fn validateGpuImage(gpa: std.mem.Allocator, io: std.Io, image_path: []const u8) !?Failure {
     return runTool(gpa, io, .spirv_val, &.{
         Tool.spirv_val.command(), "--target-env", "vulkan1.1", image_path,
     });

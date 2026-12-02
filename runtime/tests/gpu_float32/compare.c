@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
         int select_profile = run >= 6;
         memset(actual, 0xa5, (count + GUARDS) * 4ul);
         checked(linea_gpu_buffer_write(output, actual, (count + GUARDS) * 4ul), "write guards");
-        long job = submit_test_images(input, output, count, argv + 1 + 3 * op, select_profile); checked(job, "submit");
+        long job = submit_test_images(input, output, count, argv + 1 + 3 * op, select_profile, 0); checked(job, "submit");
         checked(linea_gpu_wait(job), "wait"); linea_gpu_submission_drop(job);
         checked(linea_gpu_buffer_read(output, actual, (count + GUARDS) * 4ul), "read output");
         unsigned mismatches = 0;

@@ -40,7 +40,7 @@ static uint32_t random_word(uint32_t *state) {
     return *state = x;
 }
 int main(int argc, char **argv) {
-    if (argc != 13 || fesetround(FE_TONEAREST)) return 2;
+    if (argc != 19 || fesetround(FE_TONEAREST)) return 2;
     /* Pin known boundary cases to independently written expected answers. */
     const struct float_case *fixed[] = {add_cases, subtract_cases, multiply_cases, divide_cases};
     const size_t sizes[] = {sizeof(add_cases)/sizeof(*add_cases), sizeof(subtract_cases)/sizeof(*subtract_cases), sizeof(multiply_cases)/sizeof(*multiply_cases), sizeof(divide_cases)/sizeof(*divide_cases)};
@@ -77,12 +77,16 @@ int main(int argc, char **argv) {
     checked(linea_gpu_buffer_write(input, pairs, count * 8ul), "write input");
     const char *names[] = {"add", "sub", "mul", "div"};
     unsigned failures = 0;
-    for (unsigned run = 0; run < 4 * 2; ++run) {
+    // Each arithmetic operator except division has two additional FMA images.
+    // The third pass offers them to the same device selector as production.
+    const unsigned offsets[] = {1, 6, 11, 16};
+    for (unsigned run = 0; run < 11; ++run) {
         unsigned op = run % 4;
         int select_profile = run >= 4;
+        int select_fma = run >= 8;
         memset(result, 0xa5, (count + GUARDS) * 4ul);
         checked(linea_gpu_buffer_write(output, result, (count + GUARDS) * 4ul), "write output guards");
-        long job = submit_test_images(input, output, count, argv + 1 + 3 * op, select_profile); checked(job, "submit");
+        long job = submit_test_images(input, output, count, argv + offsets[op], select_profile, select_fma); checked(job, "submit");
         checked(linea_gpu_wait(job), "wait"); linea_gpu_submission_drop(job);
         checked(linea_gpu_buffer_read(output, result, (count + GUARDS) * 4ul), "read output");
         unsigned mismatches = 0;
@@ -95,7 +99,7 @@ int main(int argc, char **argv) {
         }
         for (uint32_t i = count; i < count + GUARDS; ++i)
             if (result[i] != 0xa5a5a5a5) ++mismatches;
-        printf("%s Float32 %s: %u pairs, %u mismatches\n", select_profile ? "Selected" : "Software", names[op], count, mismatches);
+        printf("%s Float32 %s: %u pairs, %u mismatches\n", select_fma ? "FMA eligible" : select_profile ? "Selected" : "Software", names[op], count, mismatches);
         failures += mismatches != 0;
     }
     linea_gpu_buffer_drop(output); linea_gpu_buffer_drop(input); linea_gpu_close(device);

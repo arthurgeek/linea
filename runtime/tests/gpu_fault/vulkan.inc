@@ -30,6 +30,18 @@ static void VKAPI_CALL fake_GetPhysicalDeviceProperties2(VkPhysicalDevice physic
     controls->shaderSignedZeroInfNanPreserveFloat32 = state.preserve_special;
     controls->shaderDenormPreserveFloat32 = state.preserve_denorm;
 }
+static void VKAPI_CALL fake_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2 *features) {
+    (void)physicalDevice;
+    REQUIRE(features->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    VkPhysicalDeviceShaderFloatControls2FeaturesKHR *controls = features->pNext;
+    REQUIRE(controls && controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR);
+    VkPhysicalDeviceShaderFmaFeaturesKHR *fma = controls->pNext;
+    REQUIRE(fma && fma->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR);
+    ++state.features_queries;
+    controls->shaderFloatControls2 = state.controls2;
+    fma->shaderFmaFloat32 = state.fma32;
+    fma->shaderFmaFloat16 = fma->shaderFmaFloat64 = VK_TRUE;
+}
 static void VKAPI_CALL fake_GetPhysicalDeviceMemoryProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties) {
     (void)physicalDevice; (void)pMemoryProperties;
     memset(pMemoryProperties, 0, sizeof(*pMemoryProperties)); pMemoryProperties->memoryTypeCount = 1; pMemoryProperties->memoryTypes[0].propertyFlags = state.no_host_memory ? 0 : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
@@ -50,6 +62,14 @@ static VkResult VKAPI_CALL fake_EnumerateDeviceExtensionProperties(VkPhysicalDev
         if (pProperties) strcpy(pProperties[count].extensionName, "VK_KHR_portability_subset");
         ++count;
     }
+    if (state.controls2_extension) {
+        if (pProperties) strcpy(pProperties[count].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
+        ++count;
+    }
+    if (state.fma_extension) {
+        if (pProperties) strcpy(pProperties[count].extensionName, VK_KHR_SHADER_FMA_EXTENSION_NAME);
+        ++count;
+    }
     *pPropertyCount = count;
     return r;
 }
@@ -59,7 +79,18 @@ static VkResult VKAPI_CALL fake_CreateDevice(VkPhysicalDevice physicalDevice, co
         const char *name = pCreateInfo->ppEnabledExtensionNames[i];
         if (!strcmp(name, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME)) ++state.enabled_float_extension;
         else if (!strcmp(name, "VK_KHR_portability_subset")) ++state.enabled_subset;
+        else if (!strcmp(name, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME)) ++state.enabled_controls2;
+        else if (!strcmp(name, VK_KHR_SHADER_FMA_EXTENSION_NAME)) ++state.enabled_fma;
         else REQUIRE(0);
+    }
+    const VkPhysicalDeviceShaderFloatControls2FeaturesKHR *controls = pCreateInfo->pNext;
+    REQUIRE((controls != NULL) == (state.enabled_controls2 && state.enabled_fma));
+    if (controls) {
+        REQUIRE(controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR);
+        REQUIRE(controls->shaderFloatControls2);
+        const VkPhysicalDeviceShaderFmaFeaturesKHR *fma = controls->pNext;
+        REQUIRE(fma && fma->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR);
+        REQUIRE(fma->shaderFmaFloat32 && !fma->shaderFmaFloat16 && !fma->shaderFmaFloat64);
     }
     VkResult r = tick("CreateDevice"); *pDevice = HANDLE(VkDevice, r == VK_SUCCESS ? acquired(DEVICE, 0) : 0xdead); return r;
 }
@@ -273,6 +304,7 @@ static void *test_dlsym(void *library, const char *name) {
     if (!strcmp(name, "vkEnumeratePhysicalDevices")) { PFN_vkEnumeratePhysicalDevices function = fake_EnumeratePhysicalDevices; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkGetPhysicalDeviceProperties")) { PFN_vkGetPhysicalDeviceProperties function = fake_GetPhysicalDeviceProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) { PFN_vkGetPhysicalDeviceProperties2 function = fake_GetPhysicalDeviceProperties2; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
+    if (!strcmp(name, "vkGetPhysicalDeviceFeatures2")) { PFN_vkGetPhysicalDeviceFeatures2 function = fake_GetPhysicalDeviceFeatures2; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkGetPhysicalDeviceMemoryProperties")) { PFN_vkGetPhysicalDeviceMemoryProperties function = fake_GetPhysicalDeviceMemoryProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties")) { PFN_vkGetPhysicalDeviceQueueFamilyProperties function = fake_GetPhysicalDeviceQueueFamilyProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) { PFN_vkEnumerateDeviceExtensionProperties function = fake_EnumerateDeviceExtensionProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
