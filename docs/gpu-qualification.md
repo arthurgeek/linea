@@ -141,6 +141,7 @@ for the guarded implementation. Run the following from the repository root in
 created with `zig build -p /absolute/prefix` in their respective checkouts.
 
 ```sh
+set -e
 work=$(mktemp -d)
 for size in 640x360 1920x1536; do
     w=${size%x*}

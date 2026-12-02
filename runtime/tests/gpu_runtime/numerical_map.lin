@@ -9,13 +9,17 @@ fn negate(value: Float32) -> Float32 {
     -value
 }
 
+fn rounded_product_minus_one(value: Float32) -> Float32 {
+    value * 0.999999940395355224609375 + (-1.0)
+}
+
 fn main() -> UInt8 {
     let values = [
         Float32.from_bits(1),
         Float32.from_bits(3),
         Float32.from_bits(8388608),
         Float32.from_bits(8388607),
-        Float32(1.0),
+        Float32.from_bits(1065353217),
         Float32.from_bits(2147483648),
     ]
     let device = gpu.Device.open().unwrap()
@@ -24,11 +28,17 @@ fn main() -> UInt8 {
     defer let matrix: tensor.Matrix[Float32, gpu.Storage] = tensor.matrix_in(device, rows).unwrap()
     device.release()
     let halved = input.map(half).unwrap()
+    defer let rounded = input.map(rounded_product_minus_one).unwrap()
     input.release()
     defer let output = halved.map(negate).unwrap()
     halved.release()
     defer let host = gpu.download(output).unwrap()
+    defer let rounded_host = gpu.download(rounded).unwrap()
     defer let matrix_host = gpu.download(matrix).unwrap()
+    // At 1 + 2^-23 the product rounds to one. A fused operation returns a positive residual.
+    if rounded_host[4].to_bits() != 0 {
+        return 2
+    }
     for i in UInt64(0)..6 {
         if host[i].to_bits() != negate(half(values[i])).to_bits() || matrix_host[i].to_bits() != values[i].to_bits() {
             return 1
