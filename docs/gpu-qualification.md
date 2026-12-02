@@ -548,3 +548,10 @@ branch from the successful ARM64 palette loop. In three alternating paired
 profiles, median palette time went from 6.195 to 5.828 ms at reset and from
 6.180 to 5.853 ms at the boundary. Every pair improved. The source renderer
 and the required live-index, storage-bound and alignment checks are unchanged.
+
+The next lowering uses one scaled storage bound and classifies overflow only
+on failure. ARM64 compares the index with the shifted byte length and uses
+scaled addressing for the load and store. Three paired 65-frame profiles
+put the palette pass at 5.202 ms on reset and 5.195 ms at the boundary, down
+from 5.812 and 5.831 ms respectively. Both full frames matched the CPU pixel
+for pixel with the storage-checking runtime.
