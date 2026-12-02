@@ -588,4 +588,13 @@ variant after four warmups. The median of the three run medians was:
 The first and last paired readbacks in every run matched all 2,949,120
 words. This probe excludes palette conversion and SDL. The submit-and-wait
 cost was similar, while allocation and mapped readback accounted for the
-measured difference. The production output lifetime is unchanged.
+measured difference.
+
+Production now retains one idle, exactly sized tensor job output per device.
+In three paired 65-frame profiles, median reset dispatch and wait fell from
+2.557 to 1.905 ms, and readback fell from 1.184 to 0.366 ms. At the
+maximum-zoom boundary those stages fell from 5.090 to 4.593 ms and 1.221 to
+0.366 ms. The palette stage was essentially unchanged in both viewports.
+Median profiled frame time fell from 9.019 to 7.507 ms at reset and from
+11.599 to 10.171 ms at the boundary. These timings include instrumentation
+and exclude SDL.
