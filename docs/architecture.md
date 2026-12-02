@@ -334,8 +334,10 @@ groups. Odd bounds use one step between activity checks.
 Other result expressions retain the masked exit blend. Paired leaves without
 a sufficient bound keep the countdown and ordered replay.
 Checked float-to-integer conversions use the same truncation bounds as scalar
-emission. The vector emitter substitutes zero for invalid operands before
-conversion and records failures only for active lanes. A failing packet
+emission. Scalar emission branches once on the ordered range and classifies
+NaNs only on failure, keeping the distinct trap reasons. The vector emitter
+substitutes zero for invalid operands before conversion and records failures
+only for active lanes. A failing packet
 replays scalar execution to report the first NaN or out-of-range conversion.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.

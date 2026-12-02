@@ -3597,9 +3597,8 @@ const FunctionEmitter = struct {
         }
     }
 
-    /// A `Float64` becoming the integer its instruction names, with the guards
-    /// that are the conversion's own meaning: a NaN is no number, and a value
-    /// whose truncation the target cannot hold has no honest result.
+    /// Convert a float to the integer type named by the instruction, trapping
+    /// if the value is NaN or its truncation does not fit.
     ///
     /// The bounds are values of the source float type, tested exclusively --
     /// `v >= max + 1` and `v <= min - 1` -- so a fractional value whose
@@ -3626,24 +3625,32 @@ const FunctionEmitter = struct {
         const signed = info.signedness == .signed;
         const bounds = floating.FloatToIntBounds.of(signed, info.bits, width);
 
-        const nan = self.fresh();
-        try w.print("    %k{d} = arith.cmpf une, %v{d}, %v{d} : {s}", .{ nan, v, v, float_type });
-        try self.here(span);
-        try self.trapIf(nan, .not_a_number, span);
-
         const hi = self.fresh();
         try w.print("    %k{d}c = arith.constant 0x{X} : {s}", .{ hi, floatConstantBits(bounds.upper, width), float_type });
         try self.here(span);
-        try w.print("    %k{d} = arith.cmpf oge, %v{d}, %k{d}c : {s}", .{ hi, v, hi, float_type });
+        try w.print("    %k{d} = arith.cmpf olt, %v{d}, %k{d}c : {s}", .{ hi, v, hi, float_type });
         try self.here(span);
-        try self.trapIf(hi, .conversion_out_of_range, span);
 
         const lo = self.fresh();
         try w.print("    %k{d}c = arith.constant 0x{X} : {s}", .{ lo, floatConstantBits(bounds.lower, width), float_type });
         try self.here(span);
-        try w.print("    %k{d} = arith.cmpf {s}, %v{d}, %k{d}c : {s}", .{ lo, if (bounds.lower_inclusive) "olt" else "ole", v, lo, float_type });
+        try w.print("    %k{d} = arith.cmpf {s}, %v{d}, %k{d}c : {s}", .{ lo, if (bounds.lower_inclusive) "oge" else "ogt", v, lo, float_type });
         try self.here(span);
-        try self.trapIf(lo, .conversion_out_of_range, span);
+
+        // An unordered operand fails the ordered range gate. Classify it only
+        // on the failure path to preserve the NaN-specific diagnostic.
+        const fits = self.fresh();
+        try w.print("    %k{d} = arith.andi %k{d}, %k{d} : i1", .{ fits, lo, hi });
+        try self.here(span);
+        try w.print("    cf.cond_br %k{d}, ^c{d}, ^t{d}", .{ fits, fits, fits });
+        try self.here(span);
+        try w.print("  ^t{d}:\n", .{fits});
+        const nan = self.fresh();
+        try w.print("    %k{d} = arith.cmpf uno, %v{d}, %v{d} : {s}", .{ nan, v, v, float_type });
+        try self.here(span);
+        try self.trapIf(nan, .not_a_number, span);
+        try self.trapAndStop(fits, .conversion_out_of_range, span);
+        try w.print("  ^c{d}:\n", .{fits});
 
         try w.print("    %v{d} = arith.{s} %v{d} : {s} to {s}", .{
             id.index(), if (signed) "fptosi" else "fptoui", v, float_type, int_type,
