@@ -969,3 +969,34 @@ linea dump-mlir --target=gpu --stage=image --gpu-profile=guarded-fma examples/ma
 The same command accepts `software`, `guarded`, `preserve` and
 `preserve-fma`. The regression compares the disassembly of each profile
 with its corresponding validated image from `linea build --keep`.
+
+### Native Retina presentation across seven viewports
+
+The Linea presentation measurement used a scratch copy that selected Vulkan
+and stepped through seven viewports. Each trial presented 66 frames per
+viewport using the existing SDL upload, texture draw, HUD and present path.
+The first six frames at each viewport were excluded. The measured interval
+is the HUD's time between completed frames. Every recorded drawable was
+1920 × 1536. A separate practical Metal control trial presented the same
+viewports with VSync disabled, eight warmups and 30 measured frames. Its
+total starts at command creation and ends after SDL presentation. The two
+controls alternated across three trials. Every native Metal RGBA frame
+checked by its oracle matched.
+
+| Viewport | Linea cadence median, ms | Linea cadence p90, ms | Metal total median, ms |
+| --- | ---: | ---: | ---: |
+| Reset | 8.317 | 9.247 | 8.286 |
+| Boundary 4× | 8.440 | 9.104 | 8.233 |
+| Boundary 16× | 8.717 | 9.452 | 8.380 |
+| Boundary 100× | 11.440 | 14.249 | 8.260 |
+| Boundary 2,400× | 14.607 | 19.152 | 9.008 |
+| Interior 2,400× | 8.256 | 9.027 | 8.384 |
+| Exterior 2,400× | 8.387 | 8.925 | 8.286 |
+
+Each entry is the median across trials of the named statistic. The Linea
+window used its production render path with profiling enabled. The boundary
+viewports share center (−0.743643887037151, 0.13182590420533) with spans
+0.6, 0.15, 0.024 and 0.001. The two other 2,400× views have span 0.001 and
+centers (0, 0) and (1, 1). The slowest Linea median corresponds to 68.5 FPS.
+The 2,400× boundary p90 corresponds to 52.2 FPS, below the 60 FPS cadence
+at that percentile.
