@@ -701,3 +701,30 @@ and coloring.
 | --- | ---: | ---: | ---: | ---: |
 | Reset | 3.836 | 2.226 | 4.001 | 2.448 |
 | Maximum-zoom boundary | 6.779 | 8.564 | 6.937 | 9.303 |
+
+### Replay facts for sums and comparisons
+
+Once the replay flag has established that both operands are normal or zero,
+a same-sign addition or opposite-sign subtraction uses native arithmetic.
+Comparisons can use native arithmetic with any two normal-or-zero operands.
+The hardware fixture checks both zero signs, infinity, NaN and a subtraction
+whose normal inputs cancel to a nonzero subnormal. The latter still replays.
+
+A separate 16-step recurrence on the M1 Pro used 2,949,120 resident input
+pairs, the same retained pipeline and three paired runs of 129 submissions.
+Median dispatch time fell from 1.516 to 1.287 ms and every output word
+matched in all three runs. The guarded Mandelbrot shaders also matched every
+CPU pixel at 1920 × 1536. Three paired 65-frame profiles put dispatch at
+1.528 and 1.475 ms at reset, and 4.547 and 4.403 ms at the boundary. The
+complete profiled frames were 3.752 and 3.813 ms at reset, and 6.794 and
+6.804 ms at the boundary. This did not establish a complete-frame speedup.
+
+### Checked lookup packet probe
+
+An isolated host probe timed Float32 conversion and a fixed integer lookup
+over 2,949,120 samples, including negative fractions that truncate to zero.
+The middle of three 65-run medians was 1.939 ms for separate scalar checks,
+1.931 ms for a combined scalar predicate, and 1.036 ms for four-lane checked
+packets. All output words matched. The packet probe validates the full
+packet before converting any lane and calls the scalar checks in source
+order on failure. Production packet lowering for this shape remains open.
