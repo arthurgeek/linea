@@ -65,7 +65,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define ID(handle) ((unsigned)(uintptr_t)(handle))
 #define HANDLE(type, id) ((type)(uintptr_t)(id))
 enum object_kind { INSTANCE=1, DEVICE, BUFFER, MEMORY, SHADER, SET_LAYOUT, PIPELINE_LAYOUT, PIPELINE, DESCRIPTOR_POOL, DESCRIPTOR_SET, COMMAND_POOL, COMMAND_BUFFER, FENCE };
-struct object { unsigned kind, owner, bound, barriers; int alive, mapped; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending; };
+struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending; };
 struct fake_state {
     struct object objects[256];
     void *allocations[64];
@@ -260,7 +260,7 @@ static void loader_policy(void) {
 static void constructors(void) {
     reset(); long d = device(); unsigned cpu_allocs = state.cpu_calls; linea_gpu_close((unsigned long)d); clean();
     for (unsigned i = 1; i <= cpu_allocs; ++i) { reset(); state.fail_cpu = i; REQUIRE(linea_gpu_open() == -ENOMEM); clean(); }
-    for (unsigned i = 1; i <= 2; ++i) { reset(); state.fail_mutex = i; REQUIRE(linea_gpu_open() == -EAGAIN); clean(); }
+    for (unsigned i = 1; i <= 3; ++i) { reset(); state.fail_mutex = i; REQUIRE(linea_gpu_open() == -EAGAIN); clean(); }
     reset(); state.fail_loader = 1; REQUIRE(linea_gpu_open() == -ENODEV); clean();
     /* Every function lookup can fail without leaving a loaded library. */
     reset(); d = device(); unsigned symbols = state.dlsym_calls; linea_gpu_close((unsigned long)d); clean();
@@ -290,7 +290,10 @@ static void dispatch_failures(void) {
         inject(stages[i], 1); state.partial_pipeline = 1;
         struct linea_gpu_kernel kernel = { image_words, sizeof(image_words), 2 };
         REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, 2, 2, 2) == -ENOMEM);
-        dispatch_clean(cpu, handles); accessible(a); accessible(b); accessible(c);
+        /* Once creation succeeds the device retains one cache entry and
+         * the pipeline and its two layouts, even if recording fails. */
+        unsigned cached = i >= 4 ? 1u : 0u;
+        dispatch_clean(cpu + cached, handles + 3 * cached); accessible(a); accessible(b); accessible(c);
         owners(d, a, b, c); clean(); REQUIRE(!state.wait_entered);
     }
     reset(); long d = device(), a = buffer(d), c = buffer(d); inject("CreateComputePipelines", 1);
@@ -302,6 +305,37 @@ static void dispatch_failures(void) {
     }
     reset(); d = device(); a = buffer(d); c = buffer(d); state.fail_cpu = state.cpu_calls + 1;
     REQUIRE(linea_gpu_submit((unsigned long)a, (unsigned long)c, image_words, sizeof(image_words), 1) == -ENOMEM); owners(d, a, c, 0); clean();
+}
+static void pipeline_reuse(void) {
+    reset();
+    long d = device(), a = buffer(d), b = buffer(d);
+    uint32_t words[5];
+    memcpy(words, image_words, sizeof(words));
+    struct linea_gpu_kernel kernel = {words, sizeof(words), 1};
+    /* Fail the cache entry allocation after allocating the submission. */
+    state.fail_cpu = state.cpu_calls + 2;
+    REQUIRE(linea_gpu_zip((unsigned long)a, (unsigned long)a, (unsigned long)b, (uintptr_t)&kernel, 1) == -ENOMEM);
+    accessible(a);
+    accessible(b);
+    inject("CreateComputePipelines", 2);
+    long job = linea_gpu_zip((unsigned long)a, (unsigned long)a, (unsigned long)b, (uintptr_t)&kernel, 1);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    job = linea_gpu_zip((unsigned long)a, (unsigned long)a, (unsigned long)b, (uintptr_t)&kernel, 2);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    /* A distinct entry point must miss, and a failed creation is retryable. */
+    REQUIRE(linea_gpu_reduce((unsigned long)a, (unsigned long)b, (uintptr_t)&kernel, 1, 0) == -ENOMEM);
+    job = linea_gpu_reduce((unsigned long)a, (unsigned long)b, (uintptr_t)&kernel, 1, 0);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    ++words[3];
+    job = linea_gpu_zip((unsigned long)a, (unsigned long)a, (unsigned long)b, (uintptr_t)&kernel, 1);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    REQUIRE(state.named_calls == 4);
+    owners(d, a, b, 0);
+    clean();
 }
 static void transfers(void) {
     reset(); long d = device(), a = buffer(d); uint32_t value = 0x12345678;
@@ -600,6 +634,27 @@ static void arena_submission_paths(void) {
     for (unsigned i = 0; i < 2; ++i) { REQUIRE(linea_gpu_wait((unsigned long)jobs[i]) == 0); linea_gpu_submission_drop((unsigned long)jobs[i]); }
     clean();
 }
+static void evict_in_flight_pipeline(void) {
+    reset();
+    state.allow_completion = 0;
+    long d = device(), a = buffer(d), b = buffer(d);
+    unsigned long jobs[pipeline_cache_slots + 1];
+    uint32_t words[5];
+    memcpy(words, image_words, sizeof(words));
+    for (unsigned i = 0; i <= pipeline_cache_slots; ++i) {
+        ++words[3];
+        long job = linea_gpu_submit((unsigned long)a, (unsigned long)b, words, sizeof(words), 1);
+        REQUIRE(job > 0);
+        jobs[i] = (unsigned long)job;
+    }
+    owners(d, a, b, 0);
+    release_completion();
+    for (unsigned i = 0; i <= pipeline_cache_slots; ++i) {
+        REQUIRE(linea_gpu_wait(jobs[i]) == 0);
+        linea_gpu_submission_drop(jobs[i]);
+    }
+    clean();
+}
 /* Each argument occurrence owns a pin, including repeated read inputs. */
 static void arena_alias_pins(void) {
     reset(); state.allow_completion = 0;
@@ -854,6 +909,8 @@ int main(int argc, char **argv) {
     }
     fatal_fence_policy(argv[0], 0);
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
+    pipeline_reuse();
+    evict_in_flight_pipeline();
     system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown(); arena_submission_paths(); arena_alias_pins(); arena_independent_completion(); loader_policy(); constructors(); dispatch_failures(); transfers(); concurrent_host_access(); narrowing(); pending_and_aliases(); single_carrier();
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;
     REQUIRE(pthread_cond_broadcast(&watchdog_changed) == 0); REQUIRE(pthread_mutex_unlock(&watchdog_lock) == 0);

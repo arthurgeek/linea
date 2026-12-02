@@ -208,10 +208,6 @@ impl Viewport {
         Viewport { center_real = -0.65, center_imaginary = 0.0, span = 2.4 }
     }
 
-    pub fn reflects_rows(self: Self) -> Bool {
-        self.center_imaginary == 0.0
-    }
-
     fn real_at_fraction(self: Self, x: Float64, aspect: Float64) -> Float64 {
         self.center_real + (x - 0.5) * aspect * self.span
     }

@@ -176,18 +176,18 @@ reported measured total and completion status alongside per-iteration times.
 The sampler's batches are separate from task scheduling batches.
 
 The parallel case passes owned items to `task.map`. Its small closure adapts
-item consumption to the same `compute` function. The task library distributes
-batches automatically among at most four workers; the application does not
-construct batches or manage worker queues.
+item consumption to the same `compute` function. The default policy uses the
+processors available to the process, and the task library distributes the
+batches.
 
 <!-- guide: excerpt examples/benchmark_execution/main.lin -->
 ```linea
-bench "CPU parallel automatic batches" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
+bench "CPU parallel" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
     let values = bench.black_box(inputs())
     bench.try_iter(
         [values] |_iteration| -> Result[(), mem.Oom] {
             let items = mem.Vec.from_fn(count, [values] |index| values[index])?
-            defer let output = bench.black_box(task.map(items, |sink value| compute(value), policy: .Threads(4)))
+            defer let output = bench.black_box(task.map(items, |sink value| compute(value)))
             .Ok(())
         },
     )
@@ -244,3 +244,7 @@ is not promised to win for every workload; use repeated quiet runs on your hardw
 The separate [execution-policy benchmark](../../bench/execution_policies/main.lin)
 compares OS threads, fibers, batching and transfer costs. It is optional advanced
 performance investigation, not setup needed to use SIMD or fibers.
+
+The [Mandelbrot benchmarks](../../examples/mandelbrot/README.md#benchmarks)
+measure the time to render the same image on one CPU thread, across CPU
+workers, with SIMD, and on the GPU.

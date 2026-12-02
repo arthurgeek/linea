@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,6 +42,18 @@ struct gpu_api {
 #undef FIELD
 };
 
+enum { pipeline_cache_slots = 8 };
+
+struct gpu_pipeline {
+    VkDescriptorSetLayout set_layout;
+    VkPipelineLayout layout;
+    VkPipeline pipeline;
+    atomic_ulong references;
+    const char *entry; /* internal entry-point literal */
+    unsigned long image_bytes;
+    uint32_t image[];
+};
+
 struct gpu_device {
     void *library;
     struct gpu_api api;
@@ -53,6 +66,9 @@ struct gpu_device {
     VkPhysicalDeviceMemoryProperties memory;
     pthread_mutex_t references_lock;
     pthread_mutex_t queue_lock;
+    pthread_mutex_t pipeline_lock;
+    struct gpu_pipeline *pipelines[pipeline_cache_slots];
+    unsigned next_pipeline;
     unsigned long references;
     struct linea_park storage_changed;
     int terminal;
@@ -84,7 +100,19 @@ static long gpu_error(VkResult status) {
     return -EIO;
 }
 
+/* The cache and each submission own separate references. Eviction may
+ * therefore overlap command recording and execution. */
+static void pipeline_release(struct gpu_device *d, struct gpu_pipeline *p) {
+    if (!p || atomic_fetch_sub(&p->references, 1) != 1) return;
+    if (p->pipeline) d->api.DestroyPipeline(d->logical, p->pipeline, NULL);
+    if (p->layout) d->api.DestroyPipelineLayout(d->logical, p->layout, NULL);
+    if (p->set_layout) d->api.DestroyDescriptorSetLayout(d->logical, p->set_layout, NULL);
+    free(p);
+}
+
 static void device_destroy(struct gpu_device *d) {
+    for (unsigned i = 0; i < pipeline_cache_slots; ++i) pipeline_release(d, d->pipelines[i]);
+    if (pthread_mutex_destroy(&d->pipeline_lock) != 0) abort();
     if (d->logical) d->api.DestroyDevice(d->logical, NULL);
     if (d->instance) d->api.DestroyInstance(d->instance, NULL);
     if (d->library) dlclose(d->library);
@@ -128,6 +156,14 @@ long linea_gpu_open(void) {
     }
     lock_status = linea_park_init(&d->storage_changed);
     if (lock_status != 0) { pthread_mutex_destroy(&d->queue_lock); pthread_mutex_destroy(&d->references_lock); free(d); return -lock_status; }
+    lock_status = pthread_mutex_init(&d->pipeline_lock, NULL);
+    if (lock_status != 0) {
+        linea_park_destroy(&d->storage_changed);
+        pthread_mutex_destroy(&d->queue_lock);
+        pthread_mutex_destroy(&d->references_lock);
+        free(d);
+        return -lock_status;
+    }
     d->references = 1;
     long error = -ENODEV;
     VkExtensionProperties *extensions = NULL;
@@ -473,10 +509,7 @@ struct gpu_submission {
     struct gpu_buffer *input;
     struct gpu_buffer *output;
     struct gpu_buffer *right;
-    VkShaderModule shader;
-    VkDescriptorSetLayout set_layout;
-    VkPipelineLayout layout;
-    VkPipeline pipeline;
+    struct gpu_pipeline *kernel;
     VkDescriptorPool descriptors;
     VkCommandPool commands;
     VkFence fence;
@@ -494,13 +527,10 @@ static void submission_detach(struct gpu_submission *s) {
     if (s->fence) d->api.DestroyFence(d->logical, s->fence, NULL);
     if (s->commands) d->api.DestroyCommandPool(d->logical, s->commands, NULL);
     if (s->descriptors) d->api.DestroyDescriptorPool(d->logical, s->descriptors, NULL);
-    if (s->pipeline) d->api.DestroyPipeline(d->logical, s->pipeline, NULL);
-    if (s->layout) d->api.DestroyPipelineLayout(d->logical, s->layout, NULL);
-    if (s->set_layout) d->api.DestroyDescriptorSetLayout(d->logical, s->set_layout, NULL);
-    if (s->shader) d->api.DestroyShaderModule(d->logical, s->shader, NULL);
+    pipeline_release(d, s->kernel);
+    s->kernel = NULL;
     s->fence = VK_NULL_HANDLE; s->commands = VK_NULL_HANDLE;
-    s->descriptors = VK_NULL_HANDLE; s->pipeline = VK_NULL_HANDLE;
-    s->layout = VK_NULL_HANDLE; s->set_layout = VK_NULL_HANDLE; s->shader = VK_NULL_HANDLE;
+    s->descriptors = VK_NULL_HANDLE;
     linea_park_lock(&d->storage_changed);
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     struct gpu_buffer *buffers[3] = {s->input, s->output, s->right};
@@ -572,6 +602,81 @@ static int buffer_overlap(struct gpu_buffer *a, struct gpu_buffer *b) {
     return a->offset < b->offset + be && b->offset < a->offset + ae;
 }
 
+static VkResult make_pipeline(struct gpu_device *d, const void *image, unsigned long image_bytes,
+                              const char *entry, struct gpu_pipeline **out) {
+    if (image_bytes > SIZE_MAX - sizeof(struct gpu_pipeline)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    struct gpu_pipeline *p = calloc(1, sizeof(*p) + image_bytes);
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    atomic_init(&p->references, 1);
+    p->entry = entry;
+    p->image_bytes = image_bytes;
+    memcpy(p->image, image, image_bytes);
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkResult result;
+#define MAKE(call) do { result = (call); if (result != VK_SUCCESS) goto done; } while (0)
+    VkShaderModuleCreateInfo shader = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = image_bytes, .pCode = image };
+    VkShaderModule made_shader;
+    MAKE(d->api.CreateShaderModule(d->logical, &shader, NULL, &made_shader));
+    module = made_shader;
+    VkDescriptorSetLayoutBinding bindings[3];
+    for (uint32_t i = 0; i < 3; ++i)
+        bindings[i] = (VkDescriptorSetLayoutBinding){ .binding = i,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
+    VkDescriptorSetLayoutCreateInfo set_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 3, .pBindings = bindings };
+    VkDescriptorSetLayout made_set_layout;
+    MAKE(d->api.CreateDescriptorSetLayout(d->logical, &set_info, NULL, &made_set_layout));
+    p->set_layout = made_set_layout;
+    VkPushConstantRange push = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 16 };
+    VkPipelineLayoutCreateInfo layout_info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &p->set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push };
+    VkPipelineLayout made_layout;
+    MAKE(d->api.CreatePipelineLayout(d->logical, &layout_info, NULL, &made_layout));
+    p->layout = made_layout;
+    VkComputePipelineCreateInfo pipeline_info = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = entry }, .layout = p->layout };
+    /* Vulkan may produce a pipeline on partial failure; publish that handle
+     * for cleanup even when the result reports an error. */
+    MAKE(d->api.CreateComputePipelines(d->logical, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &p->pipeline));
+done:
+#undef MAKE
+    if (module) d->api.DestroyShaderModule(d->logical, module, NULL);
+    if (result == VK_SUCCESS) *out = p;
+    else pipeline_release(d, p);
+    return result;
+}
+
+static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsigned long image_bytes,
+                                 const char *entry, struct gpu_pipeline **out) {
+    if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
+    struct gpu_pipeline *p = NULL, *evicted = NULL;
+    VkResult result = VK_SUCCESS;
+    for (unsigned i = 0; i < pipeline_cache_slots; ++i) {
+        p = d->pipelines[i];
+        if (p && p->image_bytes == image_bytes && strcmp(entry, p->entry) == 0 &&
+            memcmp(image, p->image, image_bytes) == 0) break;
+        p = NULL;
+    }
+    if (!p) {
+        result = make_pipeline(d, image, image_bytes, entry, &p);
+        if (result == VK_SUCCESS) {
+            evicted = d->pipelines[d->next_pipeline];
+            d->pipelines[d->next_pipeline] = p;
+            d->next_pipeline = (d->next_pipeline + 1) % pipeline_cache_slots;
+        }
+    }
+    if (p) {
+        if (atomic_fetch_add(&p->references, 1) == ULONG_MAX) abort();
+        *out = p;
+    }
+    if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
+    pipeline_release(d, evicted);
+    return result;
+}
+
 /* One command path owns layouts, synchronization and completion for every
  * kernel kind. Repeated input handles deliberately acquire repeated references
  * and in-flight counts, so aliased matrix operands have symmetric settlement. */
@@ -618,33 +723,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     long error = -EIO;
     VkResult r;
 #define GPU_CHECK(expr) do { r = (expr); if (r != VK_SUCCESS) { if (r == VK_ERROR_DEVICE_LOST) { linea_park_lock(&d->storage_changed); d->terminal = 1; linea_park_unlock(&d->storage_changed); } error = gpu_error(r); goto fail; } } while (0)
-    VkShaderModuleCreateInfo shader = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = image_bytes, .pCode = image };
-    VkShaderModule made_shader;
-    GPU_CHECK(d->api.CreateShaderModule(d->logical, &shader, NULL, &made_shader));
-    s->shader = made_shader;
-    VkDescriptorSetLayoutBinding bindings[3];
-    for (uint32_t i = 0; i < 3; ++i)
-        bindings[i] = (VkDescriptorSetLayoutBinding){ .binding = i,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1,
-            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
-    VkDescriptorSetLayoutCreateInfo set_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 3, .pBindings = bindings };
-    VkDescriptorSetLayout made_set_layout;
-    GPU_CHECK(d->api.CreateDescriptorSetLayout(d->logical, &set_info, NULL, &made_set_layout));
-    s->set_layout = made_set_layout;
-    VkPushConstantRange push = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 16 };
-    VkPipelineLayoutCreateInfo layout_info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &s->set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push };
-    VkPipelineLayout made_layout;
-    GPU_CHECK(d->api.CreatePipelineLayout(d->logical, &layout_info, NULL, &made_layout));
-    s->layout = made_layout;
-    VkComputePipelineCreateInfo pipeline_info = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = s->shader, .pName = entry }, .layout = s->layout };
-    /* Vulkan may produce a pipeline on partial failure; publish that handle
-     * for cleanup even when the result reports an error. */
-    GPU_CHECK(d->api.CreateComputePipelines(d->logical, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &s->pipeline));
+    GPU_CHECK(acquire_pipeline(d, image, image_bytes, entry, &s->kernel));
     VkDescriptorPoolSize pool_size = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 3 };
     VkDescriptorPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pool_size };
@@ -653,7 +732,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     s->descriptors = made_descriptors;
     VkDescriptorSet set;
     VkDescriptorSetAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = s->descriptors, .descriptorSetCount = 1, .pSetLayouts = &s->set_layout };
+        .descriptorPool = s->descriptors, .descriptorSetCount = 1, .pSetLayouts = &s->kernel->set_layout };
     GPU_CHECK(d->api.AllocateDescriptorSets(d->logical, &allocate, &set));
     VkDescriptorBufferInfo buffer_info[3];
     for (unsigned i = 0; i < 3; ++i)
@@ -682,9 +761,9 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
     d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
-    d->api.CmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipeline);
-    d->api.CmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->layout, 0, 1, &set, 0, NULL);
-    d->api.CmdPushConstants(command, s->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_words);
+    d->api.CmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->kernel->pipeline);
+    d->api.CmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->kernel->layout, 0, 1, &set, 0, NULL);
+    d->api.CmdPushConstants(command, s->kernel->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_words);
     d->api.CmdDispatch(command, (uint32_t)groups, 1, 1);
     VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };

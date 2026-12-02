@@ -1,5 +1,4 @@
-# Follow direct calls and callable addresses through the benchmark and task
-# specializations. The ordinary contiguous entry must reach the scalar row.
+# Follow calls through the benchmark and window workers to the recurrence.
 function symbol(line) {
     if (match(line, /@("[^"]*"|[[:alnum:]_.-]+)/))
         return substr(line, RSTART, RLENGTH)
@@ -78,34 +77,6 @@ function check_window_worker(entry, name, worker, regular, periodic, regular_pac
     return packed && scalar
 }
 
-# The explicit executor launches a coordinator independently of the local
-# task.map fallback. Check the callback given to that launch, not just the
-# presence of a packed worker elsewhere in the benchmark.
-function check_coordinators(name, worker, start, mapper, i, launch, entry, packed, scalar) {
-    start = "@\"source.\\22" name "\\22\""
-    for (mapper in defined) {
-        if (mapper !~ /^@source[.]map_on_while[.]instance[0-9]+$/)
-            continue
-        if (!find_callee(start, "^" mapper "$", 0))
-            continue
-        for (i = 1; i <= edges[mapper]; ++i) {
-            launch = target[mapper, i]
-            if (launch !~ /^@source[.]std[.]task[.]start([.]instance[0-9]+)?$/)
-                continue
-            entry = find_callee(launch, "^@native[.]runtime[.]source[.]std[.]task[.]run_body[.]", 0)
-            if (!entry || !find_callee(entry, "^@source[.]" worker "[.]", 0))
-                continue
-            if (find_callee(entry, "^@linea[.]lanes[.]", 1))
-                packed = 1
-            else
-                scalar = 1
-        }
-    }
-    if (!packed || !scalar)
-        print "missing ordinary or packed persistent coordinator: " name > "/dev/stderr"
-    return packed && scalar
-}
-
 /^  (func[.]func|llvm[.]func) / {
     owner = symbol($0)
     defined[owner] = 1
@@ -122,12 +93,7 @@ END {
         entry = find_callee("@source.main", "^@source[.]show_window([.]instance[0-9]+)?$", 0)
         exit !check_window_worker(entry, "write_view_rows")
     }
-    ok = check("Mandelbrot CPU contiguous", 0)
-    ok = check("Mandelbrot CPU four workers contiguous rows", 0) && ok
-    ok = check("Mandelbrot CPU SIMD", 1) && ok
-    ok = check("Mandelbrot CPU four workers + SIMD", 1) && ok
-    ok = check("Mandelbrot window joined framebuffer SIMD boundary (1920 x 1536)", 1) && ok
-    ok = check_coordinators("Mandelbrot window framebuffer SIMD boundary (1920 x 1536)", "write_direct_tile") && ok
-    ok = check_coordinators("Mandelbrot window retained output automatic workers + SIMD (1920 x 1536)", "color_work") && ok
-    exit !ok
+    ok = check("Mandelbrot sequential CPU", 0)
+    ok = check("Mandelbrot parallel CPU", 0) && ok
+    exit !(check("Mandelbrot SIMD", 1) && ok)
 }

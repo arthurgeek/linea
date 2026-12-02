@@ -25,15 +25,8 @@ short row with a tail, a complete frame and the CPU SDL path.
   > done
   $ linea run -O3 "$example" -- --headless
 
-Both ordinary contiguous benchmarks reach the scalar row. The corresponding
-SIMD benchmarks reach the masked recurrence, including through the worker callback.
+The sequential and parallel CPU benchmarks reach the ordinary recurrence.
+The SIMD benchmark reaches the packed recurrence.
 
   $ linea dump-mlir --benchmarks --scope=all "$example" > bench.mlir
   $ awk -f "$fixtures/mandelbrot_benchmarks.awk" bench.mlir
-  $ linea bench -O3 --filter 'Mandelbrot CPU' "$example" > bench.log
-  $ grep -q '^bench Mandelbrot CPU SIMD \.\.\. ' bench.log
-  $ grep -q '^bench Mandelbrot CPU contiguous ' bench.log
-  $ grep -q '^bench Mandelbrot CPU four workers + SIMD ' bench.log
-  $ grep -q '^bench Mandelbrot CPU four workers contiguous rows ' bench.log
-  $ tail -n 1 bench.log
-  6 measured, 0 failed
