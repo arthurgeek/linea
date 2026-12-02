@@ -2941,6 +2941,15 @@ false flag discards the result and reexecutes the original arguments through
 the individually guarded implementation. Division uses the strict helper
 throughout. Reduction continues to use the original binary body.
 
+Speculative multiplication can reuse a previous magnitude check along a
+path with a single incoming edge. The analysis ties repeated loads to the
+current local value and restores facts before following a sibling edge.
+Joins and loop headers start with fresh facts. A checked multiplication
+establishes a normal-or-zero result or a nonfinite result. Multiplication
+by a literal of magnitude at least one also retains the operand's lower
+bound. These facts hold while the exact flag is true. A failed earlier
+check still triggers the same exact replay.
+
 The host embeds immutable kernel descriptors. Each has the portable image
 address, length and operation kind. A tagged kind adds two address/length
 pairs for the guarded and full native images. On device creation the runtime

@@ -14,6 +14,7 @@ const TypeId = @import("../sema/types.zig").TypeId;
 const Sink = @import("../diagnostics/sink.zig").Sink;
 const verify = @import("../mir/verify.zig").verify;
 const control_flow = @import("../mir/control_flow.zig");
+const replay_facts = @import("gpu/replay_facts.zig");
 const writeString = @import("text.zig").writeString;
 
 pub const Kind = enum(u64) { map, reduce, matmul };
@@ -108,7 +109,7 @@ fn writeDeviceName(w: *std.Io.Writer, id: FunctionId, projection: ?Projection) !
     try w.print("@linea_dev{d}", .{id.index()});
 }
 
-fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool, observed: arithmetic.Observation) !void {
+fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool, observed: arithmetic.Observation, guarded_operands: bool) !void {
     usage.helpers.insert(helper);
     const pair = f.binaryOf(inst);
     const observation: arithmetic.Observation = if (profile == .software or helper == .div or observed == .all)
@@ -138,20 +139,16 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
         try w.print("      %v{d} = arith.bitcast %result_bits{d} : i32 to f32\n", .{ n, n });
         return;
     }
-    if (profile == .guarded and helper == .mul) {
-        for ([_][2]InstId{ .{ pair.lhs, pair.rhs }, .{ pair.rhs, pair.lhs } }) |operands| {
-            const constant, const other = operands;
-            if (f.tagOf(constant) != .constant) continue;
-            const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(constant))));
-            const threshold = arithmetic.scaleThreshold(bits) orelse continue;
-            try w.print("      %threshold{d} = arith.constant {d} : i32\n", .{ n, threshold });
+    if (profile == .guarded and helper == .mul and !guarded_operands) {
+        if (replay_facts.scaleOf(f, inst)) |scale| {
+            try w.print("      %threshold{d} = arith.constant {d} : i32\n", .{ n, scale.threshold });
             try w.print("      %v{d} = spirv.FunctionCall @linea_{s}f32_mul_scale{s}(%v{d}, %v{d}, %threshold{d}) : (f32, f32, i32) -> f32\n", .{
-                n, if (replay) "replay_" else "", suffix, other.index(), constant.index(), n,
+                n, if (replay) "replay_" else "", suffix, scale.other.index(), scale.literal.index(), n,
             });
             return;
         }
     }
-    const proven = profile == .preserve or for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
+    const proven = guarded_operands or profile == .preserve or for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
         if (f.tagOf(value) == .constant) {
             const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(value))));
             if (arithmetic.canUseNativeWithOperand(profile, name, bits)) break true;
@@ -872,6 +869,8 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
     const f = module.functionOf(id);
     const observed: []const arithmetic.Observation = if (profile == .software) &.{} else try observedFloatBits(gpa, f, body.blocks);
     defer if (profile != .software) gpa.free(observed);
+    const guarded_operands: []const bool = if (replay) try replay_facts.analyze(gpa, f, body.blocks) else &.{};
+    defer if (replay) gpa.free(guarded_operands);
     try w.writeAll("    func.func ");
     if (replay) try w.print("@linea_replay_dev{d}", .{id.index()}) else try writeDeviceName(w, id, projection);
     try w.writeByte('(');
@@ -964,7 +963,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 .add, .sub, .mul, .div, .rem => {
                     const binary = f.binaryOf(inst);
                     if (f.typeOf(inst) == .f32) {
-                        try writeHelperCall(w, usage, f, inst, Helper.arithmetic(f.tagOf(inst)), profile, replay, if (profile == .software) .all else observed[n]);
+                        try writeHelperCall(w, usage, f, inst, Helper.arithmetic(f.tagOf(inst)), profile, replay, if (profile == .software) .all else observed[n], replay and guarded_operands[n]);
                     } else {
                         const op = switch (f.tagOf(inst)) {
                             .add => "addi",
@@ -1030,7 +1029,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const binary = f.binaryOf(inst);
                     const name = @tagName(f.tagOf(inst))[4..];
                     if (f.typeOf(binary.lhs) == .f32) {
-                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay, .all);
+                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay, .all, false);
                     } else {
                         try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs), profile) });
                     }

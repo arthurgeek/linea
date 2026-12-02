@@ -1,0 +1,49 @@
+import std.gpu
+
+fn reuse_guards(left: Float32, right: Float32) -> Float32 {
+    var result = Float32(0.0)
+    var round = Float32(0.0)
+    while round < 1.0 {
+        let square = left * left + right * right
+        if square >= 0.0 {
+            result = (2.0 * left) * right
+        }
+        round = round + 1.0
+    }
+    result
+}
+
+fn merge_guards(left: Float32, right: Float32) -> Float32 {
+    var result = Float32(0.0)
+    var round = Float32(0.0)
+    while round < 1.0 {
+        var value = left
+        if left > 1.0 {
+            value = left * left
+        }
+        result = value * right
+        round = round + 1.0
+    }
+    result
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let xs = [Float32(3.0), -2.0, Float32.from_bits(1), Float32.from_bits(2147483649), -0.0]
+    let ys = [Float32(2.0), 3.0, 2.0, 2.0, 2.0]
+    defer let device = gpu.Device.open()?
+    defer let left = device.upload(xs.as_slice(), [UInt64(5)])?
+    defer let right = device.upload(ys.as_slice(), [UInt64(5)])?
+    defer let reused = left.zip_with(right, reuse_guards)?
+    defer let merged = left.zip_with(right, merge_guards)?
+    defer let actual = gpu.download(reused)?
+    defer let other = gpu.download(merged)?
+    for i in UInt64(0)..5 {
+        if actual[i].to_bits() != reuse_guards(xs[i], ys[i]).to_bits() {
+            return .Ok(1)
+        }
+        if other[i].to_bits() != merge_guards(xs[i], ys[i]).to_bits() {
+            return .Ok(2)
+        }
+    }
+    .Ok(0)
+}

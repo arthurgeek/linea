@@ -43,7 +43,7 @@ pub fn writeModes(w: *std.Io.Writer, profile: Profile, entry: []const u8) !void 
 const sum_exponent_mask: u32 = 0x70000000;
 const exponent_mask: u32 = 0x7f800000;
 const magnitude_mask: u32 = 0x7fffffff;
-const min_factor: u32 = 0x20000000; // 2^-63, whose square is the least normal.
+pub const multiplication_operand_minimum: u32 = 0x20000000; // 2^-63, whose square is the least normal.
 
 const Operation = enum {
     add,
@@ -322,7 +322,7 @@ fn writeGuard(w: *std.Io.Writer, op: Operation) !void {
         // Each operand must be zero or have magnitude >= 2^-63. Their exact
         // finite product is then signed zero or normal before rounding. The
         // unsigned subtraction wraps for zero, admitting both signs of zero.
-        try w.print("  %mask = spirv.Constant {d} : i32\n  %threshold = spirv.Constant {d} : i32\n", .{ magnitude_mask, min_factor - 1 });
+        try w.print("  %mask = spirv.Constant {d} : i32\n  %threshold = spirv.Constant {d} : i32\n", .{ magnitude_mask, multiplication_operand_minimum - 1 });
         try w.writeAll(
             \\  %one = spirv.Constant 1 : i32
             \\  %abs_a = spirv.BitwiseAnd %a, %mask : i32
