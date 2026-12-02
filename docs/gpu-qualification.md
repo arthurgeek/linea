@@ -857,3 +857,53 @@ frames matched the CPU pixel for pixel with the storage-checking runtime.
 Three uninstrumented reset pairs took 2.483, 2.494 and 2.492 ms on GPU and
 2.291, 2.265 and 2.293 ms on SIMD. The 0.201 ms difference between the
 medians excludes SDL presentation.
+
+### Owned download allocation
+
+A readback probe alternated zeroed, uninitialized and retained host
+allocations while keeping the device shader, mapped buffer and checked
+lookup fixed. All 2,949,120 output words matched in each trial. At reset,
+the median of three 129-frame medians was 1.352 ms with zeroed allocation
+and 1.235 ms with uninitialized allocation. At the boundary it was 1.391
+and 1.283 ms. These timings include the host lookup and exclude dispatch.
+
+The owned download now allocates and fills the host buffer in one runtime
+operation. The native fault test checks that mutating the host snapshot
+leaves the source unchanged, that the snapshot survives release of its
+device, and that a failed invalidation produces an error. The checked
+hardware tests preserve the exact byte representation and match every CPU
+pixel on both Retina viewports.
+
+Three alternating M1 Pro profiles put median reset readback at 0.387 ms
+before and 0.274 ms after. Boundary readback fell from 0.382 to 0.273 ms.
+Uninstrumented reset times were 2.377, 2.524 and 2.474 ms for GPU and
+2.259, 2.271 and 2.709 ms for SIMD. These measurements exclude SDL.
+
+### Native Metal reference and timing boundary
+
+The standalone `mandelbrot-metal-control` renders seven fixed viewports
+and checks all RGBA pixels against its scalar oracle. Three fresh
+headless M1 Pro trials used 1920 × 1536, 64 rounds, eight warmups, 30
+samples and 16 × 8 workgroups. Every viewport matched in each trial.
+The median of the three medians was:
+
+| Viewport | Metal device, ms | Metal complete RGBA, ms |
+| --- | ---: | ---: |
+| Reset | 0.289 | 0.550 |
+| Maximum-zoom boundary | 1.508 | 1.803 |
+
+Metal complete RGBA ends with the command buffer completed and the
+shared RGBA allocation accessible to the CPU. Retained input axes and
+palette lookup are part of the device path. The practical control uses
+separate multiply and add rounding. Equivalent behavior for denormals
+and observable NaN bits remains to be qualified independently.
+
+The current production guarded FMA image was captured after MoltenVK
+translated it to Metal. Its ordinary escape loop has Float32 working
+state, an integer iteration bound and a flag check at the header. The
+continuing path updates the flag at five arithmetic sites. The wrapper
+can reexecute the full recurrence through individually guarded
+arithmetic. The practical Metal control uses direct arithmetic over
+axis values and writes the palette result in the same kernel. A source
+comparison establishes these differences. Isolating their hardware
+cost needs a strict control with matched inputs, outputs and dispatch.
