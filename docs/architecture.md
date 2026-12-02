@@ -2974,6 +2974,14 @@ false flag discards the result and reexecutes the original arguments through
 the individually guarded implementation. Division uses the strict helper
 throughout. Reduction continues to use the original binary body.
 
+An admitted replay loop can store a Float32 counter in an integer slot.
+The proof requires a private scalar initialized once to a nonnegative exact
+integer, a fresh header load compared with an exact limit no greater than
+2²⁴, and a single `+1` update under the true bound. The comparison and
+increment then use integers. Float32 reads, including the returned value,
+are rebuilt exactly from the slot. A negative-zero initializer retains its
+original representation. Exact replay still executes the source operations.
+
 Speculative multiplication can reuse a previous magnitude check along a
 path with a single incoming edge. The analysis ties repeated loads to the
 current local value and restores facts before following a sibling edge.

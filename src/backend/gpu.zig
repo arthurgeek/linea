@@ -15,6 +15,7 @@ const Sink = @import("../diagnostics/sink.zig").Sink;
 const verify = @import("../mir/verify.zig").verify;
 const control_flow = @import("../mir/control_flow.zig");
 const replay_facts = @import("gpu/replay_facts.zig");
+const replay_induction = @import("gpu/replay_induction.zig");
 const writeString = @import("text.zig").writeString;
 
 pub const Kind = enum(u64) { map, reduce, matmul };
@@ -301,6 +302,7 @@ const Address = struct {
 const ReplayLoop = struct {
     header: BlockId,
     continue_when: bool,
+    count: ?replay_induction.Count,
 };
 
 const Body = struct {
@@ -637,7 +639,11 @@ fn prepareReplay(plan: *Plan) !bool {
         const branch = f.branchOf(term);
         const continue_when = inside[branch.then_block.index()];
         if (continue_when == inside[branch.else_block.index()]) return false;
-        body.replay_loop = .{ .header = header, .continue_when = continue_when };
+        body.replay_loop = .{
+            .header = header,
+            .continue_when = continue_when,
+            .count = replay_induction.prove(plan.module, f, flow, header, inside),
+        };
         loop = true;
     }
     return loop;
@@ -923,12 +929,29 @@ fn observedFloatBits(gpa: std.mem.Allocator, f: *const Mir, blocks: []const Bloc
     return observed;
 }
 
+fn writeCounterOperation(w: *std.Io.Writer, f: *const Mir, inst: InstId, count: replay_induction.Count) !bool {
+    const n = inst.index();
+    if (inst == count.condition) {
+        try w.print("      %counter_limit = arith.constant {d} : i32\n      %v{d} = arith.cmpi ult, %counter_read{d}, %counter_limit : i32\n", .{ count.limit, n, count.tested.index() });
+    } else if (inst == count.update) {
+        try w.print("      %counter_one = arith.constant 1 : i32\n      %counter_next = arith.addi %counter_read{d}, %counter_one : i32\n      %v{d} = arith.uitofp %counter_next : i32 to f32\n", .{ count.previous.index(), n });
+    } else if (f.tagOf(inst) == .load and f.localOf(inst) == count.local) {
+        try w.print("      %counter_read{d} = memref.load %s{d}[%slot_index] : memref<1xi32, #spirv.storage_class<Function>>\n      %v{d} = arith.uitofp %counter_read{d} : i32 to f32\n", .{ n, count.local.index(), n, n });
+    } else if (f.tagOf(inst) == .store and f.storeOf(inst).local == count.local) {
+        const initializes = inst == count.initial_store;
+        if (initializes) try w.print("      %counter_initial = arith.constant {d} : i32\n", .{count.initial});
+        try w.print("      memref.store %counter_{s}, %s{d}[%slot_index] : memref<1xi32, #spirv.storage_class<Function>>\n", .{ if (initializes) "initial" else "next", count.local.index() });
+    } else return false;
+    return true;
+}
+
 fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, replay: bool) !void {
     const f = module.functionOf(id);
     const observed: []const arithmetic.Observation = if (profile == .software) &.{} else try observedFloatBits(gpa, f, body.blocks);
     defer if (profile != .software) gpa.free(observed);
     const checked_operands: []const replay_facts.CheckedOperands = if (replay) try replay_facts.analyze(gpa, f, body.blocks) else &.{};
     defer if (replay) gpa.free(checked_operands);
+    const counter = if (replay and body.replay_loop != null) body.replay_loop.?.count else null;
     try w.writeAll("    func.func ");
     if (replay) try w.print("@linea_replay_dev{d}", .{id.index()}) else try writeDeviceName(w, id, projection);
     try w.writeByte('(');
@@ -948,7 +971,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
     for (f.locals, 0..) |ty, i| {
         if (i < f.param_count and aggregate(module, ty)) continue;
         try w.print("      %s{d} = memref.alloca() : ", .{i});
-        try writeBufferType(w, module, ty, profile);
+        try writeBufferType(w, module, if (counter != null and counter.?.local.index() == i) .u32 else ty, profile);
         try w.writeByte('\n');
     }
     for (body.blocks) |block| for (f.instsOf(block)) |inst| {
@@ -976,6 +999,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
     for (body.blocks) |block| {
         try w.print("    ^b{d}:\n", .{block.index()});
         for (f.instsOf(block)) |inst| {
+            if (counter) |count| if (try writeCounterOperation(w, f, inst, count)) continue;
             const n = inst.index();
             switch (f.tagOf(inst)) {
                 .constant => {

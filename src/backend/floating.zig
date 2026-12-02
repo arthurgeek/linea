@@ -27,6 +27,12 @@ pub fn canonicalNanBits(bits: u8) u64 {
         else => std.debug.panic("compiler defect: a float is {d} bits wide", .{bits}),
     };
 }
+
+/// Both Float32 and Float64 represent every integer in this range.
+pub fn exactCount(value: f64) ?u32 {
+    if (!(value >= 0 and value <= 0x1p24) or @trunc(value) != value) return null;
+    return @intFromFloat(value);
+}
 pub fn floatType(bits: u8) []const u8 {
     return switch (bits) {
         32 => "f32",

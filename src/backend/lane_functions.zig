@@ -125,11 +125,7 @@ pub fn selectedFloatLiteral(module: *const mir.Module, plan: *const FunctionPlan
     return floatLiteral(callee, .{ .instruction = callee.unaryOf(ret) });
 }
 
-pub fn exactCount(value: f64) ?u32 {
-    // Both Float32 and Float64 represent every integer in this range.
-    if (!(value >= 0 and value <= 0x1p24) or @trunc(value) != value) return null;
-    return @intFromFloat(value);
-}
+pub const exactCount = @import("floating.zig").exactCount;
 
 /// Bound the emitted divergent steps, including the final visit to the
 /// header which records a lane's exit. Every taken backedge must increment

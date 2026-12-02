@@ -1,0 +1,59 @@
+import std.gpu
+
+fn limit() -> Float32 {
+    64.0
+}
+
+fn count(stop: Float32) -> Float32 {
+    var round = Float32(0.0)
+    while round < limit() {
+        if round >= stop {
+            break
+        }
+        round += 1.0
+    }
+    round
+}
+
+fn edge(stop: Float32) -> Float32 {
+    var round = Float32(16777214.0)
+    while round < 16777216.0 {
+        if stop > 0.0 {
+            break
+        }
+        round += 1.0
+    }
+    round
+}
+
+fn signed_zero(stop: Float32) -> Float32 {
+    var round = Float32(-0.0)
+    while round < 2.0 {
+        if stop >= 0.0 {
+            break
+        }
+        round += 1.0
+    }
+    round
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let samples = [Float32(0.0), 0.5, 15.3, 64.0, -1.0, Float32.from_bits(1), Float32.from_bits(2143289344)]
+    defer let device = gpu.Device.open()?
+    defer let input = device.upload(samples.as_slice(), [UInt64(7)])?
+    defer let a = input.map(count)?
+    defer let b = input.map(edge)?
+    defer let c = input.map(signed_zero)?
+    defer let first = gpu.download(a)?
+    defer let second = gpu.download(b)?
+    defer let third = gpu.download(c)?
+    for i in UInt64(0)..7 {
+        if first[i].to_bits() != count(samples[i]).to_bits() || second[i].to_bits() != edge(samples[i]).to_bits() || third[i].to_bits() != signed_zero(samples[i]).to_bits() {
+            return .Ok(1)
+        }
+    }
+    if third[0].to_bits() != 2147483648 {
+        return .Ok(2)
+    }
+    .Ok(0)
+}
