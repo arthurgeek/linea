@@ -753,3 +753,59 @@ Median time in the dispatch call, including host setup and queue submission,
 was 0.037–0.038 ms. The wait after submission took 1.130–1.150 ms. Every
 output word matched. Even eliminating the measured host setup would leave
 most of the reset gap above.
+
+### Exact integer counters in guarded replay
+
+The guarded compiler image stores a proven exact Float32 counter as an
+integer. Other uses reconstruct the original Float32 value. The proof
+rejects negative-zero initializers, which can remain observable on an early
+exit. The physical GPU fixture checks that boundary and a loop reaching
+2²⁴, the highest consecutive integer representable in Float32.
+
+Three alternating trials of 129 submissions on the M1 Pro compared the old
+and new shaders for an independent bounded recurrence. Each trial compared
+all 2,949,120 result words and found no mismatches. The median of trial
+medians was 1.186 ms before and 1.184 ms after. Minimums were effectively
+unchanged. The Retina frame comparisons matched every CPU pixel at reset
+and at the maximum-zoom boundary.
+
+Paired frame profiles reported 1.185 ms before and 1.182 ms after for
+reset dispatch and completion. Boundary dispatch measured 4.103 ms in
+both variants. The counter lowering simplifies the generated loop, with
+no repeatable timing gain demonstrated by these trials.
+
+Three uninstrumented reset pairs on the new compiler took 2.597, 2.590
+and 2.555 ms on GPU and 2.282, 2.280 and 2.238 ms on SIMD. The 0.310 ms
+difference between the medians excludes SDL presentation. The GPU
+profiles put about 0.38 ms in readback and 1.02 ms in coloring.
+
+An isolated host loop compared lookup packets of four, eight and sixteen
+lanes. Every output matched. The median of three run medians was 1.044,
+0.978 and 0.984 ms, respectively. The portable four-lane path is retained.
+
+### Readback and host lookup locality
+
+A diagnostic compared three ways of consuming a completed GPU buffer while
+keeping the shader, dispatch, allocation lifetime and four-lane checked
+lookup fixed. Every path invalidated the mapped range before reading it.
+The first copied the entire range into retained CPU memory, the second
+read directly from the scoped mapping, and the third copied and consumed
+16 KiB at a time. The device exposed one host-visible memory type, which
+was both coherent and cached.
+
+Each of three trials per viewport rotated the three paths across 129 timed
+frames after four warmups. All 2,949,120 lookup results matched in every
+pair. Timings start after submission completion and exclude SDL. The table
+reports the median of the three trial medians.
+
+| Viewport | Full copy and lookup, ms | Mapped lookup, ms | Chunked copy and lookup, ms |
+| --- | ---: | ---: | ---: |
+| Reset | 1.314 | 1.026 | 1.247 |
+| Maximum-zoom boundary | 1.338 | 1.038 | 1.257 |
+
+The mapped path isolates a 0.288 ms saving at reset. A production lowering
+would need to preserve the owned snapshot returned by `gpu.download`,
+including behavior when the vector is modified or escapes its scope.
+This diagnostic reads the mapping only while holding the runtime's buffer
+access guard. No mapping escapes and the public API continues to return a
+copy.
