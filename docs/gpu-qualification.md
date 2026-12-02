@@ -1029,3 +1029,21 @@ of a loop-updated operand. The hardware fixture compares the raw results
 of both recurrences with the CPU, including signed zero, cancellation to
 subnormal values, infinities and NaNs. Both full Retina frames also matched
 the CPU pixel for pixel with the storage-checking runtime.
+
+### Raw-bit qualification of the captured Metal control
+
+The native Metal capture was also run without palette conversion. A
+shared input buffer carried 1,048,576 pairs of binary32 encodings. The
+corpus included the Cartesian product of 27 special encodings, mixed
+special and pseudorandom inputs, and pseudorandom pairs. The special
+values covered both zeros, subnormals, neighboring normal values,
+arithmetic guard thresholds, infinities and signaling and quiet NaNs.
+The Metal invocation returned the original binary32 escape-count bits.
+All words matched a separate strict CPU recurrence with the same
+shortcuts and 64-round limit.
+
+The check qualifies observable escape-count results of the captured
+recurrence under the Metal control's safe math mode. The practical
+throughput reference still uses its shorter native arithmetic path.
+An independently optimized strict Metal implementation remains useful
+for determining the achievable cost of the same guarantees.
