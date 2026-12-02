@@ -466,3 +466,14 @@ routine. LLVM unrolled its bounds checks but still emitted a traversal.
 The production routine is unchanged. Removing the traversal requires a
 proof that the selected element release is inert and that the checked
 storage range covers every slot it would visit.
+
+The vector's general release path now recognizes the selected empty release
+body and checks the highest occupied slot once. The optimized LLVM regression
+keeps only the initialization loop. A copyable element with an effectful
+release still runs for every element in reverse order.
+
+In three alternating profile runs per variant, median host release time
+decreased from 2.573 to 0.003 ms at reset and from 2.467 to 0.003 ms at the
+boundary. The unfiltered repository suite was active during these measurements.
+The change applies to vectors with a proven empty element release regardless
+of how their data was produced.

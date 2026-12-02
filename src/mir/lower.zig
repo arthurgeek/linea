@@ -5884,7 +5884,7 @@ const Lowerer = struct {
             // address has the type the `extern` declares: a function given for
             // a runtime callback may take a `mem.address.Address` where C
             // passes the `UInt64` it stands for, and its entry is the same.
-            if (self.ast.declIsExtern(named) and !self.library.raw.selectsGpu(named) and self.typing.get(param.ty) == .callable) {
+            if (self.ast.declIsExtern(named) and !self.library.raw.typed(named) and self.typing.get(param.ty) == .callable) {
                 const value = self.calls.functionValueOf(self.typing, self.ast.withoutGroups(a)) orelse
                     @panic("compiler defect: a callback passed to C has no fixed target");
                 const target = try self.functionTarget(value);
@@ -5946,6 +5946,12 @@ const Lowerer = struct {
 
         if (d == self.library.raw.stride) {
             return self.emit(.constant, .u64, span, .{ .constant = @max(self.types().layoutOf(settled[0]).size, 1) });
+        }
+        if (d == self.library.raw.slot_release_is_empty) {
+            const layout = self.types().layoutOf(settled[0]);
+            const aligned_stride = @max(layout.size, 1) % layout.alignment == 0;
+            const empty = aligned_stride and self.isEmptyRelease(args.items[1]);
+            return self.emit(.constant, .bool_, span, .{ .constant = @intFromBool(empty) });
         }
         if (d == self.library.raw.benchmark_barrier) {
             if (self.types().layoutOf(settled[0]).size != 0) _ = try self.emit(.benchmark_barrier, .unit, span, .{ .unary = args.items[0] });
@@ -6054,6 +6060,23 @@ const Lowerer = struct {
     }
 
     const LibraryField = struct { ty: TypeId, offset: u32 };
+
+    /// A bound function value names its actual instance, including the
+    /// selected trait implementation. Unknown callables remain effectful.
+    fn isEmptyRelease(self: *const Lowerer, value: InstId) bool {
+        if (self.b.insts.items(.tag)[value.index()] != .function_addr) return false;
+        const target = self.b.insts.items(.data)[value.index()].function;
+        const declaration = switch (self.mono.instances.get(InstanceId.at(target.index())).key.body) {
+            .declaration => |decl| decl,
+            else => return false,
+        };
+        const body = self.ast.declBody(declaration);
+        if (body == .none or self.ast.exprTag(body) != .block) return false;
+        const params = self.ast.declParams(declaration);
+        if (params.len != 1 or params[0].pattern != .none) return false;
+        const block = self.ast.blockOf(body);
+        return block.tail == .none and self.ast.blockStmts(block).len == 0;
+    }
 
     fn fieldValue(self: *Lowerer, base: InstId, ty: TypeId, name: []const u8, span: Span) !InstId {
         const field = self.libraryField(ty, name);

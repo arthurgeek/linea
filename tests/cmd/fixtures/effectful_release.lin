@@ -1,0 +1,19 @@
+import std.io
+import std.mem
+
+@copyable
+struct Notice {
+    tag: UInt64,
+}
+
+impl Release for Notice {
+    fn release(sink self: Self) {
+        io.println("{self.tag}").unwrap()
+    }
+}
+
+fn main() -> UInt8 {
+    let values = mem.Vec.from_fn(3, |index| Notice { tag = index }).unwrap()
+    values.release()
+    0
+}

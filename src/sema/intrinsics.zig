@@ -326,6 +326,7 @@ pub const RawAccesses = struct {
     environment_count: DeclId = .none,
     environment_entry: DeclId = .none,
     stride: DeclId = DeclId.none,
+    slot_release_is_empty: DeclId = .none,
     /// `mem.array_filled`, the `[T; n]` holding `n` copies of a copyable
     /// value, which lowering writes with a counted loop.
     array_filled: DeclId = DeclId.none,
@@ -495,6 +496,7 @@ pub const RawAccesses = struct {
             .argument_span = rawAccessDecl(program, ast, "argument_span", 1),
             .environment_span = rawAccessDecl(program, ast, "environment_span", 1),
             .stride = rawAccessDecl(program, ast, "slot_stride", 1),
+            .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
             .take = rawAccessDecl(program, ast, "slot_take", 2),
@@ -810,6 +812,7 @@ pub const RawAccesses = struct {
         .{ .decls = &.{"release_kept_bytes"}, .allowed = &.{"task_slot_start"}, .message = "a kept task body's bytes are released only through `task.Slot.start`'s release callback", .help = task_help },
         .{ .decls = &.{"take_kept_body"}, .allowed = &.{"task_run_body"}, .message = "a kept task body is taken only by the task `task.Slot.start` starts", .help = task_help },
         .{ .decls = &.{"task_run_body"}, .allowed = &.{"task_slot_start"}, .message = "a task's entry is handed only to the task `task.Slot.start` starts, with the addresses `keep_body` answered", .help = task_help },
+        .{ .decls = &.{"slot_release_is_empty"}, .allowed = &.{"release_from"}, .message = "only the vector's release walk uses a proof about its selected element release", .help = "use the vector's release or truncate operation" },
         .{ .decls = &.{ "take", "put", "place", "span", "storage_dispose", "storage_into_buffer" }, .allowed = &slot_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the storage's own operations" },
         .{ .decls = &.{"address_advance"}, .allowed = &.{"view_split"}, .message = "`address.advance` advances a checked extent only where `View.split` lends its suffix", .help = "use the view's split operation" },
         .{ .decls = &.{"number_address"}, .allowed = &.{ "foreign_at", "record_release" }, .message = "`number_address` makes an address of any number, so only the declarations the table names, each reading memory C or a test log handed over, call it", .help = "reach bytes through an address made from what owns them" },
@@ -907,7 +910,7 @@ pub const RawAccesses = struct {
     };
 
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or d == self.stride or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or d == self.stride or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries

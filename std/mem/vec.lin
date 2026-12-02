@@ -1407,11 +1407,15 @@ test "vec release disposes backing once after its elements" {
 fn release_from[T: Release, A: Allocator](inout storage: Storage[T, A], kept: UInt64, length: UInt64) {
     let shape: SlotType[T] = .Type
     let stride = slot_stride(shape)
+    let empty = slot_release_is_empty(shape, Release.release)
     var remaining = length
     while remaining > kept {
         remaining = remaining - 1
         let element: T = slot_take(&storage, remaining * stride)
-        element.release()
+        Release.release(element)
+        if empty {
+            break
+        }
     }
 }
 

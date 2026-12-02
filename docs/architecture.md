@@ -2316,6 +2316,14 @@ handle scalar values. Aggregate moves copy into independent destination
 storage. The library decides
 which slots are live and when ownership moves between them.
 
+The vector's release walk asks a private typed primitive about the exact
+function value selected for `Release.release`. Lowering recognizes a directly
+named empty body with a plain parameter and an element stride divisible by
+its alignment. The library still takes and checks the highest slot when the
+range is nonempty. Every remaining offset is smaller and aligned, so the
+range needs no further checks or release calls in that case. Unknown and
+effectful releasers keep the reverse-order walk.
+
 A lending walk evaluates its head once. Its traversal initializer receives
 that value through the resolver's recorded receiver binding under the selected
 implementation's type substitution. The same evaluated head roots subsequent

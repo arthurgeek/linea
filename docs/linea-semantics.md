@@ -5458,6 +5458,12 @@ from the storage it is given, whose address names the element type, so a
 value kept in bytes is always held by a type that names its own
 ([ADR 0255](adr/0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md)).
 
+The private `std.mem` primitive `slot_release_is_empty` takes the element
+shape and a consuming function value. The compiler answers whether the
+function directly names an empty body and the slot stride is aligned for
+that element. Only the vector's internal release walk may call it. An
+explicit release runs its selected operation.
+
 The private `std.mem` selectors `linea_gpu_function`,
 `linea_gpu_reduce_function` and `linea_gpu_matmul_function` are also checked
 compiler primitives, not foreign callbacks or runtime calls. They return
