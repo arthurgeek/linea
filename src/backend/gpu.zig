@@ -110,35 +110,45 @@ fn writeDeviceName(w: *std.Io.Writer, id: FunctionId, projection: ?Projection) !
     try w.print("@linea_dev{d}", .{id.index()});
 }
 
-fn writeUnitScale(w: *std.Io.Writer, inst: InstId, operand: InstId, negative: bool, profile: Profile, observed: arithmetic.Observation) !void {
+fn writeExactBits(w: *std.Io.Writer, inst: InstId, exact: replay_facts.ExactBits, profile: Profile, observed: arithmetic.Observation) !void {
     const n = inst.index();
-    const word = if (profile == .software) operand.index() else n;
-    const input = if (profile == .software) "v" else "unit_input";
+    var bits = if (profile == .software) exact.operand.index() else n;
+    var input: []const u8 = if (profile == .software) "v" else "exact_input";
     if (profile != .software)
-        try w.print("      %unit_input{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, operand.index() });
-    if (negative) {
-        try w.print("      %unit_sign{d} = arith.constant -2147483648 : i32\n", .{n});
-        try w.print("      %unit_flipped{d} = arith.xori %{s}{d}, %unit_sign{d} : i32\n", .{ n, input, word, n });
+        try w.print("      %exact_input{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, exact.operand.index() });
+    const fix_zero = exact.positive_zero and (profile == .software or observed != .none);
+    if (exact.negate or fix_zero)
+        try w.print("      %exact_sign{d} = arith.constant -2147483648 : i32\n", .{n});
+    if (exact.negate) {
+        try w.print("      %exact_flipped{d} = arith.xori %{s}{d}, %exact_sign{d} : i32\n", .{ n, input, bits, n });
+        input = "exact_flipped";
+        bits = n;
     }
-    const signed = if (negative) "unit_flipped" else input;
-    const bits = if (negative) n else word;
+    if (fix_zero) {
+        try w.print("      %exact_neg_zero{d} = arith.cmpi eq, %{s}{d}, %exact_sign{d} : i32\n", .{ n, input, bits, n });
+        try w.print("      %exact_zero{d} = arith.constant 0 : i32\n", .{n});
+        try w.print("      %exact_signed{d} = arith.select %exact_neg_zero{d}, %exact_zero{d}, %{s}{d} : i32\n", .{ n, n, n, input, bits });
+        input = "exact_signed";
+        bits = n;
+    }
     if (profile == .software or observed == .all) {
-        try w.print("      %unit_mask{d} = arith.constant 2147483647 : i32\n", .{n});
-        try w.print("      %unit_abs{d} = arith.andi %{s}{d}, %unit_mask{d} : i32\n", .{ n, signed, bits, n });
-        try w.print("      %unit_inf{d} = arith.constant 2139095040 : i32\n", .{n});
-        try w.print("      %unit_nan{d} = arith.cmpi ugt, %unit_abs{d}, %unit_inf{d} : i32\n", .{ n, n, n });
-        try w.print("      %unit_canonical{d} = arith.constant 2143289344 : i32\n", .{n});
-        try w.print("      %{s}{d} = arith.select %unit_nan{d}, %unit_canonical{d}, %{s}{d} : i32\n", .{
-            if (profile == .software) "v" else "unit_result", n, n, n, signed, bits,
+        try w.print("      %exact_mask{d} = arith.constant 2147483647 : i32\n", .{n});
+        try w.print("      %exact_abs{d} = arith.andi %{s}{d}, %exact_mask{d} : i32\n", .{ n, input, bits, n });
+        try w.print("      %exact_inf{d} = arith.constant 2139095040 : i32\n", .{n});
+        try w.print("      %exact_nan{d} = arith.cmpi ugt, %exact_abs{d}, %exact_inf{d} : i32\n", .{ n, n, n });
+        try w.print("      %exact_canonical{d} = arith.constant 2143289344 : i32\n", .{n});
+        try w.print("      %{s}{d} = arith.select %exact_nan{d}, %exact_canonical{d}, %{s}{d} : i32\n", .{
+            if (profile == .software) "v" else "exact_result", n, n, n, input, bits,
         });
         if (profile != .software)
-            try w.print("      %v{d} = arith.bitcast %unit_result{d} : i32 to f32\n", .{ n, n });
-    } else try w.print("      %v{d} = arith.bitcast %{s}{d} : i32 to f32\n", .{ n, signed, bits });
+            try w.print("      %v{d} = arith.bitcast %exact_result{d} : i32 to f32\n", .{ n, n });
+    } else try w.print("      %v{d} = arith.bitcast %{s}{d} : i32 to f32\n", .{ n, input, bits });
 }
 
 fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool, observed: arithmetic.Observation, checked_operands: replay_facts.CheckedOperands) !void {
-    if (helper == .mul) if (replay_facts.unitScaleOf(f, inst)) |scale|
-        return writeUnitScale(w, inst, scale.operand, scale.negative, profile, observed);
+    if (helper == .add or helper == .sub or helper == .mul) {
+        if (replay_facts.exactBitsOf(f, inst)) |exact| return writeExactBits(w, inst, exact, profile, observed);
+    }
     usage.helpers.insert(helper);
     const pair = f.binaryOf(inst);
     const observation: arithmetic.Observation = if (profile == .software or helper == .div or observed == .all)

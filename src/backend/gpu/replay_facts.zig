@@ -9,12 +9,34 @@ const LocalId = mir.LocalId;
 
 pub const CheckedOperands = enum(u2) { none, left, right, both };
 
-pub fn unitScaleOf(f: *const mir.Mir, inst: InstId) ?struct { operand: InstId, negative: bool } {
+pub const ExactBits = struct {
+    operand: InstId,
+    negate: bool = false,
+    positive_zero: bool = false,
+};
+
+/// With round-to-nearest, an exact zero sum is positive unless both addends
+/// are negative zero. Subtraction first changes the sign of its subtrahend.
+/// These operations preserve magnitude, including subnormals, for every
+/// non-NaN input. The emitter canonicalizes NaNs when observed.
+pub fn exactBitsOf(f: *const mir.Mir, inst: InstId) ?ExactBits {
     const pair = f.binaryOf(inst);
-    for ([_][2]InstId{ .{ pair.lhs, pair.rhs }, .{ pair.rhs, pair.lhs } }) |operands| {
-        const bits = constantBits(f, operands[0]) orelse continue;
-        if (bits & magnitude_mask == 0x3f800000)
-            return .{ .operand = operands[1], .negative = bits == 0xbf800000 };
+    const op = f.tagOf(inst);
+    for ([_][2]InstId{ .{ pair.lhs, pair.rhs }, .{ pair.rhs, pair.lhs } }, 0..) |operands, side| {
+        const literal, const operand = operands;
+        const bits = constantBits(f, literal) orelse continue;
+        const negative = bits & 0x80000000 != 0;
+        switch (op) {
+            .mul => if (bits & magnitude_mask == 0x3f800000)
+                return .{ .operand = operand, .negate = negative },
+            .add => if (bits & magnitude_mask == 0)
+                return .{ .operand = operand, .positive_zero = !negative },
+            .sub => if (bits & magnitude_mask == 0) {
+                const negate = side == 0;
+                return .{ .operand = operand, .negate = negate, .positive_zero = negative != negate };
+            },
+            else => unreachable,
+        }
     }
     return null;
 }
@@ -102,11 +124,6 @@ const Facts = struct {
     }
 
     fn multiply(self: *Facts, f: *const mir.Mir, inst: InstId) !CheckedOperands {
-        if (unitScaleOf(f, inst)) |scale| {
-            // The bit operation accepts subnormals, so it proves no new bound.
-            try self.record(inst, self.threshold(f, scale.operand));
-            return .none;
-        }
         const pair = f.binaryOf(inst);
         // Passing either guard gives a normal result, zero, infinity or NaN.
         // Scaling by at least one also retains the operand's lower bound.
@@ -188,8 +205,13 @@ pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockI
                         const store = f.storeOf(inst);
                         if (f.typeOf(store.value) == .f32) try facts.setSlot(store.local, facts.origin(store.value));
                     },
-                    .mul => if (f.typeOf(inst) == .f32) {
-                        proven[inst.index()] = try facts.multiply(f, inst);
+                    .add, .sub, .mul => if (f.typeOf(inst) == .f32) {
+                        if (exactBitsOf(f, inst)) |exact| {
+                            // The bit operation accepts subnormals, so it proves no new bound.
+                            try facts.record(inst, facts.threshold(f, exact.operand));
+                        } else if (f.tagOf(inst) == .mul) {
+                            proven[inst.index()] = try facts.multiply(f, inst);
+                        }
                     },
                     else => {},
                 };
