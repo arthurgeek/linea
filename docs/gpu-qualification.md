@@ -477,3 +477,20 @@ decreased from 2.573 to 0.003 ms at reset and from 2.467 to 0.003 ms at the
 boundary. The unfiltered repository suite was active during these measurements.
 The change applies to vectors with a proven empty element release regardless
 of how their data was produced.
+
+The guarded GPU path now reuses multiplication magnitude checks along
+single-predecessor paths. It starts a fresh proof at control-flow joins and
+loop headers. A subnormal regression exercises replay across a join where
+only one predecessor establishes the bound.
+
+Three paired M1 Pro trials used 129 submissions per variant with retained
+buffers. The table reports median-of-medians dispatch times. All 2,949,120
+output words matched in every pair. The repository suite was active during
+measurement. These timings cover dispatch and completion without framebuffer
+generation or presentation.
+
+| Workload | Before, ms | After, ms |
+| --- | ---: | ---: |
+| Mandelbrot reset, 1920 × 1536 | 1.722 | 1.732 |
+| Mandelbrot maximum-zoom boundary, 1920 × 1536 | 4.495 | 4.237 |
+| Repeated guarded multiplication, 2,949,120 pairs | 0.741 | 0.707 |
