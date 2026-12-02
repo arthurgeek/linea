@@ -2778,6 +2778,11 @@ extent imply the offset, element end and final byte-bound checks when all
 three use the same index, length and constant stride in one block. The
 emitter retains the earlier guards and the alignment check.
 
+The offset and end overflow checks can also share the unsigned index limit
+`(UInt64.max - width) / stride` when their source locations match and only
+pure operations intervene. That emission keeps the live-index and final
+byte-bound checks and both original MIR witnesses.
+
 A callback an `extern` takes lowers to `foreign_function_addr`, the address of
 a C-callable entry to one concrete function; the verifier refuses the value
 anywhere but as an argument of a direct call to an `extern`. The backend writes

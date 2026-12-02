@@ -1889,7 +1889,11 @@ fn emitFunctionBody(
                     continue;
                 }
             }
-            try e.inst(inst_id);
+            if (scaledEndGuard(mir, instructions, position)) |guard| {
+                const span = e.sourceAt(inst_id);
+                if (guard.first == inst_id) try e.checkScaledEnd(guard.index, guard.maximum_index, span);
+                try e.checkedIdentity(inst_id, mir.checkOf(inst_id).value, span);
+            } else try e.inst(inst_id);
             if (tail) |returned| if (returned.call == inst_id) break;
         }
         if (structured) |plan| {
@@ -1954,6 +1958,44 @@ fn redundantScaledCheck(mir: *const Mir, instructions: []const InstId, position:
     const end = mir.binaryOf(run[7]);
     const fits = mir.binaryOf(run[9]);
     return end.lhs == run[4] and end.rhs == run[6] and fits.lhs == run[7] and fits.rhs == run[2];
+}
+
+/// A checked unsigned index * stride + width fits exactly when the index
+/// is at most (max - width) / stride. The two original traps can share that
+/// test when they have the same location and only pure operations intervene.
+fn scaledEndGuard(mir: *const Mir, instructions: []const InstId, position: usize) ?struct {
+    first: InstId,
+    index: InstId,
+    maximum_index: u64,
+} {
+    const id = instructions[position];
+    if (mir.tagOf(id) != .check or mir.typeOf(id) != .u64) return null;
+    const check = mir.checkOf(id);
+    if (check.kind != .overflow) return null;
+    const distance: usize = switch (mir.tagOf(check.value)) {
+        .mul => 0,
+        .add => 3,
+        else => return null,
+    };
+    if (position < distance or instructions.len - (position - distance) < 4) return null;
+    const run = instructions[position - distance ..][0..4];
+    const first, const width, const end, const last = run.*;
+    if (mir.tagOf(first) != .check or mir.typeOf(first) != .u64 or
+        mir.tagOf(width) != .constant or mir.typeOf(width) != .u64 or
+        mir.tagOf(end) != .add or mir.typeOf(end) != .u64 or
+        mir.tagOf(last) != .check or mir.typeOf(last) != .u64) return null;
+    const product = mir.checkOf(first);
+    const end_check = mir.checkOf(last);
+    if (product.kind != .overflow or mir.tagOf(product.value) != .mul or mir.typeOf(product.value) != .u64 or
+        end_check.kind != .overflow or end_check.value != end) return null;
+    const sum = mir.binaryOf(end);
+    if ((sum.lhs != product.value and sum.lhs != first) or sum.rhs != width) return null;
+    const scale = mir.binaryOf(product.value);
+    if (mir.typeOf(scale.lhs) != .u64 or mir.tagOf(scale.rhs) != .constant or mir.typeOf(scale.rhs) != .u64) return null;
+    const stride = std.math.cast(u64, mir.constantOf(scale.rhs)) orelse return null;
+    const size = std.math.cast(u64, mir.constantOf(width)) orelse return null;
+    if (stride == 0 or !std.meta.eql(mir.instructionLocation(first), mir.instructionLocation(last))) return null;
+    return .{ .first = first, .index = scale.lhs, .maximum_index = (std.math.maxInt(u64) - size) / stride };
 }
 
 /// Per-function emission state, named for the function because a module holds
@@ -3401,19 +3443,32 @@ const FunctionEmitter = struct {
             ),
         }
 
+        try self.checkedIdentity(id, c.value, span);
+    }
+
+    fn checkScaledEnd(self: *FunctionEmitter, index: InstId, maximum_index: u64, span: Span) std.Io.Writer.Error!void {
+        const t = self.fresh();
+        try self.w.print("    %k{d}m = arith.constant {d} : {s}", .{ t, maximum_index, int_type });
+        try self.here(span);
+        try self.w.print("    %k{d} = arith.cmpi ugt, %v{d}, %k{d}m : {s}", .{ t, index.index(), t, int_type });
+        try self.here(span);
+        try self.trapIf(t, .overflow, span);
+    }
+
+    fn checkedIdentity(self: *FunctionEmitter, id: InstId, value: InstId, span: Span) std.Io.Writer.Error!void {
         // The checked value carries on under this instruction's name, so
         // everything downstream refers to the check rather than to what
         // produced it. SSA spells no copy, so use the representation's identity.
-        if (self.module.representationOf(target).computation == .boolean) {
+        if (self.module.representationOf(self.mir.typeOf(id)).computation == .boolean) {
             try self.w.print("    %v{d} = arith.ori %v{d}, %v{d} : i1", .{
-                id.index(), c.value.index(), c.value.index(),
+                id.index(), value.index(), value.index(),
             });
             try self.here(span);
         } else {
             try self.w.print("    %p{d} = arith.constant 0 : {s}", .{ id.index(), int_type });
             try self.here(span);
             try self.w.print("    %v{d} = arith.addi %v{d}, %p{d} : {s}", .{
-                id.index(), c.value.index(), id.index(), int_type,
+                id.index(), value.index(), id.index(), int_type,
             });
             try self.here(span);
         }
