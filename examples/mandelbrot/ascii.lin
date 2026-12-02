@@ -2,31 +2,38 @@
 import fractal
 import std.io
 import std.mem
+import std.task
 
 let ascii_width: UInt64 = 72
 
 let ascii_height: UInt64 = 29
 
-fn show_ascii() -> Result[UInt8, io.IoError] {
+fn ascii_row(sink y: UInt64) -> [UInt8; ascii_width] {
     let shades = ".:-=+*#%@".as_bytes()
     var row: [UInt8; ascii_width] = mem.filled(0)
 
-    for y in UInt64(0)..ascii_height {
-        let imaginary = fractal.imaginary_at(y, ascii_height)
-        for x in UInt64(0)..ascii_width {
-            let rounds = fractal.escape_rounds(fractal.real_at(x, ascii_width), imaginary)
-            let shade: UInt64 = if rounds == fractal.round_limit() {
-                8
-            } else if rounds < 8.0 {
-                UInt64(rounds - 1.0)
-            } else {
-                7
-            }
-            row[x] = shades[shade]
+    let imaginary = fractal.imaginary_at(y, ascii_height)
+    for x in UInt64(0)..ascii_width {
+        let rounds = fractal.escape_rounds(fractal.real_at(x, ascii_width), imaginary)
+        let shade: UInt64 = if rounds == fractal.round_limit() {
+            8
+        } else if rounds < 8.0 {
+            UInt64(rounds - 1.0)
+        } else {
+            7
         }
+        row[x] = shades[shade]
+    }
+    row
+}
 
+fn show_ascii() -> Result[UInt8, DemoError] {
+    let indices = mem.Vec.from_fn(ascii_height, |y| y)?
+    let rows = task.map(indices, ascii_row)
+    defer release_pixel_rows(rows)
+    for y in UInt64(0)..ascii_height {
         // Every palette entry is one ASCII byte, so the row is valid UTF-8.
-        io.println(Str.from_bytes(row.as_slice()).unwrap())?
+        io.println(Str.from_bytes(rows[y].as_slice()).unwrap())?
     }
     .Ok(0)
 }

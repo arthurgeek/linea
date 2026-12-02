@@ -109,7 +109,8 @@ device results resident. See the [tensor chapter](../docs/learn/15-gpu-tensors.m
 - [gpu_readings.lin](gpu_readings.lin): calibrates readings with an ordinary function and reduces their resident tensor to a total.
 - [gpu_matrix.lin](gpu_matrix.lin): multiplies matrices, maps over the resident product and downloads the final result.
 
-- [benchmark_execution](benchmark_execution/main.lin): compares ordinary and SIMD CPU arrays sequentially, on threads and on fibers, alongside GPU compute and explicit transfers; run with `linea bench -O3 examples/benchmark_execution`.
+- [benchmark_execution](benchmark_execution/main.lin): compares ordinary CPU arrays, SIMD, parallel tasks using the available processors, and GPU compute for one function.
+- [Mandelbrot](mandelbrot/README.md): an SDL window with CPU, SIMD, and Vulkan modes, plus benchmarks that measure the effect of `@simd` on the same escape-count computation.
 
 ## TCP servers
 

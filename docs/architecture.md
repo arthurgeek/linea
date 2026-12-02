@@ -2891,6 +2891,12 @@ extents, dimensions, overflow and common device ownership before dispatch.
 Only successful constructor outputs become owned handles, apart from a valid
 partial pipeline returned on pipeline-creation failure, which is also released.
 
+Each device caches up to eight compute pipelines and their descriptor and
+pipeline layouts. The key consists of the SPIR-V bytes and entry point.
+Each submission retains its pipeline through completion, so replacing a
+cache entry leaves in-flight work valid. Descriptor sets, commands and
+fences belong to individual submissions.
+
 The C runtime retains the device through buffers and buffers through submissions,
 including repeated references when matrix operands alias. Queue submission is
 externally synchronized. A detached native completion thread waits for a fence;
