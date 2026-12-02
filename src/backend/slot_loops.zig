@@ -12,6 +12,7 @@ const LocalId = mir.LocalId;
 const Mir = mir.Mir;
 const Module = mir.Module;
 const Places = places_mod.Places;
+const TypeId = @import("../sema/types.zig").TypeId;
 
 pub const Field = struct { value: InstId, offset: u32 };
 pub const Access = struct {
@@ -24,6 +25,12 @@ pub const Access = struct {
     checks: [5]InstId,
 };
 
+pub const Lookup = struct {
+    table: LocalId,
+    limit: u32,
+    counter: LocalId,
+};
+
 pub const Plan = struct {
     entry: BlockId,
     header: BlockId,
@@ -33,6 +40,7 @@ pub const Plan = struct {
     count: InstId,
     read: Access,
     write: Access,
+    lookup: ?Lookup = null,
 
     pub fn skips(self: Plan, id: InstId) bool {
         for ([_]Access{ self.read, self.write }) |access|
@@ -40,6 +48,135 @@ pub const Plan = struct {
         return false;
     }
 };
+
+/// Verify a leaf that returns exactly one fixed-array element. All effects
+/// besides the original index trap are the load or copy of those bytes.
+fn lookupLimit(module: *const Module, target: mir.FunctionId, word: TypeId, stride: u64) ?u32 {
+    if (module.isExternal(target)) return null;
+    const f = module.functionOf(target);
+    if (f.param_count != 2 or f.blockCount() != 1 or f.insts.len > 32 or f.return_type != word or
+        f.locals[1] != .u64 or f.slotRoleOf(.at(0)) != .managed_address) return null;
+    const table = switch (module.types.get(f.locals[0])) {
+        .array => |array| array,
+        else => return null,
+    };
+    const limit = module.types.arrayCount(table.length) orelse return null;
+    // Both interval endpoints and every accepted index must be exact in f32.
+    if (limit == 0 or limit > 1 << 24 or table.element != word or
+        @as(u64, limit) * stride != module.layoutOf(f.locals[0]).size) return null;
+    const terminal = f.terminatorOf(f.entry);
+    if (f.tagOf(terminal) != .ret) return null;
+    const returned = f.unaryOf(terminal);
+    if (returned == .none) return null;
+    var address: InstId = .none;
+    var checked: InstId = .none;
+    var copied = false;
+    for (f.instsOf(f.entry)) |id| switch (f.tagOf(id)) {
+        .constant, .load, .addr_of, .cmp_lt, .mul => {},
+        .field_addr => {
+            if (address != .none) return null;
+            address = id;
+        },
+        .check => {
+            if (checked != .none or f.checkOf(id).kind != .index_out_of_bounds) return null;
+            checked = f.checkOf(id).value;
+        },
+        .load_indirect => if (id != returned or f.unaryOf(id) != address) return null,
+        .copy_value => {
+            const copy = f.binaryOf(id);
+            if (copied or f.typeOf(id) != word or copy.rhs != address or f.tagOf(copy.lhs) != .addr_of or
+                f.tagOf(returned) != .addr_of or f.localOf(copy.lhs) != f.localOf(returned) or
+                f.localOf(returned).index() < f.param_count) return null;
+            copied = true;
+        },
+        else => return null,
+    };
+    if (address == .none or checked == .none or f.tagOf(checked) != .cmp_lt) return null;
+    if (copied) {
+        // Allow packed arrays of integer elements as well as scalar words.
+        // This avoids reading padding or changing an aggregate's ownership.
+        const array = switch (module.types.get(word)) {
+            .array => |value| value,
+            else => return null,
+        };
+        const element = array.element.integerInfo() orelse return null;
+        const length = module.types.arrayCount(array.length) orelse return null;
+        if (@as(u64, element.bits) * length != stride * 8) return null;
+    } else {
+        const integer = word.integerInfo() orelse return null;
+        if (integer.bits != stride * 8 or f.tagOf(returned) != .load_indirect) return null;
+    }
+    const inspected = f.binaryOf(checked);
+    const element = f.fieldAddrOf(address);
+    if (!loadOf(f, inspected.lhs, .at(1)) or !constant(f, inspected.rhs, limit) or
+        !loadOf(f, element.base, .at(0)) or f.tagOf(element.offset) != .mul) return null;
+    const scale = f.binaryOf(element.offset);
+    if (scale.lhs != inspected.lhs or !constant(f, scale.rhs, stride)) return null;
+    return limit;
+}
+
+/// Account for every potentially observable operation before replacing the
+/// scalar prefix. The retained scalar region handles a failed packet or tail.
+fn packetLookup(module: *const Module, f: *const Mir, plan: Plan, unstable: []const bool) ?Lookup {
+    if (f.typeOf(plan.read.address) != .f32 or plan.read.stride != 4) return null;
+    const stride = plan.write.stride;
+    if (stride > 8 or !std.math.isPowerOfTwo(stride)) return null;
+    const word = f.typeOf(plan.write.address);
+    const position = f.instsOf(plan.header)[0];
+    var binder: ?LocalId = null;
+    var sample: InstId = .none;
+    var converted: InstId = .none;
+    var lookup: InstId = .none;
+    var table_arg: LocalId = undefined;
+    var limit: u32 = 0;
+    var written = false;
+    for (f.instsOf(plan.body)) |id| switch (f.tagOf(id)) {
+        .load, .constant, .addr_of, .field_addr, .cmp_lt, .cmp_le, .cmp_eq, .storage_addr => {},
+        .add, .mul => if (f.typeOf(id) != .u64) return null,
+        .rem => {
+            const divisor = f.binaryOf(id).rhs;
+            if (f.typeOf(id) != .u64 or f.tagOf(divisor) != .constant or f.constantOf(divisor) <= 0) return null;
+        },
+        .check => if (!plan.skips(id)) return null,
+        .store => {
+            const store = f.storeOf(id);
+            if (binder != null or store.value != position) return null;
+            binder = store.local;
+        },
+        .load_indirect => {
+            if (id == plan.read.base.value or id == plan.read.extent.value or id == plan.read.live.value or
+                id == plan.write.base.value or id == plan.write.extent.value or id == plan.write.live.value) continue;
+            if (sample != .none or f.unaryOf(id) != plan.read.address or f.typeOf(id) != .f32) return null;
+            sample = id;
+        },
+        .float_to_int => {
+            if (converted != .none or f.unaryOf(id) != sample or f.typeOf(id) != .u64) return null;
+            converted = id;
+        },
+        .call => {
+            const call = f.callOf(id);
+            if (lookup != .none or call.args.len != 2 or converted == .none or call.args[1] != converted or f.tagOf(call.args[0]) != .load) return null;
+            table_arg = f.localOf(call.args[0]);
+            if (table_arg.index() >= f.param_count or unstable[table_arg.index()] or f.slotRoleOf(table_arg) != .managed_address) return null;
+            limit = lookupLimit(module, call.func, word, stride) orelse return null;
+            lookup = id;
+        },
+        .store_indirect, .copy_value, .move_value => {
+            const store = f.binaryOf(id);
+            if (written or lookup == .none or store.lhs != plan.write.address or store.rhs != lookup or f.typeOf(id) != word) return null;
+            written = true;
+        },
+        else => return null,
+    };
+    if (!written) return null;
+    const bound = binder orelse return null;
+    for (0..f.blockCount()) |ordinal| {
+        const block = BlockId.at(@intCast(ordinal));
+        if (block == plan.body) continue;
+        for (f.instsOf(block)) |id| if (loadOf(f, id, bound)) return null;
+    }
+    return .{ .table = table_arg, .limit = limit, .counter = f.localOf(position) };
+}
 
 fn constant(f: *const Mir, id: InstId, value: u64) bool {
     return f.tagOf(id) == .constant and f.typeOf(id) == .u64 and f.constantOf(id) == value;
@@ -298,8 +435,12 @@ pub fn discover(gpa: std.mem.Allocator, module: *const Module, f: *const Mir) !?
         }
     }
     for (cfg.reversePostorder()) |header| {
-        if (try candidate(gpa, module, f, cfg, places, unstable, header)) |plan|
-            return if (try closed(gpa, f, plan)) plan else null;
+        if (try candidate(gpa, module, f, cfg, places, unstable, header)) |plan| {
+            if (!try closed(gpa, f, plan)) return null;
+            var selected = plan;
+            selected.lookup = packetLookup(module, f, plan, unstable);
+            return selected;
+        }
     }
     return null;
 }

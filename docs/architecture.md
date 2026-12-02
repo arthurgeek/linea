@@ -2630,6 +2630,15 @@ It executes all other operations in their original order. If the guard
 fails, the original loop still reaches any error at its original operation.
 The proof uses verified MIR and never depends on a container's spelling.
 
+A further proof admits four-lane packets for a Float32-to-UInt64 conversion
+feeding a checked fixed-array lookup. It accounts for every operation in the
+scalar body and the lookup leaf. The returned bytes form an integer word or
+a packed integer array. The packet path also guards the write range against
+the input and table ranges before reading ahead. Ordered comparisons check
+all four lanes against the combined conversion and lookup bounds. Only an
+entirely valid packet is converted and written. A failed packet or partial
+tail resumes the scalar region from the first unprocessed element.
+
 `backend/bulk.zig` proves a bounded scalar-composition scheduling case from
 verified MIR. A module-owned call index and iterative memo summarize unary
 Float32/Float64 value functions with no captures, address parameters, effects
