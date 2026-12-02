@@ -835,3 +835,25 @@ of three paired runs moved from 1.177 to 1.218 ms on normal inputs and from
 2.309 to 3.077 ms on subnormal inputs. Both variants returned identical
 bits for all 2,949,120 outputs in each trial. Production keeps the header
 check because it stops rejected candidates promptly.
+
+### Single range comparison for nonnegative lookup packets
+
+The host lowering uses one unsigned comparison for nonnegative Float32
+lookup packets. At the first rejected packet it switches to the existing
+ordered loop at the same index. Negative fractions and negative zero still
+use the original conversion rules. An invalid ordered packet falls back to
+the scalar loop, which reports the first failure in source order.
+
+An isolated four-lane loop improved from 1.032 to 0.948 ms over 2,949,120
+nonnegative lookups. With one negative fraction per three values, the
+one-way fallback measured 1.037 ms against 1.033 ms for the ordered loop.
+All result words matched. These are medians of three 65-frame trials.
+
+Three alternating native Retina profiles put median reset coloring at
+1.020 ms before and 0.927 ms after. Boundary coloring measured 1.029 and
+1.024 ms, with individual pairs varying in both directions. Both complete
+frames matched the CPU pixel for pixel with the storage-checking runtime.
+
+Three uninstrumented reset pairs took 2.483, 2.494 and 2.492 ms on GPU and
+2.291, 2.265 and 2.293 ms on SIMD. The 0.201 ms difference between the
+medians excludes SDL presentation.
