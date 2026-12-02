@@ -32,7 +32,7 @@ SDL upload and presentation are outside the measurement.
 
 | Renderer | Time per frame, median of three runs on an eight-core Apple M1 Pro |
 | --- | ---: |
-| Sequential CPU | 11.145 ms |
-| Parallel CPU | 2.255 ms |
-| SIMD | 1.197 ms |
-| GPU (Vulkan via MoltenVK) | 8.649 ms (4.51–8.65 ms across runs) |
+| Sequential CPU | 11.322 ms |
+| Parallel CPU | 2.398 ms |
+| SIMD | 1.292 ms |
+| GPU (Vulkan via MoltenVK) | 2.796 ms |

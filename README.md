@@ -226,6 +226,7 @@ The lower-level `emit-mlir` command retains its exact complete output contract.
 The [Mandelbrot example](examples/mandelbrot/) renders at native resolution
 and lets you switch among CPU, Vulkan, and SIMD. The timings below measure a
 640 × 360 RGBA frame at `-O3` on an eight-core Apple M1 Pro, before SDL presentation.
+Each time is the median of three benchmark runs.
 
 **Start on one CPU thread.** The renderer computes each pixel’s escape count
 with `fractal.visible_escape_rounds(real[x], imaginary)`. One batch runs the
@@ -237,7 +238,7 @@ let batches: UInt64 = 1
 let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
 ```
 
-**11.145 ms per frame** on one CPU thread.
+**11.322 ms per frame** on one CPU thread.
 
 **Distribute the rows across CPUs.** Open a pool sized to the available
 processors and give it row batches. The render call stays the same.
@@ -251,7 +252,7 @@ processors and give it row batches. The render call stays the same.
   let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
 ```
 
-**2.255 ms per frame** with parallel CPU, **4.94× as fast** as one thread.
+**2.398 ms per frame** with parallel CPU, **4.72× as fast** as one thread.
 
 **Add SIMD.** Borrow the same coordinates with an `@simd` request.
 
@@ -261,9 +262,9 @@ processors and give it row batches. The render call stays the same.
 + let timing = fill_frame_views(&target, *requested, colors, size, batches, kernel, execution)
 ```
 
-The parallel renderer gained a **1.88× speedup** just by adding `@simd`,
-going from **2.255 ms to 1.197 ms per frame**. Together, parallelism and SIMD delivered
-a **9.31× speedup** over sequential CPU.
+The parallel renderer gained a **1.86× speedup** just by adding `@simd`,
+going from **2.398 ms to 1.292 ms per frame**. Together, parallelism and SIMD delivered
+an **8.76× speedup** over sequential CPU.
 
 **Move the same calculation from CPU to GPU.** With one real and one
 imaginary coordinate per pixel, the CPU tensor version reads:
@@ -290,7 +291,7 @@ the result when the CPU needs the escape counts for coloring.
 + let counts = host.as_slice()
 ```
 
-**4.51–8.65 ms per frame** with Vulkan across three runs, including readback and coloring.
+**2.796 ms per frame** with Vulkan, including readback and coloring.
 
 ![Mandelbrot running in CPU SIMD mode at 1920 × 1536](examples/mandelbrot/mandelbrot.png)
 
