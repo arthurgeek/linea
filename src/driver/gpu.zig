@@ -163,16 +163,18 @@ test "driver compilation GPU preparation failures settle test inputs only" {
     defer t.allocator.free(directory);
     const prefix = try std.fs.path.join(t.allocator, &.{ directory, "artifact" });
     defer t.allocator.free(prefix);
-    const paths = try Intermediates.init(t.allocator, prefix, .at(7));
-    defer paths.deinit(t.allocator);
-    for ([_]bool{ true, false }) |retain_failure| {
-        for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path|
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "prepared" });
-        paths.finish(io, false, true, retain_failure);
-        for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path| {
-            if (retain_failure) {
-                try std.Io.Dir.cwd().access(io, path, .{});
-            } else try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    for (std.enums.values(backend.Profile)) |profile| {
+        const paths = try Intermediates.init(t.allocator, prefix, .at(7), profile);
+        defer paths.deinit(t.allocator);
+        for ([_]bool{ true, false }) |retain_failure| {
+            for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path|
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "prepared" });
+            paths.finish(io, false, true, retain_failure);
+            for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path| {
+                if (retain_failure) {
+                    try std.Io.Dir.cwd().access(io, path, .{});
+                } else try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+            }
         }
     }
 }
