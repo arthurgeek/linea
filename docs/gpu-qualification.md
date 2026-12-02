@@ -508,3 +508,16 @@ submissions per image after four warmups. The median of run medians went from
 1.601 to 1.554 ms for dispatch through completion. All 65,536 result words
 matched in every pair, and the results matched an exact reference. The
 repository suite overlapped part of the measurement.
+
+## Unary map replay
+
+The guarded replay profile also covers pure unary maps with eligible loops.
+The emission test checks the map, uniform, zip and reduction entry points.
+The GPU test checks subnormal inputs and results through the public tensor
+operations.
+
+An independent unary relaxation workload applied 64 polynomial iterations
+to 1,048,576 inputs. Both compiler revisions matched the strict CPU result
+for each of the 256 distinct inputs. Three alternating resident-input runs
+reported medians of 2.618, 2.022 and 1.834 ms before replay and 2.679, 1.979
+and 1.817 ms with replay. This test does not establish a repeatable speedup.
