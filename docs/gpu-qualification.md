@@ -244,3 +244,38 @@ encoding reduced the median wait from 6.302 to 1.479 ms on reset and from
 samples after four warmups per image. Every escape count matched at both
 viewports. These timings exclude output download, palette conversion and
 presentation.
+
+Three matched M1 Pro runs compared bounded replay at `fbc3543b` with
+strict explicit FMA at `901e00f4`. The table reports the median of each
+run's median for the complete RGBA generation benchmark. The coordinate
+uploads are outside the timer. Dispatch, download and palette conversion
+are inside it.
+
+| Drawable and viewport | GPU before, ms | GPU with FMA, ms | SIMD, ms |
+| --- | ---: | ---: | ---: |
+| 640 × 360 reset | 1.488 | 0.947 | 1.086 |
+| 1920 × 1536 reset | 14.181 | 9.003 | 2.181 |
+| 1920 × 1536 maximum-zoom boundary | 45.236 | 13.656 | 8.221 |
+
+Every pixel matched the sequential CPU frame in separate runs at the same
+dimensions and viewports. GPU generation beat SIMD at 640 × 360. SIMD
+remained faster at both Retina viewports.
+
+The window profile ran 66 frames per measurement, discarded the first six
+and took medians across three runs. The Retina window measured exactly
+1920 × 1536 physical pixels. Stage medians are independent, so they need
+not sum to the total median.
+
+| Viewport, with FMA | Dispatch and wait, ms | Download, ms | Palette, ms | SDL upload, ms | Present, ms | Total, ms | Total before, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 640 × 360 reset | 0.918 | 0.102 | 0.548 | 0.224 | 5.828 | 7.767 | 8.061 |
+| 1920 × 1536 reset | 4.492 | 1.197 | 4.957 | 1.551 | 0.155 | 12.642 | 16.883 |
+| 1920 × 1536 maximum-zoom boundary | 6.979 | 1.157 | 4.949 | 1.540 | 0.161 | 15.021 | 45.518 |
+
+Use the frame-measurement procedure above with the two prefixes for these
+revisions. For the boundary, set the benchmark viewport, the pixel-equality
+test viewport and the initial window viewport to the same center and span
+listed under bounded replay. Keep the initial viewports at their defaults.
+The retained Vulkan reset measurement separates shader execution from
+allocation and dispatch overhead. At Retina size, the CPU spends about
+5 ms converting the downloaded escape counts into RGBA in either viewport.
