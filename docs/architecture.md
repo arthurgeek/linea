@@ -2897,6 +2897,16 @@ root SPIR-V module and `spirv-val` validates it for Vulkan 1.1 before its bytes
 are handed to CPU emission. Every tool invocation belongs to toolchain code;
 failed builds retain their inputs for diagnosis.
 
+Guarded binary maps can accumulate arithmetic proofs across an entire scalar
+invocation. The emitter admits this form when every reachable helper is pure
+scalar code and each cyclic helper has a single header that can take an
+existing loop exit. Native operations accumulate their proofs in an
+invocation-local flag. Each verified header exits if that flag is false,
+so a value computed outside the proof cannot enter an unbounded loop. A
+false flag discards the result and reexecutes the original arguments through
+the individually guarded implementation. Division uses the strict helper
+throughout. Reduction continues to use the original binary body.
+
 The host embeds immutable kernel descriptors. Each has the portable image
 address, length and operation kind. A tagged kind adds two address/length
 pairs for the guarded and full native images. On device creation the runtime

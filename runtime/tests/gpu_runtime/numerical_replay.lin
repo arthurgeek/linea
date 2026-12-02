@@ -1,0 +1,28 @@
+import std.gpu
+
+fn product_until_nonzero(value: Float32, factor: Float32) -> Float32 {
+    var product = Float32(0.0)
+    while product == 0.0 {
+        product = value * factor
+    }
+    product
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let values: [Float32; 4] = [
+        3.0, Float32.from_bits(8388608), Float32.from_bits(1), -2.0,
+    ]
+    let factors: [Float32; 4] = [0.5, 0.5, 2.0, 3.0]
+    let expected: [UInt32; 4] = [1069547520, 4194304, 2, 3233808384]
+    defer let device = gpu.Device.open()?
+    defer let left = device.upload(values.as_slice(), [UInt64(4)])?
+    defer let right = device.upload(factors.as_slice(), [UInt64(4)])?
+    defer let output = left.zip_with(right, product_until_nonzero)?
+    defer let result = gpu.download(output)?
+    for i in UInt64(0)..4 {
+        if result[i].to_bits() != expected[i] {
+            return .Ok(1)
+        }
+    }
+    .Ok(0)
+}

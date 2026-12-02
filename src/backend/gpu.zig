@@ -13,6 +13,7 @@ const TypeId = @import("../sema/types.zig").TypeId;
 
 const Sink = @import("../diagnostics/sink.zig").Sink;
 const verify = @import("../mir/verify.zig").verify;
+const control_flow = @import("../mir/control_flow.zig");
 const writeString = @import("text.zig").writeString;
 
 pub const Kind = enum(u64) { map, reduce, matmul };
@@ -97,7 +98,7 @@ fn writeDeviceName(w: *std.Io.Writer, id: FunctionId, projection: ?Projection) !
     try w.print("@linea_dev{d}", .{id.index()});
 }
 
-fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile) !void {
+fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool) !void {
     usage.helpers.insert(helper);
     const pair = f.binaryOf(inst);
     const proven = for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
@@ -106,8 +107,9 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
             if (arithmetic.canUseNativeWithOperand(profile, @tagName(helper), bits)) break true;
         }
     } else false;
+    const helper_prefix: []const u8 = if (proven) "native_" else if (replay and helper != .div) "replay_" else "";
     try w.print("      %v{d} = spirv.FunctionCall @linea_{s}f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{
-        inst.index(), if (proven) "native_" else "", @tagName(helper), pair.lhs.index(), pair.rhs.index(), helper.result(),
+        inst.index(), helper_prefix, @tagName(helper), pair.lhs.index(), pair.rhs.index(), helper.result(),
     });
 }
 
@@ -202,11 +204,17 @@ const Address = struct {
             @as(u64, a.max) + bytes <= b.min or @as(u64, b.max) + bytes <= a.min;
     }
 };
+const ReplayLoop = struct {
+    header: BlockId,
+    continue_when: bool,
+};
+
 const Body = struct {
     blocks: []BlockId,
     calls: []FunctionId,
     indices: Ranges,
     addresses: []?Address,
+    replay_loop: ?ReplayLoop = null,
     state: Visit = .visiting,
 
     fn deinit(self: *Body, gpa: std.mem.Allocator) void {
@@ -491,6 +499,76 @@ fn appendBlock(gpa: std.mem.Allocator, blocks: *std.ArrayList(BlockId), seen: []
     try blocks.append(gpa, id);
 }
 
+// Only a pure scalar body may follow control flow computed from unchecked
+// intermediate results. Calls have already been proved acyclic. Comparisons
+// can change branch selection, but no branch can make a memory address or a
+// checked conversion from that selection.
+fn prepareReplay(plan: *Plan) !bool {
+    var loop = false;
+    for (plan.bodies.items) |id| {
+        const f = plan.module.functionOf(id);
+        const body = plan.functions.getPtr(id).?;
+        if (!scalar(f.return_type)) return false;
+        for (f.locals) |ty| if (!scalar(ty)) return false;
+        for (body.blocks) |block| {
+            for (f.instsOf(block)) |inst| switch (f.tagOf(inst)) {
+                .addr_of, .field_addr, .load_indirect, .store_indirect, .copy_value, .move_value, .check => return false,
+                else => {},
+            };
+        }
+        var flow = try control_flow.analyze(plan.gpa, f);
+        defer flow.deinit(plan.gpa);
+        const cycle = flow.cycle_edge orelse continue;
+        const header = cycle.to;
+        if (flow.irreducible) return false;
+        // Each cycle must reach the same header. A guard in that header
+        // can take the original exit without inventing a path around
+        // initialization, and structured lowering sees the original CFG.
+        for (flow.reversePostorder()) |block| {
+            for (f.successorsOf(f.terminatorOf(block))) |successor| {
+                const target = successor orelse continue;
+                if (flow.rpo_index[target.index()] <= flow.rpo_index[block.index()] and target != header) return false;
+            }
+        }
+        const term = f.terminatorOf(header);
+        if (f.tagOf(term) != .branch or body.indices.knownBranch(term) != null) return false;
+        const inside = try plan.gpa.alloc(bool, f.blocks.len);
+        defer plan.gpa.free(inside);
+        if (try flow.markNaturalLoop(plan.gpa, header, inside) != null) return false;
+        const branch = f.branchOf(term);
+        const continue_when = inside[branch.then_block.index()];
+        if (continue_when == inside[branch.else_block.index()]) return false;
+        body.replay_loop = .{ .header = header, .continue_when = continue_when };
+        loop = true;
+    }
+    return loop;
+}
+
+fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId) !void {
+    try w.print(
+        \\    func.func @linea_replayed_kernel(%a: i32, %b: i32) -> i32 {{
+        \\      spirv.FunctionCall @linea_replay_begin() : () -> ()
+        \\      %candidate = func.call @linea_replay_dev{d}(%a, %b) : (i32, i32) -> i32
+        \\      %exact = spirv.FunctionCall @linea_replay_can_continue() : () -> i1
+        \\      cf.cond_br %exact, ^valid, ^fallback
+        \\    ^valid:
+        \\      return %candidate : i32
+        \\    ^fallback:
+        \\      %result = func.call @linea_dev{d}(%a, %b) : (i32, i32) -> i32
+        \\      return %result : i32
+        \\    }}
+        \\
+    , .{ root.index(), root.index() });
+}
+
+fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8) !void {
+    const calls = try std.mem.replaceOwned(u8, gpa, template, "spirv.FunctionCall @ROOT", "func.call @ROOT");
+    defer gpa.free(calls);
+    const entry = try std.mem.replaceOwned(u8, gpa, calls, "@ROOT", name);
+    defer gpa.free(entry);
+    try w.writeAll(entry);
+}
+
 /// An unavailable device profile writes nothing. Its caller can preserve a
 /// host function without pretending that function has a device implementation.
 fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
@@ -504,6 +582,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     const staged = kind != .matmul;
     const launch = if (projection) |view| view.launch_support else true;
     const software = if (projection) |view| view.software_bodies else true;
+    const replay = projection == null and profile == .guarded and kind == .reduce and try prepareReplay(plan);
     if (staged and projection != null) {
         try w.print("module {{\n  gpu.module @linea_device{d} attributes {{sym_visibility = \"private\", spirv.target_env = #spirv.target_env<#spirv.vce<v1.3, [Shader], []>, #spirv.resource_limits<>>}} {{\n", .{root.index()});
     } else {
@@ -522,7 +601,13 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         if (projection) |view| {
             if (!view.definitions[id.index()]) continue;
         }
-        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile);
+        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, false);
+    }
+    if (replay) {
+        try arithmetic.writeReplayHelpers(w);
+        for (plan.bodies.items) |id|
+            try writeFunction(gpa, w, module, id, plan.functions.get(id).?, null, usage, profile, true);
+        try writeReplayWrapper(w, root);
     }
     if (projection) |view| {
         if (launch and kind != .matmul) try usage.calls.put(gpa, root, {});
@@ -546,14 +631,12 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         try writeDeviceName(&name.writer, root, projection);
         const template = switch (kind) {
             .map => @embedFile("gpu/map.mlir"),
-            .reduce => @embedFile("gpu/reduce.mlir") ++ @embedFile("gpu/binary_map.mlir"),
+            .reduce => @embedFile("gpu/reduce.mlir"),
             .matmul => @embedFile("gpu/matmul.mlir"),
         };
-        const calls = try std.mem.replaceOwned(u8, gpa, template, "spirv.FunctionCall @ROOT", "func.call @ROOT");
-        defer gpa.free(calls);
-        const entry = try std.mem.replaceOwned(u8, gpa, calls, "@ROOT", name.written());
-        defer gpa.free(entry);
-        try w.writeAll(entry);
+        try writeEntryTemplate(gpa, w, template, name.written());
+        if (kind == .reduce)
+            try writeEntryTemplate(gpa, w, @embedFile("gpu/binary_map.mlir"), if (replay) "@linea_replayed_kernel" else name.written());
         const entries: []const []const u8 = switch (kind) {
             .map => &.{"linea_map"},
             .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip" },
@@ -630,10 +713,10 @@ fn writeCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, body: Body
     try writeBufferCopy(w, module, f, prefix, body.addresses[pair.rhs.index()].?.buffer, pair.rhs, body.addresses[pair.lhs.index()].?.buffer, pair.lhs, numericWords(module, f.typeOf(inst)).?);
 }
 
-fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile) !void {
+fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, replay: bool) !void {
     const f = module.functionOf(id);
     try w.writeAll("    func.func ");
-    try writeDeviceName(w, id, projection);
+    if (replay) try w.print("@linea_replay_dev{d}", .{id.index()}) else try writeDeviceName(w, id, projection);
     try w.writeByte('(');
     for (0..f.param_count) |i| {
         if (i != 0) try w.writeAll(", ");
@@ -708,7 +791,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 .add, .sub, .mul, .div, .rem => {
                     const binary = f.binaryOf(inst);
                     if (f.typeOf(inst) == .f32) {
-                        try writeHelperCall(w, usage, f, inst, Helper.arithmetic(f.tagOf(inst)), profile);
+                        try writeHelperCall(w, usage, f, inst, Helper.arithmetic(f.tagOf(inst)), profile, replay);
                     } else {
                         const op = switch (f.tagOf(inst)) {
                             .add => "addi",
@@ -761,7 +844,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const binary = f.binaryOf(inst);
                     const name = @tagName(f.tagOf(inst))[4..];
                     if (f.typeOf(binary.lhs) == .f32) {
-                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile);
+                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay);
                     } else {
                         try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs)) });
                     }
@@ -778,7 +861,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                         try w.writeAll("      func.call ")
                     else
                         try w.print("      %v{d} = func.call ", .{n});
-                    try writeDeviceName(w, call.func, projection);
+                    if (replay) try w.print("@linea_replay_dev{d}", .{call.func.index()}) else try writeDeviceName(w, call.func, projection);
                     try w.writeByte('(');
                     for (call.args, 0..) |arg, i| {
                         if (i != 0) try w.writeAll(", ");
@@ -818,10 +901,27 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
             .jump => try w.print("      cf.br ^b{d}\n", .{f.targetOf(term).index()}),
             .branch => {
                 const branch = f.branchOf(term);
-                if (body.indices.knownBranch(term)) |target|
-                    try w.print("      cf.br ^b{d}\n", .{target.index()})
-                else
+                if (body.indices.knownBranch(term)) |target| {
+                    try w.print("      cf.br ^b{d}\n", .{target.index()});
+                } else {
+                    if (replay) if (body.replay_loop) |replay_loop| {
+                        if (block == replay_loop.header) {
+                            try w.writeAll("      %exact = spirv.FunctionCall @linea_replay_can_continue() : () -> i1\n");
+                            const continuing = if (replay_loop.continue_when) branch.then_block else branch.else_block;
+                            const exiting = if (replay_loop.continue_when) branch.else_block else branch.then_block;
+                            if (replay_loop.continue_when) {
+                                try w.print("      %keep_going = arith.andi %v{d}, %exact : i1\n", .{branch.cond.index()});
+                            } else {
+                                try w.writeAll("      %true = arith.constant true\n");
+                                try w.print("      %loop_condition = arith.xori %v{d}, %true : i1\n", .{branch.cond.index()});
+                                try w.writeAll("      %keep_going = arith.andi %loop_condition, %exact : i1\n");
+                            }
+                            try w.print("      cf.cond_br %keep_going, ^b{d}, ^b{d}\n", .{ continuing.index(), exiting.index() });
+                            continue;
+                        }
+                    };
                     try w.print("      cf.cond_br %v{d}, ^b{d}, ^b{d}\n", .{ branch.cond.index(), branch.then_block.index(), branch.else_block.index() });
+                }
             },
             else => unreachable,
         }

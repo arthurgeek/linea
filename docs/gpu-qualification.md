@@ -191,3 +191,32 @@ the median of the last 60 `GPU profile ns` and `SDL profile ns` entries for each
 field, divide by one million for milliseconds, then take the median of those
 three results. Retained `.spv` files from `build --keep` can be inspected with
 `spirv-dis` in the same shell.
+
+## Bounded guarded replay
+
+The GPU language tests exercise a loop whose product of two normal operands
+is a subnormal. A device may flush the speculative product to zero. The loop
+takes its existing exit when that multiplication invalidates the replay,
+and the fallback returns the exact subnormal. The shader transcript checks
+that the emitted guarded image calls both paths.
+
+Three matched Mandelbrot runs compared the compiler at `e5074a32` with
+the compiler containing bounded replay. All GPU outputs matched the CPU
+frame bit for bit. The initial viewport uses the settings above. The
+maximum-zoom boundary uses real center −0.743643887037151, imaginary center
+0.13182590420533 and span 0.001. Repository tests were active during timing.
+
+| Drawable and viewport | GPU before, ms | GPU replay, ms | SIMD in replay runs, ms |
+| --- | ---: | ---: | ---: |
+| 640 × 360 initial | 4.741 | 4.299 | 3.046 |
+| 1920 × 1536 initial | 24.305 | 26.365 | 9.813 |
+| 1920 × 1536 maximum-zoom boundary | 65.359 | 40.024 | 21.717 |
+
+The complete frame measurements include allocation, download and RGBA
+conversion. SIMD performance varied across runs despite unchanged host
+code. An alternating measurement with retained inputs and outputs recorded
+Vulkan timestamps around the dispatch, after four warmups for each image.
+The median over 33 samples fell from 7.263 to 5.798 ms at the Retina initial
+viewport and from 49.540 to 25.643 ms at the Retina boundary. The initial
+viewport's device gain did not reduce the complete-frame median in these
+runs. GPU generation remains slower than SIMD.

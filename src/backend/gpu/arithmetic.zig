@@ -142,6 +142,47 @@ pub fn writeHelpers(w: *std.Io.Writer, profile: Profile) !void {
     }
 }
 
+pub fn writeReplayHelpers(w: *std.Io.Writer) !void {
+    try w.writeAll(
+        \\spirv.GlobalVariable @linea_replay_exact : !spirv.ptr<i1, Private>
+        \\spirv.func @linea_replay_begin() "None" attributes {sym_visibility = "private"} {
+        \\  %flag = spirv.mlir.addressof @linea_replay_exact : !spirv.ptr<i1, Private>
+        \\  %initial = spirv.Constant true
+        \\  spirv.Store "Private" %flag, %initial : i1
+        \\  spirv.Return
+        \\}
+        \\spirv.func @linea_replay_can_continue() -> i1 "None" attributes {sym_visibility = "private"} {
+        \\  %flag = spirv.mlir.addressof @linea_replay_exact : !spirv.ptr<i1, Private>
+        \\  %valid = spirv.Load "Private" %flag : i1
+        \\  spirv.ReturnValue %valid : i1
+        \\}
+        \\
+    );
+    for (std.enums.values(Operation)) |op| {
+        const name = @tagName(op);
+        const result = if (op.comparison()) "i1" else "i32";
+        try w.print("spirv.func @linea_replay_f32_{s}(%a: i32, %b: i32) -> {s} \"None\" attributes {{sym_visibility = \"private\"}} {{\n", .{ name, result });
+        try writeGuard(w, op);
+        // Two positive zeroes also give exact sums, differences and
+        // comparisons. This keeps zero initial states on the fast path.
+        const mask_guard = op.eitherOperandMask() != null;
+        if (mask_guard) try w.writeAll(
+            \\  %both_zero = spirv.IEqual %either, %zero : i32
+            \\  %accepted = spirv.LogicalOr %safe, %both_zero : i1
+            \\
+        );
+        try w.writeAll(
+            \\  %flag = spirv.mlir.addressof @linea_replay_exact : !spirv.ptr<i1, Private>
+            \\  %before = spirv.Load "Private" %flag : i1
+            \\
+        );
+        try w.print("  %after = spirv.LogicalAnd %before, %{s} : i1\n", .{if (mask_guard) "accepted" else "safe"});
+        try w.writeAll("  spirv.Store \"Private\" %flag, %after : i1\n");
+        try w.print("  %computed = spirv.FunctionCall @linea_native_f32_{s}(%a, %b) : (i32, i32) -> {s}\n", .{ name, result });
+        try w.print("  spirv.ReturnValue %computed : {s}\n}}\n", .{result});
+    }
+}
+
 fn writeGuard(w: *std.Io.Writer, op: Operation) !void {
     if (op.eitherOperandMask()) |mask| {
         try w.print("  %mask = spirv.Constant {d} : i32\n", .{mask});
