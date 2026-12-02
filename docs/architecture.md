@@ -2845,9 +2845,14 @@ table and selectors return zero for a missing entry; the library maps that to
 `GpuError.UnsupportedFunction` without changing source acceptance or running a
 CPU fallback.
 
-Float32 values travel as raw `i32` bits and Boolean registers as `i1`. Local
-slots use Function-storage memrefs; Boolean slots use `i32`, encoded and decoded
-at their stores and loads. Every admitted kernel has a portable image that uses
+Device buffer transfers and launch wrappers carry raw `i32` bits. Qualified
+native images use `f32` for ordinary Float32 function parameters, results,
+local variables and private aggregate elements. Bitcasts bridge the launch
+wrappers, explicit bit operations and strict arithmetic helpers. Local slots
+use Function-storage memrefs. Boolean registers use `i1` and their slots use
+`i32`, encoded and decoded at stores and loads.
+
+Every admitted kernel has a portable image with raw-word working values and
 the integer binary32 reference in `gpu/float32.mlir`. Kernels with addition,
 subtraction, multiplication or comparisons also get two device-specific
 arithmetic profiles from `gpu/arithmetic.zig`. Both request Float32
@@ -2868,7 +2873,7 @@ negation flips the sign bit. Matrix products call strict
 multiply and add separately. Reduction uses the fixed strided/halving order
 specified in the language definition, with explicit absent-lane state.
 
-Whole-array Float32 arithmetic uses ordinary scalar MIR and the same word
+Whole-array Float32 arithmetic uses ordinary scalar MIR and the same private
 storage and aggregate call ABI. Device admission checks the generated counted
 loop and its index witnesses, scalar operations, and the source and destination
 extents. Each loop writes independent elements using the strict Float32

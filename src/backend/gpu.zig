@@ -116,9 +116,20 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
         }
     } else false;
     const helper_prefix: []const u8 = if (proven) "native_" else if (replay and helper != .div) "replay_" else "";
-    try w.print("      %v{d} = spirv.FunctionCall @linea_{s}f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{
-        inst.index(), helper_prefix, @tagName(helper), pair.lhs.index(), pair.rhs.index(), helper.result(),
+    const n = inst.index();
+    if (profile == .software) {
+        try w.print("      %v{d} = spirv.FunctionCall @linea_{s}f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{
+            n, helper_prefix, @tagName(helper), pair.lhs.index(), pair.rhs.index(), helper.result(),
+        });
+        return;
+    }
+    try w.print("      %left_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, pair.lhs.index() });
+    try w.print("      %right_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, pair.rhs.index() });
+    const returns_float = f.typeOf(inst) == .f32;
+    try w.print("      %{s}{d} = spirv.FunctionCall @linea_{s}f32_{s}(%left_bits{d}, %right_bits{d}) : (i32, i32) -> {s}\n", .{
+        if (returns_float) "result_bits" else "v", n, helper_prefix, @tagName(helper), n, n, helper.result(),
     });
+    if (returns_float) try w.print("      %v{d} = arith.bitcast %result_bits{d} : i32 to f32\n", .{ n, n });
 }
 
 fn writeHelperImports(w: *std.Io.Writer, helpers: std.EnumSet(Helper)) !void {
@@ -251,15 +262,16 @@ fn aggregate(module: *const Module, ty: TypeId) bool {
     return !scalar(ty) and numericWords(module, ty) != null;
 }
 
-fn writeBufferType(w: *std.Io.Writer, module: *const Module, ty: TypeId) !void {
-    try w.print("memref<{d}xi32, #spirv.storage_class<Function>>", .{slotWords(module, ty)});
+fn writeBufferType(w: *std.Io.Writer, module: *const Module, ty: TypeId, profile: Profile) !void {
+    const element = if (aggregate(module, ty)) TypeId.f32 else ty;
+    try w.print("memref<{d}x{s}, #spirv.storage_class<Function>>", .{ slotWords(module, ty), storageScalarType(element, profile) });
 }
 
-fn writeAbiType(w: *std.Io.Writer, module: *const Module, ty: TypeId) !void {
+fn writeAbiType(w: *std.Io.Writer, module: *const Module, ty: TypeId, profile: Profile) !void {
     if (aggregate(module, ty))
-        try w.print("memref<{d}xi32, #spirv.storage_class<Function>>", .{slotWords(module, ty)})
+        try writeBufferType(w, module, ty, profile)
     else
-        try w.writeAll(gpuType(ty));
+        try w.writeAll(gpuType(ty, profile));
 }
 
 fn slotWords(module: *const Module, ty: TypeId) u32 {
@@ -319,8 +331,12 @@ fn abiOperand(module: *const Module, f: *const Mir, addresses: []const ?Address,
     return source.canCopy(.{ .buffer = destination }, module, f, ty);
 }
 
-fn gpuType(ty: TypeId) []const u8 {
-    return if (ty == .bool_) "i1" else "i32";
+fn gpuType(ty: TypeId, profile: Profile) []const u8 {
+    return if (ty == .bool_) "i1" else storageScalarType(ty, profile);
+}
+
+fn storageScalarType(ty: TypeId, profile: Profile) []const u8 {
+    return if (ty == .f32 and profile != .software) "f32" else "i32";
 }
 
 const Plan = struct {
@@ -552,18 +568,32 @@ fn prepareReplay(plan: *Plan) !bool {
     return loop;
 }
 
+fn writeNativeEntry(w: *std.Io.Writer, root: FunctionId, binary: bool) !void {
+    try w.print("    func.func @linea_native_entry(%a: i32{s}) -> i32 {{\n", .{if (binary) ", %b: i32" else ""});
+    try w.writeAll("      %x = arith.bitcast %a : i32 to f32\n");
+    if (binary) try w.writeAll("      %y = arith.bitcast %b : i32 to f32\n");
+    try w.print("      %value = func.call @linea_dev{d}(%x{s}) : (f32{s}) -> f32\n", .{
+        root.index(), if (binary) ", %y" else "", if (binary) ", f32" else "",
+    });
+    try w.writeAll("      %bits = arith.bitcast %value : f32 to i32\n      return %bits : i32\n    }\n");
+}
+
 fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId) !void {
     try w.print(
         \\    func.func @linea_replayed_kernel(%a: i32, %b: i32) -> i32 {{
         \\      spirv.FunctionCall @linea_replay_begin() : () -> ()
-        \\      %candidate = func.call @linea_replay_dev{d}(%a, %b) : (i32, i32) -> i32
+        \\      %x = arith.bitcast %a : i32 to f32
+        \\      %y = arith.bitcast %b : i32 to f32
+        \\      %candidate = func.call @linea_replay_dev{d}(%x, %y) : (f32, f32) -> f32
         \\      %exact = spirv.FunctionCall @linea_replay_can_continue() : () -> i1
         \\      cf.cond_br %exact, ^valid, ^fallback
         \\    ^valid:
-        \\      return %candidate : i32
+        \\      %candidate_bits = arith.bitcast %candidate : f32 to i32
+        \\      return %candidate_bits : i32
         \\    ^fallback:
-        \\      %result = func.call @linea_dev{d}(%a, %b) : (i32, i32) -> i32
-        \\      return %result : i32
+        \\      %result = func.call @linea_dev{d}(%x, %y) : (f32, f32) -> f32
+        \\      %result_bits = arith.bitcast %result : f32 to i32
+        \\      return %result_bits : i32
         \\    }}
         \\
     , .{ root.index(), root.index() });
@@ -642,9 +672,12 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             .reduce => @embedFile("gpu/reduce.mlir"),
             .matmul => @embedFile("gpu/matmul.mlir"),
         };
-        try writeEntryTemplate(gpa, w, template, name.written());
+        const native_entry = staged and profile != .software;
+        if (native_entry) try writeNativeEntry(w, root, kind == .reduce);
+        const entry = if (native_entry) "@linea_native_entry" else name.written();
+        try writeEntryTemplate(gpa, w, template, entry);
         if (kind == .reduce)
-            try writeEntryTemplate(gpa, w, @embedFile("gpu/binary_map.mlir"), if (replay) "@linea_replayed_kernel" else name.written());
+            try writeEntryTemplate(gpa, w, @embedFile("gpu/binary_map.mlir"), if (replay) "@linea_replayed_kernel" else entry);
         const entries: []const []const u8 = switch (kind) {
             .map => &.{"linea_map"},
             .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip" },
@@ -673,13 +706,13 @@ fn writeDeclaration(w: *std.Io.Writer, module: *const Module, id: FunctionId, pr
     try w.writeByte('(');
     for (0..f.param_count) |i| {
         if (i != 0) try w.writeAll(", ");
-        try writeAbiType(w, module, f.locals[i]);
+        try writeAbiType(w, module, f.locals[i], .software);
     }
     if (aggregate(module, f.return_type)) {
         if (f.param_count != 0) try w.writeAll(", ");
-        try writeAbiType(w, module, f.return_type);
+        try writeAbiType(w, module, f.return_type, .software);
     }
-    try w.print(") -> {s} attributes {{linkage_attributes = #spirv.linkage_attributes<linkage_name = \"", .{if (aggregate(module, f.return_type)) "()" else gpuType(f.return_type)});
+    try w.print(") -> {s} attributes {{linkage_attributes = #spirv.linkage_attributes<linkage_name = \"", .{if (aggregate(module, f.return_type)) "()" else gpuType(f.return_type, .software)});
     if (projection) |view| {
         if (view.display_names) |names| {
             if (names[id.index()]) |name| {
@@ -692,7 +725,7 @@ fn writeDeclaration(w: *std.Io.Writer, module: *const Module, id: FunctionId, pr
     try w.print("linea_dev{d}\", linkage_type = <Import>>}}\n", .{id.index()});
 }
 
-fn writeBufferCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, prefix: []const u8, source: Buffer, source_offset: ?InstId, destination: Buffer, destination_offset: ?InstId, words: u32) !void {
+fn writeBufferCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, prefix: []const u8, source: Buffer, source_offset: ?InstId, destination: Buffer, destination_offset: ?InstId, words: u32, profile: Profile) !void {
     if (words == 0) return;
     var source_name: [96]u8 = undefined;
     var destination_name: [96]u8 = undefined;
@@ -706,19 +739,19 @@ fn writeBufferCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, pref
     try w.print("        %{s}_value = memref.load ", .{prefix});
     try source.write(w);
     try w.print("[%{s}_from] : ", .{prefix});
-    try writeBufferType(w, module, source.ty(f));
+    try writeBufferType(w, module, source.ty(f), profile);
     try w.print("\n        memref.store %{s}_value, ", .{prefix});
     try destination.write(w);
     try w.print("[%{s}_to] : ", .{prefix});
-    try writeBufferType(w, module, destination.ty(f));
+    try writeBufferType(w, module, destination.ty(f), profile);
     try w.writeAll("\n      }\n");
 }
 
-fn writeCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, body: Body, inst: InstId) !void {
+fn writeCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, body: Body, inst: InstId, profile: Profile) !void {
     const pair = f.binaryOf(inst);
     var name: [64]u8 = undefined;
     const prefix = try std.fmt.bufPrint(&name, "copy{d}", .{inst.index()});
-    try writeBufferCopy(w, module, f, prefix, body.addresses[pair.rhs.index()].?.buffer, pair.rhs, body.addresses[pair.lhs.index()].?.buffer, pair.lhs, numericWords(module, f.typeOf(inst)).?);
+    try writeBufferCopy(w, module, f, prefix, body.addresses[pair.rhs.index()].?.buffer, pair.rhs, body.addresses[pair.lhs.index()].?.buffer, pair.lhs, numericWords(module, f.typeOf(inst)).?, profile);
 }
 
 fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, replay: bool) !void {
@@ -729,37 +762,42 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
     for (0..f.param_count) |i| {
         if (i != 0) try w.writeAll(", ");
         try w.print("%{s}{d}: ", .{ if (aggregate(module, f.locals[i])) "s" else "p", i });
-        try writeAbiType(w, module, f.locals[i]);
+        try writeAbiType(w, module, f.locals[i], profile);
     }
     if (aggregate(module, f.return_type)) {
         if (f.param_count != 0) try w.writeAll(", ");
         try w.writeAll("%result: ");
-        try writeAbiType(w, module, f.return_type);
+        try writeAbiType(w, module, f.return_type, profile);
     }
-    try w.print(") -> {s} {{\n", .{if (aggregate(module, f.return_type)) "()" else gpuType(f.return_type)});
+    try w.print(") -> {s} {{\n", .{if (aggregate(module, f.return_type)) "()" else gpuType(f.return_type, profile)});
     try w.writeAll("      %slot_index = arith.constant 0 : index\n");
     try w.writeAll("      %word_bytes = arith.constant 4 : i32\n      %index_one = arith.constant 1 : index\n");
     for (f.locals, 0..) |ty, i| {
         if (i < f.param_count and aggregate(module, ty)) continue;
-        try w.print("      %s{d} = memref.alloca() : memref<{d}xi32, #spirv.storage_class<Function>>\n", .{ i, slotWords(module, ty) });
+        try w.print("      %s{d} = memref.alloca() : ", .{i});
+        try writeBufferType(w, module, ty, profile);
+        try w.writeByte('\n');
     }
     for (body.blocks) |block| for (f.instsOf(block)) |inst| {
         if (f.tagOf(inst) != .call) continue;
         if (aggregate(module, f.typeOf(inst))) {
             try w.print("      %r{d} = memref.alloca() : ", .{inst.index()});
-            try writeAbiType(w, module, f.typeOf(inst));
+            try writeAbiType(w, module, f.typeOf(inst), profile);
             try w.writeByte('\n');
         }
         for (f.callOf(inst).args, 0..) |arg, i| if (aggregate(module, f.typeOf(arg))) {
             try w.print("      %arg{d}_{d} = memref.alloca() : ", .{ inst.index(), i });
-            try writeAbiType(w, module, f.typeOf(arg));
+            try writeAbiType(w, module, f.typeOf(arg), profile);
             try w.writeByte('\n');
         };
     };
     for (0..f.param_count) |i| {
         if (aggregate(module, f.locals[i])) continue;
-        if (f.locals[i] == .bool_) try w.print("      %encoded_p{d} = arith.extui %p{d} : i1 to i32\n", .{ i, i });
-        try w.print("      memref.store %{s}{d}, %s{d}[%slot_index] : memref<1xi32, #spirv.storage_class<Function>>\n", .{ if (f.locals[i] == .bool_) "encoded_p" else "p", i, i });
+        const ty = f.locals[i];
+        if (ty == .bool_) try w.print("      %encoded_p{d} = arith.extui %p{d} : i1 to i32\n", .{ i, i });
+        try w.print("      memref.store %{s}{d}, %s{d}[%slot_index] : ", .{ if (ty == .bool_) "encoded_p" else "p", i, i });
+        try writeBufferType(w, module, ty, profile);
+        try w.writeByte('\n');
     }
     try w.print("      cf.br ^b{d}\n", .{f.entry.index()});
     for (body.blocks) |block| {
@@ -771,6 +809,9 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     if (f.typeOf(inst) == .unit) continue;
                     if (f.typeOf(inst) == .bool_) {
                         try w.print("      %v{d} = arith.constant {s}\n", .{ n, if (f.constantOf(inst) == 0) "false" else "true" });
+                    } else if (f.typeOf(inst) == .f32 and profile != .software) {
+                        const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(inst))));
+                        try w.print("      %v{d} = arith.constant 0x{X:0>8} : f32\n", .{ n, bits });
                     } else {
                         const bits: i32 = if (f.typeOf(inst) == .u64 or f.typeOf(inst) == .u32)
                             @bitCast(@as(u32, @intCast(f.constantOf(inst))))
@@ -788,13 +829,21 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     if (f.typeOf(inst) == .bool_) {
                         try w.print("      %loaded{d} = memref.load %s{d}[%slot_index] : memref<1xi32, #spirv.storage_class<Function>>\n", .{ n, local.index() });
                         try w.print("      %zero{d} = arith.constant 0 : i32\n      %v{d} = arith.cmpi ne, %loaded{d}, %zero{d} : i32\n", .{ n, n, n, n });
-                    } else try w.print("      %v{d} = memref.load %s{d}[%slot_index] : memref<1xi32, #spirv.storage_class<Function>>\n", .{ n, local.index() });
+                    } else {
+                        const ty = f.typeOf(inst);
+                        try w.print("      %v{d} = memref.load %s{d}[%slot_index] : ", .{ n, local.index() });
+                        try writeBufferType(w, module, ty, profile);
+                        try w.writeByte('\n');
+                    }
                 },
                 .store => {
                     const store = f.storeOf(inst);
-                    const boolean = f.locals[store.local.index()] == .bool_;
+                    const ty = f.locals[store.local.index()];
+                    const boolean = ty == .bool_;
                     if (boolean) try w.print("      %encoded{d} = arith.extui %v{d} : i1 to i32\n", .{ n, store.value.index() });
-                    try w.print("      memref.store %{s}{d}, %s{d}[%slot_index] : memref<1xi32, #spirv.storage_class<Function>>\n", .{ if (boolean) "encoded" else "v", if (boolean) n else store.value.index(), store.local.index() });
+                    try w.print("      memref.store %{s}{d}, %s{d}[%slot_index] : ", .{ if (boolean) "encoded" else "v", if (boolean) n else store.value.index(), store.local.index() });
+                    try writeBufferType(w, module, ty, profile);
+                    try w.writeByte('\n');
                 },
                 .add, .sub, .mul, .div, .rem => {
                     const binary = f.binaryOf(inst);
@@ -823,7 +872,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     try w.print("      %index{d} = arith.index_castui %a{d} : i32 to index\n      %v{d} = memref.load ", .{ n, pointer.index(), n });
                     try address.buffer.write(w);
                     try w.print("[%index{d}] : ", .{n});
-                    try writeBufferType(w, module, address.buffer.ty(f));
+                    try writeBufferType(w, module, address.buffer.ty(f), profile);
                     try w.writeByte('\n');
                 },
                 .store_indirect => {
@@ -832,21 +881,34 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     try w.print("      %index{d} = arith.index_castui %a{d} : i32 to index\n      memref.store %v{d}, ", .{ n, pair.lhs.index(), pair.rhs.index() });
                     try address.buffer.write(w);
                     try w.print("[%index{d}] : ", .{n});
-                    try writeBufferType(w, module, address.buffer.ty(f));
+                    try writeBufferType(w, module, address.buffer.ty(f), profile);
                     try w.writeByte('\n');
                 },
-                .copy_value, .move_value => try writeCopy(w, module, f, body, inst),
+                .copy_value, .move_value => try writeCopy(w, module, f, body, inst, profile),
                 .check => {
                     const value = f.checkOf(inst).value;
-                    try w.print("      %v{d} = arith.ori %v{d}, %v{d} : {s}\n", .{ n, value.index(), value.index(), gpuType(f.typeOf(inst)) });
+                    try w.print("      %v{d} = arith.ori %v{d}, %v{d} : {s}\n", .{ n, value.index(), value.index(), gpuType(f.typeOf(inst), profile) });
                 },
                 .neg => {
-                    try w.print("      %sign{d} = arith.constant -2147483648 : i32\n      %v{d} = arith.xori %v{d}, %sign{d} : i32\n", .{ n, n, f.unaryOf(inst).index(), n });
+                    const input = f.unaryOf(inst).index();
+                    try w.print("      %sign{d} = arith.constant -2147483648 : i32\n", .{n});
+                    if (profile == .software) {
+                        try w.print("      %v{d} = arith.xori %v{d}, %sign{d} : i32\n", .{ n, input, n });
+                    } else {
+                        try w.print("      %input_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, input });
+                        try w.print("      %toggled{d} = arith.xori %input_bits{d}, %sign{d} : i32\n", .{ n, n, n });
+                        try w.print("      %v{d} = arith.bitcast %toggled{d} : i32 to f32\n", .{ n, n });
+                    }
                 },
                 .bit_cast => {
-                    // Float32 and UInt32 already use the same raw i32 encoding.
-                    const input = f.unaryOf(inst).index();
-                    try w.print("      %v{d} = arith.ori %v{d}, %v{d} : i32\n", .{ n, input, input });
+                    const input = f.unaryOf(inst);
+                    if (profile == .software) {
+                        try w.print("      %v{d} = arith.ori %v{d}, %v{d} : i32\n", .{ n, input.index(), input.index() });
+                    } else {
+                        try w.print("      %v{d} = arith.bitcast %v{d} : {s} to {s}\n", .{
+                            n, input.index(), gpuType(f.typeOf(input), profile), gpuType(f.typeOf(inst), profile),
+                        });
+                    }
                 },
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                     const binary = f.binaryOf(inst);
@@ -854,7 +916,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     if (f.typeOf(binary.lhs) == .f32) {
                         try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay);
                     } else {
-                        try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs)) });
+                        try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs), profile) });
                     }
                 },
                 .call => {
@@ -863,7 +925,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     for (call.args, 0..) |arg, i| if (aggregate(module, f.typeOf(arg))) {
                         var name: [64]u8 = undefined;
                         const prefix = try std.fmt.bufPrint(&name, "call{d}_arg{d}", .{ n, i });
-                        try writeBufferCopy(w, module, f, prefix, body.addresses[arg.index()].?.buffer, arg, .{ .argument = .{ .call = inst, .index = @intCast(i) } }, null, numericWords(module, f.typeOf(arg)).?);
+                        try writeBufferCopy(w, module, f, prefix, body.addresses[arg.index()].?.buffer, arg, .{ .argument = .{ .call = inst, .index = @intCast(i) } }, null, numericWords(module, f.typeOf(arg)).?, profile);
                     };
                     if (aggregate(module, f.typeOf(inst)))
                         try w.writeAll("      func.call ")
@@ -885,13 +947,13 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     try w.writeAll(") : (");
                     for (call.args, 0..) |arg, i| {
                         if (i != 0) try w.writeAll(", ");
-                        try writeAbiType(w, module, f.typeOf(arg));
+                        try writeAbiType(w, module, f.typeOf(arg), profile);
                     }
                     if (aggregate(module, f.typeOf(inst))) {
                         if (call.args.len != 0) try w.writeAll(", ");
-                        try writeAbiType(w, module, f.typeOf(inst));
+                        try writeAbiType(w, module, f.typeOf(inst), profile);
                     }
-                    try w.print(") -> {s}\n", .{if (aggregate(module, f.typeOf(inst))) "()" else gpuType(f.typeOf(inst))});
+                    try w.print(") -> {s}\n", .{if (aggregate(module, f.typeOf(inst))) "()" else gpuType(f.typeOf(inst), profile)});
                     if (aggregate(module, f.typeOf(inst))) try w.print("      %a{d} = arith.constant 0 : i32\n", .{n});
                 },
                 else => unreachable,
@@ -903,9 +965,9 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 const value = f.unaryOf(term);
                 var name: [64]u8 = undefined;
                 const prefix = try std.fmt.bufPrint(&name, "return{d}", .{term.index()});
-                try writeBufferCopy(w, module, f, prefix, body.addresses[value.index()].?.buffer, value, .output, null, numericWords(module, f.return_type).?);
+                try writeBufferCopy(w, module, f, prefix, body.addresses[value.index()].?.buffer, value, .output, null, numericWords(module, f.return_type).?, profile);
                 try w.writeAll("      return\n");
-            } else try w.print("      return %v{d} : {s}\n", .{ f.unaryOf(term).index(), gpuType(f.return_type) }),
+            } else try w.print("      return %v{d} : {s}\n", .{ f.unaryOf(term).index(), gpuType(f.return_type, profile) }),
             .jump => try w.print("      cf.br ^b{d}\n", .{f.targetOf(term).index()}),
             .branch => {
                 const branch = f.branchOf(term);

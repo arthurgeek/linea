@@ -279,3 +279,27 @@ listed under bounded replay. Keep the initial viewports at their defaults.
 The retained Vulkan reset measurement separates shader execution from
 allocation and dispatch overhead. At Retina size, the CPU spends about
 5 ms converting the downloaded escape counts into RGBA in either viewport.
+
+## Typed native working values
+
+Qualified native images carry Float32 through ordinary functions, loop slots
+and private arrays. The tensor ABI and exact arithmetic helpers still carry
+bits. The emission transcript checks actual guarded images. The replay fixture
+and the wide aggregate fixture check subnormals, signed zero and NaN payloads
+on the M1 Pro.
+
+A paired test of equivalent shaders used the same resident buffers, dispatch
+shape, retained pipelines and input words. Each median covers 33 submissions.
+The polynomial is an unrelated 16-step multiply/add recurrence. Results
+matched bit for bit for all 2,949,120 elements in each comparison.
+
+| Workload | Word representation, ms | Native Float32, ms |
+| --- | ---: | ---: |
+| Mandelbrot reset, 1920 × 1536 | 1.707 | 1.642 |
+| Mandelbrot maximum-zoom boundary, 1920 × 1536 | 6.267 | 6.276 |
+| Polynomial, 2,949,120 input pairs | 1.453 | 1.426 |
+
+An isolated memory-to-register pass before structured lowering produced
+Float32 phi instructions in the recurrence. The paired boundary measurement
+rose from 6.206 to 7.227 ms despite matching all result bits. This pass is
+excluded from the production pipeline pending analysis of that cost.
