@@ -620,3 +620,24 @@ dispatch trials on a separate 64-round affine recurrence matched all
 2,949,120 result words in each pair. The median of run medians was 3.983 ms
 before and 3.949 ms after, with individual differences in both directions.
 This workload did not show a repeatable dispatch speedup.
+
+### Exact multiplication by one
+
+Multiplication by `1.0` or `-1.0` uses integer bits and does not enter the
+denormal guard. The hardware regression covers signed zeros, infinities,
+subnormals and signaling and quiet NaNs. It also verifies that a later
+multiplication still replays when its operand needs exact subnormal handling.
+
+Three paired M1 Pro trials mapped multiplication by `-1.0` over resident
+inputs. After four warmups, each variant ran 129 times per trial. All
+2,949,120 result words matched in every pair. Median dispatch time was
+0.415 to 0.410 ms for normal inputs and 0.743 to 0.442 ms for subnormal inputs.
+
+### Reset palette loop control
+
+A scratch copy used an explicit unsigned counter in the same palette loop.
+Three alternating pairs of 65-frame profiles reduced median palette time
+from 5.155 to 4.558 ms. ARM64 assembly removed the iterator's per-element
+stack stores and descending control path. This measures the potential of
+counted-loop lowering for an unsigned range starting at zero. The renderer
+still uses its original range loop.
