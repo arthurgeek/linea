@@ -598,3 +598,25 @@ maximum-zoom boundary those stages fell from 5.090 to 4.593 ms and 1.221 to
 Median profiled frame time fell from 9.019 to 7.507 ms at reset and from
 11.599 to 10.171 ms at the boundary. These timings include instrumentation
 and exclude SDL.
+
+The complete-frame comparison on `ad2b3434` gave the following median of
+three run medians and median of three p90 values at 1920 × 1536:
+
+| Viewport | GPU median, ms | SIMD median, ms | GPU p90, ms | SIMD p90, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 5.224 | 2.719 | 5.996 | 3.208 |
+| Maximum-zoom boundary | 8.521 | 10.447 | 16.185 | 11.797 |
+
+Compiler work overlapped the first pair, whose GPU medians were 6.897 ms
+at reset and 16.886 ms at the boundary. The other two GPU boundary medians
+were 8.521 and 8.192 ms. The native fault, GPU and CPU-only gates passed.
+
+### Reuse of one multiplication operand proof
+
+Guarded replay uses the existing one-operand guard when only one operand
+still needs checking. The SPIR-V regression checks this path and hardware
+results cover subnormal inputs that must still trigger replay. Nine paired
+dispatch trials on a separate 64-round affine recurrence matched all
+2,949,120 result words in each pair. The median of run medians was 3.983 ms
+before and 3.949 ms after, with individual differences in both directions.
+This workload did not show a repeatable dispatch speedup.
