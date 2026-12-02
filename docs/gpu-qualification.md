@@ -1072,3 +1072,19 @@ dispatch medians were 0.635 and 0.700 ms. Exterior present medians
 also rose while dispatch time fell. The presentation cadence includes
 these host and compositor effects. The retained-buffer Vulkan trials
 isolate the shader change independently.
+
+### Production replay failure mask
+
+Guarded replay now combines failed predicates with integer OR. Loop
+headers and the publication check test for zero. This keeps the same
+predicates and exact fallback while removing logical short-circuit
+accumulation from generated shaders.
+
+Three alternating Vulkan trials used the same retained buffers, with 129
+submissions per image and exact equality across 2,949,120 raw output
+words in each pair. Median submission-and-wait time moved from 1.585
+to 1.508 ms at reset and from 5.159 to 5.035 ms at the maximum-zoom
+boundary. The medians of the boundary minima were 3.058 and 3.029 ms,
+so the effect was small. The independent recurrence moved from 1.615
+to 1.560 ms on ordinary inputs and from 3.298 to 3.167 ms on subnormal
+inputs. The shader and raw-bit regressions passed.

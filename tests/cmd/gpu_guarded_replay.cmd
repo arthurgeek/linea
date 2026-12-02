@@ -55,3 +55,10 @@ arithmetic operations. Their exact software fallback still takes raw words.
   $ grep -Eq '%linea_guarded_f32_mul = OpFunction %float ' guarded-fma.dis
   $ grep -Eq '%linea_replay_f32_mul_scale = OpFunction %float ' guarded-fma.dis
   $ grep -Eq '%linea_soft_f32_mul = OpFunction %uint ' guarded-fma.dis
+
+Guard results accumulate in an invocation-local integer failure mask. The
+shader tests that mask at loop headers and before publishing the result.
+
+  $ grep -Eq '%linea_replay_failures = OpVariable %_ptr_Private_uint Private' guarded-fma.dis
+  $ awk '/^%linea_replay_f32_mul = OpFunction / { body = 1 } body && /OpBitwiseOr %uint/ { sticky = 1 } /OpFunctionEnd/ { body = 0 } END { exit !sticky }' guarded-fma.dis
+  $ awk '/^%linea_replay_can_continue = OpFunction / { body = 1 } body && /OpIEqual %bool/ { checked = 1 } /OpFunctionEnd/ { body = 0 } END { exit !checked }' guarded-fma.dis

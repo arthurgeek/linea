@@ -2970,11 +2970,11 @@ inputs for diagnosis.
 Guarded unary, uniform and binary maps can accumulate arithmetic proofs across
 an entire scalar invocation. The emitter admits this form when every reachable
 helper is pure scalar code and each cyclic helper has a single header that can
-take an existing loop exit. Native operations accumulate their proofs in an
-invocation-local flag. Each verified header exits if that flag is false,
-so a value computed outside the proof cannot enter an unbounded loop. A
-false flag discards the result and reexecutes the original arguments through
-the individually guarded implementation. Division uses the strict helper
+take an existing loop exit. Native operations accumulate failures in an
+invocation-local integer mask. Each verified header exits if the mask is
+nonzero, so a value computed outside the proof cannot enter an unbounded
+loop. A nonzero mask discards the result and reexecutes the original
+arguments through the individually guarded implementation. Division uses the strict helper
 throughout. Reduction continues to use the original binary body.
 
 An admitted replay loop can store a Float32 counter in an integer slot.

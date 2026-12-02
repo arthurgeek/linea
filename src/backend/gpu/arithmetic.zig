@@ -122,13 +122,7 @@ fn writeScaleHelper(w: *std.Io.Writer, replay: bool, suffix: []const u8) !void {
         \\
     );
     if (replay) {
-        try w.writeAll(
-            \\  %flag = spirv.mlir.addressof @linea_replay_exact : !spirv.ptr<i1, Private>
-            \\  %prior = spirv.Load "Private" %flag : i1
-            \\  %valid = spirv.LogicalAnd %prior, %safe : i1
-            \\  spirv.Store "Private" %flag, %valid : i1
-            \\
-        );
+        try writeReplayFailure(w, "safe");
     } else {
         try w.writeAll(
             \\  spirv.mlir.selection {
@@ -250,22 +244,38 @@ fn writeOperandBits(w: *std.Io.Writer) !void {
 
 pub fn writeReplayHelpers(w: *std.Io.Writer) !void {
     try w.writeAll(
-        \\spirv.GlobalVariable @linea_replay_exact : !spirv.ptr<i1, Private>
+        \\spirv.GlobalVariable @linea_replay_failures : !spirv.ptr<i32, Private>
         \\spirv.func @linea_replay_begin() "None" attributes {sym_visibility = "private"} {
-        \\  %flag = spirv.mlir.addressof @linea_replay_exact : !spirv.ptr<i1, Private>
-        \\  %initial = spirv.Constant true
-        \\  spirv.Store "Private" %flag, %initial : i1
+        \\  %flag = spirv.mlir.addressof @linea_replay_failures : !spirv.ptr<i32, Private>
+        \\  %initial = spirv.Constant 0 : i32
+        \\  spirv.Store "Private" %flag, %initial : i32
         \\  spirv.Return
         \\}
         \\spirv.func @linea_replay_can_continue() -> i1 "None" attributes {sym_visibility = "private"} {
-        \\  %flag = spirv.mlir.addressof @linea_replay_exact : !spirv.ptr<i1, Private>
-        \\  %valid = spirv.Load "Private" %flag : i1
+        \\  %flag = spirv.mlir.addressof @linea_replay_failures : !spirv.ptr<i32, Private>
+        \\  %failed = spirv.Load "Private" %flag : i32
+        \\  %zero = spirv.Constant 0 : i32
+        \\  %valid = spirv.IEqual %failed, %zero : i32
         \\  spirv.ReturnValue %valid : i1
         \\}
         \\
     );
     for (std.enums.values(Operation)) |op| try writeReplayOperation(w, op, "");
     try writeScaleHelper(w, true, "");
+}
+
+/// A rejected predicate contributes a bit which later operations cannot clear.
+fn writeReplayFailure(w: *std.Io.Writer, predicate: []const u8) !void {
+    try w.print(
+        \\  %replay_zero = spirv.Constant 0 : i32
+        \\  %replay_one = spirv.Constant 1 : i32
+        \\  %failure = spirv.Select %{s}, %replay_zero, %replay_one : i1, i32
+        \\  %flag = spirv.mlir.addressof @linea_replay_failures : !spirv.ptr<i32, Private>
+        \\  %before = spirv.Load "Private" %flag : i32
+        \\  %after = spirv.BitwiseOr %before, %failure : i32
+        \\  spirv.Store "Private" %flag, %after : i32
+        \\
+    , .{predicate});
 }
 
 fn writeReplayOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !void {
@@ -281,13 +291,7 @@ fn writeReplayOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !v
         \\  %accepted = spirv.LogicalOr %safe, %both_zero : i1
         \\
     );
-    try w.writeAll(
-        \\  %flag = spirv.mlir.addressof @linea_replay_exact : !spirv.ptr<i1, Private>
-        \\  %before = spirv.Load "Private" %flag : i1
-        \\
-    );
-    try w.print("  %after = spirv.LogicalAnd %before, %{s} : i1\n", .{if (mask_guard) "accepted" else "safe"});
-    try w.writeAll("  spirv.Store \"Private\" %flag, %after : i1\n");
+    try writeReplayFailure(w, if (mask_guard) "accepted" else "safe");
     try w.print("  %computed = spirv.FunctionCall @linea_native_f32_{s}{s}(%x, %y) : (f32, f32) -> {s}\n", .{ name, suffix, result });
     try w.print("  spirv.ReturnValue %computed : {s}\n}}\n", .{result});
 }
