@@ -424,3 +424,17 @@ same buffers, pipeline reuse and dispatch dimensions. Every pair matched all
 | Mandelbrot reset, 1920 × 1536 | 2.579 | 2.173 |
 | Mandelbrot maximum-zoom boundary, 1920 × 1536 | 5.657 | 4.752 |
 | Branching classification, 2,949,120 pairs | 0.647 | 0.638 |
+
+For complete RGBA frames, three runs of each Retina viewport reused the
+coordinates and included dispatch, download, and CPU coloring. The source
+was unchanged outside scratch copies for the 1920 × 1536 dimensions and
+boundary coordinates. Both views matched the CPU pixel for pixel. These are
+medians of the reported iteration times and exclude SDL upload and presentation.
+
+| Viewport | GPU before, ms | GPU after, ms | SIMD after, ms |
+| --- | ---: | ---: | ---: |
+| Reset | 13.733 | 12.923 | 3.935 |
+| Maximum-zoom boundary | 21.103 | 20.851 | 15.852 |
+
+The complete-frame gains were smaller than the dispatch gains. The GPU
+path remains slower than SIMD at both Retina viewports.
