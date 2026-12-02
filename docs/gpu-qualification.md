@@ -555,3 +555,12 @@ scaled addressing for the load and store. Three paired 65-frame profiles
 put the palette pass at 5.202 ms on reset and 5.195 ms at the boundary, down
 from 5.812 and 5.831 ms respectively. Both full frames matched the CPU pixel
 for pixel with the storage-checking runtime.
+
+Three isolated full-frame runs on `de932418` used the same M1 Pro,
+viewports, dimensions and timing boundary as the earlier comparison.
+These are medians of the run medians and medians of their p90 values.
+
+| Viewport | GPU median, ms | SIMD median, ms | GPU p90, ms | SIMD p90, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 6.859 | 2.700 | 7.606 | 3.126 |
+| Maximum-zoom boundary | 9.671 | 10.254 | 10.358 | 12.504 |
