@@ -27,6 +27,19 @@ fn merge_guards(left: Float32, right: Float32) -> Float32 {
     result
 }
 
+fn reuse_one_guard(left: Float32, right: Float32) -> Float32 {
+    var result = Float32(0.0)
+    var round = Float32(0.0)
+    while round < 1.0 {
+        let square = right * right
+        if square >= 0.0 {
+            result = left * right
+        }
+        round = round + 1.0
+    }
+    result
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     let xs = [Float32(3.0), -2.0, Float32.from_bits(1), Float32.from_bits(2147483649), -0.0]
     let ys = [Float32(2.0), 3.0, 2.0, 2.0, 2.0]
@@ -37,12 +50,17 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let merged = left.zip_with(right, merge_guards)?
     defer let actual = gpu.download(reused)?
     defer let other = gpu.download(merged)?
+    defer let partial = left.zip_with(right, reuse_one_guard)?
+    defer let single_guard = gpu.download(partial)?
     for i in UInt64(0)..5 {
         if actual[i].to_bits() != reuse_guards(xs[i], ys[i]).to_bits() {
             return .Ok(1)
         }
         if other[i].to_bits() != merge_guards(xs[i], ys[i]).to_bits() {
             return .Ok(2)
+        }
+        if single_guard[i].to_bits() != reuse_one_guard(xs[i], ys[i]).to_bits() {
+            return .Ok(3)
         }
     }
     .Ok(0)

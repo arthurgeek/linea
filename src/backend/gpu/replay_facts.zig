@@ -7,6 +7,8 @@ const InstId = mir.InstId;
 const BlockId = mir.BlockId;
 const LocalId = mir.LocalId;
 
+pub const CheckedOperands = enum(u2) { none, left, right, both };
+
 pub const Scale = struct {
     literal: InstId,
     other: InstId,
@@ -86,22 +88,23 @@ const Facts = struct {
         };
     }
 
-    fn multiply(self: *Facts, f: *const mir.Mir, inst: InstId) !bool {
+    fn multiply(self: *Facts, f: *const mir.Mir, inst: InstId) !CheckedOperands {
         const pair = f.binaryOf(inst);
         // Passing either guard gives a normal result, zero, infinity or NaN.
         // Scaling by at least one also retains the operand's lower bound.
         var result_floor = normal_minimum;
-        const proven = if (scaleOf(f, inst)) |scale| blk: {
+        const proven: CheckedOperands = if (scaleOf(f, inst)) |scale| blk: {
             const previous = self.threshold(f, scale.other);
             try self.record(scale.other, scale.threshold);
             if (scale.grows_magnitude) result_floor = @max(previous, result_floor);
-            break :blk previous >= scale.threshold;
+            break :blk if (previous >= scale.threshold) .both else .none;
         } else blk: {
             const minimum = arithmetic.multiplication_operand_minimum;
-            const known = self.threshold(f, pair.lhs) >= minimum and self.threshold(f, pair.rhs) >= minimum;
+            const left = self.threshold(f, pair.lhs) >= minimum;
+            const right = self.threshold(f, pair.rhs) >= minimum;
             try self.record(pair.lhs, minimum);
             try self.record(pair.rhs, minimum);
-            break :blk known;
+            break :blk if (left) (if (right) .both else .left) else (if (right) .right else .none);
         };
         try self.record(inst, result_floor);
         return proven;
@@ -113,7 +116,7 @@ const Facts = struct {
 /// Each block and instruction is visited once, with an undo log restoring
 /// path facts before visiting a sibling. Facts rely on the exact flag
 /// staying true. An earlier failed check already commits to exact replay.
-pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId) ![]bool {
+pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId) ![]CheckedOperands {
     const parents = try gpa.alloc(?BlockId, f.blocks.len);
     defer gpa.free(parents);
     @memset(parents, null);
@@ -141,9 +144,9 @@ pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockI
     const thresholds = try gpa.alloc(u32, f.insts.len);
     defer gpa.free(thresholds);
     @memset(thresholds, 0);
-    const proven = try gpa.alloc(bool, f.insts.len);
+    const proven = try gpa.alloc(CheckedOperands, f.insts.len);
     errdefer gpa.free(proven);
-    @memset(proven, false);
+    @memset(proven, .none);
     var facts: Facts = .{ .allocator = gpa, .slots = slots, .origins = origins, .thresholds = thresholds };
     defer facts.undo.deinit(gpa);
 
