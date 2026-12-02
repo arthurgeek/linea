@@ -277,6 +277,20 @@ struct FrameKernel {
     profile: Bool,
 }
 
+fn uniform_escape_rounds(_real: Float32, _imaginary: Float32) -> Float32 {
+    fractal.round_limit()
+}
+
+fn gpu_escape_body(kernel: FrameKernel) -> fn(real: Float32, imaginary: Float32) -> Float32 {
+    if kernel.uniform_limit {
+        return uniform_escape_rounds
+    }
+    if kernel.periodic {
+        return fractal.visible_escape_rounds_periodic
+    }
+    fractal.visible_escape_rounds
+}
+
 fn write_view_rows(inout destination: mem.View[Pixel], axes: FrameAxes, colors: Palette, width: UInt64, first: UInt64, rows: UInt64, kernel: FrameKernel) -> TileTiming {
     if kernel.uniform_limit {
         let started: Option[time.Instant] = if kernel.profile {
@@ -551,8 +565,9 @@ fn show_window(profile: Bool) -> Result[(), DemoError] {
             grids_for = .Some(key)
         }
         let coordinates = borrow grids[0]
+        let escape = gpu_escape_body(kernel)
         let compute = time.Instant.now()
-        defer let image = coordinates.real.zip_with(coordinates.imaginary, fractal.visible_escape_rounds)?
+        defer let image = coordinates.real.zip_with(coordinates.imaginary, escape)?
         let download = time.Instant.now()
         defer let counts = gpu.download(image)?
         let color = time.Instant.now()
@@ -699,6 +714,29 @@ test "distinct escape counts have distinct palette colors" {
         for previous in UInt64(1)..rounds {
             testing.assert(color != escape_rgba(previous), "two escape counts use the same color")?
         }
+    }
+    .Ok(())
+}
+
+test "Mandelbrot GPU shortcuts preserve maximum zoom pixels" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let view = fractal.Viewport { center_real = -0.1225611668766536, center_imaginary = 0.7448617666197442, span = 0.001 }
+    let size = Dimensions { width = 259, height = 207 }
+    defer let axes = frame_coordinates(view, size.width, size.height).unwrap()
+    defer let coordinates = upload_coordinates(device, axes, size).unwrap()
+    defer let ordinary = coordinates.real.zip_with(coordinates.imaginary, fractal.visible_escape_rounds).unwrap()
+    defer let expected = gpu.download(ordinary).unwrap()
+    let proven = frame_kernel(view, size, false)
+    testing.assert(proven.uniform_limit, "the viewport no longer exercises the uniform escape shader")?
+    let periodic = FrameKernel { uniform_limit = false, periodic = true, profile = false }
+    for kernel in [proven, periodic] {
+        defer let image = coordinates.real.zip_with(coordinates.imaginary, gpu_escape_body(kernel)).unwrap()
+        defer let actual = gpu.download(image).unwrap()
+        testing.assert(actual.as_slice() == expected.as_slice(), "a GPU shortcut changed escape counts")?
     }
     .Ok(())
 }
