@@ -15,6 +15,7 @@ int main(void) {
     assert(linea_gpu_wait(0) == -ENODEV);
     assert(linea_gpu_buffer_like(0) == -ENODEV);
     assert(linea_gpu_buffer_sized_like(0, 0) == -ENODEV);
+    assert(linea_gpu_result_buffer_sized_like(0, 0) == -ENODEV);
     assert(linea_gpu_upload(0, 0, 0) == -ENODEV);
     assert(linea_gpu_download(0, 0, 0) == -ENODEV);
     assert(linea_gpu_map(0, 0, 0, 0) == -ENODEV);

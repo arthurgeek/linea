@@ -44,7 +44,7 @@ struct gpu_api {
 #undef FIELD
 };
 
-enum { pipeline_cache_slots = 8, gpu_workgroup_width = 64 };
+enum { pipeline_cache_slots = 8, gpu_workgroup_width = 64, result_cache_limit = 32 * 1024 * 1024 };
 
 struct gpu_pipeline {
     VkDescriptorSetLayout set_layout;
@@ -74,6 +74,7 @@ struct gpu_device {
     struct gpu_pipeline *pipelines[pipeline_cache_slots];
     unsigned next_pipeline;
     unsigned long references;
+    struct gpu_buffer *idle_result; /* guarded by references_lock, owns no device reference */
     struct linea_park storage_changed;
     int terminal;
 };
@@ -86,6 +87,7 @@ struct gpu_buffer {
     unsigned long bytes;
     unsigned long references;
     unsigned long in_flight;
+    int reusable_result;
     struct gpu_arena *arena;
     struct gpu_buffer *block, *next, *reuse_next;
     unsigned long offset, capacity, allocated, cursor;
@@ -114,7 +116,16 @@ static void pipeline_release(struct gpu_device *d, struct gpu_pipeline *p) {
     free(p);
 }
 
+static void buffer_destroy(struct gpu_device *d, struct gpu_buffer *b) {
+    if (!b) return;
+    if (b->mapped) d->api.UnmapMemory(d->logical, b->memory);
+    if (b->buffer) d->api.DestroyBuffer(d->logical, b->buffer, NULL);
+    if (b->memory) d->api.FreeMemory(d->logical, b->memory, NULL);
+    free(b);
+}
+
 static void device_destroy(struct gpu_device *d) {
+    buffer_destroy(d, d->idle_result);
     for (unsigned i = 0; i < pipeline_cache_slots; ++i) pipeline_release(d, d->pipelines[i]);
     if (pthread_mutex_destroy(&d->pipeline_lock) != 0) abort();
     if (d->logical) d->api.DestroyDevice(d->logical, NULL);
@@ -314,18 +325,28 @@ void linea_gpu_buffer_drop(unsigned long buffer) {
     if (b->arena) return;
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     int last = --b->references == 0;
+    struct gpu_buffer *retired = b;
+    if (last && b->reusable_result && b->allocated <= result_cache_limit) {
+        if (b->in_flight) abort();
+        retired = d->idle_result;
+        d->idle_result = b;
+    }
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     if (!last) return;
-    if (b->mapped) d->api.UnmapMemory(d->logical, b->memory);
-    if (b->buffer) d->api.DestroyBuffer(d->logical, b->buffer, NULL);
-    if (b->memory) d->api.FreeMemory(d->logical, b->memory, NULL);
-    free(b);
+    buffer_destroy(d, retired);
     linea_gpu_close((unsigned long)(uintptr_t)d);
 }
 
 static long buffer_new(unsigned long device, unsigned long bytes, unsigned long budget) {
     struct gpu_device *d = (struct gpu_device *)(uintptr_t)device;
     if (bytes > d->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
+    /* Make the idle allocation available before asking the driver for more
+     * memory, including allocations on behalf of a different owner. */
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    struct gpu_buffer *idle = d->idle_result;
+    d->idle_result = NULL;
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    buffer_destroy(d, idle);
     struct gpu_buffer *b = calloc(1, sizeof(*b));
     if (!b) return -ENOMEM;
     device_retain(d);
@@ -909,6 +930,33 @@ long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes) {
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)input;
     return b->arena ? linea_gpu_arena_buffer_new((unsigned long)(uintptr_t)b->arena, bytes) :
         linea_gpu_buffer_new((unsigned long)(uintptr_t)b->device, bytes);
+}
+
+/* The tensor job keeps this storage private until a successful submission
+ * has written the entire result. Previous contents need no initialization. */
+long linea_gpu_result_buffer_sized_like(unsigned long input, unsigned long bytes) {
+    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)input;
+    if (b->arena) return linea_gpu_buffer_sized_like(input, bytes);
+    struct gpu_device *d = b->device;
+    linea_park_lock(&d->storage_changed);
+    if (d->terminal) { linea_park_unlock(&d->storage_changed); return -EIO; }
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    struct gpu_buffer *cached = d->idle_result;
+    if (cached && cached->bytes == bytes) {
+        d->idle_result = NULL;
+        cached->references = 1;
+    } else cached = NULL;
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    long result;
+    if (cached) {
+        device_retain(d);
+        result = (long)(uintptr_t)cached;
+    } else {
+        result = buffer_new((unsigned long)(uintptr_t)d, bytes, ULONG_MAX);
+        if (result > 0) ((struct gpu_buffer *)(uintptr_t)result)->reusable_result = 1;
+    }
+    linea_park_unlock(&d->storage_changed);
+    return result;
 }
 
 long linea_gpu_buffer_like(unsigned long buffer) {

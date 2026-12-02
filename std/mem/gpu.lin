@@ -15,7 +15,7 @@ extern fn linea_gpu_arena_drop(arena: UInt64)
 
 extern fn linea_gpu_buffer_new(device: UInt64, bytes: UInt64) -> Int64
 
-extern fn linea_gpu_buffer_sized_like(buffer: UInt64, bytes: UInt64) -> Int64
+extern fn linea_gpu_result_buffer_sized_like(buffer: UInt64, bytes: UInt64) -> Int64
 
 extern fn linea_gpu_buffer_drop(buffer: UInt64)
 
@@ -232,7 +232,7 @@ impl GpuResidentBuffer for GpuBuffer {
     }
 
     fn sized_like(self: Self, bytes: UInt64) -> Result[Self, Int64] {
-        let handle = linea_gpu_buffer_sized_like(self.handle, bytes)
+        let handle = linea_gpu_result_buffer_sized_like(self.handle, bytes)
         if handle < 0 {
             .Err(handle)
         } else {

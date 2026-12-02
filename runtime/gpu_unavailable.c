@@ -64,6 +64,12 @@ long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes) {
     return -ENODEV;
 }
 
+long linea_gpu_result_buffer_sized_like(unsigned long input, unsigned long bytes) {
+    (void)input;
+    (void)bytes;
+    return -ENODEV;
+}
+
 long linea_gpu_upload(unsigned long buffer, unsigned long at, unsigned long bytes) {
     (void)buffer;
     (void)at;

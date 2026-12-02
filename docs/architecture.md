@@ -2986,6 +2986,14 @@ Each submission retains its pipeline through completion, so replacing a
 cache entry leaves in-flight work valid. Descriptor sets, commands and
 fences belong to individual submissions.
 
+Each device can retain one idle tensor job output allocation up to 32 MiB.
+A new job can take an exact-size allocation from that slot. Its result stays
+private until dispatch succeeds and fully writes it. Live outputs and pending
+submissions keep their own references, so only the last release can return
+storage to the slot. Cached storage holds no device reference and is destroyed
+on device close. A fresh device allocation first discards any unmatched idle
+output. Arena-backed jobs retain the arena's own allocation and lifetime rules.
+
 The C runtime retains the device through buffers and buffers through submissions,
 including repeated references when matrix operands alias. Queue submission is
 externally synchronized. A detached native completion thread waits for a fence;

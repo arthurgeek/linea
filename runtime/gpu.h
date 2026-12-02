@@ -48,6 +48,8 @@ void linea_gpu_submission_drop(unsigned long submission);
 /* Library adapters keep addresses confined to checked mem operations. */
 long linea_gpu_buffer_like(unsigned long buffer);
 long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes);
+/* Private job output. Publish only after a successful full write. */
+long linea_gpu_result_buffer_sized_like(unsigned long input, unsigned long bytes);
 long linea_gpu_upload(unsigned long buffer, unsigned long at, unsigned long bytes);
 long linea_gpu_download(unsigned long buffer, unsigned long at, unsigned long bytes);
 long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count);

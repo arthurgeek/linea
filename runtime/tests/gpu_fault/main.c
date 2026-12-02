@@ -506,6 +506,17 @@ static void system_buffer_independence(void) {
     REQUIRE(linea_gpu_buffer_read((unsigned long)sibling, &got, 4) == 0 && got == word);
     linea_gpu_buffer_drop((unsigned long)sibling); clean();
 }
+static void result_buffer_reuse(void) {
+    reset(); long d = device(), input = buffer(d);
+    long first = linea_gpu_result_buffer_sized_like((unsigned long)input, 64); REQUIRE(first > 0);
+    linea_gpu_buffer_drop((unsigned long)first);
+    inject("CreateBuffer", 1);
+    long reused = linea_gpu_result_buffer_sized_like((unsigned long)input, 64); REQUIRE(reused > 0);
+    REQUIRE(linea_gpu_result_buffer_sized_like((unsigned long)input, 64) == -ENOMEM);
+    linea_gpu_buffer_drop((unsigned long)reused);
+    linea_gpu_close((unsigned long)d);
+    linea_gpu_buffer_drop((unsigned long)input); clean();
+}
 static void arena_allocation_fallback(void) {
     const char *stages[] = {"CreateBuffer", "AllocateMemory", "BindBufferMemory", "MapMemory"};
     const VkResult recoverable[] = {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY};
@@ -715,6 +726,22 @@ static void narrowing(void) {
 static void release_completion(void) { lock_state(); state.allow_completion = 1; changed(); unlock_state(); }
 static void wait_started(void) {
     struct timespec end = deadline(); lock_state(); while (!state.wait_entered) wait_changed(&end); unlock_state();
+}
+static void pending_result_buffer(void) {
+    reset(); state.allow_completion = 0;
+    long d = device(), input = buffer(d);
+    long output = linea_gpu_result_buffer_sized_like((unsigned long)input, 4); REQUIRE(output > 0);
+    long job = linea_gpu_submit((unsigned long)input, (unsigned long)output, image_words, sizeof(image_words), 1);
+    REQUIRE(job > 0); wait_started();
+    linea_gpu_buffer_drop((unsigned long)output);
+    inject("CreateBuffer", 1);
+    REQUIRE(linea_gpu_result_buffer_sized_like((unsigned long)input, 4) == -ENOMEM);
+    release_completion(); REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    inject("CreateBuffer", 1);
+    long reused = linea_gpu_result_buffer_sized_like((unsigned long)input, 4); REQUIRE(reused > 0);
+    linea_gpu_buffer_drop((unsigned long)reused);
+    owners(d, input, 0, 0); clean();
 }
 static void pending_and_aliases(void) {
     for (unsigned kind = 0; kind < 6; ++kind) {
@@ -1059,6 +1086,8 @@ int main(int argc, char **argv) {
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
     float_images(); fma_images();
     pipeline_reuse();
+    result_buffer_reuse();
+    pending_result_buffer();
     evict_in_flight_pipeline();
     system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown(); arena_submission_paths(); arena_alias_pins(); arena_independent_completion(); loader_policy(); constructors(); dispatch_failures(); transfers(); concurrent_host_access(); linear_dispatch_grid(); narrowing(); pending_and_aliases(); single_carrier();
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;
