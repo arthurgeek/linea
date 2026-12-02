@@ -907,3 +907,31 @@ arithmetic. The practical Metal control uses direct arithmetic over
 axis values and writes the palette result in the same kernel. A source
 comparison establishes these differences. Isolating their hardware
 cost needs a strict control with matched inputs, outputs and dispatch.
+
+### Paired Metal dispatch with the captured guarded recurrence
+
+The scratch Metal control replaced its numerical helper with the captured
+Linea guarded FMA recurrence and exact replay. Both controls used the
+same axis buffers, device-side palette, host-visible RGBA output,
+16 × 8 workgroups and Metal safe math mode. On the M1 Pro, three
+alternating trials at 1920 × 1536 used eight warmups and 30 measured
+submissions per viewport. All seven output images matched the scalar
+oracle in every trial. These are medians of trial medians, in milliseconds.
+
+| Viewport | Practical device | Captured device | Practical RGBA | Captured RGBA |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 0.318 | 0.630 | 0.596 | 0.938 |
+| Boundary 4× | 0.315 | 0.540 | 0.533 | 0.762 |
+| Boundary 16× | 0.589 | 0.891 | 0.816 | 1.128 |
+| Boundary 100× | 0.853 | 2.004 | 1.086 | 2.288 |
+| Boundary 2,400× | 1.508 | 3.565 | 1.781 | 3.896 |
+| Interior 2,400× | 0.180 | 0.337 | 0.391 | 0.550 |
+| Exterior 2,400× | 0.135 | 0.297 | 0.359 | 0.507 |
+
+The boundary device time rises by 2.057 ms when the generated numerical
+helper runs through the same direct Metal pipeline. This comparison
+includes the generated recurrence's guards, control flow, legalization and
+embedded replay together. It does not establish the minimum cost of
+correct strict arithmetic. The transplanted helper retains Linea's
+implementation and needs a separate raw-bit qualification under the Metal
+control's compile options before serving as a strict reference.
