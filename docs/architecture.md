@@ -2866,14 +2866,15 @@ representation. For example, an addition with a sufficiently large operand
 cannot produce a subnormal through cancellation, and flushing a subnormal
 second operand cannot change its rounded result. Two adjacent small normals
 can subtract to a subnormal and take the software path. A known operand may
-establish the guard during emission. Native multiplication restores the sign
-from the operands, including for zero products. Arithmetic requests separate
-rounding with `NoContraction`. A backward walk tracks whether a computed
-NaN's bits can reach returns, calls, bitcasts or addressable storage. It
-follows negation and all reachable stores to observed scalar slots. Native
-helpers omit NaN canonicalization only when this walk finds no observer.
-Division uses the reference in all profiles because Vulkan permits a larger error than
-correctly rounded binary32 division. Copies and transfers retain bits and
+establish the guard during emission. Arithmetic requests separate rounding
+with `NoContraction`. A backward walk tracks which computed NaN bits and zero
+signs can reach returns, calls, bitcasts or addressable storage. It follows
+negation and all reachable stores to observed scalar slots. Addition,
+subtraction and multiplication can propagate a zero sign, and division can
+turn a zero sign into an infinity sign. Native helpers omit NaN canonicalization
+or multiplication sign repair only when their respective bits are unobservable.
+Division uses the reference in all profiles because Vulkan permits a larger
+error than correctly rounded binary32 division. Copies and transfers retain bits and
 negation flips the sign bit. Matrix products call strict
 multiply and add separately. Reduction uses the fixed strided/halving order
 specified in the language definition, with explicit absent-lane state.

@@ -405,3 +405,22 @@ of typed to previous dispatch time was 1.019 at Mandelbrot reset, 0.991 at
 maximum zoom, 1.012 for branching classification and 1.012 for the
 16-step polynomial recurrence. These measurements isolate the arithmetic
 representation change.
+
+## Zero-sign observability
+
+The compiler omits multiplication's zero-sign repair when the result cannot
+expose that sign. The regression covers sign-insensitive comparison and a
+reciprocal that observes the sign through a local slot and subtraction.
+Both match the CPU bit for bit, including negative infinity from negative
+zero. The emitted comparison kernel omits the repair. The reciprocal keeps
+it while eliding NaN canonicalization on the intermediate product.
+
+Three paired M1 Pro runs used 129 submissions per variant and retained the
+same buffers, pipeline reuse and dispatch dimensions. Every pair matched all
+2,949,120 output words. Median-of-medians dispatch times were:
+
+| Workload | Before, ms | After, ms |
+| --- | ---: | ---: |
+| Mandelbrot reset, 1920 × 1536 | 2.579 | 2.173 |
+| Mandelbrot maximum-zoom boundary, 1920 × 1536 | 5.657 | 4.752 |
+| Branching classification, 2,949,120 pairs | 0.647 | 0.638 |

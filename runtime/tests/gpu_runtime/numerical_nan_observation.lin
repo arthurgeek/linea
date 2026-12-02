@@ -16,6 +16,14 @@ fn observe(left: Float32, right: Float32) -> Float32 {
     Float32.from_bits((-value).to_bits())
 }
 
+fn reciprocal(left: Float32, right: Float32) -> Float32 {
+    var divisor = left * right
+    if left < 0.0 {
+        divisor = left
+    }
+    1.0 / (divisor - 0.0)
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     let xs = [Float32(0.0), -3.0, Float32.from_bits(2139095041), 0.0, -2.5, 4.0]
     let ys = [Float32.from_bits(2139095040), 3.0, 4.0, -0.0, 0.5, 0.5]
@@ -24,6 +32,8 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let right = device.upload(ys.as_slice(), [UInt64(6)])?
     defer let classes = left.zip_with(right, classify)?
     defer let bits = left.zip_with(right, observe)?
+    defer let inverse = left.zip_with(right, reciprocal)?
+    defer let reciprocals = gpu.download(inverse)?
     defer let classifications = gpu.download(classes)?
     defer let observations = gpu.download(bits)?
     for i in UInt64(0)..6 {
@@ -33,6 +43,12 @@ fn main() -> Result[UInt8, gpu.GpuError] {
         if observations[i].to_bits() != observe(xs[i], ys[i]).to_bits() {
             return .Ok(2)
         }
+        if reciprocals[i].to_bits() != reciprocal(xs[i], ys[i]).to_bits() {
+            return .Ok(3)
+        }
+    }
+    if reciprocals[3].to_bits() != 4286578688 {
+        return .Ok(4)
     }
     .Ok(0)
 }

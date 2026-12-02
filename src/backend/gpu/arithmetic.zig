@@ -5,6 +5,20 @@ const std = @import("std");
 
 pub const Profile = enum(u64) { software, guarded, preserve };
 
+pub const Observation = enum {
+    none,
+    zero_sign,
+    all,
+
+    pub fn suffix(self: Observation) []const u8 {
+        return switch (self) {
+            .none => "_unobserved",
+            .zero_sign => "_unobserved_nan",
+            .all => "",
+        };
+    }
+};
+
 pub fn capabilities(profile: Profile) []const u8 {
     return switch (profile) {
         .software => "#spirv.vce<v1.3, [Shader], []>",
@@ -155,7 +169,7 @@ pub fn writeHelpers(w: *std.Io.Writer, profile: Profile) !void {
         \\
     );
     for (std.enums.values(Operation)) |op| {
-        try writeNativeOperation(w, op, "");
+        try writeNativeOperation(w, op, .all);
         if (profile == .guarded) try writeGuardedOperation(w, op, "");
         try writeWordAdapter(w, profile, op);
     }
@@ -164,16 +178,16 @@ pub fn writeHelpers(w: *std.Io.Writer, profile: Profile) !void {
 
 const operation_signature = "(%x: f32, %y: f32) -> {s} \"None\" attributes {{sym_visibility = \"private\"}} {{\n";
 
-fn writeNativeOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !void {
+fn writeNativeOperation(w: *std.Io.Writer, op: Operation, observation: Observation) !void {
     const result = if (op.comparison()) "i1" else "f32";
-    try w.print("spirv.func @linea_native_f32_{s}{s}" ++ operation_signature, .{ @tagName(op), suffix, result });
+    try w.print("spirv.func @linea_native_f32_{s}{s}" ++ operation_signature, .{ @tagName(op), observation.suffix(), result });
     var returned: []const u8 = "result";
     if (op.comparison()) {
         try w.print("  %result = spirv.{s} %x, %y : f32\n", .{op.opcode()});
     } else {
         try w.print("  %rounded = spirv.{s} %x, %y {{no_contraction}} : f32\n", .{op.opcode()});
         returned = "rounded";
-        if (op == .mul) {
+        if (op == .mul and observation != .none) {
             // Multiplication sets the XOR sign even on a zero result.
             // Some drivers lose that sign despite the requested mode.
             try writeOperandBits(w);
@@ -190,7 +204,7 @@ fn writeNativeOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !v
             );
             returned = "product";
         }
-        if (suffix.len == 0) {
+        if (observation == .all) {
             try w.writeAll(
                 \\  %nan = spirv.IsNan %rounded : f32
                 \\  %canonical_bits = spirv.Constant 2143289344 : i32
@@ -278,14 +292,13 @@ fn writeReplayOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !v
     try w.print("  spirv.ReturnValue %computed : {s}\n}}\n", .{result});
 }
 
-/// These are requested only at sites where changing a computed NaN's bits
-/// cannot change any source observation. Denormal and signed-zero handling
-/// is identical to the canonical helpers.
-pub fn writeUnobservedHelpers(w: *std.Io.Writer, profile: Profile, operation: []const u8, replay: bool) !void {
+/// Denormal guards and exact fallback also apply when the result's NaN
+/// payload or zero sign is unobservable.
+pub fn writeUnobservedHelpers(w: *std.Io.Writer, profile: Profile, operation: []const u8, replay: bool, observation: Observation) !void {
     const op = std.meta.stringToEnum(Operation, operation).?;
-    std.debug.assert(profile != .software and !op.comparison());
-    const suffix = "_unobserved";
-    try writeNativeOperation(w, op, suffix);
+    std.debug.assert(profile != .software and !op.comparison() and observation != .all);
+    const suffix = observation.suffix();
+    try writeNativeOperation(w, op, observation);
     if (profile == .guarded) try writeGuardedOperation(w, op, suffix);
     if (replay) try writeReplayOperation(w, op, suffix);
     if (profile == .guarded and op == .mul) {
