@@ -438,3 +438,25 @@ medians of the reported iteration times and exclude SDL upload and presentation.
 
 The complete-frame gains were smaller than the dispatch gains. The GPU
 path remains slower than SIMD at both Retina viewports.
+
+A separate offscreen profile timed each stage of 65 complete frames after
+five warmups. The repository suite was running during this profile, so use
+the matched complete-frame benchmark above for comparisons between renderers.
+
+| Viewport | Dispatch and wait, ms | Download, ms | CPU coloring, ms | Host release, ms | Device release, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reset | 4.154 | 1.922 | 7.473 | 2.416 | 0.049 |
+| Maximum-zoom boundary | 12.587 | 1.841 | 7.701 | 2.489 | 0.053 |
+
+The optimized ARM64 release routine for the downloaded `Vec[Float32]` walks
+all live slots. It checks their offsets and bounds before freeing storage.
+The element release has no effects, and the loop contains no element loads
+or stores. Reusing device buffers would target the much smaller device
+release stage.
+
+The M1 Pro exposed one host-visible memory type for these buffers. It was
+both host-cached and host-coherent. In a separate 11.25 MiB buffer-copy
+diagnostic, skipping the Vulkan cache-management calls changed the median
+download from 0.282 to 0.283 ms and the median upload from 0.286 to 0.284 ms.
+These are medians of three trials, each with 129 alternating measurements
+per version. The copies matched byte for byte.
