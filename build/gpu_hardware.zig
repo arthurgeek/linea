@@ -10,10 +10,11 @@ const Shader = struct {
     validation: *std.Build.Step,
 };
 
+const fp = @import("../src/backend/gpu/arithmetic.zig");
 const helpers = @embedFile("../src/backend/gpu/float32.mlir");
 const pair_template = @embedFile("../runtime/tests/gpu_float32/pair.mlir");
 
-fn pairSource(b: *std.Build, operation: []const u8, comparison: bool) []const u8 {
+fn pairSource(b: *std.Build, operation: []const u8, comparison: bool, profile: fp.Profile) []const u8 {
     const call = if (comparison)
         b.fmt(
             \\      %predicate = spirv.FunctionCall @linea_f32_{s}(%left, %right) : (i32, i32) -> i1
@@ -21,11 +22,17 @@ fn pairSource(b: *std.Build, operation: []const u8, comparison: bool) []const u8
         , .{operation})
     else
         b.fmt("      %result = spirv.FunctionCall @linea_f32_{s}(%left, %right) : (i32, i32) -> i32", .{operation});
-    return pairKernel(b, call);
+    return pairKernel(b, call, profile);
 }
 
-fn pairKernel(b: *std.Build, call: []const u8) []const u8 {
-    const with_helpers = std.mem.replaceOwned(u8, b.allocator, pair_template, "@HELPERS@", helpers) catch @panic("OOM");
+fn pairKernel(b: *std.Build, call: []const u8, profile: fp.Profile) []const u8 {
+    var library = std.Io.Writer.Allocating.init(b.allocator);
+    fp.writeHelpers(&library.writer, profile) catch @panic("OOM");
+    var modes = std.Io.Writer.Allocating.init(b.allocator);
+    fp.writeModes(&modes.writer, profile, "linea_map") catch @panic("OOM");
+    const with_vce = std.mem.replaceOwned(u8, b.allocator, pair_template, "@VCE@", fp.capabilities(profile)) catch @panic("OOM");
+    const with_modes = std.mem.replaceOwned(u8, b.allocator, with_vce, "@MODES@", modes.written()) catch @panic("OOM");
+    const with_helpers = std.mem.replaceOwned(u8, b.allocator, with_modes, "@HELPERS@", library.written()) catch @panic("OOM");
     return std.mem.replaceOwned(u8, b.allocator, with_helpers, "@OPERATION@", call) catch @panic("OOM");
 }
 
@@ -43,10 +50,10 @@ fn numericalSource(b: *std.Build, reduction: ?[]const u8, extra: []const u8) []c
 
 fn shader(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8, text: []const u8, barriers: usize) Shader {
     const source = b.addWriteFiles().add(b.fmt("{s}.mlir", .{name}), text);
-    return shaderFile(b, checker, name, source, barriers);
+    return shaderFile(b, checker, name, source, barriers, false);
 }
 
-fn shaderFile(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8, source: std.Build.LazyPath, barriers: usize) Shader {
+fn shaderFile(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8, source: std.Build.LazyPath, barriers: usize, native: bool) Shader {
     const opt = b.addSystemCommand(&.{ "mlir-opt", "--no-implicit-module", "--pass-pipeline=spirv.module(symbol-dce)" });
     opt.addFileArg(source);
     opt.addArg("-o");
@@ -64,8 +71,21 @@ fn shaderFile(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8,
     const inspect = b.addRunArtifact(checker);
     inspect.addFileArg(assembly);
     inspect.addArg(b.fmt("{d}", .{barriers}));
+    if (native) inspect.addArg("native");
     inspect.step.dependOn(&validate.step);
     return .{ .bytes = bytes, .validation = &inspect.step };
+}
+
+fn addPairProfiles(b: *std.Build, checker: *std.Build.Step.Compile, run: *std.Build.Step.Run, shaders: *std.Build.Step, operation: []const u8, comparison: bool) void {
+    for (std.enums.values(fp.Profile)) |tier| {
+        const profile = if (std.mem.eql(u8, operation, "div")) .software else tier;
+        const name = b.fmt("float32-{s}-{s}", .{ operation, @tagName(profile) });
+        const source = b.addWriteFiles().add(b.fmt("{s}.mlir", .{name}), pairSource(b, operation, comparison, profile));
+        const image = shaderFile(b, checker, name, source, 0, profile != .software);
+        run.addFileArg(image.bytes);
+        run.step.dependOn(image.validation);
+        shaders.dependOn(image.validation);
+    }
 }
 
 fn harness(
@@ -109,7 +129,7 @@ pub fn add(
     const all = b.step("test-gpu-kernels", "Run production numerical GPU kernel hardware regressions");
     const float32 = b.step("test-gpu-float32", "Check strict Float32 arithmetic and comparisons on hardware");
     const numerical = b.step("test-gpu-numerical", "Check fixed-tree reduction and strict matrix multiplication on hardware");
-    const shaders = b.step("test-gpu-shaders", "Validate production numerical SPIR-V and integer32-only contracts without hardware");
+    const shaders = b.step("test-gpu-shaders", "Validate portable and native numerical SPIR-V contracts without hardware");
     all.dependOn(float32);
     all.dependOn(numerical);
     const checker = b.addExecutable(.{
@@ -125,28 +145,22 @@ pub fn add(
     shaders.dependOn(&run_checker_tests.step);
     // A transfer-only kernel needs none of the arithmetic library. Half uses
     // multiply and its transitive strict helpers, but no add/divide/comparisons.
-    const identity = shader(b, checker, "identity", pairKernel(b, "      %result = spirv.BitwiseOr %left, %zero : i32"), 0);
+    const identity = shader(b, checker, "identity", pairKernel(b, "      %result = spirv.BitwiseOr %left, %zero : i32", .software), 0);
     shaders.dependOn(identity.validation);
     const half = shader(b, checker, "half", pairKernel(b,
         \\      %half = spirv.Constant 1056964608 : i32
         \\      %result = spirv.FunctionCall @linea_f32_mul(%left, %half) : (i32, i32) -> i32
-    ), 0);
+    , .software), 0);
     shaders.dependOn(half.validation);
-    const headers: []const []const u8 = &.{ "runtime/gpu.h", "runtime/tests/gpu_float32/float_cases.h" };
+    const headers: []const []const u8 = &.{ "runtime/gpu.h", "runtime/tests/gpu_float32/float_cases.h", "runtime/tests/gpu_float32/images.h" };
     const arithmetic = harness(b, archive, target, sanitize, "gpu-float32-arithmetic", "runtime/tests/gpu_float32/main.c", headers);
     for ([_][]const u8{ "add", "sub", "mul", "div" }) |operation| {
-        const image = shader(b, checker, b.fmt("float32-{s}", .{operation}), pairSource(b, operation, false), 0);
-        arithmetic.addFileArg(image.bytes);
-        arithmetic.step.dependOn(image.validation);
-        shaders.dependOn(image.validation);
+        addPairProfiles(b, checker, arithmetic, shaders, operation, false);
     }
     float32.dependOn(&arithmetic.step);
     const comparisons = harness(b, archive, target, sanitize, "gpu-float32-comparisons", "runtime/tests/gpu_float32/compare.c", headers);
     for ([_][]const u8{ "eq", "ne", "lt", "le", "gt", "ge" }) |operation| {
-        const image = shader(b, checker, b.fmt("float32-{s}", .{operation}), pairSource(b, operation, true), 0);
-        comparisons.addFileArg(image.bytes);
-        comparisons.step.dependOn(image.validation);
-        shaders.dependOn(image.validation);
+        addPairProfiles(b, checker, comparisons, shaders, operation, true);
     }
     float32.dependOn(&comparisons.step);
     const matrices = harness(b, archive, target, sanitize, "gpu-numerical", "runtime/tests/gpu_numerical/main.c", &.{"runtime/gpu.h"});
@@ -172,7 +186,7 @@ pub fn add(
     const generate_layout = b.addRunArtifact(layout_generator);
     generate_layout.addFileArg(b.addWriteFiles().add("matmul-row-layout.mlir", numericalSource(b, null, "")));
     const column_source = generate_layout.addOutputFileArg("matmul-column-layout.mlir");
-    const column_matmul = shaderFile(b, checker, "matmul-column-layout", column_source, 0);
+    const column_matmul = shaderFile(b, checker, "matmul-column-layout", column_source, 0, false);
     const layout_run = harness(b, archive, target, null, "matrix-layout-gpu", "bench/matrix_layout_gpu.c", &.{"runtime/gpu.h"});
     layout_run.addFileArg(matmul.bytes);
     layout_run.addFileArg(column_matmul.bytes);

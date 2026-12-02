@@ -1,4 +1,4 @@
-#include "../../gpu.h"
+#include "images.h"
 #include "float_cases.h"
 #include <fenv.h>
 #include <stdint.h>
@@ -34,7 +34,7 @@ static uint32_t random_word(uint32_t *state) {
     return *state = x;
 }
 int main(int argc, char **argv) {
-    if (argc != 7 || fesetround(FE_TONEAREST)) return 2;
+    if (argc != 19 || fesetround(FE_TONEAREST)) return 2;
     /* Independent expected truths pin zeros, signalling NaNs and subnormals
      * before trusting the host's floating-point comparisons as an oracle. */
     const struct { uint32_t a, b; unsigned mask; } fixed[] = {
@@ -77,16 +77,12 @@ int main(int argc, char **argv) {
     checked(linea_gpu_buffer_write(input, pairs, count * 8ul), "write input");
     const char *names[] = {"eq", "ne", "lt", "le", "gt", "ge"};
     unsigned failures = 0;
-    for (unsigned op = 0; op < 6; ++op) {
-        FILE *file = fopen(argv[op + 1], "rb"); if (!file) return 1;
-        if (fseek(file, 0, SEEK_END)) return 1;
-        long bytes = ftell(file); if (bytes <= 0 || fseek(file, 0, SEEK_SET)) return 1;
-        void *image = malloc((size_t)bytes); if (!image) abort();
-        if (fread(image, 1, (size_t)bytes, file) != (size_t)bytes || fclose(file)) return 1;
+    for (unsigned run = 0; run < 6 * 2; ++run) {
+        unsigned op = run % 6;
+        int select_profile = run >= 6;
         memset(actual, 0xa5, (count + GUARDS) * 4ul);
         checked(linea_gpu_buffer_write(output, actual, (count + GUARDS) * 4ul), "write guards");
-        long job = linea_gpu_submit(input, output, image, bytes, count); checked(job, "submit");
-        free(image);
+        long job = submit_test_images(input, output, count, argv + 1 + 3 * op, select_profile); checked(job, "submit");
         checked(linea_gpu_wait(job), "wait"); linea_gpu_submission_drop(job);
         checked(linea_gpu_buffer_read(output, actual, (count + GUARDS) * 4ul), "read output");
         unsigned mismatches = 0;
@@ -99,7 +95,7 @@ int main(int argc, char **argv) {
         }
         for (uint32_t i = count; i < count + GUARDS; ++i)
             if (actual[i] != 0xa5a5a5a5) ++mismatches;
-        printf("Float32 comparison %s: %u pairs, %u mismatches\n", names[op], count, mismatches);
+        printf("%s Float32 comparison %s: %u pairs, %u mismatches\n", select_profile ? "Selected" : "Software", names[op], count, mismatches);
         failures += mismatches != 0;
     }
     /* Inputs are observations: their raw NaN payloads/signs remain unchanged. */

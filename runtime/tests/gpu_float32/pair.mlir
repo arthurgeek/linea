@@ -1,6 +1,6 @@
 // Binary-operation wrapper shared by arithmetic and comparison hardware tests.
 // Production helpers are inserted once; results are raw bits or Boolean 0/1.
-spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
+spirv.module Logical GLSL450 requires @VCE@ {
 @HELPERS@
   spirv.GlobalVariable @input bind(0, 0) : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
   spirv.GlobalVariable @output bind(0, 1) : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
@@ -39,4 +39,5 @@ spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {
   }
   spirv.EntryPoint "GLCompute" @linea_map, @global
   spirv.ExecutionMode @linea_map "LocalSize", 64, 1, 1
+@MODES@
 }

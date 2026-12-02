@@ -7,14 +7,14 @@ nix develop --command zig build test-gpu-float32
 `test-gpu-kernels` also runs these checks alongside reduction and matrix tests.
 For shader validation and native checker unit tests without hardware, run
 `nix develop --command zig build test-gpu-shaders`.
-The build composes the production `src/backend/gpu/float32.mlir` helpers with
-`pair.mlir`, removes unreachable private helpers with MLIR symbol DCE, checks
-MLIR, serializes SPIR-V and validates each image for Vulkan
-1.1. A native Zig checker examines disassembly and rejects floating-point types,
-integer widths other than 32, unexpected workgroup barriers and function bodies
-not reachable by calls from an entry point. Generated
-sources, checked modules, binaries and disassembly are build-owned artifacts.
-The native C harnesses link the fresh runtime archive supplied by this build.
+The build places the production arithmetic helpers inside a pairwise test
+kernel, removes unreachable functions, serializes SPIR-V and validates each
+image for Vulkan 1.1. The disassembly checks require 32-bit integer storage,
+check workgroup barriers and call reachability, and restrict floating-point
+types to binary32 in native images. Both harnesses run every pair through
+the software image, then through the production device selector on the same
+device. A GPU without the optional controls selects the software image in
+both runs.
 
 Each kernel reads packed operand pairs at `2*i` and `2*i+1` from binding0 and
 writes one result at `i` in binding1. A count push constant bounds the partial
@@ -25,7 +25,7 @@ The arithmetic harness checks all four operations against volatile CPU binary32
 arithmetic under round-to-nearest, ties-to-even, canonicalizing computed NaNs.
 It covers independently specified boundary answers, signed zeros, infinities,
 both NaN kinds, all 256 × 256 exponent pairs at six significand edges and two
-relative signs, and 262,144 deterministic random pairs: 1,048,935 pairs per
+relative signs, and 262,144 deterministic random pairs: 1,048,937 pairs per
 operation. Known answers first check that the CPU reference preserves subnormals.
 
 The comparison harness covers `eq`, `ne`, `lt`, `le`, `gt`, `ge`: 1,048,576

@@ -1,7 +1,7 @@
 /* Differential tests for the actual compiler-owned SPIR-V Float32 fragment.
  * The volatile CPU operation is binary32; memcpy preserves every input bit.
  * IEEE invalid-operation results are canonicalised as Linea requires. */
-#include "../../gpu.h"
+#include "images.h"
 #include "float_cases.h"
 #include <fenv.h>
 #include <stdint.h>
@@ -40,7 +40,7 @@ static uint32_t random_word(uint32_t *state) {
     return *state = x;
 }
 int main(int argc, char **argv) {
-    if (argc != 5 || fesetround(FE_TONEAREST)) return 2;
+    if (argc != 13 || fesetround(FE_TONEAREST)) return 2;
     /* Pin known boundary cases to independently written expected answers. */
     const struct float_case *fixed[] = {add_cases, subtract_cases, multiply_cases, divide_cases};
     const size_t sizes[] = {sizeof(add_cases)/sizeof(*add_cases), sizeof(subtract_cases)/sizeof(*subtract_cases), sizeof(multiply_cases)/sizeof(*multiply_cases), sizeof(divide_cases)/sizeof(*divide_cases)};
@@ -77,16 +77,12 @@ int main(int argc, char **argv) {
     checked(linea_gpu_buffer_write(input, pairs, count * 8ul), "write input");
     const char *names[] = {"add", "sub", "mul", "div"};
     unsigned failures = 0;
-    for (unsigned op = 0; op < 4; ++op) {
-        FILE *file = fopen(argv[op + 1], "rb"); if (!file) return 1;
-        if (fseek(file, 0, SEEK_END)) return 1;
-        long bytes = ftell(file); if (bytes <= 0 || fseek(file, 0, SEEK_SET)) return 1;
-        void *image = malloc((size_t)bytes); if (!image) abort();
-        if (fread(image, 1, (size_t)bytes, file) != (size_t)bytes || fclose(file)) return 1;
+    for (unsigned run = 0; run < 4 * 2; ++run) {
+        unsigned op = run % 4;
+        int select_profile = run >= 4;
         memset(result, 0xa5, (count + GUARDS) * 4ul);
         checked(linea_gpu_buffer_write(output, result, (count + GUARDS) * 4ul), "write output guards");
-        long job = linea_gpu_submit(input, output, image, bytes, count); checked(job, "submit");
-        free(image);
+        long job = submit_test_images(input, output, count, argv + 1 + 3 * op, select_profile); checked(job, "submit");
         checked(linea_gpu_wait(job), "wait"); linea_gpu_submission_drop(job);
         checked(linea_gpu_buffer_read(output, result, (count + GUARDS) * 4ul), "read output");
         unsigned mismatches = 0;
@@ -99,7 +95,7 @@ int main(int argc, char **argv) {
         }
         for (uint32_t i = count; i < count + GUARDS; ++i)
             if (result[i] != 0xa5a5a5a5) ++mismatches;
-        printf("strict Float32 %s: %u pairs, %u mismatches\n", names[op], count, mismatches);
+        printf("%s Float32 %s: %u pairs, %u mismatches\n", select_profile ? "Selected" : "Software", names[op], count, mismatches);
         failures += mismatches != 0;
     }
     linea_gpu_buffer_drop(output); linea_gpu_buffer_drop(input); linea_gpu_close(device);
