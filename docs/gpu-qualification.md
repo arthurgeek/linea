@@ -676,3 +676,28 @@ the same compiler. The profiled frame total fell from 5.597 to 3.786 ms.
 The probe matched every reset pixel with the storage-checking runtime.
 It isolates the benefit available to a compiler that can prove
 loop-invariant storage bounds for the ordinary indexed loop.
+
+The guarded counted loop at `60d152e1` realizes that optimization with the
+original renderer source. The ARM64 fast path advances two pointers without
+descriptor reloads or per-slot bounds checks. It retains the checked cast
+and palette lookup. Failing the preflight executes the original loop, and a
+regression covers its bounds error and the fast path's original lookup trap.
+The reset and maximum-zoom boundary frames match every CPU pixel with the
+storage-checking runtime.
+
+Three alternating pairs of 65-frame profiles used the same M1 Pro,
+1920 × 1536 viewports and retained storage. Presentation was excluded.
+
+| Viewport | Palette before, ms | Palette after, ms | Frame before, ms | Frame after, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 3.554 | 1.888 | 5.582 | 3.736 |
+| Maximum-zoom boundary | 3.572 | 1.913 | 8.490 | 6.864 |
+
+A separate uninstrumented run measured offscreen RGBA generation at the
+same size. Each mode was timed on its own. The GPU time includes readback
+and coloring.
+
+| Viewport | GPU, ms | SIMD, ms | GPU p90, ms | SIMD p90, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 3.836 | 2.226 | 4.001 | 2.448 |
+| Maximum-zoom boundary | 6.779 | 8.564 | 6.937 | 9.303 |
