@@ -1,9 +1,7 @@
 # SIMD optimization follow-up
 
-Use the scalar and explicitly qualified contiguous Mandelbrot benchmarks to
-measure the SIMD contribution. Both call the same renderer and construct,
-observe, and release the same output layout. The nested CPU, parallel SIMD,
-and Vulkan cases measure application strategies. Repeat runs on an idle
+Compare the Mandelbrot parallel CPU and SIMD benchmarks to measure the
+effect of requesting SIMD on the same frame and worker pool. Repeat runs on an idle
 machine and record the compiler revision, CPU, GPU, driver, operating system,
 and sample distributions before publishing speedups.
 
@@ -41,8 +39,7 @@ and sample distributions before publishing speedups.
 
 - Elide full-overwrite initialization and forward destinations when ownership,
   aliasing, initialization coverage and failure order are proved. Use the
-  contiguous Mandelbrot renderer to track both frame initialization and row
-  materialization without changing its source algorithm.
+  Mandelbrot renderer to track frame initialization and pixel writes without changing its source algorithm.
 - Derive whether element release can have observable effects through the actual
   release implementation. A collection with proven trivial element release can
   skip the per-element traversal when its verified storage invariants imply the
@@ -56,5 +53,4 @@ Compare native results against the ordinary implementation with LLVM's
 automatic vectorizers disabled. Cover raw floating-point edge cases, empty and
 tail packets, early exits, ordered failures, borrowed overlap, and both trivial
 and effectful destruction. Inspect optimized IR or assembly to confirm each
-transformation and measure the controlled benchmark pair independently of the
-application-mode timings.
+transformation and measure its effect on the relevant workloads.

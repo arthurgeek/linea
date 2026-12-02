@@ -11,98 +11,6 @@ calling code, and device execution admits a supported numerical subset.
 The compiler is written in Zig and produces native code through MLIR and LLVM,
 with Vulkan compute for GPU execution. Linea is unreleased and changes without notice.
 
-## Showcase: Interactive Mandelbrot
-
-The [Mandelbrot example](examples/mandelbrot/) opens in SIMD mode and renders
-at the SDL3 window's physical pixel size, including on HiDPI displays.
-Scroll at the cursor to zoom, drag to pan, and press **R** to reset.
-Press **1** for CPU, **2** for Vulkan, or **3** for CPU with explicit SIMD.
-The CPU modes select workers automatically and
-write into disjoint regions of the next frame while SDL presents the previous
-one. The HUD reports the active mode, drawable size, sample count, generation
-and upload times, and the cadence of newly computed frames.
-
-All three modes use the same escape-count palette and skip the recurrence inside
-the main cardioid and period-2 bulb. SIMD lanes and GPU invocations can exit the
-loop at different iterations. The escape-count benchmarks use the full recurrence.
-
-![Mandelbrot rendered in CPU SIMD mode at 1920 × 1536, with the SDL3 controls and performance overlay](examples/mandelbrot/mandelbrot.png)
-
-```sh
-nix develop -c linea run -O3 examples/mandelbrot
-```
-
-The window generates frames continuously while visible. Use `-- --headless` to render and verify one SIMD frame on an SDL
-memory surface, or `-- --profile` for per-stage window diagnostics.
-
-The [escape-count function](examples/mandelbrot/fractal/fractal.lin) uses
-mutable local values and an ordinary early exit.
-
-```linea
-pub fn round_limit() -> Float32 {
-    64.0
-}
-
-pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
-    var zr = Float32(0.0)
-    var zi = Float32(0.0)
-    var rounds = Float32(0.0)
-
-    // Iterate z = z² + c until z leaves the radius-two disk.
-    while rounds < round_limit() {
-        let zr_squared = zr * zr
-        let zi_squared = zi * zi
-        if zr_squared + zi_squared > 4.0 {
-            break
-        }
-
-        zi = 2.0 * zr * zi + imaginary
-        zr = zr_squared - zi_squared + real
-        rounds += 1.0
-    }
-    rounds
-}
-```
-
-The windowed application applies `visible_escape_rounds` across two
-device-resident coordinate grids. Linea compiles the ordinary numerical
-function to SPIR-V. The application downloads the counts, looks up their RGBA
-colors, and lends the pixel bytes to SDL. The `defer let` bindings settle
-the owned device and host buffers.
-
-```linea
-defer let image = real.zip_with(imaginary, fractal.visible_escape_rounds)?
-defer let counts = gpu.download(image)?
-```
-
-Mandelbrot was measured at `-O3` on an Apple M1 Pro with macOS 27.0
-and Vulkan through MoltenVK on December 1, 2026 (checkout `ced7e523`).
-Each sample generates a 640 × 360 escape-count frame with up to 64 rounds
-per pixel and includes output allocation and release. The GPU cases reuse
-uploaded coordinates and wait for computation to complete. The readback
-case also allocates and downloads host output. The timings exclude coloring
-and window presentation.
-
-| Execution | Reported (ms) | Min (ms) | P90 (ms) |
-| --- | ---: | ---: | ---: |
-| CPU, one thread (nested rows) | 37.285 | 36.582 | 37.862 |
-| CPU, four workers (nested rows) | 16.292 | 16.172 | 16.382 |
-| CPU, one thread (contiguous) | 35.735 | 35.603 | 35.961 |
-| CPU, one thread + SIMD | 2.694 | 2.654 | 2.817 |
-| CPU, four workers (contiguous rows) | 16.882 | 16.135 | 18.868 |
-| CPU, four workers + SIMD | 1.216 | 1.173 | 1.239 |
-| GPU, device-resident output | 4.270 | 3.908 | 4.747 |
-| GPU, with readback | 4.551 | 4.181 | 5.159 |
-
-The contiguous CPU pairs share their renderer and output layout. Adding
-`@simd` made the one-thread pair 13.26× as fast and the four-worker pair
-13.88× as fast in this run. See the [native-resolution benchmark
-results](examples/mandelbrot/README.md) for frame generation and presentation.
-
-```sh
-nix develop -c linea bench -O3 examples/mandelbrot
-```
-
 ## Memory safety and resource ownership
 
 What if memory bugs and resource leaks were impossible to express?
@@ -247,125 +155,33 @@ system-thread SQLite owner.
 
 ## SIMD without rewriting your code
 
-Library authors write ordinary functions. Library consumers choose SIMD.
+Add `@simd` to an array at the call site to ask the compiler to lower the
+independent work to explicit SIMD. The numerical function keeps its ordinary
+array signature, loops, and scalar semantics. The compiler reports a diagnostic
+if it cannot preserve those semantics for the requested work.
 
-This library uses an ordinary array signature, an indexed loop, and a scalar
-helper. Neither function needs a SIMD-specific API:
-
-```linea
-import std.mem
-
-fn compute(value: Float32) -> Float32 {
-    value * 0.75 + (value * value) * 0.125
-}
-
-fn transform[let n: UInt64](values: [Float32; n]) -> [Float32; n] {
-    var output: [Float32; n] = mem.filled(0.0)
-    for i in UInt64(0)..n {
-        output[i] = compute(values[i])
-    }
-    output
-}
-
-fn main() -> UInt8 {
-    let values: [Float32; 8] = [-2.0, -1.0, -0.5, 0.0, 0.25, 0.5, 1.0, 2.0]
-    let packed: @simd [Float32; 8] = copy(values)
-    let ordinary = transform(values)
-    let vectorized = transform(packed)
-    if ordinary == vectorized { 0 } else { 1 }
-}
-```
-
-Only the caller's `@simd` qualification changes. The compiler identifies independent
-iterations and lifts their scalar computations and helper calls into vector
-operations. It selects vector widths for the compilation target and handles
-remaining elements without accessing memory outside the array.
-
-SIMD is an execution choice, not a different collection type. Qualified and
-ordinary arrays share their logical type, storage layout, alignment and calling
-conventions. Indexed loops, lending loops, arithmetic and numerical helpers use
-the same SIMD rules whether their source is the standard library or user code.
-
-Requested data-parallel work lowers directly to vector operations, independently
-of LLVM's automatic vectorizers. If the compiler cannot construct a vector
-implementation that preserves scalar semantics, it reports the blocking operation.
-Runtime bounds and alias guards can select the original scalar traversal. Checked
-packet failures and speculative exhaustion can trigger ordered scalar replay.
-Genuine sequential dependencies, uniform bookkeeping, remainder handling and
-hardware legalization remain permitted.
-
-Checked arithmetic, per-operation floating-point rounding, bounds, ownership and
-exclusive mutation retain their ordinary meaning. Ordinary arrays can also
-benefit from automatic vectorization; explicit SIMD does not promise a speedup
-when ordinary code already compiles to equivalent instructions.
-
-See [SIMD arrays](examples/simd_arrays.lin) for ordinary library loops,
-numerical helpers, and caller-selected execution. [Mandelbrot](examples/mandelbrot/)
-uses the same escape function for lane-dependent exits, SIMD across concurrent
-workers, and GPU execution.
+See [SIMD arrays](examples/simd_arrays.lin) for a complete example and
+[Working with numerical values](docs/learn/16-numerical-values.md) for the rules.
 
 ## Numerical values
 
-Fixed arrays serve as small mathematical vectors, with componentwise arithmetic
-and swizzles such as `point.xy = point.yx`. `num.Matrix` adds fixed dimensions,
-matrix products, and matrix-vector products. These values live inline and use
-the same checked integer and strict floating-point arithmetic as scalars.
-
-These numerical operations work with ordinary and SIMD-qualified arrays.
-Mathematical dimensions describe the computation, not the width of a hardware
-vector register.
+Fixed arrays support componentwise arithmetic and swizzles such as
+`point.xy = point.yx`. `num.Matrix` adds fixed dimensions, matrix products,
+and matrix-vector products. These values use Linea's checked integer and
+strict floating-point arithmetic.
 
 ## GPU execution
 
-For larger shaped computations, `std.tensor` provides Float32 tensors backed by
-CPU or GPU storage. An algorithm can be generic over storage: the same `map`,
-`zip_with`, reduction, and matrix operations select CPU computation or GPU dispatch.
-The functions passed to them remain ordinary Linea functions:
+`std.tensor` provides Float32 tensors with CPU or GPU storage. The same
+ordinary functions can run on either backend through `map`, `zip_with`,
+reductions, and matrix operations. Upload and download are explicit.
+The compiler checks which functions can run on the device, and an
+unavailable GPU reports an error. The current backend is Vulkan, including
+Apple GPUs through MoltenVK.
 
-```linea
-import std.gpu
-
-fn adjust(value: Float32) -> Float32 {
-    if value < 0.0 { -value } else { value * 0.5 }
-}
-
-fn add(left: Float32, right: Float32) -> Float32 {
-    left + right
-}
-
-fn main() -> Result[UInt8, gpu.GpuError] {
-    let values: [Float32; 4] = [-2.0, 4.0, 6.0, 8.0]
-    defer let device = gpu.Device.open()?
-    defer let input = device.upload(values.as_slice(), [UInt64(4)])?
-    defer let resident = input.map(adjust)?
-    defer let scalar = resident.reduce(0.0, add)?
-    defer let host = gpu.download(scalar)?
-    .Ok(if host.length() == 1 && host[0] == 11.0 { 0 } else { 1 })
-}
-```
-
-Here `adjust` and `add` compile ahead of time into SPIR-V for Vulkan compute;
-they can also be called normally on the CPU. Device execution admits a checked
-numerical subset of ordinary functions, including local Float32 arrays, fixed
-matrices, and direct numerical helper calls. General application code stays on
-the host. CPU and GPU arithmetic follow the same rules, including operation
-order and separate rounding of multiplication and addition.
-
-Device choice, uploads, and downloads are explicit. Intermediate tensors stay
-resident, their allocations obey linear ownership, and operations return completed
-results or errors. A missing device or unsupported function reports an error;
-there is no implicit CPU fallback. The current hardware backend is Vulkan,
-including Apple GPUs through MoltenVK.
-
-Start with [numerical values](docs/learn/16-numerical-values.md) and
-[CPU/GPU tensors](docs/learn/15-gpu-tensors.md). The
-[shared tensor pipeline](examples/tensor_pipeline.lin) runs one algorithm on both
-storage types; [numerical GPU work](examples/numerical_gpu.lin) uses local
-vectors and matrices inside an ordinary mapped function. The
-[Execution benchmark](examples/benchmark_execution/main.lin) runs one computation
-on ordinary CPU arrays, SIMD-requested CPU arrays, CPU workers and the GPU.
-[Measuring a workload](docs/learn/17-benchmarks.md) explains the timing
-boundaries and how to compare results on your hardware.
+The [shared tensor pipeline](examples/tensor_pipeline.lin) runs the same
+algorithm on CPU and GPU. See the [tensor guide](docs/learn/15-gpu-tensors.md)
+for the complete example and its storage and execution rules.
 
 ## What Linea promises
 
@@ -404,6 +220,86 @@ show. `--function=module.function` selects every concrete instance of a source
 declaration; `--scope=all --detail=full` prints the exact native artifact.
 A missing standalone native body is reported without guessing why it vanished.
 The lower-level `emit-mlir` command retains its exact complete output contract.
+
+## Showcase: Interactive Mandelbrot
+
+The [Mandelbrot example](examples/mandelbrot/) renders at native resolution
+and lets you switch among CPU, Vulkan, and SIMD. The timings below measure a
+640 × 360 RGBA frame at `-O3` on an eight-core Apple M1 Pro, before SDL presentation.
+
+**Start on one CPU thread.** The renderer computes each pixel’s escape count
+with `fractal.visible_escape_rounds(real[x], imaginary)`. One batch runs the
+rows on the calling thread.
+
+```linea
+let execution = io.system()
+let batches: UInt64 = 1
+let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
+```
+
+**11.145 ms per frame** on one CPU thread.
+
+**Distribute the rows across CPUs.** Open a pool sized to the available
+processors and give it row batches. The render call stays the same.
+
+```diff
+- let execution = io.system()
+- let batches: UInt64 = 1
++ let workers = env.available_parallelism()
++ let execution = io.Loop.open(carriers: workers)?
++ let batches = workers * batches_per_worker
+  let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
+```
+
+**2.255 ms per frame** with parallel CPU, **4.94× as fast** as one thread.
+
+**Add SIMD.** Borrow the same coordinates with an `@simd` request.
+
+```diff
+- let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
++ let requested: borrow Coordinates[CoordinateTile[@simd [Float32; tile_width]]] = borrow axes
++ let timing = fill_frame_views(&target, *requested, colors, size, batches, kernel, execution)
+```
+
+The parallel renderer gained a **1.88× speedup** just by adding `@simd`,
+going from **2.255 ms to 1.197 ms per frame**. Together, parallelism and SIMD delivered
+a **9.31× speedup** over sequential CPU.
+
+**Move the same calculation from CPU to GPU.** With one real and one
+imaginary coordinate per pixel, the CPU tensor version reads:
+
+```linea
+let storage = mem.system()
+defer let real = tensor.from_slice_in(storage, x.as_slice(), shape)?
+defer let imaginary = tensor.from_slice_in(storage, y.as_slice(), shape)?
+defer let image = real.zip_with(imaginary, fractal.visible_escape_rounds)?
+let counts = image.values()
+```
+
+Choose device storage to run that same `zip_with` call on Vulkan. Download
+the result when the CPU needs the escape counts for coloring.
+
+```diff
+- let storage = mem.system()
++ defer let storage = gpu.Device.open()?
+  defer let real = tensor.from_slice_in(storage, x.as_slice(), shape)?
+  defer let imaginary = tensor.from_slice_in(storage, y.as_slice(), shape)?
+  defer let image = real.zip_with(imaginary, fractal.visible_escape_rounds)?
+- let counts = image.values()
++ defer let host = gpu.download(image)?
++ let counts = host.as_slice()
+```
+
+**4.51–8.65 ms per frame** with Vulkan across three runs, including readback and coloring.
+
+![Mandelbrot running in CPU SIMD mode at 1920 × 1536](examples/mandelbrot/mandelbrot.png)
+
+```sh
+nix develop -c linea run -O3 examples/mandelbrot
+```
+
+See the [Mandelbrot example README](examples/mandelbrot/README.md) for
+controls, benchmark results, and measurement details.
 
 ## Featured examples
 
