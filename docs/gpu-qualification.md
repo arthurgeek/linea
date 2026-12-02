@@ -1108,3 +1108,43 @@ in each of three trials. Submission-and-wait medians went from 8.112 to
 1.343 ms for normal inputs and from 7.277 to 1.303 ms for subnormal inputs.
 All 2,949,120 output words matched in every pair. These timings exclude
 readback. The Mandelbrot recurrence does not use division.
+
+The full GPU qualification passed all 442 steps, including the new oracle.
+The CPU-only qualification passed all 154 steps with GPU support disabled.
+
+### Independent strict Metal recurrence and input layout
+
+A scratch Metal control uses an independently written Float32 recurrence
+and integer count. It checks the invariant coordinate operands once,
+checks the orbit before squaring, and uses the square results to prove
+that the following subtraction cannot require denormal support in the
+native profile. It uses separate fused operations for separately rounded source
+operations and calls the captured individually guarded implementation when
+the proof fails. It shares the captured cardioid and bulb shortcut. It
+matched all 1,048,576 raw escape-count results against the strict CPU
+oracle used above, including exceptional input encodings.
+
+Four controls alternated over three native 1920 × 1536 trials. Each uses
+64 rounds, the same shortcut, resident buffers, a 16 × 8 workgroup, GPU
+coloring, eight warmups and 30 measured submissions per viewport. Each
+of the seven viewports matched the CPU pixel for pixel. Device times
+are medians of trial medians, in milliseconds.
+
+| Viewport | Practical Metal | Captured recurrence, axes | Independent strict recurrence, axes | Independent strict recurrence, grids |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 0.277 | 0.735 | 0.992 | 1.157 |
+| Boundary 4× | 0.314 | 0.543 | 0.901 | 0.978 |
+| Boundary 16× | 0.511 | 0.894 | 1.237 | 1.168 |
+| Boundary 100× | 0.855 | 2.389 | 2.907 | 2.973 |
+| Boundary 2,400× | 1.532 | 4.033 | 4.616 | 4.742 |
+| Interior 2,400× | 0.265 | 0.440 | 0.259 | 0.519 |
+| Exterior 2,400× | 0.136 | 0.297 | 0.704 | 0.750 |
+
+At the deepest boundary, the simpler source with direct fallback checks
+was slower than the captured recurrence on the same pipeline. This test
+does not isolate instruction scheduling, register pressure or replay
+frequency. Changing only resident inputs from full grids to axes reduced
+the allocation from 22.5 MiB to 13.5 KiB while saving 0.126 ms of device
+time on that viewport. The timing excludes coordinate upload and
+presentation. This bounds neither the cost of a faster strict recurrence
+nor the benefit of compact inputs when coordinates change each frame.
