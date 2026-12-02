@@ -141,7 +141,8 @@ true of a different implementation.
 | [0082](0082-a-comparison-is-a-trait-call.md) | A comparison is a call on the trait it names | Accepted; extended by 0112 and 0138 |
 | [0083](0083-an-arrays-length-is-part-of-its-type-everywhere-it-is-written.md) | An array's length is part of its type, everywhere it is written | Accepted; extends 0061 and 0020; extended by 0149, 0172, 0198 and 0307 |
 | [0307](0307-a-length-may-be-a-parameter.md) | A length may be a parameter: `let n: UInt64` | Accepted; extends 0061, 0083, 0181 and 0189; supersedes the view rows of 0166 |
-| [0308](0308-device-tensors-run-ordinary-numerical-functions.md) | Device tensors run ordinary numerical functions | Library placement and result API superseded by 0309 |
+| [0308](0308-device-tensors-run-ordinary-numerical-functions.md) | Device tensors run ordinary numerical functions | Library placement and result API superseded by 0309, shader arithmetic implementation by 0328 |
+| [0328](0328-device-float32-selects-qualified-native-operations.md) | Device Float32 selects qualified native operations | Accepted. Supersedes the shader arithmetic implementation in 0308 |
 | [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310 and 0322 |
 | [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322 |
 | [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310 |

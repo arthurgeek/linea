@@ -1,7 +1,9 @@
 # 308. Device tensors run ordinary numerical functions
 
 Status: Superseded in library placement and result API by
-[0309](0309-tensors-separate-storage-from-numerical-operations.md). Accepted —
+[0309](0309-tensors-separate-storage-from-numerical-operations.md) and in
+shader arithmetic implementation by
+[0328](0328-device-float32-selects-qualified-native-operations.md). Accepted —
 2026-11-26.
 
 ## Context
