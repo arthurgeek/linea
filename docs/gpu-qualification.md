@@ -534,3 +534,11 @@ of the three run medians and medians of their p90 values.
 | --- | ---: | ---: | ---: | ---: |
 | Reset | 9.043 | 2.852 | 10.150 | 3.601 |
 | Maximum-zoom boundary | 11.692 | 10.590 | 14.019 | 11.633 |
+
+The host Float32-to-integer conversion now classifies NaNs only after an
+ordered range check fails. In the ARM64 palette loop this removed the
+self-comparison and its branch from the successful path. Three alternating
+65-frame profiles per variant showed median palette time falling from
+6.408 to 6.098 ms at reset and 6.476 to 6.191 ms at the boundary. Each
+pair improved. GPU qualification overlapped the profile, so these phase
+times are separate from the isolated frame measurements above.
