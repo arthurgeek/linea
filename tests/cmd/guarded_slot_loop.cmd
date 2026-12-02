@@ -1,6 +1,7 @@
 An ordinary counted loop checks two storage ranges before processing any
 elements. A failed conversion or lookup packet resumes the scalar checks
-at its first lane, keeping the first trap in source order.
+at its first lane, keeping the first trap in source order. Nonnegative
+packets use one range comparison before the ordered fallback.
 
   $ cat > slots.lin <<'EOF'
   > import std.mem
@@ -24,6 +25,12 @@ at its first lane, keeping the first trap in source order.
   $ linea dump-mlir --function=fill slots.lin > fill.mlir
   $ grep -q 'cf.cond_br %slot_fast' fill.mlir
   $ grep -q 'arith.fptoui %slot_packet_values : vector<4xf32> to vector<4xi32>' fill.mlir
+  $ grep -q 'arith.cmpi ult, %slot_nonnegative_bits, %slot_nonnegative_upper' fill.mlir
+  $ grep -q '\^slot_packet_header(%slot_nonnegative_index : i64)' fill.mlir
+  $ sed 's/Float32(i % 4) - 0.5/if i % 4 == 0 { Float32(0.0) } else { Float32(i % 4) - 0.5 }/' slots.lin > positive.lin
+  $ linea run --check-storage -O3 positive.lin
+  $ sed 's/Float32(i % 4) - 0.5/if i < 8 { Float32(i % 4) } else { if i == 8 { Float32.from_bits(2147483648) } else { Float32(i % 4) - 0.5 } }/' slots.lin > mixed.lin
+  $ linea run --check-storage -O3 mixed.lin
   $ sed 's/\[1, 2, 4, 8\], 63)/[1, 2, 4, 8], 65)/' slots.lin > short.lin
   $ if sh -c 'linea run --check-storage -O3 short.lin > short.out 2> short.err; exit "$?"' 2>/dev/null; then exit 1; fi
   $ grep -Fq 'index out of bounds' short.err

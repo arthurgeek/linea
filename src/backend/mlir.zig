@@ -2398,6 +2398,9 @@ const FunctionEmitter = struct {
         const w = self.w;
         const table = lookup.table.index();
         const bits = plan.write.stride * 8;
+        // Positive binary32 encodings are ordered as unsigned integers.
+        // The lookup proof bounds the positive upper limit to an exact Float32.
+        const nonnegative_upper: u32 = @bitCast(@as(f32, @floatFromInt(lookup.limit)));
         // The enclosing bounds guard proves count * stride fits. These two
         // additional disjointness checks let the packet read ahead of writes.
         try w.print(
@@ -2426,43 +2429,72 @@ const FunctionEmitter = struct {
             \\    %slot_packet_end = arith.andi %slot_count, %slot_packet_mask : i64
             \\    %slot_lanes = arith.constant 4 : i64
             \\    %slot_packet_low = arith.constant dense<-1.0> : vector<4xf32>
-            \\    %slot_packet_high = arith.constant dense<{d}.0> : vector<4xf32>
-            \\    cf.cond_br %slot_packet_safe, ^slot_packet_header(%slot_zero : i64), ^b{d}
+            \\    %slot_packet_high = arith.constant dense<{0d}.0> : vector<4xf32>
+            \\    %slot_nonnegative_upper = arith.constant dense<{2d}> : vector<4xi32>
+            \\    cf.cond_br %slot_packet_safe, ^slot_nonnegative_header(%slot_zero : i64), ^b{1d}
+            \\  ^slot_nonnegative_header(%slot_nonnegative_index: i64):
+            \\    %slot_nonnegative_more = arith.cmpi ult, %slot_nonnegative_index, %slot_packet_end : i64
+            \\    cf.cond_br %slot_nonnegative_more, ^slot_nonnegative_test, ^slot_packet_header(%slot_nonnegative_index : i64)
+            \\  ^slot_nonnegative_test:
+            \\    %slot_nonnegative_in = llvm.getelementptr %slot_in_ptr[%slot_nonnegative_index] : (!llvm.ptr, i64) -> !llvm.ptr, f32
+            \\    %slot_nonnegative_values = llvm.load %slot_nonnegative_in {{alignment = 1 : i64}} : !llvm.ptr -> vector<4xf32>
+            \\    %slot_nonnegative_bits = arith.bitcast %slot_nonnegative_values : vector<4xf32> to vector<4xi32>
+            \\    %slot_nonnegative_valid = arith.cmpi ult, %slot_nonnegative_bits, %slot_nonnegative_upper : vector<4xi32>
+            \\    %slot_nonnegative_all = vector.reduction <and>, %slot_nonnegative_valid : vector<4xi1> into i1
+            \\    cf.cond_br %slot_nonnegative_all, ^slot_nonnegative_write, ^slot_packet_header(%slot_nonnegative_index : i64)
+            \\
+        , .{ lookup.limit, plan.header.index(), nonnegative_upper });
+        try self.slotLoopPacketWrite("nonnegative", table, bits);
+
+        // A rejected packet starts the ordered loop at the same index.
+        // Negative fractions and negative zero can still convert to zero.
+        try w.writeAll(
             \\  ^slot_packet_header(%slot_packet_index: i64):
             \\    %slot_packet_more = arith.cmpi ult, %slot_packet_index, %slot_packet_end : i64
             \\    cf.cond_br %slot_packet_more, ^slot_packet_test, ^slot_packet_resume
             \\  ^slot_packet_test:
             \\    %slot_packet_in = llvm.getelementptr %slot_in_ptr[%slot_packet_index] : (!llvm.ptr, i64) -> !llvm.ptr, f32
-            \\    %slot_packet_values = llvm.load %slot_packet_in {{alignment = 1 : i64}} : !llvm.ptr -> vector<4xf32>
+            \\    %slot_packet_values = llvm.load %slot_packet_in {alignment = 1 : i64} : !llvm.ptr -> vector<4xf32>
             \\    %slot_packet_min = arith.cmpf ogt, %slot_packet_values, %slot_packet_low : vector<4xf32>
             \\    %slot_packet_max = arith.cmpf olt, %slot_packet_values, %slot_packet_high : vector<4xf32>
             \\    %slot_packet_valid = arith.andi %slot_packet_min, %slot_packet_max : vector<4xi1>
             \\    %slot_packet_all = vector.reduction <and>, %slot_packet_valid : vector<4xi1> into i1
             \\    cf.cond_br %slot_packet_all, ^slot_packet_write, ^slot_packet_resume
-            \\  ^slot_packet_write:
-            \\    %slot_packet_indices = arith.fptoui %slot_packet_values : vector<4xf32> to vector<4xi32>
             \\
-        , .{ lookup.limit, plan.header.index() });
+        );
+        try self.slotLoopPacketWrite("packet", table, bits);
+        try w.print(
+            \\  ^slot_packet_resume:
+            \\    llvm.store %slot_packet_index, %s{d} : i64, !llvm.ptr
+            \\    cf.br ^b{d}
+            \\
+        , .{ lookup.counter.index(), plan.header.index() });
+    }
+
+    fn slotLoopPacketWrite(self: *FunctionEmitter, name: []const u8, table: usize, bits: u64) std.Io.Writer.Error!void {
+        const w = self.w;
+        try w.print(
+            \\  ^slot_{0s}_write:
+            \\    %slot_{0s}_indices = arith.fptoui %slot_{0s}_values : vector<4xf32> to vector<4xi32>
+            \\
+        , .{name});
         for (0..4) |lane| {
             try w.print(
-                \\    %slot_lane_{0d} = vector.extract %slot_packet_indices[{0d}] : i32 from vector<4xi32>
-                \\    %slot_lane_offset_{0d} = arith.extui %slot_lane_{0d} : i32 to i64
-                \\    %slot_word_ptr_{0d} = llvm.getelementptr %a{1d}[%slot_lane_offset_{0d}] : (!llvm.ptr, i64) -> !llvm.ptr, i{2d}
-                \\    %slot_word_{0d} = llvm.load %slot_word_ptr_{0d} {{alignment = 1 : i64}} : !llvm.ptr -> i{2d}
+                \\    %slot_{0s}_lane_{1d} = vector.extract %slot_{0s}_indices[{1d}] : i32 from vector<4xi32>
+                \\    %slot_{0s}_offset_{1d} = arith.extui %slot_{0s}_lane_{1d} : i32 to i64
+                \\    %slot_{0s}_word_ptr_{1d} = llvm.getelementptr %a{2d}[%slot_{0s}_offset_{1d}] : (!llvm.ptr, i64) -> !llvm.ptr, i{3d}
+                \\    %slot_{0s}_word_{1d} = llvm.load %slot_{0s}_word_ptr_{1d} {{alignment = 1 : i64}} : !llvm.ptr -> i{3d}
                 \\
-            , .{ lane, table, bits });
+            , .{ name, lane, table, bits });
         }
         try w.print(
-            \\    %slot_packet_words = vector.from_elements %slot_word_0, %slot_word_1, %slot_word_2, %slot_word_3 : vector<4xi{0d}>
-            \\    %slot_packet_out = llvm.getelementptr %slot_out_ptr[%slot_packet_index] : (!llvm.ptr, i64) -> !llvm.ptr, i{0d}
-            \\    llvm.store %slot_packet_words, %slot_packet_out {{alignment = 1 : i64}} : vector<4xi{0d}>, !llvm.ptr
-            \\    %slot_packet_next = arith.addi %slot_packet_index, %slot_lanes : i64
-            \\    cf.br ^slot_packet_header(%slot_packet_next : i64)
-            \\  ^slot_packet_resume:
-            \\    llvm.store %slot_packet_index, %s{1d} : i64, !llvm.ptr
-            \\    cf.br ^b{2d}
+            \\    %slot_{0s}_words = vector.from_elements %slot_{0s}_word_0, %slot_{0s}_word_1, %slot_{0s}_word_2, %slot_{0s}_word_3 : vector<4xi{1d}>
+            \\    %slot_{0s}_out = llvm.getelementptr %slot_out_ptr[%slot_{0s}_index] : (!llvm.ptr, i64) -> !llvm.ptr, i{1d}
+            \\    llvm.store %slot_{0s}_words, %slot_{0s}_out {{alignment = 1 : i64}} : vector<4xi{1d}>, !llvm.ptr
+            \\    %slot_{0s}_next = arith.addi %slot_{0s}_index, %slot_lanes : i64
+            \\    cf.br ^slot_{0s}_header(%slot_{0s}_next : i64)
             \\
-        , .{ bits, lookup.counter.index(), plan.header.index() });
+        , .{ name, bits });
     }
 
     fn slotLoopCached(self: *FunctionEmitter, plan: @import("slot_loops.zig").Plan, id: InstId) std.Io.Writer.Error!bool {
