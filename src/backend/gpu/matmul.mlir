@@ -9,7 +9,7 @@
     %three = spirv.Constant 3 : i32
     %gid = spirv.mlir.addressof @global : !spirv.ptr<vector<3xi32>, Input>
     %ids = spirv.Load "Input" %gid : vector<3xi32>
-    %i = spirv.CompositeExtract %ids[0 : i32] : vector<3xi32>
+    %i = spirv.FunctionCall @linea_dispatch_index(%ids) : (vector<3xi32>) -> i32
     %pc = spirv.mlir.addressof @count : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>
     %np = spirv.AccessChain %pc[%z] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
     %n = spirv.Load "PushConstant" %np : i32
@@ -64,5 +64,5 @@
     }
     spirv.Return
   }
-  spirv.EntryPoint "GLCompute" @linea_matmul, @global
+  spirv.EntryPoint "GLCompute" @linea_matmul, @global, @dispatch_groups
   spirv.ExecutionMode @linea_matmul "LocalSize", 64, 1, 1

@@ -85,6 +85,7 @@ struct fake_state {
     unsigned features_queries;
     unsigned controls_queries;
     uint32_t shader_bound;
+    uint32_t group_limit_x, group_limit_y, dispatched_x, dispatched_y;
     size_t shader_bytes;
     int standard_only, pinned_only;
     int library_live, fail_loader, no_devices, unsuitable_device, no_queues, no_host_memory;
@@ -122,6 +123,8 @@ static void reset(void) {
     REQUIRE(!state.live && !state.cpu_live && !state.mutex_live && !state.attr_live && !state.library_live);
     memset(&state, 0, sizeof(state)); state.next = 1; state.fail_nth = 1;
     state.fail_result = VK_ERROR_OUT_OF_HOST_MEMORY; state.wait_result = VK_SUCCESS; state.allow_completion = 1; state.requirement_round = 256; state.descriptor_align = 16; state.atom = 64;
+    state.group_limit_x = state.group_limit_y = 65535;
+    state.dispatched_x = state.dispatched_y = 1;
     unlock_state(); ++cases;
 }
 static void clean(void) {
@@ -651,6 +654,44 @@ static void concurrent_host_access(void) {
         owners(d, a, output, 0); clean();
     }
 }
+static void linear_dispatch_grid(void) {
+    uint32_t x, y;
+    const unsigned long max_groups = ceil_div(UINT32_MAX, gpu_workgroup_width);
+    REQUIRE(dispatch_grid(max_groups, 65535, 65535, 1, &x, &y));
+    REQUIRE((uint64_t)x * y == max_groups);
+    REQUIRE(x <= 65535 && y <= 65535);
+
+    reset();
+    state.group_limit_x = state.group_limit_y = 3;
+    const unsigned long count = 257, bytes = count * 4;
+    long d = device();
+    long a = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long b = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(a > 0 && b > 0);
+    const struct linea_gpu_kernel grid = {image_words, sizeof(image_words), LINEA_GPU_KERNEL_LINEAR_GRID};
+    const struct linea_gpu_kernel legacy = {image_words, sizeof(image_words), 0};
+    REQUIRE(linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&legacy, count) == -EOVERFLOW);
+    state.dispatched_x = 3;
+    state.dispatched_y = 2;
+    long job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&grid, count);
+    REQUIRE(job > 0);
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    owners(d, a, b, 0);
+    clean();
+
+    reset();
+    state.group_limit_x = 3;
+    state.group_limit_y = 1;
+    d = device();
+    a = linea_gpu_buffer_new((unsigned long)d, bytes);
+    b = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(a > 0 && b > 0);
+    REQUIRE(linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&grid, count) == -EOVERFLOW);
+    owners(d, a, b, 0);
+    clean();
+}
+
 static void narrowing(void) {
     reset(); long d = device(), a = buffer(d), b = buffer(d), c = buffer(d);
     const unsigned long wide = (unsigned long)UINT32_MAX + 1;
@@ -1019,7 +1060,7 @@ int main(int argc, char **argv) {
     float_images(); fma_images();
     pipeline_reuse();
     evict_in_flight_pipeline();
-    system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown(); arena_submission_paths(); arena_alias_pins(); arena_independent_completion(); loader_policy(); constructors(); dispatch_failures(); transfers(); concurrent_host_access(); narrowing(); pending_and_aliases(); single_carrier();
+    system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown(); arena_submission_paths(); arena_alias_pins(); arena_independent_completion(); loader_policy(); constructors(); dispatch_failures(); transfers(); concurrent_host_access(); linear_dispatch_grid(); narrowing(); pending_and_aliases(); single_carrier();
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;
     REQUIRE(pthread_cond_broadcast(&watchdog_changed) == 0); REQUIRE(pthread_mutex_unlock(&watchdog_lock) == 0);
     REQUIRE(pthread_join(watcher, NULL) == 0);

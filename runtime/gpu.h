@@ -66,6 +66,8 @@ struct linea_gpu_kernel {
  * The native image additionally requests Float32 denormal preservation. */
 #define LINEA_GPU_KERNEL_VARIANTS 4ul
 #define LINEA_GPU_KERNEL_FMA_VARIANTS 8ul
+/* Elementwise entries flatten a two-dimensional dispatch to linear indices. */
+#define LINEA_GPU_KERNEL_LINEAR_GRID 16ul
 struct linea_gpu_image {
     const void *image;
     unsigned long bytes;

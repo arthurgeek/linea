@@ -44,7 +44,7 @@ struct gpu_api {
 #undef FIELD
 };
 
-enum { pipeline_cache_slots = 8 };
+enum { pipeline_cache_slots = 8, gpu_workgroup_width = 64 };
 
 struct gpu_pipeline {
     VkDescriptorSetLayout set_layout;
@@ -716,21 +716,57 @@ static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsign
     return result;
 }
 
+struct gpu_kernel_selection {
+    const void *image;
+    unsigned long bytes;
+    int linear_grid;
+};
+
+static unsigned long ceil_div(unsigned long count, unsigned long divisor) {
+    return count / divisor + (count % divisor != 0);
+}
+
+/* The shader flattens this rectangle to unsigned 32-bit indices. Compact
+ * the rectangle to limit padding; near the address limit, power-of-two
+ * rows divide the largest representable invocation count exactly. */
+static int dispatch_grid(unsigned long groups, uint32_t max_x, uint32_t max_y,
+                         int linear_grid, uint32_t *x, uint32_t *y) {
+    *y = 1;
+    if (groups <= max_x) { *x = (uint32_t)groups; return 1; }
+    if (!linear_grid || !max_x) return 0;
+    unsigned long rows = ceil_div(groups, max_x);
+    unsigned long columns = ceil_div(groups, rows);
+    const uint64_t max_groups = (UINT64_C(1) << 32) / gpu_workgroup_width;
+    if ((uint64_t)rows * columns > max_groups) {
+        unsigned long rounded_rows = 1;
+        while (rounded_rows < rows) rounded_rows *= 2;
+        rows = rounded_rows;
+        columns = ceil_div(groups, rows);
+    }
+    if (rows > max_y) return 0;
+    *x = (uint32_t)columns;
+    *y = (uint32_t)rows;
+    return 1;
+}
+
 /* One command path owns layouts, synchronization and completion for every
  * kernel kind. Repeated input handles deliberately acquire repeated references
  * and in-flight counts, so aliased matrix operands have symmetric settlement. */
 static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long output,
-                         const void *image, unsigned long image_bytes, const char *entry,
+                         struct gpu_kernel_selection kernel, const char *entry,
                          const uint32_t push_words[4], uint32_t push_bytes, unsigned long groups) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)right;
     struct gpu_device *d = a->device;
     if (b->device != d || c->device != d || buffer_overlap(a, b) || buffer_overlap(c, b) ||
-        !image || image_bytes < 20 || image_bytes % 4 || (uintptr_t)image % 4) return -EINVAL;
-    if (groups > d->properties.limits.maxComputeWorkGroupCount[0] ||
-        d->properties.limits.maxComputeWorkGroupInvocations < 64 ||
-        d->properties.limits.maxComputeWorkGroupSize[0] < 64) return -EOVERFLOW;
+        !kernel.image || kernel.bytes < 20 || kernel.bytes % 4 || (uintptr_t)kernel.image % 4) return -EINVAL;
+    uint32_t dispatch_x, dispatch_y;
+    if (!dispatch_grid(groups, d->properties.limits.maxComputeWorkGroupCount[0],
+                       d->properties.limits.maxComputeWorkGroupCount[1], kernel.linear_grid,
+                       &dispatch_x, &dispatch_y) ||
+        d->properties.limits.maxComputeWorkGroupInvocations < gpu_workgroup_width ||
+        d->properties.limits.maxComputeWorkGroupSize[0] < gpu_workgroup_width) return -EOVERFLOW;
     struct gpu_buffer *buffers[3] = { a, b, c };
     struct gpu_submission *s = calloc(1, sizeof(*s));
     if (!s) return -ENOMEM;
@@ -762,7 +798,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     long error = -EIO;
     VkResult r;
 #define GPU_CHECK(expr) do { r = (expr); if (r != VK_SUCCESS) { if (r == VK_ERROR_DEVICE_LOST) { linea_park_lock(&d->storage_changed); d->terminal = 1; linea_park_unlock(&d->storage_changed); } error = gpu_error(r); goto fail; } } while (0)
-    GPU_CHECK(acquire_pipeline(d, image, image_bytes, entry, &s->kernel));
+    GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, entry, &s->kernel));
     VkDescriptorPoolSize pool_size = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 3 };
     VkDescriptorPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pool_size };
@@ -803,7 +839,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     d->api.CmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->kernel->pipeline);
     d->api.CmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->kernel->layout, 0, 1, &set, 0, NULL);
     d->api.CmdPushConstants(command, s->kernel->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_words);
-    d->api.CmdDispatch(command, (uint32_t)groups, 1, 1);
+    d->api.CmdDispatch(command, dispatch_x, dispatch_y, 1);
     VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
     d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -855,14 +891,18 @@ fail:
 #undef GPU_CHECK
 }
 
-long linea_gpu_submit(unsigned long input, unsigned long output, const void *image,
-                      unsigned long image_bytes, unsigned long count) {
+static long submit_map(unsigned long input, unsigned long output, struct gpu_kernel_selection kernel,
+                       unsigned long count) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     if (count > UINT32_MAX || count > a->bytes / 4 || count > b->bytes / 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
-    return gpu_dispatch(input, input, output, image, image_bytes, "linea_map", push, 4,
-                        count / 64 + (count % 64 != 0));
+    return gpu_dispatch(input, input, output, kernel, "linea_map", push, 4, ceil_div(count, gpu_workgroup_width));
+}
+
+long linea_gpu_submit(unsigned long input, unsigned long output, const void *image,
+                      unsigned long image_bytes, unsigned long count) {
+    return submit_map(input, output, (struct gpu_kernel_selection){image, image_bytes, 0}, count);
 }
 
 long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes) {
@@ -885,70 +925,71 @@ long linea_gpu_download(unsigned long buffer, unsigned long at, unsigned long by
 }
 
 static int kernel_image(struct gpu_device *d, unsigned long handle, unsigned long kind,
-                        struct linea_gpu_image *image) {
+                        struct gpu_kernel_selection *selected) {
     const struct linea_gpu_kernel *kernel = (const struct linea_gpu_kernel *)(uintptr_t)handle;
-    if ((kernel->kind & ~(LINEA_GPU_KERNEL_VARIANTS | LINEA_GPU_KERNEL_FMA_VARIANTS)) != kind) return 0;
-    *image = (struct linea_gpu_image){ kernel->image, kernel->bytes };
+    if ((kernel->kind & ~(LINEA_GPU_KERNEL_VARIANTS | LINEA_GPU_KERNEL_FMA_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID)) != kind) return 0;
+    struct linea_gpu_image image = { kernel->image, kernel->bytes };
     if (kernel->kind & LINEA_GPU_KERNEL_VARIANTS) {
         const struct linea_gpu_kernel_variants *variants = (const struct linea_gpu_kernel_variants *)kernel;
-        if (d->float_mode == f32_native && variants->native.image) *image = variants->native;
-        else if (d->float_mode >= f32_guarded && variants->guarded.image) *image = variants->guarded;
+        if (d->float_mode == f32_native && variants->native.image) image = variants->native;
+        else if (d->float_mode >= f32_guarded && variants->guarded.image) image = variants->guarded;
         if (d->f32_fma && (kernel->kind & LINEA_GPU_KERNEL_FMA_VARIANTS)) {
             const struct linea_gpu_kernel_fma_variants *fma = (const struct linea_gpu_kernel_fma_variants *)kernel;
-            if (d->float_mode == f32_native && fma->native_fma.image) *image = fma->native_fma;
-            else if (d->float_mode == f32_guarded && fma->guarded_fma.image) *image = fma->guarded_fma;
+            if (d->float_mode == f32_native && fma->native_fma.image) image = fma->native_fma;
+            else if (d->float_mode == f32_guarded && fma->guarded_fma.image) image = fma->guarded_fma;
         }
     }
+    *selected = (struct gpu_kernel_selection){image.image, image.bytes, !!(kernel->kind & LINEA_GPU_KERNEL_LINEAR_GRID)};
     return 1;
 }
 
 long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count) {
-    struct linea_gpu_image image;
+    struct gpu_kernel_selection image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     if (!kernel_image(a->device, kernel, 0, &image)) return -EINVAL;
-    return linea_gpu_submit(input, output, image.image, image.bytes, count);
+    return submit_map(input, output, image, count);
 }
 
 long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long kernel,
                       unsigned long count, unsigned long initial_bits) {
-    struct linea_gpu_image image;
+    struct gpu_kernel_selection image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     if (!kernel_image(a->device, kernel, 1, &image) || count > UINT32_MAX || initial_bits > UINT32_MAX ||
         count > a->bytes / 4 || b->bytes < 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, (uint32_t)initial_bits, 0, 0 };
-    return gpu_dispatch(input, input, output, image.image, image.bytes, "linea_reduce", push, 8, 1);
+    return gpu_dispatch(input, input, output, image, "linea_reduce", push, 8, 1);
 }
 
 long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned long kernel,
                            unsigned long count, unsigned long uniform_bits) {
-    struct linea_gpu_image image;
+    struct gpu_kernel_selection image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     if (!kernel_image(a->device, kernel, 1, &image) || count > UINT32_MAX || uniform_bits > UINT32_MAX ||
         count > a->bytes / 4 || count > b->bytes / 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, (uint32_t)uniform_bits, 0, 0 };
-    return gpu_dispatch(input, input, output, image.image, image.bytes, "linea_uniform", push, 8,
-                        count / 64 + (count % 64 != 0));
+    return gpu_dispatch(input, input, output, image, "linea_uniform", push, 8,
+                        ceil_div(count, gpu_workgroup_width));
 }
 
 long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output,
                    unsigned long kernel, unsigned long count) {
-    struct linea_gpu_image image;
+    struct gpu_kernel_selection image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
     if (!kernel_image(a->device, kernel, 1, &image) || count > UINT32_MAX || count > a->bytes / 4 ||
         count > b->bytes / 4 || count > c->bytes / 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
-    return gpu_dispatch(left, right, output, image.image, image.bytes, "linea_zip", push, 4,
-                        count / 64 + (count % 64 != 0));
+    return gpu_dispatch(left, right, output, image, "linea_zip", push, 4,
+                        ceil_div(count, gpu_workgroup_width));
 }
 
 long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,
                       unsigned long kernel, unsigned long rows, unsigned long inner,
                       unsigned long columns) {
-    struct linea_gpu_image image;
+    struct gpu_kernel_selection image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
@@ -960,6 +1001,6 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
     const unsigned long ac = rows * inner, bc = inner * columns, cc = rows * columns;
     if (ac > a->bytes / 4 || bc > b->bytes / 4 || cc > c->bytes / 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)cc, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
-    return gpu_dispatch(left, right, output, image.image, image.bytes, "linea_matmul", push, 16,
-                        cc / 64 + (cc % 64 != 0));
+    return gpu_dispatch(left, right, output, image, "linea_matmul", push, 16,
+                        ceil_div(cc, gpu_workgroup_width));
 }

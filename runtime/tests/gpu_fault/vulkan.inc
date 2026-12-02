@@ -18,7 +18,7 @@ static VkResult VKAPI_CALL fake_EnumeratePhysicalDevices(VkInstance instance, ui
 }
 static void VKAPI_CALL fake_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties) {
     (void)physicalDevice; (void)pProperties;
-    memset(pProperties, 0, sizeof(*pProperties)); pProperties->apiVersion = state.device_version ? state.device_version : VK_API_VERSION_1_1; pProperties->vendorID = 0x106b; pProperties->deviceType = state.unsuitable_device ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; pProperties->limits.maxStorageBufferRange = 1048576; pProperties->limits.minStorageBufferOffsetAlignment = state.descriptor_align; pProperties->limits.nonCoherentAtomSize = state.atom; pProperties->limits.maxComputeWorkGroupCount[0] = 65535; pProperties->limits.maxComputeWorkGroupInvocations = 64; pProperties->limits.maxComputeWorkGroupSize[0] = 64;
+    memset(pProperties, 0, sizeof(*pProperties)); pProperties->apiVersion = state.device_version ? state.device_version : VK_API_VERSION_1_1; pProperties->vendorID = 0x106b; pProperties->deviceType = state.unsuitable_device ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; pProperties->limits.maxStorageBufferRange = 1048576; pProperties->limits.minStorageBufferOffsetAlignment = state.descriptor_align; pProperties->limits.nonCoherentAtomSize = state.atom; pProperties->limits.maxComputeWorkGroupCount[0] = state.group_limit_x; pProperties->limits.maxComputeWorkGroupCount[1] = state.group_limit_y; pProperties->limits.maxComputeWorkGroupInvocations = 64; pProperties->limits.maxComputeWorkGroupSize[0] = 64;
 }
 static void VKAPI_CALL fake_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *properties) {
     REQUIRE(properties->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
@@ -250,7 +250,7 @@ static void VKAPI_CALL fake_CmdPushConstants(VkCommandBuffer commandBuffer, VkPi
 static void VKAPI_CALL fake_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) {
     (void)commandBuffer; (void)groupCountX; (void)groupCountY; (void)groupCountZ;
     REQUIRE(state.objects[ID(commandBuffer)].barriers == 1);
-    REQUIRE(groupCountX == 1 && groupCountY == 1 && groupCountZ == 1);
+    REQUIRE(groupCountX == state.dispatched_x && groupCountY == state.dispatched_y && groupCountZ == 1);
 }
 static VkResult VKAPI_CALL fake_EndCommandBuffer(VkCommandBuffer commandBuffer) {
     REQUIRE(state.objects[ID(commandBuffer)].barriers == 2);

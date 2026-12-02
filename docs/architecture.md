@@ -2892,6 +2892,14 @@ memref locals, staged with SPIR-V helpers, globals and wrappers in a private
 conventions; their calls to source device bodies are converted with the bodies.
 The emitter allocates through its caller and runs no subprocesses.
 
+The runtime plans independent output invocations against the device's dispatch
+limits. It uses one row of 64-thread workgroups when the work fits on the X axis
+and a compact two-dimensional grid otherwise. The generated wrapper flattens
+that grid to the original UInt32 indices and skips padding. The plan bounds
+the padded grid so those indices cannot wrap. The descriptor records whether
+its wrapper supports that grid. Reduction continues to use its fixed
+64-lane tree.
+
 `src/driver/gpu.zig` owns source/intermediate files and validated image buffers.
 `toolchain.gpuStructuredImage` lifts `cf` to SCF, canonicalizes, converts functions
 and generated UB placeholders, then converts the GPU module to structured

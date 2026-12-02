@@ -359,3 +359,32 @@ after four warmups. All 2,949,120 result words matched in every comparison.
 | Mandelbrot reset, 1920 × 1536 | 2.245 | 1.966 |
 | Mandelbrot maximum-zoom boundary, 1920 × 1536 | 7.220 | 6.182 |
 | Branching classification, 2,949,120 pairs | 0.699 | 0.678 |
+
+
+## Elementwise workgroup width
+
+A width sweep on the M1 Pro changed only the workgroup width in the validated
+strict FMA shaders and the corresponding group count. Each width was paired
+with a 64-thread control using retained buffers, four warmups and 33 timed
+submissions per variant. All 2,949,120 output words matched for each pair.
+The table reports the median of three ratios to the paired control.
+
+| Workload | 32 threads | 64 control repeated | 128 threads | 256 threads |
+| --- | ---: | ---: | ---: | ---: |
+| Mandelbrot reset | 1.022 | 1.023 | 0.985 | 0.998 |
+| Mandelbrot maximum-zoom boundary | 1.026 | 0.998 | 0.989 | 1.020 |
+| Branching classification | 1.019 | 1.005 | 1.005 | 0.992 |
+
+The change with 128 threads was within the variation of the repeated control.
+The runtime retains the 64-thread width and uses a two-dimensional grid when
+needed to fit the device's workgroup count limits.
+
+On the same device the reported X and Y limits were both 1,073,741,824. A
+hardware check lowered the runtime's X limit to three and dispatched 257
+items as a 3 × 2 grid. All results matched the normal one-row dispatch and
+the CPU, and sentinel words beyond the logical output stayed unchanged.
+
+With the new wrapper in one-row mode, the median of three paired timing
+ratios against the original wrapper was 1.008 at reset, 0.985 at maximum zoom,
+and 1.046 for branching classification. All 2,949,120 results matched in
+every pair. The classification minimums were within 0.016 ms per pair.

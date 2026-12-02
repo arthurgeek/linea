@@ -45,7 +45,8 @@ fn numericalSource(b: *std.Build, reduction: ?[]const u8, extra: []const u8) []c
         std.mem.replaceOwned(u8, b.allocator, @embedFile("../src/backend/gpu/reduce.mlir") ++ @embedFile("../src/backend/gpu/binary_map.mlir"), "ROOT", root) catch @panic("OOM")
     else
         @embedFile("../src/backend/gpu/matmul.mlir");
-    return b.fmt("spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {{\n{s}\n{s}\n{s}\n{s}\n}}\n", .{ globals, helpers, extra, wrapper });
+    const dispatch = @embedFile("../src/backend/gpu/dispatch.mlir");
+    return b.fmt("spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {{\n{s}\n{s}\n{s}\n{s}\n{s}\n}}\n", .{ globals, dispatch, helpers, extra, wrapper });
 }
 
 fn shader(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8, text: []const u8, barriers: usize) Shader {

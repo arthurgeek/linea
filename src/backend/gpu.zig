@@ -716,6 +716,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
 }
 
 fn writeGlobals(w: *std.Io.Writer, kind: Kind) !void {
+    try w.writeAll(@embedFile("gpu/dispatch.mlir"));
     try w.writeAll(switch (kind) {
         .map => @embedFile("gpu/globals.mlir"),
         .reduce => @embedFile("gpu/reduce_globals.mlir"),
