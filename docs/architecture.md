@@ -2780,8 +2780,11 @@ emitter retains the earlier guards and the alignment check.
 
 The offset and end overflow checks can also share the unsigned index limit
 `(UInt64.max - width) / stride` when their source locations match and only
-pure operations intervene. That emission keeps the live-index and final
-byte-bound checks and both original MIR witnesses.
+pure operations intervene. When width equals a power-of-two stride and the
+byte length is already available, a matching storage check admits only
+`index < length / stride`. That proves both the bounds and the arithmetic.
+The failure path uses the unsigned limit to report overflow before a storage
+bounds failure. The live-index and alignment checks and the MIR witnesses remain.
 
 A callback an `extern` takes lowers to `foreign_function_addr`, the address of
 a C-callable entry to one concrete function; the verifier refuses the value

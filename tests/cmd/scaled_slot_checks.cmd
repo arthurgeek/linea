@@ -1,9 +1,10 @@
-The checked slot access combines the offset and end overflow checks. The
-live-index and storage bounds checks still precede the memory access.
+The checked slot access uses one scaled storage bound. The failure path
+distinguishes overflow from an offset outside storage.
 
   $ source="$LINEA_ROOT/tests/cmd/fixtures/scaled_slot_checks.lin"
   $ linea dump-mlir --detail=compact --function=at "$source" > access.mlir
   $ grep -q 'arith.constant 4611686018427387902 : i64' access.mlir
+  $ awk '/arith.shrui/ { scaled = NR } /cf.cond_br/ && scaled && !gate { gate = NR } /arith.cmpi ugt/ { overflow = NR } END { exit !(scaled && gate > scaled && overflow > gate) }' access.mlir
   $ if grep -Eq 'llvm.extractvalue %m[0-9]+\[1\]' access.mlir; then exit 1; fi
   $ grep -q 'arith.cmpi ult' access.mlir
   $ grep -q 'arith.cmpi ule' access.mlir

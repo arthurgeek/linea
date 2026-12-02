@@ -1891,7 +1891,12 @@ fn emitFunctionBody(
             }
             if (scaledEndGuard(mir, instructions, position)) |guard| {
                 const span = e.sourceAt(inst_id);
-                if (guard.first == inst_id) try e.checkScaledEnd(guard.index, guard.maximum_index, span);
+                if (guard.first == inst_id) {
+                    if (guard.storage) |storage|
+                        try e.checkScaledStorage(guard, storage, span)
+                    else
+                        try e.checkScaledEnd(guard.index, guard.maximum_index, span);
+                }
                 try e.checkedIdentity(inst_id, mir.checkOf(inst_id).value, span);
             } else try e.inst(inst_id);
             if (tail) |returned| if (returned.call == inst_id) break;
@@ -1963,23 +1968,31 @@ fn redundantScaledCheck(mir: *const Mir, instructions: []const InstId, position:
 /// A checked unsigned index * stride + width fits exactly when the index
 /// is at most (max - width) / stride. The two original traps can share that
 /// test when they have the same location and only pure operations intervene.
-fn scaledEndGuard(mir: *const Mir, instructions: []const InstId, position: usize) ?struct {
+const ScaledEndGuard = struct {
     first: InstId,
     index: InstId,
     maximum_index: u64,
-} {
+    storage: ?Storage = null,
+
+    const Storage = struct { length: InstId, shift: u6 };
+};
+
+fn scaledEndGuard(mir: *const Mir, instructions: []const InstId, position: usize) ?ScaledEndGuard {
     const id = instructions[position];
-    if (mir.tagOf(id) != .check or mir.typeOf(id) != .u64) return null;
+    if (mir.tagOf(id) != .check) return null;
     const check = mir.checkOf(id);
-    if (check.kind != .overflow) return null;
-    const distance: usize = switch (mir.tagOf(check.value)) {
-        .mul => 0,
-        .add => 3,
+    const distance: usize = switch (check.kind) {
+        .overflow => switch (mir.tagOf(check.value)) {
+            .mul => 0,
+            .add => 3,
+            else => return null,
+        },
+        .index_out_of_bounds => 5,
         else => return null,
     };
     if (position < distance or instructions.len - (position - distance) < 4) return null;
-    const run = instructions[position - distance ..][0..4];
-    const first, const width, const end, const last = run.*;
+    const run = instructions[position - distance ..];
+    const first, const width, const end, const last = run[0..4].*;
     if (mir.tagOf(first) != .check or mir.typeOf(first) != .u64 or
         mir.tagOf(width) != .constant or mir.typeOf(width) != .u64 or
         mir.tagOf(end) != .add or mir.typeOf(end) != .u64 or
@@ -1995,7 +2008,25 @@ fn scaledEndGuard(mir: *const Mir, instructions: []const InstId, position: usize
     const stride = std.math.cast(u64, mir.constantOf(scale.rhs)) orelse return null;
     const size = std.math.cast(u64, mir.constantOf(width)) orelse return null;
     if (stride == 0 or !std.meta.eql(mir.instructionLocation(first), mir.instructionLocation(last))) return null;
-    return .{ .first = first, .index = scale.lhs, .maximum_index = (std.math.maxInt(u64) - size) / stride };
+    const storage = if (size == stride and std.math.isPowerOfTwo(stride)) scaledStorageBound(mir, run, @intCast(@ctz(stride))) else null;
+    if (distance == 5 and storage == null) return null;
+    return .{ .first = first, .index = scale.lhs, .maximum_index = (std.math.maxInt(u64) - size) / stride, .storage = storage };
+}
+
+fn scaledStorageBound(mir: *const Mir, run: []const InstId, shift: u6) ?ScaledEndGuard.Storage {
+    if (run.len < 6) return null;
+    const fits, const bounds = run[4..6].*;
+    if (mir.tagOf(fits) != .cmp_le or mir.typeOf(fits) != .bool_ or
+        mir.tagOf(bounds) != .check or mir.typeOf(bounds) != .bool_) return null;
+    const check = mir.checkOf(bounds);
+    if (check.kind != .index_out_of_bounds or check.value != fits or
+        !std.meta.eql(mir.instructionLocation(run[0]), mir.instructionLocation(bounds))) return null;
+    const compare = mir.binaryOf(fits);
+    if ((compare.lhs != run[2] and compare.lhs != run[3]) or mir.typeOf(compare.rhs) != .u64) return null;
+    // The length must already be defined when the earlier check is emitted.
+    // MIR verifies that all other operands of the comparison precede it.
+    for (run[0..4]) |later| if (compare.rhs == later) return null;
+    return .{ .length = compare.rhs, .shift = shift };
 }
 
 /// Per-function emission state, named for the function because a module holds
@@ -3453,6 +3484,22 @@ const FunctionEmitter = struct {
         try self.w.print("    %k{d} = arith.cmpi ugt, %v{d}, %k{d}m : {s}", .{ t, index.index(), t, int_type });
         try self.here(span);
         try self.trapIf(t, .overflow, span);
+    }
+
+    fn checkScaledStorage(self: *FunctionEmitter, guard: ScaledEndGuard, storage: ScaledEndGuard.Storage, span: Span) std.Io.Writer.Error!void {
+        const t = self.fresh();
+        try self.w.print("    %k{d}s = arith.constant {d} : {s}", .{ t, storage.shift, int_type });
+        try self.here(span);
+        try self.w.print("    %k{d}n = arith.shrui %v{d}, %k{d}s : {s}", .{ t, storage.length.index(), t, int_type });
+        try self.here(span);
+        try self.w.print("    %k{d} = arith.cmpi ult, %v{d}, %k{d}n : {s}", .{ t, guard.index.index(), t, int_type });
+        try self.here(span);
+        try self.w.print("    cf.cond_br %k{d}, ^c{d}, ^t{d}", .{ t, t, t });
+        try self.here(span);
+        try self.w.print("  ^t{d}:\n", .{t});
+        try self.checkScaledEnd(guard.index, guard.maximum_index, span);
+        try self.trapAndStop(t, .index_out_of_bounds, span);
+        try self.w.print("  ^c{d}:\n", .{t});
     }
 
     fn checkedIdentity(self: *FunctionEmitter, id: InstId, value: InstId, span: Span) std.Io.Writer.Error!void {
