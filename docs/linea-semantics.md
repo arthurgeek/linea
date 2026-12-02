@@ -7497,7 +7497,9 @@ makes the count zero, including `[UInt64.max, 2, 0]`; rank zero has one element.
 The nested-array `tensor.matrix[_in]` and `device.matrix` constructors infer both
 dimensions and their Float32 element type. `gpu.download(tensor)` returns a
 separate host Vec. Transfers retain no borrow of the source data and preserve
-every Float32 bit pattern. CPU tensor `values()` borrows its resident host data;
+every Float32 bit pattern. `gpu.download_bytes(tensor)` returns the same
+initialized representation as an owned host Vec of UInt8, with each four-byte
+element in native byte order. CPU tensor `values()` borrows its resident host data;
 there is no implicit host access to GPU storage.
 
 `map` accepts an ordinary unary Float32 function or a supported callable adapter

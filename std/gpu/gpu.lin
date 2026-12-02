@@ -327,6 +327,34 @@ pub fn download[B: mem.GpuResidentBuffer, let rank: UInt64](value: tensor.Tensor
     }
 }
 
+/// Copy the contiguous device representation in element storage order.
+/// Each Float32 contributes its four bytes in native byte order, including
+/// the payload and sign of any NaN and the sign of zero.
+pub fn download_bytes[B: mem.GpuResidentBuffer, let rank: UInt64](value: tensor.Tensor[Float32, rank, Resident[B]]) -> Result[mem.Vec[UInt8, mem.SystemAllocator], GpuError] {
+    match mem._gpu_download_bytes((*value.storage()).buffer) {
+        Ok(bytes) => .Ok(bytes),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+test "raw byte downloads preserve the complete device representation" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed"),
+    }
+    let values = [Float32.from_bits(4279312947), Float32.from_bits(2143289345), Float32.from_bits(2147483648)]
+    defer let input = device.upload(values.as_slice(), [UInt64(3)]).unwrap()
+    defer let actual = download_bytes(input).unwrap()
+    let expected: [UInt8; 12] = [51, 34, 17, 255, 1, 0, 192, 127, 0, 0, 0, 128]
+    testing.assert(actual.as_slice() == expected.as_slice(), "readback changed the representation")?
+    let empty: [Float32; 0] = []
+    defer let empty_tensor = device.upload(empty.as_slice(), [UInt64(0)]).unwrap()
+    defer let empty_bytes = download_bytes(empty_tensor).unwrap()
+    testing.assert_eq(empty_bytes.length(), UInt64(0), "empty tensor produced bytes")?
+    .Ok(())
+}
+
 test "completed map preserves GPU subnormals and refuses unsupported ordinary bodies" {
     defer let device = match Device.open() {
         Ok(value) => value,

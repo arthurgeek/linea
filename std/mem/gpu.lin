@@ -330,9 +330,9 @@ fn _gpu_copy_slice[B: GpuResidentBuffer](sink buffer: B, values: Slice[Float32])
     }
 }
 
-// Every bit pattern is a Float32. The runtime fills exactly the extent whose
-// slots become the returned vector, including an empty extent.
-internal fn _gpu_download[B: GpuResidentBuffer](buffer: B) -> Result[Vec[Float32], Int64] {
+// The runtime fills exactly the requested extent. Both byte and Float32
+// vectors can represent every bit pattern in that initialized storage.
+fn download_buffer[B: GpuResidentBuffer](buffer: B) -> Result[Buffer[SystemAllocator], Int64] {
     let bytes = buffer._length() * 4
     let host = match system().acquire(bytes) {
         Ok(value) => value,
@@ -347,7 +347,17 @@ internal fn _gpu_download[B: GpuResidentBuffer](buffer: B) -> Result[Vec[Float32
         host.release()
         return .Err(answer)
     }
-    .Ok(.{ storage = Storage.from_buffer(host), len = bytes / 4 })
+    .Ok(host)
+}
+
+internal fn _gpu_download[B: GpuResidentBuffer](buffer: B) -> Result[Vec[Float32], Int64] {
+    let host = download_buffer(buffer)?
+    .Ok(.{ storage = Storage.from_buffer(host), len = buffer._length() })
+}
+
+internal fn _gpu_download_bytes[B: GpuResidentBuffer](buffer: B) -> Result[Vec[UInt8], Int64] {
+    let host = download_buffer(buffer)?
+    .Ok(vector_from_buffer(host, buffer._length() * 4))
 }
 
 @(opaque, linear)
