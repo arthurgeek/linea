@@ -650,3 +650,29 @@ The GPU frame phase total, including dispatch, readback and coloring but
 excluding presentation, went from 6.621 to 5.732 ms and from 9.180 to
 8.620 ms respectively. Both complete GPU frames matched the CPU pixel for
 pixel with the storage-checking runtime.
+
+### Exact addition and subtraction with zero
+
+Adding or subtracting a literal zero uses the input word directly, with the
+sign change and zero normalization required by the operation. The shader
+still canonicalizes NaNs when their bits are observable. The device test
+compares all six zero-sign and operand-position cases with CPU results,
+including negative zero and both signs of the smallest subnormal.
+
+On the M1 Pro, `0.0 - x` over 2,949,120 resident normal inputs took 0.373 ms
+before and 0.380 ms after. On subnormal inputs, the medians were 0.458 and
+0.368 ms. Each figure is the median of three runs of 129 timed submissions.
+All result words matched in each pair.
+
+### Palette bounds and descriptor probe
+
+A temporary source copy acquired a `Slice` of the counts and a mutable
+`View` of the pixels before entering the palette loop. The ARM64
+loop no longer reloaded either descriptor or checked storage bounds on
+each element. It retained the checked Float32 conversion and palette
+lookup. Three alternating pairs of 65-frame reset profiles at 1920 × 1536
+put median palette time at 1.896 ms with the view, down from 3.550 ms on
+the same compiler. The profiled frame total fell from 5.597 to 3.786 ms.
+The probe matched every reset pixel with the storage-checking runtime.
+It isolates the benefit available to a compiler that can prove
+loop-invariant storage bounds for the ordinary indexed loop.
