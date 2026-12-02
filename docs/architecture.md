@@ -2618,6 +2618,18 @@ It renders the recorded direct call, function address, or indirect call. It
 does not reconstruct callable signatures, select generated bodies, add a
 runtime environment, or renormalise arguments.
 
+`backend/slot_loops.zig` recognizes a counted walk with one checked slot
+read range and one checked slot write range. It proves the counter is
+private, the loop's instruction values stay inside the loop, and the body
+can write only its destination element and private locals. A leaf call may
+read its arguments and write its own locals or result storage. Before the
+fast loop, emission tests the two live counts and byte extents and checks
+that the write range is disjoint from both descriptor objects. The guarded
+region then reuses the descriptor fields and omits the implied slot checks.
+It executes all other operations in their original order. If the guard
+fails, the original loop still reaches any error at its original operation.
+The proof uses verified MIR and never depends on a container's spelling.
+
 `backend/bulk.zig` proves a bounded scalar-composition scheduling case from
 verified MIR. A module-owned call index and iterative memo summarize unary
 Float32/Float64 value functions with no captures, address parameters, effects

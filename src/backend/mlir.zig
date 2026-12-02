@@ -1730,6 +1730,11 @@ fn emitFunctionBody(
         .options = options,
         .dynamic_plan = if (options.region_index != null and options.region_index.?.first.contains(id)) null else if (options.bulk_plans) |plans| plans.getDynamic(id) else null,
     };
+    const slots = if (structured == null and e.dynamic_plan == null and
+        (options.region_index == null or !options.region_index.?.first.contains(id)))
+        try @import("slot_loops.zig").discover(gpa, module, mir)
+    else
+        null;
 
     try writeInternalSignatureAs(w, module, mir, id, true, options.display_names, helper);
     // Internal to LLVM, not only private to MLIR: `private` hides the symbol
@@ -1913,6 +1918,10 @@ fn emitFunctionBody(
             try e.here(e.sourceAt(returned.exit));
             continue;
         }
+        if (slots) |plan| if (b == plan.entry) {
+            try e.slotLoop(plan);
+            continue;
+        };
         if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.entry_predecessor) try e.dynamicGuard(plan);
         if (lanes_at_entry) |selection| try @import("lane_region_vector.zig").emitEntry(gpa, &e, selection, b);
         // Every block has one: `Mir.Builder.finish` refuses to produce a
@@ -2307,6 +2316,87 @@ const FunctionEmitter = struct {
         if (self.metering) return self.w.writeAll("measured");
         if (self.options.references) |references| references.functions[id.index()] = true;
         try writeDisplayedCallee(self.w, self.module, self.link_symbols, id, self.options.display_names);
+    }
+
+    fn slotLoopFields(self: *FunctionEmitter, tag: u8, access: @import("slot_loops.zig").Access) std.Io.Writer.Error!void {
+        const w = self.w;
+        try w.print("    %slot_{c}_owner = llvm.ptrtoint %a{d} : !llvm.ptr to i64\n", .{ tag, access.owner.index() });
+        const size = self.module.layoutOf(self.mir.locals[access.owner.index()]).size;
+        try w.print("    %slot_{c}_size = arith.constant {d} : i64\n    %slot_{c}_owner_end = arith.addi %slot_{c}_owner, %slot_{c}_size : i64\n", .{ tag, size, tag, tag, tag });
+        for ([_][]const u8{ "base", "extent", "live" }, [_]@import("slot_loops.zig").Field{ access.base, access.extent, access.live }) |name, field| {
+            try w.print("    %slot_{c}_{s}_offset = arith.constant {d} : i64\n", .{ tag, name, field.offset });
+            try w.print("    %slot_{c}_{s}_at = llvm.getelementptr %a{d}[%slot_{c}_{s}_offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ tag, name, access.owner.index(), tag, name });
+            try w.print("    %slot_{c}_{s} = llvm.load %slot_{c}_{s}_at : !llvm.ptr -> i64\n", .{ tag, name, tag, name });
+        }
+        try w.print("    %slot_{c}_stride = arith.constant {d} : i64\n    %slot_{c}_available = arith.divui %slot_{c}_extent, %slot_{c}_stride : i64\n", .{ tag, access.stride, tag, tag, tag });
+        try w.print("    %slot_{c}_storage_ok = arith.cmpi ule, %slot_count, %slot_{c}_available : i64\n    %slot_{c}_live_ok = arith.cmpi ule, %slot_count, %slot_{c}_live : i64\n", .{ tag, tag, tag, tag });
+        try w.print("    %slot_{c}_fits = arith.andi %slot_{c}_storage_ok, %slot_{c}_live_ok : i1\n", .{ tag, tag, tag });
+    }
+
+    fn slotLoopDisjoint(self: *FunctionEmitter, tag: u8) std.Io.Writer.Error!void {
+        try self.w.print(
+            \\    %slot_{0c}_left = arith.cmpi ule, %slot_write_end, %slot_{0c}_owner : i64
+            \\    %slot_{0c}_right = arith.cmpi ule, %slot_{0c}_owner_end, %slot_w_base : i64
+            \\    %slot_{0c}_apart = arith.ori %slot_{0c}_left, %slot_{0c}_right : i1
+            \\    %slot_{0c}_owner_ok = arith.cmpi uge, %slot_{0c}_owner_end, %slot_{0c}_owner : i64
+            \\    %slot_{0c}_stable = arith.andi %slot_{0c}_apart, %slot_{0c}_owner_ok : i1
+            \\
+        , .{tag});
+    }
+
+    fn slotLoop(self: *FunctionEmitter, plan: @import("slot_loops.zig").Plan) std.Io.Writer.Error!void {
+        const w = self.w;
+        const mir = self.mir;
+        try w.writeAll("    %slot_zero = arith.constant 0 : i64\n    %slot_minimum = arith.constant 32 : i64\n    %slot_count = arith.addi ");
+        try self.writeValue(plan.count);
+        try w.writeAll(", %slot_zero : i64\n    %slot_large = arith.cmpi uge, %slot_count, %slot_minimum : i64\n");
+        try w.print("    cf.cond_br %slot_large, ^slot_check, ^b{d}\n  ^slot_check:\n", .{plan.header.index()});
+        try self.slotLoopFields('r', plan.read);
+        try self.slotLoopFields('w', plan.write);
+        try w.writeAll(
+            \\    %slot_write_bytes = arith.muli %slot_count, %slot_w_stride : i64
+            \\    %slot_write_end = arith.addi %slot_w_base, %slot_write_bytes : i64
+            \\    %slot_write_ok = arith.cmpi uge, %slot_write_end, %slot_w_base : i64
+            \\
+        );
+        try self.slotLoopDisjoint('r');
+        try self.slotLoopDisjoint('w');
+        try w.writeAll(
+            \\    %slot_both_fit = arith.andi %slot_r_fits, %slot_w_fits : i1
+            \\    %slot_both_stable = arith.andi %slot_r_stable, %slot_w_stable : i1
+            \\    %slot_valid = arith.andi %slot_write_ok, %slot_both_fit : i1
+            \\    %slot_fast = arith.andi %slot_valid, %slot_both_stable : i1
+            \\
+        );
+        try w.print("    cf.cond_br %slot_fast, ^slot_loop, ^b{d}\n  ^slot_loop:\n    scf.execute_region {{\n      cf.br ^b{d}\n", .{ plan.header.index(), plan.header.index() });
+        defer self.last_position = null;
+        // The nested region has its own SSA and block names. All effects and
+        // remaining traps are emitted by the same routine as the slow loop.
+        for ([_]BlockId{ plan.header, plan.body, plan.step }) |block| {
+            try w.print("  ^b{d}:\n", .{block.index()});
+            for (mir.instsOf(block)) |id| {
+                if (plan.skips(id)) {
+                    try self.checkedIdentity(id, mir.checkOf(id).value, self.sourceAt(id));
+                    continue;
+                }
+                if (try self.slotLoopCached(plan, id)) continue;
+                try self.inst(id);
+            }
+            try self.inst(mir.terminatorOf(block));
+        }
+        try w.print("  ^b{d}:\n      scf.yield\n    }}\n    cf.br ^b{d}\n", .{ plan.exit.index(), plan.exit.index() });
+    }
+
+    fn slotLoopCached(self: *FunctionEmitter, plan: @import("slot_loops.zig").Plan, id: InstId) std.Io.Writer.Error!bool {
+        for ([_]u8{ 'r', 'w' }, [_]@import("slot_loops.zig").Access{ plan.read, plan.write }) |tag, access| {
+            for ([_][]const u8{ "base", "extent", "live" }, [_]@import("slot_loops.zig").Field{ access.base, access.extent, access.live }) |name, field| {
+                if (field.value != id) continue;
+                try self.w.print("    %v{d} = arith.addi %slot_{c}_{s}, %slot_zero : i64", .{ id.index(), tag, name });
+                try self.here(self.sourceAt(id));
+                return true;
+            }
+        }
+        return false;
     }
 
     fn dynamicGuard(self: *FunctionEmitter, plan: @import("bulk.zig").DynamicPlan) std.Io.Writer.Error!void {
