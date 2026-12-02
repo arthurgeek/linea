@@ -26,28 +26,12 @@ module {
     %s2 = llvm.alloca %z2 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     %z3 = arith.constant 2 : i64
     %s3 = llvm.alloca %z3 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %rz1 = arith.constant 1 : i64
-    %rs1 = llvm.alloca %rz1 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %rz4 = arith.constant 2 : i64
-    %rs4 = llvm.alloca %rz4 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %rz8 = arith.constant 1 : i64
-    %rs8 = llvm.alloca %rz8 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %rz12 = arith.constant 2 : i64
-    %rs12 = llvm.alloca %rz12 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
-    func.call @"lin.a;make"(%rs1) : (!llvm.ptr) -> () loc("tests/generics/one_name_two_modules/main.lin":13:15)
-    %cl2 = arith.constant 1 : i64 loc("tests/generics/one_name_two_modules/main.lin":13:5)
-    "llvm.intr.memcpy"(%s0, %rs1, %cl2) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/generics/one_name_two_modules/main.lin":13:5)
-    func.call @"lin.b;make"(%rs4) : (!llvm.ptr) -> () loc("tests/generics/one_name_two_modules/main.lin":14:15)
-    %cl5 = arith.constant 2 : i64 loc("tests/generics/one_name_two_modules/main.lin":14:5)
-    "llvm.intr.memcpy"(%s1, %rs4, %cl5) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/generics/one_name_two_modules/main.lin":14:5)
-    func.call @"lin.;ident[a.Thing]"(%rs8, %s0) : (!llvm.ptr, !llvm.ptr) -> () loc("tests/generics/one_name_two_modules/main.lin":15:14)
-    %cl9 = arith.constant 1 : i64 loc("tests/generics/one_name_two_modules/main.lin":15:5)
-    "llvm.intr.memcpy"(%s2, %rs8, %cl9) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/generics/one_name_two_modules/main.lin":15:5)
-    func.call @"lin.;ident[b.Thing]"(%rs12, %s1) : (!llvm.ptr, !llvm.ptr) -> () loc("tests/generics/one_name_two_modules/main.lin":16:14)
-    %cl13 = arith.constant 2 : i64 loc("tests/generics/one_name_two_modules/main.lin":16:5)
-    "llvm.intr.memcpy"(%s3, %rs12, %cl13) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/generics/one_name_two_modules/main.lin":16:5)
+    func.call @"lin.a;make"(%s0) : (!llvm.ptr) -> () loc("tests/generics/one_name_two_modules/main.lin":13:15)
+    func.call @"lin.b;make"(%s1) : (!llvm.ptr) -> () loc("tests/generics/one_name_two_modules/main.lin":14:15)
+    func.call @"lin.;ident[a.Thing]"(%s2, %s0) : (!llvm.ptr, !llvm.ptr) -> () loc("tests/generics/one_name_two_modules/main.lin":15:14)
+    func.call @"lin.;ident[b.Thing]"(%s3, %s1) : (!llvm.ptr, !llvm.ptr) -> () loc("tests/generics/one_name_two_modules/main.lin":16:14)
     %v15 = arith.constant 0 : i64 loc("tests/generics/one_name_two_modules/main.lin":17:5)
     %iw17 = llvm.load %s2 : !llvm.ptr -> i8 loc("tests/generics/one_name_two_modules/main.lin":17:5)
     %v17 = arith.extui %iw17 : i8 to i64 loc("tests/generics/one_name_two_modules/main.lin":17:5)

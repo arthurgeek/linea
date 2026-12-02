@@ -20,8 +20,6 @@ module {
     %s0 = llvm.alloca %z0 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %z1 = arith.constant 24 : i64
     %s1 = llvm.alloca %z1 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
-    %rz15 = arith.constant 24 : i64
-    %rs15 = llvm.alloca %rz15 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
     %v1 = arith.constant 0 : i64 loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":19:18)
@@ -36,9 +34,7 @@ module {
     %v10 = llvm.getelementptr %s0[%v9] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":19:18)
     %v11 = arith.constant 2 : i64 loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":19:39)
     llvm.store %v11, %v10 : i64, !llvm.ptr loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":19:18)
-    func.call @"lin.;f"(%rs15, %s0) : (!llvm.ptr, !llvm.ptr) -> () loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":20:18)
-    %cl16 = arith.constant 24 : i64 loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":20:5)
-    "llvm.intr.memcpy"(%s1, %rs15, %cl16) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":20:5)
+    func.call @"lin.;f"(%s1, %s0) : (!llvm.ptr, !llvm.ptr) -> () loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":20:18)
     %v18 = arith.constant 0 : i64 loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":21:5)
     %iw20 = llvm.load %s1 : !llvm.ptr -> i8 loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":21:5)
     %v20 = arith.extui %iw20 : i8 to i64 loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":21:5)

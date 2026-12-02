@@ -31,11 +31,13 @@ int32_t mandelbrot_sdl_show_rgba(const uint8_t *pixels, uint64_t length, uint64_
         length != width * height * 4) return 2;
 
     const bool headless = presentation == HEADLESS;
-    SDL_SetMainReady();
-    if (!SDL_Init(headless ? 0 : SDL_INIT_VIDEO)) {
-        fprintf(stderr, "SDL3 video unavailable: %s\n", SDL_GetError());
-        SDL_Quit();
-        return 1;
+    if (!headless) {
+        SDL_SetMainReady();
+        if (!SDL_Init(SDL_INIT_VIDEO)) {
+            fprintf(stderr, "SDL3 video unavailable: %s\n", SDL_GetError());
+            SDL_Quit();
+            return 1;
+        }
     }
 
     SDL_Window *window = NULL;
@@ -44,6 +46,8 @@ int32_t mandelbrot_sdl_show_rgba(const uint8_t *pixels, uint64_t length, uint64_
     SDL_Surface *surface = NULL;
     bool ok;
     if (headless) {
+        // The software renderer only needs its surface. Even SDL_Init(0)
+        // starts platform services such as D-Bus on Linux.
         surface = SDL_CreateSurface((int)width, (int)height, SDL_PIXELFORMAT_RGBA32);
         if (surface) renderer = SDL_CreateSoftwareRenderer(surface);
         ok = renderer != NULL;
@@ -70,7 +74,7 @@ int32_t mandelbrot_sdl_show_rgba(const uint8_t *pixels, uint64_t length, uint64_
     if (renderer) SDL_DestroyRenderer(renderer);
     if (window) SDL_DestroyWindow(window);
     if (surface) SDL_DestroySurface(surface);
-    SDL_Quit();
+    if (!headless) SDL_Quit();
     return ok ? 0 : 2;
 }
 

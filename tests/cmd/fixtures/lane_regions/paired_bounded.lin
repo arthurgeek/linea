@@ -29,10 +29,18 @@ fn apply(values: [Float32; 33]) -> [Float32; 33] {
 fn main() -> UInt8 {
     var values: [Float32; 33] = mem.filled(0.0)
     for index in UInt64(0)..33 {
-        values[index] = if index % 3 == 0 { -100000.0 } else { Float32(index) - 5.0 }
+        values[index] = if index % 3 == 0 {
+            -100000.0
+        } else {
+            Float32(index) - 5.0
+        }
     }
     let ordinary = apply(bench.black_box(copy(values)))
     let requested: @simd [Float32; 33] = bench.black_box(values)
     let packed = apply(requested)
-    if packed == ordinary && packed[20].to_bits() == ordinary[20].to_bits() { 0 } else { 1 }
+    if packed == ordinary && packed[20].to_bits() == ordinary[20].to_bits() {
+        0
+    } else {
+        1
+    }
 }
