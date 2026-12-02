@@ -1,5 +1,4 @@
-//! Device code from checked MIR. Float32 values are carried as IEEE bits;
-//! arithmetic calls the integer-only binary32 implementation.
+//! Device code from checked MIR. Storage carries Float32 bits across every arithmetic profile.
 const std = @import("std");
 const mir_mod = @import("../mir/mir.zig");
 const Module = mir_mod.Module;
@@ -18,8 +17,10 @@ const writeString = @import("text.zig").writeString;
 
 pub const Kind = enum(u64) { map, reduce, matmul };
 pub const Format = enum { spirv, staging };
-pub const Source = struct { function: FunctionId, mlir: []const u8, kind: Kind = .map, format: Format = .spirv };
-pub const Image = struct { function: FunctionId, bytes: []const u8, kind: Kind = .map };
+const arithmetic = @import("gpu/arithmetic.zig");
+pub const Profile = arithmetic.Profile;
+pub const Source = struct { profile: Profile = .software, function: FunctionId, mlir: []const u8, kind: Kind = .map, format: Format = .spirv };
+pub const Image = struct { function: FunctionId, bytes: []const u8, kind: Kind = .map, guarded: ?[]const u8 = null, preserve: ?[]const u8 = null };
 
 /// Inspection changes symbol presentation and which implementations are
 /// externalized; production calls the same producer without this projection.
@@ -96,14 +97,18 @@ fn writeDeviceName(w: *std.Io.Writer, id: FunctionId, projection: ?Projection) !
     try w.print("@linea_dev{d}", .{id.index()});
 }
 
-fn writeNamedHelperCall(w: *std.Io.Writer, usage: ?*DeviceUsage, helper: Helper, result: []const u8, left: []const u8, right: []const u8) !void {
-    if (usage) |used| used.helpers.insert(helper);
-    try w.print("      %{s} = spirv.FunctionCall @linea_f32_{s}(%{s}, %{s}) : (i32, i32) -> {s}\n", .{ result, @tagName(helper), left, right, helper.result() });
-}
-
-fn writeHelperCall(w: *std.Io.Writer, usage: ?*DeviceUsage, helper: Helper, result: u32, left: u32, right: u32) !void {
-    var names: [3][32]u8 = undefined;
-    try writeNamedHelperCall(w, usage, helper, try std.fmt.bufPrint(&names[0], "v{d}", .{result}), try std.fmt.bufPrint(&names[1], "v{d}", .{left}), try std.fmt.bufPrint(&names[2], "v{d}", .{right}));
+fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile) !void {
+    usage.helpers.insert(helper);
+    const pair = f.binaryOf(inst);
+    const proven = for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
+        if (f.tagOf(value) == .constant) {
+            const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(value))));
+            if (arithmetic.canUseNativeWithOperand(profile, @tagName(helper), bits)) break true;
+        }
+    } else false;
+    try w.print("      %v{d} = spirv.FunctionCall @linea_{s}f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{
+        inst.index(), if (proven) "native_" else "", @tagName(helper), pair.lhs.index(), pair.rhs.index(), helper.result(),
+    });
 }
 
 fn writeHelperImports(w: *std.Io.Writer, helpers: std.EnumSet(Helper)) !void {
@@ -481,10 +486,9 @@ fn appendBlock(gpa: std.mem.Allocator, blocks: *std.ArrayList(BlockId), seen: []
 
 /// An unavailable device profile writes nothing. Its caller can preserve a
 /// host function without pretending that function has a device implementation.
-fn emit(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, root: FunctionId, kind: Kind, projection: ?Projection) !bool {
-    var plan: Plan = .{ .gpa = gpa, .module = module };
-    defer plan.deinit();
-    if (kind != .matmul and !try plan.admits(root)) return false;
+fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
+    const module = plan.module;
+    const gpa = plan.gpa;
     if (projection) |view| {
         var any = kind == .matmul and view.launch_support;
         for (plan.bodies.items) |id| any = any or view.definitions[id.index()];
@@ -496,24 +500,22 @@ fn emit(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, root: 
     if (staged and projection != null) {
         try w.print("module {{\n  gpu.module @linea_device{d} attributes {{sym_visibility = \"private\", spirv.target_env = #spirv.target_env<#spirv.vce<v1.3, [Shader], []>, #spirv.resource_limits<>>}} {{\n", .{root.index()});
     } else {
-        try w.writeAll(if (staged)
-            "module {\n  gpu.module @linea_device attributes {sym_visibility = \"private\", spirv.target_env = #spirv.target_env<#spirv.vce<v1.3, [Shader], []>, #spirv.resource_limits<>>} {\n"
-        else
-            "spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {\n");
+        const vce = arithmetic.capabilities(profile);
+        if (staged) {
+            try w.print("module {{\n  gpu.module @linea_device attributes {{sym_visibility = \"private\", spirv.target_env = #spirv.target_env<{s}, #spirv.resource_limits<>>}} {{\n", .{vce});
+        } else try w.print("spirv.module Logical GLSL450 requires {s} {{\n", .{vce});
     }
     // The production order remains exact. Inspection emits source bodies before
     // support, collecting references in the same instruction writer.
     if (projection == null) {
         try writeGlobals(w, kind);
-        try w.writeAll(@embedFile("gpu/float32.mlir"));
+        try arithmetic.writeHelpers(w, profile);
     }
-    var usage: DeviceUsage = .{};
-    defer usage.deinit(gpa);
     for (plan.bodies.items) |id| {
         if (projection) |view| {
             if (!view.definitions[id.index()]) continue;
         }
-        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, if (projection != null) &usage else null);
+        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile);
     }
     if (projection) |view| {
         if (launch and kind != .matmul) try usage.calls.put(gpa, root, {});
@@ -521,7 +523,7 @@ fn emit(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, root: 
             if (!view.definitions[id.index()] and usage.calls.contains(id)) try writeDeclaration(w, module, id, projection);
         }
         if (software) {
-            try w.writeAll(@embedFile("gpu/float32.mlir"));
+            try arithmetic.writeHelpers(w, profile);
         } else {
             if (kind == .matmul and launch) {
                 usage.helpers.insert(.mul);
@@ -545,6 +547,12 @@ fn emit(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, root: 
         const entry = try std.mem.replaceOwned(u8, gpa, calls, "@ROOT", name.written());
         defer gpa.free(entry);
         try w.writeAll(entry);
+        const entries: []const []const u8 = switch (kind) {
+            .map => &.{"linea_map"},
+            .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip" },
+            .matmul => &.{"linea_matmul"},
+        };
+        for (entries) |symbol| try arithmetic.writeModes(w, profile, symbol);
     }
     try w.writeAll(if (staged) "  }\n}\n" else "}\n");
     return true;
@@ -615,7 +623,7 @@ fn writeCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, body: Body
     try writeBufferCopy(w, module, f, prefix, body.addresses[pair.rhs.index()].?.buffer, pair.rhs, body.addresses[pair.lhs.index()].?.buffer, pair.lhs, numericWords(module, f.typeOf(inst)).?);
 }
 
-fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: ?*DeviceUsage) !void {
+fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile) !void {
     const f = module.functionOf(id);
     try w.writeAll("    func.func ");
     try writeDeviceName(w, id, projection);
@@ -693,7 +701,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 .add, .sub, .mul, .div, .rem => {
                     const binary = f.binaryOf(inst);
                     if (f.typeOf(inst) == .f32) {
-                        try writeHelperCall(w, usage, Helper.arithmetic(f.tagOf(inst)), n, binary.lhs.index(), binary.rhs.index());
+                        try writeHelperCall(w, usage, f, inst, Helper.arithmetic(f.tagOf(inst)), profile);
                     } else {
                         const op = switch (f.tagOf(inst)) {
                             .add => "addi",
@@ -741,14 +749,14 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const binary = f.binaryOf(inst);
                     const name = @tagName(f.tagOf(inst))[4..];
                     if (f.typeOf(binary.lhs) == .f32) {
-                        try writeHelperCall(w, usage, Helper.comparison(f.tagOf(inst)), n, binary.lhs.index(), binary.rhs.index());
+                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile);
                     } else {
                         try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs)) });
                     }
                 },
                 .call => {
                     const call = f.callOf(inst);
-                    if (usage) |used| try used.calls.put(gpa, call.func, {});
+                    if (projection != null) try usage.calls.put(gpa, call.func, {});
                     for (call.args, 0..) |arg, i| if (aggregate(module, f.typeOf(arg))) {
                         var name: [64]u8 = undefined;
                         const prefix = try std.fmt.bufPrint(&name, "call{d}_arg{d}", .{ n, i });
@@ -837,12 +845,22 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
     try all.appendSlice(gpa, roots);
     if (module.gpu_matmul_function != .none) try all.append(gpa, .{ .function = module.gpu_matmul_function, .kind = .matmul });
     for (all.items) |root| {
-        var output = std.Io.Writer.Allocating.init(gpa);
-        defer output.deinit();
-        if (!try emit(gpa, &output.writer, module, root.function, root.kind, projection)) continue;
-        const text = try output.toOwnedSlice();
-        errdefer gpa.free(text);
-        try sources.append(gpa, .{ .function = root.function, .kind = root.kind, .format = if (root.kind == .matmul) .spirv else .staging, .mlir = text });
+        var plan: Plan = .{ .gpa = gpa, .module = module };
+        defer plan.deinit();
+        if (root.kind != .matmul and !try plan.admits(root.function)) continue;
+        var usage: DeviceUsage = .{};
+        defer usage.deinit(gpa);
+        for (std.enums.values(Profile)) |profile| {
+            var output = std.Io.Writer.Allocating.init(gpa);
+            defer output.deinit();
+            if (!try emit(&plan, &output.writer, root.function, root.kind, projection, profile, &usage)) break;
+            const source = try output.toOwnedSlice();
+            errdefer gpa.free(source);
+            try sources.append(gpa, .{ .profile = profile, .function = root.function, .kind = root.kind, .format = if (root.kind == .matmul) .spirv else .staging, .mlir = source });
+            // Identity, integer-only and division-only bodies share one portable image.
+            if (projection != null) break;
+            if (root.kind != .matmul and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
+        }
     }
     return try sources.toOwnedSlice(gpa);
 }

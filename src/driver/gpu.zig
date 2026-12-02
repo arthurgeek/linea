@@ -17,12 +17,17 @@ const Intermediates = struct {
     checked: []const u8,
     image: []const u8,
 
-    fn init(gpa: std.mem.Allocator, prefix: []const u8, function: mir.FunctionId) !Intermediates {
-        const source = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}.mlir", .{ prefix, function.index() });
+    fn init(gpa: std.mem.Allocator, prefix: []const u8, function: mir.FunctionId, profile: backend.Profile) !Intermediates {
+        const suffix = switch (profile) {
+            .software => "",
+            .guarded => ".guarded",
+            .preserve => ".preserve",
+        };
+        const source = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}.mlir", .{ prefix, function.index(), suffix });
         errdefer gpa.free(source);
-        const checked = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}.checked.mlir", .{ prefix, function.index() });
+        const checked = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}.checked.mlir", .{ prefix, function.index(), suffix });
         errdefer gpa.free(checked);
-        const image = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}.spv", .{ prefix, function.index() });
+        const image = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}.spv", .{ prefix, function.index(), suffix });
         return .{ .source = source, .checked = checked, .image = image };
     }
 
@@ -45,8 +50,14 @@ const Intermediates = struct {
 /// Frees the image bytes and their containing array. A tool failure instead
 /// transfers its output buffer to the caller, just as toolchain.build does.
 pub fn deinitImages(gpa: std.mem.Allocator, images: []backend.Image) void {
-    for (images) |image| gpa.free(image.bytes);
+    for (images) |image| freeImage(gpa, image);
     gpa.free(images);
+}
+
+fn freeImage(gpa: std.mem.Allocator, image: backend.Image) void {
+    gpa.free(image.bytes);
+    if (image.guarded) |bytes| gpa.free(bytes);
+    if (image.preserve) |bytes| gpa.free(bytes);
 }
 
 /// Removes the inputs belonging to these images after the complete host
@@ -68,9 +79,11 @@ pub fn removeFunctionInputs(gpa: std.mem.Allocator, io: std.Io, prefix: []const 
 }
 
 fn removeInput(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, function: mir.FunctionId) void {
-    const path = Intermediates.init(gpa, prefix, function) catch return;
-    defer path.deinit(gpa);
-    path.remove(io);
+    for (std.enums.values(backend.Profile)) |profile| {
+        const path = Intermediates.init(gpa, prefix, function, profile) catch continue;
+        defer path.deinit(gpa);
+        path.remove(io);
+    }
 }
 
 /// MIR verification and candidate admission belong to the backend. The driver
@@ -92,11 +105,15 @@ pub fn prepare(
         gpa.free(sources);
     }
 
-    const images = try gpa.alloc(backend.Image, sources.len);
+    var root_count: usize = 0;
+    for (sources) |source| {
+        if (source.profile == .software) root_count += 1;
+    }
+    const images = try gpa.alloc(backend.Image, root_count);
     var image_count: usize = 0;
     var succeeded = false;
     defer if (!succeeded) {
-        for (images[0..image_count]) |image| gpa.free(image.bytes);
+        for (images[0..image_count]) |image| freeImage(gpa, image);
         gpa.free(images);
     };
 
@@ -111,7 +128,7 @@ pub fn prepare(
     };
 
     for (sources, 0..) |source, i| {
-        paths[i] = try Intermediates.init(gpa, prefix, source.function);
+        paths[i] = try Intermediates.init(gpa, prefix, source.function, source.profile);
         path_count += 1;
         const path = paths[i];
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path.source, .data = source.mlir });
@@ -121,8 +138,17 @@ pub fn prepare(
         };
         if (failure) |refusal| return .{ .failure = refusal };
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path.image, gpa, .unlimited);
-        images[i] = .{ .function = source.function, .bytes = bytes, .kind = source.kind };
-        image_count += 1;
+        switch (source.profile) {
+            .software => {
+                images[image_count] = .{ .function = source.function, .bytes = bytes, .kind = source.kind };
+                image_count += 1;
+            },
+            .guarded, .preserve => {
+                const image = &images[image_count - 1];
+                std.debug.assert(image.function == source.function);
+                if (source.profile == .guarded) image.guarded = bytes else image.preserve = bytes;
+            },
+        }
     }
     succeeded = true;
     return .{ .images = images };

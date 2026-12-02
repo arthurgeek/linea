@@ -72,6 +72,7 @@ comptime {
     _ = @import("backend/dynamic.zig");
     _ = @import("backend/text.zig");
     _ = @import("backend/gpu.zig");
+    _ = @import("backend/gpu/arithmetic.zig");
     _ = @import("backend/gpu_ranges.zig");
     _ = @import("driver/toolchain.zig");
     _ = @import("driver/target_info.zig");

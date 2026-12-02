@@ -4974,18 +4974,31 @@ test "foreign frame guards balance calls and C entries while runtime callbacks s
 fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gpu.Image, link_symbols: []const []const u8) !void {
     for (images) |image| {
         const n = image.function.index();
-        try w.print("  llvm.mlir.global internal constant @linea_gpu_image{d}(\"", .{n});
-        try writeMlirString(w, image.bytes);
-        try w.print("\") {{alignment = 4 : i64}} : !llvm.array<{d} x i8>\n", .{image.bytes.len});
-        try w.print("  llvm.mlir.global internal constant @linea_gpu_kernel{d}() {{alignment = 8 : i64}} : !llvm.struct<(ptr, i64, i64)> {{\n", .{n});
-        try w.print("    %image = llvm.mlir.addressof @linea_gpu_image{d} : !llvm.ptr\n", .{n});
-        try w.print("    %length = llvm.mlir.constant({d} : i64) : i64\n", .{image.bytes.len});
-        try w.writeAll("    %empty = llvm.mlir.undef : !llvm.struct<(ptr, i64, i64)>\n");
-        try w.writeAll("    %at = llvm.insertvalue %image, %empty[0] : !llvm.struct<(ptr, i64, i64)>\n");
-        try w.writeAll("    %full = llvm.insertvalue %length, %at[1] : !llvm.struct<(ptr, i64, i64)>\n");
-        try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n", .{@intFromEnum(image.kind)});
-        try w.writeAll("    %tagged = llvm.insertvalue %kind, %full[2] : !llvm.struct<(ptr, i64, i64)>\n");
-        try w.writeAll("    llvm.return %tagged : !llvm.struct<(ptr, i64, i64)>\n  }\n");
+        const variants = image.guarded != null;
+        std.debug.assert(variants == (image.preserve != null));
+        const parts = [_]?[]const u8{ image.bytes, image.guarded, image.preserve };
+        const descriptor = if (variants) "!llvm.struct<(ptr, i64, i64, ptr, i64, ptr, i64)>" else "!llvm.struct<(ptr, i64, i64)>";
+        for (parts, 0..) |part, i| {
+            const bytes = part orelse continue;
+            try w.print("  llvm.mlir.global internal constant @linea_gpu_image{d}_{d}(\"", .{ n, i });
+            try writeMlirString(w, bytes);
+            try w.print("\") {{alignment = 4 : i64}} : !llvm.array<{d} x i8>\n", .{bytes.len});
+        }
+        try w.print("  llvm.mlir.global internal constant @linea_gpu_kernel{d}() {{alignment = 8 : i64}} : {s} {{\n", .{ n, descriptor });
+        try w.print("    %empty = llvm.mlir.undef : {s}\n", .{descriptor});
+        const tag = @as(u64, @intFromEnum(image.kind)) | @as(u64, if (variants) 4 else 0);
+        try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n    %field0 = llvm.insertvalue %kind, %empty[2] : {s}\n", .{ tag, descriptor });
+        var last: usize = 0;
+        for (parts, 0..) |part, i| {
+            const bytes = part orelse continue;
+            const slot = if (i == 0) 0 else 2 * i + 1;
+            try w.print("    %image{d} = llvm.mlir.addressof @linea_gpu_image{d}_{d} : !llvm.ptr\n", .{ i, n, i });
+            try w.print("    %size{d} = llvm.mlir.constant({d} : i64) : i64\n", .{ i, bytes.len });
+            try w.print("    %field{d} = llvm.insertvalue %image{d}, %field{d}[{d}] : {s}\n", .{ last + 1, i, last, slot, descriptor });
+            try w.print("    %field{d} = llvm.insertvalue %size{d}, %field{d}[{d}] : {s}\n", .{ last + 2, i, last + 1, slot + 1, descriptor });
+            last += 2;
+        }
+        try w.print("    llvm.return %field{d} : {s}\n  }}\n", .{ last, descriptor });
     }
     const selectors = [_]struct { id: FunctionId, kind: gpu.Kind }{
         .{ .id = module.gpu_function, .kind = .map },
