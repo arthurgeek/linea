@@ -641,3 +641,12 @@ from 5.155 to 4.558 ms. ARM64 assembly removed the iterator's per-element
 stack stores and descending control path. This measures the potential of
 counted-loop lowering for an unsigned range starting at zero. The renderer
 still uses its original range loop.
+
+The compiler now lowers eligible ordinary range loops to a counted loop.
+Three alternating pairs of 65-frame profiles on the M1 Pro at 1920 × 1536
+used identical source and retained storage. The median palette pass went
+from 4.135 to 3.625 ms at reset and from 4.104 to 3.597 ms at the boundary.
+The GPU frame phase total, including dispatch, readback and coloring but
+excluding presentation, went from 6.621 to 5.732 ms and from 9.180 to
+8.620 ms respectively. Both complete GPU frames matched the CPU pixel for
+pixel with the storage-checking runtime.
