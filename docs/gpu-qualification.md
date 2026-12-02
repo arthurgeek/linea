@@ -935,3 +935,37 @@ embedded replay together. It does not establish the minimum cost of
 correct strict arithmetic. The transplanted helper retains Linea's
 implementation and needs a separate raw-bit qualification under the Metal
 control's compile options before serving as a strict reference.
+
+### Replay flag and invariant guard cost
+
+Three alternating native Metal trials changed only the captured helper's
+replay flag representation or the placement of two additive guards. The
+integer flag accumulates the same predicates without a short-circuit
+update. The invariant variant checks the existing sufficient operand mask
+once for each of two loop-invariant operands. It enters the original
+recurrence if either proof fails and retains exact replay in both branches.
+
+| Viewport | Captured device, ms | Integer flag, ms | Invariant guards, ms |
+| --- | ---: | ---: | ---: |
+| Reset | 1.048 | 1.004 | 1.312 |
+| Boundary 100× | 2.004 | 1.905 | 1.497 |
+| Boundary 2,400× | 3.565 | 3.385 | 2.641 |
+
+A second alternating series tested delaying the specialization until
+after four exact steps. It continued from the existing loop state. At the
+maximum-zoom boundary, device medians were 3.565 ms for the capture,
+2.641 ms for immediate specialization and 2.724 ms for delayed
+specialization. At reset they were 1.239, 1.177 and 1.099 ms. Exterior
+results varied substantially across the two series. Every RGBA frame
+matched the scalar oracle in both series. The production compiler does
+not yet apply either specialization.
+
+Inspect the actual production SPIR-V for this analysis with:
+
+```sh
+linea dump-mlir --target=gpu --stage=image --gpu-profile=guarded-fma examples/mandelbrot
+```
+
+The same command accepts `software`, `guarded`, `preserve` and
+`preserve-fma`. The regression compares the disassembly of each profile
+with its corresponding validated image from `linea build --keep`.
