@@ -3368,20 +3368,29 @@ results. Globals, types and generated entry support remain. It never prepares
 device images. `--target=gpu --stage=lowered` stops after production device
 admission and emission. GPU `--stage=spirv` uses the production conversion
 boundary, including ABI/VCE preparation and symbol DCE, and stops before binary
-serialization and Vulkan validation. Host `--stage=spirv` is a usage error.
+serialization and Vulkan validation. GPU `--stage=image` disassembles the
+validated, serialized production image through `spirv-dis`. It selects
+`--gpu-profile=software` by default, or `guarded`, `preserve`,
+`guarded-fma` or `preserve-fma` as requested. Selection filters production
+kernel roots without projecting their dependencies or inventing an image
+when the selected profile is unavailable. Both device stages require
+`--target=gpu`. `--gpu-profile` applies only to the image stage.
 `--detail=compact|full` controls presentation independently of scope. Compact
 uses a FunctionId-indexed source-name view, emits bodies before support and
 omits backend presentation attributes. Full retains backend symbols and
 attributes. `--locations` opts into inline locations independently and defaults
 to off. User scope omits generated derive bodies unless explicitly selected.
-Device inspection shows the portable profile. The software arithmetic library is externalized for user scope and
-retained for all scope, regardless of detail. Typed imports are held to the
+The lowered and SPIR-V MLIR stages show the portable profile. The
+software arithmetic library is externalized for user scope and retained
+for all scope in those stages, regardless of detail. Image disassembly
+always keeps the production symbols and bodies. Typed imports are held to the
 actual production helper headers. An explicit scalar selection needs no launch
 wrapper or its globals. No presentation option adds optimization passes.
 
 Device imports carry SPIR-V linkage attributes; required generated support is
-identified as a retained dependency closure. No dump contains image payloads.
-Inspection modules are for reading and MLIR verification, not standalone execution.
+identified as a retained dependency closure. Inspection emits text.
+The MLIR projections are for reading and MLIR verification and can contain
+external linkage imports.
 In particular, user-scope SPIR-V linkage imports externalize helper bodies and
 are not a claim that the projection serializes into a valid Vulkan shader.
 Production images retain those bodies and pass the separate SPIR-V validator;

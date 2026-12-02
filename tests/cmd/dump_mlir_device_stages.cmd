@@ -21,3 +21,19 @@ Device inspection preserves imported helper signatures through production conver
   $ linea dump-mlir --target=gpu --function=main "$LINEA_ROOT"/tests/cmd/fixtures/inspection_device.lin
   error: no admitted GPU implementation matches the selected source functions
   [64]
+  $ linea build --keep "$LINEA_ROOT"/tests/cmd/fixtures/inspection_device.lin -o device
+  $ set -- device.gpu-*.guarded-fma.spv
+  $ for profile in software guarded preserve guarded-fma preserve-fma; do
+  >   suffix=".$profile"
+  >   if [ "$profile" = software ]; then suffix=""; fi
+  >   spirv-dis "${1%.guarded-fma.spv}$suffix.spv" > expected || exit
+  >   linea dump-mlir --target=gpu --stage=image --gpu-profile="$profile" --function=twice "$LINEA_ROOT"/tests/cmd/fixtures/inspection_device.lin > image || exit
+  >   sed -n '/^; SPIR-V/,$p' image > actual
+  >   cmp expected actual || exit
+  > done
+  $ linea dump-mlir --target=gpu --gpu-profile=guarded-fma missing.lin
+  error: --gpu-profile requires --target=gpu --stage=image
+  [64]
+  $ linea dump-mlir --target=host --stage=image missing.lin
+  error: --stage=image requires --target=gpu
+  [64]

@@ -98,7 +98,7 @@ pub const exit_io: u8 = 74;
 /// classified before this is asked.
 fn refusalStatus(tool: toolchain.Tool) u8 {
     return switch (tool) {
-        .mlir_opt, .mlir_translate, .llvm_opt, .spirv_val => exit_defect,
+        .mlir_opt, .mlir_translate, .llvm_opt, .spirv_val, .spirv_dis => exit_defect,
         .cc, .target_plan => exit_io,
     };
 }
@@ -186,13 +186,69 @@ pub const Out = struct {
     }
 };
 
-/// Device inspection calls the production producer and conversion boundary,
-/// stopping before either image serialization or Vulkan validation.
+fn dumpGpuImageInspection(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, sink: *Sink, definitions: []const bool, program: *const @import("../syntax/expanded_program.zig").ExpandedProgram, request: inspection.Request, scratch: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !?u8 {
+    const prefix = try toolchain.uniqueTarget(gpa, io, scratch, "linea-inspection-image");
+    defer gpa.free(prefix);
+    const images = switch (try gpu_driver.prepare(gpa, io, module, sink, prefix, false, true)) {
+        .images => |images| images,
+        .defect => return exit_defect,
+        .failure => |failure| return try gpuInspectionFailure(gpa, err, failure),
+    };
+    defer gpu_driver.deinitImages(gpa, images);
+
+    const path = try std.fmt.allocPrint(gpa, "{s}.spv", .{prefix});
+    defer gpa.free(path);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const profile = request.gpu_profile orelse .software;
+    var found = false;
+    for (images) |image| {
+        if (!definitions[image.function.index()]) continue;
+        const bytes = (switch (profile) {
+            .software => image.bytes,
+            .guarded => image.guarded,
+            .preserve => image.preserve,
+            .@"guarded-fma" => image.guarded_fma,
+            .@"preserve-fma" => image.preserve_fma,
+        }) orelse continue;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+        switch (try toolchain.disassembleGpuImage(gpa, io, path)) {
+            .failure => |failure| return try gpuInspectionFailure(gpa, err, failure),
+            .output => |assembly| {
+                defer gpa.free(assembly);
+                if (!found) try inspection.writeHeader(out, program, module, definitions);
+                try out.print("; Device implementation {d}; production {s} image.\n", .{ image.function.index(), @tagName(profile) });
+                try out.writeAll(assembly);
+                found = true;
+            },
+        }
+    }
+    if (!found) {
+        try err.print("error: no production {s} GPU image matches the selected source functions\n", .{@tagName(profile)});
+        return exit_usage;
+    }
+    return null;
+}
+
+fn gpuInspectionFailure(gpa: std.mem.Allocator, err: *std.Io.Writer, failure: toolchain.Failure) !u8 {
+    defer gpa.free(failure.output);
+    if (failure.missing) {
+        try err.print("error: '{s}' not found on PATH\n", .{failure.tool.command()});
+        return exit_io;
+    }
+    try err.writeAll(failure.output);
+    return refusalStatus(failure.tool);
+}
+
+/// Device inspection calls the production producer. The lowered and spirv
+/// stages stop before image serialization and Vulkan validation.
 fn dumpGpuInspection(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, sink: *Sink, definitions: []const bool, program: *const @import("../syntax/expanded_program.zig").ExpandedProgram, request: inspection.Request, display_names: ?[]const ?[]const u8, scratch: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !?u8 {
     if (!@import("build_options").gpu) {
         try err.writeAll("error: GPU inspection is disabled in this compiler build\n");
         return exit_usage;
     }
+    if (request.stage == .image)
+        return dumpGpuImageInspection(gpa, io, module, sink, definitions, program, request, scratch, out, err);
     const sources = (try gpu_backend.emitAllInspected(gpa, module, sink, .{
         .definitions = definitions,
         .display_names = display_names,
@@ -227,14 +283,9 @@ fn dumpGpuInspection(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Modu
             .staging => try toolchain.lowerStructuredGpuSource(gpa, io, input, checked),
         };
         if (failure) |failed| {
-            defer gpa.free(failed.output);
-            if (failed.missing) {
-                try err.print("error: '{s}' not found on PATH\n", .{failed.tool.command()});
-                return exit_io;
-            }
-            try err.writeAll(failed.output);
-            try err.print("note: inspection input retained at '{s}'\n", .{input});
-            return refusalStatus(failed.tool);
+            const status = try gpuInspectionFailure(gpa, err, failed);
+            if (!failed.missing) try err.print("note: inspection input retained at '{s}'\n", .{input});
+            return status;
         }
         const text = try std.Io.Dir.cwd().readFileAlloc(io, checked, gpa, .unlimited);
         defer gpa.free(text);
@@ -317,7 +368,8 @@ const inspection_commands = [_]cli.Command{
         .help = "inspect source-focused MLIR (not a standalone executable)",
         .options = &(source_inspection_options ++ [_]cli.Option{
             .{ .name = "--target", .arity = .value, .metavar = "host|gpu", .help = "backend to inspect (default: host)" },
-            .{ .name = "--stage", .arity = .value, .metavar = "lowered|spirv", .help = "stop at this stage (default: lowered; spirv requires gpu)" },
+            .{ .name = "--stage", .arity = .value, .metavar = "lowered|spirv|image", .help = "inspection stage (default: lowered, spirv and image require gpu)" },
+            .{ .name = "--gpu-profile", .arity = .value, .metavar = "software|guarded|preserve|guarded-fma|preserve-fma", .help = "production image variant (default: software)" },
             .{ .name = "--locations", .arity = .flag, .help = "include inline source locations (default: off)" },
         }),
     },
@@ -987,6 +1039,11 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                     try stderr_w.writeAll("error: invalid --stage value\n");
                     return exit_usage;
                 };
+            } else if (std.mem.eql(u8, o.name, "--gpu-profile")) {
+                inspect.gpu_profile = std.meta.stringToEnum(inspection.GpuProfile, o.value) orelse {
+                    try stderr_w.writeAll("error: invalid --gpu-profile value\n");
+                    return exit_usage;
+                };
             } else if (std.mem.eql(u8, o.name, "--function")) {
                 inspect.function = o.value;
             } else if (std.mem.eql(u8, o.name, "--detail")) {
@@ -1653,8 +1710,8 @@ test "semantic inspection is independent of debugging exposure" {
 test "inspection command owns its selection options" {
     const cmd = spec.find("dump-mlir");
     try testing.expect(cmd != null);
-    for ([_][]const u8{ "--scope", "--target", "--stage", "--function", "--detail", "--locations" }) |name| {
-        if (std.mem.eql(u8, name, "--target") or std.mem.eql(u8, name, "--stage") or std.mem.eql(u8, name, "--locations")) try testing.expectEqualStrings("dump-mlir", spec.declaredBy(name).?.name);
+    for ([_][]const u8{ "--scope", "--target", "--stage", "--gpu-profile", "--function", "--detail", "--locations" }) |name| {
+        if (std.mem.eql(u8, name, "--target") or std.mem.eql(u8, name, "--stage") or std.mem.eql(u8, name, "--gpu-profile") or std.mem.eql(u8, name, "--locations")) try testing.expectEqualStrings("dump-mlir", spec.declaredBy(name).?.name);
         for ([_][]const u8{ "emit-mlir", "check", "run", "build" }) |other| {
             var it: cli.Iterator = .{ .spec = spec, .command = spec.find(other).?, .args = &.{name} };
             try testing.expect(it.next() == null);

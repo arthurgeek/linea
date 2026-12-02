@@ -34,18 +34,23 @@ pub fn defaultPurpose(program: *const Program) resolve.Purpose {
 
 pub const Scope = enum { user, all };
 pub const Target = enum { host, gpu };
-pub const Stage = enum { lowered, spirv };
+pub const Stage = enum { lowered, spirv, image };
+pub const GpuProfile = enum { software, guarded, preserve, @"guarded-fma", @"preserve-fma" };
 pub const Detail = enum { compact, full };
 pub const Request = struct {
     scope: Scope = .user,
     target: Target = .host,
     stage: Stage = .lowered,
+    gpu_profile: ?GpuProfile = null,
     function: ?[]const u8 = null,
     detail: Detail = .compact,
     locations: bool = false,
 
     pub fn problem(self: Request) ?[]const u8 {
         if (self.target == .host and self.stage == .spirv) return "--stage=spirv requires --target=gpu";
+        if (self.target == .host and self.stage == .image) return "--stage=image requires --target=gpu";
+        if (self.gpu_profile != null and (self.target != .gpu or self.stage != .image))
+            return "--gpu-profile requires --target=gpu --stage=image";
         if (self.function) |name| if (name.len == 0) return "--function requires a qualified source function";
         return null;
     }

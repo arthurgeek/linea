@@ -16,12 +16,16 @@ pub const Tool = enum {
     llvm_opt,
     target_plan,
     spirv_val,
+    spirv_dis,
     cc,
 
     /// Only tools this compiler configuration may execute belong in its
     /// outcome-cache salt. CPU lowering still uses both MLIR tools.
     pub fn enabled(self: Tool) bool {
-        return self != .spirv_val or @import("build_options").gpu;
+        return switch (self) {
+            .spirv_val, .spirv_dis => @import("build_options").gpu,
+            else => true,
+        };
     }
 
     /// What to spell on the command line. Not `@tagName`, because several of these
@@ -35,6 +39,7 @@ pub const Tool = enum {
             .llvm_opt => "opt",
             .target_plan => "linea-target-plan",
             .spirv_val => "spirv-val",
+            .spirv_dis => "spirv-dis",
             .cc => "cc",
         };
     }
@@ -1031,6 +1036,11 @@ pub fn lowerC(gpa: std.mem.Allocator, io: std.Io, include_dir: []const u8, path:
 }
 
 const CapturedTool = union(enum) { output: []const u8, failure: Failure };
+
+/// Read the validated image through the standard SPIR-V disassembler.
+pub fn disassembleGpuImage(gpa: std.mem.Allocator, io: std.Io, image: []const u8) !CapturedTool {
+    return captureTool(gpa, io, .spirv_dis, &.{ Tool.spirv_dis.command(), image });
+}
 
 fn captureTool(gpa: std.mem.Allocator, io: std.Io, tool: Tool, argv: []const []const u8) !CapturedTool {
     return captureToolInput(gpa, io, tool, argv, null);
