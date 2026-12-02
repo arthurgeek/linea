@@ -3031,6 +3031,13 @@ storage to the slot. Cached storage holds no device reference and is destroyed
 on device close. A fresh device allocation first discards any unmatched idle
 output. Arena-backed jobs retain the arena's own allocation and lifetime rules.
 
+Tensor download allocates its owned host snapshot in the runtime. The
+runtime copies the mapped range before handing the allocation to the
+library, which settles it through the ordinary system allocator. A failed
+read releases the unpublished allocation. This permits uninitialized
+allocation in the production runtime while the checking allocator still
+tracks the extent.
+
 The C runtime retains the device through buffers and buffers through submissions,
 including repeated references when matrix operands alias. Queue submission is
 externally synchronized. A detached native completion thread waits for a fence;

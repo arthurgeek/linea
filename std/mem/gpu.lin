@@ -21,7 +21,7 @@ extern fn linea_gpu_buffer_drop(buffer: UInt64)
 
 extern fn linea_gpu_upload(buffer: UInt64, at: UInt64, bytes: UInt64) -> Int64
 
-extern fn linea_gpu_download(buffer: UInt64, at: UInt64, bytes: UInt64) -> Int64
+extern fn linea_gpu_download_owned(buffer: UInt64, bytes: UInt64) -> Int64
 
 extern fn linea_gpu_map(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
 
@@ -330,33 +330,32 @@ fn _gpu_copy_slice[B: GpuResidentBuffer](sink buffer: B, values: Slice[Float32])
     }
 }
 
-// The runtime fills exactly the requested extent. Both byte and Float32
-// vectors can represent every bit pattern in that initialized storage.
-fn download_buffer[B: GpuResidentBuffer](buffer: B) -> Result[Buffer[SystemAllocator], Int64] {
-    let bytes = buffer._length() * 4
-    let host = match system().acquire(bytes) {
-        Ok(value) => value,
-        Err(_) => return .Err(-12),
+impl Buffer[SystemAllocator] {
+    // The runtime fills exactly the requested extent. Both byte and Float32
+    // vectors can represent every bit pattern in that initialized storage.
+    fn download_gpu[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] {
+        let bytes = buffer._length() * 4
+        let answer = linea_gpu_download_owned(gpu_identity(buffer), bytes)
+        if answer < 0 {
+            return .Err(answer)
+        }
+        .Ok(.{
+            at = UInt64(answer),
+            len = bytes,
+            allocated = if bytes == 0 { 1 } else { bytes },
+            allocator = system(),
+            obligation = .{},
+        })
     }
-    let answer = if bytes == 0 {
-        Int64(0)
-    } else {
-        linea_gpu_download(gpu_identity(buffer), address.raw(bytes_in(host, 0)), bytes)
-    }
-    if answer < 0 {
-        host.release()
-        return .Err(answer)
-    }
-    .Ok(host)
 }
 
 internal fn _gpu_download[B: GpuResidentBuffer](buffer: B) -> Result[Vec[Float32], Int64] {
-    let host = download_buffer(buffer)?
+    let host = Buffer.download_gpu(buffer)?
     .Ok(.{ storage = Storage.from_buffer(host), len = buffer._length() })
 }
 
 internal fn _gpu_download_bytes[B: GpuResidentBuffer](buffer: B) -> Result[Vec[UInt8], Int64] {
-    let host = download_buffer(buffer)?
+    let host = Buffer.download_gpu(buffer)?
     .Ok(vector_from_buffer(host, buffer._length() * 4))
 }
 

@@ -77,9 +77,8 @@ long linea_gpu_upload(unsigned long buffer, unsigned long at, unsigned long byte
     return -ENODEV;
 }
 
-long linea_gpu_download(unsigned long buffer, unsigned long at, unsigned long bytes) {
+long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes) {
     (void)buffer;
-    (void)at;
     (void)bytes;
     return -ENODEV;
 }

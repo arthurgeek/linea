@@ -450,9 +450,17 @@ static void pipeline_reuse(void) {
 static void transfers(void) {
     reset(); long d = device(), a = buffer(d); uint32_t value = 0x12345678;
     REQUIRE(linea_gpu_upload((unsigned long)a, (unsigned long)(uintptr_t)&value, sizeof(value)) == 0);
-    value = 0;
-    REQUIRE(linea_gpu_download((unsigned long)a, (unsigned long)(uintptr_t)&value, sizeof(value)) == 0);
-    REQUIRE(value == 0x12345678); /* The call returned with the copy complete. */
+    long downloaded = linea_gpu_download_owned((unsigned long)a, sizeof(value));
+    REQUIRE(downloaded > 0);
+    uint32_t *snapshot = (uint32_t *)(uintptr_t)downloaded;
+    REQUIRE(*snapshot == 0x12345678);
+    *snapshot = 0x87654321;
+    REQUIRE(linea_gpu_buffer_read((unsigned long)a, &value, sizeof(value)) == 0);
+    REQUIRE(value == 0x12345678); /* Host mutation must not change the device buffer. */
+    long empty = linea_gpu_download_owned((unsigned long)a, 0);
+    REQUIRE(empty > 0);
+    linea_free((unsigned long)empty, 1, 8);
+    REQUIRE(linea_gpu_download_owned((unsigned long)a, 65) == -EINVAL);
     REQUIRE(linea_gpu_buffer_read((unsigned long)a, NULL, 0) == 0);
     REQUIRE(linea_gpu_buffer_write((unsigned long)a, NULL, 0) == 0);
     REQUIRE(linea_gpu_buffer_read((unsigned long)a, NULL, 65) == -EINVAL);
@@ -461,7 +469,11 @@ static void transfers(void) {
     REQUIRE(linea_gpu_buffer_write((unsigned long)a, &value, sizeof(value)) == -EIO);
     inject("InvalidateMappedMemoryRanges", 1); value = 0xfeedface;
     REQUIRE(linea_gpu_buffer_read((unsigned long)a, &value, sizeof(value)) == -EIO); REQUIRE(value == 0xfeedface);
+    inject("InvalidateMappedMemoryRanges", 1);
+    REQUIRE(linea_gpu_download_owned((unsigned long)a, sizeof(value)) == -EIO);
     owners(d, a, 0, 0); clean();
+    REQUIRE(*snapshot == 0x87654321); /* Download keeps no device owner alive. */
+    linea_free((unsigned long)downloaded, sizeof(value), 8);
 }
 static void arena_geometry(void) {
     reset(); long d = device();

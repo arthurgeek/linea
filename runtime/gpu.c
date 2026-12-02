@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+unsigned long linea_alloc_for_overwrite(unsigned long size);
+void linea_free(unsigned long at, unsigned long size, unsigned long align);
+
 typedef char linea_gpu_kernel_width[sizeof(struct linea_gpu_kernel) == 24 ? 1 : -1];
 typedef char linea_gpu_variants_width[sizeof(struct linea_gpu_kernel_variants) == 56 ? 1 : -1];
 typedef char linea_gpu_fma_variants_width[sizeof(struct linea_gpu_kernel_fma_variants) == 88 ? 1 : -1];
@@ -968,8 +971,18 @@ long linea_gpu_upload(unsigned long buffer, unsigned long at, unsigned long byte
     return linea_gpu_buffer_write(buffer, (const void *)(uintptr_t)at, bytes);
 }
 
-long linea_gpu_download(unsigned long buffer, unsigned long at, unsigned long bytes) {
-    return linea_gpu_buffer_read(buffer, (void *)(uintptr_t)at, bytes);
+long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes) {
+    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)buffer;
+    if (bytes > b->bytes) return -EINVAL;
+    unsigned long reserved = bytes ? bytes : 1;
+    unsigned long at = linea_alloc_for_overwrite(reserved);
+    if (!at) return -ENOMEM;
+    long status = at <= LONG_MAX ? linea_gpu_buffer_read(buffer, (void *)(uintptr_t)at, bytes) : -EOVERFLOW;
+    if (status < 0) {
+        linea_free(at, reserved, 8);
+        return status;
+    }
+    return (long)at;
 }
 
 static int kernel_image(struct gpu_device *d, unsigned long handle, unsigned long kind,

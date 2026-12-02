@@ -51,7 +51,9 @@ long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes);
 /* Private job output. Publish only after a successful full write. */
 long linea_gpu_result_buffer_sized_like(unsigned long input, unsigned long bytes);
 long linea_gpu_upload(unsigned long buffer, unsigned long at, unsigned long bytes);
-long linea_gpu_download(unsigned long buffer, unsigned long at, unsigned long bytes);
+/* Allocate and fill the host snapshot before returning its owned address.
+ * Zero logical bytes still reserve one byte for ordinary linea_free. */
+long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes);
 long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count);
 
 /* The compiler's immutable image descriptor, retained for the program's life. */
