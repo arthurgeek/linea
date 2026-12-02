@@ -110,7 +110,35 @@ fn writeDeviceName(w: *std.Io.Writer, id: FunctionId, projection: ?Projection) !
     try w.print("@linea_dev{d}", .{id.index()});
 }
 
+fn writeUnitScale(w: *std.Io.Writer, inst: InstId, operand: InstId, negative: bool, profile: Profile, observed: arithmetic.Observation) !void {
+    const n = inst.index();
+    const word = if (profile == .software) operand.index() else n;
+    const input = if (profile == .software) "v" else "unit_input";
+    if (profile != .software)
+        try w.print("      %unit_input{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, operand.index() });
+    if (negative) {
+        try w.print("      %unit_sign{d} = arith.constant -2147483648 : i32\n", .{n});
+        try w.print("      %unit_flipped{d} = arith.xori %{s}{d}, %unit_sign{d} : i32\n", .{ n, input, word, n });
+    }
+    const signed = if (negative) "unit_flipped" else input;
+    const bits = if (negative) n else word;
+    if (profile == .software or observed == .all) {
+        try w.print("      %unit_mask{d} = arith.constant 2147483647 : i32\n", .{n});
+        try w.print("      %unit_abs{d} = arith.andi %{s}{d}, %unit_mask{d} : i32\n", .{ n, signed, bits, n });
+        try w.print("      %unit_inf{d} = arith.constant 2139095040 : i32\n", .{n});
+        try w.print("      %unit_nan{d} = arith.cmpi ugt, %unit_abs{d}, %unit_inf{d} : i32\n", .{ n, n, n });
+        try w.print("      %unit_canonical{d} = arith.constant 2143289344 : i32\n", .{n});
+        try w.print("      %{s}{d} = arith.select %unit_nan{d}, %unit_canonical{d}, %{s}{d} : i32\n", .{
+            if (profile == .software) "v" else "unit_result", n, n, n, signed, bits,
+        });
+        if (profile != .software)
+            try w.print("      %v{d} = arith.bitcast %unit_result{d} : i32 to f32\n", .{ n, n });
+    } else try w.print("      %v{d} = arith.bitcast %{s}{d} : i32 to f32\n", .{ n, signed, bits });
+}
+
 fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool, observed: arithmetic.Observation, checked_operands: replay_facts.CheckedOperands) !void {
+    if (helper == .mul) if (replay_facts.unitScaleOf(f, inst)) |scale|
+        return writeUnitScale(w, inst, scale.operand, scale.negative, profile, observed);
     usage.helpers.insert(helper);
     const pair = f.binaryOf(inst);
     const observation: arithmetic.Observation = if (profile == .software or helper == .div or observed == .all)

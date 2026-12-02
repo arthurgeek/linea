@@ -2958,6 +2958,9 @@ path with a single incoming edge. The analysis ties repeated loads to the
 current local value and restores facts before following a sibling edge.
 If only one operand has an established bound, the existing one-operand
 guard checks the other at the generic multiplication threshold.
+Multiplication by `1.0` or `-1.0` preserves the operand bits or flips the
+sign bit, with canonicalization where the NaN representation is observable.
+It accepts subnormals and establishes no new magnitude bound for replay.
 Joins and loop headers start with fresh facts. A checked multiplication
 establishes a normal-or-zero result or a nonfinite result. Multiplication
 by a literal of magnitude at least one also retains the operand's lower

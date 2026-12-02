@@ -9,6 +9,16 @@ const LocalId = mir.LocalId;
 
 pub const CheckedOperands = enum(u2) { none, left, right, both };
 
+pub fn unitScaleOf(f: *const mir.Mir, inst: InstId) ?struct { operand: InstId, negative: bool } {
+    const pair = f.binaryOf(inst);
+    for ([_][2]InstId{ .{ pair.lhs, pair.rhs }, .{ pair.rhs, pair.lhs } }) |operands| {
+        const bits = constantBits(f, operands[0]) orelse continue;
+        if (bits & magnitude_mask == 0x3f800000)
+            return .{ .operand = operands[1], .negative = bits == 0xbf800000 };
+    }
+    return null;
+}
+
 pub const Scale = struct {
     literal: InstId,
     other: InstId,
@@ -36,8 +46,11 @@ const magnitude_mask: u32 = 0x7fffffff;
 const normal_minimum: u32 = 0x00800000;
 
 fn constantBits(f: *const mir.Mir, value: InstId) ?u32 {
-    if (f.tagOf(value) != .constant) return null;
-    return @bitCast(@as(f32, @floatCast(f.floatConstantOf(value))));
+    const negated = f.tagOf(value) == .neg;
+    const literal = if (negated) f.unaryOf(value) else value;
+    if (f.tagOf(literal) != .constant) return null;
+    const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(literal))));
+    return if (negated) bits ^ 0x80000000 else bits;
 }
 
 const Undo = union(enum) {
@@ -89,6 +102,11 @@ const Facts = struct {
     }
 
     fn multiply(self: *Facts, f: *const mir.Mir, inst: InstId) !CheckedOperands {
+        if (unitScaleOf(f, inst)) |scale| {
+            // The bit operation accepts subnormals, so it proves no new bound.
+            try self.record(inst, self.threshold(f, scale.operand));
+            return .none;
+        }
         const pair = f.binaryOf(inst);
         // Passing either guard gives a normal result, zero, infinity or NaN.
         // Scaling by at least one also retains the operand's lower bound.
