@@ -11,26 +11,31 @@ calling code, and device execution admits a supported numerical subset.
 The compiler is written in Zig and produces native code through MLIR and LLVM,
 with Vulkan compute for GPU execution. Linea is unreleased and changes without notice.
 
-## Showcase: GPU Mandelbrot in an SDL window
+## Showcase: Interactive Mandelbrot
 
-The [Mandelbrot example](examples/mandelbrot/) draws a 640 × 512 image in a
-resizable SDL3 window using Vulkan or CPU SIMD. The renderer and benchmarks
-share one ordinary escape-count function. Benchmarks exercise single-threaded
-CPU execution, concurrent CPU workers, CPU SIMD, concurrent workers using
-SIMD, and Vulkan. SIMD lanes and GPU invocations can exit the loop at different
-iterations. Linea compiles the shader and the ordinary functions it calls to
-SPIR-V.
+The [Mandelbrot example](examples/mandelbrot/) opens in SIMD mode and renders
+at the SDL3 window's physical pixel size, including on HiDPI displays.
+Scroll at the cursor to zoom, drag to pan, and press **R** to reset.
+Press **1** for CPU, **2** for Vulkan, or **3** for CPU with explicit SIMD.
+The CPU modes select workers automatically and
+write into disjoint regions of the next frame while SDL presents the previous
+one. The HUD reports the active mode, drawable size, sample count, generation
+and upload times, and the cadence of newly computed frames.
 
-![Mandelbrot rendered by the Linea Vulkan compute shader in an SDL3 window](examples/mandelbrot/mandelbrot.png)
+All three modes use the same escape-count palette and skip the recurrence inside
+the main cardioid and period-2 bulb. SIMD lanes and GPU invocations can exit the
+loop at different iterations. The escape-count benchmarks use the full recurrence.
+
+![Mandelbrot rendered in CPU SIMD mode at 1920 × 1536, with the SDL3 controls and performance overlay](examples/mandelbrot/mandelbrot.png)
 
 ```sh
 nix develop -c linea run -O3 examples/mandelbrot
 ```
 
-Add `-- --simd` to render with CPU SIMD, or `-- --simd --headless` to
-render and verify the image on an SDL memory surface.
+The window generates frames continuously while visible. Use `-- --headless` to render and verify one SIMD frame on an SDL
+memory surface, or `-- --profile` for per-stage window diagnostics.
 
-The shared [escape function](examples/mandelbrot/fractal/fractal.lin) uses
+The [escape-count function](examples/mandelbrot/fractal/fractal.lin) uses
 mutable local values and an ordinary early exit.
 
 ```linea
@@ -59,41 +64,40 @@ pub fn escape_rounds(real: Float32, imaginary: Float32) -> Float32 {
 }
 ```
 
-The [windowed application](examples/mandelbrot/main.lin) calls the ordinary
-`shade` function across two device-resident coordinate grids. `shade` calls
-`escape_rounds` and chooses a color on the GPU. The application downloads the
-result, unpacks it to RGBA, and passes borrowed bytes through the example's
-[SDL3 C binding](examples/mandelbrot/sdl/sdl.lin). The `defer let` bindings settle
+The windowed application applies `visible_escape_rounds` across two
+device-resident coordinate grids. Linea compiles the ordinary numerical
+function to SPIR-V. The application downloads the counts, looks up their RGBA
+colors, and lends the pixel bytes to SDL. The `defer let` bindings settle
 the owned device and host buffers.
 
 ```linea
-defer let image = real.zip_with(imaginary, shade)?
-defer let colors = gpu.download(image)?
+defer let image = real.zip_with(imaginary, fractal.visible_escape_rounds)?
+defer let counts = gpu.download(image)?
 ```
 
 Mandelbrot was measured at `-O3` on an Apple M1 Pro with macOS 27.0
-and Vulkan through MoltenVK on November 30, 2026 (checkout `b254c228`).
-Other local test jobs were stopped before the run. Each sample generates a
-640 × 360 escape-count frame with up to 64 rounds per pixel and includes
-output allocation and release. The GPU cases reuse uploaded coordinates and
-wait for computation to complete. The readback case also allocates host output
-and downloads the result. Coloring and window
-presentation are outside the measurements.
+and Vulkan through MoltenVK on December 1, 2026 (checkout `ced7e523`).
+Each sample generates a 640 × 360 escape-count frame with up to 64 rounds
+per pixel and includes output allocation and release. The GPU cases reuse
+uploaded coordinates and wait for computation to complete. The readback
+case also allocates and downloads host output. The timings exclude coloring
+and window presentation.
 
 | Execution | Reported (ms) | Min (ms) | P90 (ms) |
 | --- | ---: | ---: | ---: |
-| CPU, one thread (nested rows) | 27.621 | 27.082 | 28.914 |
-| CPU, four workers (nested rows) | 12.729 | 12.336 | 13.164 |
-| CPU, one thread (contiguous) | 27.743 | 27.185 | 28.249 |
-| CPU, one thread + SIMD | 8.320 | 8.152 | 8.622 |
-| CPU, four workers (contiguous rows) | 12.572 | 12.148 | 13.255 |
-| CPU, four workers + SIMD | 3.666 | 3.535 | 3.854 |
-| GPU, device-resident output | 4.111 | 3.626 | 8.616 |
-| GPU, with readback | 4.276 | 3.868 | 4.617 |
+| CPU, one thread (nested rows) | 37.285 | 36.582 | 37.862 |
+| CPU, four workers (nested rows) | 16.292 | 16.172 | 16.382 |
+| CPU, one thread (contiguous) | 35.735 | 35.603 | 35.961 |
+| CPU, one thread + SIMD | 2.694 | 2.654 | 2.817 |
+| CPU, four workers (contiguous rows) | 16.882 | 16.135 | 18.868 |
+| CPU, four workers + SIMD | 1.216 | 1.173 | 1.239 |
+| GPU, device-resident output | 4.270 | 3.908 | 4.747 |
+| GPU, with readback | 4.551 | 4.181 | 5.159 |
 
-The contiguous CPU pairs share their renderer and output layout. In this
-run, adding `@simd` made the one-thread pair 3.33× as fast and the
-four-worker pair 3.43× as fast.
+The contiguous CPU pairs share their renderer and output layout. Adding
+`@simd` made the one-thread pair 13.26× as fast and the four-worker pair
+13.88× as fast in this run. See the [native-resolution benchmark
+results](examples/mandelbrot/README.md) for frame generation and presentation.
 
 ```sh
 nix develop -c linea bench -O3 examples/mandelbrot
@@ -207,7 +211,7 @@ fn main() -> Result[UInt8, io.IoError] {
     for n in 1..=4 {
         &items.push(n).unwrap()
     }
-    defer let squares = task.map(.Threads(2), items, square)
+    defer let squares = task.map(items, square)
     for squared in squares.as_slice() {
         io.println("{*squared}")?
     }

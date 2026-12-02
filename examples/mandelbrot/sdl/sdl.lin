@@ -1,6 +1,7 @@
 // SDL owns the window and copies the borrowed bytes into its texture.
 import std.ffi
 import std.mem
+import std.task
 import std.testing
 
 @(copyable, derive(Debug, Display, Equatable, Release))
@@ -12,7 +13,6 @@ pub enum WindowError {
 
 @copyable
 pub enum Presentation {
-    Window,
     Once,
     Headless,
 }
@@ -26,7 +26,6 @@ pub fn show_rgba(pixels: mem.Slice[UInt8], width: UInt64, height: UInt64, presen
     }
 
     let mode: UInt8 = match presentation {
-        Window => 0,
         Once => 1,
         Headless => 2,
     }
@@ -46,4 +45,232 @@ test "the SDL wrapper rejects a short frame before visiting SDL" {
 test "SDL renders the exact RGBA bytes without a display" {
     let pixels: [UInt8; 16] = [1, 2, 3, 4, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
     testing.assert_eq(show_rgba(pixels.as_slice(), 2, 2, .Headless), .Ok(()), "SDL changed the frame")?
+}
+
+// The standalone application's main thread owns the SDL lifecycle.
+@(opaque, linear)
+type WindowHandle = UInt64
+
+@(opaque, linear)
+struct Window {
+    handle: WindowHandle,
+}
+
+@(copyable, derive(Equatable))
+pub enum RenderMode {
+    Cpu,
+    Vulkan,
+    Simd,
+}
+
+pub enum Event {
+    Idle,
+    Quit,
+    Resize,
+    Reset,
+    Zoom(Float32, Float32, Bool),
+    Pan(Float32, Float32),
+    Select(RenderMode),
+}
+
+extern fn mandelbrot_sdl_open(inout handle: UInt64) -> Int32
+
+extern fn mandelbrot_sdl_close(sink handle: WindowHandle) -> Int32
+
+extern fn mandelbrot_sdl_dimensions(handle: WindowHandle, inout width: UInt64, inout height: UInt64) -> Int32
+
+extern fn mandelbrot_sdl_draw(handle: WindowHandle, pixels: ffi.Bytes, length: UInt64, width: UInt64, height: UInt64, mode: UInt8, samples: UInt64, generation_ns: UInt64, worker_limit: UInt64, profile: UInt8) -> Int32
+
+extern fn mandelbrot_frame_open(width: UInt64, height: UInt64) -> UInt64
+
+extern fn mandelbrot_frame_retain(handle: UInt64) -> UInt64
+
+extern fn mandelbrot_frame_release(handle: UInt64)
+
+extern fn mandelbrot_frame_write(handle: UInt64, x: UInt64, y: UInt64, columns: UInt64, rows: UInt64, bytes: ffi.Bytes, length: UInt64, pitch: UInt64, mirror_rows: UInt8) -> Int32
+
+extern fn mandelbrot_frame_matches(handle: UInt64, bytes: ffi.Bytes, length: UInt64) -> UInt8
+
+@(opaque, linear)
+struct FrameBuffer {
+    handle: UInt64,
+}
+
+@(opaque, linear)
+struct FrameWriter {
+    handle: UInt64,
+}
+
+impl FrameBuffer {
+    pub fn empty() -> Self {
+        FrameBuffer { handle = 0 }
+    }
+
+    pub fn resize(inout self: Self, width: UInt64, height: UInt64) -> Result[(), mem.Oom] {
+        let handle = mandelbrot_frame_open(width, height)
+        if handle == 0 {
+            return .Err(.Exhausted)
+        }
+        if self.handle != 0 {
+            mandelbrot_frame_release(self.handle)
+        }
+        self.handle = handle
+        .Ok(())
+    }
+
+    pub fn writer(self: Self) -> FrameWriter {
+        if self.handle == 0 {
+            panic("the frame buffer was not allocated")
+        }
+        let handle = mandelbrot_frame_retain(self.handle)
+        if handle == 0 {
+            panic("too many frame writers")
+        }
+        FrameWriter { handle = handle }
+    }
+
+    pub fn matches(self: Self, bytes: mem.Slice[UInt8]) -> Bool {
+        self.handle != 0 && mandelbrot_frame_matches(self.handle, ffi.bytes_of(bytes), bytes.length()) != 0
+    }
+}
+
+impl Release for FrameBuffer {
+    fn release(sink self: Self) {
+        let FrameBuffer { handle } = self
+        if handle != 0 {
+            mandelbrot_frame_release(handle)
+        }
+    }
+}
+
+impl FrameWriter {
+    pub fn write(self: Self, x: UInt64, y: UInt64, columns: UInt64, rows: UInt64, bytes: mem.Slice[UInt8], pitch: UInt64, mirror_rows: Bool) {
+        let flag: UInt8 = if mirror_rows {
+            1
+        } else {
+            0
+        }
+        if mandelbrot_frame_write(self.handle, x, y, columns, rows, ffi.bytes_of(bytes), bytes.length(), pitch, flag) != 0 {
+            panic("frame tile is outside its storage")
+        }
+    }
+}
+
+impl Release for FrameWriter {
+    fn release(sink self: Self) {
+        let FrameWriter { handle } = self
+        mandelbrot_frame_release(handle)
+    }
+}
+
+struct WholeFrameWrite {
+    writer: FrameWriter,
+    mirror: Bool,
+}
+
+test "overlapping mirrored and full-frame writes keep each tile together" {
+    defer var frame = FrameBuffer.empty()
+    &frame.resize(17, 35).unwrap()
+    let work = mem.Vec.from_fn(
+        32,
+        [frame] |index| WholeFrameWrite { writer = frame.writer(), mirror = index % 2 == 0 },
+    ).unwrap()
+    defer let finished = task.map(
+        work,
+        |sink item| {
+            let WholeFrameWrite { writer, mirror } = item
+            let byte = if mirror {
+                UInt8(17)
+            } else {
+                UInt8(34)
+            }
+            let pixels: [UInt8; 17 * 35 * 4] = mem.filled(byte)
+            let rows = if mirror {
+                UInt64(18)
+            } else {
+                UInt64(35)
+            }
+            writer.write(0, 0, 17, rows, pixels.as_slice(), 17 * 4, mirror)
+            writer.release()
+            UInt8(0)
+        },
+    )
+    testing.assert_eq(finished.length(), 32, "a framebuffer writer did not finish")?
+    let mirrored: [UInt8; 17 * 35 * 4] = mem.filled(17)
+    let direct: [UInt8; 17 * 35 * 4] = mem.filled(34)
+    testing.assert(frame.matches(mirrored.as_slice()) || frame.matches(direct.as_slice()), "frame contains rows from different writes")?
+}
+
+extern fn mandelbrot_sdl_event(handle: WindowHandle, inout x: UInt32, inout y: UInt32, wait_ms: UInt32) -> Int32
+
+pub struct FrameStats {
+    samples: UInt64,
+    generation_ns: UInt64,
+    worker_limit: UInt64,
+    profile: Bool,
+}
+
+fn mode_code(mode: RenderMode) -> UInt8 {
+    match mode {
+        Cpu => 0,
+        Vulkan => 1,
+        Simd => 2,
+    }
+}
+
+impl Window {
+    pub fn open() -> Result[Window, WindowError] {
+        var handle = UInt64(0)
+        match mandelbrot_sdl_open(&handle) {
+            0 => .Ok(Window { handle = WindowHandle(handle) }),
+            1 => .Err(.Unavailable),
+            _ => .Err(.PresentationFailed),
+        }
+    }
+
+    pub fn dimensions(inout self: Self) -> Result[(UInt64, UInt64), WindowError] {
+        var width = UInt64(0)
+        var height = UInt64(0)
+        if mandelbrot_sdl_dimensions(self.handle, &width, &height) != 0 {
+            return .Err(.PresentationFailed)
+        }
+        .Ok((width, height))
+    }
+
+    pub fn draw(inout self: Self, pixels: mem.Slice[UInt8], width: UInt64, height: UInt64, mode: RenderMode, stats: FrameStats) -> Result[(), WindowError] {
+        let profile: UInt8 = if stats.profile {
+            1
+        } else {
+            0
+        }
+        if mandelbrot_sdl_draw(self.handle, ffi.bytes_of(pixels), pixels.length(), width, height, mode_code(mode), stats.samples, stats.generation_ns, stats.worker_limit, profile) != 0 {
+            return .Err(.PresentationFailed)
+        }
+        .Ok(())
+    }
+
+    pub fn next(inout self: Self, wait_ms: UInt32) -> Result[Event, WindowError] {
+        var x = UInt32(0)
+        var y = UInt32(0)
+        match mandelbrot_sdl_event(self.handle, &x, &y, wait_ms) {
+            0 => .Ok(.Quit),
+            1 => .Ok(.Resize),
+            2 => .Ok(.Reset),
+            3 => .Ok(.Zoom(Float32.from_bits(x), Float32.from_bits(y), true)),
+            4 => .Ok(.Zoom(Float32.from_bits(x), Float32.from_bits(y), false)),
+            5 => .Ok(.Select(.Cpu)),
+            6 => .Ok(.Select(.Vulkan)),
+            7 => .Ok(.Select(.Simd)),
+            8 => .Ok(.Pan(Float32.from_bits(x), Float32.from_bits(y))),
+            9 => .Ok(.Idle),
+            _ => .Err(.PresentationFailed),
+        }
+    }
+}
+
+impl Release for Window {
+    fn release(sink self: Self) {
+        let Window { handle } = self
+        let _ = mandelbrot_sdl_close(handle)
+    }
 }

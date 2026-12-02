@@ -24,16 +24,12 @@ module {
     %s2 = llvm.alloca %z2 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %z3 = arith.constant 1 : i64
     %s3 = llvm.alloca %z3 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %rz4 = arith.constant 0 : i64
-    %rs4 = llvm.alloca %rz4 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
     %v0 = arith.constant -6148914691236517206 : i64 loc("tests/generics/an_aggregate_of_no_width.lin":29:25)
     llvm.store %v0, %s0 : i64, !llvm.ptr loc("tests/generics/an_aggregate_of_no_width.lin":29:5)
     %v3 = arith.constant 0 : i64 loc("tests/generics/an_aggregate_of_no_width.lin":30:18)
-    func.call @"lin.;wrap[$28$29]"(%rs4, %v3) : (!llvm.ptr, i64) -> () loc("tests/generics/an_aggregate_of_no_width.lin":30:13)
-    %cl5 = arith.constant 0 : i64 loc("tests/generics/an_aggregate_of_no_width.lin":30:5)
-    "llvm.intr.memcpy"(%s1, %rs4, %cl5) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/generics/an_aggregate_of_no_width.lin":30:5)
+    func.call @"lin.;wrap[$28$29]"(%s1, %v3) : (!llvm.ptr, i64) -> () loc("tests/generics/an_aggregate_of_no_width.lin":30:13)
     %v7 = arith.constant 0 : i64 loc("tests/generics/an_aggregate_of_no_width.lin":31:25)
     %v9 = arith.constant 0 : i64 loc("tests/generics/an_aggregate_of_no_width.lin":31:25)
     llvm.store %v9, %s2 : i64, !llvm.ptr loc("tests/generics/an_aggregate_of_no_width.lin":31:5)

@@ -6,7 +6,7 @@ import std.testing
 // until they are joined, so the allocator's owner outlives the map.
 fn main() -> UInt8 {
     let log = testing.TestAllocator.open(mem.system()).unwrap()
-    var mapped = task.lazy_map_in(log.handle(), .Threads(2), UInt64(1)..=4, |sink n| n + 1)
+    var mapped = task.lazy_map_in(log.handle(), UInt64(1)..=4, |sink n| n + 1, policy: .Threads(2))
     let first = &mapped.next()
     log.release()
     mapped.release()

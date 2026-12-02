@@ -17,8 +17,21 @@ pub const Sequential = union(enum) {
 pub const Access = struct {
     pub const Origin = enum { fresh_local, readonly_parameter, mutable_parameter };
     pub const Cell = struct { storage: mir.LocalId, offset: i128 };
-    pub const Borrowed = struct { base_offset: u64, length_offset: u64, descriptor_bytes: u64 };
+    pub const Borrowed = struct {
+        base_offset: u64,
+        length_offset: u64,
+        descriptor_bytes: u64,
+        shift: ?mir.LocalId = null,
+    };
+    pub const Indexed = struct {
+        index: mir.InstId,
+        check: mir.InstId,
+        checked_ordinal: u32,
+        block: mir.BlockId,
+        position: u32,
+    };
     borrowed: ?Borrowed = null,
+    indexed: ?Indexed = null,
     instruction: mir.InstId,
     address: mir.InstId,
     storage: mir.LocalId,
@@ -29,6 +42,50 @@ pub const Access = struct {
     extent: u64,
     writes: bool,
     guarded: bool,
+
+    /// A fixed read-only array admits a gather when its element index is
+    /// checked against the same nonempty extent used by the address.
+    pub fn checkedIndex(self: Access, f: *const mir.Mir) ?Indexed {
+        const indexed = self.indexed orelse return null;
+        if (self.writes or self.borrowed != null or self.origin != .readonly_parameter or self.bytes == 0 or
+            self.bytes > self.extent or @rem(self.extent, self.bytes) != 0 or
+            indexed.index.index() >= f.insts.len or indexed.check.index() >= f.insts.len or
+            f.typeOf(indexed.index) != .u64 or f.tagOf(indexed.check) != .check or
+            f.typeOf(indexed.check) != .bool_ or f.tagOf(self.address) != .field_addr) return null;
+        if (indexed.block.index() >= f.blocks.len or indexed.position < 4) return null;
+        const instructions = f.instsOf(indexed.block);
+        if (indexed.position >= instructions.len or instructions[indexed.position] != self.instruction or
+            instructions[indexed.position - 1] != self.address or instructions[indexed.position - 4] != indexed.check) return null;
+        const check = f.checkOf(indexed.check);
+        if (check.kind != .index_out_of_bounds or f.tagOf(check.value) != .cmp_lt or f.typeOf(check.value) != .bool_) return null;
+        const comparison = f.binaryOf(check.value);
+        if (comparison.lhs != indexed.index or f.tagOf(comparison.rhs) != .constant or f.typeOf(comparison.rhs) != .u64 or
+            f.constantOf(comparison.rhs) != self.extent / self.bytes) return null;
+        const offset = f.fieldAddrOf(self.address).offset;
+        if (instructions[indexed.position - 2] != offset or f.tagOf(offset) != .mul or f.typeOf(offset) != .u64) return null;
+        const scale = f.binaryOf(offset);
+        if (scale.lhs != indexed.index or f.tagOf(scale.rhs) != .constant or f.typeOf(scale.rhs) != .u64 or
+            f.constantOf(scale.rhs) != self.bytes) return null;
+        return indexed;
+    }
+
+    /// The gather mask suppresses addresses for invalid lanes. Every valid
+    /// byte displacement must fit the GEP's signed index width.
+    pub fn indexedOffsetBits(self: Access) u8 {
+        std.debug.assert(self.indexed != null);
+        return if (self.extent - self.bytes <= std.math.maxInt(i32)) 32 else 64;
+    }
+
+    /// An unconditional constant-element read of an immutable array may
+    /// supply the same scalar to every lane. Its complete input range still
+    /// participates in the disjointness check for borrowed writes.
+    pub fn uniformRead(self: Access, f: *const mir.Mir) bool {
+        if (self.stride != 0 or self.writes or self.guarded or self.borrowed != null or self.indexed != null or self.origin != .readonly_parameter or
+            self.bytes == 0 or self.bytes > self.extent or self.offset < 0 or self.offset > self.extent - self.bytes or
+            f.tagOf(self.address) != .field_addr) return false;
+        const offset = f.fieldAddrOf(self.address).offset;
+        return f.tagOf(offset) == .constant and f.typeOf(offset) == .u64 and f.constantOf(offset) == self.offset;
+    }
 
     /// Recover the unit-stride element interval from the retained byte displacement.
     pub fn firstBorrowedIndex(self: Access, first: u64, count: u64) ?u64 {
@@ -225,7 +282,7 @@ fn storedValues(gpa: Allocator, f: *const mir.Mir, accesses: []const Access, con
         switch (f.tagOf(id)) {
             .constant, .load_indirect => {},
             .load => if (loads[id.index()]) |definition| try work.append(gpa, definition),
-            .neg, .int_to_float, .float_extend, .float_truncate, .bit_cast => try work.append(gpa, f.unaryOf(id)),
+            .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast => try work.append(gpa, f.unaryOf(id)),
             .check => try work.append(gpa, f.checkOf(id).value),
             .call => try work.appendSlice(gpa, f.callOf(id).args),
             .call_indirect => try work.appendSlice(gpa, f.indirectCallOf(id).args),
@@ -415,7 +472,7 @@ const BorrowedAccess = struct {
     storage: mir.LocalId,
     fields: Access.Borrowed,
     index: mir.InstId,
-    control: [21]mir.InstId,
+    control: [24]mir.InstId,
 };
 
 fn descriptorField(f: *const mir.Mir, id: mir.InstId) ?struct { local: mir.LocalId, offset: u64, address: mir.InstId, base: mir.InstId } {
@@ -435,6 +492,29 @@ fn checkedScale(f: *const mir.Mir, product: mir.InstId, bytes: u64, checks: *con
     const pair = f.binaryOf(product);
     if (f.tagOf(pair.rhs) != .constant or f.constantOf(pair.rhs) != bytes) return null;
     return .{ .check = check, .input = pair.lhs };
+}
+
+const ShiftedIndex = struct {
+    local: mir.LocalId,
+    load: mir.InstId,
+    sum: mir.InstId,
+    index: mir.InstId,
+};
+
+fn shiftedIndex(f: *const mir.Mir, id: mir.InstId, checks: *const AddressChecks) ?ShiftedIndex {
+    if (f.tagOf(id) != .check or f.typeOf(id) != .u64) return null;
+    const check = f.checkOf(id);
+    if (check.kind != .overflow or f.tagOf(check.value) != .add or
+        checks.overflow.get(check.value) != id) return null;
+    const sum = f.binaryOf(check.value);
+    const operands = [_]mir.InstId{ sum.lhs, sum.rhs };
+    for (operands, 0..) |load, ordinal| {
+        if (f.tagOf(load) != .load or f.typeOf(load) != .u64) continue;
+        const local = f.localOf(load);
+        if (local.index() >= f.param_count or f.slotRoleOf(local) != .value) continue;
+        return .{ .local = local, .load = load, .sum = check.value, .index = operands[1 - ordinal] };
+    }
+    return null;
 }
 
 /// The typed address has already been checked by the MIR verifier. Tie its
@@ -464,10 +544,16 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
     if (descriptor_size < 8 or base.offset > descriptor_size - 8 or length.offset > descriptor_size - 8) return null;
     const index_check = checks.indices.get(.{ .index = offset.input, .length = extent.input }) orelse return null;
     const alignment = if (raw.alignment_check != .none) f.checkOf(raw.alignment_check).value else .none;
+    const shift = shiftedIndex(f, offset.input, checks);
     return .{
         .storage = base.local,
-        .fields = .{ .base_offset = base.offset, .length_offset = length.offset, .descriptor_bytes = descriptor_size },
-        .index = offset.input,
+        .fields = .{
+            .base_offset = base.offset,
+            .length_offset = length.offset,
+            .descriptor_bytes = descriptor_size,
+            .shift = if (shift) |shifted| shifted.local else null,
+        },
+        .index = if (shift) |shifted| shifted.index else offset.input,
         .control = .{
             address,
             raw.address,
@@ -490,6 +576,9 @@ fn borrowedAccess(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, 
             offset.check,
             index_check,
             f.checkOf(index_check).value,
+            if (shift) |shifted| shifted.load else .none,
+            if (shift) |shifted| shifted.sum else .none,
+            if (shift != null) offset.input else .none,
         },
     };
 }
@@ -745,7 +834,9 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
         else => {},
     };
     for (cfg.reversePostorder()) |block| {
-        for (f.instsOf(block)) |id| {
+        const instructions = f.instsOf(block);
+        var pending_gather_check: mir.InstId = .none;
+        for (instructions, 0..) |id, at| {
             if (!inside[block.index()]) {
                 if (f.tagOf(id) == .constant) roles[id.index()] = .uniform;
                 continue;
@@ -807,7 +898,11 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     // All other quotients and remainders fit their input type.
                     const division_result = lanes.redundantDivisionCheck(f, id);
                     if (!prepared.safeCheck(id) and !division_result) {
-                        if (!lanes.packetCheck(f, id)) return refused(&report, .unsupported_operation, id);
+                        const indexed_predicate = check.kind == .index_out_of_bounds and f.typeOf(id) == .bool_ and f.typeOf(check.value) == .bool_;
+                        if (indexed_predicate) {
+                            if (pending_gather_check != .none) return refused(&report, .unsupported_operation, pending_gather_check);
+                            pending_gather_check = id;
+                        } else if (!lanes.packetCheck(f, id)) return refused(&report, .unsupported_operation, id);
                         try checked.append(retained, id);
                     }
                     roles[id.index()] = roles[check.value.index()] orelse return refused(&report, .unsupported_operation, id);
@@ -824,6 +919,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                         const expression = prepared.linear(proof.index) orelse return refused(&report, .unsupported_access, id);
                         if (expression.stride != 1 or exposed[proof.storage.index()] or
                             loop_stores[proof.storage.index()] != .none) return refused(&report, .unsupported_access, id);
+                        if (proof.fields.shift) |shift| {
+                            if (exposed[shift.index()] or loop_stores[shift.index()] != .none)
+                                return refused(&report, .unsupported_access, id);
+                        }
                         const bytes = module.layoutOf(f.typeOf(id)).size;
                         const displacement = @mulWithOverflow(expression.offset, @as(i128, bytes));
                         if (displacement[1] != 0) return refused(&report, .unsupported_access, id);
@@ -848,10 +947,30 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     if (module.types.get(ty) != .array or module.types.get(ty).array.element != f.typeOf(id) or !lanes.scalarValue(f.typeOf(id))) return refused(&report, .unsupported_access, id);
                     const extent = module.layoutOf(ty).size;
                     const bytes = module.layoutOf(f.typeOf(id)).size;
-                    const expression = prepared.linear(projection.offset) orelse return refused(&report, .unsupported_access, projection.offset);
-                    if (bytes > extent or !prepared.bounded(expression, extent - bytes)) return refused(&report, .unsupported_access, id);
-                    try accesses.append(retained, .{ .instruction = id, .address = address, .storage = storage, .origin = origin, .offset = expression.offset, .stride = expression.stride, .bytes = bytes, .extent = extent, .writes = writes, .guarded = dominated_latches[block.index()] != latch_count });
-                    if (!writes) roles[id.index()] = .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
+                    var access: Access = .{ .instruction = id, .address = address, .storage = storage, .origin = origin, .offset = 0, .stride = 0, .bytes = bytes, .extent = extent, .writes = writes, .guarded = dominated_latches[block.index()] != latch_count };
+                    if (prepared.linear(projection.offset)) |expression| {
+                        if (bytes > extent or !prepared.bounded(expression, extent - bytes)) return refused(&report, .unsupported_access, id);
+                        access.offset = expression.offset;
+                        access.stride = expression.stride;
+                    } else {
+                        // Lowering checks the element index immediately before
+                        // scaling it and forming the address in this block.
+                        if (at < 4 or f.tagOf(projection.offset) != .mul or checked.items.len == 0 or
+                            checked.items[checked.items.len - 1] != instructions[at - 4]) return refused(&report, .unsupported_access, projection.offset);
+                        access.indexed = .{
+                            .index = f.binaryOf(projection.offset).lhs,
+                            .check = instructions[at - 4],
+                            .checked_ordinal = @intCast(checked.items.len - 1),
+                            .block = block,
+                            .position = @intCast(at),
+                        };
+                        if (access.checkedIndex(f) == null) return refused(&report, .unsupported_access, id);
+                        if (pending_gather_check != access.indexed.?.check) return refused(&report, .unsupported_operation, access.indexed.?.check);
+                        pending_gather_check = .none;
+                    }
+                    const uniform = access.uniformRead(f);
+                    try accesses.append(retained, access);
+                    if (!writes) roles[id.index()] = if (uniform) .uniform else .varying else if (roles[f.binaryOf(id).rhs.index()] == null) return refused(&report, .unsupported_operation, id);
                 },
                 .call, .call_indirect => {
                     const target = lanes.knownTarget(module, owner, id, known) orelse return refused(&report, .opaque_call, id);
@@ -883,9 +1002,15 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                 .bit_cast => {
                     roles[id.index()] = roles[f.unaryOf(id).index()] orelse return refused(&report, .unsupported_operation, id);
                 },
+                .float_to_int => {
+                    if (f.typeOf(id).integerInfo() == null) return refused(&report, .unsupported_operation, id);
+                    roles[id.index()] = roles[f.unaryOf(id).index()] orelse return refused(&report, .unsupported_operation, id);
+                    try checked.append(retained, id);
+                },
                 else => return refused(&report, .unsupported_operation, id),
             }
         }
+        if (pending_gather_check != .none) return refused(&report, .unsupported_operation, pending_gather_check);
         if (inside[block.index()] and block != header) {
             const terminal = f.terminatorOf(block);
             switch (f.tagOf(terminal)) {
@@ -934,6 +1059,10 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
     if (sequential) |proved| {
         report.outcome = .{ .sequential = proved };
         return report;
+    }
+    for (accesses.items) |access| {
+        if (access.stride != access.bytes and !access.uniformRead(f) and access.indexed == null)
+            return refused(&report, .unsupported_access, access.address);
     }
     var checked_calls: std.ArrayList(mir.InstId) = .empty;
     if (requests.items.len != 0) {

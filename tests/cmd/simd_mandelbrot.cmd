@@ -4,10 +4,14 @@ short row with a tail, a complete frame and the CPU SDL path.
 
   $ example="$LINEA_ROOT/examples/mandelbrot"
   $ fixtures="$LINEA_ROOT/tests/cmd/fixtures/lane_regions"
-  $ linea emit-mlir "$example" > frame.mlir
-  $ grep -Eq '%div_result:[0-9]+ = scf.while' frame.mlir
-  $ grep -Eq 'vector[.]reduction <or>, %div_test0 : vector<[0-9]+xi1>' frame.mlir
+  $ linea dump-mlir --target=host --scope=all "$example" > frame.mlir
+  $ grep -Eq '%(div|pair)_result:[0-9]+ = scf.while' frame.mlir
+  $ grep -Eq 'vector[.]reduction <(or|maxui)>, %(div_test0|p0_t[0-9]+) : vector<[0-9]+xi32> into i32' frame.mlir
   $ grep -Eq 'scf.yield .*vector<[0-9]+xf32>' frame.mlir
+  $ awk -v window=1 -f "$fixtures/mandelbrot_benchmarks.awk" frame.mlir
+  $ sed 's/Float32/Float64/g' "$fixtures/divergent_updates.lin" > divergent_f64.lin
+  $ linea dump-mlir --scope=all divergent_f64.lin > divergent_f64.mlir
+  $ grep -Eq 'vector[.]reduction <or>, %div_test0 : vector<[0-9]+xi64> into i64' divergent_f64.mlir
   $ LINEA_REAL_CC=$(command -v cc); export LINEA_REAL_CC
   $ mkdir no-vectorizers; cp "$fixtures/no_vectorizers_cc.sh" no-vectorizers/cc; chmod +x no-vectorizers/cc
   $ export PATH="$PWD/no-vectorizers:$PATH"
@@ -17,8 +21,9 @@ short row with a tail, a complete frame and the CPU SDL path.
   >     linea test "--filter=Mandelbrot CPU SIMD" "-O$opt" "$example" > frame.log || { cat frame.log; exit 1; }
   >     grep -q '1 passed, 0 failed' frame.log || exit 1
   >     linea run --check-storage "-O$opt" "$fixtures/divergent_updates.lin" || exit 1
+  >     linea run --check-storage "-O$opt" divergent_f64.lin || exit 1
   > done
-  $ linea run -O3 "$example" -- --simd --headless
+  $ linea run -O3 "$example" -- --headless
 
 Both ordinary contiguous benchmarks reach the scalar row. The corresponding
 SIMD benchmarks reach the masked recurrence, including through the worker callback.

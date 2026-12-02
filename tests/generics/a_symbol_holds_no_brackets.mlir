@@ -24,8 +24,6 @@ module {
     %s2 = llvm.alloca %z2 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     %z3 = arith.constant 1 : i64
     %s3 = llvm.alloca %z3 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
-    %rz9 = arith.constant 16 : i64
-    %rs9 = llvm.alloca %rz9 x i8 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
     %v1 = arith.constant 1 : i64 loc("tests/generics/a_symbol_holds_no_brackets.lin":14:31)
@@ -35,9 +33,7 @@ module {
     %v5 = arith.constant 3 : i64 loc("tests/generics/a_symbol_holds_no_brackets.lin":14:37)
     %iw6 = arith.trunci %v5 : i64 to i8 loc("tests/generics/a_symbol_holds_no_brackets.lin":14:31)
     llvm.store %iw6, %v4 : i8, !llvm.ptr loc("tests/generics/a_symbol_holds_no_brackets.lin":14:31)
-    func.call @"lin.;ident[std.option.Option[UInt8]]"(%rs9, %s0) : (!llvm.ptr, !llvm.ptr) -> () loc("tests/generics/a_symbol_holds_no_brackets.lin":15:16)
-    %cl10 = arith.constant 16 : i64 loc("tests/generics/a_symbol_holds_no_brackets.lin":15:5)
-    "llvm.intr.memcpy"(%s1, %rs9, %cl10) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/generics/a_symbol_holds_no_brackets.lin":15:5)
+    func.call @"lin.;ident[std.option.Option[UInt8]]"(%s1, %s0) : (!llvm.ptr, !llvm.ptr) -> () loc("tests/generics/a_symbol_holds_no_brackets.lin":15:16)
     %v12 = llvm.load %s1 : !llvm.ptr -> i64 loc("tests/generics/a_symbol_holds_no_brackets.lin":16:5)
     %v13 = arith.constant 0 : i64 loc("tests/generics/a_symbol_holds_no_brackets.lin":16:5)
     %v14 = arith.cmpi eq, %v12, %v13 : i64 loc("tests/generics/a_symbol_holds_no_brackets.lin":16:5)

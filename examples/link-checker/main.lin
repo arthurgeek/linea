@@ -4,8 +4,8 @@
 //     link-checker links.txt
 //     link-checker links.txt --jobs 16
 //
-// The links are fetched in parallel through `task.lazy_map`, at most `--jobs`
-// at a time (8 by default), and each is reported as soon as its check
+// The links are fetched in parallel through `task.lazy_map`, with an automatic
+// worker limit unless `--jobs` is given. Each link is reported as soon as its check
 // finishes, so a slow link does not hold back the ones after it.
 // Each check runs on a task of its own with an `http.Client` of its own, and
 // asks for the link without following a redirect, so a moved page is
@@ -105,15 +105,15 @@ test "a list skips blank lines and comments" {
     .Ok(())
 }
 
-// Check every link in `urls`, at most `jobs` at once, and call `report` with
+// Check every link in `urls` under `policy`, and call `report` with
 // each result as its check finishes. Answers how many links were broken or
 // unreachable.
-fn check_all[F: inout fn(checked: Checked)](sink urls: mem.Vec[String, mem.SystemAllocator], jobs: UInt64, inout report: F) -> UInt64 {
-    // `lazy_map` starts a check only when one of its `jobs` tasks is free.
+fn check_all[F: inout fn(checked: Checked)](sink urls: mem.Vec[String, mem.SystemAllocator], sink policy: task.Policy, inout report: F) -> UInt64 {
+    // `lazy_map` starts a check only when a worker is free.
     // `order: .Completion` hands each result back as soon as its check
     // finishes, the fastest first, rather than in the order of the list;
     // each result names its own URL, so the report needs no position.
-    defer var checks = task.lazy_map(.Threads(jobs), urls.drain(), check, order: .Completion)
+    defer var checks = task.lazy_map(urls.drain(), check, order: .Completion, policy: policy)
     var failed: UInt64 = 0
     for checked in &checks {
         if match read checked.outcome { Broken(_) => true, Unreachable(_) => true, _ => false } {
@@ -139,7 +139,7 @@ test "every link is reported once as fine moved or broken" {
             var report = inout [inout lines] |checked: Checked| {
                 "{checked}\n".fmt(&lines).unwrap()
             }
-            let failed = check_all(urls, 2, &report)
+            let failed = check_all(urls, .Automatic, &report)
             "{failed} failed".fmt(&lines).unwrap()
             me.send(lines).close()
         },
@@ -186,7 +186,7 @@ fn old_guide[P: Allocator](inout _: (), request: http.Request[P], inout _body: h
 fn main() -> UInt8 {
     defer var cmd = cli.Command.new("link-checker", "Report the broken and moved links a file lists")
     &cmd.positional("file", "a file listing one URL per line")
-    &cmd.option("jobs", "--jobs", "the most links fetched at once (default 8)")
+    &cmd.option("jobs", "--jobs", "the most links fetched at once (automatic by default)")
     let args = env.args()
     var cursor = cli.ArgCursor.new(args)
     defer let matches = cmd.parse(&cursor) else |error| {
@@ -212,12 +212,16 @@ fn main() -> UInt8 {
     }
     let urls = listed(text.view())
     text.release()
-    let at_once = jobs.unwrap_or(8)
+    let policy: task.Policy = match jobs {
+        Some(limit) => .Threads(limit),
+        None => .Automatic,
+    }
+    let at_once = policy.worker_limit()
     io.println("checking {urls.length()} links, {at_once} at a time, each reported as its check finishes").unwrap()
     var report = |checked: Checked| {
         io.println("{checked}").unwrap()
     }
-    let failed = check_all(urls, at_once, &report)
+    let failed = check_all(urls, policy, &report)
     if failed > 0 {
         return 1
     }

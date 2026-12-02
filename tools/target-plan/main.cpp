@@ -1,7 +1,9 @@
 // Cost-only proposal: semantic region legality belongs to the verified MIR producer.
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -27,9 +29,10 @@
 using namespace llvm;
 using Object = json::Object;
 using Array = json::Array;
+static constexpr int WireProtocol = 2;
 
 [[noreturn]] static void fail(StringRef status, StringRef reason, int code) {
-  outs() << formatv("{0}\n", json::Value(Object{{"protocol", 1}, {"status", status}, {"reason", reason}}));
+  outs() << formatv("{0}\n", json::Value(Object{{"protocol", WireProtocol}, {"status", status}, {"reason", reason}}));
   std::exit(code);
 }
 static void require(bool condition, StringRef reason) {
@@ -74,7 +77,12 @@ static unsigned castOpcode(StringRef op) {
   if (op == "float_truncate") return Instruction::FPTrunc;
   if (op == "sitofp") return Instruction::SIToFP;
   if (op == "uitofp") return Instruction::UIToFP;
+  if (op == "fptosi") return Instruction::FPToSI;
+  if (op == "fptoui") return Instruction::FPToUI;
   return 0;
+}
+static bool floatToInteger(unsigned opcode) {
+  return opcode == Instruction::FPToSI || opcode == Instruction::FPToUI;
 }
 static bool integerBits(unsigned bits) {
   return bits == 8 || bits == 16 || bits == 32 || bits == 64;
@@ -98,10 +106,10 @@ static CmpInst::Predicate integerPredicate(StringRef op) {
 }
 static bool supported(StringRef op, bool fp) {
   if (!fp && integerPredicate(op) != CmpInst::BAD_ICMP_PREDICATE) return true;
-  if (castOpcode(op)) return fp;
-  if (op == "load" || op == "store" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
+  if (const auto opcode = castOpcode(op)) return fp != floatToInteger(opcode);
+  if (op == "load" || op == "store" || op == "gather" || op == "broadcast" || op == "eq" || op == "lt" || op == "select") return true;
   if (op == "add" || op == "sub" || op == "mul") return true;
-  if (!fp && (op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
+  if (!fp && (op == "and" || op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")) return true;
   return fp && (op == "div" || op == "neg" || op == "ne" || op == "le" || op == "gt" || op == "ge" || op == "uno");
 }
 static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const TargetTransformInfo &tti) {
@@ -112,11 +120,16 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
     Type *ty = numericType(ctx, op.fp, op.bits, lanes);
     InstructionCost c;
     if (const unsigned opcode = castOpcode(op.name)) {
-      const bool fromFloat = opcode == Instruction::FPExt || opcode == Instruction::FPTrunc;
+      const bool fromFloat = opcode == Instruction::FPExt || opcode == Instruction::FPTrunc || floatToInteger(opcode);
       c = tti.getCastInstrCost(opcode, ty, numericType(ctx, fromFloat, op.sourceBits, lanes),
                                TargetTransformInfo::CastContextHint::None, TargetTransformInfo::TCK_RecipThroughput);
     } else if (op.name == "load" || op.name == "store") {
       c = tti.getMemoryOpCost(op.name == "load" ? Instruction::Load : Instruction::Store, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput);
+    } else if (op.name == "gather") {
+      c = lanes == 1
+        ? tti.getMemoryOpCost(Instruction::Load, ty, Align(op.alignment), 0, TargetTransformInfo::TCK_RecipThroughput)
+        : tti.getGatherScatterOpCost(Instruction::Load, ty,
+            UndefValue::get(FixedVectorType::get(PointerType::get(ctx, 0), lanes)), true, Align(op.alignment));
     } else if (op.name == "broadcast") {
       c = lanes == 1 ? InstructionCost(0) : tti.getShuffleCost(TargetTransformInfo::SK_Broadcast, cast<VectorType>(ty), cast<VectorType>(ty));
     } else if ((!op.fp && integerPredicate(op.name) != CmpInst::BAD_ICMP_PREDICATE) || op.name == "eq" || op.name == "ne" || op.name == "lt" || op.name == "le" || op.name == "gt" || op.name == "ge" || op.name == "uno" || op.name == "select") {
@@ -127,6 +140,7 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
     } else {
       unsigned opcode = op.name == "add" ? Instruction::Add : op.name == "sub" ? Instruction::Sub : Instruction::Mul;
       if (op.fp) opcode = op.name == "add" ? Instruction::FAdd : op.name == "sub" ? Instruction::FSub : op.name == "mul" ? Instruction::FMul : op.name == "neg" ? Instruction::FNeg : Instruction::FDiv;
+      else if (op.name == "and") opcode = Instruction::And;
       else if (op.name == "sdiv") opcode = Instruction::SDiv;
       else if (op.name == "udiv") opcode = Instruction::UDiv;
       else if (op.name == "srem") opcode = Instruction::SRem;
@@ -137,6 +151,15 @@ static Cost cost(const Region &r, unsigned lanes, LLVMContext &ctx, const Target
   }
   return result;
 }
+// An unsigned maximum and a bitwise OR both vanish precisely when every
+// lane is zero. Compare their target costs for the actual mask shape.
+static bool preferMaximumReduction(unsigned lanes, unsigned bits, LLVMContext &ctx,
+                                   const TargetTransformInfo &tti) {
+  auto *ty = FixedVectorType::get(IntegerType::get(ctx, bits), lanes);
+  const auto bitwise = tti.getArithmeticReductionCost(Instruction::Or, ty, std::nullopt);
+  const auto maximum = tti.getMinMaxReductionCost(Intrinsic::vector_reduce_umax, ty);
+  return bitwise.isValid() && maximum.isValid() && maximum < bitwise;
+}
 int main() {
   auto buffer = MemoryBuffer::getSTDIN();
   if (!buffer) fail("tool_error", "stdin_read_failed", 4);
@@ -145,7 +168,7 @@ int main() {
   auto *q = parsed->getAsObject();
   require(q != nullptr, "expected_object");
   keys(*q, {"protocol", "policy", "request_digest", "target", "regions"});
-  require(q->getInteger("protocol") == 1 && q->getInteger("policy") == 1, "unsupported_version");
+  require(q->getInteger("protocol") == WireProtocol && q->getInteger("policy") == 1, "unsupported_version");
   const auto digest = string(*q, "request_digest").str();
   require(!digest.empty(), "empty_request_digest");
   const auto *target = q->getObject("target");
@@ -186,9 +209,12 @@ int main() {
       require((op.fp && (op.bits == 32 || op.bits == 64)) || (kind == "integer" && (op.bits == 1 || integerBits(op.bits))), "unsupported_protocol_type");
       if (const unsigned opcode = castOpcode(op.name)) {
         op.sourceBits = id(*o, "source_bits");
-        require(op.fp && (opcode == Instruction::FPExt ? op.sourceBits == 32 && op.bits == 64
+        const bool valid = floatToInteger(opcode)
+                         ? !op.fp && integerBits(op.bits) && (op.sourceBits == 32 || op.sourceBits == 64)
+                         : op.fp && (opcode == Instruction::FPExt ? op.sourceBits == 32 && op.bits == 64
                          : opcode == Instruction::FPTrunc ? op.sourceBits == 64 && op.bits == 32
-                         : integerBits(op.sourceBits)), "invalid_cast_shape");
+                         : integerBits(op.sourceBits));
+        require(valid, "invalid_cast_shape");
       } else require(o->get("source_bits") == nullptr, "source_width_on_noncast_operation");
       region.widest = std::max({region.widest, op.bits, op.sourceBits});
       const auto *deps = o->getArray("deps"); require(deps != nullptr, "missing_dependencies");
@@ -196,7 +222,7 @@ int main() {
         auto n = d.getAsInteger(); require(n && *n >= 0 && uint64_t(*n) <= UINT32_MAX && opIDs.count(uint32_t(*n)), "dependency_not_preceding_operation");
       }
       require(opIDs.insert(op.id).second, "duplicate_operation_id");
-      if (op.name == "load" || op.name == "store") {
+      if (op.name == "load" || op.name == "store" || op.name == "gather") {
         op.alignment = id(*o, "alignment"); require(op.alignment && !(op.alignment & (op.alignment - 1)), "invalid_alignment");
       } else require(o->get("alignment") == nullptr, "alignment_on_nonmemory_operation");
       region.ops.push_back(std::move(op));
@@ -247,7 +273,10 @@ int main() {
       const auto cap = std::min<uint64_t>(registerBits.getKnownMinValue() / r.widest, r.count);
       for (unsigned vf = 2; vf <= cap; vf *= 2) {
         auto c = cost(r, vf, ctx, tti);
-        candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()}, {"max_interleave", tti.getMaxInterleaveFactor(ElementCount::getFixed(vf))}});
+        candidates.push_back(Object{{"vf", vf}, {"vector_cost", c.json()},
+                                    {"max_interleave", tti.getMaxInterleaveFactor(ElementCount::getFixed(vf))},
+                                    {"prefer_umax_i32", preferMaximumReduction(vf, 32, ctx, tti)},
+                                    {"prefer_umax_i64", preferMaximumReduction(vf, 64, ctx, tti)}});
         if (c.valid && (!bestVF || (__int128(c.value) * bestVF < __int128(best.value) * vf))) { best = c; bestVF = vf; }
         if (vf > std::numeric_limits<unsigned>::max() / 2) break;
       }
@@ -266,6 +295,6 @@ int main() {
     plans.push_back(std::move(output));
   }
   Object echoedTarget{{"triple", triple}, {"layout", layout}, {"cpu", cpu.empty() && !target->getString("cpu") ? json::Value(nullptr) : json::Value(cpu)}, {"features", features.empty() && !target->getString("features") ? json::Value(nullptr) : json::Value(features)}};
-  outs() << formatv("{0}\n", json::Value(Object{{"protocol", 1}, {"policy", 1}, {"status", "ok"}, {"request_digest", digest}, {"target", std::move(echoedTarget)}, {"target_identity", identity}, {"helper_build_id", LINEA_TARGET_PLAN_BUILD_ID}, {"llvm_version", LLVM_VERSION_STRING}, {"semantic_legality_certified", false}, {"fixed_register_bits", registerBits.getKnownMinValue()}, {"regions", std::move(plans)}}));
+  outs() << formatv("{0}\n", json::Value(Object{{"protocol", WireProtocol}, {"policy", 1}, {"status", "ok"}, {"request_digest", digest}, {"target", std::move(echoedTarget)}, {"target_identity", identity}, {"helper_build_id", LINEA_TARGET_PLAN_BUILD_ID}, {"llvm_version", LLVM_VERSION_STRING}, {"semantic_legality_certified", false}, {"fixed_register_bits", registerBits.getKnownMinValue()}, {"regions", std::move(plans)}}));
   return 0;
 }

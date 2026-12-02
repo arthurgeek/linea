@@ -1,0 +1,68 @@
+import std.bench
+import std.mem
+import std.task
+
+@copyable
+struct Tile[T: Copyable] {
+    values: T,
+}
+
+impl Release for Tile[[Float32; 33]] {
+    fn release(sink self: Self) {
+        let Tile { values: _ } = self
+    }
+}
+
+struct Axes[T: Copyable] {
+    real: mem.Vec[Tile[T]],
+}
+
+impl Release for Axes[[Float32; 33]] {
+    fn release(sink self: Self) {
+        let Axes { real } = self
+        real.release()
+    }
+}
+
+alias Plain = Axes[[Float32; 33]]
+
+fn numerical(positions: [Float32; 33]) -> [Float32; 33] {
+    var results: [Float32; 33] = mem.filled(0.0)
+    for i in UInt64(0)..UInt64(33) {
+        results[i] = positions[i] * 2.0
+    }
+    results
+}
+
+fn renderer(axes: Plain) -> Result[[Float32; 33], mem.Oom] {
+    let staged = mem.Vec.from_fn(
+        UInt64(1),
+        [axes] |i| {
+            Tile[[Float32; 33]] { values = copy(axes.real[i].values) }
+        },
+    )?
+    defer let answer = task.map(
+        staged,
+        |sink tile: Tile[[Float32; 33]]| {
+            Tile[[Float32; 33]] { values = numerical(tile.values) }
+        },
+    )
+    .Ok(copy(answer[0].values))
+}
+
+fn packed_entry(axes: Axes[@simd [Float32; 33]]) -> [Float32; 33] {
+    renderer(axes).unwrap()
+}
+
+fn main() -> UInt8 {
+    defer var axes: Plain = Plain { real = mem.Vec.new() }
+    let values = bench.black_box(mem.filled[Float32, 33](13.0))
+    let _ = &axes.real.push(Tile[[Float32; 33]] { values = values }).unwrap()
+    let ordinary = renderer(axes).unwrap()
+    let packed = packed_entry(axes)
+    if ordinary == packed && packed[32] == 26.0 {
+        0
+    } else {
+        1
+    }
+}

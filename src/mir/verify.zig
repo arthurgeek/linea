@@ -2030,6 +2030,19 @@ const Function = struct {
         for (0..mir.insts.len) |i| {
             const id = InstId.at(@intCast(i));
             const tag = mir.tagOf(id);
+            if (tag == .call) {
+                const transfer = mir.callOf(id).initializes;
+                if (transfer != .none) {
+                    const from = self.locations[i];
+                    if (mir.callInitializationSlot(id) == null or from.block == null or
+                        self.locations[transfer.index()].block != from.block or
+                        self.locations[transfer.index()].order != from.order + 1)
+                    {
+                        try self.reportInstruction(id, "%{d} names a call initializer without its immediate transfer", .{i});
+                        return false;
+                    }
+                }
+            }
             const want: mir_mod.ResultRole = switch (tag) {
                 .addr_of, .field_addr, .storage_addr, .observe, .static_addr => .managed_address,
                 .load => if (mir.slotRoleOf(mir.localOf(id)) == .managed_address) .managed_address else .value,

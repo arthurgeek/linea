@@ -37,14 +37,14 @@ fn main() -> UInt8 {
         for item in UInt64(0)..16 {
             &inputs.push(item).unwrap()
         }
-        defer let answers = task.map(.Threads(2), inputs, increment)
+        defer let answers = task.map(inputs, increment, policy: .Threads(2))
         if answers.length() != 16 || answers[0] != 1 || answers[15] != 16 {
             panic("task.map changed its ordered results")
         }
         changed_carrier(before_map, "task.map pinned its caller")
 
         let before_lazy = task.current_carrier().unwrap()
-        var mapped = task.lazy_map(.Threads(2), UInt64(0)..16, increment)
+        var mapped = task.lazy_map(UInt64(0)..16, increment, policy: .Threads(2))
         var expected = UInt64(1)
         for answer in &mapped {
             if answer != expected {

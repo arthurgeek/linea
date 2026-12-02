@@ -163,6 +163,12 @@ transfers remain the separate tensor capabilities described in the
 [SIMD arrays example](../../examples/simd_arrays.lin) also checks negative zero,
 subnormal values, infinity and canonical computed NaNs by their exact bits.
 
+The [interactive Mandelbrot example](../../examples/mandelbrot/) selects SIMD
+at the renderer boundary by qualifying the borrowed coordinate arrays.
+Its numerical loops use ordinary arrays, and worker tasks fill disjoint
+mutable views of the framebuffer. The same window can switch to ordinary
+CPU or Vulkan execution while keeping its viewport.
+
 ## Fixed matrices
 
 `num.matrix` constructs a fixed-size matrix from nested rows. The array types

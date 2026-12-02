@@ -14,7 +14,88 @@ pub const Selection = struct {
     report: *const regions.Report,
     width: u32,
     stages: ?Stages = null,
+    interleave_divergent: bool = false,
+    exact_count: ?ExactCount = null,
+    paired_reduction: vector.PairedReduction = .{},
 };
+
+pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) bool {
+    if (!supportsInterleaving(module, selection)) return false;
+    const region = selection.report.outcome.accepted;
+    if (selection.width > std.math.maxInt(u32) / 2 or selection.width < 2) return false;
+    const group_width = selection.width * 2;
+    if (region.count < group_width or region.count % group_width >= selection.width) return false;
+    return true;
+}
+
+fn supportsInterleaving(module: *const mir.Module, selection: Selection) bool {
+    const region = selection.report.outcome.accepted;
+    if (selection.stages != null or region.runtime_bound != null or region.conditional or
+        !region.checked_calls or region.calls.len != 1) return false;
+    const function = module.functionOf(selection.function);
+    for (region.checked) |id| switch (function.tagOf(id)) {
+        .float_to_int => {},
+        .check => if (function.checkOf(id).kind != .index_out_of_bounds) return false,
+        else => return false,
+    };
+    // Rollback can repeat the first packet if the second exhausts its
+    // budget. Fresh writes stay private, and a borrowed destination reaches
+    // paired execution only after the whole written interval is guarded.
+    for (region.accesses) |access| {
+        if (access.guarded) return false;
+        if (access.borrowed != null) {
+            if (!access.writes or access.origin != .mutable_parameter) return false;
+        } else if (access.origin != (if (access.writes) regions.Access.Origin.fresh_local else .readonly_parameter)) return false;
+    }
+    const functions = selection.report.functions orelse return false;
+    if (functions.roots.len != 1) return false;
+    const root = functions.roots[0];
+    return functions.recipes[root.index()].result == .varying and vector.canPairDivergent(module, &functions, root);
+}
+
+pub const ExactCount = struct {
+    conversion: mir.InstId,
+    maximum: u32,
+
+    pub fn provesIndex(self: ExactCount, f: *const mir.Mir, region: regions.Region, check: mir.InstId) bool {
+        const effect = f.checkOf(check);
+        return effect.kind == .index_out_of_bounds and self.provesComparison(f, region, effect.value);
+    }
+
+    pub fn provesComparison(self: ExactCount, f: *const mir.Mir, region: regions.Region, id: mir.InstId) bool {
+        if (f.tagOf(id) != .cmp_lt) return false;
+        const comparison = f.binaryOf(id);
+        if (f.tagOf(comparison.rhs) != .constant or f.typeOf(comparison.rhs) != .u64) return false;
+        const index = region.loads[comparison.lhs.index()] orelse comparison.lhs;
+        return index == self.conversion and self.maximum < f.constantOf(comparison.rhs);
+    }
+};
+
+pub fn exactCount(module: *const mir.Module, selection: Selection) ?ExactCount {
+    if (!supportsInterleaving(module, selection)) return null;
+    const region = selection.report.outcome.accepted;
+    const call = region.calls[0];
+    const f = module.functionOf(selection.function);
+    var count_cast: ?mir.InstId = null;
+    for (region.checked) |id| {
+        if (f.tagOf(id) != .float_to_int) continue;
+        if (count_cast != null) return null;
+        count_cast = id;
+    }
+    const conversion = count_cast orelse return null;
+    if (f.unaryOf(conversion) != call) return null;
+    for (region.blocks) |block| for (f.instsOf(block)) |id| {
+        if (id == conversion) continue;
+        var scratch: [6]mir.InstId = undefined;
+        const refs = f.operandRefs(id, &scratch);
+        if (std.mem.indexOfScalar(mir.InstId, refs.fixed, call) != null or
+            std.mem.indexOfScalar(mir.InstId, refs.args, call) != null) return null;
+    };
+    const functions = &selection.report.functions.?;
+    const maximum = vector.pairedCountMaximum(module, functions, functions.roots[0]) orelse return null;
+    if (maximum > f.typeOf(conversion).bounds().?.max) return null;
+    return .{ .conversion = conversion, .maximum = maximum };
+}
 
 pub const Stages = struct {
     leaf: lanes.RecipeId,
@@ -176,6 +257,10 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
                     module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or !lanes.scalarValue(f.typeOf(access.instruction)) or
                     access.storage.index() >= f.param_count or size < 8 or fields.descriptor_bytes != size or fields.base_offset > size - 8 or fields.length_offset > size - 8 or
                     f.slotRoleOf(access.storage) != .managed_address or f.tagOf(access.address) != .storage_addr) return .{ .row = row, .reason = .access };
+                if (fields.shift) |shift| {
+                    if (shift.index() >= f.param_count or f.locals[shift.index()] != .u64 or f.slotRoleOf(shift) != .value)
+                        return .{ .row = row, .reason = .access };
+                }
                 if (access.writes) {
                     if (f.tagOf(access.instruction) != .store_indirect or f.binaryOf(access.instruction).lhs != access.address) return .{ .row = row, .reason = .access };
                 } else if (f.tagOf(access.instruction) != .load_indirect or f.unaryOf(access.instruction) != access.address) return .{ .row = row, .reason = .access };
@@ -183,7 +268,15 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
             }
             const storage_type = module.types.get(f.locals[access.storage.index()]);
             if (storage_type != .array or storage_type.array.element != f.typeOf(access.instruction)) return .{ .row = row, .reason = .access };
-            if (access.stride != access.bytes or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !lanes.scalarValue(f.typeOf(access.instruction))) return .{ .row = row, .reason = .access };
+            const uniform = access.uniformRead(f);
+            if (access.indexed) |indexed| {
+                if (access.checkedIndex(f) == null or indexed.checked_ordinal >= region.checked.len or
+                    region.checked[indexed.checked_ordinal] != indexed.check or selection.stages != null)
+                    return .{ .row = row, .reason = .access };
+            }
+            if ((access.stride != access.bytes and !uniform and access.indexed == null) or access.bytes == 0 or @rem(access.offset, @as(i128, access.bytes)) != 0 or !lanes.scalarValue(f.typeOf(access.instruction))) return .{ .row = row, .reason = .access };
+            if (!access.writes and region.roles[access.instruction.index()] != null and
+                region.roles[access.instruction.index()] != (if (uniform) @as(lanes.Role, .uniform) else .varying)) return .{ .row = row, .reason = .access };
             if (module.layoutOf(f.typeOf(access.instruction)).size != access.bytes or module.layoutOf(f.locals[access.storage.index()]).size != access.extent or module.layoutOf(f.locals[access.storage.index()]).alignment < access.bytes) return .{ .row = row, .reason = .access };
             if (f.tagOf(access.address) != .field_addr) return .{ .row = row, .reason = .access };
             const projection = f.fieldAddrOf(access.address);
@@ -201,6 +294,8 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
         if (selection.report.functions) |*functions| {
             if (functions.outcome != .accepted or functions.roots.len != region.calls.len or @import("lane_vector.zig").unsupported(module, functions) != null) return .{ .row = row, .reason = .helper };
         } else if (region.calls.len != 0) return .{ .row = row, .reason = .helper };
+        if (selection.interleave_divergent and !canInterleaveDivergent(module, selection)) return .{ .row = row, .reason = .shape };
+        if (selection.exact_count != null and !std.meta.eql(selection.exact_count, exactCount(module, selection))) return .{ .row = row, .reason = .shape };
     }
     return null;
 }
@@ -208,7 +303,12 @@ pub fn invalid(module: *const mir.Module, index: *const Index) ?Invalid {
 pub fn emitClones(gpa: Allocator, writer: *std.Io.Writer, module: *const mir.Module, selection: *const Selection) (Allocator.Error || std.Io.Writer.Error)!void {
     if (selection.report.functions) |*functions| {
         const region = selection.report.outcome.accepted;
-        vector.emitScoped(gpa, writer, module, functions, selection.width, .{ .function = selection.function, .header = region.header }, region.requiresReplay()) catch |err| switch (err) {
+        const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
+        const emitted = if (selection.interleave_divergent)
+            vector.emitPairedScoped(gpa, writer, module, functions, functions.roots[0], selection.width, scope, selection.exact_count != null, selection.paired_reduction)
+        else
+            vector.emitScoped(gpa, writer, module, functions, selection.width, scope, region.requiresReplay());
+        emitted catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WriteFailed => return error.WriteFailed,
             error.InvalidShape, error.RefusedRecipe, error.UnsupportedRecipe => @panic("compiler defect: a preflighted loop lost its vector helper admission"),
@@ -230,12 +330,50 @@ const StagedValue = struct {
     mask: ?vector.Value,
 };
 
-fn accessType(buffer: *[40]u8, width: u32, value: vector.Value, bytes: u64) std.Io.Writer.Error![]const u8 {
+fn accessType(buffer: *[40]u8, width: ?u32, value: vector.Value, bytes: u64) std.Io.Writer.Error![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
-    try writer.print("vector<{d}x{c}{d}>", .{
-        width, if (value.ty.isFloat()) @as(u8, 'f') else 'i', bytes * 8,
-    });
+    if (width) |lanes_per_packet| try writer.print("vector<{d}x", .{lanes_per_packet});
+    try writer.print("{c}{d}", .{ if (value.ty.isFloat()) @as(u8, 'f') else 'i', bytes * 8 });
+    if (width != null) try writer.writeByte('>');
     return writer.buffered();
+}
+
+fn loadIndexed(operations: *vector.Operations, access: regions.Access, header: u32, values: []const ?vector.Value, mask: ?vector.Value, result: vector.Value, storage_type: []const u8) vector.ComputationError!void {
+    const indexed = access.indexed.?;
+    var index = try operations.promote(values[indexed.index.index()].?, .varying);
+    const offset_bits = access.indexedOffsetBits();
+    if (index.integer_bits != offset_bits) {
+        var converted = operations.fresh(.u64, .varying);
+        converted.integer_bits = offset_bits;
+        var from_buffer: [40]u8 = undefined;
+        var to_buffer: [40]u8 = undefined;
+        try operations.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
+            converted.text(),                            if (offset_bits == 32) "trunci" else "extui",
+            index.text(),                                operations.valueType(&from_buffer, index),
+            operations.valueType(&to_buffer, converted),
+        });
+        index = converted;
+    }
+    const predicate = try operations.promote(values[indexed.check.index()].?, .varying);
+    const active = if (mask) |guard| try vector.combineMask(operations, "andi", predicate, guard) else predicate;
+    const stride = operations.fresh(.u64, .varying);
+    const offsets = operations.fresh(.u64, .varying);
+    const pointers = operations.fresh(.u64, .varying);
+    const zeros = operations.fresh(result.ty, .varying);
+    var index_buffer: [40]u8 = undefined;
+    var mask_buffer: [40]u8 = undefined;
+    const index_type = operations.valueType(&index_buffer, index);
+    const mask_type = operations.valueType(&mask_buffer, active);
+    const w = operations.w;
+    try w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ stride.text(), access.bytes, index_type });
+    try w.print("    {s} = arith.muli {s}, {s} : {s}\n", .{ offsets.text(), index.text(), stride.text(), index_type });
+    try w.print("    {s} = llvm.getelementptr %l{d}_base{d}[{s}] : (!llvm.ptr, {s}) -> vector<{d}x!llvm.ptr>, i8\n", .{ pointers.text(), header, access.storage.index(), offsets.text(), index_type, operations.width });
+    try w.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ zeros.text(), storage_type });
+    // These addresses carry no LLVM inbounds promise. The mask suppresses
+    // every out-of-range or inactive read before the packet can commit.
+    try w.print("    {s} = llvm.intr.masked.gather {s}, {s}, {s} {{alignment = {d} : i32}} : (vector<{d}x!llvm.ptr>, {s}, {s}) -> {s}\n", .{
+        result.text(), pointers.text(), active.text(), zeros.text(), access.bytes, operations.width, mask_type, storage_type, storage_type,
+    });
 }
 
 fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: StagedValue, width: u32, mask_type: []const u8) std.Io.Writer.Error!void {
@@ -379,12 +517,25 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
         }
         const actual = interval.?;
         const first = access.firstBorrowedIndex(region.first, region.count).?;
-        const end = if (access.offset == 0) actual.end else end: {
+        var end = if (access.offset == 0) actual.end else end: {
             const start = try guardConstant(operations, first);
             const exclusive = operations.fresh(.u64, .uniform);
             try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ exclusive.text(), start.text(), actual.count.text() });
             break :end exclusive;
         };
+        var shift: ?vector.Value = null;
+        if (fields.shift) |local| {
+            // Read the slot at entry, as the replaced loop loads would.
+            const value = operations.fresh(.u64, .uniform);
+            try w.print("    {s} = llvm.load %s{d} : !llvm.ptr -> i64\n", .{ value.text(), local.index() });
+            const shifted_end = operations.fresh(.u64, .uniform);
+            const index_fits = operations.fresh(.bool_, .uniform);
+            try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ shifted_end.text(), value.text(), end.text() });
+            try w.print("    {s} = arith.cmpi uge, {s}, {s} : i64\n", .{ index_fits.text(), shifted_end.text(), end.text() });
+            all_fit = try joinGuard(operations, all_fit, index_fits);
+            end = shifted_end;
+            shift = value;
+        }
         const descriptor = operations.fresh(.u64, .uniform);
         const base_offset = operations.fresh(.u64, .uniform);
         const length_offset = operations.fresh(.u64, .uniform);
@@ -402,7 +553,6 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
         try w.print("    {s} = llvm.getelementptr {s}[{s}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ length_field.text(), descriptor.text(), length_offset.text() });
         try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ base.text(), base_field.text() });
         try w.print("    {s} = llvm.load {s} {{alignment = 1 : i64}} : !llvm.ptr -> i64\n", .{ length.text(), length_field.text() });
-        try w.print("    %l{d}_slice_base{d} = llvm.inttoptr {s} : i64 to !llvm.ptr\n", .{ header, id, base.text() });
         try w.print("    {s} = arith.constant {d} : i64\n", .{ limit.text(), @as(i64, @bitCast(std.math.maxInt(u64) / access.bytes)) });
         try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ extent_fits.text(), length.text(), limit.text() });
         try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ end_fits.text(), end.text(), length.text() });
@@ -419,13 +569,21 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
         try w.print("    {s} = arith.subi {s}, {s} : i64\n", .{ final_base.text(), max.text(), end_bytes.text() });
         try w.print("    {s} = arith.cmpi ule, {s}, {s} : i64\n", .{ no_wrap.text(), base.text(), final_base.text() });
         all_fit = try joinGuard(operations, all_fit, no_wrap);
+        const shifted_base = if (shift) |value| address: {
+            const bytes = operations.fresh(.u64, .uniform);
+            const address = operations.fresh(.u64, .uniform);
+            try w.print("    {s} = arith.muli {s}, {s} : i64\n", .{ bytes.text(), value.text(), stride.text() });
+            try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ address.text(), base.text(), bytes.text() });
+            break :address address;
+        } else base;
+        try w.print("    %l{d}_slice_base{d} = llvm.inttoptr {s} : i64 to !llvm.ptr\n", .{ header, id, shifted_base.text() });
         if (borrowed_writes) {
             const size = operations.fresh(.u64, .uniform);
             const descriptor_start = operations.fresh(.u64, .uniform);
-            const start = if (first == 0) base else start: {
+            const start = if (first == 0) shifted_base else start: {
                 const address = operations.fresh(.u64, .uniform);
                 const first_bytes = try guardConstant(operations, first *% access.bytes);
-                try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ address.text(), base.text(), first_bytes.text() });
+                try w.print("    {s} = arith.addi {s}, {s} : i64\n", .{ address.text(), shifted_base.text(), first_bytes.text() });
                 break :start address;
             };
             try w.print("    {s} = arith.muli {s}, {s} : i64\n", .{ size.text(), actual.count.text(), stride.text() });
@@ -463,7 +621,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
     const writer = context.w;
     const Value = vector.Value;
     const n = region.header.index();
-    const width = selection.width;
+    const width = if (selection.interleave_divergent) selection.width * 2 else selection.width;
     const packets = region.count / width;
     if (packets == 0) return;
     const values = try gpa.alloc(?Value, f.insts.len);
@@ -557,7 +715,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         for (functions.plans) |plan| {
             if (!plan.may_iterate) continue;
             const initial = operations.fresh(.u64, .uniform);
-            try writer.print("    {s} = arith.constant 16384 : i64\n", .{initial.text()});
+            try writer.print("    {s} = arith.constant {d} : i64\n", .{ initial.text(), vector.speculation_budget });
             budget = initial;
             break;
         }
@@ -585,24 +743,27 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
             if (accesses[id.index()]) |ordinal| {
                 const access = region.accesses[ordinal];
                 if (!access.writes and region.roles[id.index()] == null) continue;
-                // The guarded byte address uses the low word of the affine displacement.
-                try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), @as(i64, @truncate(access.offset)) });
-                try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
-                try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
-                if (access.borrowed != null) {
-                    try writer.print("%l{d}_slice_base{d}", .{ n, id.index() });
-                } else if (access.origin == .readonly_parameter) {
-                    try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
-                } else {
-                    try context.writeValue(f.fieldAddrOf(access.address).base);
+                if (access.indexed == null) {
+                    // The guarded byte address uses the low word of the affine displacement.
+                    try writer.print("    %l{d}_stride{d} = arith.constant {d} : i64\n    %l{d}_displacement{d} = arith.constant {d} : i64\n", .{ n, id.index(), access.stride, n, id.index(), @as(i64, @truncate(access.offset)) });
+                    try writer.print("    %l{d}_scaled{d} = arith.muli %l{d}_index, %l{d}_stride{d} : i64\n    %l{d}_offset{d} = arith.addi %l{d}_scaled{d}, %l{d}_displacement{d} : i64\n", .{ n, id.index(), n, n, id.index(), n, id.index(), n, id.index(), n, id.index() });
+                    try writer.print("    %l{d}_pointer{d} = llvm.getelementptr ", .{ n, id.index() });
+                    if (access.borrowed != null) {
+                        try writer.print("%l{d}_slice_base{d}", .{ n, id.index() });
+                    } else if (access.origin == .readonly_parameter) {
+                        try writer.print("%l{d}_base{d}", .{ n, access.storage.index() });
+                    } else {
+                        try context.writeValue(f.fieldAddrOf(access.address).base);
+                    }
+                    try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
                 }
-                try writer.print("[%l{d}_offset{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ n, id.index() });
-                const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), .varying);
+                const role: lanes.Role = if (access.uniformRead(f)) .uniform else .varying;
+                const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), role);
                 var value_buffer: [40]u8 = undefined;
                 const value_type = operations.valueType(&value_buffer, result);
                 var storage_buffer: [40]u8 = undefined;
                 const needs_conversion = result.ty == .bool_ or (result.ty.integerInfo() != null and access.bytes < 8);
-                const storage_type = try accessType(&storage_buffer, width, result, access.bytes);
+                const storage_type = try accessType(&storage_buffer, if (role == .varying) width else null, result, access.bytes);
                 const mask = if (access.guarded) active.? else null;
                 if (access.writes) {
                     const value = try operations.promote(values[f.binaryOf(id).rhs.index()].?, .varying);
@@ -624,13 +785,18 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 } else {
                     const forwarded = cells.get(access.cell());
                     const loaded = read: {
+                        if (access.indexed != null) {
+                            const gathered = if (needs_conversion) operations.fresh(result.ty, .varying) else result;
+                            try loadIndexed(&operations, access, n, values, active, gathered, storage_type);
+                            break :read gathered;
+                        }
                         var memory_mask = mask;
                         if (forwarded) |prior| {
                             const written = prior.mask orelse break :read prior.value;
                             const uncovered = try vector.combineMask(&operations, "xori", written, all.?);
                             memory_mask = if (mask) |guard| try vector.combineMask(&operations, "andi", guard, uncovered) else uncovered;
                         }
-                        const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, .varying) else result;
+                        const source = if (needs_conversion or forwarded != null) operations.fresh(result.ty, role) else result;
                         if (memory_mask) |guard| {
                             const passthrough = operations.fresh(result.ty, .varying);
                             try writer.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ passthrough.text(), storage_type });
@@ -646,8 +812,9 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     if (result.ty == .bool_) {
                         // A Bool in storage uses a byte. Match scalar loading's
                         // normalization of any nonzero byte to true.
-                        const zero = operations.fresh(result.ty, .varying);
-                        try writer.print("    {s} = arith.constant dense<0> : {s}\n    {s} = arith.cmpi ne, {s}, {s} : {s}\n", .{ zero.text(), storage_type, result.text(), loaded.text(), zero.text(), storage_type });
+                        const zero = operations.fresh(result.ty, role);
+                        const literal = if (role == .varying) "dense<0>" else "0";
+                        try writer.print("    {s} = arith.constant {s} : {s}\n    {s} = arith.cmpi ne, {s}, {s} : {s}\n", .{ zero.text(), literal, storage_type, result.text(), loaded.text(), zero.text(), storage_type });
                     } else if (needs_conversion) {
                         const conversion = if (result.ty.integerInfo().?.signed) "extsi" else "extui";
                         try writer.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ result.text(), conversion, loaded.text(), storage_type, value_type });
@@ -677,6 +844,26 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 continue;
             }
             const result = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), region.roles[id.index()].?);
+            if (selection.exact_count) |count| {
+                if (count.conversion == id) {
+                    const input = values[f.unaryOf(id).index()].?;
+                    if (selection.interleave_divergent) {
+                        values[id.index()] = input;
+                        values[id.index()].?.ty = result.ty;
+                    } else {
+                        const failure = try vector.floatToInteger(&operations, result, input, true);
+                        try vector.recordFailure(&operations, &failed, active, failure);
+                        values[id.index()] = result;
+                    }
+                    std.debug.assert(region.checked[next_check] == id);
+                    next_check += 1;
+                    continue;
+                }
+                if (count.provesComparison(f, region, id)) {
+                    values[id.index()] = try operations.allLanes();
+                    continue;
+                }
+            }
             switch (f.tagOf(id)) {
                 .check => {
                     const operand = f.checkOf(id).value;
@@ -685,9 +872,11 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     if (next_check < region.checked.len and region.checked[next_check] == id) {
                         const check = f.checkOf(id);
                         const raw = values[operand.index()].?;
-                        const tested = try vector.checkedValue(&operations, check.kind, raw, result.ty, if (arithmetic_failures.get(operand)) |flag| flag.? else null);
-                        values[id.index()] = tested.value;
-                        try vector.recordFailure(&operations, &failed, active, tested.failure);
+                        if (selection.exact_count == null or !selection.exact_count.?.provesIndex(f, region, id)) {
+                            const tested = try vector.checkedValue(&operations, check.kind, raw, result.ty, if (arithmetic_failures.get(operand)) |flag| flag.? else null);
+                            values[id.index()] = tested.value;
+                            try vector.recordFailure(&operations, &failed, active, tested.failure);
+                        }
                         next_check += 1;
                     }
                 },
@@ -702,8 +891,12 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                     const supplied = try gpa.alloc(Value, arguments.len);
                     defer gpa.free(supplied);
                     for (arguments, supplied, callee.parameters) |argument, *value, role| value.* = try operations.promote(values[argument.index()].?, role);
-                    const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, f.typeOf(id), callee.result);
-                    const invoked = try operations.call(root, .{ .function = selection.function, .header = region.header }, answer, supplied, &functions.plans[callee.plan.index()], active, failed, budget);
+                    const answer = Value.named("%l{d}_v{d}", .{ n, id.index() }, if (selection.interleave_divergent and selection.exact_count != null) .u64 else f.typeOf(id), callee.result);
+                    const scope: vector.Namespace = .{ .function = selection.function, .header = region.header };
+                    const invoked = if (selection.interleave_divergent)
+                        try operations.pairedCall(gpa, root, scope, answer, supplied, budget.?)
+                    else
+                        try operations.call(root, scope, answer, supplied, &functions.plans[callee.plan.index()], active, failed, budget);
                     if (invoked.budget) |remaining| budget = remaining;
                     values[id.index()] = invoked.value;
                     if (invoked.failure) |failure| try vector.recordFailure(&operations, &failed, active, failure);
@@ -711,7 +904,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
                 else => {
                     const operands: [2]?Value = switch (f.tagOf(id)) {
                         .constant => .{ null, null },
-                        .neg, .int_to_float, .float_extend, .float_truncate, .bit_cast => .{ values[f.unaryOf(id).index()].?, null },
+                        .neg, .int_to_float, .float_to_int, .float_extend, .float_truncate, .bit_cast => .{ values[f.unaryOf(id).index()].?, null },
                         else => blk: {
                             const pair = f.binaryOf(id);
                             break :blk .{ values[pair.lhs.index()].?, values[pair.rhs.index()].? };

@@ -23260,8 +23260,11 @@ const Checker = struct {
         const raw_fn = self.raw_accesses.address_raw;
         try self.checkTypedBytesArguments(raw_fn);
         if (raw_fn == .none) return;
-        // The two operations beside `Address` are held to the one signature
-        // each is for, once their signatures are checked.
+        // Hold the three operations beside `Address` to their signatures
+        // after the types and contracts of all declarations are available.
+        const advance = self.raw_accesses.address_advance;
+        if (advance != .none and !self.certifiedAddressAdvance(advance))
+            try self.reportAtToken(.t_borrow_contract, self.ast.declName(advance), "the Address certificate holds `advance` to its input address's dependencies", "declare `internal fn advance[T](at: Address[T], bytes: UInt64) -> Address[T] where carries(at)`", null);
         for (self.program.declsOf(self.program.moduleOf(raw_fn))) |member| {
             const named = self.ast.declName(member);
             if (named == .none or self.ast.declTag(member) != .function or self.ast.memberOwner(member) != .none) continue;
@@ -23862,11 +23865,23 @@ const Checker = struct {
         return params.len == 1 and params[0].convention == .read and self.addressOf(params[0].ty) == element and signature.result == .u64;
     }
 
+    fn certifiedAddressAdvance(self: *Checker, d: DeclId) bool {
+        const signature = switch (self.builder.get(self.decl_signatures.get(d))) {
+            .callable => |callable| callable,
+            else => return false,
+        };
+        if (self.ast.declVisibility(d) != .internal_ or self.ast.declTypeParams(d).len != 1) return false;
+        const element = self.param_types[d.index()][0];
+        const params = self.builder.callableParams(signature);
+        return params.len == 2 and params[0].convention == .read and self.addressOf(params[0].ty) == element and
+            params[1].convention == .read and params[1].ty == .u64 and self.addressOf(signature.result) == element and
+            self.validStorageEffects(d);
+    }
+
     /// `mem.address.Address[phantom T]` is an opaque, copyable newtype over
     /// `UInt64`, and the module declaring it declares nothing else but
-    /// `nowhere`, the address of no bytes, `raw`, the number in an address,
-    /// and tests. Its seal is what keeps a number from becoming an address:
-    /// a function added beside it could build one, so nothing else is.
+    /// `nowhere`, `raw`, the confined `advance` operation, and tests.
+    /// The seal confines construction from plain numbers to this module.
     fn checkAddressCertificate(self: *Checker, declarations: types_mod.Returns, d: DeclId) !void {
         const ty = declarations.get(d);
         const params = self.ast.declTypeParams(d);
@@ -23877,11 +23892,12 @@ const Checker = struct {
         for (self.program.declsOf(self.program.moduleOf(d))) |member| {
             if (member == d or self.ast.declIsCase(member) or self.ast.declTag(member) == .import_) continue;
             const named = self.ast.declName(member);
+            if (member == self.raw_accesses.address_advance) continue;
             if (named != .none and self.ast.declTag(member) == .function) {
                 const name = self.ast.tokenText(named);
                 if (std.mem.eql(u8, name, "nowhere") or std.mem.eql(u8, name, "raw")) continue;
             }
-            try self.reportAtToken(.t_borrow_contract, if (named != .none) named else self.ast.declMain(member), "the Address certificate requires its module to declare nothing but `Address`, `nowhere` and `raw`", "declare this in another module, where an address cannot be built from its parts", null);
+            try self.reportAtToken(.t_borrow_contract, if (named != .none) named else self.ast.declMain(member), "the Address certificate requires its module to declare nothing but `Address`, `nowhere`, `raw` and `advance`", "declare this in another module, where an address cannot be built from its parts", null);
         }
     }
 
@@ -24102,6 +24118,17 @@ const Checker = struct {
             return tps[0].kind == .type and tps[0].bounds.len() == 0 and !tps[0].default.wasWritten() and !tps[0].phantom and
                 self.ast.declWherePredicates(d).len == 0 and ps.len == 1 and ps[0].convention == .inout and ps[0].default == .none and
                 result == .unit and try self.declaredParamType(d, 0) == self.param_types[d.index()][0];
+        }
+        if (d == raw.slice_flatten) {
+            if (tps[0].kind != .type or tps[1].kind != .length or ps.len != 1 or ps[0].convention != .read or ps[0].default != .none) return false;
+            const element = self.param_types[d.index()][0];
+            const row = try self.builder.arrayOfLength(element, self.param_types[d.index()][1]);
+            const owner = try self.declaredParamType(d, 0);
+            const owner_args = self.builder.appliedTo(owner);
+            const result_args = self.builder.appliedTo(result);
+            const types = self.builder.view();
+            return raw.slice != .none and types.declOfType(owner) == raw.slice and owner_args.len == 1 and owner_args[0] == row and
+                types.declOfType(result) == raw.slice and result_args.len == 1 and result_args[0] == element;
         }
         if (d == raw.array_filled) {
             // `array_filled[T: Copyable, let n: UInt64](value: T) -> [T; n]`.

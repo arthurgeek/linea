@@ -25,8 +25,8 @@ fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
 }
 
 fn main() -> UInt8 {
-    let plain = task.map(.Sequential, plain_inputs(), |sink values| evolve(values))
-    let requested = task.map(.Sequential, requested_inputs(), |sink values| evolve(values))
+    let plain = task.map(plain_inputs(), |sink values| evolve(values), policy: .Sequential)
+    let requested = task.map(requested_inputs(), |sink values| evolve(values), policy: .Sequential)
     defer discard_rows(plain)
     defer discard_rows(requested)
     if plain[0][0] == Float32(3.0) && requested[0][0] == Float32(3.0) {

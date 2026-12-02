@@ -15,7 +15,7 @@ The packed entry covers each array with full packets and an exact scalar tail.
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$source"
 
 Mutations must fail in the selected consumer, even with unrelated vectors
-present. An unrelated copy cannot provide the public-load result.
+present. An unrelated array cannot provide the public-load result.
 
   $ reject_partial() { if awk -f "$checker" "$1" > actual 2>&1; then cat actual; echo "partial checker accepted $2"; exit 1; fi; echo "$2 rejected"; }
   $ plain=$(awk '/^  func.func .*;twice\[3\]/ && !/[$]2421simd\[/ { split($0, words, "\""); print words[2]; exit }' lowered)
@@ -43,7 +43,19 @@ present. An unrelated copy cannot provide the public-load result.
   $ sed '/func.call/s/;load_partial\[/;unrelated_load[/' lowered > wrong-load
   $ reject_partial wrong-load missing-public-load-provenance
   missing-public-load-provenance rejected
-  $ awk '/func.call.*;load_partial\[/ && !changed { loaded=1 } loaded && /"llvm.intr.memcpy"/ { changed=sub(/, %rs[0-9]+,/, ", %s0,"); loaded=0 } { print } END { if (!changed) exit 1 }' lowered > disconnected-load
+  $ awk '
+  > /func.call.*;load_partial\[Float32,3\]/ { loaded=1 }
+  > /func.call.*;twice\[3\]/ {
+  >     if (!loaded && unrelated == "") {
+  >         unrelated=$0
+  >         sub(/^.*@"[^"]+"\([^,]+, /, "", unrelated)
+  >         sub(/\).*$/, "", unrelated)
+  >     } else if (loaded && unrelated != "" && !changed) {
+  >         changed=sub(/, %[^)]+\)/, ", " unrelated ")")
+  >     }
+  > }
+  > { print }
+  > END { if (!changed) exit 1 }' lowered > disconnected-load
   $ mlir-opt disconnected-load -o /dev/null
   $ reject_partial disconnected-load disconnected-public-load-output
   disconnected-public-load-output rejected

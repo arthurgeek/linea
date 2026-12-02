@@ -1,0 +1,69 @@
+import std.io
+import std.mem
+import std.session
+import std.task
+
+use session.Chan
+use session.End
+
+let tile_width: UInt64 = 4
+
+alias RealTile = [Float32; tile_width]
+
+@copyable
+struct Axes {
+    real: RealTile,
+    imaginary: Float32,
+}
+
+fn escape_tile(real: RealTile, imaginary: Float32) -> [UInt8; tile_width] {
+    var escapes: [UInt8; tile_width] = mem.filled(0)
+    for x in UInt64(0)..tile_width {
+        escapes[x] = UInt8(real[x] + imaginary)
+    }
+    escapes
+}
+
+fn write_view_rows(inout destination: mem.View[UInt8], axes: Axes, first: UInt64, rows: UInt64) {
+    for row in UInt64(0)..rows {
+        let requested: @simd [Float32; tile_width] = copy(axes.real)
+        let escapes = escape_tile(requested, axes.imaginary + Float32(first + row))
+        destination[row * 4] = escapes[0]
+    }
+}
+
+fn fill_view_parts(inout destination: mem.View[UInt8], axes: Axes, first: UInt64, rows: UInt64, workers: UInt64, execution: io.Io) {
+    if workers <= 1 || rows < 2 {
+        write_view_rows(&destination, axes, first, rows)
+        return
+    }
+    let left_workers = workers / 2
+    let left_rows = rows * left_workers / workers
+    var run = inout [axes, first, rows, workers, left_workers, left_rows, execution] |inout left: mem.View[UInt8], inout right: mem.View[UInt8]| {
+        let started = task.start(
+            sink [inout left, axes, first, left_rows, left_workers, execution] |sink me: Chan[End]| {
+                fill_view_parts(&left, axes, first, left_rows, left_workers, execution)
+                me.close()
+            },
+            on: execution,
+        ).unwrap()
+        fill_view_parts(&right, axes, first + left_rows, rows - left_rows, workers - left_workers, execution)
+        started.close()
+    }
+    &destination.split(left_rows * 4, &run)
+}
+
+fn main() -> UInt8 {
+    let execution = io.Loop.open(carriers: 4).unwrap()
+    let axes = Axes { real = [1.0, 2.0, 3.0, 4.0], imaginary = 3.0 }
+    defer var values = mem.Vec.filled(12, UInt8(0)).unwrap()
+    var draw = inout [axes, execution] |inout whole: mem.View[UInt8], inout _empty: mem.View[UInt8]| {
+        fill_view_parts(&whole, axes, 0, 3, 4, execution)
+    }
+    &values.split(12, &draw)
+    if values[0] == 4 && values[4] == 5 && values[8] == 6 {
+        0
+    } else {
+        1
+    }
+}
