@@ -521,3 +521,16 @@ to 1,048,576 inputs. Both compiler revisions matched the strict CPU result
 for each of the 256 distinct inputs. Three alternating resident-input runs
 reported medians of 2.618, 2.022 and 1.834 ms before replay and 2.679, 1.979
 and 1.817 ms with replay. This test does not establish a repeatable speedup.
+
+## Isolated Retina frame generation
+
+Three runs of each mode on the M1 Pro used `12301197` and 1920 × 1536
+offscreen frames. The timed GPU path includes dispatch, readback and CPU
+palette conversion. The timed SIMD path writes the complete RGBA frame.
+Both reuse coordinates and exclude SDL. The reported values are medians
+of the three run medians and medians of their p90 values.
+
+| Viewport | GPU median, ms | SIMD median, ms | GPU p90, ms | SIMD p90, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 9.043 | 2.852 | 10.150 | 3.601 |
+| Maximum-zoom boundary | 11.692 | 10.590 | 14.019 | 11.633 |
