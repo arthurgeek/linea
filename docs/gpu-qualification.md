@@ -542,3 +542,9 @@ self-comparison and its branch from the successful path. Three alternating
 6.408 to 6.098 ms at reset and 6.476 to 6.191 ms at the boundary. Each
 pair improved. GPU qualification overlapped the profile, so these phase
 times are separate from the isolated frame measurements above.
+
+Combining the scaled slot offset and end overflow checks removed another
+branch from the successful ARM64 palette loop. In three alternating paired
+profiles, median palette time went from 6.195 to 5.828 ms at reset and from
+6.180 to 5.853 ms at the boundary. Every pair improved. The source renderer
+and the required live-index, storage-bound and alignment checks are unchanged.
