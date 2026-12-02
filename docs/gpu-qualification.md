@@ -1047,3 +1047,28 @@ recurrence under the Metal control's safe math mode. The practical
 throughput reference still uses its shorter native arithmetic path.
 An independently optimized strict Metal implementation remains useful
 for determining the achievable cost of the same guarantees.
+
+### Presentation after invariant operand qualification
+
+The full GPU and CPU-only gates passed for the invariant-addend revision.
+The same seven-viewport scratch window then alternated three native
+1920 × 1536 trials before and after compiler specialization. Each
+viewport contributed 60 intervals after six warmups. The medians of the
+trial statistics were:
+
+| Viewport | Before median, ms | After median, ms | Before p90, ms | After p90, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 8.442 | 8.429 | 9.177 | 8.970 |
+| Boundary 4× | 8.476 | 8.403 | 9.018 | 9.108 |
+| Boundary 16× | 8.865 | 8.509 | 9.904 | 9.175 |
+| Boundary 100× | 9.549 | 10.731 | 12.184 | 12.044 |
+| Boundary 2,400× | 12.880 | 12.459 | 17.998 | 16.090 |
+| Interior 2,400× | 4.397 | 8.187 | 5.042 | 9.037 |
+| Exterior 2,400× | 5.600 | 8.399 | 7.222 | 8.883 |
+
+The slowest post-change p90 corresponds to 62.2 FPS. SDL present
+medians varied from 0.175 to 3.601 ms in the interior viewport while
+dispatch medians were 0.635 and 0.700 ms. Exterior present medians
+also rose while dispatch time fell. The presentation cadence includes
+these host and compositor effects. The retained-buffer Vulkan trials
+isolate the shader change independently.
