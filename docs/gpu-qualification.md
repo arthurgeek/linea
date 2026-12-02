@@ -1148,3 +1148,55 @@ the allocation from 22.5 MiB to 13.5 KiB while saving 0.126 ms of device
 time on that viewport. The timing excludes coordinate upload and
 presentation. This bounds neither the cost of a faster strict recurrence
 nor the benefit of compact inputs when coordinates change each frame.
+
+### Replay frequency, outlining, and a loop-wide numerical proof
+
+The MoltenVK translation of the current guarded FMA shader uses the
+integer failure mask and invariant-addend specialization. A diagnostic
+recorded its mask beside each raw escape count. None of the 20,643,840
+invocations across seven Retina viewports needed exact replay, and all
+escape-count words matched the CPU. Exceptional values still require
+the fallback. The inlined and outlined controls each matched 1,048,576
+raw escape counts including those inputs.
+
+Three alternating trials used the same compact input axes, 16 × 8
+workgroups and resident RGBA output. Requesting that Metal outline
+the exact body with `noinline` put maximum-zoom boundary device time
+at 2.632 ms against 2.628 ms for the inline control. Also outlining
+the generic speculative loop measured 2.665 ms. All seven RGBA frames
+matched in each trial. These timings establish the effect of the source
+attributes on the tested compilation path. They do not establish the
+physical call layout or quantify register allocation.
+
+A separate strict control qualifies finite coordinate magnitudes at
+entry. Magnitudes at least 2⁻²⁶ imply that adding a coordinate to a
+binary32 value produces zero or a magnitude of at least 2⁻⁵⁰. For
+near cancellation, the smallest gap is the spacing immediately below
+2⁻²⁶. Farther from cancellation, the result has a larger magnitude.
+Thus the initialized and updated orbit components are zero or large
+enough that their squares and product cannot underflow. Each nonzero
+square is at least 2⁻¹⁰⁰, so subtracting the squares cannot require
+subnormal support either. The independent control keeps separate
+rounding, the original shortcut, and the guarded route when the
+entry proof fails. The 1,048,576-word CPU oracle found no differences.
+
+Three additional alternating trials held the dispatch and timing
+boundary fixed. All seven viewports matched the CPU pixel for pixel.
+Device medians of medians, in milliseconds:
+
+| Viewport | Captured current shader | Entry-qualified recurrence |
+| --- | ---: | ---: |
+| Reset | 0.654 | 0.699 |
+| Boundary 4× | 0.694 | 0.949 |
+| Boundary 16× | 0.678 | 0.432 |
+| Boundary 100× | 1.490 | 0.879 |
+| Boundary 2,400× | 2.628 | 1.512 |
+| Interior 2,400× | 0.325 | 0.360 |
+| Exterior 2,400× | 0.252 | 0.189 |
+
+At the deepest boundary, submission and wait fell from 2.894 to
+1.778 ms. The deepest device time is close to the earlier practical
+control's 1.532 ms, but the two medians came from separate trials.
+The result motivates a compiler proof that establishes loop-carried
+bounds from invariant additive operands and checks those bounds at
+entry. The timings include no production compiler change.
