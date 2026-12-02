@@ -2811,7 +2811,10 @@ matrix entry selected by those primitives. Admission traverses each root's call
 graph with sparse function records, function-sized block reachability maps and
 an explicit stack. It refuses recursion and operations outside the scalar
 profile. Device bodies admit Float32 and Bool values, local mutation, arithmetic,
-comparisons, branches, loops, returns and direct calls. Local fixed Float32
+comparisons, branches, loops, returns and direct calls. Float32-to-UInt32
+and UInt32-to-Float32 bit reinterpretations retain the existing i32 encoding.
+Internal scalar arguments, results and comparisons can carry those UInt32
+values. Local fixed Float32
 arrays and certified fixed matrices use Function-storage word memrefs. Internal
 helpers accept independent copies of numeric aggregate arguments and write
 aggregate results into caller-owned buffers. Admission checks the convention

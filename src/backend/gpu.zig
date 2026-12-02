@@ -287,7 +287,7 @@ fn addressFacts(gpa: std.mem.Allocator, module: *const Module, f: *const Mir, ra
 }
 
 fn scalar(ty: TypeId) bool {
-    return ty == .f32 or ty == .bool_;
+    return ty == .f32 or ty == .u32 or ty == .bool_;
 }
 
 fn valueOfType(f: *const Mir, inst: InstId, ty: TypeId) bool {
@@ -402,6 +402,13 @@ const Plan = struct {
                         (!scalar(ty) and indices.at(inst, inst) == null)) return null;
                 },
                 .neg => if (f.typeOf(inst) != .f32 or !valueOfType(f, f.unaryOf(inst), .f32)) return null,
+                .bit_cast => {
+                    const input = f.unaryOf(inst);
+                    const source = f.typeOf(input);
+                    const result = f.typeOf(inst);
+                    if (!((source == .f32 and result == .u32) or (source == .u32 and result == .f32)) or
+                        !valueOfType(f, input, source)) return null;
+                },
                 .add, .sub, .mul, .div, .rem => {
                     const ty = f.typeOf(inst);
                     const operands = f.binaryOf(inst);
@@ -674,7 +681,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     if (f.typeOf(inst) == .bool_) {
                         try w.print("      %v{d} = arith.constant {s}\n", .{ n, if (f.constantOf(inst) == 0) "false" else "true" });
                     } else {
-                        const bits: i32 = if (f.typeOf(inst) == .u64)
+                        const bits: i32 = if (f.typeOf(inst) == .u64 or f.typeOf(inst) == .u32)
                             @bitCast(@as(u32, @intCast(f.constantOf(inst))))
                         else
                             @bitCast(@as(f32, @floatCast(f.floatConstantOf(inst))));
@@ -744,6 +751,11 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 },
                 .neg => {
                     try w.print("      %sign{d} = arith.constant -2147483648 : i32\n      %v{d} = arith.xori %v{d}, %sign{d} : i32\n", .{ n, n, f.unaryOf(inst).index(), n });
+                },
+                .bit_cast => {
+                    // Float32 and UInt32 already use the same raw i32 encoding.
+                    const input = f.unaryOf(inst).index();
+                    try w.print("      %v{d} = arith.ori %v{d}, %v{d} : i32\n", .{ n, input, input });
                 },
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                     const binary = f.binaryOf(inst);

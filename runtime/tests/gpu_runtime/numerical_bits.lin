@@ -1,0 +1,33 @@
+import std.gpu
+
+fn interpret(bits: UInt32) -> Float32 {
+    if bits == 2147483648 {
+        return Float32.from_bits(1)
+    }
+    Float32.from_bits(bits)
+}
+
+fn preserve_bits(value: Float32) -> Float32 {
+    interpret(value.to_bits())
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let input_bits: [UInt32; 4] = [2147483648, 1, 2139095041, 4290772994]
+    let values = [
+        Float32.from_bits(input_bits[0]),
+        Float32.from_bits(input_bits[1]),
+        Float32.from_bits(input_bits[2]),
+        Float32.from_bits(input_bits[3]),
+    ]
+    defer let device = gpu.Device.open()?
+    defer let input = device.upload(values.as_slice(), [UInt64(4)])?
+    defer let mapped = input.map(preserve_bits)?
+    defer let actual = gpu.download(mapped)?
+    let expected: [UInt32; 4] = [1, 1, 2139095041, 4290772994]
+    for i in UInt64(0)..4 {
+        if actual[i].to_bits() != expected[i] {
+            return .Ok(1)
+        }
+    }
+    .Ok(0)
+}

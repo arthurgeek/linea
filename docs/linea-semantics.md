@@ -7556,10 +7556,13 @@ but opening a device reports unavailable capability. It compiles CPU code and
 CPU tensors without Vulkan headers, a loader or SPIR-V tools, and does not
 prepare device images. The default build keeps GPU support enabled.
 
-Device bodies are ordinary source functions over by-value Float32 and Bool
-values. The current profile admits Float32 arithmetic and comparisons, Boolean
-operations, local loads and stores, conditionals, loops, early returns and
-statically named calls whose complete reachable call graph is admitted. Internal
+Device bodies are ordinary source functions. Device tensor entries take and
+return Float32 values. The current profile admits Float32 arithmetic and
+comparisons, Boolean operations, local loads and stores, conditionals, loops,
+early returns and statically named calls whose complete reachable call graph
+is admitted. Float32 and UInt32 bit reinterpretations preserve every bit.
+Internal helpers can pass, return and compare the resulting UInt32 values.
+Internal
 helpers may accept fixed Float32 arrays or fixed matrices by read or sink and
 return them by value. Arguments are independent copies; results use caller-owned
 storage. Parameters that require a stable address remain outside admission
