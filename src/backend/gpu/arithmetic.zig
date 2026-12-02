@@ -1,5 +1,6 @@
-//! Strict binary32 shader helpers. The ABI passes bits, including signaling
-//! NaNs, until the individual operation whose semantics require a float.
+//! Strict binary32 shader helpers. Qualified arithmetic carries Float32 values.
+//! Integer words cross the storage ABI and enter classification, sign repair
+//! and the exact software implementation.
 const std = @import("std");
 
 pub const Profile = enum(u64) { software, guarded, preserve };
@@ -96,10 +97,11 @@ pub fn scaleThreshold(bits: u32) ?u32 {
 fn writeScaleHelper(w: *std.Io.Writer, replay: bool, suffix: []const u8) !void {
     try w.print("spirv.func @linea_{s}f32_mul_scale{s}", .{ if (replay) "replay_" else "", suffix });
     try w.writeAll(
-        \\(%other: i32, %literal: i32, %threshold: i32) -> i32 "None" attributes {sym_visibility = "private"} {
+        \\(%other: f32, %literal: f32, %threshold: i32) -> f32 "None" attributes {sym_visibility = "private"} {
+        \\  %other_bits = spirv.Bitcast %other : f32 to i32
         \\  %mask = spirv.Constant 2147483647 : i32
         \\  %one = spirv.Constant 1 : i32
-        \\  %abs = spirv.BitwiseAnd %other, %mask : i32
+        \\  %abs = spirv.BitwiseAnd %other_bits, %mask : i32
         \\  %lowered = spirv.ISub %abs, %one : i32
         \\  %minimum = spirv.ISub %threshold, %one : i32
         \\  %safe = spirv.UGreaterThanEqual %lowered, %minimum : i32
@@ -118,16 +120,18 @@ fn writeScaleHelper(w: *std.Io.Writer, replay: bool, suffix: []const u8) !void {
             \\  spirv.mlir.selection {
             \\    spirv.BranchConditional %safe, ^merge, ^software
             \\  ^software:
-            \\    %slow = spirv.FunctionCall @linea_soft_f32_mul(%other, %literal) : (i32, i32) -> i32
-            \\    spirv.ReturnValue %slow : i32
+            \\    %literal_bits = spirv.Bitcast %literal : f32 to i32
+            \\    %slow_bits = spirv.FunctionCall @linea_soft_f32_mul(%other_bits, %literal_bits) : (i32, i32) -> i32
+            \\    %slow = spirv.Bitcast %slow_bits : i32 to f32
+            \\    spirv.ReturnValue %slow : f32
             \\  ^merge:
             \\    spirv.mlir.merge
             \\  }
             \\
         );
     }
-    try w.print("  %computed = spirv.FunctionCall @linea_native_f32_mul{s}(%other, %literal) : (i32, i32) -> i32\n", .{suffix});
-    try w.writeAll("  spirv.ReturnValue %computed : i32\n}\n");
+    try w.print("  %computed = spirv.FunctionCall @linea_native_f32_mul{s}(%other, %literal) : (f32, f32) -> f32\n", .{suffix});
+    try w.writeAll("  spirv.ReturnValue %computed : f32\n}\n");
 }
 
 pub fn writeHelpers(w: *std.Io.Writer, profile: Profile) !void {
@@ -152,57 +156,82 @@ pub fn writeHelpers(w: *std.Io.Writer, profile: Profile) !void {
     );
     for (std.enums.values(Operation)) |op| {
         try writeNativeOperation(w, op, "");
-        try writeGuardedOperation(w, profile, op, "");
+        if (profile == .guarded) try writeGuardedOperation(w, op, "");
+        try writeWordAdapter(w, profile, op);
     }
     if (profile == .guarded) try writeScaleHelper(w, false, "");
 }
 
-const operation_signature = "(%a: i32, %b: i32) -> {s} \"None\" attributes {{sym_visibility = \"private\"}} {{\n";
+const operation_signature = "(%x: f32, %y: f32) -> {s} \"None\" attributes {{sym_visibility = \"private\"}} {{\n";
 
 fn writeNativeOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !void {
-    const result = if (op.comparison()) "i1" else "i32";
+    const result = if (op.comparison()) "i1" else "f32";
     try w.print("spirv.func @linea_native_f32_{s}{s}" ++ operation_signature, .{ @tagName(op), suffix, result });
-    try w.writeAll("  %x = spirv.Bitcast %a : i32 to f32\n  %y = spirv.Bitcast %b : i32 to f32\n");
     var returned: []const u8 = "result";
     if (op.comparison()) {
         try w.print("  %result = spirv.{s} %x, %y : f32\n", .{op.opcode()});
     } else {
         try w.print("  %rounded = spirv.{s} %x, %y {{no_contraction}} : f32\n", .{op.opcode()});
-        try w.writeAll("  %bits = spirv.Bitcast %rounded : f32 to i32\n");
+        returned = "rounded";
         if (op == .mul) {
             // Multiplication sets the XOR sign even on a zero result.
             // Some drivers lose that sign despite the requested mode.
+            try writeOperandBits(w);
             try w.writeAll(
+                \\  %bits = spirv.Bitcast %rounded : f32 to i32
                 \\  %sign_mask = spirv.Constant -2147483648 : i32
                 \\  %mag_mask = spirv.Constant 2147483647 : i32
                 \\  %signs = spirv.BitwiseXor %a, %b : i32
                 \\  %sign = spirv.BitwiseAnd %signs, %sign_mask : i32
                 \\  %magnitude = spirv.BitwiseAnd %bits, %mag_mask : i32
-                \\  %product = spirv.BitwiseOr %magnitude, %sign : i32
+                \\  %product_bits = spirv.BitwiseOr %magnitude, %sign : i32
+                \\  %product = spirv.Bitcast %product_bits : i32 to f32
                 \\
             );
+            returned = "product";
         }
-        returned = if (op == .mul) "product" else "bits";
         if (suffix.len == 0) {
-            try w.writeAll("  %nan = spirv.IsNan %rounded : f32\n  %canonical = spirv.Constant 2143289344 : i32\n");
-            try w.print("  %result = spirv.Select %nan, %canonical, %{s} : i1, i32\n", .{returned});
+            try w.writeAll(
+                \\  %nan = spirv.IsNan %rounded : f32
+                \\  %canonical_bits = spirv.Constant 2143289344 : i32
+                \\  %canonical = spirv.Bitcast %canonical_bits : i32 to f32
+                \\
+            );
+            try w.print("  %result = spirv.Select %nan, %canonical, %{s} : i1, f32\n", .{returned});
             returned = "result";
         }
     }
     try w.print("  spirv.ReturnValue %{s} : {s}\n}}\n", .{ returned, result });
 }
 
-fn writeGuardedOperation(w: *std.Io.Writer, profile: Profile, op: Operation, suffix: []const u8) !void {
-    const result = if (op.comparison()) "i1" else "i32";
-    try w.print("spirv.func @linea_f32_{s}{s}" ++ operation_signature, .{ @tagName(op), suffix, result });
-    if (profile == .guarded) {
-        try writeGuard(w, op);
-        try w.writeAll("  spirv.mlir.selection {\n    spirv.BranchConditional %safe, ^merge, ^software\n  ^software:\n");
-        try w.print("    %slow = spirv.FunctionCall @linea_soft_f32_{s}(%a, %b) : (i32, i32) -> {s}\n", .{ @tagName(op), result });
-        try w.print("    spirv.ReturnValue %slow : {s}\n  ^merge:\n    spirv.mlir.merge\n  }}\n", .{result});
-    }
-    try w.print("  %fast = spirv.FunctionCall @linea_native_f32_{s}{s}(%a, %b) : (i32, i32) -> {s}\n", .{ @tagName(op), suffix, result });
+fn writeGuardedOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !void {
+    const result = if (op.comparison()) "i1" else "f32";
+    try w.print("spirv.func @linea_guarded_f32_{s}{s}" ++ operation_signature, .{ @tagName(op), suffix, result });
+    try writeGuard(w, op);
+    try w.writeAll("  spirv.mlir.selection {\n    spirv.BranchConditional %safe, ^merge, ^software\n  ^software:\n");
+    try w.print("    %{s} = spirv.FunctionCall @linea_soft_f32_{s}(%a, %b) : (i32, i32) -> {s}\n", .{
+        if (op.comparison()) "slow" else "slow_bits", @tagName(op), if (op.comparison()) "i1" else "i32",
+    });
+    if (!op.comparison()) try w.writeAll("    %slow = spirv.Bitcast %slow_bits : i32 to f32\n");
+    try w.print("    spirv.ReturnValue %slow : {s}\n  ^merge:\n    spirv.mlir.merge\n  }}\n", .{result});
+    try w.print("  %fast = spirv.FunctionCall @linea_native_f32_{s}{s}(%x, %y) : (f32, f32) -> {s}\n", .{ @tagName(op), suffix, result });
     try w.print("  spirv.ReturnValue %fast : {s}\n}}\n", .{result});
+}
+
+// The built-in kernels and standalone arithmetic probes use the word ABI.
+fn writeWordAdapter(w: *std.Io.Writer, profile: Profile, op: Operation) !void {
+    const word_result = if (op.comparison()) "i1" else "i32";
+    try w.print("spirv.func @linea_f32_{s}(%a: i32, %b: i32) -> {s} \"None\" attributes {{sym_visibility = \"private\"}} {{\n", .{ @tagName(op), word_result });
+    try w.writeAll("  %x = spirv.Bitcast %a : i32 to f32\n  %y = spirv.Bitcast %b : i32 to f32\n");
+    try w.print("  %value = spirv.FunctionCall @linea_{s}_f32_{s}(%x, %y) : (f32, f32) -> {s}\n", .{
+        if (profile == .guarded) "guarded" else "native", @tagName(op), if (op.comparison()) "i1" else "f32",
+    });
+    if (!op.comparison()) try w.writeAll("  %bits = spirv.Bitcast %value : f32 to i32\n");
+    try w.print("  spirv.ReturnValue %{s} : {s}\n}}\n", .{ if (op.comparison()) "value" else "bits", word_result });
+}
+
+fn writeOperandBits(w: *std.Io.Writer) !void {
+    try w.writeAll("  %a = spirv.Bitcast %x : f32 to i32\n  %b = spirv.Bitcast %y : f32 to i32\n");
 }
 
 pub fn writeReplayHelpers(w: *std.Io.Writer) !void {
@@ -227,7 +256,7 @@ pub fn writeReplayHelpers(w: *std.Io.Writer) !void {
 
 fn writeReplayOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !void {
     const name = @tagName(op);
-    const result = if (op.comparison()) "i1" else "i32";
+    const result = if (op.comparison()) "i1" else "f32";
     try w.print("spirv.func @linea_replay_f32_{s}{s}" ++ operation_signature, .{ name, suffix, result });
     try writeGuard(w, op);
     // Two positive zeroes also give exact sums, differences and
@@ -245,7 +274,7 @@ fn writeReplayOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !v
     );
     try w.print("  %after = spirv.LogicalAnd %before, %{s} : i1\n", .{if (mask_guard) "accepted" else "safe"});
     try w.writeAll("  spirv.Store \"Private\" %flag, %after : i1\n");
-    try w.print("  %computed = spirv.FunctionCall @linea_native_f32_{s}{s}(%a, %b) : (i32, i32) -> {s}\n", .{ name, suffix, result });
+    try w.print("  %computed = spirv.FunctionCall @linea_native_f32_{s}{s}(%x, %y) : (f32, f32) -> {s}\n", .{ name, suffix, result });
     try w.print("  spirv.ReturnValue %computed : {s}\n}}\n", .{result});
 }
 
@@ -257,7 +286,7 @@ pub fn writeUnobservedHelpers(w: *std.Io.Writer, profile: Profile, operation: []
     std.debug.assert(profile != .software and !op.comparison());
     const suffix = "_unobserved";
     try writeNativeOperation(w, op, suffix);
-    try writeGuardedOperation(w, profile, op, suffix);
+    if (profile == .guarded) try writeGuardedOperation(w, op, suffix);
     if (replay) try writeReplayOperation(w, op, suffix);
     if (profile == .guarded and op == .mul) {
         try writeScaleHelper(w, false, suffix);
@@ -266,6 +295,7 @@ pub fn writeUnobservedHelpers(w: *std.Io.Writer, profile: Profile, operation: []
 }
 
 fn writeGuard(w: *std.Io.Writer, op: Operation) !void {
+    try writeOperandBits(w);
     if (op.eitherOperandMask()) |mask| {
         try w.print("  %mask = spirv.Constant {d} : i32\n", .{mask});
         try w.writeAll(

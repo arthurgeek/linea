@@ -5,7 +5,7 @@ The entry runs both the speculative body and the exact fallback.
   $ for image in replay.gpu-*.guarded.spv; do spirv-dis "$image" || exit; done > guarded.dis
   $ grep -q 'OpFunctionCall .* %linea_replayed_kernel ' guarded.dis
   $ grep -q 'OpFunctionCall .* %linea_replay_f32_mul ' guarded.dis
-  $ grep -q 'OpFunctionCall .* %linea_f32_mul ' guarded.dis
+  $ grep -q 'OpFunctionCall .* %linea_guarded_f32_mul ' guarded.dis
 
 A device supporting strict explicit FMA can run the same guarded kernel with
 each written arithmetic operation still rounded separately.
@@ -14,7 +14,7 @@ each written arithmetic operation still rounded separately.
   $ grep -q 'OpExecutionModeId .* FPFastMathDefault ' guarded-fma.dis
   $ grep -q 'OpFmaKHR ' guarded-fma.dis
   $ grep -q 'OpFunctionCall .* %linea_replayed_kernel ' guarded-fma.dis
-  $ grep -q 'OpFunctionCall .* %linea_f32_mul ' guarded-fma.dis
+  $ grep -q 'OpFunctionCall .* %linea_guarded_f32_mul ' guarded-fma.dis
   $ if grep -Eq 'NoContraction|SignedZeroInfNanPreserve' guarded-fma.dis; then exit 1; fi
   $ for image in replay.gpu-*.preserve-fma.spv; do spirv-dis "$image" || exit; done > preserve-fma.dis
   $ grep -q 'OpExecutionMode .* DenormPreserve 32' preserve-fma.dis
@@ -41,3 +41,11 @@ threshold for that scale. Both replay and exact fallback retain that proof.
 
   $ grep -Eq 'OpFunctionCall .* %linea_replay_f32_mul_scale ' guarded.dis
   $ grep -Eq 'OpFunctionCall .* %linea_f32_mul_scale ' guarded.dis
+
+The speculative and individually guarded helpers carry Float32 between source
+arithmetic operations. Their exact software fallback still takes raw words.
+
+  $ grep -Eq '%linea_replay_f32_mul = OpFunction %float ' guarded-fma.dis
+  $ grep -Eq '%linea_guarded_f32_mul = OpFunction %float ' guarded-fma.dis
+  $ grep -Eq '%linea_replay_f32_mul_scale = OpFunction %float ' guarded-fma.dis
+  $ grep -Eq '%linea_soft_f32_mul = OpFunction %uint ' guarded-fma.dis

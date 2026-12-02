@@ -388,3 +388,20 @@ With the new wrapper in one-row mode, the median of three paired timing
 ratios against the original wrapper was 1.008 at reset, 0.985 at maximum zoom,
 and 1.046 for branching classification. All 2,949,120 results matched in
 every pair. The classification minimums were within 0.016 ms per pair.
+Seven follow-up classification trials with 129 paired submissions per
+variant put the median ratio at 1.011. All output words matched again.
+
+## Typed native arithmetic calls
+
+The guarded, replay and native arithmetic helpers now take Float32 operands
+and return Float32 numerical results. The strict software path still takes
+raw words, including in replay. The SPIR-V checks verify both signatures and
+the use of explicit FMA. Hardware tests cover replay after underflow, exact
+NaN bits, signed zero and the arithmetic and comparison oracles.
+
+Three paired runs used the same 64-thread launch, resident buffers and 129
+timed submissions per variant. Every result word matched. The median ratio
+of typed to previous dispatch time was 1.019 at Mandelbrot reset, 0.991 at
+maximum zoom, 1.012 for branching classification and 1.012 for the
+16-step polynomial recurrence. These measurements isolate the arithmetic
+representation change.

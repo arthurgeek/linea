@@ -113,44 +113,44 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
     const unobserved = !observed and profile != .software and helper != .div;
     if (unobserved) usage.unobserved.insert(helper);
     const suffix: []const u8 = if (unobserved) "_unobserved" else "";
+    const n = inst.index();
+    const name = @tagName(helper);
+    if (profile == .software) {
+        try w.print("      %v{d} = spirv.FunctionCall @linea_f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{
+            n, name, pair.lhs.index(), pair.rhs.index(), helper.result(),
+        });
+        return;
+    }
+    if (helper == .div) {
+        try w.print("      %left_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, pair.lhs.index() });
+        try w.print("      %right_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, pair.rhs.index() });
+        try w.print("      %result_bits{d} = spirv.FunctionCall @linea_f32_div(%left_bits{d}, %right_bits{d}) : (i32, i32) -> i32\n", .{ n, n, n });
+        try w.print("      %v{d} = arith.bitcast %result_bits{d} : i32 to f32\n", .{ n, n });
+        return;
+    }
     if (profile == .guarded and helper == .mul) {
         for ([_][2]InstId{ .{ pair.lhs, pair.rhs }, .{ pair.rhs, pair.lhs } }) |operands| {
             const constant, const other = operands;
             if (f.tagOf(constant) != .constant) continue;
             const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(constant))));
             const threshold = arithmetic.scaleThreshold(bits) orelse continue;
-            const n = inst.index();
-            try w.print("      %other_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, other.index() });
-            try w.print("      %literal_bits{d} = arith.constant {d} : i32\n", .{ n, @as(i32, @bitCast(bits)) });
             try w.print("      %threshold{d} = arith.constant {d} : i32\n", .{ n, threshold });
-            try w.print("      %result_bits{d} = spirv.FunctionCall @linea_{s}f32_mul_scale{s}(%other_bits{d}, %literal_bits{d}, %threshold{d}) : (i32, i32, i32) -> i32\n", .{
-                n, if (replay) "replay_" else "", suffix, n, n, n,
+            try w.print("      %v{d} = spirv.FunctionCall @linea_{s}f32_mul_scale{s}(%v{d}, %v{d}, %threshold{d}) : (f32, f32, i32) -> f32\n", .{
+                n, if (replay) "replay_" else "", suffix, other.index(), constant.index(), n,
             });
-            try w.print("      %v{d} = arith.bitcast %result_bits{d} : i32 to f32\n", .{ n, n });
             return;
         }
     }
-    const proven = for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
+    const proven = profile == .preserve or for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
         if (f.tagOf(value) == .constant) {
             const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(value))));
-            if (arithmetic.canUseNativeWithOperand(profile, @tagName(helper), bits)) break true;
+            if (arithmetic.canUseNativeWithOperand(profile, name, bits)) break true;
         }
     } else false;
-    const helper_prefix: []const u8 = if (proven) "native_" else if (replay and helper != .div) "replay_" else "";
-    const n = inst.index();
-    if (profile == .software) {
-        try w.print("      %v{d} = spirv.FunctionCall @linea_{s}f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{
-            n, helper_prefix, @tagName(helper), pair.lhs.index(), pair.rhs.index(), helper.result(),
-        });
-        return;
-    }
-    try w.print("      %left_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, pair.lhs.index() });
-    try w.print("      %right_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, pair.rhs.index() });
-    const returns_float = f.typeOf(inst) == .f32;
-    try w.print("      %{s}{d} = spirv.FunctionCall @linea_{s}f32_{s}{s}(%left_bits{d}, %right_bits{d}) : (i32, i32) -> {s}\n", .{
-        if (returns_float) "result_bits" else "v", n, helper_prefix, @tagName(helper), suffix, n, n, helper.result(),
+    const variant = if (proven) "native" else if (replay) "replay" else "guarded";
+    try w.print("      %v{d} = spirv.FunctionCall @linea_{s}_f32_{s}{s}(%v{d}, %v{d}) : (f32, f32) -> {s}\n", .{
+        n, variant, name, suffix, pair.lhs.index(), pair.rhs.index(), gpuType(f.typeOf(inst), profile),
     });
-    if (returns_float) try w.print("      %v{d} = arith.bitcast %result_bits{d} : i32 to f32\n", .{ n, n });
 }
 
 fn writeHelperImports(w: *std.Io.Writer, helpers: std.EnumSet(Helper)) !void {

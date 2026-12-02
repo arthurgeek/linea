@@ -2847,10 +2847,12 @@ CPU fallback.
 
 Device buffer transfers and launch wrappers carry raw `i32` bits. Qualified
 native images use `f32` for ordinary Float32 function parameters, results,
-local variables and private aggregate elements. Bitcasts bridge the launch
-wrappers, explicit bit operations and strict arithmetic helpers. Local slots
-use Function-storage memrefs. Boolean registers use `i1` and their slots use
-`i32`, encoded and decoded at stores and loads.
+local variables and private aggregate elements. Native, guarded and replay
+arithmetic helpers also accept Float32 operands and return Float32 numerical
+results. They use integer bits to classify values, repair the product sign
+or call the exact software implementation. Local slots use Function-storage
+memrefs. Boolean registers use `i1` and their slots use `i32`, encoded and
+decoded at stores and loads.
 
 Every admitted kernel has a portable image with raw-word working values and
 the integer binary32 reference in `gpu/float32.mlir`. Kernels with addition,
@@ -2870,8 +2872,7 @@ rounding with `NoContraction`. A backward walk tracks whether a computed
 NaN's bits can reach returns, calls, bitcasts or addressable storage. It
 follows negation and all reachable stores to observed scalar slots. Native
 helpers omit NaN canonicalization only when this walk finds no observer.
-Division
-uses the reference in all profiles because Vulkan permits a larger error than
+Division uses the reference in all profiles because Vulkan permits a larger error than
 correctly rounded binary32 division. Copies and transfers retain bits and
 negation flips the sign bit. Matrix products call strict
 multiply and add separately. Reduction uses the fixed strided/halving order
