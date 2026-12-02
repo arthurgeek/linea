@@ -809,3 +809,12 @@ including behavior when the vector is modified or escapes its scope.
 This diagnostic reads the mapping only while holding the runtime's buffer
 access guard. No mapping escapes and the public API continues to return a
 copy.
+
+Three fresh paired boundary runs on the exact-counter compiler measured
+5.488, 5.577 and 5.566 ms on GPU and 8.358, 8.649 and 8.768 ms on SIMD.
+These are native 1920 × 1536 frame-generation timings with retained
+coordinates and without SDL presentation. The medians were 5.566 and
+8.649 ms. The medians of the p90 figures were 6.487 and 9.887 ms.
+
+The exact-counter compiler passed `zig build test-gpu` and
+`zig build test-cpu-only -Dgpu=false` inside the Nix shell.
