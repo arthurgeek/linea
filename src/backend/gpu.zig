@@ -1087,7 +1087,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const binary = f.binaryOf(inst);
                     const name = @tagName(f.tagOf(inst))[4..];
                     if (f.typeOf(binary.lhs) == .f32) {
-                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay, .all, .none);
+                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay, .all, if (replay) checked_operands[n] else .none);
                     } else {
                         try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs), profile) });
                     }

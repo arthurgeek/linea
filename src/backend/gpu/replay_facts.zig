@@ -1,4 +1,4 @@
-//! Magnitude proofs that hold while the speculative invocation stays exact.
+//! Numerical proofs that hold while the speculative invocation stays exact.
 const std = @import("std");
 const mir = @import("../../mir/mir.zig");
 const arithmetic = @import("arithmetic.zig");
@@ -67,6 +67,27 @@ pub fn scaleOf(f: *const mir.Mir, inst: InstId) ?Scale {
 const magnitude_mask: u32 = 0x7fffffff;
 const normal_minimum: u32 = 0x00800000;
 
+// Both directions include either sign of zero. NaNs are unordered, so their
+// sign never constrains an arithmetic or comparison proof here.
+const Sign = enum {
+    unknown,
+    nonnegative,
+    nonpositive,
+
+    fn negated(self: Sign) Sign {
+        return switch (self) {
+            .unknown => .unknown,
+            .nonnegative => .nonpositive,
+            .nonpositive => .nonnegative,
+        };
+    }
+};
+
+const Bound = struct {
+    minimum: u32 = 0,
+    sign: Sign = .unknown,
+};
+
 fn constantBits(f: *const mir.Mir, value: InstId) ?u32 {
     const negated = f.tagOf(value) == .neg;
     const literal = if (negated) f.unaryOf(value) else value;
@@ -77,14 +98,14 @@ fn constantBits(f: *const mir.Mir, value: InstId) ?u32 {
 
 const Undo = union(enum) {
     slot: struct { at: LocalId, old: InstId },
-    threshold: struct { at: InstId, old: u32 },
+    bound: struct { at: InstId, old: Bound },
 };
 
 const Facts = struct {
     allocator: std.mem.Allocator,
     slots: []InstId,
     origins: []InstId,
-    thresholds: []u32,
+    bounds: []Bound,
     undo: std.ArrayList(Undo) = .empty,
 
     fn origin(self: Facts, value: InstId) InstId {
@@ -92,21 +113,26 @@ const Facts = struct {
         return if (source == .none) value else source;
     }
 
-    fn threshold(self: Facts, f: *const mir.Mir, value: InstId) u32 {
+    fn bound(self: Facts, f: *const mir.Mir, value: InstId) Bound {
         const source = self.origin(value);
         if (constantBits(f, source)) |bits| {
             const magnitude = bits & magnitude_mask;
-            return if (magnitude == 0) magnitude_mask else magnitude;
+            return .{
+                .minimum = if (magnitude == 0) magnitude_mask else magnitude,
+                .sign = if (bits & 0x80000000 == 0) .nonnegative else .nonpositive,
+            };
         }
-        return self.thresholds[source.index()];
+        return self.bounds[source.index()];
     }
 
-    fn record(self: *Facts, value: InstId, minimum: u32) !void {
+    fn record(self: *Facts, value: InstId, known: Bound) !void {
         const source = self.origin(value);
-        const entry = &self.thresholds[source.index()];
-        if (entry.* >= minimum) return;
-        try self.undo.append(self.allocator, .{ .threshold = .{ .at = source, .old = entry.* } });
-        entry.* = minimum;
+        const entry = &self.bounds[source.index()];
+        const minimum = @max(entry.minimum, known.minimum);
+        const sign = if (known.sign == .unknown) entry.sign else known.sign;
+        if (entry.minimum == minimum and entry.sign == sign) return;
+        try self.undo.append(self.allocator, .{ .bound = .{ .at = source, .old = entry.* } });
+        entry.* = .{ .minimum = minimum, .sign = sign };
     }
 
     fn setSlot(self: *Facts, slot: LocalId, source: InstId) !void {
@@ -119,30 +145,53 @@ const Facts = struct {
     fn restore(self: *Facts, mark: usize) void {
         while (self.undo.items.len > mark) switch (self.undo.pop().?) {
             .slot => |undo| self.slots[undo.at.index()] = undo.old,
-            .threshold => |undo| self.thresholds[undo.at.index()] = undo.old,
+            .bound => |undo| self.bounds[undo.at.index()] = undo.old,
         };
     }
 
     fn multiply(self: *Facts, f: *const mir.Mir, inst: InstId) !CheckedOperands {
         const pair = f.binaryOf(inst);
+        const lhs = self.bound(f, pair.lhs);
+        const rhs = self.bound(f, pair.rhs);
         // Passing either guard gives a normal result, zero, infinity or NaN.
         // Scaling by at least one also retains the operand's lower bound.
         var result_floor = normal_minimum;
         const proven: CheckedOperands = if (scaleOf(f, inst)) |scale| blk: {
-            const previous = self.threshold(f, scale.other);
-            try self.record(scale.other, scale.threshold);
+            const previous = self.bound(f, scale.other).minimum;
+            try self.record(scale.other, .{ .minimum = scale.threshold });
             if (scale.grows_magnitude) result_floor = @max(previous, result_floor);
             break :blk if (previous >= scale.threshold) .both else .none;
         } else blk: {
             const minimum = arithmetic.multiplication_operand_minimum;
-            const left = self.threshold(f, pair.lhs) >= minimum;
-            const right = self.threshold(f, pair.rhs) >= minimum;
-            try self.record(pair.lhs, minimum);
-            try self.record(pair.rhs, minimum);
+            const left = lhs.minimum >= minimum;
+            const right = rhs.minimum >= minimum;
+            try self.record(pair.lhs, .{ .minimum = minimum });
+            try self.record(pair.rhs, .{ .minimum = minimum });
             break :blk if (left) (if (right) .both else .left) else (if (right) .right else .none);
         };
-        try self.record(inst, result_floor);
+        const result_sign: Sign = if (self.origin(pair.lhs) == self.origin(pair.rhs))
+            .nonnegative
+        else if (lhs.sign == .unknown or rhs.sign == .unknown)
+            .unknown
+        else if (lhs.sign == rhs.sign)
+            .nonnegative
+        else
+            .nonpositive;
+        try self.record(inst, .{ .minimum = result_floor, .sign = result_sign });
         return proven;
+    }
+
+    /// Normal-or-zero operands moving in the same direction cannot cancel
+    /// into the subnormal range. The bound also holds on the rounded sum.
+    fn sum(self: *Facts, f: *const mir.Mir, inst: InstId) !CheckedOperands {
+        const pair = f.binaryOf(inst);
+        const left = self.bound(f, pair.lhs);
+        const right = self.bound(f, pair.rhs);
+        const minimum = @min(left.minimum, right.minimum);
+        const right_sign = if (f.tagOf(inst) == .sub) right.sign.negated() else right.sign;
+        if (minimum < normal_minimum or left.sign == .unknown or left.sign != right_sign) return .none;
+        try self.record(inst, .{ .minimum = minimum, .sign = left.sign });
+        return .both;
     }
 };
 
@@ -176,13 +225,13 @@ pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockI
     const origins = try gpa.alloc(InstId, f.insts.len);
     defer gpa.free(origins);
     @memset(origins, .none);
-    const thresholds = try gpa.alloc(u32, f.insts.len);
-    defer gpa.free(thresholds);
-    @memset(thresholds, 0);
+    const bounds = try gpa.alloc(Bound, f.insts.len);
+    defer gpa.free(bounds);
+    @memset(bounds, .{});
     const proven = try gpa.alloc(CheckedOperands, f.insts.len);
     errdefer gpa.free(proven);
     @memset(proven, .none);
-    var facts: Facts = .{ .allocator = gpa, .slots = slots, .origins = origins, .thresholds = thresholds };
+    var facts: Facts = .{ .allocator = gpa, .slots = slots, .origins = origins, .bounds = bounds };
     defer facts.undo.deinit(gpa);
 
     const Work = union(enum) { visit: BlockId, restore: usize };
@@ -208,10 +257,24 @@ pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockI
                     .add, .sub, .mul => if (f.typeOf(inst) == .f32) {
                         if (exactBitsOf(f, inst)) |exact| {
                             // The bit operation accepts subnormals, so it proves no new bound.
-                            try facts.record(inst, facts.threshold(f, exact.operand));
+                            var known = facts.bound(f, exact.operand);
+                            if (exact.negate) known.sign = known.sign.negated();
+                            try facts.record(inst, known);
                         } else if (f.tagOf(inst) == .mul) {
                             proven[inst.index()] = try facts.multiply(f, inst);
+                        } else {
+                            proven[inst.index()] = try facts.sum(f, inst);
                         }
+                    },
+                    .neg => if (f.typeOf(inst) == .f32) {
+                        var known = facts.bound(f, f.unaryOf(inst));
+                        known.sign = known.sign.negated();
+                        try facts.record(inst, known);
+                    },
+                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                        const pair = f.binaryOf(inst);
+                        if (f.typeOf(pair.lhs) == .f32 and facts.bound(f, pair.lhs).minimum >= normal_minimum and
+                            facts.bound(f, pair.rhs).minimum >= normal_minimum) proven[inst.index()] = .both;
                     },
                     else => {},
                 };

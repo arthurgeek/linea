@@ -1,0 +1,40 @@
+import std.gpu
+
+fn combine(left: Float32, right: Float32) -> Float32 {
+    var result = Float32(0.0)
+    var round = Float32(0.0)
+    while round < 1.0 {
+        let a = left * left
+        let b = right * right
+        let sum = a + b
+        if a < b {
+            result = sum - -a
+        } else {
+            result = a - b
+        }
+        round = round + 1.0
+    }
+    result
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    // The first pair's squares differ by a subnormal. Their cancellation
+    // must still replay even though each individual square was native.
+    let xs = [Float32.from_bits(536870913), Float32.from_bits(536870912), -0.0, 0.0, Float32.from_bits(1), Float32.from_bits(2139095040), Float32.from_bits(2139095041)]
+    let ys = [Float32.from_bits(536870912), Float32.from_bits(536870913), 0.0, -0.0, 0.0, Float32.from_bits(2139095040), -1.0]
+    let cancelled = combine(xs[0], ys[0]).to_bits()
+    if cancelled == 0 || cancelled >= 8388608 {
+        return .Ok(1)
+    }
+    defer let device = gpu.Device.open()?
+    defer let left = device.upload(xs.as_slice(), [UInt64(7)])?
+    defer let right = device.upload(ys.as_slice(), [UInt64(7)])?
+    defer let output = left.zip_with(right, combine)?
+    defer let actual = gpu.download(output)?
+    for i in UInt64(0)..7 {
+        if actual[i].to_bits() != combine(xs[i], ys[i]).to_bits() {
+            return .Ok(2)
+        }
+    }
+    .Ok(0)
+}
