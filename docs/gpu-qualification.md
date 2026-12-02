@@ -1,4 +1,6 @@
-# Apple GPU qualification evidence, 2026-11-25
+# Apple GPU Float32 qualification
+
+## Native arithmetic probe, 2026-11-25
 
 This records the native floating-point qualification that motivated the strict
 integer implementation. It is historical evidence, not a claim about the current
@@ -35,35 +37,156 @@ All eight arithmetic differences involve subnormals:
 | Divide | 00800000 | 40000000 | 00000000 | 00400000 |
 | Divide | 00000003 | 40000000 | 00000000 | 00000002 |
 
-The hardware target exits 1 for this result. This establishes compute execution
-and a concrete arithmetic incompatibility; it does not establish a compatible
-Float32 GPU implementation. The subsequent compiler design must address it
-explicitly, without silently weakening ordinary Float32 semantics. Vulkan's
-permitted division precision is also weaker than Linea's scalar contract;
-passing these division samples would not establish general compatibility.
+The standalone hardware target exited 1 for this result. Its native arithmetic
+lost subnormals. Vulkan also permits division results less accurate than
+Linea's scalar contract requires.
 
 Authored MLIR arithmetic contains one operation per entry point, without
 relaxed-precision or fast-math annotations, followed by computed-NaN
 canonicalization. No fused arithmetic or reduction-order claim is made.
 
-## Production regression boundary
+## Production qualification, 2026-12-02
 
-The current `test-gpu-float32` target exercises
-`src/backend/gpu/float32.mlir` against an independent CPU binary32 oracle. It
-checks raw bits, including the failing subnormal categories above, separate
-rounding, NaN canonicalization and signed zeros. The native tests cover
-1,048,935 operand pairs for each arithmetic operation and 1,116,491 pairs for
-each comparison, with trailing output guards. See the
-[regression harness documentation](../runtime/tests/gpu_float32/README.md).
+On the eight-core Apple M1 Pro running macOS 27.0, the device selected the
+guarded image for Float32 addition, subtraction, multiplication and comparisons.
+Division used the integer implementation in every image. Both the software and
+device-selected images matched the independent CPU oracle for every result bit:
+1,048,937 operand pairs per arithmetic operation and 1,116,491 per comparison.
+The subtraction cases include adjacent normal operands that yield the least
+subnormal with either sign. [Hardware regression harness](../runtime/tests/gpu_float32/README.md)
+
+Disassembly of the native-resolution guarded image traced the production
+`zip` entry through `dev26` to the Mandelbrot recurrence in `dev35`.
+The reached code used `OpFAdd`, `OpFSub`, `OpFMul` and `OpFOrdGreaterThan`,
+with `NoContraction` on the arithmetic results. Each image had the same hash
+at both resolutions. The image requesting `DenormPreserve` passed SPIR-V
+validation. This machine could execute the software and guarded profiles;
+execution on hardware advertising Float32 subnormal preservation remains
+unverified.
+
+The ordinary CPU and caller-selected `@simd` instances of the same functions
+passed fixed result-bit checks at `-O0`, `-O2` and `-O3`. These cover normal
+cancellation to subnormals, subnormal ties, negative zero, infinities, unordered
+comparison, a signaling NaN and a product that rounds to one before subtracting
+one. The production `-O3` LLVM has separate `fsub`, `fmul`, `fadd` and `fcmp`
+on `float` and `<4 x float>`. The native dump has scalar instructions and NEON
+`fsub.4s`, `fmul.4s`, `fadd.4s` and `fcmgt.4s`. Mandelbrot’s recurrence also
+uses separate scalar and NEON arithmetic. Scalar code includes compares and
+selects for computed NaNs. This audit found no CPU bit mismatch and did not
+isolate the timing cost of those instructions. [CPU regression case](../tests/codegen/simd_float32_rounding.lin)
 
 ```sh
-nix develop --command zig build test-gpu-float32
+nix develop -c zig build test-gpu-float32
+nix develop -c zig-out/bin/linea dump-llvm -O3 --scope=all --detail=full tests/codegen/simd_float32_rounding.lin
+nix develop -c zig-out/bin/linea dump-asm -O3 --scope=all --detail=full tests/codegen/simd_float32_rounding.lin
 ```
 
-Those finite samples are regression evidence, not an exhaustive IEEE proof.
-Replacing the software helpers with native arithmetic requires establishing the
-same language semantics on each supported device; native execution alone and
-an advertised round-to-nearest mode do not establish subnormal preservation or
-correctly rounded division. [ADR 0308](adr/0308-device-tensors-run-ordinary-numerical-functions.md)
-records this decision, and [ADR 0309](adr/0309-tensors-separate-storage-from-numerical-operations.md)
-preserves it for shared tensor operations.
+### Complete RGBA generation
+
+Each cell lists three independent `linea bench -O3` medians in milliseconds
+per frame, followed by their median. These are the example’s unprofiled
+benchmarks at its initial viewport, with a limit of 64 rounds, reused input
+coordinates and the same palette. The GPU measurement includes synchronous
+dispatch, download and coloring. Each software and guarded GPU rendered image
+matched the scalar CPU byte for byte at both sizes (230,400 and 2,949,120 RGBA
+pixels). A build from separate work was running on the machine during collection.
+The historical 640 × 360 timings in the example’s README were collected in a
+different run. [Benchmark functions](../examples/mandelbrot/benchmarks.lin)
+
+| Drawable | Renderer | Before, runs 1 / 2 / 3 | Median | After, runs 1 / 2 / 3 | Median |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 640 × 360 | GPU | 4.043 / 4.293 / 3.840 | 4.043 | 3.456 / 3.411 / 3.420 | 3.420 |
+| | Parallel CPU | 2.154 / 2.099 / 2.084 | 2.099 | 2.131 / 2.067 / 2.088 | 2.088 |
+| | SIMD | 1.122 / 1.141 / 1.124 | 1.124 | 1.121 / 1.121 / 1.136 | 1.121 |
+| | Sequential CPU | 8.845 / 8.634 / 8.647 | 8.647 | 8.857 / 8.627 / 8.626 | 8.627 |
+| 1920 × 1536 | GPU | 23.150 / 22.965 / 22.973 | 22.973 | 17.843 / 17.753 / 18.460 | 17.843 |
+| | Parallel CPU | 21.663 / 21.175 / 20.931 | 21.175 | 21.274 / 20.927 / 20.743 | 20.927 |
+| | SIMD | 2.638 / 2.541 / 2.451 | 2.541 | 2.475 / 2.443 / 2.457 | 2.457 |
+| | Sequential CPU | 120.190 / 116.828 / 116.819 | 116.828 | 118.190 / 116.822 / 116.825 | 116.825 |
+
+The GPU saved 0.623 ms (15.4%) at 640 × 360. It took 1.332 ms longer than
+parallel CPU and 2.299 ms longer than SIMD. At native resolution the GPU saved
+5.130 ms (22.3%), beat parallel CPU by 3.084 ms and took 15.386 ms longer than
+SIMD.
+
+### GPU window timings
+
+Each entry is the median of three run medians in milliseconds. Each run opened
+a fresh high-density SDL window, drew 66 frames without interaction, and used
+frames 7–66. The first frames include pipeline creation and coordinate upload.
+The dispatch interval includes the wait for completion. Presentation includes
+the image and HUD draw and `SDL_RenderPresent`. The total comes from the frame
+timer and includes host work between stages. Each column is summarized
+independently. [Application timers](../examples/mandelbrot/main.lin) · [SDL timers](../examples/mandelbrot/sdl/shim.c)
+
+| Drawable | GPU image | Dispatch + wait | Readback | Coloring | Texture upload | Presentation | Total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 640 × 360 | Software | 5.393 | 0.070 | 0.383 | 0.160 | 2.584 | 8.491 |
+| | Guarded | 2.939 | 0.070 | 0.383 | 0.157 | 5.087 | 8.587 |
+| 1920 × 1536 | Software | 15.819 | 1.112 | 4.956 | 1.615 | 0.165 | 23.754 |
+| | Guarded | 11.635 | 1.137 | 4.952 | 1.572 | 0.157 | 19.556 |
+
+At 640 × 360 the guarded dispatch and wait alone exceeded the 2.088 ms
+parallel CPU generation time. The reduction in dispatch time did not reduce
+the median total for the small window, where more time elapsed in presentation.
+At native size, dispatch and wait remained the largest stage, followed by
+coloring. Total window time fell by 4.198 ms (17.7%).
+
+### Reproduce the frame measurements
+
+Build and install a compiler, target planner and runtime in each of two
+checkouts, starting from `1815654c` for the software baseline and `f2a79fca`
+for the guarded implementation. Run the following from the repository root in
+`nix develop`. Set `before` and `after` to the two absolute install prefixes
+created with `zig build -p /absolute/prefix` in their respective checkouts.
+
+```sh
+work=$(mktemp -d)
+for size in 640x360 1920x1536; do
+    w=${size%x*}
+    h=${size#*x}
+    src="$work/$size/mandelbrot"
+    mkdir -p "$work/$size"
+    cp -R examples/mandelbrot "$src"
+    sed -i.bak "s/width = 640, height = 360/width = $w, height = $h/" "$src/benchmarks.lin"
+    sed -i.bak "s/width = 259, height = 29/width = $w, height = $h/" "$src/main.lin"
+    # Logical window dimensions on the measured 2x Retina display.
+    sed -i.bak "s/960, 768,/$((w/2)), $((h/2)),/" "$src/sdl/shim.c"
+    awk '/var mode: sdl.RenderMode = .Simd/ {
+             sub("[.]Simd", ".Vulkan"); print; print "    var frames = UInt64(0)"; next
+         }
+         { print }
+         /&window.draw\(pixels.as_slice\(\).flatten\(\), width, height, mode, stats\)\?/ {
+             print "        frames += 1"
+             print "        if frames == 66 { break }"
+         }' "$src/main.lin" > "$src/window.tmp"
+    mv "$src/window.tmp" "$src/main.lin"
+    for prefix in "$before" "$after"; do
+        LINEA_RUNTIME="$prefix/lib/liblinea_rt.a" "$prefix/bin/linea" test -O3 --deny-skips \
+            '--filter=Mandelbrot GPU matches the CPU frame bit for bit' "$src"
+        LINEA_RUNTIME="$prefix/lib/liblinea_rt.a" "$prefix/bin/linea" build -O3 --keep \
+            -o "$prefix/$size" "$src"
+    done
+done
+for run in 1 2 3; do
+    for size in 640x360 1920x1536; do
+        set -- "$before" "$after"
+        if [ "$run" = 2 ]; then set -- "$after" "$before"; fi
+        for prefix do
+            label=before
+            if [ "$prefix" = "$after" ]; then label=after; fi
+            log="$work/$run-$size-$label"
+            LINEA_RUNTIME="$prefix/lib/liblinea_rt.a" "$prefix/bin/linea" bench -O3 \
+                "$work/$size/mandelbrot" > "$log.bench" 2>&1 || exit 1
+            "$prefix/$size" --profile > "$log.profile" 2>&1 || exit 1
+            test "$(grep -c "$size drawable" "$log.profile")" = 66 || exit 1
+        done
+    done
+done
+```
+
+The `.bench` files contain per-run medians. For the stage measurements, take
+the median of the last 60 `GPU profile ns` and `SDL profile ns` entries for each
+field, divide by one million for milliseconds, then take the median of those
+three results. Retained `.spv` files from `build --keep` can be inspected with
+`spirv-dis` in the same shell.
