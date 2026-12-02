@@ -135,7 +135,7 @@ coloring. Total window time fell by 4.198 ms (17.7%).
 ### Reproduce the frame measurements
 
 Build and install a compiler, target planner and runtime in each of two
-checkouts, starting from `1815654c` for the software baseline and `f2a79fca`
+checkouts, starting from `37af32a4` for the software baseline and `d276785d`
 for the guarded implementation. Run the following from the repository root in
 `nix develop`. Set `before` and `after` to the two absolute install prefixes
 created with `zig build -p /absolute/prefix` in their respective checkouts.
@@ -200,7 +200,7 @@ takes its existing exit when that multiplication invalidates the replay,
 and the fallback returns the exact subnormal. The shader transcript checks
 that the emitted guarded image calls both paths.
 
-Three matched Mandelbrot runs compared the compiler at `e5074a32` with
+Three matched Mandelbrot runs compared the compiler at `f4ec631c` with
 the compiler containing bounded replay. All GPU outputs matched the CPU
 frame bit for bit. The initial viewport uses the settings above. The
 maximum-zoom boundary uses real center −0.743643887037151, imaginary center
@@ -245,8 +245,8 @@ samples after four warmups per image. Every escape count matched at both
 viewports. These timings exclude output download, palette conversion and
 presentation.
 
-Three matched M1 Pro runs compared bounded replay at `fbc3543b` with
-strict explicit FMA at `901e00f4`. The table reports the median of each
+Three matched M1 Pro runs compared bounded replay at `f17d6afa` with
+strict explicit FMA at `3f4d4233`. The table reports the median of each
 run's median for the complete RGBA generation benchmark. The coordinate
 uploads are outside the timer. Dispatch, download and palette conversion
 are inside it.
