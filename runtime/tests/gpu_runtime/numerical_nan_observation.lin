@@ -1,0 +1,38 @@
+import std.gpu
+
+fn classify(left: Float32, right: Float32) -> Float32 {
+    var value = left * right
+    if left < 0.0 {
+        value = left + right
+    }
+    if -value == 0.0 { 1.0 } else { 2.0 }
+}
+
+fn observe(left: Float32, right: Float32) -> Float32 {
+    var value = left * right
+    if left < 0.0 {
+        value = left + right
+    }
+    Float32.from_bits((-value).to_bits())
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let xs = [Float32(0.0), -3.0, Float32.from_bits(2139095041), 0.0, -2.5, 4.0]
+    let ys = [Float32.from_bits(2139095040), 3.0, 4.0, -0.0, 0.5, 0.5]
+    defer let device = gpu.Device.open()?
+    defer let left = device.upload(xs.as_slice(), [UInt64(6)])?
+    defer let right = device.upload(ys.as_slice(), [UInt64(6)])?
+    defer let classes = left.zip_with(right, classify)?
+    defer let bits = left.zip_with(right, observe)?
+    defer let classifications = gpu.download(classes)?
+    defer let observations = gpu.download(bits)?
+    for i in UInt64(0)..6 {
+        if classifications[i].to_bits() != classify(xs[i], ys[i]).to_bits() {
+            return .Ok(1)
+        }
+        if observations[i].to_bits() != observe(xs[i], ys[i]).to_bits() {
+            return .Ok(2)
+        }
+    }
+    .Ok(0)
+}

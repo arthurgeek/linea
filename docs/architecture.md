@@ -2865,8 +2865,12 @@ cannot produce a subnormal through cancellation, and flushing a subnormal
 second operand cannot change its rounded result. Two adjacent small normals
 can subtract to a subnormal and take the software path. A known operand may
 establish the guard during emission. Native multiplication restores the sign
-from the operands, including for zero products. Arithmetic canonicalizes
-computed NaNs and requests separate rounding with `NoContraction`. Division
+from the operands, including for zero products. Arithmetic requests separate
+rounding with `NoContraction`. A backward walk tracks whether a computed
+NaN's bits can reach returns, calls, bitcasts or addressable storage. It
+follows negation and all reachable stores to observed scalar slots. Native
+helpers omit NaN canonicalization only when this walk finds no observer.
+Division
 uses the reference in all profiles because Vulkan permits a larger error than
 correctly rounded binary32 division. Copies and transfers retain bits and
 negation flips the sign bit. Matrix products call strict

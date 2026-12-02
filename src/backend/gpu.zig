@@ -85,6 +85,7 @@ const Helper = enum {
 
 const DeviceUsage = struct {
     helpers: std.EnumSet(Helper) = .initEmpty(),
+    unobserved: std.EnumSet(Helper) = .initEmpty(),
     calls: std.AutoHashMapUnmanaged(FunctionId, void) = .empty,
 
     fn deinit(self: *DeviceUsage, gpa: std.mem.Allocator) void {
@@ -106,9 +107,12 @@ fn writeDeviceName(w: *std.Io.Writer, id: FunctionId, projection: ?Projection) !
     try w.print("@linea_dev{d}", .{id.index()});
 }
 
-fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool) !void {
+fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool, observed: bool) !void {
     usage.helpers.insert(helper);
     const pair = f.binaryOf(inst);
+    const unobserved = !observed and profile != .software and helper != .div;
+    if (unobserved) usage.unobserved.insert(helper);
+    const suffix: []const u8 = if (unobserved) "_unobserved" else "";
     if (profile == .guarded and helper == .mul) {
         for ([_][2]InstId{ .{ pair.lhs, pair.rhs }, .{ pair.rhs, pair.lhs } }) |operands| {
             const constant, const other = operands;
@@ -119,8 +123,8 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
             try w.print("      %other_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, other.index() });
             try w.print("      %literal_bits{d} = arith.constant {d} : i32\n", .{ n, @as(i32, @bitCast(bits)) });
             try w.print("      %threshold{d} = arith.constant {d} : i32\n", .{ n, threshold });
-            try w.print("      %result_bits{d} = spirv.FunctionCall @linea_{s}f32_mul_scale(%other_bits{d}, %literal_bits{d}, %threshold{d}) : (i32, i32, i32) -> i32\n", .{
-                n, if (replay) "replay_" else "", n, n, n,
+            try w.print("      %result_bits{d} = spirv.FunctionCall @linea_{s}f32_mul_scale{s}(%other_bits{d}, %literal_bits{d}, %threshold{d}) : (i32, i32, i32) -> i32\n", .{
+                n, if (replay) "replay_" else "", suffix, n, n, n,
             });
             try w.print("      %v{d} = arith.bitcast %result_bits{d} : i32 to f32\n", .{ n, n });
             return;
@@ -143,8 +147,8 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
     try w.print("      %left_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, pair.lhs.index() });
     try w.print("      %right_bits{d} = arith.bitcast %v{d} : f32 to i32\n", .{ n, pair.rhs.index() });
     const returns_float = f.typeOf(inst) == .f32;
-    try w.print("      %{s}{d} = spirv.FunctionCall @linea_{s}f32_{s}(%left_bits{d}, %right_bits{d}) : (i32, i32) -> {s}\n", .{
-        if (returns_float) "result_bits" else "v", n, helper_prefix, @tagName(helper), n, n, helper.result(),
+    try w.print("      %{s}{d} = spirv.FunctionCall @linea_{s}f32_{s}{s}(%left_bits{d}, %right_bits{d}) : (i32, i32) -> {s}\n", .{
+        if (returns_float) "result_bits" else "v", n, helper_prefix, @tagName(helper), suffix, n, n, helper.result(),
     });
     if (returns_float) try w.print("      %v{d} = arith.bitcast %result_bits{d} : i32 to f32\n", .{ n, n });
 }
@@ -664,6 +668,11 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             try writeFunction(gpa, w, module, id, plan.functions.get(id).?, null, usage, profile, true);
         try writeReplayWrapper(w, root);
     }
+    if (profile != .software) {
+        var ops = usage.unobserved.iterator();
+        while (ops.next()) |helper|
+            try arithmetic.writeUnobservedHelpers(w, profile, @tagName(helper), replay);
+    }
     if (projection) |view| {
         if (launch and kind != .matmul) try usage.calls.put(gpa, root, {});
         for (plan.bodies.items) |id| {
@@ -771,8 +780,75 @@ fn writeCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, body: Body
     try writeBufferCopy(w, module, f, prefix, body.addresses[pair.rhs.index()].?.buffer, pair.rhs, body.addresses[pair.lhs.index()].?.buffer, pair.lhs, numericWords(module, f.typeOf(inst)).?, profile);
 }
 
+/// Walk backward from uses that can expose a computed NaN's representation.
+/// A scalar slot connects each load to every reachable store to that slot.
+/// Addressed slots, indirect stores, returns and calls are observation boundaries.
+fn observedFloatBits(gpa: std.mem.Allocator, f: *const Mir, blocks: []const BlockId) ![]bool {
+    const Slot = struct { first_store: InstId = .none, addressed: bool = false, observed: bool = false };
+    const slots = try gpa.alloc(Slot, f.locals.len);
+    defer gpa.free(slots);
+    @memset(slots, .{});
+    const next_store = try gpa.alloc(InstId, f.insts.len);
+    defer gpa.free(next_store);
+    const observed = try gpa.alloc(bool, f.insts.len);
+    errdefer gpa.free(observed);
+    @memset(observed, false);
+    var pending: std.ArrayList(InstId) = .empty;
+    defer pending.deinit(gpa);
+
+    for (blocks) |block| for (f.instsOf(block)) |inst| {
+        if (f.tagOf(inst) == .addr_of) slots[f.localOf(inst).index()].addressed = true;
+    };
+    for (blocks) |block| {
+        const terminal = f.terminatorOf(block);
+        if (f.tagOf(terminal) == .ret) {
+            const returned = f.unaryOf(terminal);
+            if (returned != .none and f.typeOf(returned) == .f32) try pending.append(gpa, returned);
+        }
+        for (f.instsOf(block)) |inst| switch (f.tagOf(inst)) {
+            .store => {
+                const store = f.storeOf(inst);
+                if (f.typeOf(store.value) != .f32) continue;
+                const slot = &slots[store.local.index()];
+                next_store[inst.index()] = slot.first_store;
+                slot.first_store = inst;
+                if (slot.addressed) try pending.append(gpa, store.value);
+            },
+            .load, .neg, .add, .sub, .mul, .div, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {},
+            else => {
+                var scratch: [6]InstId = undefined;
+                const operands = f.operandRefs(inst, &scratch);
+                for ([_][]const InstId{ operands.fixed, operands.args }) |run|
+                    for (run) |value| {
+                        if (value != .none and f.typeOf(value) == .f32)
+                            try pending.append(gpa, value);
+                    };
+            },
+        };
+    }
+    while (pending.pop()) |inst| {
+        if (observed[inst.index()]) continue;
+        observed[inst.index()] = true;
+        switch (f.tagOf(inst)) {
+            .neg => try pending.append(gpa, f.unaryOf(inst)),
+            .load => {
+                const slot = &slots[f.localOf(inst).index()];
+                if (slot.observed) continue;
+                slot.observed = true;
+                var store = slot.first_store;
+                while (store != .none) : (store = next_store[store.index()])
+                    try pending.append(gpa, f.storeOf(store).value);
+            },
+            else => {},
+        }
+    }
+    return observed;
+}
+
 fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, replay: bool) !void {
     const f = module.functionOf(id);
+    const observed: []const bool = if (profile == .software) &.{} else try observedFloatBits(gpa, f, body.blocks);
+    defer if (profile != .software) gpa.free(observed);
     try w.writeAll("    func.func ");
     if (replay) try w.print("@linea_replay_dev{d}", .{id.index()}) else try writeDeviceName(w, id, projection);
     try w.writeByte('(');
@@ -865,7 +941,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 .add, .sub, .mul, .div, .rem => {
                     const binary = f.binaryOf(inst);
                     if (f.typeOf(inst) == .f32) {
-                        try writeHelperCall(w, usage, f, inst, Helper.arithmetic(f.tagOf(inst)), profile, replay);
+                        try writeHelperCall(w, usage, f, inst, Helper.arithmetic(f.tagOf(inst)), profile, replay, profile == .software or observed[n]);
                     } else {
                         const op = switch (f.tagOf(inst)) {
                             .add => "addi",
@@ -931,7 +1007,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const binary = f.binaryOf(inst);
                     const name = @tagName(f.tagOf(inst))[4..];
                     if (f.typeOf(binary.lhs) == .f32) {
-                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay);
+                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay, true);
                     } else {
                         try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs), profile) });
                     }

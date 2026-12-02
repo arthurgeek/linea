@@ -317,3 +317,45 @@ proof independently of Mandelbrot. The median dispatch time fell from
 0.787 to 0.542 ms across three paired runs on the M1 Pro. Each used the same
 2,949,120 input pairs, retained buffers and workgroup shape, and all output
 bits matched.
+
+## Separating the exact replay body
+
+A diagnostic built from the typed Float32 shader at `815cb37f` ran the guarded
+candidate and exact repair as separate Vulkan dispatches. The candidate marked
+replay requests, and the second dispatch checked every output position and
+ran the exact body only for marked positions. Both implementations used the
+same retained buffers and 64-thread groups. Timings include queue submission
+and fence waits. The diagnostic used a reserved marker in the escape-count
+output, which is valid for this benchmark's output domain.
+
+| Viewport, 1920 × 1536 | Combined, ms | Two dispatches, ms | Replay requests |
+| --- | ---: | ---: | ---: |
+| Reset | 2.124 | 2.567 | 0 |
+| Maximum-zoom boundary | 6.576 | 7.207 | 0 |
+| Reset with one subnormal input pair per 1,024 pixels | 2.116 | 2.518 | 2,880 |
+
+All 2,949,120 result words matched for each input set. The synthetic case
+verified that the separate shader repaired actual requests. The extra
+dispatch and full-grid scan cost more than keeping both paths in one shader
+in these runs. The production pipeline uses combined replay. A compact
+request list or device-side conditional dispatch has a different cost and
+remains unmeasured.
+
+## NaN canonicalization at observable boundaries
+
+Native arithmetic omits NaN normalization when all uses of its result
+preserve only the NaN classification. The hardware fixture stores arithmetic
+results along two branches and negates the selected value. The comparison
+kernel matches the CPU with no `OpIsNan` in its native image. The companion
+kernel reinterprets the bits and retains normalization. Its raw results also
+match the CPU, including the sign after negation of a computed NaN.
+
+Three paired runs on the M1 Pro used the same resident inputs and outputs,
+pipeline reuse and workgroups. Each run measured 33 submissions per variant
+after four warmups. All 2,949,120 result words matched in every comparison.
+
+| Workload | Before, ms | After, ms |
+| --- | ---: | ---: |
+| Mandelbrot reset, 1920 × 1536 | 2.245 | 1.966 |
+| Mandelbrot maximum-zoom boundary, 1920 × 1536 | 7.220 | 6.182 |
+| Branching classification, 2,949,120 pairs | 0.699 | 0.678 |
