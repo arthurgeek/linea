@@ -96,6 +96,62 @@ fn constantBits(f: *const mir.Mir, value: InstId) ?u32 {
     return if (negated) bits ^ 0x80000000 else bits;
 }
 
+/// A replay body owns private scalar slots. A load from an unchanged
+/// parameter slot carries the entry operand's exact bit representation.
+pub fn addendParam(f: *const mir.Mir, inst: InstId, parameters: []const bool) ?usize {
+    const pair = f.binaryOf(inst);
+    for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
+        if (f.tagOf(value) != .load) continue;
+        const i = f.localOf(value).index();
+        if (i < parameters.len and parameters[i]) return i;
+    }
+    return null;
+}
+
+/// Pick one set of entry predicates for a counted recurrence. Each
+/// selected parameter must be unchanged on every path, including paths
+/// reached only after a failed speculative operation.
+pub fn invariantAddends(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId, inside: []const bool) ![]const bool {
+    if (f.param_count == 0) return &.{};
+    const unchanged = try gpa.alloc(bool, f.param_count);
+    defer gpa.free(unchanged);
+    for (unchanged, f.locals[0..f.param_count]) |*keep, ty| keep.* = ty == .f32;
+    for (blocks) |block| for (f.instsOf(block)) |inst| {
+        const written = switch (f.tagOf(inst)) {
+            .store => f.storeOf(inst).local,
+            .addr_of => f.localOf(inst),
+            else => continue,
+        };
+        if (written.index() < unchanged.len) unchanged[written.index()] = false;
+    };
+
+    const selected = try gpa.alloc(bool, f.param_count);
+    errdefer gpa.free(selected);
+    @memset(selected, false);
+    var checks: usize = 0;
+    for (blocks) |block| {
+        if (!inside[block.index()]) continue;
+        for (f.instsOf(block)) |inst| {
+            const tag = f.tagOf(inst);
+            if ((tag != .add and tag != .sub) or f.typeOf(inst) != .f32 or exactBitsOf(f, inst) != null) continue;
+            const pair = f.binaryOf(inst);
+            for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
+                if (constantBits(f, value)) |bits| {
+                    if (bits & arithmetic.sum_exponent_mask != 0) break;
+                }
+            } else {
+                if (addendParam(f, inst, unchanged)) |i| {
+                    selected[i] = true;
+                    checks += 1;
+                }
+            }
+        }
+    }
+    if (checks >= 2) return selected;
+    gpa.free(selected);
+    return &.{};
+}
+
 const Undo = union(enum) {
     slot: struct { at: LocalId, old: InstId },
     bound: struct { at: InstId, old: Bound },

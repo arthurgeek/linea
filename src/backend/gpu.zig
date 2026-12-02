@@ -303,6 +303,7 @@ const ReplayLoop = struct {
     header: BlockId,
     continue_when: bool,
     count: ?replay_induction.Count,
+    qualified_addends: []const bool,
 };
 
 const Body = struct {
@@ -317,6 +318,7 @@ const Body = struct {
         gpa.free(self.blocks);
         gpa.free(self.calls);
         gpa.free(self.addresses);
+        if (self.replay_loop) |loop| gpa.free(loop.qualified_addends);
         self.indices.deinit(gpa);
     }
 };
@@ -639,10 +641,16 @@ fn prepareReplay(plan: *Plan) !bool {
         const branch = f.branchOf(term);
         const continue_when = inside[branch.then_block.index()];
         if (continue_when == inside[branch.else_block.index()]) return false;
+        const count = replay_induction.prove(plan.module, f, flow, header, inside);
         body.replay_loop = .{
             .header = header,
             .continue_when = continue_when,
-            .count = replay_induction.prove(plan.module, f, flow, header, inside),
+            .count = count,
+            // A short loop cannot amortize another shader copy and branch.
+            .qualified_addends = if (count != null and count.?.limit -| count.?.initial > 4)
+                try replay_facts.invariantAddends(plan.gpa, f, body.blocks, inside)
+            else
+                &.{},
         };
         loop = true;
     }
@@ -721,12 +729,20 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         if (projection) |view| {
             if (!view.definitions[id.index()]) continue;
         }
-        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, false);
+        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, .ordinary);
     }
     if (replay) {
         try arithmetic.writeReplayHelpers(w);
-        for (plan.bodies.items) |id|
-            try writeFunction(gpa, w, module, id, plan.functions.get(id).?, null, usage, profile, true);
+        for (plan.bodies.items) |id| {
+            const body = plan.functions.get(id).?;
+            if (body.replay_loop != null and body.replay_loop.?.qualified_addends.len != 0) {
+                try writeFunction(gpa, w, module, id, body, null, usage, profile, .generic);
+                try writeFunction(gpa, w, module, id, body, null, usage, profile, .qualified);
+                try writeReplayDispatch(w, module.functionOf(id), id, body.replay_loop.?.qualified_addends);
+            } else {
+                try writeFunction(gpa, w, module, id, body, null, usage, profile, .replay);
+            }
+        }
         try writeReplayWrapper(w, root, kind == .reduce);
     }
     if (profile != .software) {
@@ -945,15 +961,65 @@ fn writeCounterOperation(w: *std.Io.Writer, f: *const Mir, inst: InstId, count: 
     return true;
 }
 
-fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, replay: bool) !void {
+const ReplayVersion = enum { ordinary, replay, generic, qualified };
+
+fn writeReplayParameters(w: *std.Io.Writer, f: *const Mir, form: enum { declaration, values, types }) !void {
+    for (f.locals[0..f.param_count], 0..) |ty, i| {
+        if (i != 0) try w.writeAll(", ");
+        if (form == .values) {
+            try w.print("%p{d}", .{i});
+        } else {
+            if (form == .declaration) try w.print("%p{d}: ", .{i});
+            try w.writeAll(gpuType(ty, .guarded));
+        }
+    }
+}
+
+fn writeReplayDispatch(w: *std.Io.Writer, f: *const Mir, id: FunctionId, parameters: []const bool) !void {
+    const result = gpuType(f.return_type, .guarded);
+    try w.print("    func.func @linea_replay_dev{d}(", .{id.index()});
+    try writeReplayParameters(w, f, .declaration);
+    try w.print(") -> {s} {{\n      %mask = arith.constant {d} : i32\n      %zero = arith.constant 0 : i32\n      %initial = arith.constant true\n", .{ result, arithmetic.sum_exponent_mask });
+    var previous: ?usize = null;
+    for (parameters, 0..) |qualified, i| {
+        if (!qualified) continue;
+        try w.print(
+            \\      %bits{0d} = arith.bitcast %p{0d} : f32 to i32
+            \\      %large{0d} = arith.andi %bits{0d}, %mask : i32
+            \\      %safe{0d} = arith.cmpi ne, %large{0d}, %zero : i32
+            \\
+        , .{i});
+        try w.print("      %all{d} = arith.andi %safe{d}, ", .{ i, i });
+        if (previous) |p| try w.print("%all{d}", .{p}) else try w.writeAll("%initial");
+        try w.writeAll(" : i1\n");
+        previous = i;
+    }
+    try w.print("      cf.cond_br %all{d}, ^qualified, ^generic\n", .{previous.?});
+    for ([_][]const u8{ "qualified", "generic" }) |branch| {
+        try w.print("    ^{s}:\n      %answer_{s} = func.call @linea_replay_{s}{d}(", .{ branch, branch, branch, id.index() });
+        try writeReplayParameters(w, f, .values);
+        try w.writeAll(") : (");
+        try writeReplayParameters(w, f, .types);
+        try w.print(") -> {s}\n      return %answer_{s} : {s}\n", .{ result, branch, result });
+    }
+    try w.writeAll("    }\n");
+}
+
+fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, version: ReplayVersion) !void {
     const f = module.functionOf(id);
+    const replay = version != .ordinary;
+    const qualified_addends = if (version == .qualified) body.replay_loop.?.qualified_addends else &.{};
     const observed: []const arithmetic.Observation = if (profile == .software) &.{} else try observedFloatBits(gpa, f, body.blocks);
     defer if (profile != .software) gpa.free(observed);
     const checked_operands: []const replay_facts.CheckedOperands = if (replay) try replay_facts.analyze(gpa, f, body.blocks) else &.{};
     defer if (replay) gpa.free(checked_operands);
     const counter = if (replay and body.replay_loop != null) body.replay_loop.?.count else null;
     try w.writeAll("    func.func ");
-    if (replay) try w.print("@linea_replay_dev{d}", .{id.index()}) else try writeDeviceName(w, id, projection);
+    switch (version) {
+        .ordinary => try writeDeviceName(w, id, projection),
+        .replay => try w.print("@linea_replay_dev{d}", .{id.index()}),
+        .generic, .qualified => try w.print("@linea_replay_{s}{d}", .{ @tagName(version), id.index() }),
+    }
     try w.writeByte('(');
     for (0..f.param_count) |i| {
         if (i != 0) try w.writeAll(", ");
@@ -1045,7 +1111,14 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 .add, .sub, .mul, .div, .rem => {
                     const binary = f.binaryOf(inst);
                     if (f.typeOf(inst) == .f32) {
-                        try writeHelperCall(w, usage, f, inst, Helper.arithmetic(f.tagOf(inst)), profile, replay, if (profile == .software) .all else observed[n], if (replay) checked_operands[n] else .none);
+                        const op = Helper.arithmetic(f.tagOf(inst));
+                        const checked = if ((op == .add or op == .sub) and replay_facts.addendParam(f, inst, qualified_addends) != null)
+                            .both
+                        else if (replay)
+                            checked_operands[n]
+                        else
+                            .none;
+                        try writeHelperCall(w, usage, f, inst, op, profile, replay, if (profile == .software) .all else observed[n], checked);
                     } else {
                         const op = switch (f.tagOf(inst)) {
                             .add => "addi",

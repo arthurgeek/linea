@@ -2985,6 +2985,14 @@ increment then use integers. Float32 reads, including the returned value,
 are rebuilt exactly from the slot. A negative-zero initializer retains its
 original representation. Exact replay still executes the source operations.
 
+An admitted counted replay helper can select one specialized version when
+two or more guarded sums or differences in its natural loop read unchanged
+Float32 parameters. The dispatch checks the same sufficient exponent
+predicate that the guarded arithmetic already uses. The qualified version
+then uses native additive operations with those operands and keeps the
+rest of the replay machinery. The generic version runs whenever any
+entry predicate fails. Short counted loops retain a single version.
+
 Speculative multiplication can reuse a previous magnitude check along a
 path with a single incoming edge. The analysis ties repeated loads to the
 current local value and restores facts before following a sibling edge.

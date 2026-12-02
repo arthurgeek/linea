@@ -1000,3 +1000,32 @@ viewports share center (−0.743643887037151, 0.13182590420533) with spans
 centers (0, 0) and (1, 1). The slowest Linea median corresponds to 68.5 FPS.
 The 2,400× boundary p90 corresponds to 52.2 FPS, below the 60 FPS cadence
 at that percentile.
+
+### Production qualification of invariant additive operands
+
+The guarded replay compiler now qualifies unchanged Float32 parameters
+before entering an eligible counted helper. The qualified body uses native
+sums and differences whose sufficient exponent predicates already hold.
+The unqualified body and the exact replay path remain available. The
+production specialization is an entry dispatch. The delayed version
+measured above remains a scratch variant.
+
+Three alternating Vulkan trials used the original and specialized shader
+images with identical retained buffers and inputs. Each measured 129
+submissions per image. The pairs matched all 2,949,120 raw output words.
+These timings include submission and wait and exclude download, coloring
+and SDL. Hardware conditions varied across runs, so both center and
+minimum statistics are included.
+
+| Workload | Before median, ms | After median, ms | Before minimum, ms | After minimum, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Retina reset | 1.826 | 1.490 | 1.276 | 1.066 |
+| Retina boundary 2,400× | 6.330 | 4.770 | 3.962 | 3.031 |
+| Independent additive recurrence, ordinary inputs | 2.481 | 1.109 | 1.746 | 0.732 |
+| Independent additive recurrence, subnormal inputs | 3.280 | 3.252 | 2.216 | 2.171 |
+
+The shader regression checks both emitted paths and rejects qualification
+of a loop-updated operand. The hardware fixture compares the raw results
+of both recurrences with the CPU, including signed zero, cancellation to
+subnormal values, infinities and NaNs. Both full Retina frames also matched
+the CPU pixel for pixel with the storage-checking runtime.

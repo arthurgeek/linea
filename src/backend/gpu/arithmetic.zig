@@ -40,7 +40,7 @@ pub fn writeModes(w: *std.Io.Writer, profile: Profile, entry: []const u8) !void 
 // subtracting it therefore gives the same answer if it flushes. Cancellation
 // with another normal either gives zero or at least that predecessor spacing.
 // The mask implements this conservative threshold in one integer instruction.
-const sum_exponent_mask: u32 = 0x70000000;
+pub const sum_exponent_mask: u32 = 0x70000000;
 const exponent_mask: u32 = 0x7f800000;
 const magnitude_mask: u32 = 0x7fffffff;
 pub const multiplication_operand_minimum: u32 = 0x20000000; // 2^-63, whose square is the least normal.
