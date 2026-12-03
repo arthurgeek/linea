@@ -2446,3 +2446,29 @@ it on, on the 120 Hz display. At the 2,400× boundary both runs measured
 120.00–120.02 FPS with synchronization off and 119.99–120.04 FPS with it
 on, with p90 intervals between 8.96 and 9.06 ms. The checked-runtime
 captures of all seven frames matched the serial renderer byte for byte.
+
+### Matched Metal generation with resident axes
+
+The direct Metal control compiled the current MoltenVK-translated
+rectangular entry with the captured safe math mode, precise floating-point
+functions, and Metal language version. Both used the same 64 by 1 local
+size, resident axes, guarded Float32 body, palette and row-major RGBA
+output. The three trial pairs alternated the leading backend. Each path
+ran six warmups and 65 measured frames per viewport. The timing ended
+when its reusable host RGBA destination was complete. Vulkan includes
+result-buffer reservation and release, and Metal uses a retained buffer.
+Both controls checked every viewport's output against a serial oracle.
+
+| Viewport | Linea Vulkan median, ms | Direct Metal median, ms | Linea Vulkan p90, ms | Direct Metal p90, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 0.949 | 0.909 | 1.164 | 1.362 |
+| Boundary 4× | 0.838 | 0.823 | 0.852 | 1.066 |
+| Boundary 16× | 0.951 | 0.948 | 0.970 | 1.028 |
+| Boundary 100× | 1.402 | 1.398 | 1.426 | 1.454 |
+| Boundary 2,400× | 1.969 | 1.969 | 1.993 | 1.981 |
+| Interior 2,400× | 0.634 | 0.656 | 0.671 | 0.919 |
+| Exterior 2,400× | 0.709 | 0.697 | 0.729 | 0.712 |
+
+The medians differ by at most 4.4% on this M1 Pro. These figures exclude
+SDL texture upload and presentation. The separate window trial above
+includes both.
