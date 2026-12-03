@@ -760,6 +760,28 @@ static void matrix_exploration_earns_setup(void) {
     clean();
 }
 
+static void matrix_screens_unrecoverable_exploration_cost(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 10; state.classified_ns = 5; state.matrix_pipeline_ns = 100;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    long d = device();
+    long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(input > 0 && output > 0);
+    /* More than enough total regular time has accumulated to pay the
+     * startup cost, but a full sampling window cannot recover it. */
+    for (unsigned i = 0; i < 25; ++i)
+        measured_matrix(input, input, output, 16, 16, 16, 0);
+    state.regular_ns = 40;
+    measured_matrix(input, input, output, 16, 16, 16, 0);
+    measured_matrix(input, input, output, 16, 16, 16, 0);
+    measured_matrix(input, input, output, 16, 16, 16, 2);
+    owners(d, input, output, 0);
+    clean();
+}
+
 static void matrix_ready_policy_expires_on_observed_change(void) {
     reset();
     enable_classified_image();
@@ -2160,6 +2182,7 @@ int main(int argc, char **argv) {
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
     fresh_matrix_training();
     matrix_exploration_earns_setup();
+    matrix_screens_unrecoverable_exploration_cost();
     matrix_ready_policy_expires_on_observed_change();
     matrix_rejection_does_not_train_shape();
     matrix_training_recovers_after_rejections();

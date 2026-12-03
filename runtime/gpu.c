@@ -105,8 +105,8 @@ struct gpu_matrix_key {
 struct gpu_matrix_plan {
     struct gpu_matrix_key key;
     uint64_t elapsed[2][matrix_plan_samples];
-    uint64_t validation[matrix_plan_samples], regular_spent;
-    unsigned trials, misses, delay, skip, until_validation, validations;
+    uint64_t validation[matrix_plan_samples], recent_regular[matrix_plan_samples], regular_spent;
+    unsigned trials, misses, delay, skip, until_validation, validations, next_regular;
     int classified;
 };
 
@@ -825,6 +825,13 @@ static uint64_t matrix_saturated_add(uint64_t left, uint64_t right) {
     return left > UINT64_MAX - right ? UINT64_MAX : left + right;
 }
 
+static uint64_t matrix_median(const uint64_t samples[matrix_plan_samples]) {
+    uint64_t left = samples[0], middle = samples[1], right = samples[2];
+    if (left > middle) { uint64_t first = left; left = middle; middle = first; }
+    if (middle > right) middle = right;
+    return left > middle ? left : middle;
+}
+
 /* Warm each path once, then time three alternating samples on this device
  * and shape. Content identities only record whether an input was accepted
  * by the classifier. They never partition the shape's profitability samples. */
@@ -892,13 +899,19 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
             goto done;
         }
     }
-    /* Two extra pipelines are needed for the classified path. Estimate
-     * their startup cost from this device's observed cost to prepare the
-     * regular entry in the same image. Real regular work earns that budget
-     * before an optional warmup on a shape that may never be used again. */
+    /* Two extra pipelines need preparation. The ordinary entry's observed
+     * setup on this device estimates this cost. Even free execution could
+     * save at most one regular interval per request. Postpone exploration
+     * when the estimated setup cannot be recovered within one sampling
+     * window, or the regular requests have yet to fund that setup. */
     const uint64_t preparation_ns = s->kernel->creation_ns;
     const uint64_t budget = matrix_saturated_add(preparation_ns, preparation_ns);
-    const int defer_classified = trial_classified && plan->trials == 1 && plan->regular_spent < budget;
+    const uint64_t minimum_saving = budget / matrix_plan_trials + (budget % matrix_plan_trials != 0);
+    const unsigned latest = (plan->next_regular + matrix_plan_samples - 1) % matrix_plan_samples;
+    const uint64_t observed = plan->recent_regular[matrix_plan_samples - 1] ?
+        matrix_median(plan->recent_regular) : plan->recent_regular[latest];
+    const int defer_classified = trial_classified && plan->trials == 1 &&
+        (observed < minimum_saving || plan->regular_spent < budget);
     if (!matrix_start_measurement(s, defer_classified ? matrix_budget : matrix_calibration)) {
         matrix_missed_probe(plan);
         goto done;
@@ -910,12 +923,6 @@ done:
     return classified;
 }
 
-static uint64_t matrix_median(const uint64_t samples[matrix_plan_samples]) {
-    uint64_t left = samples[0], middle = samples[1], right = samples[2];
-    if (left > middle) { uint64_t first = left; left = middle; middle = first; }
-    if (middle > right) middle = right;
-    return left > middle ? left : middle;
-}
 
 /* Timings belong to a concrete pipeline and dispatch shape on this
  * logical device. Each legal width warms once and times three requests.
@@ -1028,8 +1035,11 @@ static void matrix_plan_finish(struct gpu_submission *s, uint64_t finished) {
         matrix_validate_plan(plan, elapsed);
         return;
     }
-    if (s->matrix_measurement == matrix_budget || plan->trials == 0)
+    if (s->matrix_measurement == matrix_budget || plan->trials == 0) {
         plan->regular_spent = matrix_saturated_add(plan->regular_spent, elapsed);
+        plan->recent_regular[plan->next_regular] = elapsed;
+        plan->next_regular = (plan->next_regular + 1) % matrix_plan_samples;
+    }
     if (s->matrix_measurement == matrix_budget) return;
     plan->misses = plan->delay = 0;
     if (plan->trials >= 2)
