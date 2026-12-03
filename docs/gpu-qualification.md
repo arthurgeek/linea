@@ -2805,10 +2805,11 @@ nix develop --command sh runtime/tests/gpu_runtime/mandelbrot_interaction.sh
 The harness copies the example and drives its SDL event queue for two minutes.
 It changes renderer mode and window size, zooms to the viewport limit,
 zooms out, pans, and resets. It checks actual completed presentations in all
-four renderer modes and observes the changed drawable sizes. Revision
-`513290bc` passed on the M1 Pro with 1,472 view changes and 1,472 resize
-presentations. The measured frames include 2,208 GPU, 2,214 SIMD, 2,208
-parallel CPU, and 2,208 sequential CPU presentations.
+four renderer modes and observes the changed drawable sizes. The baseline
+completed 1,472 view changes and 1,472 resize presentations on the M1 Pro.
+At `f34cb064`, it completed 2,366 of each. The latter run recorded 3,552
+presentations each in GPU, SIMD and parallel CPU modes, and 3,546 in
+sequential CPU mode.
 
 ### Small and irregular typed tensor shapes
 
