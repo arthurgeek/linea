@@ -361,8 +361,8 @@ pub const RawAccesses = struct {
     closure_size: DeclId = .none,
     gpu_function: DeclId = .none,
     gpu_reduce_function: DeclId = .none,
+    gpu_zip_words_function: DeclId = .none,
     gpu_matmul_function: DeclId = .none,
-    gpu_download: DeclId = .none,
     /// `task.prepare`, `task.prepare_in`, `task.start` and `task.start_in`,
     /// whose `body` argument crosses into a task ([O-Cross]), and the two
     /// `start` forms, which drop a body a failed start could not keep and so
@@ -512,8 +512,8 @@ pub const RawAccesses = struct {
             .closure_size = rawAccessDecl(program, ast, "closure_size", 1),
             .gpu_function = rawAccessDecl(program, ast, "linea_gpu_function", 1),
             .gpu_reduce_function = rawAccessDecl(program, ast, "linea_gpu_reduce_function", 1),
+            .gpu_zip_words_function = rawAccessDecl(program, ast, "linea_gpu_zip_words_function", 1),
             .gpu_matmul_function = rawAccessDecl(program, ast, "linea_gpu_matmul_function", 0),
-            .gpu_download = moduleFunction(program, ast, "mem", "_gpu_download"),
             .task_unstarted = program.libraryDeclIn("task", "Unstarted") orelse .none,
             .task_slot_start = memberOf(program, ast, "task", "Slot", "start"),
             .foreign_bytes = program.libraryDeclIn("ffi", "Bytes") orelse .none,
@@ -683,8 +683,17 @@ pub const RawAccesses = struct {
         return d != DeclId.none and (d == self.closure_open_in or d == self.closure_open);
     }
 
+    pub fn gpuSelectorKind(self: RawAccesses, d: DeclId) ?types_mod.GpuSelectorKind {
+        if (d == .none) return null;
+        if (d == self.gpu_function) return .map;
+        if (d == self.gpu_reduce_function) return .reduce;
+        if (d == self.gpu_matmul_function) return .matmul;
+        if (d == self.gpu_zip_words_function) return .zip_words;
+        return null;
+    }
+
     pub fn selectsGpu(self: RawAccesses, d: DeclId) bool {
-        return d != .none and (d == self.gpu_function or d == self.gpu_reduce_function or d == self.gpu_matmul_function);
+        return self.gpuSelectorKind(d) != null;
     }
 
     pub fn contains(self: RawAccesses, d: DeclId) bool {
@@ -753,7 +762,7 @@ pub const RawAccesses = struct {
         .{ .decl = "slice" },
         .{ .decl = "view", .also = &.{"vec_split"} },
         .{ .decl = "closure" },
-        .{ .decl = "vec", .also = &.{ "vector_from_buffer", "vector_into_buffer", "gpu_download" } },
+        .{ .decl = "vec", .also = &.{ "vector_from_buffer", "vector_into_buffer" } },
         .{ .decl = "kept", .also = &.{ "keep_body", "task_slot_start" } },
         .{ .decl = "endpoint" },
         .{ .decl = "owner", .also = &.{ "client_call", "task_own" } },
@@ -789,7 +798,7 @@ pub const RawAccesses = struct {
     /// payload's send and receive, an owning task's call and request, the
     /// release of a vector's elements, the byte vector given back as a
     /// buffer, whose bytes need no settling, and an arena's table of chunks.
-    const slot_users = [_][]const u8{ "keep_value", "take_value", "keep_body", "take_kept_body", "release_kept_bytes", "closure_erase", "send_payload", "receive_payload", "receive_payload_until", "call_owner", "next_owner_request", "release_from", "vector_into_buffer", "arena_give_back", "arena_reserve", "gpu_download" };
+    const slot_users = [_][]const u8{ "keep_value", "take_value", "keep_body", "take_kept_body", "release_kept_bytes", "closure_erase", "send_payload", "receive_payload", "receive_payload_until", "call_owner", "next_owner_request", "release_from", "vector_into_buffer", "arena_give_back", "arena_reserve" };
 
     const slots_message = "a slot is taken, put, placed or given up only by `Storage` and `Vec` and the declarations the table names, each of which settles or hands on every value it puts";
     const task_help = "start the task with `task.prepare(body)` and `start()`";

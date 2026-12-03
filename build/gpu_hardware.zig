@@ -46,7 +46,7 @@ fn numericalSource(b: *std.Build, reduction: ?[]const u8, extra: []const u8) []c
     var wrapper = std.Io.Writer.Allocating.init(b.allocator);
     if (reduction) |root| {
         reduction_kernel.write(&wrapper.writer, b.fmt("@{s}", .{root}), .standalone) catch @panic("OOM");
-        const map = std.mem.replaceOwned(u8, b.allocator, @embedFile("../src/backend/gpu/binary_map.mlir"), "ROOT", root) catch @panic("OOM");
+        const map = std.mem.replaceOwned(u8, b.allocator, @embedFile("../src/backend/gpu/uniform_map.mlir") ++ @embedFile("../src/backend/gpu/zip.mlir"), "ROOT", root) catch @panic("OOM");
         wrapper.writer.writeAll(map) catch @panic("OOM");
     } else {
         matrix_product.write(&wrapper.writer, .software) catch @panic("OOM");

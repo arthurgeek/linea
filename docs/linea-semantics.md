@@ -5465,10 +5465,12 @@ that element. Only the vector's internal release walk may call it. An
 explicit release runs its selected operation.
 
 The private `std.mem` selectors `linea_gpu_function`,
-`linea_gpu_reduce_function` and `linea_gpu_matmul_function` are also checked
-compiler primitives, not foreign callbacks or runtime calls. They return
-`UInt64`; the first takes `fn(value: Float32) -> Float32`, the second takes
-`fn(left: Float32, right: Float32) -> Float32`, and the third takes no arguments.
+`linea_gpu_reduce_function`, `linea_gpu_zip_words_function` and
+`linea_gpu_matmul_function` are checked compiler primitives. They
+return `UInt64`. The first takes `fn(value: Float32) -> Float32`,
+the second takes `fn(left: Float32, right: Float32) -> Float32`,
+the third takes `fn(left: Float32, right: Float32) -> UInt32`, and
+the fourth takes no arguments.
 Their private, nongeneric signatures, read conventions and absence of defaults
 or contracts are certified under [T-Extern]. A malformed declaration is refused
 by that existing rule. Their result selects an immutable compiled device image;
@@ -7564,8 +7566,13 @@ but opening a device reports unavailable capability. It compiles CPU code and
 CPU tensors without Vulkan headers, a loader or SPIR-V tools, and does not
 prepare device images. The default build keeps GPU support enabled.
 
-Device bodies are ordinary source functions. Device tensor entries take and
-return Float32 values. The current profile admits Float32 arithmetic and
+Device bodies are ordinary source functions. The homogeneous numerical
+operations take and return Float32 values. `gpu.zip_with_words` takes two
+Float32 tensors of equal shape and a binary body returning UInt32. It
+returns a completed `gpu.WordTensor` with the input dimensions and the
+left input's allocation domain. `gpu.download_words` copies that result to
+an owned host vector of UInt32, which can outlive the device allocation
+or its arena. The current profile admits Float32 arithmetic and
 comparisons, Boolean operations, local loads and stores, conditionals, loops,
 early returns and statically named calls whose complete reachable call graph
 is admitted. Float32 and UInt32 bit reinterpretations preserve every bit.

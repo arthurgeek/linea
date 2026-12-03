@@ -320,8 +320,60 @@ impl[R: mem.GpuResidentBuffer] tensor.Storage[Float32] for Resident[R] {
     }
 }
 
+// A completed row-major UInt32 result with storage in the left input's
+// allocation domain. The stored dimensions were validated by both inputs.
+@opaque
+struct WordTensor[B: mem.GpuResidentBuffer, let rank: UInt64] {
+    data: Resident[B],
+    shape: [UInt64; rank],
+}
+
+impl[B: mem.GpuResidentBuffer, let rank: UInt64] WordTensor[B, rank] {
+    pub fn dimensions(self: Self) -> [UInt64; rank] {
+        copy(self.shape)
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, let rank: UInt64] Release for WordTensor[B, rank] {
+    fn release(sink self: Self) {
+        let WordTensor { data, shape: _ } = self
+        data.release()
+    }
+}
+
+/// Apply an ordinary function to corresponding Float32 elements and keep
+/// its UInt32 results on the device in row-major order.
+pub fn zip_with_words[B: mem.GpuResidentBuffer, let rank: UInt64](
+    left: tensor.Tensor[Float32, rank, Resident[B]],
+    right: tensor.Tensor[Float32, rank, Resident[B]],
+    body: fn(left: Float32, right: Float32) -> UInt32,
+) -> Result[WordTensor[B, rank], GpuError] where carries(.Ok: left) {
+    let shape = left.dimensions()
+    if shape != right.dimensions() {
+        return .Err(.Shape)
+    }
+    let kernel = mem._gpu_zip_words(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let job = match mem.GpuJob._zip((*left.storage()).buffer, (*right.storage()).buffer, kernel) {
+        Ok(job) => job,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    let data = completed(job)?
+    .Ok(.{ data, shape })
+}
+
+/// Copy a completed UInt32 result into an independently owned host vector.
+pub fn download_words[B: mem.GpuResidentBuffer, let rank: UInt64](value: WordTensor[B, rank]) -> Result[mem.Vec[UInt32, mem.SystemAllocator], GpuError] {
+    match mem.Vec._gpu_download_words(value.data.buffer) {
+        Ok(values) => .Ok(values),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
 pub fn download[B: mem.GpuResidentBuffer, let rank: UInt64](value: tensor.Tensor[Float32, rank, Resident[B]]) -> Result[mem.Vec[Float32, mem.SystemAllocator], GpuError] {
-    match mem._gpu_download((*value.storage()).buffer) {
+    match mem.Vec._gpu_download((*value.storage()).buffer) {
         Ok(values) => .Ok(values),
         Err(code) => .Err(runtime_error(code)),
     }

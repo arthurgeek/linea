@@ -2887,7 +2887,11 @@ table and selectors return zero for a missing entry; the library maps that to
 `GpuError.UnsupportedFunction` without changing source acceptance or running a
 CPU fallback.
 
-Device buffer transfers and launch wrappers carry raw `i32` bits. Qualified
+Device buffer transfers and launch wrappers carry raw `i32` bits. A
+binary body returning UInt32 has its own certified selector and a zip-only
+image. Its return travels directly through the same four-byte storage
+boundary. Float32-result images also supply the reduction and uniform
+entries. Qualified
 native images use `f32` for ordinary Float32 function parameters, results,
 local variables and private aggregate elements. Native, guarded and replay
 arithmetic helpers also accept Float32 operands and return Float32 numerical

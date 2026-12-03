@@ -20,7 +20,7 @@ const float_observations = @import("gpu/observations.zig");
 const entry_ranges = @import("gpu/entry_ranges.zig");
 const writeString = @import("text.zig").writeString;
 
-pub const Kind = enum(u64) { map, reduce, matmul };
+pub const Kind = @import("../sema/types.zig").GpuSelectorKind;
 pub const Format = enum { spirv, staging };
 const arithmetic = @import("gpu/arithmetic.zig");
 const matmul = @import("gpu/matmul.zig");
@@ -276,15 +276,15 @@ fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
             if (tag != .function_addr) continue;
             const target = f.functionOf(InstId.at(@intCast(i)));
             const body = module.functionOf(target);
-            if (module.isExternal(target) or body.return_type != .f32) continue;
-            const kind: Kind = if (body.param_count == 1 and body.locals[0] == .f32 and module.gpu_function != .none)
-                .map
-            else if (body.param_count == 2 and body.locals[0] == .f32 and body.locals[1] == .f32 and module.gpu_reduce_function != .none)
-                .reduce
-            else
-                continue;
-            const entry = try roots.getOrPut(gpa, target);
-            if (!entry.found_existing) try ordered.append(gpa, .{ .function = target, .kind = kind });
+            if (module.isExternal(target) or roots.contains(target)) continue;
+            for (std.enums.values(Kind)) |kind| {
+                const arity = kind.arity() orelse continue;
+                if (module.gpuSelector(kind) == .none or body.param_count != arity or body.return_type != kind.bodyResult()) continue;
+                if (!std.mem.allEqual(TypeId, body.locals[0..arity], .f32)) continue;
+                try roots.put(gpa, target, {});
+                try ordered.append(gpa, .{ .function = target, .kind = kind });
+                break;
+            }
         }
     }
     return ordered.toOwnedSlice(gpa);
@@ -754,17 +754,30 @@ fn prepareReplay(plan: *Plan) !bool {
     return true;
 }
 
-fn writeNativeEntry(w: *std.Io.Writer, root: FunctionId, binary: bool) !void {
+fn writeEntryResult(w: *std.Io.Writer, result: TypeId, value: []const u8, bits: []const u8) !void {
+    if (result == .f32) {
+        try w.print("      %{s} = arith.bitcast %{s} : f32 to i32\n", .{ bits, value });
+    }
+    try w.print("      return %{s} : i32\n", .{if (result == .f32) bits else value});
+}
+
+fn writeNativeEntry(w: *std.Io.Writer, root: FunctionId, kind: Kind) !void {
+    const binary = kind.arity() == 2;
+    const result = kind.bodyResult();
     try w.print("    func.func @linea_native_entry(%a: i32{s}) -> i32 {{\n", .{if (binary) ", %b: i32" else ""});
     try w.writeAll("      %x = arith.bitcast %a : i32 to f32\n");
     if (binary) try w.writeAll("      %y = arith.bitcast %b : i32 to f32\n");
-    try w.print("      %value = func.call @linea_dev{d}(%x{s}) : (f32{s}) -> f32\n", .{
-        root.index(), if (binary) ", %y" else "", if (binary) ", f32" else "",
+    try w.print("      %value = func.call @linea_dev{d}(%x{s}) : (f32{s}) -> {s}\n", .{
+        root.index(), if (binary) ", %y" else "", if (binary) ", f32" else "", gpuType(result, .guarded),
     });
-    try w.writeAll("      %bits = arith.bitcast %value : f32 to i32\n      return %bits : i32\n    }\n");
+    try writeEntryResult(w, result, "value", "bits");
+    try w.writeAll("    }\n");
 }
 
-fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, binary: bool, entry_qualified: bool) !void {
+fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, kind: Kind, entry_qualified: bool) !void {
+    const binary = kind.arity() == 2;
+    const result = kind.bodyResult();
+    const result_type = gpuType(result, .guarded);
     const second_argument = if (binary) ", %y" else "";
     const second_type = if (binary) ", f32" else "";
     try w.print("    func.func @linea_replayed_kernel(%a: i32{s}) -> i32 {{\n", .{if (binary) ", %b: i32" else ""});
@@ -783,24 +796,24 @@ fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, binary: bool, entry_q
         , .{input});
         if (binary) try w.writeAll("      %both_safe = arith.andi %safe_a, %safe_b : i1\n");
         try w.print("      cf.cond_br %{s}, ^entry_qualified, ^replay\n    ^entry_qualified:\n", .{if (binary) "both_safe" else "safe_a"});
-        try w.print("      %qualified_value = func.call @linea_range_dev{d}(%x{s}) : (f32{s}) -> f32\n", .{ root.index(), second_argument, second_type });
-        try w.writeAll("      %qualified_bits = arith.bitcast %qualified_value : f32 to i32\n      return %qualified_bits : i32\n    ^replay:\n");
+        try w.print("      %qualified_value = func.call @linea_range_dev{d}(%x{s}) : (f32{s}) -> {s}\n", .{ root.index(), second_argument, second_type, result_type });
+        try writeEntryResult(w, result, "qualified_value", "qualified_bits");
+        try w.writeAll("    ^replay:\n");
         try w.writeAll("      spirv.FunctionCall @linea_replay_begin() : () -> ()\n");
     }
     try w.print(
-        \\      %candidate = func.call @linea_replay_dev{d}(%x{s}) : (f32{s}) -> f32
+        \\      %candidate = func.call @linea_replay_dev{d}(%x{s}) : (f32{s}) -> {s}
         \\      %exact = spirv.FunctionCall @linea_replay_can_continue() : () -> i1
         \\      cf.cond_br %exact, ^valid, ^fallback
         \\    ^valid:
-        \\      %candidate_bits = arith.bitcast %candidate : f32 to i32
-        \\      return %candidate_bits : i32
-        \\    ^fallback:
-        \\      %result = func.call @linea_dev{d}(%x{s}) : (f32{s}) -> f32
-        \\      %result_bits = arith.bitcast %result : f32 to i32
-        \\      return %result_bits : i32
-        \\    }}
         \\
-    , .{ root.index(), second_argument, second_type, root.index(), second_argument, second_type });
+    , .{ root.index(), second_argument, second_type, result_type });
+    try writeEntryResult(w, result, "candidate", "candidate_bits");
+    try w.print("    ^fallback:\n      %result = func.call @linea_dev{d}(%x{s}) : (f32{s}) -> {s}\n", .{
+        root.index(), second_argument, second_type, result_type,
+    });
+    try writeEntryResult(w, result, "result", "result_bits");
+    try w.writeAll("    }\n");
 }
 
 fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8) !void {
@@ -879,7 +892,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             const body = plan.functions.get(id).?;
             try writeFunction(gpa, w, module, id, body, null, usage, profile, .entry_qualified, observed_bits.get(id).?);
         };
-        try writeReplayWrapper(w, root, kind == .reduce, entry_qualified);
+        try writeReplayWrapper(w, root, kind, entry_qualified);
     }
     if (profile != .software) {
         if (kind == .matmul and launch) {
@@ -924,19 +937,20 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         defer name.deinit();
         try writeDeviceName(&name.writer, root, projection);
         const native_entry = profile != .software;
-        if (native_entry) try writeNativeEntry(w, root, kind == .reduce);
+        if (native_entry) try writeNativeEntry(w, root, kind);
         const entry = if (native_entry) "@linea_native_entry" else name.written();
         const map_entry = if (replay) "@linea_replayed_kernel" else entry;
         if (kind == .reduce) {
             try reduction.write(w, entry, if (native_entry) .staged_prefetch else .staged);
-            try writeEntryTemplate(gpa, w, @embedFile("gpu/binary_map.mlir"), map_entry);
-        } else {
-            try writeEntryTemplate(gpa, w, @embedFile("gpu/map.mlir"), map_entry);
+            try writeEntryTemplate(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry);
         }
+        const template = if (kind == .map) @embedFile("gpu/map.mlir") else @embedFile("gpu/zip.mlir");
+        try writeEntryTemplate(gpa, w, template, map_entry);
     }
     if (launch) {
         const entries: []const []const u8 = switch (kind) {
             .map => &.{"linea_map"},
+            .zip_words => &.{"linea_zip"},
             .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip" },
             .matmul => &.{"linea_matmul"},
         };
@@ -950,7 +964,7 @@ fn writeGlobals(w: *std.Io.Writer, kind: Kind) !void {
     try w.writeAll(@embedFile("gpu/dispatch.mlir"));
     try w.writeAll(switch (kind) {
         .map => @embedFile("gpu/globals.mlir"),
-        .reduce => @embedFile("gpu/reduce_globals.mlir"),
+        .reduce, .zip_words => @embedFile("gpu/reduce_globals.mlir"),
         .matmul => @embedFile("gpu/matmul_globals.mlir"),
     });
 }
@@ -1369,7 +1383,7 @@ pub fn emitAllInspected(gpa: std.mem.Allocator, module: *const Module, sink: *Si
 }
 
 fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, projection: ?Projection) !?[]Source {
-    if (module.gpu_function == .none and module.gpu_reduce_function == .none and module.gpu_matmul_function == .none) return try gpa.alloc(Source, 0);
+    if (!module.hasGpuSelectors()) return try gpa.alloc(Source, 0);
     if (!try verify(gpa, module, sink)) return null;
     const roots = try candidates(gpa, module);
     defer gpa.free(roots);

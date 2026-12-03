@@ -60,10 +60,12 @@ long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kern
 struct linea_gpu_kernel {
     const void *image;
     unsigned long bytes;
-    /* Unary map (0), binary callable (1), or matrix multiplication (2),
-     * optionally combined with flags for additional images. */
+    /* Unary map (0), binary callable (1), matrix multiplication (2), or
+     * UInt32-result zip (3), with optional flags for additional images. */
     unsigned long kind;
 };
+
+#define LINEA_GPU_KERNEL_ZIP_WORDS 3ul
 
 /* Only a tagged descriptor carries these two optional SPIR-V images. Both
  * request Float32 RTE and preservation of signed zero, infinities and NaNs.

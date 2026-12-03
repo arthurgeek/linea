@@ -35,6 +35,8 @@ extern fn linea_gpu_matmul(left: UInt64, right: UInt64, output: UInt64, kernel: 
 
 extern fn linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32) -> UInt64
 
+extern fn linea_gpu_zip_words_function(body: fn(left: Float32, right: Float32) -> UInt32) -> UInt64
+
 extern fn linea_gpu_matmul_function() -> UInt64
 
 extern fn linea_gpu_wait(submission: UInt64) -> Int64
@@ -355,9 +357,18 @@ impl Buffer[SystemAllocator] {
     }
 }
 
-internal fn _gpu_download[B: GpuResidentBuffer](buffer: B) -> Result[Vec[Float32], Int64] {
-    let host = Buffer.download_gpu(buffer)?
-    .Ok(.{ storage = Storage.from_buffer(host), len = buffer._length() })
+impl Vec[Float32, SystemAllocator] {
+    internal fn _gpu_download[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] {
+        let host = Buffer.download_gpu(buffer)?
+        .Ok(.{ storage = Storage.from_buffer(host), len = buffer._length() })
+    }
+}
+
+impl Vec[UInt32, SystemAllocator] {
+    internal fn _gpu_download_words[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] {
+        let host = Buffer.download_gpu(buffer)?
+        .Ok(.{ storage = Storage.from_buffer(host), len = buffer._length() })
+    }
 }
 
 internal fn _gpu_download_bytes[B: GpuResidentBuffer](buffer: B) -> Result[Vec[UInt8], Int64] {
@@ -448,6 +459,10 @@ fn _gpu_job[B: GpuResidentBuffer](sink output: B, handle: Int64) -> Result[GpuJo
 
 internal fn _gpu_reducer(body: fn(left: Float32, right: Float32) -> Float32) -> GpuKernel {
     .{ handle = linea_gpu_reduce_function(body) }
+}
+
+internal fn _gpu_zip_words(body: fn(left: Float32, right: Float32) -> UInt32) -> GpuKernel {
+    .{ handle = linea_gpu_zip_words_function(body) }
 }
 
 internal fn _gpu_matmul() -> GpuKernel {

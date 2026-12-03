@@ -1250,8 +1250,9 @@ long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
-    if (!kernel_image(a->device, kernel, 1, &image) || count > UINT32_MAX || count > a->bytes / 4 ||
-        count > b->bytes / 4 || count > c->bytes / 4) return -EINVAL;
+    if (count > UINT32_MAX || count > a->bytes / 4 || count > b->bytes / 4 || count > c->bytes / 4) return -EINVAL;
+    if (!kernel_image(a->device, kernel, 1, &image) &&
+        !kernel_image(a->device, kernel, LINEA_GPU_KERNEL_ZIP_WORDS, &image)) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
     return gpu_dispatch(left, right, output, image, "linea_zip", push, 4,
                         ceil_div(count, gpu_workgroup_width));

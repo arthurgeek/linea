@@ -2231,3 +2231,26 @@ All seven checked-runtime GPU captures matched the serial renderer
 byte for byte. The full GPU gate passed 448 steps and the
 GPU-disabled CPU gate passed 154. The runtime fault and lifetime
 suite passed all 198 cases.
+
+### Typed word results from binary device functions
+
+`gpu.zip_with_words` admits an ordinary two-argument Float32 function that
+returns UInt32. Its resident result preserves the input shape.
+`gpu.download_words` returns an owned snapshot. The checked hardware case
+exercises signed zero, subnormals, a computed NaN, all bits set in a replayed
+loop, empty output, mismatched shapes and unsupported host effects. The
+ownership case rejects resetting an arena with a live resident word tensor.
+
+Three alternating trials compared Float32 and UInt32 output for the same
+64-step relaxation over 2,949,120 input pairs. Each path had four warmups
+and 33 measured dispatches per trial. Normal-input dispatch and completion
+medians were 0.799–0.812 ms for Float32 and 0.795–0.808 ms for UInt32.
+Subnormal-input medians were 8.442–8.448 ms and 8.440–8.450 ms respectively.
+Every result matched the scalar oracle bit for bit in all six trials.
+Checked numerical conversion and device table lookup remain prerequisites
+for using this path to produce Mandelbrot pixel colors.
+
+All seven checked-runtime Mandelbrot captures matched the serial renderer
+byte for byte. The GPU qualification passed 450 steps, including the 198
+runtime failure and lifetime cases. The GPU-disabled CPU gate passed 154
+steps.

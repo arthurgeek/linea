@@ -438,7 +438,7 @@ pub fn emit(
     // Inspection leaves device lookup symbolic: a fabricated no-image body
     // would describe a fallback rather than the production lookup, and images
     // belong only to the exact backend artifact.
-    if (options.definitions == null and (module.gpu_function != .none or module.gpu_reduce_function != .none or module.gpu_matmul_function != .none)) try writeGpuSelector(w, module, options.gpu_images, link_symbols);
+    if (options.definitions == null and module.hasGpuSelectors()) try writeGpuSelector(w, module, options.gpu_images, link_symbols);
 
     if (references) |r| {
         for (module.functions, 0..) |*f, i| {
@@ -5318,32 +5318,33 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         }
         try w.print("    llvm.return %field{d} : {s}\n  }}\n", .{ last, descriptor });
     }
-    const selectors = [_]struct { id: FunctionId, kind: gpu.Kind }{
-        .{ .id = module.gpu_function, .kind = .map },
-        .{ .id = module.gpu_reduce_function, .kind = .reduce },
-        .{ .id = module.gpu_matmul_function, .kind = .matmul },
-    };
-    for (selectors) |selector| {
-        if (selector.id != .none) try writeGpuLookup(w, module, selector.id, selector.kind, images, link_symbols);
+    for (std.enums.values(gpu.Kind)) |kind| {
+        const selector = module.gpuSelector(kind);
+        if (selector != .none) try writeGpuLookup(w, module, selector, kind, images, link_symbols);
     }
 }
 
 fn gpuSelector(module: *const Module, id: FunctionId) bool {
-    return id == module.gpu_function or id == module.gpu_reduce_function or id == module.gpu_matmul_function;
+    for (std.enums.values(gpu.Kind)) |kind| {
+        if (id == module.gpuSelector(kind)) return true;
+    }
+    return false;
 }
 
 fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId, kind: gpu.Kind, images: []const gpu.Image, link_symbols: []const []const u8) !void {
     try w.writeAll("  func.func private @");
     try writeCallee(w, module, link_symbols, selector);
     try w.writeAll(if (kind == .matmul) "() -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
-    const signature = if (kind == .reduce) "(f32, f32) -> f32" else "(f32) -> f32";
     for (images, 0..) |image, i| {
         if (image.kind != kind) continue;
         if (kind != .matmul) {
             try w.print("    %function{d} = func.constant @", .{i});
             try writeCallee(w, module, link_symbols, image.function);
-            try w.print(" : {s}\n", .{signature});
-            try w.print("    %pointer{d} = builtin.unrealized_conversion_cast %function{d} : {s} to !llvm.ptr\n", .{ i, i, signature });
+            try w.writeAll(" : ");
+            try writeOrdinaryFunctionType(w, module, image.function);
+            try w.print("\n    %pointer{d} = builtin.unrealized_conversion_cast %function{d} : ", .{ i, i });
+            try writeOrdinaryFunctionType(w, module, image.function);
+            try w.writeAll(" to !llvm.ptr\n");
             try w.print("    %matches{d} = llvm.icmp \"eq\" %function, %pointer{d} : !llvm.ptr\n", .{ i, i });
             try w.print("    cf.cond_br %matches{d}, ^found{d}, ^next{d}\n  ^found{d}:\n", .{ i, i, i, i });
         }

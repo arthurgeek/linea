@@ -847,6 +847,12 @@ static void narrowing(void) {
     REQUIRE(linea_gpu_map_uniform((unsigned long)a, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, 0, wide) == -EINVAL);
     REQUIRE(linea_gpu_zip((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, wide) == -EINVAL);
     REQUIRE(linea_gpu_zip((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, 17) == -EINVAL);
+    kernel.kind = LINEA_GPU_KERNEL_ZIP_WORDS;
+    REQUIRE(linea_gpu_reduce((unsigned long)a, (unsigned long)c, (uintptr_t)&kernel, 1, 0) == -EINVAL);
+    REQUIRE(linea_gpu_map_uniform((unsigned long)a, (unsigned long)c, (uintptr_t)&kernel, 1, 0) == -EINVAL);
+    long words = linea_gpu_zip((unsigned long)a, (unsigned long)b, (unsigned long)c, (uintptr_t)&kernel, 1);
+    REQUIRE(words > 0 && linea_gpu_wait((unsigned long)words) == 0);
+    linea_gpu_submission_drop((unsigned long)words);
     kernel.kind = 2;
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, wide, 0, 0) == -EOVERFLOW);
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, 0, wide, 0) == -EOVERFLOW);
