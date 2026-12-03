@@ -388,6 +388,7 @@ pub const task_start_migratable_signature: Signature = blk: {
 /// names them; they are owned so that no `export` takes their names.
 pub const internal_functions = [_]Signature{
     task_start_migratable_signature,
+    .{ .symbol = "linea_alloc_for_overwrite", .declared_by = .compiler, .parameters = &.{p(.u64)}, .result = .u64 },
     .{ .symbol = "linea_gpu_submit", .declared_by = .compiler, .parameters = &.{ p(.u64), p(.u64), p(.ptr), p(.u64), p(.u64) }, .result = .i64 },
     .{ .symbol = "linea_gpu_buffer_write", .declared_by = .compiler, .parameters = &.{ p(.u64), p(.ptr), p(.u64) }, .result = .i64 },
     .{ .symbol = "linea_gpu_buffer_read", .declared_by = .compiler, .parameters = &.{ p(.u64), p(.ptr), p(.u64) }, .result = .i64 },
