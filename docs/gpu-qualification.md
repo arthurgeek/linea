@@ -2513,3 +2513,69 @@ included 360 successful presentations after six warmups. All seven
 checked-runtime images matched the serial frames byte for byte.
 The shader transcript, full GPU gate (454 steps), and GPU-disabled
 CPU gate (154 steps) passed.
+
+### Current-branch comparison across numerical workloads
+
+The following hold for compiler commit `4aff5530` on the M1 Pro.
+The current compiler produced the matrix, ordered reduction and
+division images, and the Vulkan runners linked the current runtime.
+The direct Metal controls used the same input generators, resident
+buffers, operation order and result format. Both backends timed command
+preparation through completion. CPU oracle checks and readback were
+outside that interval. Each of three alternating matrix trials measured
+129 Vulkan submissions after four warmups and 57 Metal submissions after
+eight warmups. Reduction and division used five alternating trials with
+20 warmups and 129 or 140 measured submissions per backend respectively.
+All output words matched the corresponding CPU oracle.
+
+| Workload | Vulkan median, ms | Metal median, ms | Vulkan p90, ms | Metal p90, ms | Median overhead |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 512 × 512 matrix, edge | 2.432 | 2.300 | 2.456 | 2.316 | 5.7% |
+| 512 × 512 matrix, normal | 1.186 | 1.078 | 1.265 | 1.118 | 10.0% |
+| 1,024 × 1,024 matrix, edge | 14.930 | 14.681 | 14.970 | 14.709 | 1.7% |
+| 1,024 × 1,024 matrix, normal | 7.100 | 6.973 | 7.161 | 7.010 | 1.8% |
+| 73-value reduction, mixed | 0.258 | 0.227 | 0.294 | 0.237 | 13.7% |
+| 73-value reduction, normal | 0.254 | 0.227 | 0.284 | 0.241 | 11.9% |
+| 65,539-value reduction, mixed | 0.450 | 0.405 | 0.463 | 0.427 | 11.1% |
+| 65,539-value reduction, normal | 0.450 | 0.408 | 0.464 | 0.429 | 10.3% |
+| 1,048,576-value reduction, mixed | 3.053 | 3.006 | 3.110 | 3.053 | 1.6% |
+| 1,048,576-value reduction, normal | 3.054 | 3.005 | 3.109 | 3.053 | 1.6% |
+| 65,539 divisions, mixed | 0.278 | 0.250 | 0.303 | 0.271 | 11.1% |
+| 65,539 divisions, normal | 0.278 | 0.248 | 0.304 | 0.272 | 12.2% |
+| 1,048,576 divisions, mixed | 0.386 | 0.348 | 0.406 | 0.365 | 11.0% |
+| 1,048,576 divisions, normal | 0.389 | 0.346 | 0.408 | 0.359 | 12.3% |
+
+The matrix and ordered reduction use the ordinary standard library
+entry points exercised by
+[`numerical_matmul.lin`](../runtime/tests/gpu_runtime/numerical_matmul.lin)
+and [`numerical_reduce.lin`](../runtime/tests/gpu_runtime/numerical_reduce.lin).
+Division applies `left / right` through tensor zip with two resident
+input arrays. Its native control uses the same restoring algorithm
+described in the strict division comparison above.
+
+The same revision also ran the application SIMD and GPU generation paths
+at all seven native-resolution viewports. Both retained their coordinate
+and host frame storage. The SIMD path used the available CPU workers, and
+the GPU path included the download of finished RGBA pixels. Each path used
+the application's usual viewport-dependent shortcuts. Five paired trials
+used six warmups followed by 65 measured frames per path and viewport.
+Both paths were compared pixel by pixel at the end of each viewport and
+agreed in every trial. Texture upload and presentation were outside the
+generation timer.
+
+| Viewport | SIMD median, ms | GPU median, ms | SIMD p90, ms | GPU p90, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 2.177 | 1.237 | 2.264 | 1.443 |
+| Boundary 4× | 1.935 | 1.162 | 2.016 | 1.357 |
+| Boundary 16× | 2.621 | 1.309 | 2.709 | 1.599 |
+| Boundary 100× | 4.867 | 1.931 | 4.992 | 2.320 |
+| Boundary 2,400× | 8.011 | 2.468 | 8.182 | 4.425 |
+| Interior 2,400× | 1.120 | 0.956 | 1.215 | 1.074 |
+| Exterior 2,400× | 1.634 | 1.065 | 1.726 | 1.236 |
+
+Order affected the paired generation runs. At reset the GPU median was
+1.006 ms immediately after GPU work and 1.373 ms immediately after SIMD.
+At the 2,400× boundary those medians were 2.407 and 2.771 ms, with p90
+of 4.250 and 4.609 ms. This comparison correlates the delay with the
+preceding renderer. It does not isolate the hardware cause. The
+GPU-only window measurements above include actual presenter pacing.
