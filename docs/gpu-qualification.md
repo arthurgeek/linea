@@ -1615,3 +1615,66 @@ normal-input gap, with a workload-dependent tradeoff for exceptional data.
 The emitted matrix regression and the hardware signed-zero case passed.
 The GPU gate completed all 444 steps and the GPU-disabled CPU gate
 completed all 154 steps.
+
+### Device-side magnitude checks for tiled matrix multiplication
+
+A matrix pair can enter an unguarded native loop when every finite nonzero
+operand has magnitude at least (2^{-50}). Zeros, infinities and NaNs also
+pass the classifier. A finite nonzero product has mathematical magnitude
+at least (2^{-100}). Correct rounding keeps that lower bound, so every
+finite rounded product is an integer multiple of (2^{-123}), the spacing
+at (2^{-100}). The accumulator starts at zero. Its exact sum with another
+such product is a multiple of the same unit and cannot be subnormal.
+Rounding preserves the multiple because finer spacings represent the sum
+exactly and coarser spacings are multiples of the unit. This gives the
+whole ordered loop a denormal proof, including cancellation. Separate
+rounding and canonical NaN storage still apply.
+
+The Metal prototype read both resident matrices before their multiplication,
+with one thread per pair of input words. A SIMD-group vote reduced failures
+to one atomic update. The GPU wrote two indirect dispatch sizes, enabling
+either the four-output register-tiled kernel or the original guarded
+one-output kernel. Both dispatches were encoded in the same command buffer,
+and only one could do work. There was no CPU inspection of the input
+values or of the result of the scan. The comparable one-output control
+used the same Metal safe math mode, ordered arithmetic and resident buffers.
+
+Three trials alternated the two controls at each size, with eight warmups
+and 57 measured submissions per trial. Each row gives the median of trial
+medians and the median of trial p90s from submission to completion. The
+classified timing includes flag initialization, the input scan, the
+dispatch-size calculation and matrix multiplication. The matrices and
+mixed input schedule matched the preceding matrix comparison.
+
+| Matrix input | One-output median (ms) | Classified median (ms) | One-output p90 (ms) | Classified p90 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 256 × 256, normal | 0.523 | 0.680 | 0.987 | 0.697 |
+| 256 × 256, mixed | 0.551 | 0.506 | 0.717 | 1.048 |
+| 512 × 512, normal | 2.202 | 1.074 | 2.244 | 1.112 |
+| 512 × 512, mixed | 2.261 | 2.299 | 2.303 | 2.334 |
+| 1024 × 1024, normal | 14.064 | 6.968 | 14.397 | 7.024 |
+| 1024 × 1024, mixed | 14.622 | 14.687 | 14.658 | 14.726 |
+
+The 256 × 256 results varied across trials and do not establish a
+profitable crossover. The improvement was repeatable at 512 × 512 and
+1024 × 1024. An alternative kept both paths in a single matrix shader
+and gave each thread four outputs even on fallback. In the initial
+512 × 512 trial it took 2.983 ms for mixed inputs. Indirect dispatch
+retained the original work assignment for those inputs and took 2.298 ms
+in the same trial.
+
+A second prototype initialized both dispatch sizes and let the classifier
+update them directly. This saves the dispatch-size kernel and removes
+the need for a separate classification result. For 512 × 512 it measured
+1.068 ms on normal inputs and 2.306 ms on mixed inputs. All variants
+matched the CPU oracle word for word. Both indirect prototypes also
+matched an ordered CPU accumulation on matrices constructed to cancel at
+the admitted exponent boundary. A second cancellation case at (2^{-52})
+selected the exact path. A qualified special-value case included zeros of
+both signs, adjacent values at (2^{-50}), infinities and both kinds of NaN.
+
+These are direct Metal controls. Production Linea still uses the guarded
+one-output kernel for these matrices. A Vulkan implementation needs to
+validate its device-side dispatch arguments and the visibility of writes
+from the classifier to indirect command reads. The Metal control covered
+square shapes and 64-thread workgroups on the M1 Pro.
