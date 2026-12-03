@@ -2099,3 +2099,54 @@ The focused shader transcript and the full GPU and GPU-disabled CPU
 gates passed (448 and 154 build steps). The software and selected
 arithmetic tests each checked 1,048,937 multiplication pairs with
 zero mismatches.
+
+### Exact addition and subtraction of subnormal Float32 values
+
+Two operands with zero exponent fields already share a spacing of
+2^−149. The exact helper adds their signed integer counts. The
+magnitude is below 2^24, so the same count encodes both a subnormal
+result and a carry into the first normal exponent. The sign preserves
+−0 for −0 plus −0 and gives +0 on cancellation. Subtraction reaches
+the same helper after changing the second sign. A shader transcript
+checks the branch in the portable profile and guarded-FMA fallback.
+
+Three alternating trials reused the relaxation workload, data,
+64-thread groups, runtime archive, four warmups and 33 samples from
+the preceding section. Each workgroup in the mixed case alternated
+normal and subnormal pairs. Each image matched all 2,949,120 result
+words against the CPU oracle. These are the medians of the trial
+statistics, in milliseconds from submission through completion.
+
+| Profile and inputs | Prior median | Integer sum median | Prior p90 | Integer sum p90 |
+| --- | ---: | ---: | ---: | ---: |
+| Guarded-FMA, normal | 0.809 | 0.808 | 0.840 | 0.835 |
+| Guarded-FMA, subnormal | 21.366 | 8.452 | 21.397 | 8.482 |
+| Guarded-FMA, mixed | 22.233 | 9.343 | 22.260 | 9.381 |
+| Portable, normal | 55.051 | 57.216 | 55.102 | 57.289 |
+| Portable, subnormal | 27.065 | 13.735 | 27.096 | 13.771 |
+| Portable, mixed | 55.084 | 57.609 | 55.124 | 57.649 |
+
+The guarded image reduced median completion time by 60% for
+subnormal pairs and 58% for mixed workgroups. The portable image
+reduced it by 49% for subnormal pairs. Its extra branch increased
+the normal and mixed medians by about 4–5% on the M1 Pro.
+
+The captured Metal shaders ran directly with the recorded compiler
+options, argument buffers and launch geometry. Across three alternating
+trials, device time for the subnormal workload fell from 20.969 to
+8.052 ms and completion time from 21.332 to 8.405 ms. Each run
+matched the CPU oracle. The measured gain follows the shader to
+direct Metal. The optimized Vulkan completion median was 8.452 ms.
+
+The unprofiled 1920 × 1536 window presented 119.729–120.040 newly
+computed FPS with SDL synchronization off and 119.979–120.035 with
+it on. Each viewport contributed 360 successful presentations after
+six warmups on the 120 Hz panel. The maximum-zoom boundary reached
+119.971 and 120.009 FPS respectively, with presentation interval p90
+values of 9.163 and 9.159 ms.
+
+All seven RGBA captures matched the serial renderer byte for byte.
+The full GPU gate (448 steps) and GPU-disabled CPU gate (154 steps)
+passed. The software, selected, and FMA-eligible arithmetic tests
+each compared 1,048,937 addition pairs and 1,048,937 subtraction
+pairs with zero mismatches.

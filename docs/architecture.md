@@ -2931,6 +2931,12 @@ sum of effective biased exponents is at most 102. Each finite operand
 is strictly below the next power of two, so the bound proves a product
 below half the smallest subnormal. Infinity and NaN encodings cannot
 pass the bound.
+For addition with two zero exponent fields, the reference adds signed
+integer counts of the smallest subnormal. The absolute sum is below
+2²⁴, so its count is also the Float32 magnitude encoding, including
+a carry into the first normal exponent. The sign bit preserves
+negative zero when both inputs are negative zero. Subtraction uses
+the same path after changing the second operand's sign.
 General division uses the reference because Vulkan permits a larger error than
 correctly rounded binary32 division. Division by a signed power of two with a
 normal, exact reciprocal uses strict multiplication. Both operations round the

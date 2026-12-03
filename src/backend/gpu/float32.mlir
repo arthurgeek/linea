@@ -111,19 +111,47 @@ spirv.func @linea_f32_pack(%sign: i32, %exp: i32, %extended: i32) -> i32 "None" 
 spirv.func @linea_f32_add(%a: i32, %b: i32) -> i32 "None" attributes {sym_visibility = "private"} {
   %v0 = spirv.Constant 2147483647 : i32
   %v1 = spirv.BitwiseAnd %a, %v0 : i32
+  %v14 = spirv.BitwiseAnd %b, %v0 : i32
+  %v8 = spirv.Constant 8388608 : i32
+  %v35 = spirv.Constant -2147483648 : i32
+  %magnitude_bits = spirv.BitwiseOr %v1, %v14 : i32
+  %zero_exponents = spirv.ULessThan %magnitude_bits, %v8 : i32
+  spirv.mlir.selection {
+    spirv.BranchConditional %zero_exponents, ^same_spacing, ^merge
+  ^same_spacing:
+    // Both operands count units of 2^-149. The absolute sum is below
+    // 2^24, where the count is also the Float32 magnitude encoding.
+    %sign_shift = spirv.Constant 31 : i32
+    %left_sign = spirv.ShiftRightArithmetic %a, %sign_shift : i32, i32
+    %right_sign = spirv.ShiftRightArithmetic %b, %sign_shift : i32, i32
+    %left_flipped = spirv.BitwiseXor %v1, %left_sign : i32
+    %right_flipped = spirv.BitwiseXor %v14, %right_sign : i32
+    %left_units = spirv.ISub %left_flipped, %left_sign : i32
+    %right_units = spirv.ISub %right_flipped, %right_sign : i32
+    %units = spirv.IAdd %left_units, %right_units : i32
+    %units_sign = spirv.ShiftRightArithmetic %units, %sign_shift : i32, i32
+    %units_flipped = spirv.BitwiseXor %units, %units_sign : i32
+    %magnitude = spirv.ISub %units_flipped, %units_sign : i32
+    // A zero sum has a negative sign only if both inputs are -0.
+    %shared_sign = spirv.BitwiseAnd %a, %b : i32
+    %raw_sign = spirv.BitwiseOr %shared_sign, %units : i32
+    %sign = spirv.BitwiseAnd %raw_sign, %v35 : i32
+    %result = spirv.BitwiseOr %magnitude, %sign : i32
+    spirv.ReturnValue %result : i32
+  ^merge:
+    spirv.mlir.merge
+  }
   %v2 = spirv.Constant 23 : i32
   %v3 = spirv.ShiftRightLogical %v1, %v2 : i32, i32
   %v4 = spirv.Constant 8388607 : i32
   %v5 = spirv.BitwiseAnd %v1, %v4 : i32
   %v6 = spirv.Constant 0 : i32
   %v7 = spirv.INotEqual %v3, %v6 : i32
-  %v8 = spirv.Constant 8388608 : i32
   %v9 = spirv.Select %v7, %v8, %v6 : i1, i32
   %v10 = spirv.BitwiseOr %v5, %v9 : i32
   %v11 = spirv.IEqual %v3, %v6 : i32
   %v12 = spirv.Constant 1 : i32
   %v13 = spirv.Select %v11, %v12, %v3 : i1, i32
-  %v14 = spirv.BitwiseAnd %b, %v0 : i32
   %v15 = spirv.ShiftRightLogical %v14, %v2 : i32, i32
   %v16 = spirv.BitwiseAnd %v14, %v4 : i32
   %v17 = spirv.INotEqual %v15, %v6 : i32
@@ -144,7 +172,6 @@ spirv.func @linea_f32_add(%a: i32, %b: i32) -> i32 "None" attributes {sym_visibi
   %v32 = spirv.ISub %v25, %v26 : i32
   %v33 = spirv.FunctionCall @linea_f32_jam(%v31, %v32) : (i32, i32) -> i32
   %v34 = spirv.BitwiseXor %v23, %v24 : i32
-  %v35 = spirv.Constant -2147483648 : i32
   %v36 = spirv.BitwiseAnd %v34, %v35 : i32
   %v37 = spirv.INotEqual %v36, %v6 : i32
   %v38 = spirv.ISub %v29, %v33 : i32
