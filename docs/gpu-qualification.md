@@ -2613,7 +2613,7 @@ and presentation, so their individual durations are measured separately.
 
 Across 16,800 measured presentations, one interval exceeded 12.5 ms.
 At the 2,400× boundary with synchronization enabled, an interval of
-12.631 ms coincided with a 9.467 ms presentation call. The next
+12.631 ms coincided with 9.467 ms of SDL drawing and presentation. The next
 presentation completed 3.675 ms later. The longer capture sustained
 the approximately 120 FPS cadence measured by the SDL pacing control
 with both synchronization settings.
@@ -2634,3 +2634,23 @@ generation measured 1.226 ms before and 1.220 ms after. The 2,400× boundary
 measured 2.636 ms before and 2.487 ms after, with p90 of 4.338 ms and
 4.476 ms respectively. Removing the host lookup emitter from the repaired
 compiler left the renderer's executable code and data sections byte-identical.
+
+The repaired compiler also emitted byte-identical SPIR-V for the
+Mandelbrot renderer, matrix multiplication, ordered reduction, division,
+and the composed threshold workload used in the matched Metal comparisons.
+
+The repaired renderer repeated the 1,200-presentation capture at each
+viewport, with six warmups and profiling disabled. On the 120 Hz display
+it averaged 119.559–120.000 FPS with synchronization off and
+119.927–120.013 FPS with it on. The 2,400× boundary averaged 119.991
+and 120.005 FPS respectively, with interval p99 of 9.460 and 9.468 ms.
+The 16× boundary with synchronization off had the lowest average. Its
+slowest interval was 11.986 ms, during which the upload call took
+11.277 ms. The longest interval across both runs was 16.308 ms at the
+2,400× exterior with synchronization off, during which SDL drawing and
+presentation took 12.887 ms.
+
+On the repaired revision `ae0d31ef`, the GPU gate passed 454 build
+steps, the GPU-disabled CPU gate passed 154, and the release sweep passed
+101. A narrowed conformance walk passed all 32 changed or directly
+affected cases and transcripts, including Mandelbrot.
