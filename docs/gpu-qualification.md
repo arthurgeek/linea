@@ -2843,6 +2843,26 @@ the palette accesses remain in the epilogue. These are static counts.
 Complete frame measurements also include that epilogue and framebuffer
 stores.
 
+A fresh set of three alternating trials on the M1 Pro measured the
+previous renderer and the packed renderer after the matrix review.
+Both use the same coordinates, shortcuts, and number of iterations for
+each viewport. Medians below are medians of the per-trial results.
+The timings end after frame generation, including any readback.
+
+| Viewport and mode | Previous median | Packed median |
+| --- | ---: | ---: |
+| 640 × 360 reset, sequential CPU | 11.109 ms | 4.187 ms |
+| 640 × 360 reset, parallel CPU | 2.308 ms | 1.419 ms |
+| 640 × 360 reset, SIMD | 1.231 ms | 1.286 ms |
+| 640 × 360 reset, GPU | 0.649 ms | 0.565 ms |
+| 1920 × 1536 maximum boundary, SIMD | 10.600 ms | 10.878 ms |
+
+At the maximum boundary, individual SIMD trial medians ranged from
+9.925 to 13.059 ms before and from 10.238 to 11.285 ms after. The
+median of the per-trial p90s was 11.428 ms before and 11.809 ms
+after. The overlapping ranges limit attribution of the small median
+difference to any particular instruction or memory operation.
+
 ### Completed presentations after the typed renderer changes
 
 The production GPU window, instrumented in a scratch copy after
