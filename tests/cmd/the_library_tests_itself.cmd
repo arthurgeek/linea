@@ -3,7 +3,7 @@ GPU marks a separately validated pass or skip. The summary counts non-GPU passes
 the normalizer rejects failures, unexpected skips and wrong total counts.
 
   $ linea test "$LINEA_ROOT"/std > out
-  $ awk -v expected=2027 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
+  $ awk -v expected=2028 -f "$LINEA_ROOT/tests/cmd/fixtures/library_gpu_outcomes.awk" out
   ok    bench.benchmark automatic adaptation discards old repetitions without restarting limits
   ok    bench.benchmark automatic defaults and overrides validate finite work
   ok    bench.benchmark automatic first trial limits keep a valid partial measurement
@@ -395,6 +395,7 @@ the normalizer rejects failures, unexpected skips and wrong total counts.
   GPU   gpu.completed map preserves GPU subnormals and refuses unsupported ordinary bodies
   GPU   gpu.matrix dimensions follow nested array lengths
   GPU   gpu.opening a device reports unavailable capability or owns a device
+  GPU   gpu.raw byte downloads preserve the complete device representation
   GPU   gpu.reset permits another epoch after the last observation
   GPU   gpu.upload preserves raw bits and checks zero dimensions before overflow
   ok    hash.boolean hashes distinguish values

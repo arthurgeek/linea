@@ -522,11 +522,15 @@ fn std.io.core.WriteFailure[std.io.core.IoError];std.convert;Into[std.io.core.Io
 fn std.mem;release_from[UInt8,std.mem.SystemAllocator](inout storage: std.mem.Storage[UInt8,std.mem.SystemAllocator], kept: UInt64, length: UInt64) {
     let shape: std.mem.SlotType[UInt8] = .Type
     let stride = slot_stride(shape)
+    let empty = slot_release_is_empty(shape, Release.release)
     var remaining = length
     while remaining > kept {
         remaining = remaining - 1
         let element: UInt8 = slot_take(&storage, remaining * stride)
         UInt8;std.release;Release.release(element)
+        if empty {
+            break
+        }
     }
 }
 
@@ -573,10 +577,10 @@ fn std.option.Option[std.mem.Buffer[std.mem.SystemAllocator]];std.release;Releas
         None => {
             {}
         },
-        Some(_linea_derive_3164_1_0_0) => {
+        Some(_linea_derive_3180_1_0_0) => {
             {
                 {
-                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3164_1_0_0)
+                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3180_1_0_0)
                 }
             }
         },
