@@ -841,10 +841,10 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     }
     if (profile != .software) {
         if (kind == .matmul and launch) {
-            // Only the stored sum exposes its NaN bits. Keep multiplication
-            // sign repair and the same separate rounding and denormal guards.
+            // The ordered sum exposes only the final canonical NaN
+            // and cannot distinguish either sign of a zero product.
             usage.unobserved.insert(.add);
-            usage.mul_observes_zero_sign = true;
+            usage.unobserved.insert(.mul);
         }
         var ops = usage.unobserved.iterator();
         while (ops.next()) |helper|

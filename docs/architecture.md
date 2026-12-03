@@ -2934,7 +2934,12 @@ the multiplication and preserve subnormal results through the exact path.
 Copies and transfers retain bits and
 negation flips the sign bit. Matrix products call strict multiply and add
 separately. In native profiles their accumulator is Float32, with NaN
-canonicalization at the final storage write. Reduction uses the fixed
+canonicalization at the final storage write. The accumulator starts at
+positive zero. Binary32 addition rounded to nearest-even can produce
+negative zero only when both operands are negative zero. Any nonzero exact
+sum has magnitude at least one subnormal unit. The accumulator therefore
+cannot distinguish the signs of zero products, and native multiplication
+omits zero-sign repair in this kernel. Reduction uses the fixed
 strided/halving order specified in the language definition, with explicit
 absent-lane state.
 

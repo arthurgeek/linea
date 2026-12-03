@@ -499,7 +499,7 @@ generation or presentation.
 
 Native matrix products keep the accumulator as Float32 and canonicalize the
 final sum once per output. Each product and addition still rounds separately.
-The guarded profile keeps its denormal checks, and multiplication retains
+The initial native version kept the denormal checks and multiplication's
 zero-sign repair.
 
 On the M1 Pro, three paired runs multiplied the same two resident 256 × 256
@@ -1562,5 +1562,56 @@ measure the ceiling on a faster display.
 
 All seven RGBA captures matched the serial renderer byte for byte with
 the checked allocator. The six focused shader transcripts passed.
+The GPU gate completed all 444 steps and the GPU-disabled CPU gate
+completed all 154 steps.
+
+### Zero-product signs in ordered matrix multiplication
+
+The matrix accumulator starts at positive zero. Adding two binary32 values
+under nearest-even can produce negative zero only when both are negative
+zero. Cancellation produces positive zero, and a nonzero exact sum is at
+least one subnormal unit. Replacing a product's negative zero with positive
+zero therefore cannot change the ordered dot product. The native shaders
+omit that sign repair and retain separately rounded operations, denormal
+guards and canonical NaN storage.
+
+The M1 Pro comparisons reused input and output buffers at both sizes.
+Vulkan alternated the baseline and candidate per submission after four
+warmups, with 129 measured submissions per image and three trials. The
+direct Metal control computed one output per thread with the same ordered
+operations and exact fallback, using 64 threads per workgroup. It took 57
+samples per trial after eight warmups. The reported times are medians of
+the three trial medians from submission through completion. The normal
+inputs repeated the values 1/16 through 8/16 in row-major storage. The
+mixed input replaced regularly spaced words with positive and negative
+zero, the smallest subnormal and normal values of both signs, the
+largest finite values, infinities, and quiet and signaling NaNs. Every
+result word matched an independent, separately rounded CPU oracle in
+each trial. The baseline and candidate images came from building
+`runtime/tests/gpu_runtime/numerical_matmul.lin` with `-O3 --keep` and
+selecting the emitted guarded explicit-FMA matrix image.
+
+| Matrix input | Baseline Vulkan (ms) | Candidate Vulkan (ms) | Matched one-output Metal (ms) |
+| --- | ---: | ---: | ---: |
+| 256 × 256, normal | 0.570 | 0.538 | 0.459 |
+| 256 × 256, mixed | 0.588 | 0.562 | 0.480 |
+| 512 × 512, normal | 2.481 | 2.273 | 2.203 |
+| 512 × 512, mixed | 2.388 | 2.319 | 2.262 |
+
+At 512 × 512, rewriting the captured Metal loop as a conventional counted
+loop left normal device time essentially unchanged at 2.164 ms versus
+2.165 ms. Omitting product-sign repair alone reduced it to 1.937 ms.
+
+A strict Metal control then computed four independent outputs per thread,
+sharing loaded inputs and preserving the original order within each dot
+product. The 512 × 512 normal case measured 1.724 ms through completion,
+with trial p90s of 1.741–1.849 ms. Shared workgroup tiles measured
+1.753 ms. In a mixed-input trial the respective completion times rose to
+3.581 and 3.867 ms, versus 2.262 ms for the one-output control. All
+262,144 outputs matched the CPU in each case. The one-output comparison
+isolates lowering overhead. The four-output comparison still shows a
+normal-input gap, with a workload-dependent tradeoff for exceptional data.
+
+The emitted matrix regression and the hardware signed-zero case passed.
 The GPU gate completed all 444 steps and the GPU-disabled CPU gate
 completed all 154 steps.

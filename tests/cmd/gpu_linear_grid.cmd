@@ -14,7 +14,8 @@ X-axis workgroup limit.
   $ for image in matrix.gpu-*.guarded-fma.spv; do spirv-dis "$image" || exit; done > matrix-native.dis
   $ awk '$1 == "%linea_matmul" && $3 == "OpFunction" { body = 1 } body { print } /OpFunctionEnd/ { body = 0 }' matrix-native.dis > matrix-entry.dis
   $ grep -Eq 'OpVariable %_ptr_Function_float Function' matrix-entry.dis
-  $ grep -Eq 'OpFunctionCall %float %linea_guarded_f32_mul_unobserved_nan ' matrix-entry.dis
+  $ grep -Eq 'OpFunctionCall %float %linea_guarded_f32_mul_unobserved ' matrix-entry.dis
+  $ awk '/^%linea_native_f32_mul_unobserved = OpFunction / { body = 1 } /OpFunctionEnd/ { body = 0 } body && /OpBitwiseXor/ { bad = 1 } body && /OpFmaKHR/ { found = 1 } END { exit (bad || !found) }' matrix-native.dis
   $ grep -Eq 'OpFunctionCall %float %linea_guarded_f32_add_unobserved ' matrix-entry.dis
   $ test "$(grep -c 'OpIsNan ' matrix-entry.dis)" -eq 1
   $ linea build -O3 --keep "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_map.lin" -o map

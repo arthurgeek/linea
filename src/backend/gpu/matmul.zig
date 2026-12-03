@@ -17,13 +17,17 @@ pub fn write(w: *std.Io.Writer, profile: arithmetic.Profile) !void {
                 \\      spirv.Store "Function" %acc, %z : i32
             ),
             .step => if (native) {
+                // The accumulator starts at +0. Under nearest-even,
+                // binary32 addition can produce -0 only from two -0s.
+                // Any nonzero exact sum is at least one subnormal unit.
+                // The product's zero sign therefore cannot affect the sum.
                 const variant = if (profile == .guarded) "guarded" else "native";
                 try w.print(
                     \\        %x = spirv.Bitcast %a : i32 to f32
                     \\        %y = spirv.Bitcast %b : i32 to f32
                     \\        %product = spirv.FunctionCall @linea_{s}_f32_mul{s}(%x, %y) : (f32, f32) -> f32
                     \\        %sum = spirv.FunctionCall @linea_{s}_f32_add{s}(%old, %product) : (f32, f32) -> f32
-                , .{ variant, arithmetic.Observation.zero_sign.suffix(), variant, arithmetic.Observation.none.suffix() });
+                , .{ variant, arithmetic.Observation.none.suffix(), variant, arithmetic.Observation.none.suffix() });
             } else try w.writeAll(
                 \\        %product = spirv.FunctionCall @linea_f32_mul(%a, %b) : (i32, i32) -> i32
                 \\        %sum = spirv.FunctionCall @linea_f32_add(%old, %product) : (i32, i32) -> i32
