@@ -71,16 +71,12 @@ bench "Mandelbrot GPU" -> Result[bench.Measurement, FrameBenchmarkError] {
     defer let device = gpu.Device.open()?
     defer let axes = frame_coordinates(fractal.Viewport.initial(), size.width, size.height)?
     defer let coordinates = upload_coordinates(device, axes, size)?
-    let colors = make_palette()
-    var output: mem.Vec[Pixel] = mem.Vec.new()
-    defer release_pixel_rows(output)
-    resize_view_pixels(&output, size.width * size.height)?
+    let kernel = frame_kernel(fractal.Viewport.initial(), size, false)
+    defer var output: mem.Vec[UInt8] = mem.Vec.new()
     .Ok(
         bench.try_iter(
-            inout [inout output, coordinates, colors] |_iteration| -> Result[(), DemoError] {
-                defer let image = coordinates.real.zip_with(coordinates.imaginary, fractal.visible_escape_rounds)?
-                defer let counts = gpu.download(image)?
-                color_frame(&output, counts, colors)?
+            inout [inout output, coordinates, kernel] |_iteration| -> Result[(), DemoError] {
+                let _ = fill_gpu_frame(&output, coordinates, kernel)?
                 let _ = bench.black_box(output.as_slice())
                 .Ok(())
             },

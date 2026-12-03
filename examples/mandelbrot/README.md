@@ -28,11 +28,12 @@ nix develop -c linea bench -O3 examples/mandelbrot
 
 Each mode generates the same 640 × 360 RGBA image at the initial viewport.
 The benchmark reuses the coordinates and includes coloring and GPU readback.
+The Vulkan shader computes both the escape count and the palette lookup.
 SDL upload and presentation are outside the measurement.
 
 | Renderer | Time per frame, median of three runs on an eight-core Apple M1 Pro |
 | --- | ---: |
-| Sequential CPU | 11.322 ms |
-| Parallel CPU | 2.398 ms |
-| SIMD | 1.292 ms |
-| GPU (Vulkan via MoltenVK) | 2.796 ms |
+| Sequential CPU | 8.333 ms |
+| Parallel CPU | 1.871 ms |
+| SIMD | 1.110 ms |
+| GPU (Vulkan via MoltenVK) | 0.361 ms |

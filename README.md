@@ -238,7 +238,7 @@ let batches: UInt64 = 1
 let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
 ```
 
-**11.322 ms per frame** on one CPU thread.
+**8.333 ms per frame** on one CPU thread.
 
 **Distribute the rows across CPUs.** Open a pool sized to the available
 processors and give it row batches. The render call stays the same.
@@ -252,7 +252,7 @@ processors and give it row batches. The render call stays the same.
   let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
 ```
 
-**2.398 ms per frame** with parallel CPU, **4.72× as fast** as one thread.
+**1.871 ms per frame** with parallel CPU, **4.45× as fast** as one thread.
 
 **Add SIMD.** Borrow the same coordinates with an `@simd` request.
 
@@ -262,9 +262,9 @@ processors and give it row batches. The render call stays the same.
 + let timing = fill_frame_views(&target, *requested, colors, size, batches, kernel, execution)
 ```
 
-The parallel renderer gained a **1.86× speedup** just by adding `@simd`,
-going from **2.398 ms to 1.292 ms per frame**. Together, parallelism and SIMD delivered
-an **8.76× speedup** over sequential CPU.
+The parallel renderer gained a **1.69× speedup** just by adding `@simd`,
+going from **1.871 ms to 1.110 ms per frame**. Together, parallelism and SIMD
+delivered a **7.51× speedup** over sequential CPU.
 
 **Move the same calculation from CPU to GPU.** With one real and one
 imaginary coordinate per pixel, the CPU tensor version reads:
@@ -277,8 +277,8 @@ defer let image = real.zip_with(imaginary, fractal.visible_escape_rounds)?
 let counts = image.values()
 ```
 
-Choose device storage to run that same `zip_with` call on Vulkan. Download
-the result when the CPU needs the escape counts for coloring.
+Choose device storage to run that same `zip_with` call on Vulkan. The download
+makes the escape counts available to the host.
 
 ```diff
 - let storage = mem.system()
@@ -291,7 +291,9 @@ the result when the CPU needs the escape counts for coloring.
 + let counts = host.as_slice()
 ```
 
-**2.796 ms per frame** with Vulkan, including readback and coloring.
+The interactive renderer uses the same escape function in a palette lookup
+and downloads finished RGBA pixels from Vulkan. The same 640 × 360 image
+took **0.361 ms per frame**, including GPU readback.
 
 ![Mandelbrot running in CPU SIMD mode at 1920 × 1536](examples/mandelbrot/mandelbrot.png)
 

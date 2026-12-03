@@ -2283,7 +2283,7 @@ independent subarray copy on hardware. The dynamic lookup cases exercise
 all arithmetic profiles and reject a function with an unproved index.
 
 These measurements omit upload to a display texture and presentation.
-The Mandelbrot renderer still consumes Float32 counts on the host.
+At this point Mandelbrot consumed Float32 counts on the host.
 The existing renderer emitted the same 11 SPIR-V images byte for byte and
 all seven 1920 × 1536 captures matched the serial renderer. Over 360 newly
 computed presentations per viewport on the 120 Hz display, the rate was
@@ -2291,3 +2291,56 @@ computed presentations per viewport on the 120 Hz display, the rate was
 with it on. The maximum-zoom boundary reached 119.974 and 119.960 FPS,
 respectively. The GPU gate passed 452 steps and the GPU-disabled CPU gate
 passed 154.
+
+### Fused Mandelbrot coloring
+
+The production Vulkan path calls the existing escape functions and reads
+the same packed RGBA palette on the device. The compiler proves the
+Float32 count fits the integer conversion and independently proves the
+table index. Its replay path can read the table even when a speculative
+loop exits early. The application downloads one owned snapshot of the
+finished RGBA bytes and hands it to SDL.
+
+A matched test at 1920 × 1536 held each viewport fixed and selected the
+same ordinary escape body with analytic interior shortcuts for all paths.
+Inputs stayed resident. Timing starts before output reservation and ends
+with RGBA in a reusable caller-owned host buffer. Each viewport and path
+had six warmups and 65 consecutive measured frames in each of three trials.
+Vulkan and direct Metal alternated order across trials. Metal ran the
+captured strict arithmetic shader with the same recurrence and palette.
+Both paths matched the independent serial RGBA reference at all seven
+viewports. Texture upload and presentation are outside this comparison.
+
+| Viewport | Vulkan counts and host coloring (ms) | Fused Vulkan median / p90 (ms) | Matched Metal median / p90 (ms) |
+| --- | ---: | ---: | ---: |
+| Reset | 1.883 | 0.905 / 0.920 | 0.870 / 0.931 |
+| Boundary 4× | 1.901 | 0.880 / 0.898 | 0.848 / 0.924 |
+| Boundary 16× | 1.974 | 0.981 / 1.002 | 0.941 / 1.014 |
+| Boundary 100× | 2.382 | 1.393 / 1.437 | 1.392 / 1.424 |
+| Boundary 2,400× | 2.955 | 1.988 / 2.014 | 1.968 / 1.989 |
+| Interior 2,400× | 1.799 | 0.772 / 0.788 | 0.739 / 0.878 |
+| Exterior 2,400× | 1.805 | 0.782 / 0.797 | 0.746 / 0.763 |
+
+The table reports medians across trials. The fused medians were 0.1–4.8%
+above matched Metal. At reset and the maximum-zoom boundary, eliminating
+the host coloring path saved 0.978 ms and 0.967 ms, respectively.
+
+The production window was measured separately at the same native size on
+the 120 Hz display. Two alternating trials per synchronization setting
+counted 360 completed presentations of newly computed frames after six
+warmups per viewport and build. This includes texture upload and SDL
+presentation. All seven checked-runtime captures matched the serial
+renderer byte for byte.
+
+| SDL synchronization | Previous build, all views (FPS) | Fused build, all views (FPS) | Fused build, 2,400× boundary (FPS) |
+| --- | ---: | ---: | ---: |
+| Off | 119.800–120.023 | 119.224–120.039 | 119.860–120.005 |
+| On | 117.352–120.032 | 119.581–120.004 | 119.997–120.004 |
+
+The fused boundary presentation interval p90 was 9.02–9.18 ms with
+synchronization off and 9.07–9.13 ms with it on. At 640 × 360 the public
+application benchmark measured 0.361 ms median for the Vulkan renderer
+with owned RGBA readback, before texture upload and presentation.
+The focused conversion and device image checks passed. The GPU gate
+passed 454 steps, the GPU-disabled CPU gate passed 154, and all 18
+Mandelbrot package tests passed with checked storage and skips disabled.

@@ -332,6 +332,14 @@ impl[B: mem.GpuResidentBuffer, let rank: UInt64] WordTensor[B, rank] {
     pub fn dimensions(self: Self) -> [UInt64; rank] {
         copy(self.shape)
     }
+
+    /// Copy the four native-order bytes of each word into an owned snapshot.
+    pub fn download_bytes(self: Self) -> Result[mem.Vec[UInt8, mem.SystemAllocator], GpuError] {
+        match mem._gpu_download_bytes(self.data.buffer) {
+            Ok(bytes) => .Ok(bytes),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
 }
 
 impl[B: mem.GpuResidentBuffer, let rank: UInt64] Release for WordTensor[B, rank] {

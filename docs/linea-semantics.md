@@ -7572,8 +7572,9 @@ Float32 tensors of equal shape and a binary body returning UInt32. It
 returns a completed `gpu.WordTensor` with the input dimensions and the
 left input's allocation domain. `gpu.download_words` copies that result to
 an owned host vector of UInt32, which can outlive the device allocation
-or its arena. The current profile admits Float32 arithmetic and
-comparisons, Boolean operations, local loads and stores, conditionals, loops,
+or its arena. A word tensor's `download_bytes()` copies its four native-order
+bytes per element into an owned byte vector. The current profile admits
+Float32 arithmetic and comparisons, Boolean operations, local loads and stores, conditionals, loops,
 early returns and statically named calls whose complete reachable call graph
 is admitted. Float32 and UInt32 bit reinterpretations preserve every bit.
 Internal helpers can pass, return and compare the resulting UInt32 values.
