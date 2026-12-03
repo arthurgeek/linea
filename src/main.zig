@@ -66,6 +66,7 @@ comptime {
     _ = @import("backend/lane_functions.zig");
     _ = @import("backend/lane_vector.zig");
     _ = @import("backend/floating.zig");
+    _ = @import("backend/address_bounds.zig");
     _ = @import("backend/state_transfer.zig");
     _ = @import("backend/lane_induction.zig");
     _ = @import("backend/bulk.zig");

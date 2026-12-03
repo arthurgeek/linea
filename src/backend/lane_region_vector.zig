@@ -4,6 +4,8 @@ const mir = @import("../mir/mir.zig");
 const regions = @import("lane_regions.zig");
 const lanes = @import("lane_functions.zig");
 const bulk = @import("bulk.zig");
+const floating = @import("floating.zig");
+const address_bounds = @import("address_bounds.zig");
 const Allocator = std.mem.Allocator;
 const TypeId = @import("../sema/types.zig").TypeId;
 
@@ -55,7 +57,7 @@ pub fn supportsInterleaving(module: *const mir.Module, selection: Selection) boo
 
 pub const ExactCount = struct {
     conversion: mir.InstId,
-    maximum: u32,
+    range: floating.ExactCountRange,
 
     pub fn provesIndex(self: ExactCount, f: *const mir.Mir, region: regions.Region, check: mir.InstId) bool {
         const effect = f.checkOf(check);
@@ -63,11 +65,9 @@ pub const ExactCount = struct {
     }
 
     pub fn provesComparison(self: ExactCount, f: *const mir.Mir, region: regions.Region, id: mir.InstId) bool {
-        if (f.tagOf(id) != .cmp_lt) return false;
-        const comparison = f.binaryOf(id);
-        if (f.tagOf(comparison.rhs) != .constant or f.typeOf(comparison.rhs) != .u64) return false;
-        const index = region.loads[comparison.lhs.index()] orelse comparison.lhs;
-        return index == self.conversion and self.maximum < f.constantOf(comparison.rhs);
+        const comparison = address_bounds.UnsignedLimit.fromComparison(f, id) orelse return false;
+        const index = region.loads[comparison.operand.index()] orelse comparison.operand;
+        return index == self.conversion and self.range.max < comparison.exclusive;
     }
 };
 
@@ -92,9 +92,9 @@ pub fn exactCount(module: *const mir.Module, selection: Selection) ?ExactCount {
             std.mem.indexOfScalar(mir.InstId, refs.args, call) != null) return null;
     };
     const functions = &selection.report.functions.?;
-    const maximum = vector.pairedCountMaximum(module, functions, functions.roots[0]) orelse return null;
-    if (maximum > f.typeOf(conversion).bounds().?.max) return null;
-    return .{ .conversion = conversion, .maximum = maximum };
+    const range = vector.pairedCountRange(module, functions, functions.roots[0]) orelse return null;
+    if (!range.fitsInteger(f.typeOf(conversion))) return null;
+    return .{ .conversion = conversion, .range = range };
 }
 
 pub const Stages = struct {

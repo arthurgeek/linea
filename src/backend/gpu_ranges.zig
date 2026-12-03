@@ -42,7 +42,9 @@ pub const Ranges = struct {
                 const ty = mir.typeOf(id);
                 if (mir.tagOf(id) == .float_to_int and (ty == .u32 or ty == .u64)) {
                     if (try proof.counts.operand(proof.function, mir.unaryOf(id))) |range| {
-                        item.* = if (range.min == range.max) Interval.constant(range.min) else .{ .min = range.min, .max = range.max };
+                        if (range.fitsInteger(ty)) {
+                            item.* = if (range.min == range.max) Interval.constant(range.min) else .{ .min = range.min, .max = range.max };
+                        }
                     }
                     continue;
                 }

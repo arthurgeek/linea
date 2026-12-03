@@ -4,6 +4,7 @@
 const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const control_flow = @import("../mir/control_flow.zig");
+const address_bounds = @import("address_bounds.zig");
 const local_values = @import("../mir/local_values.zig");
 const induction = @import("lane_induction.zig");
 const transfer = @import("state_transfer.zig");
@@ -90,21 +91,18 @@ pub fn checkedArrayIndex(f: *const mir.Mir, instructions: []const mir.InstId, po
 }
 
 fn checkedArrayAddress(f: *const mir.Mir, instructions: []const mir.InstId, position: usize, address: mir.InstId, bytes: u64, extent: u64) ?CheckedArrayIndex {
-    if (position < 3 or bytes == 0 or bytes > extent or @rem(extent, bytes) != 0 or
-        f.tagOf(address) != .field_addr) return null;
+    if (position < 3 or bytes == 0 or !address_bounds.fitsByteInterval(0, bytes, extent) or
+        @rem(extent, bytes) != 0 or f.tagOf(address) != .field_addr) return null;
     const check_id = instructions[position - 3];
     if (!boundsCheck(f, check_id)) return null;
-    const check = f.checkOf(check_id);
-    if (f.tagOf(check.value) != .cmp_lt) return null;
-    const comparison = f.binaryOf(check.value);
-    if (f.typeOf(comparison.lhs) != .u64 or f.tagOf(comparison.rhs) != .constant or
-        f.typeOf(comparison.rhs) != .u64 or f.constantOf(comparison.rhs) != extent / bytes) return null;
+    const comparison = address_bounds.UnsignedLimit.fromComparison(f, f.checkOf(check_id).value) orelse return null;
+    if (comparison.exclusive != extent / bytes) return null;
     const offset = f.fieldAddrOf(address).offset;
     if (instructions[position - 1] != offset or f.tagOf(offset) != .mul or f.typeOf(offset) != .u64) return null;
     const scale = f.binaryOf(offset);
-    if (scale.lhs != comparison.lhs or f.tagOf(scale.rhs) != .constant or f.typeOf(scale.rhs) != .u64 or
+    if (scale.lhs != comparison.operand or f.tagOf(scale.rhs) != .constant or f.typeOf(scale.rhs) != .u64 or
         f.constantOf(scale.rhs) != bytes) return null;
-    return .{ .index = comparison.lhs, .check = check_id };
+    return .{ .index = comparison.operand, .check = check_id };
 }
 
 pub fn boundsCheck(f: *const mir.Mir, id: mir.InstId) bool {
@@ -773,14 +771,11 @@ fn proveStaticReads(gpa: Allocator, scratch: Allocator, module: *const mir.Modul
             const ty = f.typeOf(address);
             if (ty.integerInfo() == null and !ty.isFloat()) continue;
             const base = f.fieldAddrOf(address).base;
-            if (f.tagOf(base) != .static_addr) continue;
-            const table = f.staticOf(base);
-            const array_ty = module.statics[table].ty;
-            if (f.typeOf(base) != array_ty) continue;
-            const array = module.types.get(array_ty);
+            const table = address_bounds.staticObject(module, f, base) orelse continue;
+            const array = module.types.get(table.ty);
             if (array != .array or array.array.element != ty) continue;
             const bytes = module.layoutOf(ty).size;
-            const extent = module.layoutOf(array_ty).size;
+            const extent = module.layoutOf(table.ty).size;
             const checked = checkedArrayAddress(f, instructions, position, address, bytes, extent) orelse continue;
             if (extent - bytes > std.math.maxInt(i64)) continue;
             if (sources.len == 0) {
@@ -790,7 +785,7 @@ fn proveStaticReads(gpa: Allocator, scratch: Allocator, module: *const mir.Modul
             sources[address.index()] = .{
                 .read = .{
                     .checked = checked,
-                    .table = table,
+                    .table = table.index,
                     .bytes = bytes,
                     .offset_bits = if (extent - bytes <= std.math.maxInt(i32)) 32 else 64,
                 },

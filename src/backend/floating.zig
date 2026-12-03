@@ -89,6 +89,13 @@ pub const ExactCountRange = struct {
     pub fn join(left: ExactCountRange, right: ExactCountRange) ExactCountRange {
         return .{ .min = @min(left.min, right.min), .max = @max(left.max, right.max) };
     }
+
+    /// The source values are already integral. Check that truncation leaves
+    /// them unchanged in the destination's mathematical integer domain.
+    pub fn fitsInteger(self: ExactCountRange, target: TypeId) bool {
+        const bounds = target.bounds() orelse return false;
+        return self.min >= bounds.min and self.max <= bounds.max;
+    }
 };
 pub fn floatType(bits: u8) []const u8 {
     return switch (bits) {
@@ -245,4 +252,15 @@ test "shared floating stored counts preserve an early initializer's bits" {
     try std.testing.expectEqual(@as(?u32, null), exactStoredCount(0.5));
     try std.testing.expectEqual(ExactCountRange.singleton(6), ExactCountRange.counter(6, 3));
     try std.testing.expectEqual(ExactCountRange{ .min = 2, .max = 6 }, ExactCountRange.counter(3, 6).join(.singleton(2)));
+}
+
+test "shared floating exact count range must fit the conversion target" {
+    const exact = ExactCountRange{ .min = 0, .max = 255 };
+    try std.testing.expect(exact.fitsInteger(.u8));
+    try std.testing.expect(!exact.fitsInteger(.i8));
+    try std.testing.expect(exact.fitsInteger(.u32));
+    try std.testing.expect(exact.fitsInteger(.u64));
+    try std.testing.expect(!exact.fitsInteger(.f32));
+    try std.testing.expect(!ExactCountRange.singleton(256).fitsInteger(.u8));
+    try std.testing.expect(ExactCountRange.singleton(127).fitsInteger(.i8));
 }

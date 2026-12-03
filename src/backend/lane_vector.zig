@@ -5,6 +5,7 @@ const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const lanes = @import("lane_functions.zig");
 const floating = @import("floating.zig");
+const address_bounds = @import("address_bounds.zig");
 const TypeId = @import("../sema/types.zig").TypeId;
 
 pub const ComputationError = std.mem.Allocator.Error || std.Io.Writer.Error;
@@ -103,7 +104,7 @@ pub fn canPairDivergent(module: *const mir.Module, report: *const lanes.Report, 
 
 /// A paired count may cross a wrapper as an integer only when the
 /// wrapper consumes it as a direct return and each other exit is an exact count.
-pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) ?u32 {
+pub fn pairedCountRange(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) ?floating.ExactCountRange {
     var count_range: ?floating.ExactCountRange = null;
     var current = root;
     while (pairStep(module, report, current)) |step| {
@@ -116,7 +117,7 @@ pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report
                 const initial = (induction.count_result orelse return null).initial;
                 if (induction.steps > speculation_budget) return null;
                 const counter: floating.ExactCountRange = .counter(initial, induction.limit);
-                return if (count_range) |known| counter.join(known).max else counter.max;
+                return if (count_range) |known| counter.join(known) else counter;
             },
             .call => |call| {
                 for (plan.blocks) |block| {
@@ -162,13 +163,11 @@ pub fn boundedPair(module: *const mir.Module, report: *const lanes.Report, root:
 
 pub const CountEpilogue = struct {
     conversion: mir.InstId,
-    maximum: u32,
+    range: floating.ExactCountRange,
 
     fn provesComparison(self: CountEpilogue, f: *const mir.Mir, id: mir.InstId) bool {
-        if (f.tagOf(id) != .cmp_lt) return false;
-        const cmp = f.binaryOf(id);
-        return cmp.lhs == self.conversion and f.tagOf(cmp.rhs) == .constant and
-            f.typeOf(cmp.rhs) == .u64 and self.maximum < f.constantOf(cmp.rhs);
+        const comparison = address_bounds.UnsignedLimit.fromComparison(f, id) orelse return false;
+        return comparison.admits(self.conversion, self.range.max);
     }
 
     pub fn removes(self: CountEpilogue, f: *const mir.Mir, id: mir.InstId) bool {
@@ -215,9 +214,9 @@ fn countEpilogue(module: *const mir.Module, report: *const lanes.Report, root: l
         }
     }
     if (conversion == .none) return null;
-    const maximum = pairedCountMaximum(module, report, call.callee) orelse return null;
-    if (maximum > (f.typeOf(conversion).bounds() orelse return null).max) return null;
-    return .{ .conversion = conversion, .maximum = maximum };
+    const range = pairedCountRange(module, report, call.callee) orelse return null;
+    if (!range.fitsInteger(f.typeOf(conversion))) return null;
+    return .{ .conversion = conversion, .range = range };
 }
 
 pub const PairedReduction = struct {

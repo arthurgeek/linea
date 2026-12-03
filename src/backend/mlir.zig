@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const floating = @import("floating.zig");
+const address_bounds = @import("address_bounds.zig");
 const gpu = @import("gpu.zig");
 const tracy = @import("../support/tracy.zig");
 const testing = std.testing;
@@ -1955,8 +1956,7 @@ fn redundantScaledCheck(mir: *const Mir, instructions: []const InstId, position:
         if (witness.kind != kind or witness.value != run[guard - 1] or
             mir.typeOf(run[guard]) != ty or mir.typeOf(witness.value) != ty) return false;
     }
-    const index = mir.binaryOf(run[0]);
-    if (mir.typeOf(index.lhs) != .u64 or mir.typeOf(index.rhs) != .u64) return false;
+    const index = address_bounds.unsignedLessOperands(mir, run[0]) orelse return false;
     const extent = mir.binaryOf(run[2]);
     const offset = mir.binaryOf(run[4]);
     if (extent.lhs != index.rhs or offset.lhs != index.lhs or extent.rhs != offset.rhs or
