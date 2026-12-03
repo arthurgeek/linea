@@ -1,0 +1,7 @@
+error[O-Move]: `plan` has already been moved
+  --> tests/gpu/prepared_pipeline_consumed_once.lin:13:25
+   |
+12 |     defer let _first = plan.complete().unwrap()
+   |                        ---- it was taken here
+13 |     defer let _second = plan.complete().unwrap()
+   |                         ^^^^ it was already taken, and a value is taken once
