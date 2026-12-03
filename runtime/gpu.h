@@ -13,8 +13,8 @@ void linea_gpu_close(unsigned long device);
 int linea_gpu_supports_int64(unsigned long device);
 /* Arena limits charge actual VkDeviceMemory commitments. Views are arena-owned;
  * reset/drop park until native pins detach, then invalidate every old view.
- * Empty views reserve one descriptor element, eight bytes on Int64-capable
- * devices and four bytes otherwise.
+ * Empty views reserve one descriptor element, eight bytes when the device
+ * supports a wide numerical profile and four bytes otherwise.
  * Failed transfers after reservation consume that space until reset. Dropping
  * an individual arena view is a no-op; the arena owns all view metadata. */
 long linea_gpu_arena_new(unsigned long device, unsigned long byte_limit);
@@ -88,13 +88,20 @@ struct linea_gpu_kernel {
  * upper 32 bits carry the classifier's minimum nonzero magnitude encoding
  * for calibration. The classifier itself certifies every tiled launch. */
 #define LINEA_GPU_KERNEL_CLASSIFIED_MATRIX 32ul
-/* Wide descriptors use homogeneous eight-byte storage elements. F64 requires
- * strict Float64 and Int64. I64 requires only Int64. Both carry one image. */
+/* Wide descriptors default to homogeneous eight-byte storage elements.
+ * F64 requires strict Float64 and uses Int64 for word storage or arithmetic
+ * unless F64_DIRECT is set. I64 requires only Int64. Both carry one image. */
 #define LINEA_GPU_KERNEL_F64 64ul
 #define LINEA_GPU_KERNEL_I64 128ul
 /* Independent input, right input and output byte strides occupy bytes 4–6
  * of kind. Unary entries repeat the input stride for the unused right binding. */
 #define LINEA_GPU_KERNEL_BINDING_WIDTHS 256ul
+/* A native precision conversion requires strict modes for both widths. */
+#define LINEA_GPU_KERNEL_MIXED_CONVERSION 512ul
+/* Float64 bindings use floating-point storage and the image has no Int64. */
+#define LINEA_GPU_KERNEL_F64_DIRECT 2048ul
+/* Elementwise entry points additionally carry 32- and 128-lane variants. */
+#define LINEA_GPU_KERNEL_WORKGROUP_VARIANTS 1024ul
 struct linea_gpu_image {
     const void *image;
     unsigned long bytes;

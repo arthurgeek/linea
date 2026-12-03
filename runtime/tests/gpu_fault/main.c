@@ -69,7 +69,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define HANDLE(type, id) ((type)(uintptr_t)(id))
 enum object_kind { INSTANCE=1, DEVICE, BUFFER, MEMORY, SHADER, SET_LAYOUT, PIPELINE_LAYOUT, PIPELINE, DESCRIPTOR_POOL, DESCRIPTOR_SET, COMMAND_POOL, COMMAND_BUFFER, FENCE };
 struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped, signaled; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending;
-    unsigned dispatch_count, dispatch_sets[3], dispatch_pipelines[3], indirect_buffer;
+    unsigned dispatch_count, dispatch_sets[3], dispatch_pipelines[3], indirect_buffer, local_width;
     VkBufferUsageFlags usage;
 };
 struct fake_state {
@@ -94,12 +94,13 @@ struct fake_state {
     unsigned features_queries;
     unsigned controls_queries;
     uint32_t shader_bound;
-    uint32_t group_limit_x, group_limit_y, dispatched_x, dispatched_y;
+    uint32_t group_limit_x, group_limit_y, dispatched_x, dispatched_y, max_local_width, launched_width;
     unsigned classifier_reject, indirect_calls;
     int hold_matrix_recording, matrix_recorded, resume_matrix_recording;
     unsigned queue_submits;
     uint32_t storage_limit;
     uint64_t plan_clock, regular_ns, classified_ns, matrix_observation_ns, matrix_pipeline_ns;
+    uint64_t local_ns[3];
     size_t shader_bytes;
     int standard_only, pinned_only;
     int library_live, fail_loader, no_devices, unsuitable_device, no_queues, no_host_memory;
@@ -420,9 +421,11 @@ static void wide_images(void) {
         state.preserve_denorm64 = devices[i].denorm;
         long d = device(), a = buffer(d), b = buffer(d);
         REQUIRE(linea_gpu_supports_int64((unsigned long)d) == (devices[i].int64 != VK_FALSE));
-        REQUIRE(state.enabled_float64 == devices[i].enabled);
+        const VkBool32 direct = devices[i].float64 && devices[i].rte && devices[i].special && devices[i].denorm &&
+            (devices[i].version >= VK_API_VERSION_1_2 || devices[i].extension);
+        REQUIRE(state.enabled_float64 == direct);
         REQUIRE(state.enabled_int64 == devices[i].int64);
-        REQUIRE(state.enabled_float_extension == (devices[i].enabled && devices[i].extension));
+        REQUIRE(state.enabled_float_extension == (direct && devices[i].extension));
         struct linea_gpu_kernel image = {image_words, sizeof(image_words), LINEA_GPU_KERNEL_F64};
         long job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&image, 1);
         if (devices[i].enabled) {
@@ -435,6 +438,13 @@ static void wide_images(void) {
             REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
             linea_gpu_submission_drop((unsigned long)job);
         } else REQUIRE(job == -ENODEV && state.queue_submits == 0 && !state.shader_bound);
+        image.kind = LINEA_GPU_KERNEL_F64 | LINEA_GPU_KERNEL_BINDING_WIDTHS | LINEA_GPU_KERNEL_F64_DIRECT |
+            UINT64_C(0x0008080800000000);
+        job = linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&image, 1);
+        if (direct) {
+            REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+            linea_gpu_submission_drop((unsigned long)job);
+        } else REQUIRE(job == -ENODEV);
         owners(d, a, b, 0);
         clean();
     }
@@ -1464,7 +1474,7 @@ static void concurrent_host_access(void) {
 static void linear_dispatch_grid(void) {
     uint32_t x, y;
     const unsigned long max_groups = ceil_div(UINT32_MAX, gpu_workgroup_width);
-    REQUIRE(dispatch_grid(max_groups, 65535, 65535, 1, &x, &y));
+    REQUIRE(dispatch_grid(max_groups, 65535, 65535, 1, gpu_workgroup_width, &x, &y));
     REQUIRE((uint64_t)x * y == max_groups);
     REQUIRE(x <= 65535 && y <= 65535);
 
@@ -1677,6 +1687,33 @@ static void concurrent_device_loss(void) {
     linea_gpu_submission_drop((unsigned long)completed);
     clean();
 }
+static void calibrated_workgroup_width(void) {
+    const struct linea_gpu_kernel kernel = { image_words, sizeof(image_words), LINEA_GPU_KERNEL_WORKGROUP_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID };
+    const unsigned widths[] = {64, 32, 128};
+    for (unsigned capped = 0; capped < 2; ++capped) {
+        reset();
+        state.plan_clock = 1;
+        state.local_ns[0] = 90; state.local_ns[1] = 60; state.local_ns[2] = 15;
+        state.max_local_width = capped ? 32 : 128;
+        long d = device();
+        long input = linea_gpu_buffer_new((unsigned long)d, 161 * sizeof(uint32_t));
+        long output = linea_gpu_buffer_new((unsigned long)d, 161 * sizeof(uint32_t));
+        REQUIRE(input > 0 && output > 0);
+        for (unsigned trial = 0; trial < 14; ++trial) {
+            const unsigned count = trial == 13 ? 160 : 161;
+            const unsigned normal_width = trial < 12 ? widths[trial % 3] : (trial == 12 ? 128 : 64);
+            const unsigned width = capped ? 32 : normal_width;
+            state.dispatched_x = count / width + (count % width != 0);
+            long job = linea_gpu_map((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel, count);
+            REQUIRE(job > 0 && state.launched_width == width);
+            REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+            linea_gpu_submission_drop((unsigned long)job);
+        }
+        owners(d, input, output, 0);
+        clean();
+    }
+}
+
 static void dependent_submission(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
     for (unsigned loss = 0; loss < 2; ++loss) {
@@ -2120,6 +2157,7 @@ int main(int argc, char **argv) {
     matrix_evidence_across_submissions();
     dependent_submission();
     dependent_submission_empty_and_refused();
+    calibrated_workgroup_width();
     reuse_stress();
     if (!stress_only) {
         float_images(); fma_images(); wide_images(); wide_dispatch(); empty_wide_arena(); classified_matrix();

@@ -87,6 +87,16 @@ enum {
     matrix_probe_delay_limit = 8 * matrix_plan_trials,
 };
 
+enum { workgroup_plan_slots = 8, workgroup_variants = 3 };
+static const uint32_t workgroup_widths[workgroup_variants] = {gpu_workgroup_width, 32, 128};
+
+struct gpu_workgroup_plan {
+    unsigned long pipeline, columns;
+    uint32_t rows;
+    uint64_t elapsed[workgroup_variants][matrix_plan_samples], spent;
+    unsigned trials, winner;
+};
+
 struct gpu_matrix_key {
     unsigned long pipeline;
     uint32_t rows, inner, columns, minimum;
@@ -132,6 +142,9 @@ struct gpu_device {
     struct gpu_recording idle_recordings[recording_cache_slots];
     struct gpu_completion_worker *idle_worker;
     struct gpu_buffer *idle_result;
+    struct gpu_workgroup_plan workgroups[workgroup_plan_slots];
+    struct gpu_submission *workgroup_sample;
+    unsigned next_workgroup;
     struct gpu_matrix_plan matrix_plans[matrix_plan_slots];
     struct gpu_matrix_contents matrix_contents[matrix_content_slots];
     unsigned next_matrix_plan, next_matrix_content;
@@ -395,7 +408,7 @@ long linea_gpu_open(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = query_fma ? &controls2 : NULL };
     d->api.GetPhysicalDeviceFeatures2(d->physical, &features);
     d->shader_int64 = features.features.shaderInt64 != VK_FALSE;
-    d->f64_native = features.features.shaderFloat64 && d->shader_int64 &&
+    d->f64_native = features.features.shaderFloat64 &&
         controls.shaderRoundingModeRTEFloat64 && controls.shaderSignedZeroInfNanPreserveFloat64 &&
         controls.shaderDenormPreserveFloat64;
     if (!core_float_controls && (d->float_mode != f32_software || d->f64_native))
@@ -453,7 +466,7 @@ void linea_gpu_buffer_drop(unsigned long buffer) {
 /* Empty descriptors still need backing bytes, and an arena may lend the
  * same physical block to both narrow and wide tensor views. */
 static unsigned long storage_extent(const struct gpu_device *d, unsigned long bytes) {
-    return bytes ? bytes : (d->shader_int64 ? 8 : 4);
+    return bytes ? bytes : (d->shader_int64 || d->f64_native ? 8 : 4);
 }
 
 static long buffer_new_with_usage(unsigned long device, unsigned long bytes, unsigned long budget, VkBufferUsageFlags usage) {
@@ -703,6 +716,10 @@ struct gpu_submission {
     struct gpu_pipeline *tiled;
     struct gpu_buffer *dispatch_arguments;
     struct gpu_recording recording;
+    struct gpu_workgroup_plan *workgroup_plan;
+    uint64_t workgroup_started;
+    unsigned workgroup_count, workgroup_choice;
+    int workgroup_budget;
     struct gpu_matrix_plan *matrix_plan;
     struct gpu_matrix_contents matrix_content;
     uint64_t matrix_started;
@@ -900,6 +917,71 @@ static uint64_t matrix_median(const uint64_t samples[matrix_plan_samples]) {
     return left > middle ? left : middle;
 }
 
+/* Timings belong to a concrete pipeline and dispatch shape on this
+ * logical device. Each legal width warms once and times three requests.
+ * Overlap drops the measurement without invalidating an existing choice. */
+static unsigned workgroup_plan_begin(struct gpu_submission *s, unsigned long columns, uint32_t rows,
+                                     const unsigned legal[workgroup_variants], unsigned count) {
+    struct gpu_device *d = s->device;
+    if (count == 1 || !s->kernel->identity) return legal[0];
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    unsigned choice = legal[0];
+    struct gpu_workgroup_plan *plan = NULL;
+    for (unsigned i = 0; i < workgroup_plan_slots; ++i) {
+        struct gpu_workgroup_plan *candidate = &d->workgroups[i];
+        if (candidate->pipeline == s->kernel->identity && candidate->columns == columns && candidate->rows == rows) {
+            plan = candidate;
+            break;
+        }
+    }
+    const unsigned goal = (1 + matrix_plan_samples) * count;
+    if (plan && plan->trials == goal) {
+        choice = legal[plan->winner];
+    } else if (d->active_submissions == 1 && !atomic_load(&d->terminal)) {
+        if (!plan) {
+            plan = &d->workgroups[d->next_workgroup];
+            *plan = (struct gpu_workgroup_plan){ .pipeline = s->kernel->identity, .columns = columns, .rows = rows };
+            d->next_workgroup = (d->next_workgroup + 1) % workgroup_plan_slots;
+        }
+        unsigned trial = plan->trials % count;
+        const uint64_t cost = trial == 2 ? matrix_saturated_add(s->kernel->creation_ns, s->kernel->creation_ns) :
+            s->kernel->creation_ns;
+        const int budget = trial && plan->trials < count && plan->spent < cost;
+        s->workgroup_started = matrix_time();
+        if (s->workgroup_started) {
+            s->workgroup_plan = plan;
+            s->workgroup_count = count;
+            s->workgroup_choice = trial;
+            s->workgroup_budget = budget;
+            d->workgroup_sample = s;
+            if (!budget) choice = legal[trial];
+        }
+    }
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    return choice;
+}
+
+static void workgroup_plan_finish(struct gpu_submission *s, uint64_t finished) {
+    struct gpu_device *d = s->device;
+    if (d->workgroup_sample != s) return;
+    d->workgroup_sample = NULL;
+    if (finished <= s->workgroup_started || atomic_load(&d->terminal)) return;
+    struct gpu_workgroup_plan *plan = s->workgroup_plan;
+    const uint64_t interval = finished - s->workgroup_started;
+    if (s->workgroup_budget || !plan->trials) plan->spent = matrix_saturated_add(plan->spent, interval);
+    if (s->workgroup_budget) return;
+    const unsigned count = s->workgroup_count;
+    if (plan->trials >= count)
+        plan->elapsed[s->workgroup_choice][plan->trials / count - 1] = interval;
+    if (++plan->trials == (1 + matrix_plan_samples) * count) {
+        uint64_t best = matrix_median(plan->elapsed[0]);
+        for (unsigned i = 1; i < count; ++i) {
+            const uint64_t median = matrix_median(plan->elapsed[i]);
+            if (median < best) { best = median; plan->winner = i; }
+        }
+    }
+}
+
 static void matrix_validate_plan(struct gpu_matrix_plan *plan, uint64_t elapsed) {
     plan->validation[plan->validations++] = elapsed;
     if (plan->validations < matrix_plan_samples) return;
@@ -1016,6 +1098,7 @@ static void submission_detach(struct gpu_submission *s, int completed, uint64_t 
     if (!d->active_submissions) abort();
     --d->active_submissions;
     matrix_plan_finish(s, measured_end);
+    workgroup_plan_finish(s, measured_end);
     struct gpu_buffer *buffers[3] = {s->input, s->output, s->right};
     for (unsigned i = 0; i < 3; ++i) {
         if (!buffers[i]->in_flight) abort();
@@ -1060,6 +1143,9 @@ static int complete_submission(struct gpu_completion_worker *worker, struct gpu_
         s->status = r == VK_SUCCESS ? 0 : gpu_error(r);
         if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d);
     }
+    /* Both recordings have the same timed boundary. Classifier readback
+     * and dependency settlement qualify the result outside that interval. */
+    const uint64_t measured_end = s->status == 0 && (s->matrix_started || s->workgroup_started) ? matrix_time() : 0;
     /* A successful fence can settle independently of device loss on
      * another fence, but a dependent output needs its predecessor too. */
     if (s->predecessor) {
@@ -1068,9 +1154,6 @@ static int complete_submission(struct gpu_completion_worker *worker, struct gpu_
         s->predecessor = NULL;
     }
     int completed = s->status == 0;
-    /* This fence bounds the same production work for both recordings.
-     * Reading the outcome qualifies a sample but adds no production time. */
-    const uint64_t measured_end = completed && s->matrix_started ? matrix_time() : 0;
     if (completed && s->matrix_inspect && !atomic_load(&d->terminal)) {
         /* A rejected classifier ran the regular kernel plus a scan. For
          * unchanged inputs that recording cannot eliminate any regular work. */
@@ -1080,7 +1163,7 @@ static int complete_submission(struct gpu_completion_worker *worker, struct gpu_
         if (inspected == 0)
             s->matrix_content.evidence = tiled_groups ? matrix_admitted : matrix_rejected;
     }
-    submission_detach(s, completed, measured_end);
+    submission_detach(s, completed, completed ? measured_end : 0);
     int retained = 0;
     if (completed) {
         if (pthread_mutex_lock(&d->references_lock) != 0) abort();
@@ -1224,7 +1307,7 @@ static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsign
         p = NULL;
     }
     if (!p) {
-        const uint64_t started = strcmp(entry, "linea_matmul") == 0 ? matrix_time() : 0;
+        const uint64_t started = matrix_time();
         result = make_pipeline(d, image, image_bytes, entry, &p);
         if (result == VK_SUCCESS) {
             const uint64_t finished = started ? matrix_time() : 0;
@@ -1247,7 +1330,7 @@ static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsign
 struct gpu_kernel_selection {
     const void *image;
     unsigned long bytes, input_bytes, right_bytes, output_bytes;
-    int linear_grid;
+    int linear_grid, tune_workgroup;
     uint32_t matrix_minimum;
 };
 
@@ -1259,13 +1342,13 @@ static unsigned long ceil_div(unsigned long count, unsigned long divisor) {
  * the rectangle to limit padding; near the address limit, power-of-two
  * rows divide the largest representable invocation count exactly. */
 static int dispatch_grid(unsigned long groups, uint32_t max_x, uint32_t max_y,
-                         int linear_grid, uint32_t *x, uint32_t *y) {
+                         int linear_grid, uint32_t width, uint32_t *x, uint32_t *y) {
     *y = 1;
     if (groups <= max_x) { *x = (uint32_t)groups; return 1; }
     if (!linear_grid || !max_x) return 0;
     unsigned long rows = ceil_div(groups, max_x);
     unsigned long columns = ceil_div(groups, rows);
-    const uint64_t max_groups = (UINT64_C(1) << 32) / gpu_workgroup_width;
+    const uint64_t max_groups = (UINT64_C(1) << 32) / width;
     if ((uint64_t)rows * columns > max_groups) {
         unsigned long rounded_rows = 1;
         while (rounded_rows < rows) rounded_rows *= 2;
@@ -1275,6 +1358,37 @@ static int dispatch_grid(unsigned long groups, uint32_t max_x, uint32_t max_y,
     if (rows > max_y) return 0;
     *x = (uint32_t)columns;
     *y = (uint32_t)rows;
+    return 1;
+}
+
+struct gpu_launch {
+    const char *entry;
+    uint32_t x, y;
+};
+
+static const char *const *workgroup_entries(const char *entry) {
+    static const char *const entries[][workgroup_variants] = {
+        { "linea_map", "linea_map_32", "linea_map_128" },
+        { "linea_uniform", "linea_uniform_32", "linea_uniform_128" },
+        { "linea_zip", "linea_zip_32", "linea_zip_128" },
+        { "linea_outer_words", "linea_outer_words_32", "linea_outer_words_128" },
+        { "linea_outer_words_flat", "linea_outer_words_flat_32", "linea_outer_words_flat_128" },
+    };
+    for (unsigned i = 0; i < sizeof(entries) / sizeof(*entries); ++i)
+        if (strcmp(entry, entries[i][0]) == 0) return entries[i];
+    return NULL;
+}
+
+static int dispatch_launch(struct gpu_device *d, const char *entry, unsigned long groups, uint32_t rows,
+                            int linear_grid, uint32_t width, struct gpu_launch *launch) {
+    const VkPhysicalDeviceLimits *limits = &d->properties.limits;
+    if (width > limits->maxComputeWorkGroupInvocations || width > limits->maxComputeWorkGroupSize[0]) return 0;
+    const uint32_t max_x = limits->maxComputeWorkGroupCount[0], max_y = limits->maxComputeWorkGroupCount[1];
+    launch->entry = entry;
+    if (!rows) return dispatch_grid(groups, max_x, max_y, linear_grid, width, &launch->x, &launch->y);
+    if (groups > max_x || rows > max_y) return 0;
+    launch->x = (uint32_t)groups;
+    launch->y = rows;
     return 1;
 }
 
@@ -1394,26 +1508,31 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     if (b->device != d || c->device != d || buffer_overlap(a, b) || buffer_overlap(c, b) ||
         a->offset % kernel.input_bytes || b->offset % kernel.output_bytes || c->offset % kernel.right_bytes ||
         !kernel.image || kernel.bytes < 20 || kernel.bytes % 4 || (uintptr_t)kernel.image % 4) return -EINVAL;
-    uint32_t dispatch_x, dispatch_y;
+    struct gpu_launch launches[workgroup_variants];
+    unsigned legal[workgroup_variants], legal_count = 0;
+    const char *const *entries = kernel.tune_workgroup ? workgroup_entries(entry) : NULL;
+    unsigned long logical_columns = push_words[0];
+    if (entries && strcmp(entry, "linea_outer_words_flat") == 0)
+        logical_columns *= push_words[1];
+    const unsigned available = entries ? workgroup_variants : 1;
+    for (unsigned i = 0; i < available; ++i) {
+        const uint32_t width = workgroup_widths[i];
+        const unsigned long work = entries ? ceil_div(logical_columns, width) : groups;
+        if (dispatch_launch(d, entries ? entries[i] : entry, work, grid_rows, kernel.linear_grid, width, &launches[i]))
+            legal[legal_count++] = i;
+    }
+    if (!legal_count) return -EOVERFLOW;
+    const struct gpu_launch *launch = &launches[legal[0]];
     const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
     const uint32_t max_y = d->properties.limits.maxComputeWorkGroupCount[1];
-    if (grid_rows) {
-        if (groups > max_x || grid_rows > max_y) return -EOVERFLOW;
-        dispatch_x = (uint32_t)groups;
-        dispatch_y = grid_rows;
-    } else if (!dispatch_grid(groups, max_x, max_y, kernel.linear_grid, &dispatch_x, &dispatch_y)) {
-        return -EOVERFLOW;
-    }
-    if (d->properties.limits.maxComputeWorkGroupInvocations < gpu_workgroup_width ||
-        d->properties.limits.maxComputeWorkGroupSize[0] < gpu_workgroup_width) return -EOVERFLOW;
     uint32_t scan_x, scan_y, fast_x, fast_y;
     int classified = 0;
     if (kernel.matrix_minimum) {
         const unsigned long left_words = (unsigned long)push_words[1] * push_words[2];
         const unsigned long right_words = (unsigned long)push_words[2] * push_words[3];
         const unsigned long scan = left_words > right_words ? left_words : right_words;
-        classified = dispatch_grid(ceil_div(scan, gpu_workgroup_width), max_x, max_y, 1, &scan_x, &scan_y) &&
-            dispatch_grid(push_words[0] / matrix_cells_per_tile, max_x, max_y, 1, &fast_x, &fast_y);
+        classified = dispatch_grid(ceil_div(scan, gpu_workgroup_width), max_x, max_y, 1, gpu_workgroup_width, &scan_x, &scan_y) &&
+            dispatch_grid(push_words[0] / matrix_cells_per_tile, max_x, max_y, 1, gpu_workgroup_width, &fast_x, &fast_y);
     }
     struct gpu_buffer *buffers[3] = { a, b, c };
     struct gpu_submission *s = calloc(1, sizeof(*s));
@@ -1448,6 +1567,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
      * Publishing a write also separates the new input contents, even if
      * the submission later fails or reuses the same allocation. */
     d->matrix_sample = NULL;
+    d->workgroup_sample = NULL;
     b->content_identity = 0;
     s->result_identity = buffer_content_identity(d, b);
     for (unsigned i = 0; i < 3; ++i) {
@@ -1468,7 +1588,25 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     const int can_classify = classified;
     classified = 0;
     if (!groups) goto enqueue_worker;
-    GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, entry, &s->kernel));
+    GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, launch->entry, &s->kernel));
+    if (legal_count > 1) {
+        const unsigned choice = workgroup_plan_begin(s, logical_columns, grid_rows, legal, legal_count);
+        if (choice != legal[0]) {
+            struct gpu_pipeline *alternative;
+            r = acquire_pipeline(d, kernel.image, kernel.bytes, launches[choice].entry, &alternative);
+            if (r == VK_ERROR_DEVICE_LOST) { device_mark_lost(d); goto fail; }
+            if (r == VK_SUCCESS) {
+                pipeline_release(d, s->kernel);
+                s->kernel = alternative;
+                launch = &launches[choice];
+            } else {
+                if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+                workgroup_plan_finish(s, 0);
+                s->workgroup_started = 0;
+                if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+            }
+        }
+    }
     classified = can_classify && matrix_plan_begin(s, push_words, kernel.matrix_minimum);
 prepare:
     if (classified) {
@@ -1499,10 +1637,10 @@ prepare:
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
     if (classified) {
         record_classified_matrix(s, command, sets[1], sets[0], push_words, scan_x, scan_y,
-                                 fast_x, fast_y, dispatch_x, dispatch_y);
+                                 fast_x, fast_y, launch->x, launch->y);
     } else {
         bind_dispatch(d, command, s->kernel, sets[0], push_words, push_bytes);
-        d->api.CmdDispatch(command, dispatch_x, dispatch_y, 1);
+        d->api.CmdDispatch(command, launch->x, launch->y, 1);
     }
     VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
@@ -1652,7 +1790,12 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
     const unsigned long flags = kernel->kind & UINT32_MAX;
     const unsigned long wide = flags & wide_profiles;
     const int typed = !!(flags & LINEA_GPU_KERNEL_BINDING_WIDTHS);
-    const unsigned long kind = flags & ~(profiles | LINEA_GPU_KERNEL_LINEAR_GRID | wide_profiles | LINEA_GPU_KERNEL_BINDING_WIDTHS);
+    const int converts = !!(flags & LINEA_GPU_KERNEL_MIXED_CONVERSION);
+    const int direct_f64 = !!(flags & LINEA_GPU_KERNEL_F64_DIRECT);
+    const unsigned long kind = flags & ~(profiles | LINEA_GPU_KERNEL_LINEAR_GRID | wide_profiles |
+        LINEA_GPU_KERNEL_BINDING_WIDTHS | LINEA_GPU_KERNEL_MIXED_CONVERSION |
+        LINEA_GPU_KERNEL_WORKGROUP_VARIANTS | LINEA_GPU_KERNEL_F64_DIRECT);
+    if (kind == 2 && (flags & LINEA_GPU_KERNEL_WORKGROUP_VARIANTS)) return -EINVAL;
     const uint32_t payload = (uint32_t)(kernel->kind >> 32);
     const uint32_t minimum = typed ? 0 : payload;
     if (minimum && (kind != 2 || (flags & profiles) != profiles ||
@@ -1660,6 +1803,7 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
     if (kind > LINEA_GPU_KERNEL_ZIP_WORDS || !(allowed_kinds & (1u << kind))) return -EINVAL;
     if (wide && (wide == wide_profiles || (flags & profiles) || (!typed && kind == LINEA_GPU_KERNEL_ZIP_WORDS)))
         return -EINVAL;
+    if ((converts || direct_f64) && (!typed || wide != LINEA_GPU_KERNEL_F64)) return -EINVAL;
     unsigned long input_bytes = wide ? 8 : 4, right_bytes = input_bytes, output_bytes = input_bytes;
     if (typed) {
         if ((kind != 0 && kind != LINEA_GPU_KERNEL_ZIP_WORDS) || payload >> 24 || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX))
@@ -1671,7 +1815,8 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
             (output_bytes != 4 && output_bytes != 8) || (kind == 0 && input_bytes != right_bytes) ||
             (!wide && (input_bytes == 8 || right_bytes == 8 || output_bytes == 8))) return -EINVAL;
     }
-    if ((wide == LINEA_GPU_KERNEL_F64 && !d->f64_native) ||
+    if ((wide == LINEA_GPU_KERNEL_F64 && (!d->f64_native || (!direct_f64 && !d->shader_int64))) ||
+        (converts && d->float_mode != f32_native) ||
         (wide == LINEA_GPU_KERNEL_I64 && !d->shader_int64)) return -ENODEV;
     struct linea_gpu_image image = { kernel->image, kernel->bytes };
     uint32_t matrix_minimum = 0;
@@ -1690,7 +1835,8 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
     }
     *selected = (struct gpu_kernel_selection){ .image = image.image, .bytes = image.bytes,
         .input_bytes = input_bytes, .right_bytes = right_bytes, .output_bytes = output_bytes,
-        .linear_grid = !!(flags & LINEA_GPU_KERNEL_LINEAR_GRID), .matrix_minimum = matrix_minimum };
+        .linear_grid = !!(flags & LINEA_GPU_KERNEL_LINEAR_GRID),
+        .tune_workgroup = !!(flags & LINEA_GPU_KERNEL_WORKGROUP_VARIANTS), .matrix_minimum = matrix_minimum };
     return 0;
 }
 

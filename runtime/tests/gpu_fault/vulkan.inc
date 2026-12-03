@@ -22,7 +22,7 @@ static VkResult VKAPI_CALL fake_EnumeratePhysicalDevices(VkInstance instance, ui
 }
 static void VKAPI_CALL fake_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties) {
     (void)physicalDevice; (void)pProperties;
-    memset(pProperties, 0, sizeof(*pProperties)); pProperties->apiVersion = state.device_version ? state.device_version : VK_API_VERSION_1_1; pProperties->vendorID = 0x106b; pProperties->deviceType = state.unsuitable_device ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; pProperties->limits.maxStorageBufferRange = state.storage_limit ? state.storage_limit : 1048576; pProperties->limits.minStorageBufferOffsetAlignment = state.descriptor_align; pProperties->limits.nonCoherentAtomSize = state.atom; pProperties->limits.maxComputeWorkGroupCount[0] = state.group_limit_x; pProperties->limits.maxComputeWorkGroupCount[1] = state.group_limit_y; pProperties->limits.maxComputeWorkGroupInvocations = 64; pProperties->limits.maxComputeWorkGroupSize[0] = 64;
+    memset(pProperties, 0, sizeof(*pProperties)); pProperties->apiVersion = state.device_version ? state.device_version : VK_API_VERSION_1_1; pProperties->vendorID = 0x106b; pProperties->deviceType = state.unsuitable_device ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; pProperties->limits.maxStorageBufferRange = state.storage_limit ? state.storage_limit : 1048576; pProperties->limits.minStorageBufferOffsetAlignment = state.descriptor_align; pProperties->limits.nonCoherentAtomSize = state.atom; pProperties->limits.maxComputeWorkGroupCount[0] = state.group_limit_x; pProperties->limits.maxComputeWorkGroupCount[1] = state.group_limit_y; pProperties->limits.maxComputeWorkGroupInvocations = state.max_local_width ? state.max_local_width : 64; pProperties->limits.maxComputeWorkGroupSize[0] = state.max_local_width ? state.max_local_width : 64;
 }
 static void VKAPI_CALL fake_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *properties) {
     REQUIRE(properties->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
@@ -205,7 +205,18 @@ static void VKAPI_CALL fake_DestroyPipelineLayout(VkDevice device, VkPipelineLay
 static VkResult VKAPI_CALL fake_CreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkComputePipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
     (void)device; (void)pipelineCache; (void)createInfoCount; (void)pCreateInfos; (void)pAllocator; (void)pPipelines;
     lock_state(); state.plan_clock += state.matrix_pipeline_ns; unlock_state();
-    VkResult r = tick("CreateComputePipelines"); REQUIRE(createInfoCount == 1); *pPipelines = (r == VK_SUCCESS || state.partial_pipeline) ? HANDLE(VkPipeline, acquired(PIPELINE, 0)) : VK_NULL_HANDLE; return r;
+    VkResult r = tick("CreateComputePipelines");
+    REQUIRE(createInfoCount == 1);
+    *pPipelines = (r == VK_SUCCESS || state.partial_pipeline) ? HANDLE(VkPipeline, acquired(PIPELINE, 0)) : VK_NULL_HANDLE;
+    if (*pPipelines) {
+        const char *entry = pCreateInfos->stage.pName;
+        const size_t length = strlen(entry);
+        unsigned width = 64;
+        if (length >= 3 && strcmp(entry + length - 3, "_32") == 0) width = 32;
+        if (length >= 4 && strcmp(entry + length - 4, "_128") == 0) width = 128;
+        state.objects[ID(*pPipelines)].local_width = width;
+    }
+    return r;
 }
 static void VKAPI_CALL fake_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
     (void)device; (void)pipeline; (void)pAllocator;
@@ -337,6 +348,7 @@ static void VKAPI_CALL fake_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t 
     struct object *command = &state.objects[ID(commandBuffer)];
     REQUIRE(command->barriers == (command->indirect_buffer ? 2u : 1u));
     REQUIRE(groupCountX == state.dispatched_x && groupCountY == state.dispatched_y && groupCountZ == 1);
+    lock_state(); state.launched_width = state.objects[command->pipeline].local_width; unlock_state();
     if (command->indirect_buffer) {
         struct object *set = &state.objects[command->bound];
         REQUIRE(ID(set->bindings[1].buffer) == command->indirect_buffer);
@@ -431,8 +443,12 @@ static VkResult VKAPI_CALL fake_QueueSubmit(VkQueue queue, uint32_t submitCount,
     completion->bound = ID(*pSubmits->pCommandBuffers);
     pending_resources(ID(fence), 1);
     if (state.host_active) state.submit_host_overlap = 1;
-    if (state.plan_clock)
-        state.plan_clock += state.objects[completion->bound].indirect_buffer ? state.classified_ns : state.regular_ns;
+    if (state.plan_clock) {
+        const struct object *command = &state.objects[completion->bound];
+        const unsigned width = state.objects[command->pipeline].local_width;
+        if (state.local_ns[0]) state.plan_clock += state.local_ns[width == 32 ? 1 : (width == 128 ? 2 : 0)];
+        else state.plan_clock += command->indirect_buffer ? state.classified_ns : state.regular_ns;
+    }
     ++state.queue_submits;
     ++state.gpu_pending;
     unlock_state();
