@@ -5119,8 +5119,9 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
             32 | (@as(u64, @import("gpu/matmul.zig").classification_minimum) << 32)
         else
             0;
-        const tag = @as(u64, @intFromEnum(image.kind)) | 16 | @as(u64, if (variants) 4 else 0) |
-            @as(u64, if (fma_variants) 8 else 0) | matrix_tag;
+        const abi_kind = if (image.kind.isTyped()) image.kind.base() else image.kind;
+        const tag = @as(u64, @intFromEnum(abi_kind)) | 16 | @as(u64, if (variants) 4 else 0) |
+            @as(u64, if (fma_variants) 8 else 0) | matrix_tag | gpu.typedBindingTag(module, image);
         try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n    %field0 = llvm.insertvalue %kind, %empty[2] : {s}\n", .{ tag, descriptor });
         var last: usize = 0;
         for (parts, 0..) |part, i| {
@@ -5138,9 +5139,14 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         const selector = module.gpuSelector(kind);
         if (selector != .none) try writeGpuLookup(w, module, selector, kind, images, link_symbols);
     }
+    for (0..module.functions.len) |i| {
+        const id = FunctionId.at(@intCast(i));
+        if (module.typedGpuSelector(id)) |kind| try writeGpuLookup(w, module, id, kind, images, link_symbols);
+    }
 }
 
 fn gpuSelector(module: *const Module, id: FunctionId) bool {
+    if (module.typedGpuSelector(id) != null) return true;
     for (std.enums.values(gpu.Kind)) |kind| {
         if (id == module.gpuSelector(kind)) return true;
     }
@@ -5152,7 +5158,9 @@ fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId
     try writeCallee(w, module, link_symbols, selector);
     try w.writeAll(if (kind.base() == .matmul) "() -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
     for (images, 0..) |image, i| {
-        if (image.kind != kind) continue;
+        if (kind.isTyped()) {
+            if (!gpu.typedSelectorMatches(module, selector, image.function)) continue;
+        } else if (image.kind != kind) continue;
         if (kind.base() != .matmul) {
             try w.print("    %function{d} = func.constant @", .{i});
             try writeCallee(w, module, link_symbols, image.function);

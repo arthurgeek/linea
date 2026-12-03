@@ -2790,12 +2790,16 @@ Apple M1 Pro reporting Vulkan 1.2.350. It returned
 The signed-zero, infinity and NaN preservation property and the
 round-to-nearest-even property for Float64 both reported true.
 
-The current strict Float64 SPIR-V images use Int64 storage words even for
-an arithmetic kernel without division. They require `shaderFloat64`,
-`shaderInt64`, round-to-nearest-even, denormal preservation, and signed-zero,
-infinity and NaN preservation. Unsupported devices report `.Unavailable`
-for numerical dispatch. Float64 tensor allocation, transfer and raw readback
-use the storage layout independently of the numerical profile.
+Strict Float64 execution requires `shaderFloat64`, round-to-nearest-even,
+denormal preservation, and signed-zero, infinity and NaN preservation.
+Typed elementwise images use native floating-point storage when their
+callable needs no Int64 operations. Division and bit-exact Float64 negation
+still need `shaderInt64`, as do the homogeneous reduction and matrix profiles.
+Each typed tensor binding declares its own element width. Native precision
+conversions also require the preserving Float32 profile. Unsupported devices
+report `.Unavailable` for numerical dispatch. Float64 tensor allocation,
+transfer and raw readback use the storage layout independently of the
+numerical profile.
 
 Division uses a separately rounded integer implementation. On the M1 Pro,
 `zig build test-gpu-float64-division` executed its production helper in an
@@ -2817,6 +2821,10 @@ arguments and results exercise eight-byte private storage. Edge cases in
 reductions and matrix products have explicit expected bits. The M1 Pro
 validated these images and exercised the transfer and capability-refusal
 paths. The native differential execution still needs a capable device.
+Use `zig build test-gpu-mixed-native` to require execution of mixed-precision
+unary maps, binary maps and Cartesian maps. The general language gate always
+builds those images and reports a skip when the selected device lacks their
+arithmetic capabilities.
 [Vulkan device features](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html)
 [Vulkan floating-point controls](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html)
 

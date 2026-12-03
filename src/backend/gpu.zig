@@ -27,12 +27,26 @@ const arithmetic = @import("gpu/arithmetic.zig");
 const matmul = @import("gpu/matmul.zig");
 const reduction = @import("gpu/reduce.zig");
 const Word = @import("gpu/templates.zig").Word;
+const Bindings = @import("gpu/templates.zig").Bindings;
+const address_bounds = @import("address_bounds.zig");
 pub const Profile = arithmetic.Profile;
-pub const Source = struct { profile: Profile = .software, function: FunctionId, mlir: []const u8, kind: Kind = .map, format: Format = .spirv };
+pub const Source = struct {
+    profile: Profile = .software,
+    function: FunctionId,
+    mlir: []const u8,
+    kind: Kind = .map,
+    format: Format = .spirv,
+    strict_f64: bool = false,
+    mixed_conversion: bool = false,
+    int64_storage: bool = false,
+};
 pub const Image = struct {
     function: FunctionId,
     bytes: []const u8,
     kind: Kind = .map,
+    strict_f64: bool = false,
+    mixed_conversion: bool = false,
+    int64_storage: bool = false,
     guarded: ?[]const u8 = null,
     preserve: ?[]const u8 = null,
     guarded_fma: ?[]const u8 = null,
@@ -270,13 +284,64 @@ test "device arithmetic import signatures match the production helpers" {
 
 const Candidate = struct { function: FunctionId, kind: Kind };
 
+const ElementwiseSignature = struct {
+    left: TypeId,
+    right: TypeId,
+    result: TypeId,
+
+    fn ofFunction(function: *const Mir) ElementwiseSignature {
+        return .{ .left = function.locals[0], .right = if (function.param_count == 2) function.locals[1] else .unit, .result = function.return_type };
+    }
+
+    fn ofSelector(module: *const Module, selector: FunctionId) ElementwiseSignature {
+        const signature = module.types.get(module.functionOf(selector).signature).callable;
+        const body = module.types.get(module.types.callableParams(signature)[0].ty).callable;
+        const params = module.types.callableParams(body);
+        return .{ .left = params[0].ty, .right = if (params.len == 2) params[1].ty else .unit, .result = body.result };
+    }
+
+    fn word(ty: TypeId, int64_storage: bool) Word {
+        return if (ty != .f64) .narrow else if (int64_storage) .wide else .float64;
+    }
+
+    fn bindings(self: ElementwiseSignature, int64_storage: bool) Bindings {
+        const input = word(self.left, int64_storage);
+        return .{
+            .input = input,
+            .right = if (self.right == .unit) input else word(self.right, int64_storage),
+            .output = word(self.result, int64_storage),
+        };
+    }
+};
+
+pub fn typedBindingTag(module: *const Module, image: Image) u64 {
+    if (!image.kind.isTyped()) return 0;
+    const bindings = ElementwiseSignature.ofFunction(module.functionOf(image.function)).bindings(image.int64_storage);
+    return 256 | (@as(u64, bindings.input.bytes()) << 32) |
+        (@as(u64, bindings.right.bytes()) << 40) | (@as(u64, bindings.output.bytes()) << 48) |
+        (if (image.strict_f64) @as(u64, 64) else 0) | (if (image.mixed_conversion) @as(u64, 512) else 0) |
+        (if (image.strict_f64 and !image.int64_storage) @as(u64, 2048) else 0);
+}
+
+pub fn typedSelectorMatches(module: *const Module, selector: FunctionId, function: FunctionId) bool {
+    const body = module.functionOf(function);
+    return (body.param_count == 1 or body.param_count == 2) and
+        std.meta.eql(ElementwiseSignature.ofSelector(module, selector), ElementwiseSignature.ofFunction(body));
+}
+
 fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
+    var typed: std.AutoHashMapUnmanaged(ElementwiseSignature, Kind) = .empty;
+    defer typed.deinit(gpa);
+    for (0..module.functions.len) |i| {
+        const id = FunctionId.at(@intCast(i));
+        if (module.typedGpuSelector(id)) |kind| try typed.put(gpa, ElementwiseSignature.ofSelector(module, id), kind);
+    }
     var roots: std.AutoHashMapUnmanaged(FunctionId, void) = .empty;
     defer roots.deinit(gpa);
     var ordered: std.ArrayList(Candidate) = .empty;
     errdefer ordered.deinit(gpa);
     for (module.functions) |*f| {
-        for (f.insts.items(.tag), 0..) |tag, i| {
+        addresses: for (f.insts.items(.tag), 0..) |tag, i| {
             if (tag != .function_addr) continue;
             const target = f.functionOf(InstId.at(@intCast(i)));
             const body = module.functionOf(target);
@@ -287,8 +352,13 @@ fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
                 if (!std.mem.allEqual(TypeId, body.locals[0..arity], kind.inputType())) continue;
                 try roots.put(gpa, target, {});
                 try ordered.append(gpa, .{ .function = target, .kind = kind });
-                break;
+                continue :addresses;
             }
+            if (body.param_count != 1 and body.param_count != 2) continue;
+            const signature = ElementwiseSignature.ofFunction(body);
+            const kind = typed.get(signature) orelse continue;
+            try roots.put(gpa, target, {});
+            try ordered.append(gpa, .{ .function = target, .kind = kind });
         }
     }
     return ordered.toOwnedSlice(gpa);
@@ -333,7 +403,7 @@ const Address = struct {
         const capacity = module.layoutOf(storage).size;
         const alignment: u2 = if (element == .f64) 3 else 2;
         return !self.offset.empty and self.offset.alignment >= alignment and
-            @as(u64, self.offset.max) + module.layoutOf(ty).size <= capacity;
+            address_bounds.fitsByteInterval(self.offset.max, module.layoutOf(ty).size, capacity);
     }
 
     fn canCopy(source: Address, destination: Address, module: *const Module, f: *const Mir, ty: TypeId) bool {
@@ -437,8 +507,10 @@ fn addressFacts(gpa: std.mem.Allocator, module: *const Module, f: *const Mir, ra
             .call => if (aggregate(module, f.typeOf(inst))) {
                 address.* = .{ .buffer = .{ .returned = inst } };
             },
-            .static_addr => if (aggregate(module, f.typeOf(inst)) and numericElement(module, f.typeOf(inst)) == .u32) {
-                address.* = .{ .buffer = .{ .static = f.staticOf(inst) } };
+            .static_addr => {
+                const object = address_bounds.staticObject(module, f, inst) orelse continue;
+                if (aggregate(module, object.ty) and numericElement(module, object.ty) == .u32)
+                    address.* = .{ .buffer = .{ .static = object.index } };
             },
             .field_addr => {
                 const field = f.fieldAddrOf(inst);
@@ -485,6 +557,10 @@ const Plan = struct {
     module: *const Module,
     counts: count_ranges.Counts,
     input_type: TypeId = .f32,
+    typed: bool = false,
+    strict_f64: bool = false,
+    mixed_conversion: bool = false,
+    int64_storage: bool = false,
     functions: std.AutoHashMapUnmanaged(FunctionId, Body) = .empty,
     bodies: std.ArrayList(FunctionId) = .empty,
     checked_statics: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -548,9 +624,12 @@ const Plan = struct {
         return true;
     }
 
-    fn supportsFloat(self: *const Plan, ty: TypeId) bool {
+    fn supportsFloat(self: *Plan, ty: TypeId) bool {
         const element = numericElement(self.module, ty) orelse return true;
-        return !element.isFloat() or element == self.input_type;
+        if (!element.isFloat()) return true;
+        if (!self.typed and element != self.input_type) return false;
+        self.strict_f64 = self.strict_f64 or element == .f64;
+        return true;
     }
 
     fn prepare(self: *Plan, id: FunctionId) std.mem.Allocator.Error!?Body {
@@ -600,7 +679,16 @@ const Plan = struct {
                         } else if (!valueOfType(f, inst, f.locals[f.localOf(inst).index()]) or
                             (!scalar(ty) and indices.at(inst, inst) == null)) return null;
                     },
-                    .neg => if (!valueOfType(f, inst, self.input_type) or !valueOfType(f, f.unaryOf(inst), self.input_type)) return null,
+                    .neg => {
+                        const ty = f.typeOf(inst);
+                        if (!ty.isFloat() or !valueOfType(f, inst, ty) or !valueOfType(f, f.unaryOf(inst), ty)) return null;
+                        self.int64_storage = self.int64_storage or ty == .f64;
+                    },
+                    .float_extend, .float_truncate => {
+                        const from: TypeId, const to: TypeId = if (f.tagOf(inst) == .float_extend) .{ .f32, .f64 } else .{ .f64, .f32 };
+                        if (!self.typed or !valueOfType(f, inst, to) or !valueOfType(f, f.unaryOf(inst), from)) return null;
+                        self.mixed_conversion = true;
+                    },
                     .bit_cast => {
                         const input = f.unaryOf(inst);
                         const source = f.typeOf(input);
@@ -614,7 +702,8 @@ const Plan = struct {
                         if (!valueOfType(f, operands.lhs, ty) or !valueOfType(f, operands.rhs, ty)) return null;
                         if (ty.isFloat()) {
                             if (f.tagOf(inst) == .rem) return null;
-                        } else if (ty != .u64 or indices.at(inst, inst) == null) return null;
+                            self.int64_storage = self.int64_storage or (ty == .f64 and f.tagOf(inst) == .div);
+                        } else if ((ty != .u64 and ty != .u32) or indices.at(inst, inst) == null) return null;
                     },
                     .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                         const operands = f.binaryOf(inst);
@@ -801,22 +890,25 @@ fn writeEntryResult(w: *std.Io.Writer, result: TypeId, value: []const u8, bits: 
     try w.print("      return %{s} : i32\n", .{if (result == .f32) bits else value});
 }
 
-fn writeNativeEntry(w: *std.Io.Writer, root: FunctionId, kind: Kind) !void {
-    const binary = kind.arity() == 2;
-    const result = kind.bodyResult();
+fn writeNativeEntry(w: *std.Io.Writer, root: FunctionId, signature: ElementwiseSignature) !void {
+    const binary = signature.right != .unit;
+    const result = signature.result;
     try w.print("    func.func @linea_native_entry(%a: i32{s}) -> i32 {{\n", .{if (binary) ", %b: i32" else ""});
-    try w.writeAll("      %x = arith.bitcast %a : i32 to f32\n");
-    if (binary) try w.writeAll("      %y = arith.bitcast %b : i32 to f32\n");
-    try w.print("      %value = func.call @linea_dev{d}(%x{s}) : (f32{s}) -> {s}\n", .{
-        root.index(), if (binary) ", %y" else "", if (binary) ", f32" else "", gpuType(result, .guarded),
+    if (signature.left == .f32) try w.writeAll("      %x = arith.bitcast %a : i32 to f32\n");
+    if (signature.right == .f32) try w.writeAll("      %y = arith.bitcast %b : i32 to f32\n");
+    try w.print("      %value = func.call @linea_dev{d}(%{s}{s}) : ({s}", .{
+        root.index(),                                                         if (signature.left == .f32) "x" else "a",
+        if (!binary) "" else if (signature.right == .f32) ", %y" else ", %b", gpuType(signature.left, .guarded),
     });
+    if (binary) try w.print(", {s}", .{gpuType(signature.right, .guarded)});
+    try w.print(") -> {s}\n", .{gpuType(result, .guarded)});
     try writeEntryResult(w, result, "value", "bits");
     try w.writeAll("    }\n");
 }
 
-fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, kind: Kind, entry_qualified: bool) !void {
-    const binary = kind.arity() == 2;
-    const result = kind.bodyResult();
+fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, signature: ElementwiseSignature, entry_qualified: bool) !void {
+    const binary = signature.right != .unit;
+    const result = signature.result;
     const result_type = gpuType(result, .guarded);
     const second_argument = if (binary) ", %y" else "";
     const second_type = if (binary) ", f32" else "";
@@ -857,25 +949,29 @@ fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, kind: Kind, entry_qua
 }
 
 fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8, word: Word) !void {
+    return writeBoundEntry(gpa, w, template, name, Bindings.homogeneous(word));
+}
+
+fn writeBoundEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8, bindings: Bindings) !void {
     const calls = try std.mem.replaceOwned(u8, gpa, template, "spirv.FunctionCall @ROOT", "func.call @ROOT");
     defer gpa.free(calls);
     const entry = try std.mem.replaceOwned(u8, gpa, calls, "@ROOT", name);
     defer gpa.free(entry);
-    try word.write(w, entry);
+    try bindings.write(w, entry);
 }
 
-fn writeOuterEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, body: []const u8, symbol: []const u8, indices: []const u8, word: Word) !void {
+fn writeOuterEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, body: []const u8, symbol: []const u8, indices: []const u8, bindings: Bindings) !void {
     const named = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/outer.mlir"), "@ENTRY", symbol);
     defer gpa.free(named);
     const indexed = try std.mem.replaceOwned(u8, gpa, named, "    // LOAD_INDICES", indices);
     defer gpa.free(indexed);
-    try writeEntryTemplate(gpa, w, indexed, body, word);
+    try writeBoundEntry(gpa, w, indexed, body, bindings);
 }
 
 /// An unavailable device profile writes nothing. Its caller can preserve a
 /// host function without pretending that function has a device implementation.
 fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
-    if (kind.inputType() == .f64) return emitWide(plan, w, root, kind, projection, usage);
+    if (plan.strict_f64) return emitWide(plan, w, root, kind, projection, usage);
     const module = plan.module;
     const gpa = plan.gpa;
     if (projection) |view| {
@@ -886,7 +982,10 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     const staged = kind != .matmul;
     const launch = if (projection) |view| view.launch_support else true;
     const software = if (projection) |view| view.software_bodies else true;
-    const replay = projection == null and profile == .guarded and staged and try prepareReplay(plan);
+    const signature = if (staged) ElementwiseSignature.ofFunction(module.functionOf(root)) else undefined;
+    // The invocation-wide replay wrapper currently requires Float32 inputs.
+    const replay = projection == null and profile == .guarded and staged and signature.left == .f32 and
+        (signature.right == .unit or signature.right == .f32) and try prepareReplay(plan);
     var entry_arena = std.heap.ArenaAllocator.init(gpa);
     defer entry_arena.deinit();
     const entry_qualification = if (replay) blk: {
@@ -951,7 +1050,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             const body = plan.functions.get(id).?;
             try writeFunction(gpa, w, module, id, body, null, usage, profile, .entry_qualified, observed_bits.get(id).?, qualification.nanResults(id));
         };
-        try writeReplayWrapper(w, root, kind, entry_qualification != null);
+        try writeReplayWrapper(w, root, signature, entry_qualification != null);
     }
     if (profile != .software) {
         if (kind == .matmul and launch) {
@@ -996,7 +1095,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         defer name.deinit();
         try writeDeviceName(&name.writer, root, projection);
         const native_entry = profile != .software;
-        if (native_entry) try writeNativeEntry(w, root, kind);
+        if (native_entry) try writeNativeEntry(w, root, signature);
         const entry = if (native_entry) "@linea_native_entry" else name.written();
         const map_entry = if (replay) "@linea_replayed_kernel" else entry;
         if (kind == .reduce) {
@@ -1005,7 +1104,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         }
         switch (kind.base()) {
             .map => try writeEntryTemplate(gpa, w, @embedFile("gpu/map.mlir"), map_entry, .narrow),
-            .reduce, .zip_words => try writeBinaryEntries(gpa, w, map_entry, .narrow),
+            .reduce, .zip_words => try writeBinaryEntries(gpa, w, map_entry, Bindings.homogeneous(.narrow)),
             else => unreachable,
         }
     }
@@ -1023,22 +1122,44 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     return true;
 }
 
-fn writeBinaryEntries(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, word: Word) !void {
-    try writeEntryTemplate(gpa, w, @embedFile("gpu/zip.mlir"), entry, word);
+fn writeBinaryEntries(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, bindings: Bindings) !void {
+    try writeBoundEntry(gpa, w, @embedFile("gpu/zip.mlir"), entry, bindings);
     try writeOuterEntry(gpa, w, entry, "@linea_outer_words",
         \\    %column = spirv.CompositeExtract %ids[0 : i32] : vector<3xi32>
         \\    %row = spirv.CompositeExtract %ids[1 : i32] : vector<3xi32>
-    , word);
+    , bindings);
     try writeOuterEntry(gpa, w, entry, "@linea_outer_words_flat",
         \\    %index = spirv.FunctionCall @linea_dispatch_index(%ids) : (vector<3xi32>) -> i32
         \\    %column = spirv.UMod %index, %width : i32
         \\    %row = spirv.UDiv %index, %width : i32
-    , word);
+    , bindings);
 }
 
-fn writeWideModes(w: *std.Io.Writer, entry: []const u8) !void {
-    for ([_][]const u8{ "SignedZeroInfNanPreserve", "RoundingModeRTE", "DenormPreserve" }) |mode|
+fn writeWideModes(w: *std.Io.Writer, entry: []const u8, converts: bool) !void {
+    for ([_][]const u8{ "SignedZeroInfNanPreserve", "RoundingModeRTE", "DenormPreserve" }) |mode| {
         try w.print("  spirv.ExecutionMode @{s} \"{s}\", 64\n", .{ entry, mode });
+        if (converts) try w.print("  spirv.ExecutionMode @{s} \"{s}\", 32\n", .{ entry, mode });
+    }
+}
+
+fn writeMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, bindings: Bindings) !void {
+    const binary = signature.right != .unit;
+    try w.print("    func.func @linea_f64_entry(%a: {s}", .{bindings.input.ty()});
+    if (binary) try w.print(", %b: {s}", .{bindings.right.ty()});
+    try w.print(") -> {s} {{\n", .{bindings.output.ty()});
+    if (bindings.input == .wide) try w.writeAll("      %x = arith.bitcast %a : i64 to f64\n");
+    if (binary and bindings.right == .wide) try w.writeAll("      %y = arith.bitcast %b : i64 to f64\n");
+    try w.writeAll("      %value = func.call ");
+    try writeDeviceName(w, root, projection);
+    try w.print("(%{s}{s}) : ({s}", .{
+        if (bindings.input == .wide) "x" else "a",
+        if (!binary) "" else if (bindings.right == .wide) ", %y" else ", %b",
+        gpuType(signature.left, .software),
+    });
+    if (binary) try w.print(", {s}", .{gpuType(signature.right, .software)});
+    try w.print(") -> {s}\n", .{gpuType(signature.result, .software)});
+    if (bindings.output == .wide) try w.writeAll("      %bits = arith.bitcast %value : f64 to i64\n");
+    try w.print("      return %{s} : {s}\n    }}\n", .{ if (bindings.output == .wide) "bits" else "value", bindings.output.ty() });
 }
 
 fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, usage: *DeviceUsage) !bool {
@@ -1051,13 +1172,16 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
         for (plan.bodies.items) |id| any = any or view.definitions[id.index()];
         if (!any) return false;
     }
-    const vce = "#spirv.vce<v1.3, [Shader, Int64, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>";
+    const vce = if (plan.int64_storage)
+        "#spirv.vce<v1.3, [Shader, Int64, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>"
+    else
+        "#spirv.vce<v1.3, [Shader, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>";
     if (matrix) {
         try w.print("spirv.module Logical GLSL450 requires {s} {{\n", .{vce});
         if (launch) {
             try writeGlobals(w, kind);
             try matmul.writeFor(w, .software, .wide);
-            try writeWideModes(w, "linea_matmul");
+            try writeWideModes(w, "linea_matmul", false);
         }
         try w.writeAll("}\n");
         return true;
@@ -1066,7 +1190,9 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
     try w.writeAll("module {\n  gpu.module @linea_device");
     if (projection != null) try w.print("{d}", .{root.index()});
     try w.print(" attributes {{sym_visibility = \"private\", spirv.target_env = #spirv.target_env<{s}, #spirv.resource_limits<>>}} {{\n", .{vce});
-    if (launch) try writeGlobals(w, kind);
+    const signature = ElementwiseSignature.ofFunction(module.functionOf(root));
+    const bindings = signature.bindings(plan.int64_storage);
+    if (launch) try writeBoundGlobals(w, kind, bindings);
     var divides = false;
     for (plan.bodies.items) |id| {
         if (projection) |view| if (!view.definitions[id.index()]) continue;
@@ -1080,6 +1206,7 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
     }
     for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
     if (divides) try w.writeAll(@embedFile("gpu/float64_division.mlir"));
+    if (usage.helpers.count() != 0) try arithmetic.writeHelpers(w, .software);
     if (projection) |view| {
         if (launch) try usage.calls.put(gpa, root, {});
         for (plan.bodies.items) |id| {
@@ -1087,22 +1214,22 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
         }
     }
     if (launch) {
-        const binary = kind == .reduce_f64;
+        const binary = signature.right != .unit;
         const entry = "@linea_f64_entry";
-        try w.print("    func.func {s}(%a: i64{s}) -> i64 {{\n      %x = arith.bitcast %a : i64 to f64\n", .{ entry, if (binary) ", %b: i64" else "" });
-        if (binary) try w.writeAll("      %y = arith.bitcast %b : i64 to f64\n");
-        try w.writeAll("      %value = func.call ");
-        try writeDeviceName(w, root, projection);
-        try w.print("(%x{s}) : (f64{s}) -> f64\n      %bits = arith.bitcast %value : f64 to i64\n      return %bits : i64\n    }}\n", .{ if (binary) ", %y" else "", if (binary) ", f64" else "" });
+        try writeMixedEntry(w, root, projection, signature, bindings);
         if (binary) {
-            try reduction.writeFor(w, entry, .staged, .wide);
-            try writeEntryTemplate(gpa, w, @embedFile("gpu/uniform_map.mlir"), entry, .wide);
-            try writeBinaryEntries(gpa, w, entry, .wide);
-            for ([_][]const u8{ "linea_reduce", "linea_uniform", "linea_zip", "linea_outer_words", "linea_outer_words_flat" }) |symbol|
-                try writeWideModes(w, symbol);
+            if (kind == .reduce_f64) {
+                try reduction.writeFor(w, entry, .staged, .wide);
+                try writeEntryTemplate(gpa, w, @embedFile("gpu/uniform_map.mlir"), entry, .wide);
+                try writeWideModes(w, "linea_reduce", false);
+                try writeWideModes(w, "linea_uniform", false);
+            }
+            try writeBinaryEntries(gpa, w, entry, bindings);
+            for ([_][]const u8{ "linea_zip", "linea_outer_words", "linea_outer_words_flat" }) |symbol|
+                try writeWideModes(w, symbol, plan.mixed_conversion);
         } else {
-            try writeEntryTemplate(gpa, w, @embedFile("gpu/map.mlir"), entry, .wide);
-            try writeWideModes(w, "linea_map");
+            try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), entry, bindings);
+            try writeWideModes(w, "linea_map", plan.mixed_conversion);
         }
     }
     try w.writeAll("  }\n}\n");
@@ -1110,9 +1237,12 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
 }
 
 fn writeGlobals(w: *std.Io.Writer, kind: Kind) !void {
+    return writeBoundGlobals(w, kind, Bindings.homogeneous(if (kind.inputType() == .f64) .wide else .narrow));
+}
+
+fn writeBoundGlobals(w: *std.Io.Writer, kind: Kind, bindings: Bindings) !void {
     try w.writeAll(@embedFile("gpu/dispatch.mlir"));
-    const word: Word = if (kind.inputType() == .f64) .wide else .narrow;
-    try word.write(w, switch (kind.base()) {
+    try bindings.write(w, switch (kind.base()) {
         .map => @embedFile("gpu/globals.mlir"),
         .reduce, .zip_words => @embedFile("gpu/reduce_globals.mlir"),
         .matmul => @embedFile("gpu/matmul_globals.mlir"),
@@ -1515,6 +1645,22 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     }
                     try w.print("      %v{d} = arith.fptoui %{s}{d} : f32 to i32\n", .{ n, name, value });
                 },
+                .float_extend => try w.print(
+                    \\      %convert_input{0d} = arith.bitcast %v{1d} : i32 to f32
+                    \\      %converted{0d} = arith.extf %convert_input{0d} : f32 to f64
+                    \\      %convert_nan{0d} = spirv.IsNan %converted{0d} : f64
+                    \\      %canonical_nan{0d} = arith.constant 0x7FF8000000000000 : f64
+                    \\      %v{0d} = arith.select %convert_nan{0d}, %canonical_nan{0d}, %converted{0d} : f64
+                    \\
+                , .{ n, f.unaryOf(inst).index() }),
+                .float_truncate => try w.print(
+                    \\      %converted{0d} = arith.truncf %v{1d} : f64 to f32
+                    \\      %convert_nan{0d} = spirv.IsNan %converted{0d} : f32
+                    \\      %converted_bits{0d} = arith.bitcast %converted{0d} : f32 to i32
+                    \\      %canonical_nan{0d} = arith.constant 2143289344 : i32
+                    \\      %v{0d} = arith.select %convert_nan{0d}, %canonical_nan{0d}, %converted_bits{0d} : i32
+                    \\
+                , .{ n, f.unaryOf(inst).index() }),
                 .neg => {
                     const input = f.unaryOf(inst).index();
                     if (f.typeOf(inst) == .f64) {
@@ -1673,8 +1819,15 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
     }
     for (all.items) |root| {
         const matrix = root.kind.base() == .matmul;
-        const wide = root.kind.inputType() == .f64;
-        var plan: Plan = .{ .gpa = gpa, .module = module, .input_type = root.kind.inputType(), .counts = .{ .gpa = gpa, .module = module } };
+        var plan: Plan = .{
+            .gpa = gpa,
+            .module = module,
+            .input_type = root.kind.inputType(),
+            .typed = root.kind.isTyped(),
+            .strict_f64 = root.kind.inputType() == .f64,
+            .int64_storage = root.kind.inputType() == .f64,
+            .counts = .{ .gpa = gpa, .module = module },
+        };
         defer plan.deinit();
         if (!matrix and !try plan.admits(root.function)) continue;
         var usage: DeviceUsage = .{};
@@ -1685,9 +1838,18 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
             if (!try emit(&plan, &output.writer, root.function, root.kind, projection, profile, &usage)) break;
             const source = try output.toOwnedSlice();
             errdefer gpa.free(source);
-            try sources.append(gpa, .{ .profile = profile, .function = root.function, .kind = root.kind, .format = if (matrix) .spirv else .staging, .mlir = source });
+            try sources.append(gpa, .{
+                .profile = profile,
+                .function = root.function,
+                .kind = root.kind,
+                .format = if (matrix) .spirv else .staging,
+                .mlir = source,
+                .strict_f64 = plan.strict_f64,
+                .mixed_conversion = plan.mixed_conversion,
+                .int64_storage = plan.int64_storage,
+            });
             // Identity, integer-only and division-only bodies share one portable image.
-            if (projection != null or wide) break;
+            if (projection != null or plan.strict_f64) break;
             if (!matrix and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
         }
     }

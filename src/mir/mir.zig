@@ -726,6 +726,8 @@ pub const Module = struct {
     gpu_function: FunctionId = .none,
     gpu_reduce_function: FunctionId = .none,
     gpu_zip_words_function: FunctionId = .none,
+    gpu_unary_typed_decl: node.DeclId = .none,
+    gpu_binary_typed_decl: node.DeclId = .none,
     gpu_matmul_function: FunctionId = .none,
     gpu_function_f64: FunctionId = .none,
     gpu_reduce_function_f64: FunctionId = .none,
@@ -1037,10 +1039,21 @@ pub const Module = struct {
             .map_f64 => self.gpu_function_f64,
             .reduce_f64 => self.gpu_reduce_function_f64,
             .matmul_f64 => self.gpu_matmul_function_f64,
+            .map_typed, .zip_typed => .none,
         };
     }
 
+    pub fn typedGpuSelector(self: *const Module, id: FunctionId) ?types_mod.GpuSelectorKind {
+        if (id.index() >= self.origins.len) return null;
+        const declared = self.origins[id.index()].decl;
+        if (declared == .none) return null;
+        if (declared == self.gpu_unary_typed_decl) return .map_typed;
+        if (declared == self.gpu_binary_typed_decl) return .zip_typed;
+        return null;
+    }
+
     pub fn hasGpuSelectors(self: *const Module) bool {
+        if (self.gpu_unary_typed_decl != .none or self.gpu_binary_typed_decl != .none) return true;
         for (std.enums.values(types_mod.GpuSelectorKind)) |kind| {
             if (self.gpuSelector(kind) != .none) return true;
         }

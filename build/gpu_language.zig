@@ -4,6 +4,7 @@ const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_map.lin",
     "runtime/tests/gpu_runtime/numerical_bits.lin",
     "runtime/tests/gpu_runtime/numerical_words.lin",
+    "runtime/tests/gpu_runtime/numerical_heterogeneous.lin",
     "runtime/tests/gpu_runtime/numerical_wide.lin",
     "runtime/tests/gpu_runtime/numerical_static_words.lin",
     "runtime/tests/gpu_runtime/numerical_count_conversion.lin",
@@ -43,6 +44,10 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
     wide.addArgs(&.{ "--", "--require-native" });
     native_f64.dependOn(&wide.step);
+    const mixed = b.step("test-gpu-mixed-native", "Require strict mixed Float32 and Float64 tensor execution");
+    const mixed_run = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_heterogeneous.lin");
+    mixed_run.addArgs(&.{ "--", "--require-mixed" });
+    mixed.dependOn(&mixed_run.step);
     for (programs) |path| {
         const variants: usize = if (std.mem.endsWith(u8, path, "numerical_pipeline.lin")) 2 else 1;
         for (0..variants) |variant| {

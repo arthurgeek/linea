@@ -364,6 +364,8 @@ pub const RawAccesses = struct {
     gpu_zip_words_function: DeclId = .none,
     gpu_matmul_function: DeclId = .none,
     gpu_function_f64: DeclId = .none,
+    gpu_unary_typed: DeclId = .none,
+    gpu_binary_typed: DeclId = .none,
     gpu_reduce_function_f64: DeclId = .none,
     gpu_matmul_function_f64: DeclId = .none,
     /// `task.prepare`, `task.prepare_in`, `task.start` and `task.start_in`,
@@ -517,6 +519,8 @@ pub const RawAccesses = struct {
             .gpu_zip_words_function = rawAccessDecl(program, ast, "linea_gpu_zip_words_function", 1),
             .gpu_matmul_function = rawAccessDecl(program, ast, "linea_gpu_matmul_function", 0),
             .gpu_function_f64 = rawAccessDecl(program, ast, "linea_gpu_function_f64", 1),
+            .gpu_unary_typed = rawAccessDecl(program, ast, "linea_gpu_unary_typed", 1),
+            .gpu_binary_typed = rawAccessDecl(program, ast, "linea_gpu_binary_typed", 1),
             .gpu_reduce_function_f64 = rawAccessDecl(program, ast, "linea_gpu_reduce_function_f64", 1),
             .gpu_matmul_function_f64 = rawAccessDecl(program, ast, "linea_gpu_matmul_function_f64", 0),
             .task_unstarted = program.libraryDeclIn("task", "Unstarted") orelse .none,
@@ -701,7 +705,14 @@ pub const RawAccesses = struct {
     }
 
     pub fn selectsGpu(self: RawAccesses, d: DeclId) bool {
-        return self.gpuSelectorKind(d) != null;
+        return self.gpuSelectorKind(d) != null or self.typedGpuArity(d) != null;
+    }
+
+    pub fn typedGpuArity(self: RawAccesses, d: DeclId) ?u32 {
+        if (d == .none) return null;
+        if (d == self.gpu_unary_typed) return 1;
+        if (d == self.gpu_binary_typed) return 2;
+        return null;
     }
 
     pub fn contains(self: RawAccesses, d: DeclId) bool {

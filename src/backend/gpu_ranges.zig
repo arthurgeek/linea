@@ -78,13 +78,14 @@ pub const Ranges = struct {
     fn derive(self: *const Ranges, id: InstId) ?Interval {
         const mir = self.mir;
         const ty = mir.typeOf(id);
-        if (ty != .u64 and ty != .bool_) return null;
+        if (ty != .u32 and ty != .u64 and ty != .bool_) return null;
+        const word: Interval = .{ .min = 0, .max = std.math.maxInt(u32) };
         return switch (mir.tagOf(id)) {
             .constant => if (mir.constantOf(id) >= 0 and mir.constantOf(id) <= std.math.maxInt(u32)) Interval.constant(@intCast(mir.constantOf(id))) else null,
             .load => if (self.loops.counterBound(id, id)) |bound|
                 if (bound.max <= std.math.maxInt(u32)) .{ .min = 0, .max = @intCast(bound.max) } else null
-            else
-                null,
+            else if (ty == .u32) word else null,
+            .bit_cast, .call, .load_indirect => if (ty == .u32) word else null,
             .add,
             .sub,
             .mul,
@@ -115,8 +116,8 @@ pub const Ranges = struct {
                 if (value.empty or ty != mir.typeOf(check.value)) break :blk null;
                 const proven = switch (check.kind) {
                     // An exact UInt32 interval is also an exact UInt64 result.
-                    .overflow, .conversion_out_of_range => ty == .u64,
-                    .division_by_zero => ty == .u64 and value.min > 0,
+                    .overflow, .conversion_out_of_range => ty == .u64 or ty == .u32,
+                    .division_by_zero => (ty == .u64 or ty == .u32) and value.min > 0,
                     .index_out_of_bounds, .misaligned_access => ty == .bool_ and value.min == 1 and value.max == 1,
                     else => false,
                 };

@@ -222,6 +222,19 @@ pub fn verify(
         if (!try v.verify()) ok = false;
     }
     if (!ok) return false;
+    for (module.functions, 0..) |*function, i| {
+        const id = FunctionId.at(@intCast(i));
+        const kind = module.typedGpuSelector(id) orelse continue;
+        const signature = module.types.get(function.signature).callable;
+        if (!module.isExternal(id) or !module.types.validTypedGpuSelectorSignature(signature, kind.arity().?, null)) {
+            try sink.add(.{
+                .severity = .err,
+                .message = "compiler defect: typed GPU selector metadata does not name an external selector of the required shape",
+                .notes = &.{defect_note},
+            });
+            return false;
+        }
+    }
     for (std.enums.values(@import("../sema/types.zig").GpuSelectorKind)) |kind| {
         const selector = module.gpuSelector(kind);
         if (selector == .none) continue;

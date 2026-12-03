@@ -395,15 +395,15 @@ enum ElementwiseLayout {
 // The body may call other admitted stages. An invocation carries their
 // intermediate values locally and publishes only the final tensor element.
 @opaque
-struct Pipeline[B: mem.GpuResidentBuffer, I: Element, phantom T: Element, let rank: UInt64] {
-    left: borrow Resident[B, I],
-    right: borrow Resident[B, I],
+struct Pipeline[B: mem.GpuResidentBuffer, L: Element, R: Element, phantom T: Element, let rank: UInt64] {
+    left: borrow Resident[B, L],
+    right: borrow Resident[B, R],
     shape: [UInt64; rank],
     layout: ElementwiseLayout,
     kernel: mem.GpuKernel,
 }
 
-impl[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64] Pipeline[B, I, T, rank] {
+impl[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64] Pipeline[B, L, R, T, rank] {
     /// Allocate the final tensor, dispatch the prepared body and wait.
     pub fn complete(sink self: Self) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: self.left) {
         let Pipeline { left, right, shape, layout, kernel } = self
@@ -411,9 +411,9 @@ impl[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64] Pipelin
     }
 }
 
-fn run_elementwise[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
-    left: Resident[B, I],
-    right: Resident[B, I],
+fn run_elementwise[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    left: Resident[B, L],
+    right: Resident[B, R],
     shape: [UInt64; rank],
     layout: ElementwiseLayout,
     kernel: mem.GpuKernel,
@@ -421,11 +421,12 @@ fn run_elementwise[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: U
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
-    let source_bytes = mem._gpu_size[I]()
+    let left_bytes = mem._gpu_size[L]()
+    let right_bytes = mem._gpu_size[R]()
     let result_bytes = mem._gpu_size[T]()
     let pending = match layout {
-        Zip => mem.GpuJob._zip(left.buffer, right.buffer, kernel, source_bytes, result_bytes),
-        Outer => mem.GpuJob._outer(left.buffer, right.buffer, kernel, source_bytes, result_bytes),
+        Zip => mem.GpuJob._zip_typed(left.buffer, right.buffer, kernel, left_bytes, right_bytes, result_bytes),
+        Outer => mem.GpuJob._outer(left.buffer, right.buffer, kernel, left_bytes, right_bytes, result_bytes),
     }
     let job = match pending {
         Ok(job) => job,
@@ -435,14 +436,14 @@ fn run_elementwise[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: U
     tensor.Tensor.from_storage(data, shape)
 }
 
-fn prepare_elementwise[B: mem.GpuResidentBuffer, I: Element, T: Element + mem.GpuPairOutput[I], let rank: UInt64](
-    left: borrow Resident[B, I],
-    right: borrow Resident[B, I],
+fn prepare_elementwise[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    left: borrow Resident[B, L],
+    right: borrow Resident[B, R],
     shape: [UInt64; rank],
     layout: ElementwiseLayout,
-    body: fn(left: I, right: I) -> T where carries(),
-) -> Result[Pipeline[B, I, T, rank], GpuError] where carries(.Ok.left: left), carries(.Ok.right: right) {
-    let kernel = mem._gpu_binary(body)
+    body: fn(left: L, right: R) -> T where carries(),
+) -> Result[Pipeline[B, L, R, T, rank], GpuError] where carries(.Ok.left: left), carries(.Ok.right: right) {
+    let kernel = mem._gpu_binary_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
@@ -450,11 +451,11 @@ fn prepare_elementwise[B: mem.GpuResidentBuffer, I: Element, T: Element + mem.Gp
 }
 
 /// Prepare an elementwise computation without allocating device output.
-pub fn prepare_zip[B: mem.GpuResidentBuffer, I: Element, T: Element + mem.GpuPairOutput[I], let rank: UInt64](
-    left: tensor.Tensor[I, rank, Resident[B, I]],
-    right: tensor.Tensor[I, rank, Resident[B, I]],
-    body: fn(left: I, right: I) -> T where carries(),
-) -> Result[Pipeline[B, I, T, rank], GpuError] where borrows(.Ok.left: left), borrows(.Ok.right: right) {
+pub fn prepare_zip[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    left: tensor.Tensor[L, rank, Resident[B, L]],
+    right: tensor.Tensor[R, rank, Resident[B, R]],
+    body: fn(left: L, right: R) -> T where carries(),
+) -> Result[Pipeline[B, L, R, T, rank], GpuError] where borrows(.Ok.left: left), borrows(.Ok.right: right) {
     let shape = left.dimensions()
     if shape != right.dimensions() {
         return .Err(.Shape)
@@ -463,37 +464,55 @@ pub fn prepare_zip[B: mem.GpuResidentBuffer, I: Element, T: Element + mem.GpuPai
 }
 
 /// Prepare a Cartesian computation over two device-resident vectors.
-pub fn prepare_outer[B: mem.GpuResidentBuffer, I: Element, T: Element + mem.GpuPairOutput[I]](
-    columns: tensor.Vector[I, Resident[B, I]],
-    rows: tensor.Vector[I, Resident[B, I]],
-    body: fn(column: I, row: I) -> T where carries(),
-) -> Result[Pipeline[B, I, T, 2], GpuError] where borrows(.Ok.left: columns), borrows(.Ok.right: rows) {
+pub fn prepare_outer[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element](
+    columns: tensor.Vector[L, Resident[B, L]],
+    rows: tensor.Vector[R, Resident[B, R]],
+    body: fn(column: L, row: R) -> T where carries(),
+) -> Result[Pipeline[B, L, R, T, 2], GpuError] where borrows(.Ok.left: columns), borrows(.Ok.right: rows) {
     let shape = [rows.dimensions()[0], columns.dimensions()[0]]
     prepare_elementwise(columns.storage(), rows.storage(), shape, .Outer, body)
 }
 
 /// Apply an ordinary binary function to corresponding device elements.
-pub fn zip_with[B: mem.GpuResidentBuffer, I: Element, T: Element + mem.GpuPairOutput[I], let rank: UInt64](
-    left: tensor.Tensor[I, rank, Resident[B, I]],
-    right: tensor.Tensor[I, rank, Resident[B, I]],
-    body: fn(left: I, right: I) -> T where carries(),
+pub fn zip_with[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    left: tensor.Tensor[L, rank, Resident[B, L]],
+    right: tensor.Tensor[R, rank, Resident[B, R]],
+    body: fn(left: L, right: R) -> T where carries(),
 ) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: left) {
     let shape = left.dimensions()
     if shape != right.dimensions() {
         return .Err(.Shape)
     }
-    run_elementwise(*left.storage(), *right.storage(), shape, .Zip, mem._gpu_binary(body))
+    run_elementwise(*left.storage(), *right.storage(), shape, .Zip, mem._gpu_binary_typed(body))
 }
 
 /// Apply an ordinary binary function to each column and row pair.
 /// The returned matrix holds one row per element of rows.
-pub fn outer_map[B: mem.GpuResidentBuffer, I: Element, T: Element + mem.GpuPairOutput[I]](
-    columns: tensor.Vector[I, Resident[B, I]],
-    rows: tensor.Vector[I, Resident[B, I]],
-    body: fn(column: I, row: I) -> T where carries(),
+pub fn outer_map[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element](
+    columns: tensor.Vector[L, Resident[B, L]],
+    rows: tensor.Vector[R, Resident[B, R]],
+    body: fn(column: L, row: R) -> T where carries(),
 ) -> Result[tensor.Matrix[T, Resident[B, T]], GpuError] where carries(.Ok: columns) {
     let shape = [rows.dimensions()[0], columns.dimensions()[0]]
-    run_elementwise(*columns.storage(), *rows.storage(), shape, .Outer, mem._gpu_binary(body))
+    run_elementwise(*columns.storage(), *rows.storage(), shape, .Outer, mem._gpu_binary_typed(body))
+}
+
+/// Apply an ordinary unary function to each device element.
+pub fn map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
+    value: tensor.Tensor[I, rank, Resident[B, I]],
+    body: fn(value: I) -> T where carries(),
+) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: value) {
+    let kernel = mem._gpu_unary_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let pending = mem.GpuJob._start_typed((*value.storage()).buffer, kernel, mem._gpu_size[I](), mem._gpu_size[T]())
+    let job = match pending {
+        Ok(job) => job,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    let result: Resident[B, T] = completed(job)?
+    tensor.Tensor.from_storage(result, value.dimensions())
 }
 
 /// Copy tensor elements into an independently owned, typed host vector.

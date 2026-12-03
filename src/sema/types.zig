@@ -102,24 +102,31 @@ pub const GpuSelectorKind = enum(u64) {
     map_f64 = 64,
     reduce_f64 = 65,
     matmul_f64 = 66,
+    map_typed = 256,
+    zip_typed,
+
+    pub fn isTyped(self: GpuSelectorKind) bool {
+        return self == .map_typed or self == .zip_typed;
+    }
 
     pub fn base(self: GpuSelectorKind) GpuSelectorKind {
         return switch (self) {
-            .map_f64 => .map,
+            .map_f64, .map_typed => .map,
             .reduce_f64 => .reduce,
             .matmul_f64 => .matmul,
+            .zip_typed => .zip_words,
             else => self,
         };
     }
 
     pub fn inputType(self: GpuSelectorKind) TypeId {
-        return if (self == self.base()) .f32 else .f64;
+        return if (self == self.base() or self.isTyped()) .f32 else .f64;
     }
 
     pub fn arity(self: GpuSelectorKind) ?u32 {
         return switch (self) {
-            .map, .map_f64 => 1,
-            .reduce, .zip_words, .reduce_f64 => 2,
+            .map, .map_f64, .map_typed => 1,
+            .reduce, .zip_words, .reduce_f64, .zip_typed => 2,
             .matmul, .matmul_f64 => null,
         };
     }
@@ -8071,6 +8078,37 @@ pub const Typing = struct {
         if (body.result != kind.bodyResult() or body.invocation != .read or body.contracts.len != 0 or body.param_count != count) return false;
         for (self.callableParams(body)) |param| {
             if (param.ty != kind.inputType() or param.convention != .read or param.stable_address or param.default != .absent) return false;
+        }
+        return true;
+    }
+
+    pub fn gpuElementType(ty: TypeId) bool {
+        return ty == .f32 or ty == .u32 or ty == .f64;
+    }
+
+    fn gpuTypedParameter(self: *const Typing, ty: TypeId, ordinal: u32, declaration: ?DeclId) bool {
+        if (declaration) |decl| return switch (self.get(ty)) {
+            .parameter => |p| p.owner == decl.index() and p.index == ordinal,
+            else => false,
+        };
+        return gpuElementType(ty);
+    }
+
+    pub fn validTypedGpuSelectorSignature(self: *const Typing, signature: CallableSignature, arity: u32, declaration: ?DeclId) bool {
+        if (signature.result != .u64 or signature.invocation != .read or signature.contracts.len != 0) return false;
+        const parameters = self.callableParams(signature);
+        if (parameters.len != 1) return false;
+        const callable = parameters[0];
+        if (callable.convention != .read or callable.stable_address or callable.default != .absent) return false;
+        const body = switch (self.get(callable.ty)) {
+            .callable => |body| body,
+            else => return false,
+        };
+        if (body.invocation != .read or body.contracts.len != 0 or body.param_count != arity or
+            !self.gpuTypedParameter(body.result, arity, declaration)) return false;
+        for (self.callableParams(body), 0..) |input, i| {
+            if (input.convention != .read or input.stable_address or input.default != .absent or
+                !self.gpuTypedParameter(input.ty, @intCast(i), declaration)) return false;
         }
         return true;
     }
@@ -17573,6 +17611,7 @@ test "GPU selector signatures retain every metadata constraint" {
     defer builder.deinit();
     const contract = [_]CallableContract{.{ .kind = .carries, .source = .{ .root = .{ .parameter = 0 } } }};
     for (std.enums.values(GpuSelectorKind)) |kind| {
+        if (kind.isTyped()) continue;
         const arity = kind.arity();
         const scalar: CallableParam = .{ .spelling = "value", .convention = .read, .ty = kind.inputType(), .default = .absent };
         const body_params = [_]CallableParam{ scalar, scalar };

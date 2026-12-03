@@ -27,6 +27,10 @@ extern fn linea_gpu_download_into(buffer: UInt64, at: UInt64, bytes: UInt64) -> 
 
 extern fn linea_gpu_map(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
 
+extern fn linea_gpu_unary_typed[I, T](body: fn(value: I) -> T where carries()) -> UInt64
+
+extern fn linea_gpu_binary_typed[L, R, T](body: fn(left: L, right: R) -> T where carries()) -> UInt64
+
 extern fn linea_gpu_map_uniform(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, uniform_bits: UInt64) -> Int64
 
 extern fn linea_gpu_zip(left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
@@ -434,8 +438,16 @@ struct GpuJob[B: GpuResidentBuffer] {
 
 impl[B: GpuResidentBuffer] GpuJob[B] {
     internal fn _start(input: B, kernel: GpuKernel, element_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
-        let output = input.sized_like(input._bytes())?
-        let handle = linea_gpu_map(gpu_identity(input), gpu_identity(output), kernel.handle, input._bytes() / element_bytes)
+        GpuJob._start_typed(input, kernel, element_bytes, element_bytes)
+    }
+
+    internal fn _start_typed(input: B, kernel: GpuKernel, source_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
+        let count = input._bytes() / source_bytes
+        if count > UInt64.max / result_bytes {
+            return .Err(-75)
+        }
+        let output = input.sized_like(count * result_bytes)?
+        let handle = linea_gpu_map(gpu_identity(input), gpu_identity(output), kernel.handle, count)
         _gpu_job(output, handle)
     }
 
@@ -452,10 +464,14 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
     }
 
     internal fn _zip(left: B, right: B, kernel: GpuKernel, source_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: left) {
-        if left._bytes() != right._bytes() {
+        GpuJob._zip_typed(left, right, kernel, source_bytes, source_bytes, result_bytes)
+    }
+
+    internal fn _zip_typed(left: B, right: B, kernel: GpuKernel, left_bytes: UInt64, right_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: left) {
+        let count = left._bytes() / left_bytes
+        if count != right._bytes() / right_bytes {
             return .Err(-22)
         }
-        let count = left._bytes() / source_bytes
         if count > UInt64.max / result_bytes {
             return .Err(-75)
         }
@@ -464,9 +480,9 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         _gpu_job(output, handle)
     }
 
-    internal fn _outer(columns: B, rows: B, kernel: GpuKernel, source_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: columns) {
-        let width = columns._bytes() / source_bytes
-        let height = rows._bytes() / source_bytes
+    internal fn _outer(columns: B, rows: B, kernel: GpuKernel, column_bytes: UInt64, row_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: columns) {
+        let width = columns._bytes() / column_bytes
+        let height = rows._bytes() / row_bytes
         let limit = UInt64(UInt32.max)
         if width > limit || height > limit || (width != 0 && height > limit / width) {
             return .Err(-75)
@@ -605,6 +621,14 @@ internal fn _gpu_reducer_f64(body: fn(left: Float64, right: Float64) -> Float64)
 
 internal fn _gpu_binary[I: GpuElement, T: GpuPairOutput[I]](body: fn(left: I, right: I) -> T where carries()) -> GpuKernel {
     T._gpu_binary(body, .{ seal = 0 })
+}
+
+internal fn _gpu_unary_typed[I: GpuElement, T: GpuElement](body: fn(value: I) -> T where carries()) -> GpuKernel {
+    .{ handle = linea_gpu_unary_typed(body) }
+}
+
+internal fn _gpu_binary_typed[L: GpuElement, R: GpuElement, T: GpuElement](body: fn(left: L, right: R) -> T where carries()) -> GpuKernel {
+    .{ handle = linea_gpu_binary_typed(body) }
 }
 
 internal fn _gpu_size[T: GpuElement]() -> UInt64 {

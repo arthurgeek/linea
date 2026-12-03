@@ -1,0 +1,124 @@
+import std.env
+import std.gpu
+import std.io
+
+fn encode(value: Float32) -> UInt32 {
+    (value * 0.5).to_bits()
+}
+
+fn decode(value: UInt32) -> Float32 {
+    Float32.from_bits(value) + 0.0
+}
+
+fn bounded_arithmetic(value: UInt32) -> UInt32 {
+    (value % 37 + 2) * 3
+}
+
+fn possibly_overflowing(value: UInt32) -> UInt32 {
+    value + 1
+}
+
+fn choose(real: Float32, bits: UInt32) -> Float32 {
+    if bits == 0 {
+        real + 1.0
+    } else {
+        real + Float32.from_bits(bits)
+    }
+}
+
+fn widen(value: Float32) -> Float64 {
+    Float64(value)
+}
+
+fn narrow(value: Float64) -> Float32 {
+    Float32(value)
+}
+
+fn add_mixed(left: Float64, right: Float32) -> Float64 {
+    left + Float64(right)
+}
+
+fn check_mixed_precision(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let narrow_values = [-0.0, Float32.from_bits(1), Float32.from_bits(2), Float32.from_bits(2139095041)]
+    let wide_values = [Float64(-0.0), Float64.from_bits(3931642474694443008), Float64.from_bits(3931642474694443009), Float64.from_bits(9221120237041090561)]
+    defer let left = device.upload(wide_values.as_slice(), [wide_values.length()])?
+    defer let right = device.upload(narrow_values.as_slice(), [narrow_values.length()])?
+    defer let wide = gpu.map(right, widen)?
+    defer let small = gpu.map(left, narrow)?
+    defer let zip = gpu.zip_with(left, right, add_mixed)?
+    defer let grid = gpu.outer_map(left, right, add_mixed)?
+    defer let wide_bits = gpu.download(wide)?
+    defer let small_bits = gpu.download(small)?
+    defer let zip_bits = gpu.download(zip)?
+    defer let grid_bits = gpu.download(grid)?
+    if wide_bits.length() != narrow_values.length() || small_bits.length() != wide_values.length() || zip_bits.length() != wide_values.length() || grid_bits.length() != wide_values.length() * narrow_values.length() {
+        return .Ok(false)
+    }
+    for i in UInt64(0)..wide_values.length() {
+        if wide_bits[i].to_bits() != widen(narrow_values[i]).to_bits() || small_bits[i].to_bits() != narrow(wide_values[i]).to_bits() || zip_bits[i].to_bits() != add_mixed(wide_values[i], narrow_values[i]).to_bits() {
+            return .Ok(false)
+        }
+        for j in UInt64(0)..narrow_values.length() {
+            if grid_bits[j * wide_values.length() + i].to_bits() != add_mixed(wide_values[i], narrow_values[j]).to_bits() {
+                return .Ok(false)
+            }
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    let reals = [-0.0, 4.0, Float32.from_bits(3)]
+    let words = [UInt32(0), 1065353216, UInt32.max]
+    defer let real = device.upload(reals.as_slice(), [reals.length()])?
+    defer let word = device.upload(words.as_slice(), [words.length()])?
+    match gpu.map(word, possibly_overflowing) {
+        Err(UnsupportedFunction) => (),
+        Err(error) => return .Err(error),
+        Ok(result) => {
+            result.release()
+            return .Ok(5)
+        },
+    }
+    defer let encoded = gpu.map(real, encode)?
+    defer let decoded = gpu.map(word, decode)?
+    defer let integers = gpu.map(word, bounded_arithmetic)?
+    defer let zipped = gpu.zip_with(real, word, choose)?
+    let prepared = gpu.prepare_outer(real, word, choose)?
+    defer let outer = prepared.complete()?
+    defer let actual_encoded = gpu.download(encoded)?
+    defer let actual_decoded = gpu.download(decoded)?
+    defer let actual_integers = gpu.download(integers)?
+    defer let actual_zipped = gpu.download(zipped)?
+    defer let actual_outer = gpu.download(outer)?
+    if actual_encoded.length() != reals.length() || actual_decoded.length() != words.length() || actual_integers.length() != words.length() || actual_zipped.length() != reals.length() || actual_outer.length() != reals.length() * words.length() {
+        return .Ok(1)
+    }
+    for i in UInt64(0)..reals.length() {
+        if actual_encoded[i] != encode(reals[i]) || actual_decoded[i].to_bits() != decode(words[i]).to_bits() || actual_zipped[i].to_bits() != choose(reals[i], words[i]).to_bits() || actual_integers[i] != bounded_arithmetic(words[i]) {
+            return .Ok(2)
+        }
+        for j in UInt64(0)..words.length() {
+            if actual_outer[j * reals.length() + i].to_bits() != choose(reals[i], words[j]).to_bits() {
+                return .Ok(3)
+            }
+        }
+    }
+    match check_mixed_precision(device) {
+        Ok(correct) => .Ok(
+            if correct {
+                0
+            } else {
+                4
+            },
+        ),
+        Err(Unavailable) => if env.args().at(1) == .Some("--require-mixed") {
+            .Err(.Unavailable)
+        } else {
+            io.println("SKIP mixed Float32/Float64 profiles: selected device lacks strict native capabilities").unwrap()
+            .Ok(0)
+        },
+        Err(error) => .Err(error),
+    }
+}

@@ -10,16 +10,16 @@
     spirv.mlir.selection {
       spirv.BranchConditional %inside, ^body, ^done
     ^body:
-      %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>
-      %out = spirv.mlir.addressof @output : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>
-      %from = spirv.AccessChain %in[%z, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
-      %to = spirv.AccessChain %out[%z, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
-      %value = spirv.Load "StorageBuffer" %from : [[word]]
-      %right = spirv.mlir.addressof @right : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>
-      %argumentp = spirv.AccessChain %right[%z, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
-      %argument = spirv.Load "StorageBuffer" %argumentp : [[word]]
-      %mapped = spirv.FunctionCall @ROOT(%value, %argument) : ([[word]], [[word]]) -> [[word]]
-      spirv.Store "StorageBuffer" %to, %mapped : [[word]]
+      %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[input_word]], stride=[[input_stride]]> [0])>, StorageBuffer>
+      %out = spirv.mlir.addressof @output : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[output_word]], stride=[[output_stride]]> [0])>, StorageBuffer>
+      %from = spirv.AccessChain %in[%z, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[input_word]], stride=[[input_stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[input_word]], StorageBuffer>
+      %to = spirv.AccessChain %out[%z, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[output_word]], stride=[[output_stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[output_word]], StorageBuffer>
+      %value = spirv.Load "StorageBuffer" %from : [[input_word]]
+      %right = spirv.mlir.addressof @right : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[right_word]], stride=[[right_stride]]> [0])>, StorageBuffer>
+      %argumentp = spirv.AccessChain %right[%z, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[right_word]], stride=[[right_stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[right_word]], StorageBuffer>
+      %argument = spirv.Load "StorageBuffer" %argumentp : [[right_word]]
+      %mapped = spirv.FunctionCall @ROOT(%value, %argument) : ([[input_word]], [[right_word]]) -> [[output_word]]
+      spirv.Store "StorageBuffer" %to, %mapped : [[output_word]]
       spirv.Branch ^done
     ^done:
       spirv.mlir.merge

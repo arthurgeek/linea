@@ -148,7 +148,14 @@ pub fn prepare(
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path.image, gpa, .unlimited);
         switch (source.profile) {
             .software => {
-                images[image_count] = .{ .function = source.function, .bytes = bytes, .kind = source.kind };
+                images[image_count] = .{
+                    .function = source.function,
+                    .bytes = bytes,
+                    .kind = source.kind,
+                    .strict_f64 = source.strict_f64,
+                    .mixed_conversion = source.mixed_conversion,
+                    .int64_storage = source.int64_storage,
+                };
                 image_count += 1;
             },
             .guarded, .preserve => {

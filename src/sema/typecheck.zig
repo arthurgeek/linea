@@ -23152,7 +23152,9 @@ const Checker = struct {
             );
         }
 
-        try self.checkRuntimeSymbol(d, library);
+        // Generic selectors are compiler-owned declarations. Their callable
+        // shape is checked below and again after monomorphization.
+        if (!library or self.raw_accesses.typedGpuArity(d) == null) try self.checkRuntimeSymbol(d, library);
 
         if (library and self.float_math_candidates.operationOf(d) != null) {
             if (self.float_math.operationOf(d) != null) return;
@@ -24095,6 +24097,14 @@ const Checker = struct {
     }
 
     fn validStorageSignature(self: *Checker, d: DeclId) !bool {
+        if (self.raw_accesses.typedGpuArity(d)) |arity| {
+            if (self.ast.declVisibility(d) != .private or self.ast.declTypeParams(d).len != arity + 1) return false;
+            const signature = switch (self.builder.get(self.decl_signatures.get(d))) {
+                .callable => |signature| signature,
+                else => return false,
+            };
+            return self.builder.view().validTypedGpuSelectorSignature(signature, arity, d);
+        }
         if (self.raw_accesses.gpuSelectorKind(d)) |kind| {
             if (self.ast.declVisibility(d) != .private or self.ast.declTypeParams(d).len != 0) return false;
             const signature = switch (self.builder.get(self.decl_signatures.get(d))) {
