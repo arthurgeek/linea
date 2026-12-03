@@ -2400,3 +2400,49 @@ the diagnostic's coordinate formulas and transfers. The renderer's
 coordinate preparation also serves the CPU modes. The diagnostic
 isolates the tradeoff between much smaller uploads on viewport changes
 and the cost of deriving the two indices on every invocation.
+
+### Rectangular dispatch for two resident axes
+
+A second diagnostic used a 30 by 1,536 grid of 64 by 1 workgroups at
+1920 × 1536. It used the two invocation coordinates directly to load the
+axes and kept the guarded recurrence, RGBA output, and readback boundary
+from the first diagnostic. Three alternating trials used six warmups
+and 65 measured frames per viewport and checked every output against
+the serial frame.
+
+| Viewport | Expanded grids median, ms | Resident axes median, ms | Expanded grids p90, ms | Resident axes p90, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 0.952 | 0.928 | 0.986 | 0.981 |
+| Boundary 4× | 0.941 | 0.888 | 0.968 | 0.921 |
+| Boundary 16× | 1.049 | 1.020 | 1.075 | 1.055 |
+| Boundary 100× | 1.457 | 1.444 | 1.489 | 1.475 |
+| Boundary 2,400× | 2.021 | 2.006 | 2.059 | 2.048 |
+| Interior 2,400× | 0.813 | 0.702 | 0.843 | 0.738 |
+| Exterior 2,400× | 0.826 | 0.781 | 0.853 | 0.816 |
+
+The production operation, `gpu.outer_map_words`, keeps only the axes
+resident and supplies the same ordinary callable ABI used by word zip.
+Its two entries share the callable and numerical legalization. It uses
+the rectangular entry when the device can dispatch the row grid. The
+linear entry handles an axis that exceeds that geometry's limits when
+the flattened product still fits. The fault harness exercises both
+launch geometries and checks overflow and storage-extent refusals.
+The device fixture checks row order, raw Float32-derived result bits,
+an empty axis, a tall output, and both traversals with one callable.
+
+The application now uses the operation with its existing real and
+imaginary coordinates. At 1920 × 1536 the resident inputs fell from
+22.5 MiB to 13.5 KiB. Two paired trials, with build order reversed at
+each SDL synchronization setting, measured coordinate preparation and
+GPU upload on each of seven viewport changes. The median across 28
+changes per build fell from 20.656 to 0.610 ms. The 2,400× boundary
+median fell from 17.919 to 0.652 ms. These timings include preparing the
+two GPU inputs from the renderer's precomputed coordinates.
+
+Each window trial counted 360 completed presentations of newly computed
+frames per viewport after six warmups. The two-axis build sustained
+119.96–120.05 FPS with synchronization off and 119.97–120.04 FPS with
+it on, on the 120 Hz display. At the 2,400× boundary both runs measured
+120.00–120.02 FPS with synchronization off and 119.99–120.04 FPS with it
+on, with p90 intervals between 8.96 and 9.06 ms. The checked-runtime
+captures of all seven frames matched the serial renderer byte for byte.

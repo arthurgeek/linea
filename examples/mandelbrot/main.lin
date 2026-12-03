@@ -40,21 +40,16 @@ enum DemoError {
 
 @derive(Release)
 struct DeviceCoordinates {
-    real: tensor.Matrix[Float32, gpu.Storage],
-    imaginary: tensor.Matrix[Float32, gpu.Storage],
+    real: tensor.Vector[Float32, gpu.Storage],
+    imaginary: tensor.Vector[Float32, gpu.Storage],
 }
 
 fn upload_coordinates(device: gpu.Device, axes: FrameAxes, size: Dimensions) -> Result[DeviceCoordinates, DemoError] {
-    let width = size.width
-    let count = width * size.height
-    let shape = [size.height, width]
-    defer let x = mem.Vec.from_fn(count, [read axes, width] |i| {
-        let column = i % width
+    defer let x = mem.Vec.from_fn(size.width, [read axes] |column| {
         axes.real[column / tile_width].real[column % tile_width]
     })?
-    defer let y = mem.Vec.from_fn(count, [read axes, width] |i| axes.imaginary[i / width])?
-    let real = device.upload(x.as_slice(), shape)?
-    let imaginary = device.upload(y.as_slice(), shape) else |error| {
+    let real = device.upload(x.as_slice(), [size.width])?
+    let imaginary = device.upload(axes.imaginary.as_slice(), [size.height]) else |error| {
         real.release()
         return .Err(.Device(error))
     }
@@ -436,7 +431,7 @@ fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[P
 
 fn fill_gpu_frame(inout target: mem.Vec[UInt8], coordinates: DeviceCoordinates, kernel: FrameKernel) -> Result[time.Instant, DemoError] {
     let compute = time.Instant.now()
-    defer let image = gpu.zip_with_words(coordinates.real, coordinates.imaginary, gpu_color_body(kernel))?
+    defer let image = gpu.outer_map_words(coordinates.real, coordinates.imaginary, gpu_color_body(kernel))?
     let download = time.Instant.now()
     image.download_bytes_into(&target)?
     let finished = time.Instant.now()
@@ -476,8 +471,8 @@ fn show_window(profile: Bool) -> Result[(), DemoError] {
     defer var window = sdl.Window.open()?
     defer let device = gpu.Device.open()
     defer var axes = empty_axes()
-    defer var grids: mem.Vec[DeviceCoordinates] = mem.Vec.new()
-    var grids_for: Option[(fractal.Viewport, Dimensions)] = .None
+    defer var device_coordinates: mem.Vec[DeviceCoordinates] = mem.Vec.new()
+    var device_coordinates_for: Option[(fractal.Viewport, Dimensions)] = .None
     var view_first: mem.Vec[Pixel] = mem.Vec.new()
     defer release_pixel_rows(view_first)
     var view_second: mem.Vec[Pixel] = mem.Vec.new()
@@ -580,16 +575,16 @@ fn show_window(profile: Bool) -> Result[(), DemoError] {
             render_first = !render_first
             continue
         }
-        if grids_for != .Some(copy(key)) {
+        if device_coordinates_for != .Some(copy(key)) {
             let ready = match read device {
                 Ok(available) => upload_coordinates(available, axes, drawable)?,
                 Err(error) => return .Err(.Device(copy(error))),
             }
-            &grids.clear()
-            &grids.push(ready).settled()?
-            grids_for = .Some(key)
+            &device_coordinates.clear()
+            &device_coordinates.push(ready).settled()?
+            device_coordinates_for = .Some(key)
         }
-        let coordinates = borrow grids[0]
+        let coordinates = borrow device_coordinates[0]
         let (presented, generated) = if render_first {
             draw_previous_while_gpu(&gpu_first, gpu_second, &window, completed, *coordinates, drawable, worker_limit, kernel, execution)
         } else {
@@ -763,13 +758,13 @@ test "Mandelbrot GPU shortcuts preserve maximum zoom pixels" {
     let size = Dimensions { width = 259, height = 207 }
     defer let axes = frame_coordinates(view, size.width, size.height).unwrap()
     defer let coordinates = upload_coordinates(device, axes, size).unwrap()
-    defer let ordinary = gpu.zip_with_words(coordinates.real, coordinates.imaginary, visible_color).unwrap()
+    defer let ordinary = gpu.outer_map_words(coordinates.real, coordinates.imaginary, visible_color).unwrap()
     defer let expected = ordinary.download_bytes().unwrap()
     let proven = frame_kernel(view, size, false)
     testing.assert(proven.uniform_limit, "the viewport no longer exercises the uniform escape shader")?
     let periodic = FrameKernel { uniform_limit = false, periodic = true, profile = false }
     for kernel in [proven, periodic] {
-        defer let image = gpu.zip_with_words(coordinates.real, coordinates.imaginary, gpu_color_body(kernel)).unwrap()
+        defer let image = gpu.outer_map_words(coordinates.real, coordinates.imaginary, gpu_color_body(kernel)).unwrap()
         defer let actual = image.download_bytes().unwrap()
         testing.assert(actual.as_slice() == expected.as_slice(), "a GPU shortcut changed frame colors")?
     }
