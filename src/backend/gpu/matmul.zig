@@ -57,8 +57,17 @@ pub fn writeFor(w: *std.Io.Writer, profile: arithmetic.Profile, word: Word) !voi
     }
 }
 
+/// The binary32 encoding of the least nonzero magnitude admitted by the
+/// matrix classifier. The runtime receives it as calibration metadata.
+pub const classification_minimum: u32 = 0x26800000;
+
 pub fn writeClassified(w: *std.Io.Writer) !void {
-    try w.writeAll(@embedFile("matmul_classify.mlir"));
+    const classify = @embedFile("matmul_classify.mlir");
+    const marker = "$minimum_minus_one";
+    const split = comptime std.mem.indexOf(u8, classify, marker) orelse @compileError("matrix classifier has no magnitude placeholder");
+    try w.writeAll(classify[0..split]);
+    try w.print("{d}", .{classification_minimum - 1});
+    try w.writeAll(classify[split + marker.len ..]);
     const Field = enum { variables, initialize, step, store };
     var parts = std.mem.splitScalar(u8, @embedFile("matmul_tiled.mlir"), '$');
     try w.writeAll(parts.first());

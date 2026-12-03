@@ -637,9 +637,11 @@ static void dispatch_failures(void) {
     REQUIRE(linea_gpu_submit((unsigned long)a, (unsigned long)c, image_words, sizeof(image_words), 1) == -ENOMEM); owners(d, a, c, 0); clean();
 }
 static const uint32_t fma_matrix_words[] = {0x07230203, 0x00010300, 0, 4, 0};
+enum { matrix_fixture_minimum = 0x26800000 };
 static const struct linea_gpu_kernel_fma_variants matrix_images = {
     {{image_words, sizeof(image_words), 2 | LINEA_GPU_KERNEL_VARIANTS | LINEA_GPU_KERNEL_FMA_VARIANTS |
-      LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_CLASSIFIED_MATRIX},
+      LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_CLASSIFIED_MATRIX |
+      ((uint64_t)matrix_fixture_minimum << 32)},
      {image_words, sizeof(image_words)}, {image_words, sizeof(image_words)}},
     {fma_matrix_words, sizeof(fma_matrix_words)}, {fma_matrix_words, sizeof(fma_matrix_words)}
 };
@@ -667,6 +669,113 @@ static void measured_matrix(long left, long right, long output, unsigned rows, u
 
 static void release_completion(void);
 
+static void fresh_matrix_training(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100; state.classified_ns = 50;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    long d = device();
+    const long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(output > 0);
+    for (unsigned trial = 0; trial <= matrix_plan_trials; ++trial) {
+        long a = linea_gpu_buffer_new((unsigned long)d, bytes);
+        long b = linea_gpu_buffer_new((unsigned long)d, bytes);
+        REQUIRE(a > 0 && b > 0);
+        uint32_t input[16 * 16];
+        for (unsigned i = 0; i < 16 * 16; ++i) input[i] = UINT32_C(0x3f800000) + trial + i;
+        REQUIRE(linea_gpu_buffer_write((unsigned long)a, input, sizeof(input)) == 0);
+        REQUIRE(linea_gpu_buffer_write((unsigned long)b, input, sizeof(input)) == 0);
+        measured_matrix(a, b, output, 16, 16, 16, trial == matrix_plan_trials ? 2 : (trial % 2) * 2);
+        linea_gpu_buffer_drop((unsigned long)a);
+        linea_gpu_buffer_drop((unsigned long)b);
+    }
+    owners(d, output, 0, 0);
+    clean();
+}
+
+static void matrix_rejection_does_not_train_shape(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100; state.classified_ns = 150;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    long d = device();
+    long a = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long rejected = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(a > 0 && rejected > 0 && output > 0);
+    uint32_t value = 1;
+    REQUIRE(linea_gpu_buffer_write((unsigned long)rejected, &value, sizeof(value)) == 0);
+    measured_matrix(a, a, output, 16, 16, 16, 0);
+    state.classifier_reject = 1;
+    state.classified_ns = 1; /* Misleading speed if rejected timings were accepted. */
+    measured_matrix(rejected, a, output, 16, 16, 16, 2);
+    measured_matrix(rejected, a, output, 16, 16, 16, 0);
+    state.classifier_reject = 0;
+    state.classified_ns = 150;
+    /* The shape still needs its first successful classified sample. Its
+     * accepted sample set then favors the regular path. */
+    for (unsigned trial = 1; trial < matrix_plan_trials; ++trial)
+        measured_matrix(a, a, output, 16, 16, 16, (trial % 2) * 2);
+    measured_matrix(a, a, output, 16, 16, 16, 0);
+    owners(d, a, rejected, output);
+    clean();
+}
+
+static void matrix_training_recovers_after_rejections(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100; state.classified_ns = 50;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    const long d = device();
+    const long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(output > 0);
+    struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+    struct gpu_matrix_plan *plan = &device_state->matrix_plans[0];
+    uint32_t rejected = 1;
+    for (unsigned trial = 0; trial < 2 * matrix_plan_trials; ++trial) {
+        long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+        REQUIRE(input > 0);
+        REQUIRE(linea_gpu_buffer_write((unsigned long)input, &rejected, sizeof(rejected)) == 0);
+        measured_matrix(input, input, output, 16, 16, 16, 0);
+        linea_gpu_buffer_drop((unsigned long)input);
+    }
+    REQUIRE(plan->trials == 0 && plan->skip > 0);
+    const unsigned skipped = plan->skip;
+    for (unsigned trial = 0; trial < skipped + matrix_plan_trials; ++trial) {
+        long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+        REQUIRE(input > 0);
+        const unsigned indirect = trial < skipped ? 0 : ((trial - skipped) % 2) * 2;
+        measured_matrix(input, input, output, 16, 16, 16, indirect);
+        linea_gpu_buffer_drop((unsigned long)input);
+    }
+    REQUIRE(plan->trials == matrix_plan_trials && plan->classified);
+    /* A calibrated shape also backs off after a sustained stream with
+     * newly rejected inputs, then retries without forgetting its timing. */
+    state.classifier_reject = 1;
+    for (unsigned trial = 0; trial < matrix_plan_trials; ++trial) {
+        long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+        REQUIRE(input > 0);
+        REQUIRE(linea_gpu_buffer_write((unsigned long)input, &rejected, sizeof(rejected)) == 0);
+        measured_matrix(input, input, output, 16, 16, 16, 2);
+        linea_gpu_buffer_drop((unsigned long)input);
+    }
+    REQUIRE(plan->trials == matrix_plan_trials && plan->classified && plan->skip > 0);
+    const unsigned cooling = plan->skip;
+    state.classifier_reject = 0;
+    for (unsigned trial = 0; trial <= cooling; ++trial) {
+        long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+        REQUIRE(input > 0);
+        measured_matrix(input, input, output, 16, 16, 16, trial == cooling ? 2 : 0);
+        linea_gpu_buffer_drop((unsigned long)input);
+    }
+    REQUIRE(plan->trials == matrix_plan_trials && plan->classified && plan->misses == 0);
+    owners(d, output, 0, 0);
+    clean();
+}
+
 static void matrix_planning(void) {
     reset();
     enable_classified_image();
@@ -680,7 +789,7 @@ static void matrix_planning(void) {
     long c = linea_gpu_buffer_new((unsigned long)d, bytes);
     REQUIRE(a > 0 && b > 0 && c > 0);
     /* The complete 512 cube starts on the regular path. Choose classification
-     * only after paired samples favor it for these inputs. */
+     * only after paired samples favor it for this shape. */
     for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
         measured_matrix(a, b, c, 512, 512, 512, (trial % 2) * 2);
     measured_matrix(a, b, c, 512, 512, 512, 2);
@@ -700,6 +809,20 @@ static void matrix_planning(void) {
     REQUIRE(linea_gpu_wait((unsigned long)overlap) == 0 && linea_gpu_wait((unsigned long)concurrent) == 0);
     linea_gpu_submission_drop((unsigned long)overlap);
     linea_gpu_submission_drop((unsigned long)concurrent);
+    /* Calibrated shapes remain useful with independent work queued. */
+    lock_state(); state.allow_completion = 0; unlock_state();
+    state.dispatched_x = 1;
+    concurrent = linea_gpu_submit((unsigned long)a, (unsigned long)scratch, image_words, sizeof(image_words), 1);
+    REQUIRE(concurrent > 0);
+    const unsigned before_indirect = state.indirect_calls;
+    state.dispatched_x = 4096;
+    overlap = linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c,
+        (uintptr_t)&matrix_images, 512, 512, 512);
+    REQUIRE(overlap > 0 && state.indirect_calls == before_indirect + 2);
+    release_completion();
+    REQUIRE(linea_gpu_wait((unsigned long)overlap) == 0 && linea_gpu_wait((unsigned long)concurrent) == 0);
+    linea_gpu_submission_drop((unsigned long)overlap);
+    linea_gpu_submission_drop((unsigned long)concurrent);
     linea_gpu_buffer_drop((unsigned long)scratch);
     /* Legal rectangular shapes get their own trials. No fixed size cutoff. */
     for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
@@ -712,21 +835,22 @@ static void matrix_planning(void) {
     uint32_t replacement = 1;
     REQUIRE(linea_gpu_buffer_write((unsigned long)a, &replacement, sizeof(replacement)) == 0);
     state.classifier_reject = 1;
-    /* A mutation of the same buffer address selects a fresh plan. The
-     * classifier rejects these inputs, so timings cannot select that plan. */
+    /* The new generation inherits the learned shape policy. The classifier
+     * rejects this content once and subsequent requests use the regular path. */
     state.classified_ns = 10;
-    measured_matrix(a, b, c, 512, 512, 512, 0);
     measured_matrix(a, b, c, 512, 512, 512, 2);
     for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
         measured_matrix(a, b, c, 512, 512, 512, 0);
 
-    /* A scheduled GPU write makes the input's previous plan inapplicable. */
+    /* A scheduled GPU write invalidates the generation-specific rejection. */
     state.dispatched_x = 1;
     long job = linea_gpu_submit((unsigned long)c, (unsigned long)a, image_words, sizeof(image_words), 1);
     REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
     linea_gpu_submission_drop((unsigned long)job);
-    measured_matrix(a, b, c, 512, 512, 512, 0);
     measured_matrix(a, b, c, 512, 512, 512, 2);
+    measured_matrix(a, b, c, 512, 512, 512, 0);
+    state.classifier_reject = 0;
+    measured_matrix(b, b, c, 512, 512, 512, 2);
     owners(d, a, b, c);
     clean();
 }
@@ -747,13 +871,11 @@ static void classified_matrix(void) {
         long c = linea_gpu_buffer_new((unsigned long)d, bytes);
         REQUIRE(a > 0 && c > 0);
         struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
-        struct gpu_buffer *input = (struct gpu_buffer *)(uintptr_t)a;
-        /* Seed a qualified decision so failure cases isolate the production
-         * classifier's resource construction and settlement. */
-        input->content_identity = ++device_state->next_content_identity;
+        /* Seed a calibrated shape to isolate the production classifier's
+         * resource construction and settlement. */
         device_state->matrix_plans[0] = (struct gpu_matrix_plan){
-            .key = { .pipeline = 1, .left = input->content_identity, .right = input->content_identity,
-                     .rows = 512, .inner = 512, .columns = 512 },
+            .key = { .pipeline = 1, .rows = 512, .inner = 512, .columns = 512,
+                     .minimum = matrix_fixture_minimum },
             .trials = matrix_plan_trials,
             .classified = 1,
         };
@@ -772,7 +894,7 @@ static void classified_matrix(void) {
             else {
                 unsigned cached = i == 2 ? 1 : (i == 3 ? 2 : 3);
                 dispatch_clean(cpu + cached + 1, handles + 3 * cached + 5);
-                REQUIRE(!device_state->matrix_plans[0].classified);
+                REQUIRE(device_state->matrix_plans[0].classified);
             }
         }
         owners(d, a, c, 0); clean();
@@ -1760,6 +1882,9 @@ int main(int argc, char **argv) {
     const int stress_only = argc == 2 && !strcmp(argv[1], "--reuse-stress");
     if (!stress_only) fatal_fence_policy(argv[0], 0);
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
+    fresh_matrix_training();
+    matrix_rejection_does_not_train_shape();
+    matrix_training_recovers_after_rejections();
     matrix_planning();
     reuse_stress();
     if (!stress_only) {

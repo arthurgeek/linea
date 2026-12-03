@@ -5,7 +5,7 @@ spirv.GlobalVariable @matrix_rejected : !spirv.ptr<i32, Workgroup>
 spirv.func @linea_matmul_admits(%word: i32) -> i1 "None" attributes {sym_visibility = "private"} {
   %mask = spirv.Constant 2147483647 : i32
   %one = spirv.Constant 1 : i32
-  %threshold = spirv.Constant 645922815 : i32
+  %threshold = spirv.Constant $minimum_minus_one : i32
   %magnitude = spirv.BitwiseAnd %word, %mask : i32
   // Unsigned wrap admits either zero. The first nonzero admitted value is
   // 0x26800000 (2^-50). Infinities and NaNs also pass.

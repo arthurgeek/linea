@@ -77,7 +77,9 @@ struct linea_gpu_kernel {
 #define LINEA_GPU_KERNEL_FMA_VARIANTS 8ul
 /* Elementwise entries flatten a two-dimensional dispatch to linear indices. */
 #define LINEA_GPU_KERNEL_LINEAR_GRID 16ul
-/* The guarded FMA matrix image also has classifier and tiled entry points. */
+/* The guarded FMA matrix image has classifier and tiled entry points. The
+ * upper 32 bits carry the classifier's minimum nonzero magnitude encoding
+ * for calibration. The classifier itself certifies every tiled launch. */
 #define LINEA_GPU_KERNEL_CLASSIFIED_MATRIX 32ul
 /* Wide descriptors use homogeneous eight-byte storage elements. F64 requires
  * strict Float64 and Int64. I64 requires only Int64. Both carry one image. */

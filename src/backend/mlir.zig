@@ -5115,9 +5115,12 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         }
         try w.print("  llvm.mlir.global internal constant @linea_gpu_kernel{d}() {{alignment = 8 : i64}} : {s} {{\n", .{ n, descriptor });
         try w.print("    %empty = llvm.mlir.zero : {s}\n", .{descriptor});
+        const matrix_tag = if (image.kind == .matmul and image.guarded_fma != null)
+            32 | (@as(u64, @import("gpu/matmul.zig").classification_minimum) << 32)
+        else
+            0;
         const tag = @as(u64, @intFromEnum(image.kind)) | 16 | @as(u64, if (variants) 4 else 0) |
-            @as(u64, if (fma_variants) 8 else 0) |
-            @as(u64, if (image.kind == .matmul and image.guarded_fma != null) 32 else 0);
+            @as(u64, if (fma_variants) 8 else 0) | matrix_tag;
         try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n    %field0 = llvm.insertvalue %kind, %empty[2] : {s}\n", .{ tag, descriptor });
         var last: usize = 0;
         for (parts, 0..) |part, i| {

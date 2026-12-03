@@ -158,8 +158,17 @@ static VkResult VKAPI_CALL fake_FlushMappedMemoryRanges(VkDevice device, uint32_
 }
 static VkResult VKAPI_CALL fake_InvalidateMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges) {
     (void)device;
-    REQUIRE(memoryRangeCount == 1); const VkMappedMemoryRange *range = pMemoryRanges; VkDeviceSize size = state.objects[ID(range->memory)].size; REQUIRE(range->offset <= size); if (range->size != VK_WHOLE_SIZE) { REQUIRE(range->size <= size - range->offset); REQUIRE(range->offset % state.atom == 0); REQUIRE(range->size % state.atom == 0 || range->offset + range->size == size); }
-    REQUIRE(state.objects[ID(pMemoryRanges[0].memory)].mapped);
+    REQUIRE(memoryRangeCount >= 1 && memoryRangeCount <= 2);
+    for (uint32_t i = 0; i < memoryRangeCount; ++i) {
+        const VkMappedMemoryRange *range = &pMemoryRanges[i];
+        const VkDeviceSize size = state.objects[ID(range->memory)].size;
+        REQUIRE(state.objects[ID(range->memory)].mapped && range->offset <= size);
+        if (range->size != VK_WHOLE_SIZE) {
+            REQUIRE(range->size <= size - range->offset);
+            REQUIRE(range->offset % state.atom == 0);
+            REQUIRE(range->size % state.atom == 0 || range->offset + range->size == size);
+        }
+    }
     state.last_invalidate = pMemoryRanges[0]; return host_range("InvalidateMappedMemoryRanges");
 }
 static VkResult VKAPI_CALL fake_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkShaderModule* pShaderModule) {
