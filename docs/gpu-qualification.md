@@ -2734,11 +2734,12 @@ Apple M1 Pro reporting Vulkan 1.2.350. It returned
 The signed-zero, infinity and NaN preservation property and the
 round-to-nearest-even property for Float64 both reported true.
 
-The strict Float64 shader requires `shaderFloat64`, `shaderInt64`,
-round-to-nearest-even, denormal preservation, and signed-zero, infinity and
-NaN preservation. Unsupported devices report `.Unavailable` for numerical
-dispatch. Float64 tensor allocation, transfer and raw readback use the
-storage layout independently of the numerical profile.
+The current strict Float64 SPIR-V images use Int64 storage words even for
+an arithmetic kernel without division. They require `shaderFloat64`,
+`shaderInt64`, round-to-nearest-even, denormal preservation, and signed-zero,
+infinity and NaN preservation. Unsupported devices report `.Unavailable`
+for numerical dispatch. Float64 tensor allocation, transfer and raw readback
+use the storage layout independently of the numerical profile.
 
 Division uses a separately rounded integer implementation. On the M1 Pro,
 `zig build test-gpu-float64-division` executed its production helper in an
@@ -2748,6 +2749,14 @@ no floating-point types. This qualifies the divider on the local device.
 Use `zig build test-gpu-float64-native` on a physical device with the full
 set of capabilities. This gate requires actual native execution of the
 typed arithmetic fixture and treats a capability refusal as a failure.
+The fixture compares 465,143 device results with separately executed scalar
+results as raw bits. It covers all six comparisons, exact sign changes,
+normal and subnormal operands, NaN payloads, cancellation, and a
+multiply/subtract expression sensitive to contraction. Internal aggregate
+arguments and results exercise eight-byte private storage. Edge cases in
+reductions and matrix products have explicit expected bits. The M1 Pro
+validated these images and exercised the transfer and capability-refusal
+paths. The native differential execution still needs a capable device.
 [Vulkan device features](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html)
 [Vulkan floating-point controls](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html)
 
@@ -2769,6 +2778,25 @@ executables loading the Khronos 1.1.130 library. With `guarded` required,
 all 23 arithmetic and comparison runs had zero mismatches. This exercised
 the older loader and Vulkan 1.1 extension path on the physical M1 Pro.
 [Khronos Vulkan Loader release source](https://github.com/KhronosGroup/Vulkan-Loader/tree/v1.1.130)
+
+### Native SIMD code for packed output
+
+Optimized LLVM IR and ARM64 assembly were regenerated for the same
+1920 × 1536 maximum-boundary harness with 64 iterations. The earlier
+renderer creates a 16-byte vector of escape counts and applies the
+palette afterward. The packed renderer applies two eight-lane UInt32
+table lookups to each visible packet group, then stores a 16-word
+color vector. LLVM lowers the lookups for the target.
+
+Both full-width recurrence loops advance four ARM64 packets through two
+steps at a time. Each uses 24 vector multiplications, 32 vector additions,
+eight vector subtractions, eight escape comparisons, and a single
+horizontal activity reduction per continuing traversal. The older loop's
+assembly spans 100 instructions with three folded vector reloads. The
+packed loop spans 101 instructions with four folded vector reloads, while
+the palette accesses remain in the epilogue. These are static counts.
+Complete frame measurements also include that epilogue and framebuffer
+stores.
 
 ### Completed presentations after the typed renderer changes
 

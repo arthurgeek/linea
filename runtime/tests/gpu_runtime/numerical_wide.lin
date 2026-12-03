@@ -3,10 +3,79 @@ import std.gpu
 import std.mem
 import std.tensor
 
-fn half(value: Float64) -> Float64 { value * 0.5 }
-fn add(left: Float64, right: Float64) -> Float64 { left + right }
-fn difference(left: Float64, right: Float64) -> Float64 { left - right }
-fn quotient(left: Float64, right: Float64) -> Float64 { left / right }
+fn half(value: Float64) -> Float64 {
+    value * 0.5
+}
+
+fn add(left: Float64, right: Float64) -> Float64 {
+    left + right
+}
+
+fn difference(left: Float64, right: Float64) -> Float64 {
+    left - right
+}
+
+fn quotient(left: Float64, right: Float64) -> Float64 {
+    left / right
+}
+
+fn multiply(left: Float64, right: Float64) -> Float64 {
+    left * right
+}
+
+fn negation(left: Float64, _right: Float64) -> Float64 {
+    -left
+}
+
+fn difference_of_product(left: Float64, right: Float64) -> Float64 {
+    left * right - 1.0
+}
+
+fn comparison_mask(left: Float64, right: Float64) -> Float64 {
+    let equal = if left == right {
+        1.0
+    } else {
+        0.0
+    }
+    let unequal = if left != right {
+        2.0
+    } else {
+        0.0
+    }
+    let less = if left < right {
+        4.0
+    } else {
+        0.0
+    }
+    let at_most = if left <= right {
+        8.0
+    } else {
+        0.0
+    }
+    let greater = if left > right {
+        16.0
+    } else {
+        0.0
+    }
+    let at_least = if left >= right {
+        32.0
+    } else {
+        0.0
+    }
+    equal + unequal + less + at_most + greater + at_least
+}
+
+fn aggregate_values(left: Float64, right: Float64) -> [Float64; 2] {
+    [left * right, left - right]
+}
+
+fn sum_aggregate(values: [Float64; 2]) -> Float64 {
+    values[0] + values[1]
+}
+
+fn aggregate_arithmetic(left: Float64, right: Float64) -> Float64 {
+    sum_aggregate(aggregate_values(left, right))
+}
 
 fn raw_download(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let values = [Float64.from_bits(2), Float64.from_bits(9221120237041090561), Float64.from_bits(9223372036854775808)]
@@ -75,14 +144,117 @@ fn numerical_operations(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     .Ok(product_host[0] == 5.0 && product_host[1] == 5.0 && product_host[2] == 11.0 && product_host[3] == 13.0)
 }
 
+fn strict_arithmetic(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let operands = [
+        Float64.from_bits(0), // positive zero
+        Float64.from_bits(9223372036854775808), // negative zero
+        Float64.from_bits(1), // smallest subnormal
+        Float64.from_bits(9223372036854775809), // negative smallest subnormal
+        Float64.from_bits(4503599627370495), // largest subnormal
+        Float64.from_bits(4503599627370496), // smallest normal
+        Float64.from_bits(4503599627370497), // next normal
+        Float64.from_bits(9227875636482146304), // negative smallest normal
+        Float64.from_bits(4607182418800017408), // one
+        Float64.from_bits(4602678819172646912), // half
+        Float64.from_bits(4607182418833571840), // one plus 2^-27
+        Float64.from_bits(4607182418732908544), // one minus 2^-27
+        Float64.from_bits(9218868437227405311), // largest finite
+        Float64.from_bits(18442240474082181119), // negative largest finite
+        Float64.from_bits(9218868437227405312), // positive infinity
+        Float64.from_bits(18442240474082181120), // negative infinity
+        Float64.from_bits(9221120237041090567), // quiet NaN with payload
+        Float64.from_bits(18444492273895866395), // negative quiet NaN with payload
+        Float64.from_bits(9218868437227405321), // signaling NaN
+        Float64.from_bits(18442240474082181163), // negative signaling NaN
+    ]
+    if !compare_float64_pairs(device, operands.as_slice())? {
+        return .Ok(false)
+    }
+    defer let generated = mem.Vec.from_fn(
+        257,
+        |index| {
+            let upper = (index * 2654435761 + 2147483647) % 4294967296
+            let lower = (index * 2246822519 + 3266489917) % 4294967296
+            Float64.from_bits(upper * 4294967296 + lower)
+        },
+    ).unwrap()
+    compare_float64_pairs(device, generated.as_slice())
+}
+
+fn compare_float64_pairs(device: gpu.Device, operands: mem.Slice[Float64]) -> Result[Bool, gpu.GpuError] {
+    defer let axis = device.upload(operands, [operands.length()])?
+    for body in [add, difference, multiply, negation, difference_of_product, comparison_mask, aggregate_arithmetic] {
+        defer let output = gpu.outer_map(axis, axis, body)?
+        defer let actual = gpu.download(output)?
+        if actual.length() != operands.length() * operands.length() {
+            return .Ok(false)
+        }
+        for row in UInt64(0)..operands.length() {
+            for column in UInt64(0)..operands.length() {
+                let expected = body(operands[column], operands[row])
+                if actual[row * operands.length() + column].to_bits() != expected.to_bits() {
+                    return .Ok(false)
+                }
+            }
+        }
+    }
+    .Ok(true)
+}
+
+fn exceptional_containers(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let infinity = Float64.from_bits(9218868437227405312)
+    let least_normal = Float64.from_bits(4503599627370496)
+
+    let infinities = [infinity, -infinity]
+    defer let infinite_terms = device.upload(infinities.as_slice(), [infinities.length()])?
+    defer let invalid_sum = infinite_terms.reduce(Float64(0.0), add)?
+    defer let invalid_host = gpu.download(invalid_sum)?
+    if invalid_host[0].to_bits() != 9221120237041090560 {
+        return .Ok(false)
+    }
+
+    let zeroes = [Float64(-0.0), -0.0]
+    defer let zero_terms = device.upload(zeroes.as_slice(), [zeroes.length()])?
+    defer let zero_sum = zero_terms.reduce(Float64(-0.0), add)?
+    defer let zero_host = gpu.download(zero_sum)?
+    if zero_host[0].to_bits() != 9223372036854775808 {
+        return .Ok(false)
+    }
+
+    defer let left = device.matrix([[least_normal, 0.0], [2.0, -1.0]])?
+    defer let right = device.matrix([[Float64(0.5), infinity], [0.0, infinity]])?
+    defer let product = left.matmul(right)?
+    defer let product_host = gpu.download(product)?
+    let expected = [UInt64(2251799813685248), 9221120237041090560, 4607182418800017408, 9221120237041090560]
+    if product_host.length() != expected.length() {
+        return .Ok(false)
+    }
+    for i in UInt64(0)..expected.length() {
+        if product_host[i].to_bits() != expected[i] {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     if !raw_download(device)? {
         return .Ok(1)
     }
     match numerical_operations(device) {
-        Ok(correct) => .Ok(if correct && strict_division(device)? { 0 } else { 2 }),
-        Err(Unavailable) => if env.args().at(1) == .Some("--require-native") { .Err(.Unavailable) } else { .Ok(0) },
+        Ok(correct) => .Ok(
+            if correct && strict_arithmetic(device)? && strict_division(device)? && exceptional_containers(device)? {
+                0
+            } else {
+                2
+            },
+        ),
+        Err(Unavailable) => if env.args().at(1) == .Some("--require-native") {
+            .Err(.Unavailable)
+        } else {
+            .Ok(0)
+        },
         Err(error) => .Err(error),
     }
 }
