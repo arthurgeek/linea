@@ -517,6 +517,57 @@ static void submission_reuse(void) {
     clean();
 }
 
+static void alternating_recordings(void) {
+    reset();
+    long d = device(), input = buffer(d), output = buffer(d);
+    uint32_t alternate[sizeof(image_words) / sizeof(*image_words)];
+    memcpy(alternate, image_words, sizeof(alternate));
+    ++alternate[3];
+    const uint32_t *images[] = {image_words, alternate};
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i == 2) inject("CreateCommandPool", 1);
+        long job = linea_gpu_submit((unsigned long)input, (unsigned long)output,
+            images[i % 2], sizeof(image_words), 1);
+        REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+    }
+    REQUIRE(state.named_calls == 0);
+
+    /* Losing one recording on a fence reset must leave the other reusable. */
+    inject("ResetFences", 1);
+    REQUIRE(linea_gpu_submit((unsigned long)input, (unsigned long)output,
+        image_words, sizeof(image_words), 1) == -ENOMEM);
+    inject("CreateCommandPool", 1);
+    long job = linea_gpu_submit((unsigned long)input, (unsigned long)output,
+        alternate, sizeof(alternate), 1);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    REQUIRE(state.named_calls == 0);
+
+    inject(NULL, 0);
+    uint32_t third[sizeof(alternate) / sizeof(*alternate)];
+    memcpy(third, alternate, sizeof(third));
+    ++third[3];
+    const uint32_t *fresh[] = {image_words, third};
+    for (unsigned i = 0; i < 2; ++i) {
+        job = linea_gpu_submit((unsigned long)input, (unsigned long)output, fresh[i], sizeof(third), 1);
+        REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+    }
+    /* The third pipeline evicted the least recently completed recording. */
+    inject("CreateCommandPool", 1);
+    job = linea_gpu_submit((unsigned long)input, (unsigned long)output, image_words, sizeof(image_words), 1);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    REQUIRE(state.named_calls == 0);
+    REQUIRE(linea_gpu_submit((unsigned long)input, (unsigned long)output, alternate, sizeof(alternate), 1) == -ENOMEM);
+    REQUIRE(state.named_calls == 1);
+    accessible(input);
+    accessible(output);
+    owners(d, input, output, 0);
+    clean();
+}
+
 static void transfers(void) {
     reset(); long d = device(), a = buffer(d); uint32_t value = 0x12345678;
     REQUIRE(linea_gpu_upload((unsigned long)a, (unsigned long)(uintptr_t)&value, sizeof(value)) == 0);
@@ -1191,6 +1242,7 @@ int main(int argc, char **argv) {
     float_images(); fma_images(); classified_matrix();
     pipeline_reuse();
     submission_reuse();
+    alternating_recordings();
     result_buffer_reuse();
     pending_result_buffer();
     evict_in_flight_pipeline();

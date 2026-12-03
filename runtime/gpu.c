@@ -47,7 +47,7 @@ struct gpu_api {
 #undef FIELD
 };
 
-enum { pipeline_cache_slots = 8, gpu_workgroup_width = 64, result_cache_limit = 32 * 1024 * 1024 };
+enum { pipeline_cache_slots = 8, recording_cache_slots = 2, gpu_workgroup_width = 64, result_cache_limit = 32 * 1024 * 1024 };
 
 struct gpu_pipeline {
     VkDescriptorSetLayout set_layout;
@@ -95,7 +95,7 @@ struct gpu_device {
     unsigned next_pipeline;
     unsigned long references;
     /* Idle slots are guarded by references_lock and own no device reference. */
-    struct gpu_recording idle_recording;
+    struct gpu_recording idle_recordings[recording_cache_slots];
     struct gpu_completion_worker *idle_worker;
     struct gpu_buffer *idle_result;
     struct linea_park storage_changed;
@@ -164,7 +164,7 @@ static void device_destroy(struct gpu_device *d) {
         linea_unpark(&worker->park);
         linea_park_unlock(&worker->park);
     }
-    recording_destroy(d, &d->idle_recording);
+    for (unsigned i = 0; i < recording_cache_slots; ++i) recording_destroy(d, &d->idle_recordings[i]);
     buffer_destroy(d, d->idle_result);
     for (unsigned i = 0; i < pipeline_cache_slots; ++i) pipeline_release(d, d->pipelines[i]);
     if (pthread_mutex_destroy(&d->pipeline_lock) != 0) abort();
@@ -628,19 +628,32 @@ struct gpu_submission {
 /* Lock order: storage_changed, then references_lock. Neither is held during
  * queue calls, fence waits or Vulkan submission teardown. Each argument occurrence
  * owns one pin; repeated read inputs acquire and release identically. */
+static unsigned recording_index(const struct gpu_device *d, const struct gpu_pipeline *pipeline) {
+    for (unsigned i = 0; i < recording_cache_slots; ++i) {
+        if (d->idle_recordings[i].pipeline == pipeline) return i;
+    }
+    return recording_cache_slots;
+}
+
 static void submission_detach(struct gpu_submission *s, int completed) {
     struct gpu_device *d = s->device;
     if (completed && !s->classifier) {
+        struct gpu_recording evicted = {0};
         if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-        if (!d->idle_recording.pipeline) {
-            /* The recorded work is finished. Transfer the layout's reference
-             * with the recording, but let the old buffer pins go below. */
+        if (recording_index(d, s->kernel) == recording_cache_slots) {
+            /* Keep the newest completed recording first, with at most one
+             * per pipeline. Transfer its layout reference and release the
+             * old buffer pins below. */
+            evicted = d->idle_recordings[recording_cache_slots - 1];
+            memmove(d->idle_recordings + 1, d->idle_recordings,
+                (recording_cache_slots - 1) * sizeof(*d->idle_recordings));
             s->recording.pipeline = s->kernel;
-            d->idle_recording = s->recording;
+            d->idle_recordings[0] = s->recording;
             s->recording = (struct gpu_recording){0};
             s->kernel = NULL;
         }
         if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+        if (evicted.pipeline) recording_destroy(d, &evicted);
     }
     recording_destroy(d, &s->recording);
     pipeline_release(d, s->kernel);
@@ -937,16 +950,19 @@ static VkResult acquire_recording(struct gpu_submission *s) {
     struct gpu_recording *r = &s->recording;
     if (!s->classifier) {
         if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-        struct gpu_recording idle = d->idle_recording;
-        d->idle_recording = (struct gpu_recording){0};
+        unsigned index = recording_index(d, s->kernel);
+        if (index < recording_cache_slots) {
+            *r = d->idle_recordings[index];
+            memmove(d->idle_recordings + index, d->idle_recordings + index + 1,
+                (recording_cache_slots - index - 1) * sizeof(*d->idle_recordings));
+            d->idle_recordings[recording_cache_slots - 1] = (struct gpu_recording){0};
+        }
         if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
-        if (idle.pipeline == s->kernel) {
-            *r = idle;
+        if (r->pipeline) {
             pipeline_release(d, r->pipeline);
             r->pipeline = NULL;
             return d->api.ResetFences(d->logical, 1, &r->fence);
         }
-        recording_destroy(d, &idle);
     }
     const uint32_t set_count = s->classifier ? 2u : 1u;
     VkDescriptorPoolSize pool_size = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = set_count * 3 };

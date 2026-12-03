@@ -2150,3 +2150,84 @@ The full GPU gate (448 steps) and GPU-disabled CPU gate (154 steps)
 passed. The software, selected, and FMA-eligible arithmetic tests
 each compared 1,048,937 addition pairs and 1,048,937 subtraction
 pairs with zero mismatches.
+
+### Matched complete RGBA generation and recording reuse
+
+The controlled runner used the ordinary guarded-FMA escape image from
+the production Mandelbrot executable. A second image added only an
+indexed read from the 65-word palette after that same escape call.
+SPIR-V validation passed, and the translated Metal put the palette in
+constant storage. Both images used resident full coordinate grids and
+64-thread workgroups. The application continues to select its usual
+viewport shortcuts, including the uniform and periodic kernels. This
+comparison fixes the ordinary escape kernel across all seven views.
+
+Three trials per configuration used six warmups and 65 measured frames
+per view and path. In a steady trial, consecutive frames used the same
+path. In an alternating trial, the order rotated between paths every
+frame. The diagnostic used the production runtime and a checked
+four-lane CPU palette lookup. The timed boundary starts before output
+reservation and ends when the caller's reusable host RGBA buffer is
+ready. It includes completion, invalidation, any readback or lookup,
+and output release. Direct Metal compiled the captured fused shader
+with the recorded math options and copied its shared RGBA output to an
+equivalent caller-owned buffer before ending the timer. All three
+Vulkan paths matched the independently captured serial frames across
+the seven views. Direct Metal also matched its scalar RGBA oracle.
+
+The table reports medians of trial medians in milliseconds. Vulkan
+columns use consecutive frames per path with the two-entry recording
+cache. The Metal runs used consecutive dispatches of the fused shader.
+
+| Viewport | Owned counts and CPU color | Scoped mapped counts and CPU color | Fused Vulkan with RGBA readback | Direct Metal with RGBA copy |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 1.889 | 1.650 | 0.897 | 0.874 |
+| Boundary 4× | 1.885 | 1.655 | 0.878 | 0.842 |
+| Boundary 16× | 1.972 | 1.738 | 0.977 | 0.940 |
+| Boundary 100× | 2.375 | 2.133 | 1.383 | 1.351 |
+| Boundary 2,400× | 2.950 | 2.717 | 1.989 | 1.970 |
+| Interior 2,400× | 1.784 | 1.540 | 0.772 | 0.754 |
+| Exterior 2,400× | 1.784 | 1.547 | 0.779 | 0.743 |
+
+At reset and the maximum-zoom boundary, the owned count snapshots
+took 0.228 ms to read back. CPU lookup and release took 0.970 and
+0.974 ms. Scoped mapping saved about 0.24 ms at reset and 0.23 ms at
+the boundary. The fused path saved 0.992 and 0.961 ms through host RGBA
+availability, and its medians were 1–5% above direct Metal across the
+seven views. At the maximum-zoom boundary, the steady fused p90 was
+2.009 ms on Vulkan and 1.988 ms on Metal. At reset those p90 values were
+0.919 and 1.077 ms. The fused image is a diagnostic for typed output
+and checked device lookup. Production still colors on the host.
+
+Alternating the raw and fused kernels previously made the one-entry
+recording cache discard a completed recording on a pipeline mismatch.
+The runtime now admits at most two idle recordings, keyed by exact
+pipeline. Acquisition removes the matching slot and resets its fence.
+A completed submission can publish one recording per pipeline,
+evicting the oldest idle entry when full. Eviction and failed-reset
+teardown release Vulkan resources outside the cache lock.
+
+| Fused Vulkan timing | One entry median (ms) | Two entries median (ms) | One entry p90 (ms) | Two entries p90 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Alternating reset, dispatch and completion | 0.744 | 0.708 | 1.158 | 1.112 |
+| Alternating 2,400× boundary, dispatch and completion | 1.813 | 1.761 | 2.210 | 2.147 |
+| Steady reset, dispatch and completion | 0.640 | 0.641 | 0.660 | 0.660 |
+| Steady 2,400× boundary, dispatch and completion | 1.714 | 1.711 | 1.730 | 1.729 |
+
+The runtime change removes repeated Vulkan resource construction when
+two pipelines alternate. The fused dispatch still varies more under
+alternation than in the steady run. The test suite verifies reuse,
+bounded eviction, independent fence-reset recovery and final device
+cleanup. All of these timings precede texture upload and presentation.
+
+On the 120 Hz display, the updated production window presented
+119.949–120.036 newly computed FPS with SDL synchronization off and
+119.959–120.007 FPS with it on. These rates cover 360 successful
+presentations after six warmups in each native 1920 × 1536 viewport.
+At the maximum-zoom boundary the updated window presented 119.978
+and 119.969 FPS, with p90 intervals of 9.169 and 9.174 ms. The prior
+runtime measured 119.986 and 119.991 FPS at that viewport.
+All seven checked-runtime GPU captures matched the serial renderer
+byte for byte. The full GPU gate passed 448 steps and the
+GPU-disabled CPU gate passed 154. The runtime fault and lifetime
+suite passed all 198 cases.

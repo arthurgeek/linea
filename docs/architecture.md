@@ -3127,13 +3127,14 @@ partial pipeline returned on pipeline-creation failure, which is also released.
 Each device caches up to eight compute pipelines and their descriptor and
 pipeline layouts. The key consists of the SPIR-V bytes and entry point.
 Each submission retains its pipeline through completion, so replacing a
-cache entry leaves in-flight work valid. A device can keep one completed
-single-set recording with its descriptor pool, command pool and fence.
-The idle recording retains its pipeline layout and holds no buffer pins.
-A submission of the same pipeline can take the recording exclusively,
+cache entry leaves in-flight work valid. A device can keep two completed
+single-set recordings, each with its descriptor pool, command pool and
+fence. Each idle recording retains its pipeline layout and holds no buffer
+pins. A submission can take the entry for its exact pipeline exclusively,
 reset the fence, record its commands, and update every storage binding.
-A different pipeline discards the idle recording on acquisition.
-Classified matrix dispatches use their own two-set recordings.
+Completion keeps one recording per pipeline and evicts the oldest idle
+entry when both slots are occupied. Classified matrix dispatches use
+their own two-set recordings.
 
 Each device can retain one idle tensor job output allocation up to 32 MiB.
 A new job can take an exact-size allocation from that slot. Its result stays
