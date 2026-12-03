@@ -3219,6 +3219,8 @@ and validates its shape. A named function or captureless lambda can compose
 ordinary numerical functions over its input elements. Instance discovery
 resolves the calls to concrete functions, and the backend admits the entire
 call graph as one body. Its intermediate values remain local to each invocation.
+A reusable elementwise computation stores the certified image identity.
+Each binding establishes fresh observations without changing that identity.
 
 Tensor download allocates its owned host snapshot in the runtime. The
 runtime copies the mapped range before handing the allocation to the

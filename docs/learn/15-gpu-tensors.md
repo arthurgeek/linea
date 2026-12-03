@@ -95,6 +95,11 @@ validates the whole call graph and retains the inputs. When `complete()` runs,
 one GPU dispatch calls both functions and stores the final UInt32 results.
 Use `gpu.outer_map` with the same callable for immediate completion.
 
+Use `gpu.elementwise(body)` to select a callable once for several pairs of
+inputs. Its `prepare_zip` and `prepare_outer` methods create independent
+plans. Each plan observes the inputs supplied to that call, through its own
+completion or discard.
+
 ## The same operations on the CPU
 
 CPU-backed tensors use the same rank, shape and operation rules. This program

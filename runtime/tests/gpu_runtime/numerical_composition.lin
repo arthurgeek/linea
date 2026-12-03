@@ -48,6 +48,43 @@ fn separate(left: Float32, right: Float32) -> Float32 {
     subtract_one(product(left, right))
 }
 
+fn reusable_bindings(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let operation = gpu.elementwise(|left: Float32, right: Float32| separate(left, right).to_bits())?
+    let left_values = [Float32(1.0), 2.0]
+    let right_values = [Float32(3.0), 4.0]
+    defer let left = device.upload(left_values.as_slice(), [left_values.length()])?
+    defer let right = device.upload(right_values.as_slice(), [right_values.length()])?
+    let zip = operation.prepare_zip(left, right)?
+
+    defer var arena = gpu.Arena.open(device, 65536)?
+    let values = [Float32(2.0), 3.0, 4.0]
+    let columns = arena.handle().upload(values.as_slice(), [values.length()])?
+    let rows = arena.handle().upload(left_values.as_slice(), [left_values.length()])?
+    match operation.prepare_zip(columns, rows) {
+        Err(Shape) => {},
+        _ => return .Ok(false),
+    }
+    let outer = operation.prepare_outer(columns, rows)?
+    let matrix = outer.complete()?
+    let shape = matrix.dimensions()
+    defer let matrix_values = gpu.download(matrix)?
+    &arena.reset()?
+    if shape != [left_values.length(), values.length()] || matrix_values.length() != 6 {
+        return .Ok(false)
+    }
+    for y in UInt64(0)..left_values.length() {
+        for x in UInt64(0)..values.length() {
+            if matrix_values[y * values.length() + x] != separate(values[x], left_values[y]).to_bits() {
+                return .Ok(false)
+            }
+        }
+    }
+
+    defer let pairs = zip.complete()?
+    defer let paired_values = gpu.download(pairs)?
+    .Ok(pairs.dimensions() == [left_values.length()] && paired_values.length() == 2 && paired_values[0] == separate(left_values[0], right_values[0]).to_bits() && paired_values[1] == separate(left_values[1], right_values[1]).to_bits())
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     let xs = [Float32(0.0), -3.0, Float32.from_bits(2139095041), -0.0, Float32.from_bits(1), Float32.from_bits(1065353217)]
     let ys = [Float32.from_bits(2139095040), 3.0, 4.0, 1.0, -1.0, Float32.from_bits(1065353215)]
@@ -64,6 +101,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
                 return .Ok(UInt8(i + 1))
             }
         }
+    }
+    if !reusable_bindings(device)? {
+        return .Ok(5)
     }
     .Ok(0)
 }

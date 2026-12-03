@@ -34,6 +34,10 @@ Admission checks the complete call graph. Intermediate values stay within
 the invocation, and only the final result becomes a tensor element. Existing eager
 operations combine preparation and completion at the original call boundary.
 
+Selecting a reusable elementwise computation retains the admitted image
+identity. Each binding creates a prepared pipeline with its own shape and
+input observations.
+
 ## Consequences
 
 A device computation can produce a different representation without changing

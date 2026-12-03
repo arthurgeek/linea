@@ -7598,6 +7598,12 @@ ordinary functions inside the device invocation. Admission checks its entire
 reachable call graph. Each invocation stores only the final result in the
 output tensor.
 
+`gpu.elementwise(body)` selects an admitted callable without borrowing a
+tensor or device. Its `prepare_zip` and `prepare_outer` methods can bind the
+callable independently to successive or concurrent sets of inputs. Each
+binding retains only its own observations and follows the same preparation
+and completion rules.
+
 `gpu.download` copies a resident tensor's elements to an independently owned
 host vector of their original type. `gpu.download_into` replaces an exclusively
 lent typed vector with the same snapshot and reuses sufficient capacity.

@@ -443,11 +443,8 @@ fn prepare_elementwise[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Elem
     layout: ElementwiseLayout,
     body: fn(left: L, right: R) -> T where carries(),
 ) -> Result[Pipeline[B, L, R, T, rank], GpuError] where carries(.Ok.left: left), carries(.Ok.right: right) {
-    let kernel = mem._gpu_binary_typed(body)
-    if !kernel.is_available() {
-        return .Err(.UnsupportedFunction)
-    }
-    .Ok(.{ left = copy(left), right = copy(right), shape = copy(shape), layout, kernel })
+    let operation = elementwise(body)?
+    .Ok(operation.bind(left, right, shape, layout))
 }
 
 /// Prepare an elementwise computation without allocating device output.
