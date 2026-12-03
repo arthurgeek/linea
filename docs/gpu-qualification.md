@@ -1288,3 +1288,104 @@ configuration.
 
 The revision passed all 444 steps of the full GPU gate and all 154 steps
 of the CPU-only gate with GPU support disabled.
+
+### GPU rendering and presentation overlap
+
+The interactive GPU renderer now alternates the same two CPU framebuffers
+used by the CPU renderer. A structured worker computes, reads back, and
+colors one frame while the main thread uploads and presents the previous
+completed frame. The worker is joined before its buffer can be presented
+or reused. A mode mismatch or resize suppresses presentation of the
+old buffer. If the worker cannot start, generation proceeds serially.
+The first frame after a mode change or resize seeds the pipeline.
+
+The checked hardware test compares the worker's entire result against the
+scalar renderer while the presentation callback reads the previous buffer.
+Separate serial and overlapping window runs wrote uncompressed RGBA
+snapshots after warmup. All seven 1920 × 1536 frames matched byte for byte.
+No snapshot writes were enabled during timing. A checked-runtime interactive
+smoke run completed 85 HUD draws while switching between SIMD, GPU and CPU,
+resizing, zooming, resetting the view, and exiting. Both the full GPU
+gate (444 steps) and the GPU-disabled CPU gate (154 steps) passed.
+
+Three alternating pairs used the production pipeline and the serial
+baseline, the same compiler and runtime, a verified 120 Hz SDL drawable,
+and 60 actual presentations after six warmups per viewport. Each rate
+uses the elapsed time for successful presentations of newly computed
+frames. The table shows medians of those rates.
+
+| Viewport | Sync off serial, FPS | Sync off overlap, FPS | Sync on serial, FPS | Sync on overlap, FPS |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 119.77 | 119.94 | 120.01 | 120.12 |
+| Boundary 4× | 119.95 | 119.87 | 120.04 | 119.87 |
+| Boundary 16× | 120.06 | 120.07 | 119.97 | 120.01 |
+| Boundary 100× | 118.91 | 120.04 | 118.60 | 119.92 |
+| Boundary 2,400× | 117.18 | 119.96 | 116.17 | 119.87 |
+| Interior 2,400× | 119.95 | 120.00 | 120.05 | 119.90 |
+| Exterior 2,400× | 119.95 | 120.02 | 119.97 | 119.93 |
+
+At maximum zoom the presentation-interval p90 improved from 9.218 to
+8.553 ms with synchronization off and from 9.500 to 8.550 ms with it on.
+In a separate 360-frame-per-viewport run, synchronization on sustained
+119.99–120.04 FPS across all seven views. With synchronization off, six
+views sustained 119.97–120.04 FPS and the deepest boundary averaged
+117.24 FPS. Its longest presentation interval was 15.498 ms and two
+intervals exceeded 10 ms. The deepest unsynchronized view still missed
+the sustained cadence target.
+The SDL pacing control above describes the ceiling of this configuration.
+
+### Where the matched GPU completion gap remains
+
+The entire current MoltenVK-translated Metal shader, including its
+argument-buffer layout and entry point, was run directly through Metal.
+The direct harness copied the recorded shader options and kept both
+coordinate grids, raw escape-count output, 64-thread groups and
+submission-to-completion timing. A separate strict Metal recurrence
+used the same storage layout and measured work. The controls matched
+all raw CPU escape counts across seven viewports. The same-production
+Vulkan image returned identical words in each paired readback.
+
+Three alternating trials used 129 measured dispatches per viewport.
+The table reports the median of trial medians in milliseconds.
+
+| Viewport | Independent strict Metal, device | Captured shader, Metal device | Strict Metal, completion | Captured shader, Metal completion | Linea Vulkan, completion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reset | 0.346 | 0.413 | 0.576 | 0.631 | 0.685 |
+| Boundary 2,400× | 1.505 | 1.859 | 1.748 | 2.109 | 2.174 |
+
+At the deepest boundary, about 0.36 ms of the 0.43 ms gap follows the
+captured shader into the direct Metal dispatch. The remaining difference
+includes API and runtime effects between the capture and Vulkan. At reset
+the two contributions were both about 0.05 ms. These controls isolate the
+shader's contribution for this recurrence. Equivalent results across other
+kernels and the exact source of the shader-side difference remain open.
+
+### Isolating the qualified-loop replay check
+
+The current translated shader polls the replay mask at each header of
+its qualified recurrence. That particular body calls only native
+arithmetic and never changes the mask. One scratch variant checks the
+mask once at function entry and keeps the generated loop. Another uses
+the same entry check and a structured counted loop with the same
+arithmetic operations. The remainder of the captured shader and the
+direct Metal harness stayed identical. Both variants matched the CPU
+on 1,048,576 raw escape counts across exceptional and ordinary Float32
+encodings, and every Retina viewport matched exactly.
+
+Three alternating trials used the same 64-thread groups and 129 measured
+dispatches per viewport. Median device milliseconds were:
+
+| Viewport | Captured shader | One replay check | Counted loop with one check |
+| --- | ---: | ---: | ---: |
+| Reset | 0.413 | 0.344 | 0.346 |
+| Boundary 4× | 0.366 | 0.303 | 0.304 |
+| Boundary 16× | 0.537 | 0.427 | 0.421 |
+| Boundary 100× | 1.081 | 0.829 | 0.781 |
+| Boundary 2,400× | 1.858 | 1.397 | 1.288 |
+| Interior 2,400× | 0.165 | 0.167 | 0.165 |
+| Exterior 2,400× | 0.223 | 0.210 | 0.205 |
+
+Deepest-view completion time fell from 2.112 ms to 1.641 ms with one
+check, and to 1.529 ms with the counted loop. These are scratch controls.
+Production removal of repeated checks requires an effect proof that no
+reachable operation or call in the qualified loop can change the mask.
