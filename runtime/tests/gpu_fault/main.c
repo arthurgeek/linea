@@ -1677,6 +1677,79 @@ static void concurrent_device_loss(void) {
     linea_gpu_submission_drop((unsigned long)completed);
     clean();
 }
+static void dependent_submission(void) {
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    for (unsigned loss = 0; loss < 2; ++loss) {
+        reset();
+        state.selective_completion = 1;
+        long d = device(), input = buffer(d), middle = buffer(d), output = buffer(d);
+        long first = linea_gpu_map((unsigned long)input, (unsigned long)middle, (uintptr_t)&kernel, 1);
+        REQUIRE(first > 0);
+        unsigned before = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
+        REQUIRE(linea_gpu_map_after((unsigned long)first, (unsigned long)input,
+            (unsigned long)output, (uintptr_t)&kernel, 1, 0, 0) == -EINVAL);
+        long second = linea_gpu_map_after((unsigned long)first, (unsigned long)middle,
+            (unsigned long)output, (uintptr_t)&kernel, 1, 0, 0);
+        REQUIRE(second > 0);
+        unsigned after = ID(((struct gpu_submission *)(uintptr_t)second)->recording.fence);
+        linea_gpu_buffer_drop((unsigned long)middle);
+
+        struct timespec end = deadline();
+        lock_state();
+        while (!state.fence_entered[before] || !state.fence_entered[after]) wait_changed(&end);
+        REQUIRE(state.queue_submits == 2);
+        state.fence_allowed[after] = 1;
+        changed();
+        while (state.objects[after].pending) wait_changed(&end);
+        if (loss) state.wait_result = VK_ERROR_DEVICE_LOST;
+        state.fence_allowed[before] = 1;
+        changed();
+        unlock_state();
+
+        REQUIRE(linea_gpu_wait((unsigned long)second) == (loss ? -EIO : 0));
+        linea_gpu_submission_drop((unsigned long)second);
+        owners(d, input, output, 0);
+        clean();
+    }
+}
+
+static void dependent_submission_empty_and_refused(void) {
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        reset();
+        const int empty = kind == 2;
+        const unsigned long bytes = empty ? 0u : sizeof(uint32_t);
+        const unsigned long count = empty ? 0u : 1u;
+        long d = device();
+        long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+        long middle = linea_gpu_buffer_new((unsigned long)d, bytes);
+        long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+        REQUIRE(input > 0 && middle > 0 && output > 0);
+        long first = linea_gpu_map((unsigned long)input, (unsigned long)middle, (uintptr_t)&kernel, count);
+        REQUIRE(first > 0 && linea_gpu_wait((unsigned long)first) == 0);
+        if (kind == 0) {
+            inject("QueueSubmit", 1);
+            REQUIRE(linea_gpu_map_after((unsigned long)first, (unsigned long)middle, (unsigned long)output,
+                (uintptr_t)&kernel, count, 0, 0) == -ENOMEM);
+            REQUIRE(linea_gpu_wait((unsigned long)first) == 0);
+            linea_gpu_submission_drop((unsigned long)first);
+        } else if (kind == 1) {
+            uint32_t replacement = 0;
+            REQUIRE(linea_gpu_buffer_write((unsigned long)middle, &replacement, sizeof(replacement)) == 0);
+            REQUIRE(linea_gpu_map_after((unsigned long)first, (unsigned long)middle, (unsigned long)output,
+                (uintptr_t)&kernel, count, 0, 0) == -EINVAL);
+            linea_gpu_submission_drop((unsigned long)first);
+        } else {
+            long second = linea_gpu_map_after((unsigned long)first, (unsigned long)middle, (unsigned long)output,
+                (uintptr_t)&kernel, count, 0, 0);
+            REQUIRE(second > 0 && linea_gpu_wait((unsigned long)second) == 0 && !state.queue_submits);
+            linea_gpu_submission_drop((unsigned long)second);
+        }
+        owners(d, input, middle, output);
+        clean();
+    }
+}
+
 static void host_transfer_device_loss(void) {
     for (int write = 0; write <= 1; ++write) {
         reset();
@@ -2045,6 +2118,8 @@ int main(int argc, char **argv) {
     matrix_training_recovers_after_rejections();
     matrix_planning();
     matrix_evidence_across_submissions();
+    dependent_submission();
+    dependent_submission_empty_and_refused();
     reuse_stress();
     if (!stress_only) {
         float_images(); fma_images(); wide_images(); wide_dispatch(); empty_wide_arena(); classified_matrix();

@@ -98,6 +98,19 @@ long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kern
     return -ENODEV;
 }
 
+long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigned long output,
+                         unsigned long kernel, unsigned long count, unsigned long use_uniform,
+                         unsigned long uniform_bits) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)kernel;
+    (void)count;
+    (void)use_uniform;
+    (void)uniform_bits;
+    return -ENODEV;
+}
+
 long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count, unsigned long initial_bits) {
     (void)input;
     (void)output;

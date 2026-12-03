@@ -60,6 +60,11 @@ long linea_gpu_download_into(unsigned long buffer, unsigned long at, unsigned lo
  * Zero logical bytes still reserve one byte for ordinary linea_free. */
 long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes);
 long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count);
+/* Queue a map on the predecessor's result. Success consumes the predecessor
+ * reference, while failure leaves it available for the caller to settle. */
+long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigned long output,
+                         unsigned long kernel, unsigned long count, unsigned long use_uniform,
+                         unsigned long uniform_bits);
 
 /* The compiler's immutable image descriptor, retained for the program's life. */
 struct linea_gpu_kernel {
