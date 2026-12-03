@@ -5,14 +5,7 @@ const cfg = @import("../../mir/control_flow.zig");
 const floating = @import("../floating.zig");
 const induction = @import("replay_induction.zig");
 
-pub const Range = struct {
-    min: u32,
-    max: u32,
-
-    fn join(left: Range, right: Range) Range {
-        return .{ .min = @min(left.min, right.min), .max = @max(left.max, right.max) };
-    }
-};
+pub const Range = floating.ExactCountRange;
 
 const Frame = struct {
     function: mir.FunctionId,
@@ -46,12 +39,12 @@ pub const Counts = struct {
             .constant => {
                 const rounded: f32 = @floatCast(f.floatConstantOf(value));
                 const exact = floating.exactCount(rounded) orelse return null;
-                return .{ .min = exact, .max = exact };
+                return .singleton(exact);
             },
             .load => {
                 const count = (try self.counter(function)) orelse return null;
                 if (f.localOf(value) != count.local) return null;
-                return .{ .min = count.initial, .max = @max(count.initial, count.limit) };
+                return .counter(count.initial, count.limit);
             },
             else => return null,
         }

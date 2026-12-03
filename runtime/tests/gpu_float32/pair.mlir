@@ -31,6 +31,17 @@ spirv.module Logical GLSL450 requires @VCE@ {
       %right = spirv.Load "StorageBuffer" %rp : i32
 @OPERATION@
       spirv.Store "StorageBuffer" %to, %result : i32
+      %first = spirv.IEqual %i, %zero : i32
+      spirv.mlir.selection {
+        spirv.BranchConditional %first, ^report, ^reported
+      ^report:
+        %profile = spirv.Constant @PROFILE@ : i32
+        %witness = spirv.AccessChain %out[%zero, %n] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+        spirv.Store "StorageBuffer" %witness, %profile : i32
+        spirv.Branch ^reported
+      ^reported:
+        spirv.mlir.merge
+      }
       spirv.Branch ^done
     ^done:
       spirv.mlir.merge

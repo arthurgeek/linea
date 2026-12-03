@@ -1,7 +1,8 @@
-//! Float32 representation demand within one verified device call graph.
+//! Floating-point representation demand over verified MIR.
 const std = @import("std");
-const mir = @import("../../mir/mir.zig");
-const Observation = @import("arithmetic.zig").Observation;
+const mir = @import("../mir/mir.zig");
+const floating = @import("floating.zig");
+const Observation = floating.Observation;
 
 pub const Function = struct {
     id: mir.FunctionId,
@@ -36,6 +37,24 @@ const Use = struct {
 
 pub const Results = std.AutoHashMapUnmanaged(mir.FunctionId, []const Observation);
 
+/// Ordinary emission observes the ABI of every call and return. Addressed
+/// locals are observed through their addresses, including aliased accesses.
+pub fn analyzeLocal(gpa: std.mem.Allocator, f: *const mir.Mir) !?[]const Observation {
+    for (0..f.insts.len) |index| {
+        const inst = mir.InstId.at(@intCast(index));
+        if (f.typeOf(inst).isFloat() and floating.representationUse(f.tagOf(inst)) == .arithmetic) break;
+    } else return null;
+
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const blocks = try arena.alloc(mir.BlockId, f.blockCount());
+    for (blocks, 0..) |*block, index| block.* = mir.BlockId.at(@intCast(index));
+    const id = mir.FunctionId.at(0);
+    const result = try analyze(arena, &.{.{ .id = id, .body = f, .blocks = blocks }}, id, true);
+    return try gpa.dupe(Observation, result.get(id).?);
+}
+
 /// All storage is sized by the admitted bodies and belongs to the caller's
 /// analysis arena. A call shares its callee with every other use in the image,
 /// so each return and parameter conservatively joins the demands on it.
@@ -66,10 +85,6 @@ pub fn analyze(arena: std.mem.Allocator, functions: []const Function, root: mir.
     return result;
 }
 
-fn strengthens(previous: Observation, next: Observation) bool {
-    return @intFromEnum(next) > @intFromEnum(previous);
-}
-
 const Graph = struct {
     arena: std.mem.Allocator,
     external_calls: bool,
@@ -85,7 +100,7 @@ const Graph = struct {
     }
 
     fn observeReturn(self: *Graph, state: *State, observation: Observation) !void {
-        if (state.function.body.return_type != .f32 or !strengthens(state.returned, observation)) return;
+        if (!state.function.body.return_type.isFloat() or !observation.strengthens(state.returned)) return;
         state.returned = observation;
         const f = state.function.body;
         for (state.function.blocks) |block| {
@@ -99,7 +114,7 @@ const Graph = struct {
         const operands = function.body.operandRefs(inst, &scratch);
         for ([_][]const mir.InstId{ operands.fixed, operands.args }) |run|
             for (run) |operand| {
-                if (operand != .none and function.body.typeOf(operand) == .f32)
+                if (operand != .none and function.body.typeOf(operand).isFloat())
                     try self.value(function.id, operand, observation);
             };
     }
@@ -110,11 +125,11 @@ const Graph = struct {
         switch (f.tagOf(inst)) {
             .addr_of => {
                 const local = f.localOf(inst);
-                if (f.locals[local.index()] == .f32) try self.slot(function.id, local, .all);
+                if (f.locals[local.index()].isFloat()) try self.slot(function.id, local, .all);
             },
             .store => {
                 const store = f.storeOf(inst);
-                if (f.typeOf(store.value) != .f32) return;
+                if (!f.typeOf(store.value).isFloat()) return;
                 const destination = &state.slots[store.local.index()];
                 state.next_store[inst.index()] = destination.first_store;
                 destination.first_store = inst;
@@ -125,9 +140,9 @@ const Graph = struct {
                 const callee = self.states.getPtr(call.func).?;
                 try callee.callers.append(self.arena, .{ .function = function.id, .arguments = call.args });
             },
-            .load, .neg, .add, .sub, .mul, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {},
             .div => try self.seedOperands(function, inst, .zero_sign),
-            else => try self.seedOperands(function, inst, .all),
+            else => if (floating.representationUse(f.tagOf(inst)) == .observe_bits)
+                try self.seedOperands(function, inst, .all),
         }
     }
 
@@ -138,7 +153,7 @@ const Graph = struct {
         switch (use.place) {
             .value => |inst| {
                 const previous = &state.observed[inst.index()];
-                if (!strengthens(previous.*, demand)) return;
+                if (!demand.strengthens(previous.*)) return;
                 previous.* = demand;
                 switch (f.tagOf(inst)) {
                     .neg => try self.value(use.function, f.unaryOf(inst), demand),
@@ -157,7 +172,7 @@ const Graph = struct {
             },
             .slot => |local| {
                 const entry = &state.slots[local.index()];
-                if (!strengthens(entry.observed, demand)) return;
+                if (!demand.strengthens(entry.observed)) return;
                 entry.observed = demand;
                 var store = entry.first_store;
                 while (store != .none) : (store = state.next_store[store.index()])

@@ -303,3 +303,31 @@ test "entry lattice keeps all finite nonzero results normal through a counted af
     try std.testing.expect(product.normal());
     try std.testing.expect(!Fact.rounded(product.grid, -149).normal());
 }
+
+test "entry Float32 lattice contains randomized strict scalar recurrence results" {
+    const scale: f32 = 0.875;
+    const offset: f32 = 0.0625;
+    const scale_fact = Fact.literal(@bitCast(scale));
+    const offset_fact = Fact.literal(@bitCast(offset));
+    var prng = std.Random.DefaultPrng.init(0x031b_3a7e);
+    const random = prng.random();
+    for (0..2048) |_| {
+        const exponent: u32 = @as(u32, random.uintLessThan(u8, 129)) + 127;
+        const mask = random.int(u32) & 0x807fffff;
+        const bits = (exponent << 23) | mask;
+        var value: f32 = @bitCast(bits);
+        var fact = Fact.entry;
+        for (0..32) |_| {
+            value *= scale;
+            fact = .rounded(fact.grid + scale_fact.grid, fact.minimum + scale_fact.minimum);
+            value += offset;
+            fact = .rounded(@min(fact.grid, offset_fact.grid), -149);
+            try std.testing.expect(fact.normal());
+
+            const actual_bits: u32 = @bitCast(value);
+            const actual = Fact.literal(actual_bits);
+            try std.testing.expect(actual.grid >= fact.grid);
+            try std.testing.expect(actual.minimum >= fact.minimum);
+        }
+    }
+}

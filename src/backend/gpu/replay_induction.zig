@@ -95,10 +95,7 @@ pub fn prove(module: *const mir.Module, f: *const mir.Mir, cfg: Flow, header: mi
             if (block == f.entry and !inside[block.index()]) {
                 if (initial_store != .none) return null;
                 const value = literal(f, stored.value) orelse return null;
-                // Integral storage cannot preserve a negative zero before
-                // the first increment, including at an early exit.
-                if (@as(u64, @bitCast(value)) >> 63 != 0) return null;
-                initial = floating.exactCount(value) orelse return null;
+                initial = floating.exactStoredCount(value) orelse return null;
                 initial_store = id;
             } else {
                 if (update != .none or block == header or !inside[block.index()] or !cfg.dominates(branch.then_block, block)) return null;

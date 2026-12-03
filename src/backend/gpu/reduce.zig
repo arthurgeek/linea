@@ -1,23 +1,29 @@
 //! Emit the specified 64-lane ordered fold and halving tree.
 const std = @import("std");
+const Word = @import("templates.zig").Word;
 
 pub const Form = enum { standalone, staged, staged_prefetch };
 
 pub fn write(w: *std.Io.Writer, root: []const u8, form: Form) !void {
+    return writeFor(w, root, form, .narrow);
+}
+
+pub fn writeFor(w: *std.Io.Writer, root: []const u8, form: Form, word: Word) !void {
+    std.debug.assert(word == .narrow or form != .staged_prefetch);
     const call = if (form == .standalone) "spirv.FunctionCall" else "func.call";
     const Field = enum { packet, prefetch, tail, tree, initial };
     var parts = std.mem.splitScalar(u8, @embedFile("reduce.mlir"), '$');
-    try w.writeAll(parts.first());
+    try word.write(w, parts.first());
     while (parts.next()) |field| {
         switch (std.meta.stringToEnum(Field, field).?) {
             .packet => if (form == .staged_prefetch)
                 try w.writeAll("    %packet = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>"),
             .prefetch => if (form == .staged_prefetch) try writePrefetch(w, call, root),
-            .tail => try w.print("      %folded = {s} {s}(%old, %next) : (i32, i32) -> i32", .{ call, root }),
-            .tree => try writeTree(w, call, root),
-            .initial => try w.print("        %withinitial = {s} {s}(%initial, %tree) : (i32, i32) -> i32", .{ call, root }),
+            .tail => try w.print("      %folded = {s} {s}(%old, %next) : ({2s}, {2s}) -> {2s}", .{ call, root, word.ty() }),
+            .tree => try writeTree(w, call, root, word),
+            .initial => try w.print("        %withinitial = {s} {s}(%initial, %tree) : ({2s}, {2s}) -> {2s}", .{ call, root, word.ty() }),
         }
-        try w.writeAll(parts.next().?);
+        try word.write(w, parts.next().?);
     }
 }
 
@@ -74,7 +80,7 @@ fn writePrefetch(w: *std.Io.Writer, call: []const u8, root: []const u8) !void {
     );
 }
 
-fn writeTree(w: *std.Io.Writer, call: []const u8, root: []const u8) !void {
+fn writeTree(w: *std.Io.Writer, call: []const u8, root: []const u8, word: Word) !void {
     // At width w, the minimum source lane in each right subtree is lane+w.
     // A nonempty right subtree implies its left sibling is also nonempty.
     for ([_]u32{ 32, 16, 8, 4, 2, 1 }) |width| try w.print(
@@ -86,16 +92,16 @@ fn writeTree(w: *std.Io.Writer, call: []const u8, root: []const u8) !void {
         \\    spirv.mlir.selection {{
         \\      spirv.BranchConditional %both{d}, ^join, ^done
         \\    ^join:
-        \\      %rightp = spirv.AccessChain %shared[%other{d}] : !spirv.ptr<!spirv.array<64 x i32>, Workgroup>, i32 -> !spirv.ptr<i32, Workgroup>
-        \\      %left = spirv.Load "Workgroup" %mine : i32
-        \\      %right = spirv.Load "Workgroup" %rightp : i32
-        \\      %sum = {s} {s}(%left, %right) : (i32, i32) -> i32
-        \\      spirv.Store "Workgroup" %mine, %sum : i32
+        \\      %rightp = spirv.AccessChain %shared[%other{d}] : !spirv.ptr<!spirv.array<64 x {15s}>, Workgroup>, i32 -> !spirv.ptr<{15s}, Workgroup>
+        \\      %left = spirv.Load "Workgroup" %mine : {15s}
+        \\      %right = spirv.Load "Workgroup" %rightp : {15s}
+        \\      %sum = {13s} {14s}(%left, %right) : ({15s}, {15s}) -> {15s}
+        \\      spirv.Store "Workgroup" %mine, %sum : {15s}
         \\      spirv.Branch ^done
         \\    ^done:
         \\      spirv.mlir.merge
         \\    }}
         \\    spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>
         \\
-    , .{ width, width, width, width, width, width, width, width, width, width, width, width, width, call, root });
+    , .{ width, width, width, width, width, width, width, width, width, width, width, width, width, call, root, word.ty() });
 }

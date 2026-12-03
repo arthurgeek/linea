@@ -97,9 +97,10 @@ int main(int argc, char **argv) {
                 ++mismatches;
             }
         }
-        for (uint32_t i = count; i < count + GUARDS; ++i)
+        for (uint32_t i = count + 1; i < count + GUARDS; ++i)
             if (result[i] != 0xa5a5a5a5) ++mismatches;
-        printf("%s Float32 %s: %u pairs, %u mismatches\n", select_fma ? "FMA eligible" : select_profile ? "Selected" : "Software", names[op], count, mismatches);
+        const char *profile = check_test_profile(result[count], select_profile && op != 3, &failures);
+        printf("%s Float32 %s (%s): %u pairs, %u mismatches\n", select_fma ? "FMA eligible" : select_profile ? "Selected" : "Software", names[op], profile, count, mismatches);
         failures += mismatches != 0;
     }
     linea_gpu_buffer_drop(output); linea_gpu_buffer_drop(input); linea_gpu_close(device);

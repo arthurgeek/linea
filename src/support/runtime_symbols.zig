@@ -570,6 +570,9 @@ pub const runtime_functions = [_]Signature{
     .{ .symbol = "linea_gpu_reduce_function", .parameters = &.{cb(&.{ .f32, .f32 }, .f32, null)}, .result = .u64, .answers = .gpu, .provider = .lowering, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "tensor reduction" } } },
     .{ .symbol = "linea_gpu_matmul_function", .parameters = &.{}, .result = .u64, .answers = .gpu, .provider = .lowering, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "tensor matrix multiplication" } } },
     .{ .symbol = "linea_gpu_function", .parameters = &.{cb(&.{.f32}, .f32, null)}, .result = .u64, .answers = .gpu, .provider = .lowering, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "tensor map" } } },
+    .{ .symbol = "linea_gpu_function_f64", .parameters = &.{cb(&.{.f64}, .f64, null)}, .result = .u64, .answers = .gpu, .provider = .lowering, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "tensor map" } } },
+    .{ .symbol = "linea_gpu_reduce_function_f64", .parameters = &.{cb(&.{ .f64, .f64 }, .f64, null)}, .result = .u64, .answers = .gpu, .provider = .lowering, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "tensor reduction" } } },
+    .{ .symbol = "linea_gpu_matmul_function_f64", .parameters = &.{}, .result = .u64, .answers = .gpu, .provider = .lowering, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "tensor matrix multiplication" } } },
 
     .{ .symbol = "linea_alloc", .parameters = &.{ p(.u64), p(.u64) }, .result = .u64, .answers = .allocation, .declared_by = mem_allocation, .migration_contract = .neutral },
     .{ .symbol = "linea_free", .parameters = &.{ allocation, p(.u64), p(.u64) }, .result = .unit, .declared_by = mem_release, .migration_contract = .neutral },

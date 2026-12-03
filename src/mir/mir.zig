@@ -727,6 +727,9 @@ pub const Module = struct {
     gpu_reduce_function: FunctionId = .none,
     gpu_zip_words_function: FunctionId = .none,
     gpu_matmul_function: FunctionId = .none,
+    gpu_function_f64: FunctionId = .none,
+    gpu_reduce_function_f64: FunctionId = .none,
+    gpu_matmul_function_f64: FunctionId = .none,
     /// What each of them is published as, or an empty name where nothing
     /// outside reaches it.
     ///
@@ -1031,6 +1034,9 @@ pub const Module = struct {
             .reduce => self.gpu_reduce_function,
             .matmul => self.gpu_matmul_function,
             .zip_words => self.gpu_zip_words_function,
+            .map_f64 => self.gpu_function_f64,
+            .reduce_f64 => self.gpu_reduce_function_f64,
+            .matmul_f64 => self.gpu_matmul_function_f64,
         };
     }
 

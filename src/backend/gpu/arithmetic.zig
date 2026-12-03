@@ -5,7 +5,7 @@ const std = @import("std");
 
 pub const Profile = enum(u64) { software, guarded, preserve };
 
-pub const positive_product = "linea_f32_positive_product";
+const positive_product = @import("symbols.zig").positive_product;
 
 pub fn writePositiveProduct(w: *std.Io.Writer) !void {
     try w.writeAll(
@@ -23,19 +23,15 @@ pub fn writePositiveProduct(w: *std.Io.Writer) !void {
     );
 }
 
-pub const Observation = enum {
-    none,
-    zero_sign,
-    all,
+pub const Observation = @import("../floating.zig").Observation;
 
-    pub fn suffix(self: Observation) []const u8 {
-        return switch (self) {
-            .none => "_unobserved",
-            .zero_sign => "_unobserved_nan",
-            .all => "",
-        };
-    }
-};
+pub fn observationSuffix(observation: Observation) []const u8 {
+    return switch (observation) {
+        .none => "_unobserved",
+        .zero_sign => "_unobserved_nan",
+        .all => "",
+    };
+}
 
 pub const ProductSign = enum {
     unknown,
@@ -52,7 +48,7 @@ pub const ProductSign = enum {
 
     pub fn suffix(self: ProductSign, observation: Observation) []const u8 {
         return switch (self) {
-            .unknown => observation.suffix(),
+            .unknown => observationSuffix(observation),
             .positive => if (observation == .all) "_positive" else "_unobserved_nan_positive",
             .negative => if (observation == .all) "_negative" else "_unobserved_nan_negative",
         };

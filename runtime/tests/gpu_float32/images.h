@@ -5,6 +5,25 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+/* The selected shader reports its arithmetic profile just after its results.
+ * This distinguishes executing a preserving image from validating or offering it. */
+static const char *check_test_profile(uint32_t witness, int selecting, unsigned *failures) {
+    static const char *const names[] = {"software", "guarded", "preserve"};
+    const char *required = getenv("LINEA_GPU_REQUIRE_FLOAT32_PROFILE");
+    if (witness >= sizeof(names) / sizeof(*names) || (!selecting && witness != 0)) {
+        fprintf(stderr, "unexpected Float32 profile witness: %u\n", witness);
+        ++*failures;
+        return "invalid";
+    }
+    const char *profile = names[witness];
+    if (selecting && required && strcmp(required, profile) != 0) {
+        fprintf(stderr, "required Float32 profile %s, executed %s\n", required, profile);
+        ++*failures;
+    }
+    return profile;
+}
 
 static struct linea_gpu_image read_test_image(const char *path) {
     FILE *file = fopen(path, "rb");

@@ -363,6 +363,9 @@ pub const RawAccesses = struct {
     gpu_reduce_function: DeclId = .none,
     gpu_zip_words_function: DeclId = .none,
     gpu_matmul_function: DeclId = .none,
+    gpu_function_f64: DeclId = .none,
+    gpu_reduce_function_f64: DeclId = .none,
+    gpu_matmul_function_f64: DeclId = .none,
     /// `task.prepare`, `task.prepare_in`, `task.start` and `task.start_in`,
     /// whose `body` argument crosses into a task ([O-Cross]), and the two
     /// `start` forms, which drop a body a failed start could not keep and so
@@ -513,6 +516,9 @@ pub const RawAccesses = struct {
             .gpu_reduce_function = rawAccessDecl(program, ast, "linea_gpu_reduce_function", 1),
             .gpu_zip_words_function = rawAccessDecl(program, ast, "linea_gpu_zip_words_function", 1),
             .gpu_matmul_function = rawAccessDecl(program, ast, "linea_gpu_matmul_function", 0),
+            .gpu_function_f64 = rawAccessDecl(program, ast, "linea_gpu_function_f64", 1),
+            .gpu_reduce_function_f64 = rawAccessDecl(program, ast, "linea_gpu_reduce_function_f64", 1),
+            .gpu_matmul_function_f64 = rawAccessDecl(program, ast, "linea_gpu_matmul_function_f64", 0),
             .task_unstarted = program.libraryDeclIn("task", "Unstarted") orelse .none,
             .task_slot_start = memberOf(program, ast, "task", "Slot", "start"),
             .foreign_bytes = program.libraryDeclIn("ffi", "Bytes") orelse .none,
@@ -688,6 +694,9 @@ pub const RawAccesses = struct {
         if (d == self.gpu_reduce_function) return .reduce;
         if (d == self.gpu_matmul_function) return .matmul;
         if (d == self.gpu_zip_words_function) return .zip_words;
+        if (d == self.gpu_function_f64) return .map_f64;
+        if (d == self.gpu_reduce_function_f64) return .reduce_f64;
+        if (d == self.gpu_matmul_function_f64) return .matmul_f64;
         return null;
     }
 

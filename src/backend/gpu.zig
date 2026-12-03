@@ -17,7 +17,7 @@ const verify = @import("../mir/verify.zig").verify;
 const control_flow = @import("../mir/control_flow.zig");
 const replay_facts = @import("gpu/replay_facts.zig");
 const replay_induction = @import("gpu/replay_induction.zig");
-const float_observations = @import("gpu/observations.zig");
+const float_observations = @import("float_observations.zig");
 const entry_ranges = @import("gpu/entry_ranges.zig");
 const writeString = @import("text.zig").writeString;
 
@@ -26,6 +26,7 @@ pub const Format = enum { spirv, staging };
 const arithmetic = @import("gpu/arithmetic.zig");
 const matmul = @import("gpu/matmul.zig");
 const reduction = @import("gpu/reduce.zig");
+const Word = @import("gpu/templates.zig").Word;
 pub const Profile = arithmetic.Profile;
 pub const Source = struct { profile: Profile = .software, function: FunctionId, mlir: []const u8, kind: Kind = .map, format: Format = .spirv };
 pub const Image = struct {
@@ -283,7 +284,7 @@ fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
             for (std.enums.values(Kind)) |kind| {
                 const arity = kind.arity() orelse continue;
                 if (module.gpuSelector(kind) == .none or body.param_count != arity or body.return_type != kind.bodyResult()) continue;
-                if (!std.mem.allEqual(TypeId, body.locals[0..arity], .f32)) continue;
+                if (!std.mem.allEqual(TypeId, body.locals[0..arity], kind.inputType())) continue;
                 try roots.put(gpa, target, {});
                 try ordered.append(gpa, .{ .function = target, .kind = kind });
                 break;
@@ -326,12 +327,13 @@ const Address = struct {
     offset: gpu_ranges.Interval = gpu_ranges.Interval.constant(0),
 
     fn fits(self: Address, module: *const Module, f: *const Mir, ty: TypeId) bool {
-        const words = numericWords(module, ty) orelse return false;
+        const element = numericElement(module, ty) orelse return false;
         const storage = self.buffer.ty(module, f);
-        if (numericElement(module, ty) != numericElement(module, storage)) return false;
+        if (element != numericElement(module, storage)) return false;
         const capacity = module.layoutOf(storage).size;
-        return !self.offset.empty and self.offset.alignment >= 2 and
-            @as(u64, self.offset.max) + @as(u64, words) * 4 <= capacity;
+        const alignment: u2 = if (element == .f64) 3 else 2;
+        return !self.offset.empty and self.offset.alignment >= alignment and
+            @as(u64, self.offset.max) + module.layoutOf(ty).size <= capacity;
     }
 
     fn canCopy(source: Address, destination: Address, module: *const Module, f: *const Mir, ty: TypeId) bool {
@@ -378,18 +380,19 @@ const Body = struct {
 
 fn numericElement(module: *const Module, ty: TypeId) ?TypeId {
     if (module.types.matrixInfo(ty)) |matrix| {
-        return if (matrix.element == .f32) .f32 else null;
+        return if (matrix.element.isFloat()) matrix.element else null;
     }
     var element = ty;
     while (module.types.get(element) == .array) element = module.types.get(element).array.element;
-    return if (element == .f32 or element == .u32) element else null;
+    return if (element.isFloat() or element == .u32) element else null;
 }
 
 fn numericWords(module: *const Module, ty: TypeId) ?u32 {
-    _ = numericElement(module, ty) orelse return null;
+    const element = numericElement(module, ty) orelse return null;
+    const stride: u32 = if (element == .f64) 8 else 4;
     const layout = module.layoutOf(ty);
-    if (layout.too_wide or layout.size % 4 != 0) return null;
-    return layout.size / 4;
+    if (layout.too_wide or layout.size % stride != 0) return null;
+    return layout.size / stride;
 }
 
 fn aggregate(module: *const Module, ty: TypeId) bool {
@@ -452,7 +455,7 @@ fn addressFacts(gpa: std.mem.Allocator, module: *const Module, f: *const Mir, ra
 }
 
 fn scalar(ty: TypeId) bool {
-    return ty == .f32 or ty == .u32 or ty == .bool_;
+    return ty.isFloat() or ty == .u32 or ty == .bool_;
 }
 
 fn valueOfType(f: *const Mir, inst: InstId, ty: TypeId) bool {
@@ -473,6 +476,7 @@ fn gpuType(ty: TypeId, profile: Profile) []const u8 {
 }
 
 fn storageScalarType(ty: TypeId, profile: Profile) []const u8 {
+    if (ty == .f64) return "f64";
     return if (ty == .f32 and profile != .software) "f32" else "i32";
 }
 
@@ -480,6 +484,7 @@ const Plan = struct {
     gpa: std.mem.Allocator,
     module: *const Module,
     counts: count_ranges.Counts,
+    input_type: TypeId = .f32,
     functions: std.AutoHashMapUnmanaged(FunctionId, Body) = .empty,
     bodies: std.ArrayList(FunctionId) = .empty,
     checked_statics: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -543,15 +548,22 @@ const Plan = struct {
         return true;
     }
 
+    fn supportsFloat(self: *const Plan, ty: TypeId) bool {
+        const element = numericElement(self.module, ty) orelse return true;
+        return !element.isFloat() or element == self.input_type;
+    }
+
     fn prepare(self: *Plan, id: FunctionId) std.mem.Allocator.Error!?Body {
         if (self.module.isExternal(id)) return null;
         const f = self.module.functionOf(id);
         if (!scalar(f.return_type) and !aggregate(self.module, f.return_type)) return null;
+        if (!self.supportsFloat(f.return_type)) return null;
         var indices = (try Ranges.init(self.gpa, f, .{ .counts = &self.counts, .function = id })) orelse return null;
         var retained = false;
         defer if (!retained) indices.deinit(self.gpa);
         const params = self.module.types.callableParams(self.module.types.get(f.signature).callable);
         for (f.locals, f.slot_roles, 0..) |ty, role, i| {
+            if (!self.supportsFloat(ty)) return null;
             if (i < f.param_count) {
                 const param = params[i];
                 if (param.convention == .inout or param.stable_address) return null;
@@ -577,77 +589,81 @@ const Plan = struct {
         var cursor: usize = 0;
         while (cursor < blocks.items.len) : (cursor += 1) {
             const block = blocks.items[cursor];
-            for (f.instsOf(block)) |inst| switch (f.tagOf(inst)) {
-                .constant => if (!scalar(f.typeOf(inst)) and f.typeOf(inst) != .unit and indices.at(inst, inst) == null) return null,
-                .load => {
-                    const ty = f.typeOf(inst);
-                    if (aggregate(self.module, ty)) {
-                        if (addresses[inst.index()] == null) return null;
-                    } else if (!valueOfType(f, inst, f.locals[f.localOf(inst).index()]) or
-                        (!scalar(ty) and indices.at(inst, inst) == null)) return null;
-                },
-                .neg => if (f.typeOf(inst) != .f32 or !valueOfType(f, f.unaryOf(inst), .f32)) return null,
-                .bit_cast => {
-                    const input = f.unaryOf(inst);
-                    const source = f.typeOf(input);
-                    const result = f.typeOf(inst);
-                    if (!((source == .f32 and result == .u32) or (source == .u32 and result == .f32)) or
-                        !valueOfType(f, input, source)) return null;
-                },
-                .add, .sub, .mul, .div, .rem => {
-                    const ty = f.typeOf(inst);
-                    const operands = f.binaryOf(inst);
-                    if (!valueOfType(f, operands.lhs, ty) or !valueOfType(f, operands.rhs, ty)) return null;
-                    if (ty == .f32) {
-                        if (f.tagOf(inst) == .rem) return null;
-                    } else if (ty != .u64 or indices.at(inst, inst) == null) return null;
-                },
-                .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
-                    const operands = f.binaryOf(inst);
-                    const ty = f.typeOf(operands.lhs);
-                    if (!valueOfType(f, operands.lhs, ty) or !valueOfType(f, operands.rhs, ty)) return null;
-                    if (!scalar(ty) and (ty != .u64 or indices.at(operands.lhs, inst) == null or indices.at(operands.rhs, inst) == null)) return null;
-                },
-                .addr_of, .field_addr => if (addresses[inst.index()] == null) return null,
-                .static_addr => if (addresses[inst.index()] == null or !try self.admitsStatic(f.staticOf(inst))) return null,
-                .load_indirect => {
-                    const address = addresses[f.unaryOf(inst).index()] orelse return null;
-                    const ty = f.typeOf(inst);
-                    if (!scalar(ty) or !address.fits(self.module, f, ty)) return null;
-                },
-                .store_indirect => {
-                    const pair = f.binaryOf(inst);
-                    const address = addresses[pair.lhs.index()] orelse return null;
-                    const ty = f.typeOf(inst);
-                    if (address.buffer == .static or !scalar(ty) or !valueOfType(f, pair.rhs, ty) or !address.fits(self.module, f, ty)) return null;
-                },
-                .copy_value, .move_value => {
-                    const pair = f.binaryOf(inst);
-                    const destination = addresses[pair.lhs.index()] orelse return null;
-                    const source = addresses[pair.rhs.index()] orelse return null;
-                    if (!source.canCopy(destination, self.module, f, f.typeOf(inst))) return null;
-                },
-                .check, .float_to_int => if (indices.at(inst, inst) == null) return null,
-                .call => {
-                    const call = f.callOf(inst);
-                    const callee = self.module.functionOf(call.func);
-                    if (call.args.len != callee.param_count or callee.return_type != f.typeOf(inst)) return null;
-                    if (scalar(f.typeOf(inst))) {
-                        if (f.resultRoleOf(inst) != .value) return null;
-                    } else if (addresses[inst.index()] == null) return null;
-                    for (call.args, 0..) |arg, i| {
-                        const destination: Buffer = .{ .argument = .{ .call = inst, .index = @intCast(i) } };
-                        if (!abiOperand(self.module, f, addresses, arg, callee.locals[i], destination)) return null;
-                    }
-                    try calls.append(self.gpa, call.func);
-                },
-                .store => {
-                    const stored = f.storeOf(inst);
-                    const ty = f.locals[stored.local.index()];
-                    if (!valueOfType(f, stored.value, ty) or (!scalar(ty) and (ty != .u64 or indices.at(stored.value, inst) == null))) return null;
-                },
-                else => return null,
-            };
+            for (f.instsOf(block)) |inst| {
+                if (!self.supportsFloat(f.typeOf(inst))) return null;
+                switch (f.tagOf(inst)) {
+                    .constant => if (!scalar(f.typeOf(inst)) and f.typeOf(inst) != .unit and indices.at(inst, inst) == null) return null,
+                    .load => {
+                        const ty = f.typeOf(inst);
+                        if (aggregate(self.module, ty)) {
+                            if (addresses[inst.index()] == null) return null;
+                        } else if (!valueOfType(f, inst, f.locals[f.localOf(inst).index()]) or
+                            (!scalar(ty) and indices.at(inst, inst) == null)) return null;
+                    },
+                    .neg => if (!valueOfType(f, inst, self.input_type) or !valueOfType(f, f.unaryOf(inst), self.input_type)) return null,
+                    .bit_cast => {
+                        const input = f.unaryOf(inst);
+                        const source = f.typeOf(input);
+                        const result = f.typeOf(inst);
+                        if (!((source == .f32 and result == .u32) or (source == .u32 and result == .f32)) or
+                            !valueOfType(f, input, source)) return null;
+                    },
+                    .add, .sub, .mul, .div, .rem => {
+                        const ty = f.typeOf(inst);
+                        const operands = f.binaryOf(inst);
+                        if (!valueOfType(f, operands.lhs, ty) or !valueOfType(f, operands.rhs, ty)) return null;
+                        if (ty.isFloat()) {
+                            if (f.tagOf(inst) == .rem) return null;
+                        } else if (ty != .u64 or indices.at(inst, inst) == null) return null;
+                    },
+                    .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                        const operands = f.binaryOf(inst);
+                        const ty = f.typeOf(operands.lhs);
+                        if (!valueOfType(f, operands.lhs, ty) or !valueOfType(f, operands.rhs, ty)) return null;
+                        if (!scalar(ty) and (ty != .u64 or indices.at(operands.lhs, inst) == null or indices.at(operands.rhs, inst) == null)) return null;
+                    },
+                    .addr_of, .field_addr => if (addresses[inst.index()] == null) return null,
+                    .static_addr => if (addresses[inst.index()] == null or !try self.admitsStatic(f.staticOf(inst))) return null,
+                    .load_indirect => {
+                        const address = addresses[f.unaryOf(inst).index()] orelse return null;
+                        const ty = f.typeOf(inst);
+                        if (!scalar(ty) or !address.fits(self.module, f, ty)) return null;
+                    },
+                    .store_indirect => {
+                        const pair = f.binaryOf(inst);
+                        const address = addresses[pair.lhs.index()] orelse return null;
+                        const ty = f.typeOf(inst);
+                        if (address.buffer == .static or !scalar(ty) or !valueOfType(f, pair.rhs, ty) or !address.fits(self.module, f, ty)) return null;
+                    },
+                    .copy_value, .move_value => {
+                        const pair = f.binaryOf(inst);
+                        const destination = addresses[pair.lhs.index()] orelse return null;
+                        const source = addresses[pair.rhs.index()] orelse return null;
+                        if (!source.canCopy(destination, self.module, f, f.typeOf(inst))) return null;
+                    },
+                    .check => if (indices.at(inst, inst) == null) return null,
+                    .float_to_int => if (f.typeOf(f.unaryOf(inst)) != .f32 or indices.at(inst, inst) == null) return null,
+                    .call => {
+                        const call = f.callOf(inst);
+                        const callee = self.module.functionOf(call.func);
+                        if (call.args.len != callee.param_count or callee.return_type != f.typeOf(inst)) return null;
+                        if (scalar(f.typeOf(inst))) {
+                            if (f.resultRoleOf(inst) != .value) return null;
+                        } else if (addresses[inst.index()] == null) return null;
+                        for (call.args, 0..) |arg, i| {
+                            const destination: Buffer = .{ .argument = .{ .call = inst, .index = @intCast(i) } };
+                            if (!abiOperand(self.module, f, addresses, arg, callee.locals[i], destination)) return null;
+                        }
+                        try calls.append(self.gpa, call.func);
+                    },
+                    .store => {
+                        const stored = f.storeOf(inst);
+                        const ty = f.locals[stored.local.index()];
+                        if (!valueOfType(f, stored.value, ty) or (!scalar(ty) and (ty != .u64 or indices.at(stored.value, inst) == null))) return null;
+                    },
+                    else => return null,
+                }
+            }
             const term = f.terminatorOf(block);
             switch (f.tagOf(term)) {
                 .ret => if (!abiOperand(self.module, f, addresses, f.unaryOf(term), f.return_type, .output)) return null,
@@ -718,10 +734,10 @@ fn replaySafeStorage(f: *const Mir, body: Body) bool {
     return true;
 }
 
-// Speculative comparisons can select a different path. Device index proofs
-// hold for every path, and each accepted count remains in its exact integer
-// range even if a comparison leaves the loop early. Only private scalar
-// slots and independently bounded reads of immutable tables are permitted.
+// Speculative comparisons can select a different path. Integer proofs
+// cover every path, and a conversion reached after a replay failure uses a
+// count from its certified interval. Only private scalar slots and bounded
+// reads of immutable tables are permitted.
 fn prepareReplay(plan: *Plan) !bool {
     var loop = false;
     for (plan.bodies.items) |id| {
@@ -840,25 +856,26 @@ fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, kind: Kind, entry_qua
     try w.writeAll("    }\n");
 }
 
-fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8) !void {
+fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8, word: Word) !void {
     const calls = try std.mem.replaceOwned(u8, gpa, template, "spirv.FunctionCall @ROOT", "func.call @ROOT");
     defer gpa.free(calls);
     const entry = try std.mem.replaceOwned(u8, gpa, calls, "@ROOT", name);
     defer gpa.free(entry);
-    try w.writeAll(entry);
+    try word.write(w, entry);
 }
 
-fn writeOuterEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, body: []const u8, symbol: []const u8, indices: []const u8) !void {
+fn writeOuterEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, body: []const u8, symbol: []const u8, indices: []const u8, word: Word) !void {
     const named = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/outer.mlir"), "@ENTRY", symbol);
     defer gpa.free(named);
     const indexed = try std.mem.replaceOwned(u8, gpa, named, "    // LOAD_INDICES", indices);
     defer gpa.free(indexed);
-    try writeEntryTemplate(gpa, w, indexed, body);
+    try writeEntryTemplate(gpa, w, indexed, body, word);
 }
 
 /// An unavailable device profile writes nothing. Its caller can preserve a
 /// host function without pretending that function has a device implementation.
 fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
+    if (kind.inputType() == .f64) return emitWide(plan, w, root, kind, projection, usage);
     const module = plan.module;
     const gpa = plan.gpa;
     if (projection) |view| {
@@ -984,32 +1001,21 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         const map_entry = if (replay) "@linea_replayed_kernel" else entry;
         if (kind == .reduce) {
             try reduction.write(w, entry, if (native_entry) .staged_prefetch else .staged);
-            try writeEntryTemplate(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry);
+            try writeEntryTemplate(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry, .narrow);
         }
-        switch (kind) {
-            .map => try writeEntryTemplate(gpa, w, @embedFile("gpu/map.mlir"), map_entry),
-            .reduce => try writeEntryTemplate(gpa, w, @embedFile("gpu/zip.mlir"), map_entry),
-            .zip_words => {
-                try writeEntryTemplate(gpa, w, @embedFile("gpu/zip.mlir"), map_entry);
-                try writeOuterEntry(gpa, w, map_entry, "@linea_outer_words",
-                    \\    %column = spirv.CompositeExtract %ids[0 : i32] : vector<3xi32>
-                    \\    %row = spirv.CompositeExtract %ids[1 : i32] : vector<3xi32>
-                );
-                try writeOuterEntry(gpa, w, map_entry, "@linea_outer_words_flat",
-                    \\    %index = spirv.FunctionCall @linea_dispatch_index(%ids) : (vector<3xi32>) -> i32
-                    \\    %column = spirv.UMod %index, %width : i32
-                    \\    %row = spirv.UDiv %index, %width : i32
-                );
-            },
-            .matmul => unreachable,
+        switch (kind.base()) {
+            .map => try writeEntryTemplate(gpa, w, @embedFile("gpu/map.mlir"), map_entry, .narrow),
+            .reduce, .zip_words => try writeBinaryEntries(gpa, w, map_entry, .narrow),
+            else => unreachable,
         }
     }
     if (launch) {
-        const entries: []const []const u8 = switch (kind) {
+        const entries: []const []const u8 = switch (kind.base()) {
             .map => &.{"linea_map"},
             .zip_words => &.{ "linea_zip", "linea_outer_words", "linea_outer_words_flat" },
-            .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip" },
+            .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip", "linea_outer_words", "linea_outer_words_flat" },
             .matmul => &.{"linea_matmul"},
+            else => unreachable,
         };
         for (entries) |symbol| try arithmetic.writeModes(w, profile, symbol);
     }
@@ -1017,12 +1023,100 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     return true;
 }
 
+fn writeBinaryEntries(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, word: Word) !void {
+    try writeEntryTemplate(gpa, w, @embedFile("gpu/zip.mlir"), entry, word);
+    try writeOuterEntry(gpa, w, entry, "@linea_outer_words",
+        \\    %column = spirv.CompositeExtract %ids[0 : i32] : vector<3xi32>
+        \\    %row = spirv.CompositeExtract %ids[1 : i32] : vector<3xi32>
+    , word);
+    try writeOuterEntry(gpa, w, entry, "@linea_outer_words_flat",
+        \\    %index = spirv.FunctionCall @linea_dispatch_index(%ids) : (vector<3xi32>) -> i32
+        \\    %column = spirv.UMod %index, %width : i32
+        \\    %row = spirv.UDiv %index, %width : i32
+    , word);
+}
+
+fn writeWideModes(w: *std.Io.Writer, entry: []const u8) !void {
+    for ([_][]const u8{ "SignedZeroInfNanPreserve", "RoundingModeRTE", "DenormPreserve" }) |mode|
+        try w.print("  spirv.ExecutionMode @{s} \"{s}\", 64\n", .{ entry, mode });
+}
+
+fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, usage: *DeviceUsage) !bool {
+    const module = plan.module;
+    const gpa = plan.gpa;
+    const matrix = kind == .matmul_f64;
+    const launch = if (projection) |view| view.launch_support else true;
+    if (projection) |view| {
+        var any = matrix and launch;
+        for (plan.bodies.items) |id| any = any or view.definitions[id.index()];
+        if (!any) return false;
+    }
+    const vce = "#spirv.vce<v1.3, [Shader, Int64, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>";
+    if (matrix) {
+        try w.print("spirv.module Logical GLSL450 requires {s} {{\n", .{vce});
+        if (launch) {
+            try writeGlobals(w, kind);
+            try matmul.writeFor(w, .software, .wide);
+            try writeWideModes(w, "linea_matmul");
+        }
+        try w.writeAll("}\n");
+        return true;
+    }
+
+    try w.writeAll("module {\n  gpu.module @linea_device");
+    if (projection != null) try w.print("{d}", .{root.index()});
+    try w.print(" attributes {{sym_visibility = \"private\", spirv.target_env = #spirv.target_env<{s}, #spirv.resource_limits<>>}} {{\n", .{vce});
+    if (launch) try writeGlobals(w, kind);
+    var divides = false;
+    for (plan.bodies.items) |id| {
+        if (projection) |view| if (!view.definitions[id.index()]) continue;
+        const f = module.functionOf(id);
+        const body = plan.functions.get(id).?;
+        for (body.blocks) |block| for (f.instsOf(block)) |inst| {
+            if (f.tagOf(inst) == .static_addr) try usage.statics.put(gpa, f.staticOf(inst), {});
+            if (f.tagOf(inst) == .div and f.typeOf(inst) == .f64) divides = true;
+        };
+        try writeFunction(gpa, w, module, id, body, projection, usage, .software, .ordinary, &.{}, &.{});
+    }
+    for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
+    if (divides) try w.writeAll(@embedFile("gpu/float64_division.mlir"));
+    if (projection) |view| {
+        if (launch) try usage.calls.put(gpa, root, {});
+        for (plan.bodies.items) |id| {
+            if (!view.definitions[id.index()] and usage.calls.contains(id)) try writeDeclaration(w, module, id, projection);
+        }
+    }
+    if (launch) {
+        const binary = kind == .reduce_f64;
+        const entry = "@linea_f64_entry";
+        try w.print("    func.func {s}(%a: i64{s}) -> i64 {{\n      %x = arith.bitcast %a : i64 to f64\n", .{ entry, if (binary) ", %b: i64" else "" });
+        if (binary) try w.writeAll("      %y = arith.bitcast %b : i64 to f64\n");
+        try w.writeAll("      %value = func.call ");
+        try writeDeviceName(w, root, projection);
+        try w.print("(%x{s}) : (f64{s}) -> f64\n      %bits = arith.bitcast %value : f64 to i64\n      return %bits : i64\n    }}\n", .{ if (binary) ", %y" else "", if (binary) ", f64" else "" });
+        if (binary) {
+            try reduction.writeFor(w, entry, .staged, .wide);
+            try writeEntryTemplate(gpa, w, @embedFile("gpu/uniform_map.mlir"), entry, .wide);
+            try writeBinaryEntries(gpa, w, entry, .wide);
+            for ([_][]const u8{ "linea_reduce", "linea_uniform", "linea_zip", "linea_outer_words", "linea_outer_words_flat" }) |symbol|
+                try writeWideModes(w, symbol);
+        } else {
+            try writeEntryTemplate(gpa, w, @embedFile("gpu/map.mlir"), entry, .wide);
+            try writeWideModes(w, "linea_map");
+        }
+    }
+    try w.writeAll("  }\n}\n");
+    return true;
+}
+
 fn writeGlobals(w: *std.Io.Writer, kind: Kind) !void {
     try w.writeAll(@embedFile("gpu/dispatch.mlir"));
-    try w.writeAll(switch (kind) {
+    const word: Word = if (kind.inputType() == .f64) .wide else .narrow;
+    try word.write(w, switch (kind.base()) {
         .map => @embedFile("gpu/globals.mlir"),
         .reduce, .zip_words => @embedFile("gpu/reduce_globals.mlir"),
         .matmul => @embedFile("gpu/matmul_globals.mlir"),
+        else => unreachable,
     });
 }
 
@@ -1188,6 +1282,32 @@ fn writeReplayDispatch(w: *std.Io.Writer, f: *const Mir, id: FunctionId, loop: R
     try w.writeAll("    }\n");
 }
 
+fn writeWideArithmetic(w: *std.Io.Writer, tag: mir_mod.Inst.Tag, n: u32, lhs: u32, rhs: u32) !void {
+    if (tag == .div) {
+        try w.print(
+            \\      %wide_lhs{0d} = arith.bitcast %v{1d} : f64 to i64
+            \\      %wide_rhs{0d} = arith.bitcast %v{2d} : f64 to i64
+            \\      %wide_bits{0d} = spirv.FunctionCall @linea_f64_div(%wide_lhs{0d}, %wide_rhs{0d}) : (i64, i64) -> i64
+            \\      %v{0d} = arith.bitcast %wide_bits{0d} : i64 to f64
+            \\
+        , .{ n, lhs, rhs });
+        return;
+    }
+    const op = switch (tag) {
+        .add => "FAdd",
+        .sub => "FSub",
+        .mul => "FMul",
+        else => unreachable,
+    };
+    try w.print(
+        \\      %wide_result{0d} = spirv.{1s} %v{2d}, %v{3d} {{no_contraction}} : f64
+        \\      %wide_nan{0d} = spirv.IsNan %wide_result{0d} : f64
+        \\      %wide_canonical{0d} = arith.constant 0x7FF8000000000000 : f64
+        \\      %v{0d} = arith.select %wide_nan{0d}, %wide_canonical{0d}, %wide_result{0d} : f64
+        \\
+    , .{ n, op, lhs, rhs });
+}
+
 fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, version: ReplayVersion, observed: []const arithmetic.Observation, entry_nan_results: []const entry_ranges.NaNResult) !void {
     const f = module.functionOf(id);
     const entry_qualified = version == .entry_qualified;
@@ -1263,6 +1383,9 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     if (f.typeOf(inst) == .unit) continue;
                     if (f.typeOf(inst) == .bool_) {
                         try w.print("      %v{d} = arith.constant {s}\n", .{ n, if (f.constantOf(inst) == 0) "false" else "true" });
+                    } else if (f.typeOf(inst) == .f64) {
+                        const bits: u64 = @bitCast(f.floatConstantOf(inst));
+                        try w.print("      %v{d} = arith.constant 0x{X:0>16} : f64\n", .{ n, bits });
                     } else if (f.typeOf(inst) == .f32 and profile != .software) {
                         const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(inst))));
                         try w.print("      %v{d} = arith.constant 0x{X:0>8} : f32\n", .{ n, bits });
@@ -1309,6 +1432,8 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                         if (observation == .all and entry_nan_results.len != 0 and entry_nan_results[n] == .excluded)
                             observation = .zero_sign;
                         try writeHelperCall(w, usage, f, inst, op, profile, replay, observation, checked, sign);
+                    } else if (f.typeOf(inst) == .f64) {
+                        try writeWideArithmetic(w, f.tagOf(inst), n, binary.lhs.index(), binary.rhs.index());
                     } else {
                         const op = switch (f.tagOf(inst)) {
                             .add => "addi",
@@ -1324,7 +1449,12 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 .addr_of, .static_addr => try w.print("      %a{d} = arith.constant 0 : i32\n", .{n}),
                 .field_addr => {
                     const field = f.fieldAddrOf(inst);
-                    try w.print("      %words{d} = arith.divui %v{d}, %word_bytes : i32\n      %a{d} = arith.addi %a{d}, %words{d} : i32\n", .{ n, field.offset.index(), n, field.base.index(), n });
+                    const buffer_type = body.addresses[n].?.buffer.ty(module, f);
+                    const wide = numericElement(module, buffer_type) == .f64;
+                    if (wide) try w.print("      %wide_word_bytes{d} = arith.constant 8 : i32\n", .{n});
+                    try w.print("      %words{d} = arith.divui %v{d}, %", .{ n, field.offset.index() });
+                    if (wide) try w.print("wide_word_bytes{d}", .{n}) else try w.writeAll("word_bytes");
+                    try w.print(" : i32\n      %a{d} = arith.addi %a{d}, %words{d} : i32\n", .{ n, field.base.index(), n });
                 },
                 .load_indirect => {
                     const pointer = f.unaryOf(inst);
@@ -1361,15 +1491,43 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 },
                 .float_to_int => {
                     const input = f.unaryOf(inst).index();
+                    var name: []const u8 = "v";
+                    var value = input;
                     if (profile == .software) {
                         try w.print("      %count_float{d} = arith.bitcast %v{d} : i32 to f32\n", .{ n, input });
+                        name = "count_float";
+                        value = n;
+                    } else if (replay) {
+                        // Failed speculation may reach this conversion even
+                        // when exact execution never takes the path. Supply
+                        // a count in the same interval for all subsequent
+                        // integer checks and addresses. Replay replaces the
+                        // result; choosing zero could invalidate those proofs.
+                        const range = body.indices.at(inst, inst).?;
+                        const safe_bits: u32 = @bitCast(@as(f32, @floatFromInt(range.min)));
+                        try w.print(
+                            \\      %count_exact{0d} = spirv.FunctionCall @linea_replay_can_continue() : () -> i1
+                            \\      %count_minimum{0d} = arith.constant 0x{1X} : f32
+                            \\      %count_safe{0d} = arith.select %count_exact{0d}, %v{2d}, %count_minimum{0d} : f32
+                            \\
+                        , .{ n, safe_bits, input });
+                        name = "count_safe";
+                        value = n;
                     }
-                    try w.print("      %v{d} = arith.fptoui %{s}{d} : f32 to i32\n", .{
-                        n, if (profile == .software) "count_float" else "v", if (profile == .software) n else input,
-                    });
+                    try w.print("      %v{d} = arith.fptoui %{s}{d} : f32 to i32\n", .{ n, name, value });
                 },
                 .neg => {
                     const input = f.unaryOf(inst).index();
+                    if (f.typeOf(inst) == .f64) {
+                        try w.print(
+                            \\      %sign{0d} = arith.constant -9223372036854775808 : i64
+                            \\      %input_bits{0d} = arith.bitcast %v{1d} : f64 to i64
+                            \\      %toggled{0d} = arith.xori %input_bits{0d}, %sign{0d} : i64
+                            \\      %v{0d} = arith.bitcast %toggled{0d} : i64 to f64
+                            \\
+                        , .{ n, input });
+                        continue;
+                    }
                     try w.print("      %sign{d} = arith.constant -2147483648 : i32\n", .{n});
                     if (profile == .software) {
                         try w.print("      %v{d} = arith.xori %v{d}, %sign{d} : i32\n", .{ n, input, n });
@@ -1394,6 +1552,8 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const name = @tagName(f.tagOf(inst))[4..];
                     if (f.typeOf(binary.lhs) == .f32) {
                         try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay, .all, if (entry_qualified) .both else if (replay) checked_operands[n].operands else .none, .unknown);
+                    } else if (f.typeOf(binary.lhs) == .f64) {
+                        try w.print("      %v{d} = arith.cmpf {s}{s}, %v{d}, %v{d} : f64\n", .{ n, if (f.tagOf(inst) == .cmp_ne) "u" else "o", name, binary.lhs.index(), binary.rhs.index() });
                     } else {
                         try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs), profile) });
                     }
@@ -1508,11 +1668,16 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
     var all: std.ArrayList(Candidate) = .empty;
     defer all.deinit(gpa);
     try all.appendSlice(gpa, roots);
-    if (module.gpu_matmul_function != .none) try all.append(gpa, .{ .function = module.gpu_matmul_function, .kind = .matmul });
+    for ([_]Kind{ .matmul, .matmul_f64 }) |kind| {
+        const function = module.gpuSelector(kind);
+        if (function != .none) try all.append(gpa, .{ .function = function, .kind = kind });
+    }
     for (all.items) |root| {
-        var plan: Plan = .{ .gpa = gpa, .module = module, .counts = .{ .gpa = gpa, .module = module } };
+        const matrix = root.kind.base() == .matmul;
+        const wide = root.kind.inputType() == .f64;
+        var plan: Plan = .{ .gpa = gpa, .module = module, .input_type = root.kind.inputType(), .counts = .{ .gpa = gpa, .module = module } };
         defer plan.deinit();
-        if (root.kind != .matmul and !try plan.admits(root.function)) continue;
+        if (!matrix and !try plan.admits(root.function)) continue;
         var usage: DeviceUsage = .{};
         defer usage.deinit(gpa);
         for (std.enums.values(Profile)) |profile| {
@@ -1521,10 +1686,10 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
             if (!try emit(&plan, &output.writer, root.function, root.kind, projection, profile, &usage)) break;
             const source = try output.toOwnedSlice();
             errdefer gpa.free(source);
-            try sources.append(gpa, .{ .profile = profile, .function = root.function, .kind = root.kind, .format = if (root.kind == .matmul) .spirv else .staging, .mlir = source });
+            try sources.append(gpa, .{ .profile = profile, .function = root.function, .kind = root.kind, .format = if (matrix) .spirv else .staging, .mlir = source });
             // Identity, integer-only and division-only bodies share one portable image.
-            if (projection != null) break;
-            if (root.kind != .matmul and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
+            if (projection != null or wide) break;
+            if (!matrix and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
         }
     }
     return try sources.toOwnedSlice(gpa);

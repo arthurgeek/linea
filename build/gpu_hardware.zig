@@ -13,6 +13,7 @@ const Shader = struct {
 const fp = @import("../src/backend/gpu/arithmetic.zig");
 const matrix_product = @import("../src/backend/gpu/matmul.zig");
 const reduction_kernel = @import("../src/backend/gpu/reduce.zig");
+const Word = @import("../src/backend/gpu/templates.zig").Word;
 const helpers = @embedFile("../src/backend/gpu/float32.mlir");
 const pair_template = @embedFile("../runtime/tests/gpu_float32/pair.mlir");
 
@@ -35,32 +36,35 @@ fn pairKernel(b: *std.Build, call: []const u8, profile: fp.Profile) []const u8 {
     const with_vce = std.mem.replaceOwned(u8, b.allocator, pair_template, "@VCE@", fp.capabilities(profile)) catch @panic("OOM");
     const with_modes = std.mem.replaceOwned(u8, b.allocator, with_vce, "@MODES@", modes.written()) catch @panic("OOM");
     const with_helpers = std.mem.replaceOwned(u8, b.allocator, with_modes, "@HELPERS@", library.written()) catch @panic("OOM");
-    return std.mem.replaceOwned(u8, b.allocator, with_helpers, "@OPERATION@", call) catch @panic("OOM");
+    const with_profile = std.mem.replaceOwned(u8, b.allocator, with_helpers, "@PROFILE@", b.fmt("{d}", .{@intFromEnum(profile)})) catch @panic("OOM");
+    return std.mem.replaceOwned(u8, b.allocator, with_profile, "@OPERATION@", call) catch @panic("OOM");
 }
 
 fn numericalSource(b: *std.Build, reduction: ?[]const u8, extra: []const u8) []const u8 {
-    const globals = if (reduction != null)
+    const globals_source = if (reduction != null)
         @embedFile("../src/backend/gpu/reduce_globals.mlir")
     else
         @embedFile("../src/backend/gpu/matmul_globals.mlir");
+    var globals = std.Io.Writer.Allocating.init(b.allocator);
+    Word.narrow.write(&globals.writer, globals_source) catch @panic("OOM");
     var wrapper = std.Io.Writer.Allocating.init(b.allocator);
     if (reduction) |root| {
         reduction_kernel.write(&wrapper.writer, b.fmt("@{s}", .{root}), .standalone) catch @panic("OOM");
         const map = std.mem.replaceOwned(u8, b.allocator, @embedFile("../src/backend/gpu/uniform_map.mlir") ++ @embedFile("../src/backend/gpu/zip.mlir"), "ROOT", root) catch @panic("OOM");
-        wrapper.writer.writeAll(map) catch @panic("OOM");
+        Word.narrow.write(&wrapper.writer, map) catch @panic("OOM");
     } else {
         matrix_product.write(&wrapper.writer, .software) catch @panic("OOM");
     }
     const dispatch = @embedFile("../src/backend/gpu/dispatch.mlir");
-    return b.fmt("spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {{\n{s}\n{s}\n{s}\n{s}\n{s}\n}}\n", .{ globals, dispatch, helpers, extra, wrapper.written() });
+    return b.fmt("spirv.module Logical GLSL450 requires #spirv.vce<v1.3, [Shader], []> {{\n{s}\n{s}\n{s}\n{s}\n{s}\n}}\n", .{ globals.written(), dispatch, helpers, extra, wrapper.written() });
 }
 
 fn shader(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8, text: []const u8, barriers: usize) Shader {
     const source = b.addWriteFiles().add(b.fmt("{s}.mlir", .{name}), text);
-    return shaderFile(b, checker, name, source, barriers, false);
+    return shaderFile(b, checker, name, source, barriers, .portable);
 }
 
-fn shaderFile(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8, source: std.Build.LazyPath, barriers: usize, native: bool) Shader {
+fn shaderFile(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8, source: std.Build.LazyPath, barriers: usize, representation: enum { portable, native, int64 }) Shader {
     const opt = b.addSystemCommand(&.{ "mlir-opt", "--no-implicit-module", "--pass-pipeline=spirv.module(symbol-dce)" });
     opt.addFileArg(source);
     opt.addArg("-o");
@@ -78,7 +82,7 @@ fn shaderFile(b: *std.Build, checker: *std.Build.Step.Compile, name: []const u8,
     const inspect = b.addRunArtifact(checker);
     inspect.addFileArg(assembly);
     inspect.addArg(b.fmt("{d}", .{barriers}));
-    if (native) inspect.addArg("native");
+    if (representation != .portable) inspect.addArg(@tagName(representation));
     inspect.step.dependOn(&validate.step);
     return .{ .bytes = bytes, .validation = &inspect.step };
 }
@@ -97,7 +101,7 @@ fn addPairProfiles(
         const profile = if (std.mem.eql(u8, operation, "div")) .software else tier;
         const name = b.fmt("float32-{s}-{s}", .{ operation, @tagName(profile) });
         const source = b.addWriteFiles().add(b.fmt("{s}.mlir", .{name}), pairSource(b, operation, comparison, profile));
-        const image = shaderFile(b, checker, name, source, 0, profile != .software);
+        const image = shaderFile(b, checker, name, source, 0, if (profile == .software) .portable else .native);
         run.addFileArg(image.bytes);
         run.step.dependOn(image.validation);
         shaders.dependOn(image.validation);
@@ -156,9 +160,11 @@ pub fn add(
 ) Steps {
     const all = b.step("test-gpu-kernels", "Run production numerical GPU kernel hardware regressions");
     const float32 = b.step("test-gpu-float32", "Check strict Float32 arithmetic and comparisons on hardware");
+    const float64 = b.step("test-gpu-float64-division", "Check exact binary64 division on an Int64 shader device");
     const numerical = b.step("test-gpu-numerical", "Check fixed-tree reduction and strict matrix multiplication on hardware");
     const shaders = b.step("test-gpu-shaders", "Validate portable and native numerical SPIR-V contracts without hardware");
     all.dependOn(float32);
+    all.dependOn(float64);
     all.dependOn(numerical);
     const checker = b.addExecutable(.{
         .name = "gpu-spirv-check",
@@ -171,6 +177,14 @@ pub fn add(
     const checker_tests = b.addTest(.{ .root_module = checker.root_module });
     const run_checker_tests = b.addRunArtifact(checker_tests);
     shaders.dependOn(&run_checker_tests.step);
+    const divider_source = std.mem.replaceOwned(u8, b.allocator, @embedFile("../runtime/tests/gpu_float64/division.mlir"), "@HELPER@", @embedFile("../src/backend/gpu/float64_division.mlir")) catch @panic("OOM");
+    const divider_file = b.addWriteFiles().add("float64-division.mlir", divider_source);
+    const divider = shaderFile(b, checker, "float64-division", divider_file, 0, .int64);
+    const division_cases = harness(b, archive, target, sanitize, "gpu-float64-division", "runtime/tests/gpu_float64/division.c", &.{"runtime/gpu.h"});
+    division_cases.addFileArg(divider.bytes);
+    division_cases.step.dependOn(divider.validation);
+    float64.dependOn(&division_cases.step);
+    shaders.dependOn(divider.validation);
     // A transfer-only kernel needs none of the arithmetic library. Half uses
     // multiply and its transitive strict helpers, but no add/divide/comparisons.
     const identity = shader(b, checker, "identity", pairKernel(b, "      %result = spirv.BitwiseOr %left, %zero : i32", .software), 0);
@@ -226,7 +240,7 @@ pub fn add(
     const generate_layout = b.addRunArtifact(layout_generator);
     generate_layout.addFileArg(b.addWriteFiles().add("matmul-row-layout.mlir", numericalSource(b, null, "")));
     const column_source = generate_layout.addOutputFileArg("matmul-column-layout.mlir");
-    const column_matmul = shaderFile(b, checker, "matmul-column-layout", column_source, 0, false);
+    const column_matmul = shaderFile(b, checker, "matmul-column-layout", column_source, 0, .portable);
     const layout_run = harness(b, archive, target, null, "matrix-layout-gpu", "bench/matrix_layout_gpu.c", &.{"runtime/gpu.h"});
     layout_run.addFileArg(matmul.bytes);
     layout_run.addFileArg(column_matmul.bytes);

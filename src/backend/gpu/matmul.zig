@@ -1,22 +1,33 @@
 //! Generate the strict matrix product shared by production and the hardware oracle.
 const std = @import("std");
 const arithmetic = @import("arithmetic.zig");
+const Word = @import("templates.zig").Word;
 
 pub fn write(w: *std.Io.Writer, profile: arithmetic.Profile) !void {
+    return writeFor(w, profile, .narrow);
+}
+
+pub fn writeFor(w: *std.Io.Writer, profile: arithmetic.Profile, word: Word) !void {
     const Field = enum { value_type, initialize, step, store };
-    const native = profile != .software;
+    const native = profile != .software or word == .wide;
+    const float_type = if (word == .wide) "f64" else "f32";
     var parts = std.mem.splitScalar(u8, @embedFile("matmul.mlir"), '$');
-    try w.writeAll(parts.first());
+    try word.write(w, parts.first());
     while (parts.next()) |field| {
         switch (std.meta.stringToEnum(Field, field).?) {
-            .value_type => try w.writeAll(if (native) "f32" else "i32"),
-            .initialize => try w.writeAll(if (native)
-                \\      %initial = spirv.Constant 0.0 : f32
-                \\      spirv.Store "Function" %acc, %initial : f32
-            else
+            .value_type => try w.writeAll(if (native) float_type else "i32"),
+            .initialize => if (native) try w.print(
+                \\      %initial = spirv.Constant 0.0 : {0s}
+                \\      spirv.Store "Function" %acc, %initial : {0s}
+            , .{float_type}) else try w.writeAll(
                 \\      spirv.Store "Function" %acc, %z : i32
             ),
-            .step => if (native) {
+            .step => if (word == .wide) try w.writeAll(
+                \\        %x = spirv.Bitcast %a : i64 to f64
+                \\        %y = spirv.Bitcast %b : i64 to f64
+                \\        %product = spirv.FMul %x, %y {no_contraction} : f64
+                \\        %sum = spirv.FAdd %old, %product {no_contraction} : f64
+            ) else if (native) {
                 // The accumulator starts at +0. Under nearest-even,
                 // binary32 addition can produce -0 only from two -0s.
                 // Any nonzero exact sum is at least one subnormal unit.
@@ -27,22 +38,22 @@ pub fn write(w: *std.Io.Writer, profile: arithmetic.Profile) !void {
                     \\        %y = spirv.Bitcast %b : i32 to f32
                     \\        %product = spirv.FunctionCall @linea_{s}_f32_mul{s}(%x, %y) : (f32, f32) -> f32
                     \\        %sum = spirv.FunctionCall @linea_{s}_f32_add{s}(%old, %product) : (f32, f32) -> f32
-                , .{ variant, arithmetic.Observation.none.suffix(), variant, arithmetic.Observation.none.suffix() });
+                , .{ variant, arithmetic.observationSuffix(.none), variant, arithmetic.observationSuffix(.none) });
             } else try w.writeAll(
                 \\        %product = spirv.FunctionCall @linea_f32_mul(%a, %b) : (i32, i32) -> i32
                 \\        %sum = spirv.FunctionCall @linea_f32_add(%old, %product) : (i32, i32) -> i32
             ),
-            .store => try w.writeAll(if (native)
-                \\      %nan = spirv.IsNan %answer : f32
-                \\      %canonical = spirv.Constant 2143289344 : i32
-                \\      %bits = spirv.Bitcast %answer : f32 to i32
-                \\      %word = spirv.Select %nan, %canonical, %bits : i1, i32
-                \\      spirv.Store "StorageBuffer" %cp, %word : i32
-            else
+            .store => if (native) try w.print(
+                \\      %nan = spirv.IsNan %answer : {0s}
+                \\      %canonical = spirv.Constant {1d} : {2s}
+                \\      %bits = spirv.Bitcast %answer : {0s} to {2s}
+                \\      %word = spirv.Select %nan, %canonical, %bits : i1, {2s}
+                \\      spirv.Store "StorageBuffer" %cp, %word : {2s}
+            , .{ float_type, if (word == .wide) @as(u64, 0x7ff8000000000000) else 0x7fc00000, word.ty() }) else try w.writeAll(
                 \\      spirv.Store "StorageBuffer" %cp, %answer : i32
             ),
         }
-        try w.writeAll(parts.next().?);
+        try word.write(w, parts.next().?);
     }
 }
 

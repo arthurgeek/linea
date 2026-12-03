@@ -10,12 +10,12 @@ const Mir = mir_mod.Mir;
 pub const Interval = struct {
     min: u32,
     max: u32,
-    /// Guaranteed zero low bits, capped at the Float32 word alignment.
+    /// Guaranteed zero low bits, capped at the widest device element's alignment.
     alignment: u2 = 0,
     empty: bool = false,
 
     pub fn constant(value: u32) Interval {
-        return .{ .min = value, .max = value, .alignment = if (value % 4 == 0) 2 else if (value % 2 == 0) 1 else 0 };
+        return .{ .min = value, .max = value, .alignment = @intCast(@min(@ctz(value), 3)) };
     }
 };
 
@@ -151,7 +151,7 @@ pub fn operation(tag: mir_mod.Inst.Tag, left: Interval, right: Interval) ?Interv
         .mul => {
             min = a * c;
             max = b * d;
-            alignment = @intCast(@min(@as(u3, left.alignment) + right.alignment, 2));
+            alignment = @intCast(@min(@as(u3, left.alignment) + right.alignment, 3));
         },
         .div => {
             if (c == 0) return null;
@@ -365,5 +365,28 @@ test "device index checks require exact values and satisfied predicates" {
         const result = ranges.at(check, check);
         try std.testing.expectEqual(case.accepted, result != null);
         if (result) |interval| try std.testing.expectEqual(Interval.constant(@intCast(case.input)), interval);
+    }
+}
+
+test "device index intervals retain independently sampled full-width members" {
+    const ops = [_]mir_mod.Inst.Tag{ .add, .sub, .mul, .div, .rem, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge };
+    var prng = std.Random.DefaultPrng.init(0x6a7e_2bac);
+    const random = prng.random();
+    for (0..1024) |_| {
+        var inputs: [2]Interval = undefined;
+        for (&inputs) |*input| {
+            const low = switch (random.int(u2)) {
+                0 => @as(u32, random.int(u8)),
+                1 => @as(u32, random.int(u16)),
+                2 => std.math.maxInt(u32) - @as(u32, random.int(u8)),
+                else => random.int(u32),
+            };
+            input.* = .{
+                .min = low,
+                .max = low +| @as(u32, random.int(u3)),
+                .alignment = random.uintLessThan(u2, 3),
+            };
+        }
+        for (ops) |tag| try checkMembers(tag, inputs[0], inputs[1]);
     }
 }

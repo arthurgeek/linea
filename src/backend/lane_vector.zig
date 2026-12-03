@@ -93,7 +93,7 @@ pub fn canPairDivergent(module: *const mir.Module, report: *const lanes.Report, 
 /// A paired count may cross a wrapper as an integer only when the
 /// wrapper consumes it as a direct return and each other exit is an exact count.
 pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) ?u32 {
-    var maximum: u32 = 0;
+    var count_range: ?floating.ExactCountRange = null;
     var current = root;
     while (pairStep(module, report, current)) |step| {
         const recipe = report.recipes[current.index()];
@@ -104,7 +104,8 @@ pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report
                 const induction = lanes.divergentInduction(module, plan, loop) orelse return null;
                 const initial = (induction.count_result orelse return null).initial;
                 if (induction.steps > speculation_budget) return null;
-                return @max(maximum, initial, induction.limit);
+                const counter: floating.ExactCountRange = .counter(initial, induction.limit);
+                return if (count_range) |known| counter.join(known).max else counter.max;
             },
             .call => |call| {
                 for (plan.blocks) |block| {
@@ -113,7 +114,8 @@ pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report
                         const result = f.unaryOf(terminal);
                         if (result != call.instruction) {
                             const literal = lanes.selectedFloatLiteral(module, plan, result) orelse return null;
-                            maximum = @max(maximum, lanes.exactCount(literal) orelse return null);
+                            const exit_count: floating.ExactCountRange = .singleton(lanes.exactCount(literal) orelse return null);
+                            count_range = if (count_range) |known| known.join(exit_count) else exit_count;
                         }
                     }
                     for (f.instsOf(block)) |id| {
@@ -131,8 +133,6 @@ pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report
     return null;
 }
 
-pub const PairedReduction = struct {
-    prefer_umax_i32: bool = false,
 /// A certified integer-count leaf can run without sharing a speculative
 /// countdown with the other packet. Its callers may consume a checked
 /// epilogue or return the count.
@@ -176,6 +176,8 @@ fn countEpilogue(module: *const mir.Module, report: *const lanes.Report, root: l
     return .{ .conversion = conversion, .maximum = maximum };
 }
 
+pub const PairedReduction = struct {
+    prefer_umax_i32: bool = false,
     prefer_umax_i64: bool = false,
 
     fn useMaximum(self: PairedReduction, mask_bits: u8) bool {
@@ -196,9 +198,9 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
         try function.run(.at(index));
     }
     var current = root;
+    var return_count = integer_count;
     while (true) {
         const step = pairStep(module, report, current).?;
-    var return_count = integer_count;
         const epilogue = if (!return_count and step == .call) countEpilogue(module, report, current, step.call) else null;
         try emitPairedRecipe(gpa, w, module, report, current, width, namespace, step, return_count, epilogue, reduction);
         switch (step) {
@@ -455,8 +457,6 @@ fn emitPairedWrapper(gpa: std.mem.Allocator, packets: *[2]Function, call: lanes.
     for (first.plan.blocks) |block| {
         for (packets) |*packet| try packet.beginBlock(block);
         for (f.instsOf(block)) |id| {
-            if (id != call.instruction) {
-                for (packets) |*packet| try packet.instruction(id);
             if (epilogue) |count| {
                 if (id == count.conversion) {
                     for (packets) |*packet| {
@@ -478,6 +478,8 @@ fn emitPairedWrapper(gpa: std.mem.Allocator, packets: *[2]Function, call: lanes.
                     }
                 }
             }
+            if (id != call.instruction) {
+                for (packets) |*packet| try packet.instruction(id);
                 continue;
             }
             for (packets, 0..) |*packet, ordinal| {
@@ -990,8 +992,6 @@ pub fn combineMask(operations: *Operations, op: []const u8, lhs: Value, rhs: Val
     return result;
 }
 
-pub fn addIncomingMask(operations: *Operations, destination: *?Value, mask: Value) std.Io.Writer.Error!void {
-    destination.* = if (destination.*) |prior| try combineMask(operations, "ori", prior, mask) else mask;
 /// Read only lanes whose checked index and control predicates both hold.
 pub fn checkedGather(operations: *Operations, base: []const u8, index_value: Value, predicate_value: Value, control: ?Value, result: Value, bytes: u64, offset_bits: u8, storage_type: []const u8) ComputationError!void {
     var index = try operations.promote(index_value, .varying);
@@ -1032,6 +1032,8 @@ pub fn checkedGather(operations: *Operations, base: []const u8, index_value: Val
     });
 }
 
+pub fn addIncomingMask(operations: *Operations, destination: *?Value, mask: Value) std.Io.Writer.Error!void {
+    destination.* = if (destination.*) |prior| try combineMask(operations, "ori", prior, mask) else mask;
 }
 
 pub fn recordFailure(operations: *Operations, failed: *?Value, active: ?Value, bad: Value) ComputationError!void {
@@ -1254,25 +1256,7 @@ fn observeFloatBits(gpa: std.mem.Allocator, f: *const mir.Mir, plan: *const lane
         }
         for (f.instsOf(block)) |id| {
             if (plan.omits(id)) continue;
-            switch (f.tagOf(id)) {
-                .load,
-                .store,
-                .neg,
-                .add,
-                .sub,
-                .mul,
-                .div,
-                .float_extend,
-                .float_truncate,
-                .cmp_eq,
-                .cmp_ne,
-                .cmp_lt,
-                .cmp_le,
-                .cmp_gt,
-                .cmp_ge,
-                => continue,
-                else => {},
-            }
+            if (floating.representationUse(f.tagOf(id)) != .observe_bits) continue;
             var scratch: [6]mir.InstId = undefined;
             const refs = f.operandRefs(id, &scratch);
             for ([2][]const mir.InstId{ refs.fixed, refs.args }) |run|
@@ -1485,6 +1469,22 @@ const Function = struct {
     }
     fn instruction(self: *Function, id: mir.InstId) Error!void {
         if (self.plan.omits(id)) return;
+        const tag = self.f.tagOf(id);
+        // Statement bookkeeping can leave a Unit constant after a scalar
+        // assignment. The lane proof forbids Unit loads, arguments and returns;
+        // these constants carry no numerical snapshot or executable operation.
+        if (tag == .constant and self.f.typeOf(id) == .unit) return;
+        const role = self.recipe.instructions[id.index()];
+        const result = if (self.packet) |packet|
+            Value.named("%p{d}_v{d}{s}", .{ packet, id.index(), stepSuffix(self.second_step) }, self.f.typeOf(id), role)
+        else
+            Value.named("%v{d}", .{id.index()}, self.f.typeOf(id), role);
+        switch (tag) {
+            .load => {
+                self.values[id.index()] = self.source(self.plan.loads[id.index()].?);
+                return;
+            },
+            .store => return,
             .load_indirect => {
                 const access = self.plan.staticRead(id).?;
                 var operations = self.primitiveEmitter();
@@ -1506,9 +1506,9 @@ const Function = struct {
                 self.values[id.index()] = result;
                 return;
             },
-        const tag = self.f.tagOf(id);
-        // Statement bookkeeping can leave a Unit constant after a scalar
-        // assignment. The lane proof forbids Unit loads, arguments and returns;
+            .check => {
+                const check = self.f.checkOf(id);
+                const raw = self.values[check.value.index()].?;
                 if (lanes.boundsCheck(self.f, id)) {
                     var operations = self.primitiveEmitter();
                     const accepted = try operations.promote(raw, .varying);
@@ -1517,22 +1517,6 @@ const Function = struct {
                     try recordFailure(&operations, &self.failed, self.active, failed);
                     return;
                 }
-        // these constants carry no numerical snapshot or executable operation.
-        if (tag == .constant and self.f.typeOf(id) == .unit) return;
-        const role = self.recipe.instructions[id.index()];
-        const result = if (self.packet) |packet|
-            Value.named("%p{d}_v{d}{s}", .{ packet, id.index(), stepSuffix(self.second_step) }, self.f.typeOf(id), role)
-        else
-            Value.named("%v{d}", .{id.index()}, self.f.typeOf(id), role);
-        switch (tag) {
-            .load => {
-                self.values[id.index()] = self.source(self.plan.loads[id.index()].?);
-                return;
-            },
-            .store => return,
-            .check => {
-                const check = self.f.checkOf(id);
-                const raw = self.values[check.value.index()].?;
                 if (lanes.redundantDivisionCheck(self.f, id) or lanes.redundantConversionCheck(self.f, id)) {
                     self.values[id.index()] = raw;
                     self.values[id.index()].?.ty = result.ty;

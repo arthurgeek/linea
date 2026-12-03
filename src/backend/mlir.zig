@@ -1712,6 +1712,8 @@ fn emitFunctionBody(
     defer if (structured) |*plan| plan.deinit(gpa);
     const runtime_callbacks = try runtimeCallbacks(gpa, module, mir);
     defer gpa.free(runtime_callbacks);
+    const float_observations = try @import("float_observations.zig").analyzeLocal(gpa, mir);
+    defer if (float_observations) |observations| gpa.free(observations);
     var requested_calls: std.AutoHashMapUnmanaged(InstId, void) = .empty;
     defer requested_calls.deinit(gpa);
     for (mir.loop_calls) |member| try requested_calls.put(gpa, member.call, {});
@@ -1726,6 +1728,7 @@ fn emitFunctionBody(
         .indirect = indirect,
         .link_symbols = link_symbols,
         .runtime_callbacks = runtime_callbacks,
+        .float_observations = float_observations,
         .requested_calls = requested_calls,
         .options = options,
         .dynamic_plan = if (options.region_index != null and options.region_index.?.first.contains(id)) null else if (options.bulk_plans) |plans| plans.getDynamic(id) else null,
@@ -2265,6 +2268,7 @@ const FunctionEmitter = struct {
     /// Which of this function's callback addresses the runtime alone
     /// receives, from `runtimeCallbacks`.
     runtime_callbacks: []const bool = &.{},
+    float_observations: ?[]const floating.Observation = null,
     /// Borrowed function-local index, allocated only for retained loop calls.
     /// Exact producer-selected unary value calls; never a callee attribute.
     requested_calls: std.AutoHashMapUnmanaged(InstId, void) = .empty,
@@ -2703,7 +2707,9 @@ const FunctionEmitter = struct {
             // narrowing rounds to nearest with ties to even.
             .float_extend, .float_truncate => {
                 const v = mir.unaryOf(id);
-                try self.w.print("    %nr{d} = arith.{s} %v{d} : {s} to {s}", .{
+                const canonicalize = self.canonicalizesArithmetic(id);
+                try self.w.print("    %{s}{d} = arith.{s} %v{d} : {s} to {s}", .{
+                    if (canonicalize) "nr" else "v",
                     id.index(),
                     if (mir.tagOf(id) == .float_extend) "extf" else "truncf",
                     v.index(),
@@ -2711,7 +2717,7 @@ const FunctionEmitter = struct {
                     computationType(self.computationOf(id)),
                 });
                 try self.here(span);
-                try self.canonicalNan(id, floatBitsOf(self.computationOf(id)).?, span);
+                if (canonicalize) try self.canonicalNan(id, floatBitsOf(self.computationOf(id)).?, span);
             },
             // Every bit is kept: a bit cast is not arithmetic, so it neither
             // quiets nor canonicalises a NaN. An integer is computed in the
@@ -3245,8 +3251,9 @@ const FunctionEmitter = struct {
             }),
         };
         const float = floatBitsOf(computation);
+        const canonicalize = float != null and self.canonicalizesArithmetic(id);
         try self.w.print("    %{s}{d} = arith.{s} %v{d}, %v{d} : {s}", .{
-            if (float != null) "nr" else "v",
+            if (canonicalize) "nr" else "v",
             id.index(),
             op,
             p.lhs.index(),
@@ -3254,7 +3261,13 @@ const FunctionEmitter = struct {
             computationType(computation),
         });
         try self.here(self.sourceAt(id));
-        if (float) |bits| try self.canonicalNan(id, bits, self.mir.spanOf(id));
+        if (canonicalize) try self.canonicalNan(id, float.?, self.mir.spanOf(id));
+    }
+
+    fn canonicalizesArithmetic(self: *const FunctionEmitter, id: InstId) bool {
+        if (!self.mir.typeOf(id).isFloat()) return true;
+        const observations = self.float_observations orelse return true;
+        return observations[id.index()] == .all;
     }
 
     /// Defines `%v{id}` from the float result `%nr{id}`, with every NaN made
@@ -3315,11 +3328,12 @@ const FunctionEmitter = struct {
         const computation = self.computationOf(id);
 
         if (floatBitsOf(computation)) |bits| {
-            try self.w.print("    %nr{d} = arith.{s} %v{d}, %v{d} : {s}", .{
-                n, if (is_rem) "remf" else "divf", p.lhs.index(), p.rhs.index(), floatType(bits),
+            const canonicalize = self.canonicalizesArithmetic(id);
+            try self.w.print("    %{s}{d} = arith.{s} %v{d}, %v{d} : {s}", .{
+                if (canonicalize) "nr" else "v", n, if (is_rem) "remf" else "divf", p.lhs.index(), p.rhs.index(), floatType(bits),
             });
             try self.here(span);
-            try self.canonicalNan(id, bits, span);
+            if (canonicalize) try self.canonicalNan(id, bits, span);
             return;
         }
 
@@ -5133,10 +5147,10 @@ fn gpuSelector(module: *const Module, id: FunctionId) bool {
 fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId, kind: gpu.Kind, images: []const gpu.Image, link_symbols: []const []const u8) !void {
     try w.writeAll("  func.func private @");
     try writeCallee(w, module, link_symbols, selector);
-    try w.writeAll(if (kind == .matmul) "() -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
+    try w.writeAll(if (kind.base() == .matmul) "() -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
     for (images, 0..) |image, i| {
         if (image.kind != kind) continue;
-        if (kind != .matmul) {
+        if (kind.base() != .matmul) {
             try w.print("    %function{d} = func.constant @", .{i});
             try writeCallee(w, module, link_symbols, image.function);
             try w.writeAll(" : ");
@@ -5150,7 +5164,7 @@ fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId
         try w.print("    %kernel{d} = llvm.mlir.addressof @linea_gpu_kernel{d} : !llvm.ptr\n", .{ i, image.function.index() });
         try w.print("    %handle{d} = llvm.ptrtoint %kernel{d} : !llvm.ptr to i64\n", .{ i, i });
         try w.print("    func.return %handle{d} : i64\n", .{i});
-        if (kind == .matmul) {
+        if (kind.base() == .matmul) {
             try w.writeAll("  }\n");
             return;
         }

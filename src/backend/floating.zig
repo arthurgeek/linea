@@ -1,7 +1,38 @@
-//! Shared strict floating constants and NaN canonicalization text.
+//! Shared strict floating semantics and NaN canonicalization text.
 const std = @import("std");
 const Writer = std.Io.Writer;
 const TypeId = @import("../sema/types.zig").TypeId;
+const Instruction = @import("../mir/mir.zig").Inst;
+
+pub const Observation = enum {
+    none,
+    zero_sign,
+    all,
+
+    pub fn strengthens(self: Observation, previous: Observation) bool {
+        return @intFromEnum(self) > @intFromEnum(previous);
+    }
+};
+
+pub const RepresentationUse = enum {
+    transport,
+    arithmetic,
+    comparison,
+    observe_bits,
+};
+
+/// Arithmetic creates a new canonical NaN. Comparisons observe neither its
+/// representation nor the sign of a zero. Transport propagates demand from
+/// later uses; callers recover its sources from their own storage analysis.
+pub fn representationUse(tag: Instruction.Tag) RepresentationUse {
+    return switch (tag) {
+        .load, .store, .neg => .transport,
+        .add, .sub, .mul, .div, .rem, .float_extend, .float_truncate => .arithmetic,
+        .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => .comparison,
+        else => .observe_bits,
+    };
+}
+
 pub const Shape = union(enum) { scalar, vector: u32 };
 /// SSA names without a leading percent sign; consumed synchronously.
 pub const Names = struct { result: []const u8, raw: []const u8, unordered: []const u8, quiet: []const u8 };
@@ -33,6 +64,32 @@ pub fn exactCount(value: f64) ?u32 {
     if (!(value >= 0 and value <= 0x1p24) or @trunc(value) != value) return null;
     return @intFromFloat(value);
 }
+/// Count storage must reconstruct the source bit pattern, including a
+/// possible return before the first increment. Integer zero cannot round-trip
+/// a negative-zero initializer even though it compares equal to zero.
+pub fn exactStoredCount(value: f64) ?u32 {
+    if (@as(u64, @bitCast(value)) >> 63 != 0) return null;
+    return exactCount(value);
+}
+/// A closed interval of exactly representable nonnegative Float32
+/// integers. Separate backends establish the same numerical fact from
+/// their control-flow and storage proofs.
+pub const ExactCountRange = struct {
+    min: u32,
+    max: u32,
+
+    pub fn singleton(value: u32) ExactCountRange {
+        return .{ .min = value, .max = value };
+    }
+
+    pub fn counter(initial: u32, limit: u32) ExactCountRange {
+        return .{ .min = initial, .max = @max(initial, limit) };
+    }
+
+    pub fn join(left: ExactCountRange, right: ExactCountRange) ExactCountRange {
+        return .{ .min = @min(left.min, right.min), .max = @max(left.max, right.max) };
+    }
+};
 pub fn floatType(bits: u8) []const u8 {
     return switch (bits) {
         32 => "f32",
@@ -178,3 +235,14 @@ pub const FloatToIntBounds = struct {
             .{ .upper = upper, .lower = min, .lower_inclusive = true };
     }
 };
+
+test "shared floating stored counts preserve an early initializer's bits" {
+    try std.testing.expectEqual(@as(?u32, 0), exactCount(-0.0));
+    try std.testing.expectEqual(@as(?u32, null), exactStoredCount(-0.0));
+    try std.testing.expectEqual(@as(?u32, 0), exactStoredCount(0.0));
+    try std.testing.expectEqual(@as(?u32, 16777216), exactStoredCount(0x1p24));
+    try std.testing.expectEqual(@as(?u32, null), exactStoredCount(0x1p24 + 1.0));
+    try std.testing.expectEqual(@as(?u32, null), exactStoredCount(0.5));
+    try std.testing.expectEqual(ExactCountRange.singleton(6), ExactCountRange.counter(6, 3));
+    try std.testing.expectEqual(ExactCountRange{ .min = 2, .max = 6 }, ExactCountRange.counter(3, 6).join(.singleton(2)));
+}

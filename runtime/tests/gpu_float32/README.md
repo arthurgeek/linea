@@ -13,8 +13,21 @@ image for Vulkan 1.1. The disassembly checks require 32-bit integer storage,
 check workgroup barriers and call reachability, and restrict floating-point
 types to binary32 in native images. Both harnesses run every pair through
 the software image, then through the production device selector on the same
-device. A GPU without the optional controls selects the software image in
-both runs.
+device. The selected shader writes a profile witness after its results, so the
+harness reports which profile actually executed. A GPU without the optional
+controls selects the software image in both runs.
+
+To qualify native denormal preservation, require the preserving profile on
+hardware that advertises it:
+
+```sh
+nix develop --command env LINEA_GPU_REQUIRE_FLOAT32_PROFILE=preserve zig build test-gpu-float32
+```
+
+This fails when any dispatched arithmetic or comparison with a preserving
+image executes a different profile. Division continues to use the portable
+correctly rounded implementation. Set the variable to `guarded` to require
+the guarded profile, or to `software` to require the portable profile.
 
 Each kernel reads packed operand pairs at `2*i` and `2*i+1` from binding0 and
 writes one result at `i` in binding1. A count push constant bounds the partial
@@ -34,7 +47,8 @@ signed-zero equality and unordered NaNs, preserves input signs/payloads by
 comparing every input bit after dispatch, and pins independent expected truths
 before trusting CPU comparisons. Each operation checks 1,116,491 pairs.
 
-Both harnesses check 16 trailing guard words. A missing hardware device, runtime
+Both harnesses check the profile witness and 15 untouched trailing guard words.
+A missing hardware device, runtime
 failure, invalid image or numerical mismatch fails the target. These samples
 provide regression coverage, not exhaustive coverage of all 2^64 operand pairs.
 They run separately from the ordinary suite. No sanitizer result is claimed.

@@ -24,9 +24,9 @@
       %row = spirv.UDiv %i, %columns : i32
       %column = spirv.UMod %i, %columns : i32
       %base = spirv.IMul %row, %inner : i32
-      %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
-      %right = spirv.mlir.addressof @right : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
-      %out = spirv.mlir.addressof @output : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>
+      %in = spirv.mlir.addressof @input : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>
+      %right = spirv.mlir.addressof @right : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>
+      %out = spirv.mlir.addressof @output : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>
 $initialize$
       spirv.Store "Function" %position, %z : i32
       spirv.mlir.loop {
@@ -39,10 +39,10 @@ $initialize$
         %ai = spirv.IAdd %base, %k : i32
         %bbase = spirv.IMul %k, %columns : i32
         %bi = spirv.IAdd %bbase, %column : i32
-        %ap = spirv.AccessChain %in[%z, %ai] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
-        %bp = spirv.AccessChain %right[%z, %bi] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
-        %a = spirv.Load "StorageBuffer" %ap : i32
-        %b = spirv.Load "StorageBuffer" %bp : i32
+        %ap = spirv.AccessChain %in[%z, %ai] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
+        %bp = spirv.AccessChain %right[%z, %bi] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
+        %a = spirv.Load "StorageBuffer" %ap : [[word]]
+        %b = spirv.Load "StorageBuffer" %bp : [[word]]
         %old = spirv.Load "Function" %acc : $value_type$
 $step$
         spirv.Store "Function" %acc, %sum : $value_type$
@@ -55,7 +55,7 @@ $step$
         spirv.mlir.merge
       }
       %answer = spirv.Load "Function" %acc : $value_type$
-      %cp = spirv.AccessChain %out[%z, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+      %cp = spirv.AccessChain %out[%z, %i] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[word]], stride=[[stride]]> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<[[word]], StorageBuffer>
 $store$
       spirv.Branch ^done
     ^done:

@@ -93,9 +93,10 @@ int main(int argc, char **argv) {
                 ++mismatches;
             }
         }
-        for (uint32_t i = count; i < count + GUARDS; ++i)
+        for (uint32_t i = count + 1; i < count + GUARDS; ++i)
             if (actual[i] != 0xa5a5a5a5) ++mismatches;
-        printf("%s Float32 comparison %s: %u pairs, %u mismatches\n", select_profile ? "Selected" : "Software", names[op], count, mismatches);
+        const char *profile = check_test_profile(actual[count], select_profile, &failures);
+        printf("%s Float32 comparison %s (%s): %u pairs, %u mismatches\n", select_profile ? "Selected" : "Software", names[op], profile, count, mismatches);
         failures += mismatches != 0;
     }
     /* Inputs are observations: their raw NaN payloads/signs remain unchanged. */

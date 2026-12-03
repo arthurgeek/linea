@@ -3,7 +3,7 @@
 //! only the already-validated native images. The driver validates the result
 //! before embedding it.
 const std = @import("std");
-const arithmetic_helpers = @import("arithmetic.zig");
+const symbols = @import("symbols.zig");
 
 const header_bytes = 5 * 4;
 const Op = enum(u16) {
@@ -94,7 +94,7 @@ pub fn variant(gpa: std.mem.Allocator, image: []const u8) !?[]u8 {
     var preserve = false;
     var instructions: Instructions = .{ .remaining = image[header_bytes..] };
     while (try instructions.next()) |inst| switch (inst.op()) {
-        .name => if (std.mem.eql(u8, std.mem.sliceTo(inst.bytes[8..], 0), arithmetic_helpers.positive_product)) {
+        .name => if (std.mem.eql(u8, std.mem.sliceTo(inst.bytes[8..], 0), symbols.positive_product)) {
             positive_product = inst.word(1);
         },
         .type_float => if (inst.word(2) == 32) {
