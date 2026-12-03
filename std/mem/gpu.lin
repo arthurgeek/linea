@@ -31,6 +31,8 @@ extern fn linea_gpu_unary_typed[I, T](body: fn(value: I) -> T where carries()) -
 
 extern fn linea_gpu_binary_typed[L, R, T](body: fn(left: L, right: R) -> T where carries()) -> UInt64
 
+extern fn linea_gpu_map_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, use_uniform: UInt64, uniform_bits: UInt64) -> Int64
+
 extern fn linea_gpu_map_uniform(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, uniform_bits: UInt64) -> Int64
 
 extern fn linea_gpu_zip(left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
@@ -497,6 +499,29 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let output = left.sized_like(bytes)?
         let handle = linea_gpu_matmul(gpu_identity(left), gpu_identity(right), gpu_identity(output), kernel.handle, rows, inner, columns)
         _gpu_job(output, handle)
+    }
+
+    internal fn _then_map(sink self: Self, kernel: GpuKernel, uses_uniform: Bool, uniform: Float32, element_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+        let GpuJob { handle, output: previous } = self
+        let next = match previous.sized_like(previous._bytes()) {
+            Ok(buffer) => buffer,
+            Err(code) => {
+                linea_gpu_submission_drop(handle)
+                previous.release()
+                return .Err(code)
+            },
+        }
+        let uniform_flag = if uses_uniform {
+            UInt64(1)
+        } else {
+            0
+        }
+        let submitted = linea_gpu_map_after(handle, gpu_identity(previous), gpu_identity(next), kernel.handle, previous._bytes() / element_bytes, uniform_flag, UInt64(uniform.to_bits()))
+        if submitted < 0 {
+            linea_gpu_submission_drop(handle)
+        }
+        previous.release()
+        _gpu_job(next, submitted)
     }
 
     internal fn _wait(sink self: Self) -> Result[B, Int64] where carries(.Ok: self) {

@@ -1,0 +1,91 @@
+import std.mem
+import std.tensor
+import std.testing
+
+/// A queued tensor operation that still owns its unpublished result.
+@(opaque, linear)
+struct Pending[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64] {
+    job: mem.GpuJob[B],
+    shape: [UInt64; rank],
+}
+
+impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank] {
+    /// Queue a map that reads this result on its device.
+    pub fn then_map[B: tensor.MapBody](sink self: Self, body: B) -> Result[Self, GpuError] where B.Element == T, carries(.Ok: self) {
+        let Pending { job, shape } = self
+        let selected = tensor._device_map(body)
+        let kernel = copy(selected.kernel)
+        if !kernel.is_available() {
+            job.release()
+            return .Err(.UnsupportedFunction)
+        }
+        match job._then_map(kernel, selected.uses_uniform, selected.uniform, mem._gpu_size[T]()) {
+            Ok(next) => .Ok(.{ job = next, shape }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    /// Settle the queued operations and take ownership of the result.
+    pub fn wait(sink self: Self) -> Result[tensor.Tensor[T, rank, Resident[R, T]], GpuError] where carries(.Ok: self) {
+        let Pending { job, shape } = self
+        let data: Resident[R, T] = completed(job)?
+        tensor.Tensor.from_storage(data, shape)
+    }
+}
+
+impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Release for Pending[R, T, rank] {
+    fn release(sink self: Self) {
+        let Pending { job, shape: _ } = self
+        job.release()
+    }
+}
+
+/// Submit an ordinary numerical map and keep its result on the device.
+pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: tensor.MapBody](
+    input: tensor.Tensor[T, rank, Resident[R, T]],
+    body: B,
+) -> Result[Pending[R, T, rank], GpuError] where B.Element == T, carries(.Ok: input) {
+    let selected = tensor._device_map(body)
+    let kernel = copy(selected.kernel)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let storage = input.storage()
+    let pending = if selected.uses_uniform {
+        mem.GpuJob._uniform((*storage).buffer, kernel, selected.uniform)
+    } else {
+        mem.GpuJob._start((*storage).buffer, kernel, mem._gpu_size[T]())
+    }
+    match pending {
+        Ok(job) => .Ok(.{ job, shape = input.dimensions() }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+fn double(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn increment(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+test "pending maps publish the final result after dependent dispatch" {
+    defer let device = match Device.open() {
+        Ok(value) => value,
+        Err(error) => {
+            testing.assert_eq(error, GpuError.Unavailable, "GPU device opening failed")?
+            return .Err(testing.skip("GPU device unavailable"))
+        },
+    }
+    let values = [Float32(1.0), 2.0, -3.0]
+    defer let source = device.upload(values.as_slice(), [UInt64(3)]).unwrap()
+    let first = submit_map(source, double).unwrap()
+    let second = first.then_map(increment).unwrap()
+    defer let result = second.wait().unwrap()
+    defer let actual = download(result).unwrap()
+    testing.assert_eq(actual[0].to_bits(), Float32(3.0).to_bits(), "first result differs")?
+    testing.assert_eq(actual[1].to_bits(), Float32(5.0).to_bits(), "second result differs")?
+    testing.assert_eq(actual[2].to_bits(), Float32(-5.0).to_bits(), "third result differs")?
+    .Ok(())
+}
