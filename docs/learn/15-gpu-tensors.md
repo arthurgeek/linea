@@ -69,26 +69,12 @@ operations on devices that meet the Float64 numerical requirements.
 ```linea
 import std.gpu
 
-struct Difference {}
-struct Bits {}
-
-impl gpu.ZipStage for Difference {
-    type Left = Float32
-    type Right = Float32
-    type Output = Float32
-
-    fn apply(sink left: Float32, sink right: Float32) -> Float32 {
-        left - right
-    }
+fn difference(column: Float32, row: Float32) -> Float32 {
+    column - row
 }
 
-impl gpu.MapStage for Bits {
-    type Input = Float32
-    type Output = UInt32
-
-    fn apply(sink value: Float32) -> UInt32 {
-        value.to_bits()
-    }
+fn encode(value: Float32) -> UInt32 {
+    value.to_bits()
 }
 
 fn main() -> Result[UInt8, gpu.GpuError] {
@@ -97,20 +83,17 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     defer let x = device.upload(columns.as_slice(), [columns.length()])?
     defer let y = device.upload(rows.as_slice(), [rows.length()])?
-    let expression = gpu.column().zip(gpu.row(), gpu.stage[Difference]())
-        .map(gpu.stage[Bits]())
-    let pipeline = gpu.prepare_outer(x, y, expression.body())?
+    let pipeline = gpu.prepare_outer(x, y, |column, row| encode(difference(column, row)))?
     defer let resident = pipeline.complete()?
     defer let bits = gpu.download(resident)?
     .Ok(if resident.dimensions() == [UInt64(3), 2] && bits[2] == UInt32(0) { 0 } else { 1 })
 }
 ```
 
-The expression composes two independently declared stages. Preparing the
-pipeline validates their combined callable and retains the inputs. The
-device output is allocated when `complete()` runs. One GPU dispatch performs
-both stages and stores the final UInt32 results. Use `gpu.outer_map` directly
-for immediate completion.
+The captureless lambda calls two ordinary functions. Preparing the pipeline
+validates the whole call graph and retains the inputs. When `complete()` runs,
+one GPU dispatch calls both functions and stores the final UInt32 results.
+Use `gpu.outer_map` with the same callable for immediate completion.
 
 ## The same operations on the CPU
 

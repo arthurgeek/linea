@@ -189,7 +189,7 @@ fn typed_transfers_and_pipeline(device: gpu.Device) -> Result[Bool, gpu.GpuError
     let right_values = [Float32(1.0), -0.0, Float32.from_bits(1)]
     let left = left_arena.handle().upload(left_values.as_slice(), [left_values.length()])?
     let right = right_arena.handle().upload(right_values.as_slice(), [right_values.length()])?
-    let plan = gpu.prepare_zip(left, right, expression_body())?
+    let plan = gpu.prepare_zip(left, right, |column, row| negative_bits(transform(pair_value(column, row))))?
     let result = plan.complete()?
     &right_arena.reset()?
     defer let snapshot = gpu.download(result)?
