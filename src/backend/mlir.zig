@@ -1709,6 +1709,10 @@ fn emitFunctionBody(
     // owns, handed in as a leading pointer. Asked of the module because the
     // call sites ask the same routine, so the two sides cannot disagree.
     const indirect = module.returnsIndirectly(id);
+    const returned_array = if (indirect and helper == null)
+        if (options.region_index) |index| try @import("lane_region_vector.zig").returnedArraySlot(gpa, module, id, index) else null
+    else
+        null;
     var structured = try @import("structured.zig").Plan.of(gpa, mir);
     defer if (structured) |*plan| plan.deinit(gpa);
     const runtime_callbacks = try runtimeCallbacks(gpa, module, mir);
@@ -1727,6 +1731,7 @@ fn emitFunctionBody(
         .sources = sources,
         .module = module,
         .indirect = indirect,
+        .returned_array = returned_array,
         .link_symbols = link_symbols,
         .runtime_callbacks = runtime_callbacks,
         .float_observations = float_observations,
@@ -1766,6 +1771,11 @@ fn emitFunctionBody(
     // earning nothing.
     for (0..mir.locals.len) |i| {
         const local = mir_mod.LocalId.at(@intCast(i));
+        if (returned_array == local) {
+            try w.print("    %z{d} = arith.constant 0 : i64\n", .{i});
+            try w.print("    %s{d} = llvm.getelementptr %sret[%z{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ i, i });
+            continue;
+        }
         const representation = module.slotRepresentationOf(mir, local);
         const extent = module.slotExtentOf(mir, local);
         const alignment = module.slotAlignmentOf(mir, local);
@@ -2277,6 +2287,7 @@ const FunctionEmitter = struct {
     metering: bool = false,
     /// The terminal call writes directly to this function's caller-owned result.
     return_call: InstId = .none,
+    returned_array: ?mir_mod.LocalId = null,
     /// Names the temporaries a check expands into, and the trap blocks it
     /// branches to. Per function, so two functions' checks cannot collide.
     next: u32 = 0,
@@ -2761,6 +2772,11 @@ const FunctionEmitter = struct {
             .ret => {
                 const v = mir.unaryOf(id);
                 if (self.indirect) {
+                    if (self.returned_array != null and mir.tagOf(v) == .addr_of and mir.localOf(v) == self.returned_array.?) {
+                        try self.w.writeAll("    func.return");
+                        try self.here(span);
+                        return;
+                    }
                     // The value lives at an address, and the caller's storage
                     // is where it must end up: returning the address of a slot
                     // in this frame would hand the caller storage that ends

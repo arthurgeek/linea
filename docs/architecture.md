@@ -2762,6 +2762,15 @@ type and transfer, then omits the temporary and move. Initializing and
 replacing an existing place use different paths so a call can still read the
 old value of a place being replaced.
 
+A counted SIMD producer can use the fresh ABI result buffer as its private
+array slot. The admitted region must overwrite the complete layout from
+index zero, with one unguarded unit-stride store per iteration and no replay
+or checked effects. Its normal exit must dominate each return of the slot.
+Only the proved store, a fresh initialization transfer, and the return may
+use the slot address. Emission binds the slot pointer to the ABI result
+buffer and omits the final copy. A borrowed output still has its own extent
+and alias checks before any SIMD writes.
+
 `storage_addr` shares the raw-access address renderer: the verified integer
 base becomes a pointer, and a non-inbounds byte GEP applies the verified offset.
 This retains pointer provenance without promising non-overlap or no-wrap and

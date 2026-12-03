@@ -215,6 +215,72 @@ pub const Index = struct {
     }
 };
 
+/// Bind a private, completely overwritten numerical result to its ABI
+/// destination. Returning early, observable addresses, and ordered replay
+/// all keep the ordinary result slot and its final copy.
+pub fn returnedArraySlot(gpa: Allocator, module: *const mir.Module, function: mir.FunctionId, index: *const Index) Allocator.Error!?mir.LocalId {
+    var selections = index.of(function);
+    if (selections.row == null or module.exportedNameOf(function) != null) return null;
+    const f = module.functionOf(function);
+    if (module.types.get(f.return_type) != .array) return null;
+    var local: ?mir.LocalId = null;
+    for (0..f.blocks.len) |raw_block| {
+        const terminal = f.terminatorOf(.at(@intCast(raw_block)));
+        if (f.tagOf(terminal) != .ret) continue;
+        const value = f.unaryOf(terminal);
+        if (f.tagOf(value) != .addr_of) return null;
+        const slot = f.localOf(value);
+        if (slot.index() < f.param_count or f.slotRoleOf(slot) != .value or f.locals[slot.index()] != f.return_type) return null;
+        if (local != null and local.? != slot) return null;
+        local = slot;
+    }
+    const result = local orelse return null;
+    var coverage: ?struct { region: regions.Region, write: regions.Access } = null;
+    while (selections.next()) |selection| {
+        const region = selection.report.outcome.accepted;
+        if (region.entry == null or region.first != 0 or region.runtime_bound != null or region.conditional or
+            region.requiresReplay() or region.count == 0 or selection.stages != null) continue;
+        for (region.accesses) |access| {
+            if (access.borrowed != null or access.indexed != null or access.guarded) return null;
+            if (!access.writes) continue;
+            if (access.storage != result or coverage != null or access.origin != .fresh_local or access.offset != 0 or
+                access.bytes == 0 or access.stride != access.bytes or access.extent % access.bytes != 0 or
+                region.count != access.extent / access.bytes) return null;
+            coverage = .{ .region = region, .write = access };
+        }
+    }
+    const whole = coverage orelse return null;
+    var flow = try @import("../mir/control_flow.zig").analyze(gpa, f);
+    defer flow.deinit(gpa);
+    for (flow.reversePostorder()) |block| {
+        const term = f.terminatorOf(block);
+        if (f.tagOf(term) == .ret and !flow.dominates(whole.region.exit, block)) return null;
+        for (f.instsOf(block)) |id| {
+            if (f.tagOf(id) == .load and f.localOf(id) == result) return null;
+            var storage: [6]mir.InstId = undefined;
+            const refs = f.operandRefs(id, &storage);
+            for (refs.fixed, 0..) |operand, ordinal| {
+                if (!returnStorageOperand(f, operand, result, whole.write.address)) continue;
+                if (ordinal == 0 and (id == whole.write.address or id == whole.write.instruction)) continue;
+                // A fresh initialization transfer already passes its address
+                // through the internal result ABI, preserving eval order.
+                if (ordinal == 0 and block == whole.region.entry.? and f.tagOf(id) == .move_value) {
+                    const init = f.binaryOf(id).rhs;
+                    if (f.tagOf(init) == .call and f.callOf(init).initializes == id and
+                        !module.isExternal(f.callOf(init).func)) continue;
+                }
+                return null;
+            }
+            for (refs.args) |operand| if (returnStorageOperand(f, operand, result, whole.write.address)) return null;
+        }
+    }
+    return result;
+}
+
+fn returnStorageOperand(f: *const mir.Mir, operand: mir.InstId, result: mir.LocalId, projection: mir.InstId) bool {
+    return operand != .none and (operand == projection or (f.tagOf(operand) == .addr_of and f.localOf(operand) == result));
+}
+
 pub const Invalid = struct { row: usize, reason: enum { duplicate, shape, source, entry, access, helper } };
 
 /// Validates the emission capability before any selected function is written.
