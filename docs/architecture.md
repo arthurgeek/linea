@@ -3176,6 +3176,13 @@ read releases the unpublished allocation. This permits uninitialized
 allocation in the production runtime while the checking allocator still
 tracks the extent.
 
+A byte download into an exclusively lent vector reuses its backing storage
+when capacity suffices. The runtime excludes concurrent device use and
+invalidates the mapped source before writing. A refusal leaves every
+destination byte untouched. The vector publishes its new length only after
+the copy succeeds. When the existing vector is too small, the runtime fills
+a new owned snapshot before the library replaces and releases the old one.
+
 The C runtime retains the device through buffers and buffers through submissions,
 including repeated references when matrix operands alias. Queue submission is
 externally synchronized. Each pending submission has a detached native fence

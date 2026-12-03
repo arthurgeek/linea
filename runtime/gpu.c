@@ -1176,6 +1176,10 @@ long linea_gpu_upload(unsigned long buffer, unsigned long at, unsigned long byte
     return linea_gpu_buffer_write(buffer, (const void *)(uintptr_t)at, bytes);
 }
 
+long linea_gpu_download_into(unsigned long buffer, unsigned long at, unsigned long bytes) {
+    return linea_gpu_buffer_read(buffer, (void *)(uintptr_t)at, bytes);
+}
+
 long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes) {
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)buffer;
     if (bytes > b->bytes) return -EINVAL;

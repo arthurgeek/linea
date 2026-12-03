@@ -438,10 +438,7 @@ fn fill_gpu_frame(inout target: mem.Vec[UInt8], coordinates: DeviceCoordinates, 
     let compute = time.Instant.now()
     defer let image = gpu.zip_with_words(coordinates.real, coordinates.imaginary, gpu_color_body(kernel))?
     let download = time.Instant.now()
-    let ready = image.download_bytes()?
-    let previous = target
-    target = ready
-    previous.release()
+    image.download_bytes_into(&target)?
     let finished = time.Instant.now()
     if kernel.profile {
         let compute_ns = download.since(compute).nanoseconds()

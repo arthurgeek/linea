@@ -2344,3 +2344,59 @@ with owned RGBA readback, before texture upload and presentation.
 The focused conversion and device image checks passed. The GPU gate
 passed 454 steps, the GPU-disabled CPU gate passed 154, and all 18
 Mandelbrot package tests passed with checked storage and skips disabled.
+
+### Reusing a host destination for GPU readback
+
+Mandelbrot now gives the completed word tensor an exclusive lend of the
+next host frame slot. The download keeps that slot's allocation while it
+has enough capacity. A larger result replaces the slot only after the new
+allocation has been filled. The runtime fault test checks that failed
+invalidation leaves the destination bytes untouched. The hardware test
+checks empty, regrown and same-size downloads from both word and Float32
+tensors.
+
+The native-resolution comparison alternated owned and reusable host
+destinations using the same fused shader. Both paths retained two host
+frame slots. There were six warmups and 65 timed samples per viewport in
+each of three trials. Each pair agreed bit for bit and matched the serial
+frames. In milliseconds, medians of trial medians were:
+
+| Viewport | Allocate and read | Reuse and read | Complete frame, allocate | Complete frame, reuse |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 0.264 | 0.262 | 0.967 | 0.969 |
+| Boundary 2,400× | 0.262 | 0.259 | 2.041 | 2.031 |
+
+The copy-stage savings were 0–3 microseconds across the seven
+viewports. Reuse eliminates the extra live host allocation during a
+same-size replacement, an 11.25 MiB allocation at this resolution.
+The completed-presentation trials measured 119.16–120.03 FPS with SDL
+synchronization off and 119.82–120.03 FPS with it on. The maximum-zoom
+boundary sustained 119.99 and 120.00 FPS respectively. All seven
+checked-runtime window captures matched the serial renderer.
+
+A second run reversed the build order at each synchronization setting.
+The reusable path sustained 119.65–120.03 completed presentations per
+second across the seven viewports. The paired complete-generation medians
+were 0.980 and 0.974 ms at reset, and 2.049 and 2.041 ms at the 2,400×
+boundary, for allocated and reusable destinations respectively.
+
+### Coordinate axes diagnostic
+
+A separate SPIR-V diagnostic kept the exact same guarded recurrence and
+palette. It used the flattened invocation index divided by the width to
+load an imaginary coordinate and the remainder to load a real coordinate.
+The two resident inputs occupied 13.5 KiB at 1920 × 1536, compared with
+22.5 MiB for the expanded grids. The scratch runner checked both input
+extents before dispatch, used identical Float32 coordinates, reused host
+destinations, and compared all seven outputs with the serial renderer
+byte for byte.
+
+Over three alternating trials, the median full generation and RGBA
+readback was 0.960 ms with grids and 1.014 ms with axes at reset. At
+2,400× boundary it was 2.033 ms and 2.076 ms. In the scratch preparation
+and upload loop, per-viewport medians were 1.57–4.46 ms for the expanded
+grids and 0.002–0.005 ms for the axes. Those preparation figures describe
+the diagnostic's coordinate formulas and transfers. The renderer's
+coordinate preparation also serves the CPU modes. The diagnostic
+isolates the tradeoff between much smaller uploads on viewport changes
+and the cost of deriving the two indices on every invocation.

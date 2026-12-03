@@ -7507,7 +7507,11 @@ dimensions and their Float32 element type. `gpu.download(tensor)` returns a
 separate host Vec. Transfers retain no borrow of the source data and preserve
 every Float32 bit pattern. `gpu.download_bytes(tensor)` returns the same
 initialized representation as an owned host Vec of UInt8, with each four-byte
-element in native byte order. CPU tensor `values()` borrows its resident host data;
+element in native byte order. `gpu.download_bytes_into(tensor, &destination)`
+and a word tensor's `download_bytes_into(&destination)` replace the contents
+of an exclusively lent byte vector with the same snapshot. They reuse its
+allocation when it can hold the entire result. A failed download preserves
+the destination's contents and length. CPU tensor `values()` borrows its resident host data;
 there is no implicit host access to GPU storage.
 
 `map` accepts an ordinary unary Float32 function or a supported callable adapter

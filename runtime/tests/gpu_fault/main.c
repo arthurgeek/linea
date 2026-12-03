@@ -576,7 +576,7 @@ static void transfers(void) {
     uint32_t *snapshot = (uint32_t *)(uintptr_t)downloaded;
     REQUIRE(*snapshot == 0x12345678);
     *snapshot = 0x87654321;
-    REQUIRE(linea_gpu_buffer_read((unsigned long)a, &value, sizeof(value)) == 0);
+    REQUIRE(linea_gpu_download_into((unsigned long)a, (unsigned long)(uintptr_t)&value, sizeof(value)) == 0);
     REQUIRE(value == 0x12345678); /* Host mutation must not change the device buffer. */
     long empty = linea_gpu_download_owned((unsigned long)a, 0);
     REQUIRE(empty > 0);
@@ -589,7 +589,8 @@ static void transfers(void) {
     inject("FlushMappedMemoryRanges", 1); state.fail_result = VK_ERROR_MEMORY_MAP_FAILED;
     REQUIRE(linea_gpu_buffer_write((unsigned long)a, &value, sizeof(value)) == -EIO);
     inject("InvalidateMappedMemoryRanges", 1); value = 0xfeedface;
-    REQUIRE(linea_gpu_buffer_read((unsigned long)a, &value, sizeof(value)) == -EIO); REQUIRE(value == 0xfeedface);
+    REQUIRE(linea_gpu_download_into((unsigned long)a, (unsigned long)(uintptr_t)&value, sizeof(value)) == -EIO);
+    REQUIRE(value == 0xfeedface);
     inject("InvalidateMappedMemoryRanges", 1);
     REQUIRE(linea_gpu_download_owned((unsigned long)a, sizeof(value)) == -EIO);
     owners(d, a, 0, 0); clean();

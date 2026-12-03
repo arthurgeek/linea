@@ -340,6 +340,14 @@ impl[B: mem.GpuResidentBuffer, let rank: UInt64] WordTensor[B, rank] {
             Err(code) => .Err(runtime_error(code)),
         }
     }
+
+    /// Replace the destination with the native-order bytes of these words.
+    pub fn download_bytes_into(self: Self, inout destination: mem.Vec[UInt8, mem.SystemAllocator]) -> Result[(), GpuError] {
+        match &destination._gpu_download_bytes_into(self.data.buffer) {
+            Ok(_) => .Ok(()),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
 }
 
 impl[B: mem.GpuResidentBuffer, let rank: UInt64] Release for WordTensor[B, rank] {
@@ -393,6 +401,14 @@ pub fn download[B: mem.GpuResidentBuffer, let rank: UInt64](value: tensor.Tensor
 pub fn download_bytes[B: mem.GpuResidentBuffer, let rank: UInt64](value: tensor.Tensor[Float32, rank, Resident[B]]) -> Result[mem.Vec[UInt8, mem.SystemAllocator], GpuError] {
     match mem._gpu_download_bytes((*value.storage()).buffer) {
         Ok(bytes) => .Ok(bytes),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+/// Replace the destination with the native-order bytes of the tensor.
+pub fn download_bytes_into[B: mem.GpuResidentBuffer, let rank: UInt64](value: tensor.Tensor[Float32, rank, Resident[B]], inout destination: mem.Vec[UInt8, mem.SystemAllocator]) -> Result[(), GpuError] {
+    match &destination._gpu_download_bytes_into((*value.storage()).buffer) {
+        Ok(_) => .Ok(()),
         Err(code) => .Err(runtime_error(code)),
     }
 }

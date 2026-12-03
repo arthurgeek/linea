@@ -53,6 +53,12 @@ fn main() -> Result[UInt8, gpu.GpuError] {
         return .Ok(1)
     }
     defer let result = gpu.download_words(image)?
+    defer var reused: mem.Vec[UInt8] = mem.Vec.new()
+    image.download_bytes_into(&reused)?
+    defer let expected_bytes = image.download_bytes()?
+    if reused.as_slice() != expected_bytes.as_slice() {
+        return .Ok(13)
+    }
     for i in UInt64(0)..lhs.length() {
         if result[i] != bits(lhs[i], rhs[i]) {
             return .Ok(2)
@@ -122,6 +128,19 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let empty_snapshot = gpu.download_words(no_words)?
     if no_words.dimensions() != empty_shape || empty_snapshot.length() != 0 {
         return .Ok(9)
+    }
+    no_words.download_bytes_into(&reused)?
+    if reused.length() != 0 {
+        return .Ok(14)
+    }
+    gpu.download_bytes_into(left, &reused)?
+    defer let input_bytes = gpu.download_bytes(left)?
+    if reused.as_slice() != input_bytes.as_slice() {
+        return .Ok(15)
+    }
+    image.download_bytes_into(&reused)?
+    if reused.as_slice() != expected_bytes.as_slice() {
+        return .Ok(16)
     }
     .Ok(0)
 }

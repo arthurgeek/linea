@@ -83,6 +83,13 @@ long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes) {
     return -ENODEV;
 }
 
+long linea_gpu_download_into(unsigned long buffer, unsigned long at, unsigned long bytes) {
+    (void)buffer;
+    (void)at;
+    (void)bytes;
+    return -ENODEV;
+}
+
 long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count) {
     (void)input;
     (void)output;
