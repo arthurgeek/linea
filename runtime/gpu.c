@@ -221,6 +221,11 @@ static void device_retain(struct gpu_device *d) {
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
 }
 
+int linea_gpu_supports_int64(unsigned long device) {
+    const struct gpu_device *d = (const struct gpu_device *)(uintptr_t)device;
+    return d->shader_int64;
+}
+
 void linea_gpu_close(unsigned long device) {
     struct gpu_device *d = (struct gpu_device *)(uintptr_t)device;
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
@@ -997,6 +1002,9 @@ static int complete_submission(struct gpu_completion_worker *worker, struct gpu_
         if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d);
     }
     int completed = s->status == 0;
+    /* This fence bounds the same production work for both recordings.
+     * Reading the outcome qualifies a sample but adds no production time. */
+    const uint64_t measured_end = completed && s->matrix_started ? matrix_time() : 0;
     if (completed && s->matrix_inspect && !atomic_load(&d->terminal)) {
         /* A rejected classifier ran the regular kernel plus a scan. For
          * unchanged inputs that recording cannot eliminate any regular work. */
@@ -1006,7 +1014,6 @@ static int complete_submission(struct gpu_completion_worker *worker, struct gpu_
         if (inspected == 0)
             s->matrix_content.evidence = tiled_groups ? matrix_admitted : matrix_rejected;
     }
-    const uint64_t measured_end = completed && s->matrix_started ? matrix_time() : 0;
     submission_detach(s, completed, measured_end);
     int retained = 0;
     if (completed) {

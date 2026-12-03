@@ -169,7 +169,12 @@ static VkResult VKAPI_CALL fake_InvalidateMappedMemoryRanges(VkDevice device, ui
             REQUIRE(range->size % state.atom == 0 || range->offset + range->size == size);
         }
     }
-    state.last_invalidate = pMemoryRanges[0]; return host_range("InvalidateMappedMemoryRanges");
+    lock_state();
+    if (memoryRangeCount == 1 && pMemoryRanges[0].size == state.atom)
+        state.plan_clock += state.matrix_observation_ns;
+    state.last_invalidate = pMemoryRanges[0];
+    unlock_state();
+    return host_range("InvalidateMappedMemoryRanges");
 }
 static VkResult VKAPI_CALL fake_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkShaderModule* pShaderModule) {
     (void)device; (void)pCreateInfo; (void)pAllocator; (void)pShaderModule;

@@ -99,7 +99,7 @@ struct fake_state {
     int hold_matrix_recording, matrix_recorded, resume_matrix_recording;
     unsigned queue_submits;
     uint32_t storage_limit;
-    uint64_t plan_clock, regular_ns, classified_ns;
+    uint64_t plan_clock, regular_ns, classified_ns, matrix_observation_ns;
     size_t shader_bytes;
     int standard_only, pinned_only;
     int library_live, fail_loader, no_devices, unsuitable_device, no_queues, no_host_memory;
@@ -675,6 +675,9 @@ static void fresh_matrix_training(void) {
     enable_classified_image();
     state.plan_clock = 1;
     state.regular_ns = 100; state.classified_ns = 50;
+    /* Classifier observation qualifies a sample but contributes no production
+     * time. Charging this 100 ns read would incorrectly select regular. */
+    state.matrix_observation_ns = 100;
     const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
     long d = device();
     const long output = linea_gpu_buffer_new((unsigned long)d, bytes);
