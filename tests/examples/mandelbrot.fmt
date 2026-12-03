@@ -750,6 +750,8 @@ test "Mandelbrot GPU matches the CPU frame bit for bit" {
     defer let coordinates = upload_coordinates(device, axes, size).unwrap()
     defer let image = gpu.outer_map(coordinates.real, coordinates.imaginary, select_color(frame_kernel(view, size, false))).unwrap()
     defer let actual = gpu.download(image).unwrap()
+    testing.assert_eq(expected.length(), size.width * size.height, "the CPU renderer returned an incomplete frame")?
+    testing.assert_eq(actual.length(), expected.length(), "the GPU renderer returned the wrong number of pixels")?
     for index in UInt64(0)..expected.length() {
         testing.assert_eq(actual[index], expected[index], "GPU and CPU frames differ")?
     }
@@ -779,6 +781,7 @@ test "Mandelbrot GPU overlap returns a complete frame" {
     let _ = result.unwrap()
     testing.assert_eq(presented, UInt64(1), "the previous frame was not presented once")?
     testing.assert_eq(samples, actual.length(), "the worker returned an incomplete frame")?
+    testing.assert(actual.as_slice() == expected.as_slice(), "overlapping GPU frame differs from the scalar renderer")?
     defer let reference = gpu.outer_map(coordinates.real, coordinates.imaginary, select_color(kernel)).unwrap()
     defer let reference_pixels = gpu.download(reference).unwrap()
     testing.assert(actual.as_slice() == reference_pixels.as_slice(), "overlapping GPU frame differs from the completed GPU frame")?
