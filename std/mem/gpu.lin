@@ -339,13 +339,19 @@ impl Buffer[SystemAllocator] {
         if answer < 0 {
             return .Err(answer)
         }
-        .Ok(.{
-            at = UInt64(answer),
-            len = bytes,
-            allocated = if bytes == 0 { 1 } else { bytes },
-            allocator = system(),
-            obligation = .{},
-        })
+        .Ok(
+            .{
+                at = UInt64(answer),
+                len = bytes,
+                allocated = if bytes == 0 {
+                    1
+                } else {
+                    bytes
+                },
+                allocator = system(),
+                obligation = .{},
+            },
+        )
     }
 }
 
