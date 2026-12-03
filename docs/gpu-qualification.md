@@ -1716,6 +1716,31 @@ oracle. The authored device test also checks a 512 × 512 by 512 × 528
 product with cancellation around the threshold, signs on alternating
 rows and columns, and canonical NaNs.
 
+### Scoped host access to Vulkan storage
+
+A Vulkan mapping can keep its address after device loss while its
+contents become poison. Vulkan also applies this rule to imported and
+exported memory objects. The runtime exposes an owned host snapshot or
+fills an exclusive caller-owned destination. A stable typed host view
+requires a backend guarantee that preserves the observed bytes across
+the view's lifetime. [Vulkan Lost Device](https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-lost-device)
+
+### Elementwise workgroup selection and dependent execution
+
+Runtime fault tests drive the planner through all three legal widths,
+then exercise selection on a device limited to 32 threads. The Vulkan
+shader transcript checks each entry's local size and strict Float32
+execution modes. On the M1 Pro, all three entries matched the CPU
+oracle for 101,577 output words in linear and packed two-dimensional
+dispatches.
+
+The pending-map Vulkan test queues two ordinary numerical functions and
+checks the final result. Native fault tests permit the dependent fence to
+report success before a preceding failure, then check that waiting on the
+dependent submission returns the earlier failure. The arena ownership
+case refuses resetting storage while a pending dependent result still
+observes it.
+
 ### Measured Vulkan matrix planning
 
 The runtime separates device and shape legality from profitability. A
@@ -1723,9 +1748,11 @@ bounded timing record per device, concrete pipeline and shape compares
 three samples on each recording, after one warmup per recording. This
 policy applies across independently allocated inputs. Each sample is a
 requested operation that includes command preparation through fence
-completion and, for classified trials, reading the classifier outcome.
-Regular calibration scans the pinned inputs before timing the operation.
-Overlapping submissions leave the sample window unchanged.
+completion. The host calibration scan and classifier outcome readback
+qualify samples outside that interval. Overlap discards timing. The
+runtime observes regular pipeline preparation, defers the candidate
+warmup until regular work covers the startup budget, and reopens a
+calibrated choice when a fresh median leaves its observed timing range.
 
 A separate cache retains classifier outcomes for exact input-generation
 pairs. Rejected generations use regular execution. Host and device writes
@@ -1755,9 +1782,9 @@ All mixed inputs used regular after classification, and the unaligned
 output-word comparisons per path across the three trials, with zero
 differences.
 
-The next measurements used new input allocations and uploads for every
-operation. Three M1 Pro trials alternated forced regular and production
-planning with compiler and guide builds idle. The regular pipeline and
+The first shape-keyed planner was measured with new input allocations and
+uploads for every operation. Three M1 Pro trials alternated forced regular
+and production planning with compiler and guide builds idle. The regular pipeline and
 worker were warmed once.
 Cold wall time includes input allocation, upload, any host calibration
 scan, submission, completion and input release. Output readback and

@@ -3038,12 +3038,21 @@ conventions; their calls to source device bodies are converted with the bodies.
 The emitter allocates through its caller and runs no subprocesses.
 
 The runtime plans independent output invocations against the device's dispatch
-limits. It uses one row of 64-thread workgroups when the work fits on the X axis
-and a compact two-dimensional grid otherwise. The generated wrapper flattens
-that grid to the original UInt32 indices and skips padding. The plan bounds
-the padded grid so those indices cannot wrap. The descriptor records whether
-its wrapper supports that grid. Reduction continues to use its fixed
-64-lane tree.
+limits. Elementwise images provide 32-, 64-, and 128-thread entry points
+that call the same numerical body with the same arithmetic modes.
+The runtime admits only widths and grids the device can launch. It times
+legal widths on requested work and caches the faster median for each
+concrete pipeline and dispatch shape. Cold exploration waits for regular
+work to cover the pipeline preparation budget. Overlap discards the
+sample. Reduction and matrix entries encode the fixed size their
+algorithms require.
+
+A dispatch uses one row of workgroups when the work fits on the X axis
+and a compact two-dimensional grid otherwise. The wrapper receives its
+own width for flattening, reconstructs the original UInt32 indices and
+skips padding. The plan bounds the padded grid so those indices cannot
+wrap. The descriptor records whether its wrapper supports that grid and
+which images carry the elementwise width variants.
 
 `src/driver/gpu.zig` owns source/intermediate files and validated image buffers.
 `toolchain.gpuStructuredImage` lifts `cf` to SCF, canonicalizes, converts functions
@@ -3166,7 +3175,7 @@ adds the corresponding FMA image pair. The runtime enables both extensions
 and checks for FloatControls2 and correctly rounded Float32 FMA before it can
 prefer those images. Submission chooses a compatible image before the pipeline
 lookup. The runtime uses storage bindings input/left 0, output 1 and
-right 2, a 16-byte push-constant range and local size 64. Map uses the count
+right 2 and a 16-byte push-constant range. Map uses the count
 word; binary images also expose uniform-map and zip entry points. Uniform map
 uses count and uniform bits; zip uses count and right binding 2; reduction uses
 count and initial bits. A word outer map passes width and height. Its
@@ -3198,8 +3207,12 @@ samples use pinned input bytes to establish a comparable input range.
 One compiler constant supplies the magnitude bound in both the shader
 and the host descriptor. Every classified recording runs the device
 classifier before its indirect launch. Only accepted classifications
-contribute tiled samples. A ready recommendation can guide concurrent
-requests, which leave timing and generation evidence untouched.
+contribute tiled samples. A ready recommendation can guide a request
+that starts with other work active. Its timing and operand evidence
+are left untouched. An observation from an isolated start can still
+publish evidence after overlap if both operand generations remain
+current. A competing write invalidates the generation when it reserves
+the buffer, before queue order is established.
 
 A separate cache keeps up to sixteen input-generation pairs. Classifier
 rejections dispatch regular execution for those generations, and host
@@ -3230,6 +3243,16 @@ resolves the calls to concrete functions, and the backend admits the entire
 call graph as one body. Its intermediate values remain local to each invocation.
 A reusable elementwise computation stores the certified image identity.
 Each binding establishes fresh observations without changing that identity.
+
+A pending map owns its unpublished output and the submission. A dependent
+map consumes that pending value, reserves output in the same allocation
+domain and queues a read of the earlier output on the same device. The
+next dispatch's compute barrier makes the predecessor's writes visible.
+Its completion worker retains and settles the predecessor before the
+result can become observable. A later fence can report success before
+an earlier worker receives a failure, which still propagates to the
+dependent result. An empty dependent map settles the dependency without
+recording a device dispatch.
 
 Tensor download allocates its owned host snapshot in the runtime. The
 runtime copies the mapped range before handing the allocation to the

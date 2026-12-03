@@ -423,6 +423,13 @@ Task startup still uses `unwrap()` here; the preceding [tasks chapter](13-tasks-
 shows how to handle its preparation failure. Device allocation, upload,
 submission, completion and download errors all travel through the GPU Result.
 
+Use `gpu.submit_map(input, body)` when the caller can keep working before
+it needs the GPU result. The pending result owns its storage. Calling
+`pending.then_map(next_body)` takes that pending result and queues another
+ordinary numerical function on its output. Call `wait()` on the final
+pending value to take the finished tensor. A failure in an earlier
+submission reaches the final result even when a later fence completes.
+
 ## Errors and verification
 
 `GpuError.Shape` reports inconsistent dimensions or a host-side size overflow.
