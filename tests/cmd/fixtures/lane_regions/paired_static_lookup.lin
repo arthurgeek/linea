@@ -34,12 +34,41 @@ fn shade_many(real: [Float32; 64]) -> [UInt32; 64] {
     pixels
 }
 
+fn paint_into(real: [Float32; 64], inout destination: mem.View[UInt32], start: UInt64) {
+    for i in UInt64(0)..64 {
+        destination[start + i] = shade(real[i])
+    }
+}
+
 fn main() -> UInt8 {
     var real: [Float32; 64] = mem.filled(0.0)
     for index in UInt64(0)..64 {
-        real[index] = if index >= 20 && index % 3 == 0 { -100000.0 } else { Float32(index) - 5.0 }
+        real[index] = if index >= 20 && index % 3 == 0 {
+            -100000.0
+        } else {
+            Float32(index) - 5.0
+        }
     }
     let requested: @simd [Float32; 64] = copy(real)
     let actual = shade_many(requested)
-    if actual == shade_many(real) { 0 } else { 1 }
+    defer var destination = mem.Vec.filled(67, UInt32.max).unwrap()
+    &destination.split(
+        1,
+        inout [read requested] |inout _prefix: mem.View[UInt32], inout tail: mem.View[UInt32]| {
+            paint_into(requested, &tail, 1)
+        },
+    )
+    if destination[0] != UInt32.max || destination[1] != UInt32.max || destination[66] != UInt32.max {
+        return 1
+    }
+    for index in UInt64(0)..64 {
+        if destination[2 + index] != actual[index] {
+            return 2
+        }
+    }
+    if actual == shade_many(real) {
+        0
+    } else {
+        3
+    }
 }

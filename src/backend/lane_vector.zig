@@ -57,28 +57,39 @@ fn pairStep(module: *const mir.Module, report: *const lanes.Report, root: lanes.
     const plan = &report.plans[recipe.plan.index()];
     if (recipe.result != .varying or plan.counted != null) return null;
     const f = module.functionOf(recipe.function);
-    var next: ?lanes.Call = null;
-    for (plan.blocks) |block| for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
-        // An epilogue may record its own failures once the only iterative
-        // call has returned. No checked instruction may change the active
-        // set supplied to that call, or spend the shared leaf budget.
-        .check, .float_to_int => if (next == null) return null,
-        .div, .rem => if (!f.typeOf(id).isFloat()) return null,
-        .call, .call_indirect => {
+    const Site = struct { call: lanes.Call, block: mir.BlockId, position: usize };
+    var iterative: ?Site = null;
+    for (plan.blocks) |block| for (f.instsOf(block), 0..) |id, position| {
+        const tag = f.tagOf(id);
+        if (tag != .call and tag != .call_indirect) continue;
+        const call = report.calls[recipe.call_ids[id.index()].?.index()];
+        const callee = report.recipes[call.callee.index()];
+        if (!report.plans[callee.plan.index()].may_iterate) continue;
+        if (iterative != null or plan.divergent != null) return null;
+        iterative = .{ .call = call, .block = block, .position = position };
+    };
+
+    for (plan.blocks) |block| for (f.instsOf(block), 0..) |id, position| {
+        if (plan.omits(id)) continue;
+        const tag = f.tagOf(id);
+        const may_fail = if (tag == .call or tag == .call_indirect) blk: {
             const call = report.calls[recipe.call_ids[id.index()].?.index()];
             const callee = report.recipes[call.callee.index()];
-            const callee_plan = report.plans[callee.plan.index()];
-            if (!callee_plan.may_iterate) {
-                if (next == null and callee_plan.may_fail) return null;
-            } else {
-                if (next != null or plan.divergent != null) return null;
-                next = call;
-            }
-        },
-        else => {},
+            const callee_plan = &report.plans[callee.plan.index()];
+            break :blk !callee_plan.may_iterate and callee_plan.may_fail;
+        } else lanes.packetMayFail(f, id) or ((tag == .div or tag == .rem) and !f.typeOf(id).isFloat());
+        if (!may_fail) continue;
+
+        // A fallible epilogue must follow the call along every path that
+        // reaches it. A later block in the emission order can still be
+        // a sibling branch that did not execute the iterative call.
+        const site = iterative orelse return null;
+        if (block == site.block) {
+            if (position <= site.position) return null;
+        } else if (!plan.flow.dominates(site.block, block)) return null;
     };
     if (plan.divergent) |loop| return .{ .loop = loop };
-    return if (next) |call| .{ .call = call } else null;
+    return if (iterative) |site| .{ .call = site.call } else null;
 }
 
 pub fn canPairDivergent(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) bool {
@@ -521,7 +532,8 @@ fn emitPairedWrapper(gpa: std.mem.Allocator, packets: *[2]Function, call: lanes.
             const called = try operations.invokePaired(call.callee, first.namespace.?, if (integer_count or epilogue != null) .u64 else f.typeOf(id), supplied);
             for (packets, 0..) |*packet, ordinal| {
                 packet.values[id.index()] = called[ordinal * 2];
-                packet.failed = called[ordinal * 2 + 1];
+                var packet_operations = packet.primitiveEmitter();
+                try addIncomingMask(&packet_operations, &packet.failed, called[ordinal * 2 + 1]);
             }
         }
         const terminal = f.terminatorOf(block);
