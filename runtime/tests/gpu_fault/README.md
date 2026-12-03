@@ -2,6 +2,7 @@ Run without a GPU or Vulkan loader:
 
 ```sh
 nix develop --command zig build test-gpu-runtime
+nix develop --command zig build test-gpu-reuse -Dsanitize=thread  # Linux
 ```
 
 Only Vulkan headers and the existing ordinary runtime archive are required.
@@ -19,11 +20,10 @@ The isolated cases check:
   fallback after an opened loader fails symbol validation.
 - Every dynamic symbol lookup and discovery result call; each discovery CPU
   allocation; missing/unsuitable devices and compute queues; device mutexes.
-- Shader image selection at the Vulkan boundary. Vulkan 1.1 devices need the
-  float-controls extension, and Vulkan 1.2 devices expose it through core.
-  The advertised Float32 properties select software, guarded or native images.
-  A missing variant falls back to the next supported image. Raw descriptors
-  supply one image on every device.
+- Instance version negotiation with independent loader and device versions.
+  Float controls use Vulkan 1.2 core when both support it and the device
+  extension on Vulkan 1.1. The Float32 properties select software, guarded or
+  native images. Missing variants fall back to another compatible image.
 - Buffer creation, allocation, bind and mapping failures. Failed output handles
   are poisoned, so publishing a failed constructor's output fails immediately.
 - Arena physical caps, rounded memory requirements, aligned view ranges and
@@ -41,10 +41,18 @@ The isolated cases check:
   compute-write/compute-read and compute-write/host-read barrier masks and order.
 - Map/reduction count and initial-bit narrowing, every matrix dimension even
   in otherwise empty shapes, and each matrix dimension-product overflow.
+- Matrix policy selection with a deterministic clock. Rectangular and partial
+  tiles, rejected classifications, overlapping submissions, host and GPU
+  writes, and optional setup failures isolate legality, measured selection and
+  content invalidation. Each accepted invocation queues one command buffer.
 - Pending map/reduction/matmul resources, including aliased left/right operands
   and owners dropped before completion. Resource registries reject duplicate,
   poisoned or premature destruction. Pool-owned objects are accounted for when
   their pool is destroyed.
+- Repeated worker reuse with a new mailbox job before the previous release,
+  rejection after acquiring a reused worker, recording and pipeline evictions,
+  concurrent device loss, and independent arena reset. The Linux sanitizer step
+  runs these cases without a Vulkan device or fiber context switching.
 
 Fresh state is installed only after authoritative cleanup: all GPU handles,
 tracked CPU allocations, device mutexes, attributes and loader ownership have

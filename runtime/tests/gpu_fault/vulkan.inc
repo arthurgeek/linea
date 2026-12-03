@@ -1,4 +1,8 @@
 /* Typed Vulkan substitutes used only at the dynamic-loader boundary. */
+static VkResult VKAPI_CALL fake_EnumerateInstanceVersion(uint32_t *version) {
+    *version = state.loader_version;
+    return tick("EnumerateInstanceVersion");
+}
 static VkResult VKAPI_CALL fake_EnumerateInstanceExtensionProperties(const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
     (void)pLayerName; (void)pPropertyCount; (void)pProperties;
     VkResult r = tick("EnumerateInstanceExtensionProperties"); *pPropertyCount = 0; return r;
@@ -18,7 +22,7 @@ static VkResult VKAPI_CALL fake_EnumeratePhysicalDevices(VkInstance instance, ui
 }
 static void VKAPI_CALL fake_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties) {
     (void)physicalDevice; (void)pProperties;
-    memset(pProperties, 0, sizeof(*pProperties)); pProperties->apiVersion = state.device_version ? state.device_version : VK_API_VERSION_1_1; pProperties->vendorID = 0x106b; pProperties->deviceType = state.unsuitable_device ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; pProperties->limits.maxStorageBufferRange = 1048576; pProperties->limits.minStorageBufferOffsetAlignment = state.descriptor_align; pProperties->limits.nonCoherentAtomSize = state.atom; pProperties->limits.maxComputeWorkGroupCount[0] = state.group_limit_x; pProperties->limits.maxComputeWorkGroupCount[1] = state.group_limit_y; pProperties->limits.maxComputeWorkGroupInvocations = 64; pProperties->limits.maxComputeWorkGroupSize[0] = 64;
+    memset(pProperties, 0, sizeof(*pProperties)); pProperties->apiVersion = state.device_version ? state.device_version : VK_API_VERSION_1_1; pProperties->vendorID = 0x106b; pProperties->deviceType = state.unsuitable_device ? VK_PHYSICAL_DEVICE_TYPE_CPU : VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; pProperties->limits.maxStorageBufferRange = state.storage_limit ? state.storage_limit : 1048576; pProperties->limits.minStorageBufferOffsetAlignment = state.descriptor_align; pProperties->limits.nonCoherentAtomSize = state.atom; pProperties->limits.maxComputeWorkGroupCount[0] = state.group_limit_x; pProperties->limits.maxComputeWorkGroupCount[1] = state.group_limit_y; pProperties->limits.maxComputeWorkGroupInvocations = 64; pProperties->limits.maxComputeWorkGroupSize[0] = 64;
 }
 static void VKAPI_CALL fake_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2 *properties) {
     REQUIRE(properties->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
@@ -29,11 +33,17 @@ static void VKAPI_CALL fake_GetPhysicalDeviceProperties2(VkPhysicalDevice physic
     controls->shaderRoundingModeRTEFloat32 = state.rte;
     controls->shaderSignedZeroInfNanPreserveFloat32 = state.preserve_special;
     controls->shaderDenormPreserveFloat32 = state.preserve_denorm;
+    controls->shaderRoundingModeRTEFloat64 = state.rte64;
+    controls->shaderSignedZeroInfNanPreserveFloat64 = state.preserve_special64;
+    controls->shaderDenormPreserveFloat64 = state.preserve_denorm64;
 }
 static void VKAPI_CALL fake_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2 *features) {
     (void)physicalDevice;
     REQUIRE(features->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    features->features.shaderFloat64 = state.float64;
+    features->features.shaderInt64 = state.int64;
     VkPhysicalDeviceShaderFloatControls2FeaturesKHR *controls = features->pNext;
+    if (!controls) return;
     REQUIRE(controls && controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES_KHR);
     VkPhysicalDeviceShaderFmaFeaturesKHR *fma = controls->pNext;
     REQUIRE(fma && fma->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR);
@@ -82,6 +92,12 @@ static VkResult VKAPI_CALL fake_CreateDevice(VkPhysicalDevice physicalDevice, co
         else if (!strcmp(name, VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME)) ++state.enabled_controls2;
         else if (!strcmp(name, VK_KHR_SHADER_FMA_EXTENSION_NAME)) ++state.enabled_fma;
         else REQUIRE(0);
+    }
+    if (pCreateInfo->pEnabledFeatures) {
+        state.enabled_float64 = pCreateInfo->pEnabledFeatures->shaderFloat64;
+        state.enabled_int64 = pCreateInfo->pEnabledFeatures->shaderInt64;
+        REQUIRE(!state.enabled_float64 || state.float64);
+        REQUIRE(!state.enabled_int64 || state.int64);
     }
     const VkPhysicalDeviceShaderFloatControls2FeaturesKHR *controls = pCreateInfo->pNext;
     REQUIRE((controls != NULL) == (state.enabled_controls2 && state.enabled_fma));
@@ -259,8 +275,14 @@ static void VKAPI_CALL fake_CmdPipelineBarrier(VkCommandBuffer commandBuffer, Vk
         REQUIRE(pMemoryBarriers[0].srcAccessMask == VK_ACCESS_SHADER_WRITE_BIT);
         REQUIRE(pMemoryBarriers[0].dstAccessMask == VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     } else {
-        REQUIRE(srcStageMask == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && dstStageMask == VK_PIPELINE_STAGE_HOST_BIT);
-        REQUIRE(pMemoryBarriers[0].srcAccessMask == VK_ACCESS_SHADER_WRITE_BIT && pMemoryBarriers[0].dstAccessMask == VK_ACCESS_HOST_READ_BIT);
+        VkPipelineStageFlags expected_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        VkAccessFlags expected_access = VK_ACCESS_SHADER_WRITE_BIT;
+        if (command->indirect_buffer && (srcStageMask & VK_PIPELINE_STAGE_TRANSFER_BIT)) {
+            expected_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+            expected_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+        }
+        REQUIRE(srcStageMask == expected_stages && dstStageMask == VK_PIPELINE_STAGE_HOST_BIT);
+        REQUIRE(pMemoryBarriers[0].srcAccessMask == expected_access && pMemoryBarriers[0].dstAccessMask == VK_ACCESS_HOST_READ_BIT);
     }
 }
 static void VKAPI_CALL fake_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline) {
@@ -274,6 +296,10 @@ static void VKAPI_CALL fake_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
 static void VKAPI_CALL fake_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size, const void* pValues) {
     (void)commandBuffer; (void)layout; (void)stageFlags; (void)offset; (void)size; (void)pValues;
     REQUIRE(offset == 0 && (size == 4 || size == 8 || size == 16));
+    lock_state();
+    state.push_bytes = size;
+    memcpy(state.push_words, pValues, size);
+    unlock_state();
 }
 static void record_dispatch(struct object *command) {
     unsigned i = command->dispatch_count++;
@@ -288,7 +314,7 @@ static void VKAPI_CALL fake_CmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer buffer
     REQUIRE(target->usage == (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
     REQUIRE(offset == 0 && size == 7 * sizeof(uint32_t) && target->size == size);
     uint32_t words[7]; memcpy(words, data, size);
-    REQUIRE(words[0] == 1024 && words[1] == 1 && words[2] == 1 && words[3] == 0 && words[4] == 1 && words[5] == 1 && words[6] == 4096);
+    REQUIRE(words[0] > 0 && words[1] == 1 && words[2] == 1 && words[3] == 0 && words[4] == 1 && words[5] == 1 && words[6] == words[0] * 4);
     memcpy(state.objects[target->bound].bytes, data, size);
     command->indirect_buffer = ID(buffer);
 }
@@ -317,7 +343,11 @@ static void VKAPI_CALL fake_CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer bu
     struct object *set = &state.objects[command->bound];
     REQUIRE(ID(set->bindings[1].buffer) != command->indirect_buffer);
     uint32_t groups[3]; memcpy(groups, state.objects[state.objects[ID(buffer)].bound].bytes + offset, sizeof(groups));
-    REQUIRE(groups[0] == (alternative ? (state.classifier_reject ? 4096u : 0u) : (state.classifier_reject ? 0u : 1024u)));
+    uint32_t direct_groups;
+    memcpy(&direct_groups, state.objects[state.objects[ID(buffer)].bound].bytes + 6 * sizeof(uint32_t),
+        sizeof(direct_groups));
+    REQUIRE(groups[0] == (alternative ? (state.classifier_reject ? direct_groups : 0u) :
+                                       (state.classifier_reject ? 0u : direct_groups / 4)));
     REQUIRE(groups[1] == 1 && groups[2] == 1);
     record_dispatch(command);
     ++state.indirect_calls;
@@ -369,7 +399,21 @@ static void pending_resources(unsigned fence, int delta) {
 }
 static VkResult VKAPI_CALL fake_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
     (void)queue; (void)submitCount; (void)pSubmits; (void)fence;
-    VkResult r = tick("QueueSubmit"); if (r == VK_SUCCESS) { lock_state(); REQUIRE(!state.objects[ID(fence)].pending && !state.objects[ID(fence)].signaled); state.objects[ID(fence)].pending = 1; state.objects[ID(fence)].bound = ID(*pSubmits->pCommandBuffers); pending_resources(ID(fence), 1); if (state.host_active) state.submit_host_overlap = 1; ++state.gpu_pending; unlock_state(); } return r;
+    VkResult r = tick("QueueSubmit");
+    if (r != VK_SUCCESS) return r;
+    lock_state();
+    struct object *completion = &state.objects[ID(fence)];
+    REQUIRE(!completion->pending && !completion->signaled);
+    completion->pending = 1;
+    completion->bound = ID(*pSubmits->pCommandBuffers);
+    pending_resources(ID(fence), 1);
+    if (state.host_active) state.submit_host_overlap = 1;
+    if (state.plan_clock)
+        state.plan_clock += state.objects[completion->bound].indirect_buffer ? state.classified_ns : state.regular_ns;
+    ++state.queue_submits;
+    ++state.gpu_pending;
+    unlock_state();
+    return r;
 }
 static VkResult VKAPI_CALL fake_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
     (void)device; (void)fenceCount; (void)pFences; (void)waitAll; (void)timeout;
@@ -388,6 +432,7 @@ static VkResult VKAPI_CALL fake_WaitForFences(VkDevice device, uint32_t fenceCou
 }
 static void *test_dlsym(void *library, const char *name) {
     REQUIRE(library == &state); lock_state(); unsigned call = ++state.dlsym_calls; int missing = state.fail_symbol == call; unlock_state(); if (missing) return NULL;
+    if (!strcmp(name, "vkEnumerateInstanceVersion")) { PFN_vkEnumerateInstanceVersion function = fake_EnumerateInstanceVersion; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkEnumerateInstanceExtensionProperties")) { PFN_vkEnumerateInstanceExtensionProperties function = fake_EnumerateInstanceExtensionProperties; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkCreateInstance")) { PFN_vkCreateInstance function = fake_CreateInstance; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkDestroyInstance")) { PFN_vkDestroyInstance function = fake_DestroyInstance; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }

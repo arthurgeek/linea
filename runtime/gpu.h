@@ -11,7 +11,8 @@ long linea_gpu_open(void);
 void linea_gpu_close(unsigned long device);
 /* Arena limits charge actual VkDeviceMemory commitments. Views are arena-owned;
  * reset/drop park until native pins detach, then invalidate every old view.
- * A view reserves at least four descriptor bytes, including for logical zero.
+ * Empty views reserve one descriptor element, eight bytes on Int64-capable
+ * devices and four bytes otherwise.
  * Failed transfers after reservation consume that space until reset. Dropping
  * an individual arena view is a no-op; the arena owns all view metadata. */
 long linea_gpu_arena_new(unsigned long device, unsigned long byte_limit);
@@ -78,6 +79,10 @@ struct linea_gpu_kernel {
 #define LINEA_GPU_KERNEL_LINEAR_GRID 16ul
 /* The guarded FMA matrix image also has classifier and tiled entry points. */
 #define LINEA_GPU_KERNEL_CLASSIFIED_MATRIX 32ul
+/* Wide descriptors use homogeneous eight-byte storage elements. F64 requires
+ * strict Float64 and Int64. I64 requires only Int64. Both carry one image. */
+#define LINEA_GPU_KERNEL_F64 64ul
+#define LINEA_GPU_KERNEL_I64 128ul
 struct linea_gpu_image {
     const void *image;
     unsigned long bytes;
@@ -93,13 +98,14 @@ struct linea_gpu_kernel_fma_variants {
     struct linea_gpu_image guarded_fma, native_fma;
 };
 
-/* Reduction dispatches one fixed 64-lane tree, writes one word, and combines
- * initial_bits exactly once, last. Matrix dimensions are row-major M,K,N.
- * Both operations retain every input until their submission completes. */
+/* Reduction dispatches one fixed 64-lane tree, writes one element and
+ * combines initial_bits exactly once, last. A wide seed uses the raw low
+ * and high words at push offsets 8 and 12. Matrix dimensions are row-major
+ * M,K,N. Both operations retain every input through completion. */
 long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long kernel,
                       unsigned long count, unsigned long initial_bits);
-/* Binary images also expose elementwise entry points. Uniform values are
- * raw Float32 bits, copied into push constants before submission returns. */
+/* Binary images also expose elementwise entry points. The uniform's raw
+ * bits use the same push layout as a reduction seed. */
 long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned long kernel,
                            unsigned long count, unsigned long uniform_bits);
 long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output,
