@@ -1,0 +1,94 @@
+import std.gpu
+
+let weights: [UInt32; 7] = [2, 3, 5, 7, 11, 13, 17]
+
+fn count_updates(sample: Float32, maximum: Float32) -> Float32 {
+    var value = sample
+    var count = Float32(0.0)
+    while count < 6.0 {
+        if value > maximum {
+            break
+        }
+        value = value * 0.5 + 1.0
+        count += 1.0
+    }
+    count
+}
+
+fn selected_count(sample: Float32, maximum: Float32) -> Float32 {
+    if maximum < 0.0 {
+        return 6.0
+    }
+    count_updates(sample, maximum)
+}
+
+fn weighted_count(sample: Float32, maximum: Float32) -> UInt32 {
+    weights[UInt64(selected_count(sample, maximum))]
+}
+
+fn direct_count(sample: Float32, maximum: Float32) -> UInt32 {
+    var count = Float32(0.0)
+    while count < 6.0 {
+        if count * sample > maximum {
+            break
+        }
+        count += 1.0
+    }
+    UInt32(count)
+}
+
+fn short_table(sample: Float32, maximum: Float32) -> UInt32 {
+    let short = [UInt32(2), 3, 5, 7, 11, 13]
+    short[UInt64(selected_count(sample, maximum))]
+}
+
+fn unknown_count(sample: Float32, maximum: Float32) -> UInt32 {
+    weights[UInt64(
+        if maximum < 0.0 {
+            sample
+        } else {
+            0.0
+        },
+    )]
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let values = [9.0, 0.0, Float32.from_bits(1), Float32.from_bits(2143289344), -0.0]
+    let limits = [2.0, 1.25, 0.25, 2.0, -1.0]
+    defer let device = gpu.Device.open()?
+    defer let left = device.upload(values.as_slice(), [UInt64(5)])?
+    defer let right = device.upload(limits.as_slice(), [UInt64(5)])?
+    defer let output = gpu.zip_with_words(left, right, weighted_count)?
+    defer let actual = gpu.download_words(output)?
+    for i in UInt64(0)..values.length() {
+        if actual[i] != weighted_count(values[i], limits[i]) {
+            return .Ok(1)
+        }
+    }
+    defer let direct_image = gpu.zip_with_words(left, right, direct_count)?
+    defer let direct = gpu.download_words(direct_image)?
+    for i in UInt64(0)..values.length() {
+        if direct[i] != direct_count(values[i], limits[i]) {
+            return .Ok(6)
+        }
+    }
+    match gpu.zip_with_words(left, right, short_table) {
+        Ok(unexpected) => {
+            unexpected.release()
+            return .Ok(2)
+        },
+        Err(error) => if error != .UnsupportedFunction {
+            return .Ok(3)
+        },
+    }
+    match gpu.zip_with_words(left, right, unknown_count) {
+        Ok(unexpected) => {
+            unexpected.release()
+            return .Ok(4)
+        },
+        Err(error) => if error != .UnsupportedFunction {
+            return .Ok(5)
+        },
+    }
+    .Ok(0)
+}

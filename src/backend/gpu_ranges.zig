@@ -3,6 +3,7 @@
 const std = @import("std");
 const mir_mod = @import("../mir/mir.zig");
 const loops_mod = @import("../mir/index_loops.zig");
+const count_ranges = @import("gpu/count_ranges.zig");
 const InstId = mir_mod.InstId;
 const Mir = mir_mod.Mir;
 
@@ -23,16 +24,31 @@ pub const Ranges = struct {
     loops: loops_mod.Facts,
     mir: *const Mir,
 
-    pub fn init(gpa: std.mem.Allocator, mir: *const Mir) !?Ranges {
+    pub const Conversions = struct { counts: *count_ranges.Counts, function: mir_mod.FunctionId };
+
+    pub fn init(gpa: std.mem.Allocator, mir: *const Mir, conversions: ?Conversions) !?Ranges {
         var loops = switch (try loops_mod.analyze(gpa, mir)) {
             .valid => |facts| facts,
             .invalid => return null,
         };
         errdefer loops.deinit(gpa);
         const items = try gpa.alloc(?Interval, mir.insts.len);
+        errdefer gpa.free(items);
         @memset(items, null);
         var result: Ranges = .{ .items = items, .loops = loops, .mir = mir };
-        for (items, 0..) |*item, i| item.* = result.derive(InstId.at(@intCast(i)));
+        for (items, 0..) |*item, i| {
+            const id = InstId.at(@intCast(i));
+            if (conversions) |proof| {
+                const ty = mir.typeOf(id);
+                if (mir.tagOf(id) == .float_to_int and (ty == .u32 or ty == .u64)) {
+                    if (try proof.counts.operand(proof.function, mir.unaryOf(id))) |range| {
+                        item.* = if (range.min == range.max) Interval.constant(range.min) else .{ .min = range.min, .max = range.max };
+                    }
+                    continue;
+                }
+            }
+            item.* = result.derive(id);
+        }
         return result;
     }
 
@@ -89,6 +105,7 @@ pub const Ranges = struct {
                 if (mir.resultRoleOf(check.value) != .value) break :blk null;
                 if (check.kind == .conversion_out_of_range and ty == .u64 and mir.typeOf(check.value) == .u32) {
                     // A UInt32-to-UInt64 conversion is exact in one device word.
+                    if (self.at(check.value, id)) |known| break :blk known;
                     if (mir.tagOf(check.value) == .constant) break :blk Interval.constant(@intCast(mir.constantOf(check.value)));
                     break :blk .{ .min = 0, .max = std.math.maxInt(u32) };
                 }
@@ -259,7 +276,7 @@ test "device index ranges consume verified loop witnesses without truncation" {
     for ([_]u64{ 0, 4, std.math.maxInt(u32), @as(u64, std.math.maxInt(u32)) + 1, std.math.maxInt(u64) }) |count| {
         var mir = try loops_mod.Test.counted(gpa, count);
         defer mir.deinit(gpa);
-        var ranges = (try Ranges.init(gpa, &mir)).?;
+        var ranges = (try Ranges.init(gpa, &mir, null)).?;
         defer ranges.deinit(gpa);
         const loop = mir.index_loops[0];
         const header = ranges.at(loop.position, loop.position);
@@ -281,7 +298,7 @@ test "device nested index ranges preserve guarded bounds and empty derived facts
         for ([_]u64{ 0, 1, 3 }) |inner_count| {
             var mir = try loops_mod.Test.nested(gpa, outer_count, inner_count);
             defer mir.deinit(gpa);
-            var ranges = (try Ranges.init(gpa, &mir)).?;
+            var ranges = (try Ranges.init(gpa, &mir, null)).?;
             defer ranges.deinit(gpa);
             const outer = mir.index_loops[0];
             const inner = mir.index_loops[1];
@@ -343,7 +360,7 @@ test "device index checks require exact values and satisfied predicates" {
         _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = span, .data = .{ .unary = check } });
         var mir = try builder.finish(block, .from(0));
         defer mir.deinit(gpa);
-        var ranges = (try Ranges.init(gpa, &mir)).?;
+        var ranges = (try Ranges.init(gpa, &mir, null)).?;
         defer ranges.deinit(gpa);
         const result = ranges.at(check, check);
         try std.testing.expectEqual(case.accepted, result != null);

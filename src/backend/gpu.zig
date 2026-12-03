@@ -9,6 +9,7 @@ const BlockId = mir_mod.BlockId;
 const LocalId = mir_mod.LocalId;
 const gpu_ranges = @import("gpu_ranges.zig");
 const Ranges = gpu_ranges.Ranges;
+const count_ranges = @import("gpu/count_ranges.zig");
 const TypeId = @import("../sema/types.zig").TypeId;
 
 const Sink = @import("../diagnostics/sink.zig").Sink;
@@ -478,6 +479,7 @@ fn storageScalarType(ty: TypeId, profile: Profile) []const u8 {
 const Plan = struct {
     gpa: std.mem.Allocator,
     module: *const Module,
+    counts: count_ranges.Counts,
     functions: std.AutoHashMapUnmanaged(FunctionId, Body) = .empty,
     bodies: std.ArrayList(FunctionId) = .empty,
     checked_statics: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -490,6 +492,7 @@ const Plan = struct {
         self.functions.deinit(self.gpa);
         self.bodies.deinit(self.gpa);
         self.checked_statics.deinit(self.gpa);
+        self.counts.deinit();
     }
 
     fn admits(self: *Plan, root: FunctionId) std.mem.Allocator.Error!bool {
@@ -544,7 +547,7 @@ const Plan = struct {
         if (self.module.isExternal(id)) return null;
         const f = self.module.functionOf(id);
         if (!scalar(f.return_type) and !aggregate(self.module, f.return_type)) return null;
-        var indices = (try Ranges.init(self.gpa, f)) orelse return null;
+        var indices = (try Ranges.init(self.gpa, f, .{ .counts = &self.counts, .function = id })) orelse return null;
         var retained = false;
         defer if (!retained) indices.deinit(self.gpa);
         const params = self.module.types.callableParams(self.module.types.get(f.signature).callable);
@@ -624,7 +627,7 @@ const Plan = struct {
                     const source = addresses[pair.rhs.index()] orelse return null;
                     if (!source.canCopy(destination, self.module, f, f.typeOf(inst))) return null;
                 },
-                .check => if (indices.at(inst, inst) == null) return null,
+                .check, .float_to_int => if (indices.at(inst, inst) == null) return null,
                 .call => {
                     const call = f.callOf(inst);
                     const callee = self.module.functionOf(call.func);
@@ -684,7 +687,7 @@ fn replayMaskUnchanged(plan: *const Plan, f: *const Mir, blocks: []const BlockId
         }
         const tag = f.tagOf(inst);
         switch (tag) {
-            .constant, .load, .store, .neg, .bit_cast, .rem => {},
+            .constant, .load, .store, .neg, .bit_cast, .rem, .float_to_int, .check, .static_addr, .field_addr, .load_indirect => {},
             .call => if (!plan.functions.get(f.callOf(inst).func).?.replay_mask_unchanged) return false,
             .div => if (f.typeOf(inst) == .f32 and
                 replay_facts.exactDivisionReciprocal(f, f.binaryOf(inst).rhs) != null) return false,
@@ -702,43 +705,35 @@ fn replayMaskUnchanged(plan: *const Plan, f: *const Mir, blocks: []const BlockId
     return true;
 }
 
-fn privateScalarSlots(f: *const Mir, blocks: []const BlockId) bool {
+fn replaySafeStorage(f: *const Mir, body: Body) bool {
     for (f.locals) |ty| if (!scalar(ty)) return false;
-    for (blocks) |block| {
+    for (body.blocks) |block| {
         for (f.instsOf(block)) |inst| switch (f.tagOf(inst)) {
-            .addr_of, .field_addr, .load_indirect, .store_indirect, .copy_value, .move_value, .check => return false,
+            .addr_of, .store_indirect, .copy_value, .move_value => return false,
+            .field_addr => if (body.addresses[inst.index()].?.buffer != .static) return false,
+            .load_indirect => if (body.addresses[f.unaryOf(inst).index()].?.buffer != .static) return false,
             else => {},
         };
     }
     return true;
 }
 
-// Only a pure scalar body may follow control flow computed from unchecked
-// intermediate results. Calls have already been proved acyclic. Comparisons
-// can change branch selection, but no branch can make a memory address or a
-// checked conversion from that selection.
+// Speculative comparisons can select a different path. Device index proofs
+// hold for every path, and each accepted count remains in its exact integer
+// range even if a comparison leaves the loop early. Only private scalar
+// slots and independently bounded reads of immutable tables are permitted.
 fn prepareReplay(plan: *Plan) !bool {
     var loop = false;
     for (plan.bodies.items) |id| {
         const f = plan.module.functionOf(id);
         const body = plan.functions.getPtr(id).?;
-        if (!scalar(f.return_type) or !privateScalarSlots(f, body.blocks)) return false;
+        if (!scalar(f.return_type) or !replaySafeStorage(f, body.*)) return false;
         var flow = try control_flow.analyze(plan.gpa, f);
         defer flow.deinit(plan.gpa);
-        const cycle = flow.cycle_edge orelse continue;
-        const header = cycle.to;
-        if (flow.irreducible) return false;
-        // Each cycle must reach the same header. A guard in that header
-        // can take the original exit without inventing a path around
-        // initialization, and structured lowering sees the original CFG.
-        for (flow.reversePostorder()) |block| {
-            for (f.successorsOf(f.terminatorOf(block))) |successor| {
-                const target = successor orelse continue;
-                if (flow.rpo_index[target.index()] <= flow.rpo_index[block.index()] and target != header) return false;
-            }
-        }
+        if (flow.cycle_edge == null) continue;
+        const header = replay_induction.guardedHeader(f, flow) orelse return false;
         const term = f.terminatorOf(header);
-        if (f.tagOf(term) != .branch or body.indices.knownBranch(term) != null) return false;
+        if (body.indices.knownBranch(term) != null) return false;
         const inside = try plan.gpa.alloc(bool, f.blocks.len);
         defer plan.gpa.free(inside);
         if (try flow.markNaturalLoop(plan.gpa, header, inside) != null) return false;
@@ -1177,7 +1172,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
     const qualified_addends = if (version == .qualified) body.replay_loop.?.qualified_addends else &.{};
     const bounded_checks = if (version == .qualified) body.replay_loop.?.qualified_checks else &.{};
     const cached_checks: ?[]const replay_facts.Proof = if (bounded_checks.len != 0) bounded_checks else body.replay_checks;
-    const owned_checks = if (cached_checks == null and profile != .software and (replay or privateScalarSlots(f, body.blocks)))
+    const owned_checks = if (cached_checks == null and profile != .software and (replay or replaySafeStorage(f, body)))
         try replay_facts.analyze(gpa, f, body.blocks, &.{})
     else
         &.{};
@@ -1338,6 +1333,15 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const value = f.checkOf(inst).value;
                     try w.print("      %v{d} = arith.ori %v{d}, %v{d} : {s}\n", .{ n, value.index(), value.index(), gpuType(f.typeOf(inst), profile) });
                 },
+                .float_to_int => {
+                    const input = f.unaryOf(inst).index();
+                    if (profile == .software) {
+                        try w.print("      %count_float{d} = arith.bitcast %v{d} : i32 to f32\n", .{ n, input });
+                    }
+                    try w.print("      %v{d} = arith.fptoui %{s}{d} : f32 to i32\n", .{
+                        n, if (profile == .software) "count_float" else "v", if (profile == .software) n else input,
+                    });
+                },
                 .neg => {
                     const input = f.unaryOf(inst).index();
                     try w.print("      %sign{d} = arith.constant -2147483648 : i32\n", .{n});
@@ -1480,7 +1484,7 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
     try all.appendSlice(gpa, roots);
     if (module.gpu_matmul_function != .none) try all.append(gpa, .{ .function = module.gpu_matmul_function, .kind = .matmul });
     for (all.items) |root| {
-        var plan: Plan = .{ .gpa = gpa, .module = module };
+        var plan: Plan = .{ .gpa = gpa, .module = module, .counts = .{ .gpa = gpa, .module = module } };
         defer plan.deinit();
         if (root.kind != .matmul and !try plan.admits(root.function)) continue;
         var usage: DeviceUsage = .{};
@@ -1615,7 +1619,11 @@ test "device proof checks scalar uses, parameter conventions and complete copy e
             try std.testing.expect(!start.canCopy(selected, &harness.module, &functions[0], .f32));
             try std.testing.expect(!selected.canCopy(start, &harness.module, &functions[0], .f32));
         }
-        var plan: Plan = .{ .gpa = gpa, .module = &harness.module };
+        var plan: Plan = .{
+            .gpa = gpa,
+            .module = &harness.module,
+            .counts = .{ .gpa = gpa, .module = &harness.module },
+        };
         defer plan.deinit();
         const admitted = try plan.admits(.at(0));
         const expected = switch (case) {

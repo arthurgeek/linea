@@ -2996,6 +2996,14 @@ once per image, and a checked lookup addresses it directly. An aggregate read
 by value still copies into function storage. The address proof excludes
 writes into the static even though its SPIR-V storage class is Private.
 
+Bounded Float32 induction uses the same natural-loop proof for guarded
+replay and checked GPU integer conversion. Each reached return contributes
+an exact count interval or makes the function's summary unknown. The
+GPU index analysis can carry a proved conversion into later integer checks
+while the source result type remains UInt32 or UInt64. Replay can read
+proved static table offsets because the bounds hold even for early exits
+from speculative loop execution.
+
 Whole-array Float32 arithmetic uses ordinary scalar MIR and the same private
 storage and aggregate call ABI. Device admission checks the generated counted
 loop and its index witnesses, scalar operations, and the source and destination

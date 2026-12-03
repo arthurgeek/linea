@@ -7589,6 +7589,10 @@ UInt64 retains its exact value in a single device word. Later arithmetic and
 index checks still require independent range proofs. A nonempty fixed UInt32
 array constant can be indexed from read-only device storage under the same
 proof. Reading an array or subarray by value makes an independent copy.
+Numeric conversion from Float32 to UInt32 or UInt64 is admitted when an exact
+count proof bounds every possible value of the operand. The proof can follow
+the result through statically named calls and joins the range at every
+reachable return.
 Compiler-generated counted index loops retain independently checked
 MIR witnesses; their UInt64 values use a narrower device representation only
 where exact ranges prove it preserves the value. Unproved indexes, narrowing

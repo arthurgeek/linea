@@ -15,6 +15,20 @@ pub const Count = struct {
     limit: u32,
 };
 
+/// A single natural loop whose backedges all return through its bound.
+pub fn guardedHeader(f: *const mir.Mir, cfg: Flow) ?mir.BlockId {
+    if (cfg.irreducible) return null;
+    const header = (cfg.cycle_edge orelse return null).to;
+    if (f.tagOf(f.terminatorOf(header)) != .branch) return null;
+    for (cfg.reversePostorder()) |block| {
+        for (f.successorsOf(f.terminatorOf(block))) |successor| {
+            const target = successor orelse continue;
+            if (cfg.rpo_index[target.index()] <= cfg.rpo_index[block.index()] and target != header) return null;
+        }
+    }
+    return header;
+}
+
 fn literal(f: *const mir.Mir, id: mir.InstId) ?f64 {
     if (id == .none or f.tagOf(id) != .constant or f.typeOf(id) != .f32) return null;
     return f.floatConstantOf(id);
@@ -60,7 +74,7 @@ fn previousValue(f: *const mir.Mir, block: mir.BlockId, update: mir.InstId, loca
 /// every load can reconstruct the source Float32 value without rounding.
 pub fn prove(module: *const mir.Module, f: *const mir.Mir, cfg: Flow, header: mir.BlockId, inside: []const bool) ?Count {
     const branch = f.branchOf(f.terminatorOf(header));
-    if (f.tagOf(branch.cond) != .cmp_lt or !inside[branch.then_block.index()]) return null;
+    if (f.tagOf(branch.cond) != .cmp_lt or !inside[branch.then_block.index()] or inside[branch.else_block.index()]) return null;
     const condition = f.binaryOf(branch.cond);
     if (f.tagOf(condition.lhs) != .load or f.typeOf(condition.lhs) != .f32 or
         std.mem.indexOfScalar(mir.InstId, f.instsOf(header), condition.lhs) == null) return null;
@@ -74,6 +88,7 @@ pub fn prove(module: *const mir.Module, f: *const mir.Mir, cfg: Flow, header: mi
     var previous: mir.InstId = undefined;
     for (cfg.reversePostorder()) |block| for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
         .addr_of => if (f.localOf(id) == local) return null,
+        .load => if (f.localOf(id) == local and block == f.entry and initial_store == .none) return null,
         .store => {
             const stored = f.storeOf(id);
             if (stored.local != local) continue;

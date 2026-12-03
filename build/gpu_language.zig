@@ -5,6 +5,7 @@ const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_bits.lin",
     "runtime/tests/gpu_runtime/numerical_words.lin",
     "runtime/tests/gpu_runtime/numerical_static_words.lin",
+    "runtime/tests/gpu_runtime/numerical_count_conversion.lin",
     "runtime/tests/gpu_runtime/numerical_replay.lin",
     "runtime/tests/gpu_runtime/numerical_replay_guards.lin",
     "runtime/tests/gpu_runtime/numerical_replay_counted.lin",
