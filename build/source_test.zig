@@ -154,7 +154,7 @@ test "CI keeps native sanitizer tests in their matrix job before the corpus" {
     const corpus_at = std.mem.indexOf(u8, sanitize, "- name: Conformance suite under ${{ matrix.sanitizer }}") orelse return error.NoSanitizedCorpusStep;
     try testing.expect(native_at < corpus_at);
     try testing.expectEqualStrings(
-        "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend -Dsanitize=${{ matrix.sanitizer }}",
+        "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(sanitize, "zig build test-native-math "),
     );
 }
