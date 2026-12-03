@@ -10,7 +10,11 @@ fn observed(left: Float32, right: Float32) -> UInt32 {
 
 fn main() -> UInt8 {
     let nan = Float32.from_bits(2139095041)
-    if compare(nan, 1.0) || !compare(2.0, 1.0) { return 1 }
-    if observed(nan, 1.0) != 4290772992 { return 2 }
+    if compare(nan, 1.0) || !compare(2.0, 1.0) {
+        return 1
+    }
+    if observed(nan, 1.0) != 4290772992 {
+        return 2
+    }
     0
 }

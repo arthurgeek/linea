@@ -13,5 +13,11 @@ fn main() -> Result[UInt8, io.IoError] {
     let counted = checksum.of_bytes(bytes.as_slice())
     io.println("{guest} {nothing} {empty_has_address} {counted}")?
     let packed = [UInt32(67305985), 134678021]
-    .Ok(if checksum.of_words(packed.as_slice()) == 36 { 0 } else { 1 })
+    .Ok(
+        if checksum.of_words(packed.as_slice()) == 36 {
+            0
+        } else {
+            1
+        },
+    )
 }
