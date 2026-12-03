@@ -1841,3 +1841,61 @@ renderer byte for byte. The full GPU gate passed 444 steps and the
 GPU-disabled CPU gate passed 154 steps. The runtime fault suite passed
 197 cases, including the warmed paths through independent arena
 completion, reuse failure, and command-pool teardown.
+
+### General Float32 division against strict Metal
+
+The Vulkan image used the production `linea_f32_div` helper, with 26
+restoring steps after the leading quotient bit. The strict Metal control
+used the same integer quotient algorithm, including sticky remainder,
+ties-to-even rounding, subnormal results, signed zeros, infinities and
+canonical NaNs. Both read interleaved operand pairs and produced resident
+raw result words in 64-thread groups. Each control matched the separately
+rounded CPU oracle at all sampled indices.
+
+A single process held the Vulkan and Metal devices, pipelines and
+buffers alive. After 20 warmups per path it measured 140 submissions
+per path in alternating groups of four, changing the leading path on
+each group. The timed region starts before command preparation and ends
+at completion, with Vulkan submission release included. Transfers for
+validation are outside the timing. Table entries are medians of the
+corresponding statistics from three trials on the M1 Pro.
+
+| Input pairs | Vulkan median (ms) | Metal median (ms) | Vulkan p90 (ms) | Metal p90 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 65,539 normal | 0.300 | 0.264 | 0.334 | 0.289 |
+| 65,539 mixed | 0.273 | 0.253 | 0.305 | 0.271 |
+| 1,048,576 normal | 0.378 | 0.342 | 0.397 | 0.358 |
+| 1,048,576 mixed | 0.376 | 0.342 | 0.397 | 0.356 |
+
+Operands came from xorshift32, initialized to `0x8d31e73f`, with
+successive shifts 13 left, 17 right and 5 left. The normal run kept
+the sign and fraction and set the biased exponent to 127. The mixed
+run kept the full random word and substituted edge cases at indices
+divisible by 17 for the first operand and by 11 for the second. The
+case order was positive and negative zero, least positive and negative
+subnormal, greatest subnormal, least normal, positive and negative
+infinity, `0x7f812345`, `0xffc54321`, `0x4b800000`, and `0xcb800000`.
+Each operand cycles independently through that list.
+
+Direct Metal `precise::divide`, with computed NaNs canonicalized, took
+0.309 ms on the million normal pairs with zero mismatches in a separate
+diagnostic. On the million mixed pairs it took 0.314 ms and differed
+from the CPU oracle at 62,507 indices. Differences included flushed
+subnormal inputs and results. Safe math and precise functions were
+enabled in both Metal controls.
+
+A second Metal diagnostic used hardware division only for a guess.
+It normalized operands, then checked the guess against the adjoining
+ties-to-even rounding boundaries with fused residuals. It fell back to
+integer division if it could not accept the result. The million-pair
+device medians with that diagnostic were about 0.113 ms for normal
+inputs and 0.114 ms for mixed inputs, versus 0.115 ms with the strict
+integer control. There were no mismatches in these samples. This is a
+timing and differential-correctness result for the diagnostic.
+
+Paired Vulkan experiments also tried non-restoring division, two-bit
+digits, and a short restoring reciprocal estimate with exact
+correction. The best improvements after device warmup were roughly 2%
+on the million-pair map. A separate reciprocal prototype seeded by a
+full-width unsigned divide produced a mixed-input mismatch. Production
+continues to use the existing restoring quotient.
