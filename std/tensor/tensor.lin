@@ -35,6 +35,14 @@ default impl[F: fn(value: Float32) -> Float32 + _DeviceMapBody] MapBody for F {
     }
 }
 
+impl MapBody for fn(value: Float64) -> Float64 {
+    type Element = Float64
+
+    fn call(self: Self, value: Float64) -> Float64 {
+        self(value)
+    }
+}
+
 pub trait BinaryBody: _DeviceBinaryBody {
     type Element
 
@@ -45,6 +53,14 @@ default impl[F: fn(left: Float32, right: Float32) -> Float32 + _DeviceBinaryBody
     type Element = Float32
 
     fn call(self: Self, left: Float32, right: Float32) -> Float32 {
+        self(left, right)
+    }
+}
+
+impl BinaryBody for fn(left: Float64, right: Float64) -> Float64 {
+    type Element = Float64
+
+    fn call(self: Self, left: Float64, right: Float64) -> Float64 {
         self(left, right)
     }
 }
@@ -96,6 +112,12 @@ impl _DeviceMapBody for fn(value: Float32) -> Float32 {
     }
 }
 
+impl _DeviceMapBody for fn(value: Float64) -> Float64 {
+    fn _admit_map(self: Self, _permit: _Admission) -> DeviceMap {
+        .{ kernel = mem._gpu_kernel_f64(self), uniform = 0.0, uses_uniform = false }
+    }
+}
+
 impl _DeviceMapBody for Uniform {
     fn _admit_map(self: Self, _permit: _Admission) -> DeviceMap {
         .{ kernel = mem._gpu_reducer(self.body), uniform = self.factor, uses_uniform = true }
@@ -115,6 +137,12 @@ default impl[B] _DeviceBinaryBody for B {
 impl _DeviceBinaryBody for fn(left: Float32, right: Float32) -> Float32 {
     fn _admit_binary(self: Self, _permit: _Admission) -> mem.GpuKernel {
         mem._gpu_reducer(self)
+    }
+}
+
+impl _DeviceBinaryBody for fn(left: Float64, right: Float64) -> Float64 {
+    fn _admit_binary(self: Self, _permit: _Admission) -> mem.GpuKernel {
+        mem._gpu_reducer_f64(self)
     }
 }
 

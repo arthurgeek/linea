@@ -9,7 +9,7 @@ impl Forged {
         self.handle
     }
 
-    pub fn _length(_self: Self) -> UInt64 {
+    pub fn _bytes(_self: Self) -> UInt64 {
         1
     }
 

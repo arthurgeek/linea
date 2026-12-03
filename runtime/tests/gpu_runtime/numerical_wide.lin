@@ -1,0 +1,88 @@
+import std.env
+import std.gpu
+import std.mem
+import std.tensor
+
+fn half(value: Float64) -> Float64 { value * 0.5 }
+fn add(left: Float64, right: Float64) -> Float64 { left + right }
+fn difference(left: Float64, right: Float64) -> Float64 { left - right }
+fn quotient(left: Float64, right: Float64) -> Float64 { left / right }
+
+fn raw_download(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let values = [Float64.from_bits(2), Float64.from_bits(9221120237041090561), Float64.from_bits(9223372036854775808)]
+    defer let input = device.upload(values.as_slice(), [values.length()])?
+    defer var downloaded: mem.Vec[Float64] = mem.Vec.new()
+    gpu.download_into(input, &downloaded)?
+    defer let bytes = gpu.download_bytes(input)?
+    for i in UInt64(0)..values.length() {
+        if downloaded[i].to_bits() != values[i].to_bits() {
+            return .Ok(false)
+        }
+    }
+    if bytes.length() != 24 {
+        return .Ok(false)
+    }
+    defer let arena = gpu.Arena.open(device, 65536)?
+    let matrix = arena.handle().matrix([[Float64.from_bits(3), -0.0]])?
+    gpu.download_into(matrix, &downloaded)?
+    .Ok(downloaded.length() == 2 && downloaded[0].to_bits() == 3 && downloaded[1].to_bits() == 9223372036854775808)
+}
+
+fn strict_division(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let dividends = [Float64(1.0), -0.0, 0.0, Float64.from_bits(1), Float64.from_bits(9218868437227405313)]
+    let divisors = [Float64(3.0), 3.0, 0.0, 2.0, 1.0]
+    let expected = [UInt64(4599676419421066581), 9223372036854775808, 9221120237041090560, 0, 9221120237041090560]
+    defer let left = device.upload(dividends.as_slice(), [dividends.length()])?
+    defer let right = device.upload(divisors.as_slice(), [divisors.length()])?
+    defer let divided = gpu.zip_with(left, right, quotient)?
+    defer let values = gpu.download(divided)?
+    for i in UInt64(0)..expected.length() {
+        if values[i].to_bits() != expected[i] {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+fn numerical_operations(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let values = [Float64.from_bits(2), Float64(4.0)]
+    defer let input = device.upload(values.as_slice(), [values.length()])?
+    defer let mapped = input.map(half)?
+    defer let host = gpu.download(mapped)?
+    if host[0].to_bits() != 1 || host[1] != 2.0 {
+        return .Ok(false)
+    }
+    defer let paired = gpu.zip_with(input, mapped, add)?
+    defer let paired_host = gpu.download(paired)?
+    if paired_host[0].to_bits() != 3 || paired_host[1] != 6.0 {
+        return .Ok(false)
+    }
+    let outer = gpu.prepare_outer(input, mapped, difference)?
+    defer let grid = outer.complete()?
+    defer let grid_host = gpu.download(grid)?
+    if grid.dimensions() != [UInt64(2), 2] || grid_host[0].to_bits() != 1 || grid_host[3] != 2.0 {
+        return .Ok(false)
+    }
+    defer let total = input.reduce(Float64(1.0), add)?
+    defer let total_host = gpu.download(total)?
+    if total_host[0] != 5.0 {
+        return .Ok(false)
+    }
+    defer let first: tensor.Matrix[Float64, gpu.Storage[Float64]] = device.matrix([[Float64(1.0), 2.0], [3.0, 4.0]])?
+    defer let second = device.matrix([[Float64(1.0), 3.0], [2.0, 1.0]])?
+    defer let product = first.matmul(second)?
+    defer let product_host = gpu.download(product)?
+    .Ok(product_host[0] == 5.0 && product_host[1] == 5.0 && product_host[2] == 11.0 && product_host[3] == 13.0)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    if !raw_download(device)? {
+        return .Ok(1)
+    }
+    match numerical_operations(device) {
+        Ok(correct) => .Ok(if correct && strict_division(device)? { 0 } else { 2 }),
+        Err(Unavailable) => if env.args().at(1) == .Some("--require-native") { .Err(.Unavailable) } else { .Ok(0) },
+        Err(error) => .Err(error),
+    }
+}

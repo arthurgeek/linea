@@ -7464,8 +7464,10 @@ renumbered, including around these reserved entries.
 `std.tensor` supplies `Tensor[T, rank, S]`, where rank is a type-level length
 and `S: tensor.Storage[T]` determines storage and its error type. Sequential
 `tensor.Cpu[A]` stores Float32 elements in an allocator-backed Vec;
-`gpu.Storage` stores them on a device
-([ADR 0308](adr/0308-device-tensors-run-ordinary-numerical-functions.md)).
+`gpu.Storage[T]` stores admitted elements on a device
+([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
+The storage type argument defaults to Float32. The current device tensor
+element types are Float32, UInt32 and Float64.
 Tensor ownership and borrowed dependencies follow its storage: system and device
 allocations require settlement, while arena-backed storage keeps the arena's
 borrowing and affine rules. Rank fixes the length of `dimensions()`' runtime
@@ -7572,21 +7574,38 @@ but opening a device reports unavailable capability. It compiles CPU code and
 CPU tensors without Vulkan headers, a loader or SPIR-V tools, and does not
 prepare device images. The default build keeps GPU support enabled.
 
-Device bodies are ordinary source functions. The homogeneous numerical
-operations take and return Float32 values. `gpu.zip_with_words` takes two
-Float32 tensors of equal shape and a binary body returning UInt32. It
-returns a completed `gpu.WordTensor` with the input dimensions and the
-left input's allocation domain. `gpu.outer_map_words(columns, rows, body)`
-accepts two rank-one Float32 tensors on the same device. Its completed word
-tensor has dimensions `[rows.length, columns.length]` in row-major order.
-The element at row `y` and column `x` is `body(columns[x], rows[y])`.
-The result uses the columns' allocation domain. An empty axis produces
-an empty result with the corresponding shape. The axis lengths and their
-product must fit UInt32, and the device's storage and launch limits apply.
-`gpu.download_words` copies a word tensor's result to
-an owned host vector of UInt32, which can outlive the device allocation
-or its arena. A word tensor's `download_bytes()` copies its four native-order
-bytes per element into an owned byte vector. The current profile admits
+Device bodies are ordinary source functions. `Device.upload` and
+`ArenaHandle.upload` infer the device element type from a host slice.
+Homogeneous numerical operations admit supported Float32 and Float64 bodies.
+A Float64 submission requires the corresponding qualified device capability.
+`gpu.zip_with(left, right, body)` takes two tensors with a matching input type
+and shape. It returns a completed tensor in the left input's allocation domain.
+`gpu.outer_map(columns, rows, body)` takes two rank-one tensors of the same
+admitted input type on the same device. Its result has dimensions `[rows.length, columns.length]`
+in row-major order. The element at row `y` and column `x` is
+`body(columns[x], rows[y])`. The result inhabits the columns' allocation
+domain. Both operations infer their element type from the callable result.
+An empty axis produces an empty result with the corresponding shape. The
+axis lengths and their product must fit UInt32, and the device's storage
+and launch limits apply.
+
+`gpu.prepare_zip` and `gpu.prepare_outer` select the callable and retain
+observations of the inputs. Preparation may report a shape or admission
+error. It allocates no output and submits no work. `complete()` consumes
+the pipeline, dispatches the prepared callable and returns a completed
+tensor or a device error. An elementwise expression joins typed input elements
+with static `MapStage` and `ZipStage` implementations. Each stage consumes the
+value returned by its input expression. `body()` produces one ordinary
+callable whose complete reachable graph is subject to device admission.
+The stages run in the same invocation, and only its result becomes part
+of the output tensor.
+
+`gpu.download` copies a resident tensor's elements to an independently owned
+host vector of their original type. `gpu.download_into` replaces an exclusively
+lent typed vector with the same snapshot and reuses sufficient capacity.
+`gpu.download_bytes` and `gpu.download_bytes_into` expose the same
+representations in native byte order.
+The current profile admits
 Float32 arithmetic and comparisons, Boolean operations, local loads and stores, conditionals, loops,
 early returns and statically named calls whose complete reachable call graph
 is admitted. Float32 and UInt32 bit reinterpretations preserve every bit.

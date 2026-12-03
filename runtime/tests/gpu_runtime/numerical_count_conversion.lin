@@ -58,21 +58,21 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     defer let left = device.upload(values.as_slice(), [UInt64(5)])?
     defer let right = device.upload(limits.as_slice(), [UInt64(5)])?
-    defer let output = gpu.zip_with_words(left, right, weighted_count)?
-    defer let actual = gpu.download_words(output)?
+    defer let output = gpu.zip_with(left, right, weighted_count)?
+    defer let actual = gpu.download(output)?
     for i in UInt64(0)..values.length() {
         if actual[i] != weighted_count(values[i], limits[i]) {
             return .Ok(1)
         }
     }
-    defer let direct_image = gpu.zip_with_words(left, right, direct_count)?
-    defer let direct = gpu.download_words(direct_image)?
+    defer let direct_image = gpu.zip_with(left, right, direct_count)?
+    defer let direct = gpu.download(direct_image)?
     for i in UInt64(0)..values.length() {
         if direct[i] != direct_count(values[i], limits[i]) {
             return .Ok(6)
         }
     }
-    match gpu.zip_with_words(left, right, short_table) {
+    match gpu.zip_with(left, right, short_table) {
         Ok(unexpected) => {
             unexpected.release()
             return .Ok(2)
@@ -81,7 +81,7 @@ fn main() -> Result[UInt8, gpu.GpuError] {
             return .Ok(3)
         },
     }
-    match gpu.zip_with_words(left, right, unknown_count) {
+    match gpu.zip_with(left, right, unknown_count) {
         Ok(unexpected) => {
             unexpected.release()
             return .Ok(4)

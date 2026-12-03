@@ -30,7 +30,11 @@ fn ascii_row(sink y: UInt64) -> [UInt8; ascii_width] {
 fn show_ascii() -> Result[UInt8, DemoError] {
     let indices = mem.Vec.from_fn(ascii_height, |y| y)?
     let rows = task.map(indices, ascii_row)
-    defer release_pixel_rows(rows)
+    defer {
+        var pending = rows.drain()
+        for _row in &pending {}
+        pending.finish().unwrap()
+    }
     for y in UInt64(0)..ascii_height {
         // Every palette entry is one ASCII byte, so the row is valid UTF-8.
         io.println(Str.from_bytes(rows[y].as_slice()).unwrap())?

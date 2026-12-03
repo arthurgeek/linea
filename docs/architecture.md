@@ -3174,6 +3174,18 @@ a new owned snapshot before the library replaces and releases the old one.
 The C runtime retains the device through buffers and buffers through submissions,
 including repeated references when matrix operands alias. Queue submission is
 externally synchronized. Each pending submission has a detached native fence
+Typed tensor storage keeps the result element in its type after submission.
+The library's sealed element capability selects the matching compiler image
+and admits only storage representations that can be copied into a typed
+object without an invalid bit pattern. A prepared elementwise pipeline
+holds observations of its inputs and one certified callable; it has no
+output allocation or pending native state. Completion consumes the
+plan, produces the final tensor in the left input's allocation domain
+and validates its shape. A typed elementwise expression composes independently
+declared map and zip stages over its input elements. Instance discovery resolves
+the stage calls to concrete functions, and the backend admits that entire
+call graph as one body. Its intermediate values remain local to each invocation.
+
 waiter. A device can keep one idle waiter and wakes it when it has a job or
 when the device closes. Callers use the existing park and fiber machinery,
 so a pending GPU wait does not occupy a carrier. Failure paths release acquired resources exactly once and

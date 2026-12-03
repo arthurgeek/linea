@@ -35,6 +35,12 @@ extern fn linea_gpu_reduce(input: UInt64, output: UInt64, kernel: UInt64, count:
 
 extern fn linea_gpu_matmul(left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
 
+extern fn linea_gpu_reduce_function_f64(body: fn(left: Float64, right: Float64) -> Float64) -> UInt64
+
+extern fn linea_gpu_matmul_function_f64() -> UInt64
+
+extern fn linea_gpu_function_f64(body: fn(value: Float64) -> Float64) -> UInt64
+
 extern fn linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32) -> UInt64
 
 extern fn linea_gpu_zip_words_function(body: fn(left: Float32, right: Float32) -> UInt32) -> UInt64
@@ -92,8 +98,8 @@ impl GpuDevice {
         }
     }
 
-    internal fn _upload_rows[let rows: UInt64, let columns: UInt64](self: Self, values: [[Float32; columns]; rows]) -> Result[GpuBuffer, Int64] {
-        let bytes = gpu_row_bytes(rows, columns)?
+    internal fn _upload_rows[T: GpuElement, let rows: UInt64, let columns: UInt64](self: Self, values: [[T; columns]; rows]) -> Result[GpuBuffer, Int64] {
+        let bytes = gpu_row_bytes(rows, columns, _gpu_size[T]())?
         let buffer = self.allocate(bytes)?
         _gpu_copy_rows(buffer, values)
     }
@@ -180,17 +186,18 @@ impl GpuArenaHandle {
         }
     }
 
-    internal fn _upload_rows[let rows: UInt64, let columns: UInt64](self: Self, values: [[Float32; columns]; rows]) -> Result[GpuArenaView, Int64] where carries(.Ok: self) {
-        let bytes = gpu_row_bytes(rows, columns)?
+    internal fn _upload_rows[T: GpuElement, let rows: UInt64, let columns: UInt64](self: Self, values: [[T; columns]; rows]) -> Result[GpuArenaView, Int64] where carries(.Ok: self) {
+        let bytes = gpu_row_bytes(rows, columns, _gpu_size[T]())?
         let buffer = self.allocate(bytes)?
         _gpu_copy_rows(buffer, values)
     }
 
-    internal fn _upload(self: Self, values: Slice[Float32]) -> Result[GpuArenaView, Int64] where carries(.Ok: self) {
-        if values.length() > UInt64.max / 4 {
+    internal fn _upload[T: GpuElement](self: Self, values: Slice[T]) -> Result[GpuArenaView, Int64] where carries(.Ok: self) {
+        let size = _gpu_size[T]()
+        if values.length() > UInt64.max / size {
             return .Err(-75)
         }
-        let bytes = values.length() * 4
+        let bytes = values.length() * size
         let buffer = self.allocate(bytes)?
         _gpu_copy_slice(buffer, values)
     }
@@ -223,7 +230,7 @@ struct _GpuIdentity { handle: UInt64 }
 internal trait GpuResidentBuffer: Release {
     fn _identity(self: Self, permit: _GpuPermit) -> _GpuIdentity
 
-    fn _length(self: Self) -> UInt64
+    fn _bytes(self: Self) -> UInt64
 
     fn sized_like(self: Self, bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self)
 }
@@ -233,8 +240,8 @@ impl GpuResidentBuffer for GpuBuffer {
         .{ handle = self.handle }
     }
 
-    fn _length(self: Self) -> UInt64 {
-        self.bytes / 4
+    fn _bytes(self: Self) -> UInt64 {
+        self.bytes
     }
 
     fn sized_like(self: Self, bytes: UInt64) -> Result[Self, Int64] {
@@ -252,8 +259,8 @@ impl GpuResidentBuffer for GpuArenaView {
         .{ handle = self.handle }
     }
 
-    fn _length(self: Self) -> UInt64 {
-        self.bytes / 4
+    fn _bytes(self: Self) -> UInt64 {
+        self.bytes
     }
 
     fn sized_like(self: Self, bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
@@ -266,7 +273,7 @@ fn gpu_identity[B: GpuResidentBuffer](buffer: B) -> UInt64 {
     identity.handle
 }
 
-fn gpu_row_bytes(rows: UInt64, columns: UInt64) -> Result[UInt64, Int64] {
+fn gpu_row_bytes(rows: UInt64, columns: UInt64, size: UInt64) -> Result[UInt64, Int64] {
     if rows == 0 || columns == 0 {
         return .Ok(0)
     }
@@ -274,24 +281,24 @@ fn gpu_row_bytes(rows: UInt64, columns: UInt64) -> Result[UInt64, Int64] {
         return .Err(-75)
     }
     let count = rows * columns
-    if count > UInt64.max / 4 {
+    if count > UInt64.max / size {
         .Err(-75)
     } else {
-        .Ok(count * 4)
+        .Ok(count * size)
     }
 }
 
 // Arrays have contiguous row-major layout. The byte extent is checked before
 // a host address is selected, and zero columns never require a source address.
-fn _gpu_copy_rows[B: GpuResidentBuffer, let rows: UInt64, let columns: UInt64](sink buffer: B, values: [[Float32; columns]; rows]) -> Result[B, Int64] where carries(.Ok: buffer) {
-    let bytes = match gpu_row_bytes(rows, columns) {
+fn _gpu_copy_rows[B: GpuResidentBuffer, T: GpuElement, let rows: UInt64, let columns: UInt64](sink buffer: B, values: [[T; columns]; rows]) -> Result[B, Int64] where carries(.Ok: buffer) {
+    let bytes = match gpu_row_bytes(rows, columns, _gpu_size[T]()) {
         Ok(bytes) => bytes,
         Err(error) => {
             buffer.release()
             return .Err(error)
         },
     }
-    if bytes != buffer._length() * 4 {
+    if bytes != buffer._bytes() {
         buffer.release()
         return .Err(-22)
     }
@@ -308,21 +315,23 @@ fn _gpu_copy_rows[B: GpuResidentBuffer, let rows: UInt64, let columns: UInt64](s
     }
 }
 
-internal fn _gpu_upload(device: GpuDevice, values: Slice[Float32]) -> Result[GpuBuffer, Int64] {
-    if values.length() > UInt64.max / 4 {
+internal fn _gpu_upload[T: GpuElement](device: GpuDevice, values: Slice[T]) -> Result[GpuBuffer, Int64] {
+    let size = _gpu_size[T]()
+    if values.length() > UInt64.max / size {
         return .Err(-75)
     }
-    let bytes = values.length() * 4
+    let bytes = values.length() * size
     let buffer = device.allocate(bytes)?
     _gpu_copy_slice(buffer, values)
 }
 
-fn _gpu_copy_slice[B: GpuResidentBuffer](sink buffer: B, values: Slice[Float32]) -> Result[B, Int64] where carries(.Ok: buffer) {
-    if values.length() > UInt64.max / 4 || values.length() != buffer._length() {
+fn _gpu_copy_slice[B: GpuResidentBuffer, T: GpuElement](sink buffer: B, values: Slice[T]) -> Result[B, Int64] where carries(.Ok: buffer) {
+    let size = _gpu_size[T]()
+    if values.length() > UInt64.max / size || values.length() * size != buffer._bytes() {
         buffer.release()
         return .Err(-75)
     }
-    let bytes = values.length() * 4
+    let bytes = values.length() * size
     let answer = if bytes == 0 {
         Int64(0)
     } else {
@@ -337,10 +346,10 @@ fn _gpu_copy_slice[B: GpuResidentBuffer](sink buffer: B, values: Slice[Float32])
 }
 
 impl Buffer[SystemAllocator] {
-    // The runtime fills exactly the requested extent. Both byte and Float32
-    // vectors can represent every bit pattern in that initialized storage.
-    fn download_gpu[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] {
-        let bytes = buffer._length() * 4
+    // The runtime fills exactly the requested extent. Every admitted element
+    // type can represent every bit pattern in that initialized storage.
+    fn download_gpu[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] where carries() {
+        let bytes = buffer._bytes()
         let answer = linea_gpu_download_owned(gpu_identity(buffer), bytes)
         if answer < 0 {
             return .Err(answer)
@@ -361,26 +370,21 @@ impl Buffer[SystemAllocator] {
     }
 }
 
-impl Vec[Float32, SystemAllocator] {
+impl[T: GpuElement] Vec[T, SystemAllocator] {
     internal fn _gpu_download[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] {
-        let host = Buffer.download_gpu(buffer)?
-        .Ok(.{ storage = Storage.from_buffer(host), len = buffer._length() })
+        Vec.gpu_snapshot(buffer, buffer._bytes() / _gpu_size[T]())
     }
-}
 
-impl Vec[UInt32, SystemAllocator] {
-    internal fn _gpu_download_words[B: GpuResidentBuffer](buffer: B) -> Result[Self, Int64] {
-        let host = Buffer.download_gpu(buffer)?
-        .Ok(.{ storage = Storage.from_buffer(host), len = buffer._length() })
+    internal fn _gpu_download_into[B: GpuResidentBuffer](inout self: Self, buffer: B) -> Result[(), Int64] {
+        &self.replace_gpu_snapshot(buffer, buffer._bytes() / _gpu_size[T]())
     }
 }
 
 internal fn _gpu_download_bytes[B: GpuResidentBuffer](buffer: B) -> Result[Vec[UInt8], Int64] {
-    let host = Buffer.download_gpu(buffer)?
-    .Ok(vector_from_buffer(host, buffer._length() * 4))
+    Vec.gpu_snapshot(buffer, buffer._bytes())
 }
 
-impl Storage[UInt8, SystemAllocator] {
+impl[T] Storage[T, SystemAllocator] {
     fn read_gpu_bytes[B: GpuResidentBuffer](inout self: Self, buffer: B, bytes: UInt64) -> Result[Bool, Int64] {
         if bytes > self.capacity() {
             return .Ok(false)
@@ -395,18 +399,30 @@ impl Storage[UInt8, SystemAllocator] {
     }
 }
 
-impl Vec[UInt8, SystemAllocator] {
-    internal fn _gpu_download_bytes_into[B: GpuResidentBuffer](inout self: Self, buffer: B) -> Result[(), Int64] {
-        let bytes = buffer._length() * 4
-        if &self.storage.read_gpu_bytes(buffer, bytes)? {
-            self.len = bytes
+// The callers know the native representation is entirely initialized and
+// supply the count represented by the full byte extent.
+impl[T: Release] Vec[T, SystemAllocator] {
+    fn gpu_snapshot[B: GpuResidentBuffer](buffer: B, count: UInt64) -> Result[Self, Int64] where carries() {
+        let host = Buffer.download_gpu(buffer)?
+        .Ok(.{ storage = Storage.from_buffer(host), len = count })
+    }
+
+    fn replace_gpu_snapshot[B: GpuResidentBuffer](inout self: Self, buffer: B, count: UInt64) -> Result[(), Int64] {
+        if &self.storage.read_gpu_bytes(buffer, buffer._bytes())? {
+            self.len = count
         } else {
-            let replacement = _gpu_download_bytes(buffer)?
+            let replacement: Self = Vec.gpu_snapshot(buffer, count)?
             let previous = self
             self = replacement
             previous.release()
         }
         .Ok(())
+    }
+}
+
+impl Vec[UInt8, SystemAllocator] {
+    internal fn _gpu_download_bytes_into[B: GpuResidentBuffer](inout self: Self, buffer: B) -> Result[(), Int64] {
+        &self.replace_gpu_snapshot(buffer, buffer._bytes())
     }
 }
 
@@ -417,54 +433,52 @@ struct GpuJob[B: GpuResidentBuffer] {
 }
 
 impl[B: GpuResidentBuffer] GpuJob[B] {
-    internal fn _start(input: B, kernel: GpuKernel) -> Result[Self, Int64] where carries(.Ok: input) {
-        let output = input.sized_like(input._length() * 4)?
-        let handle = linea_gpu_map(gpu_identity(input), gpu_identity(output), kernel.handle, input._length())
+    internal fn _start(input: B, kernel: GpuKernel, element_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
+        let output = input.sized_like(input._bytes())?
+        let handle = linea_gpu_map(gpu_identity(input), gpu_identity(output), kernel.handle, input._bytes() / element_bytes)
         _gpu_job(output, handle)
     }
 
-    internal fn _reduce(input: B, kernel: GpuKernel, initial: Float32) -> Result[Self, Int64] where carries(.Ok: input) {
-        let output = input.sized_like(4)?
-        let handle = linea_gpu_reduce(gpu_identity(input), gpu_identity(output), kernel.handle, input._length(), UInt64(initial.to_bits()))
+    internal fn _reduce(input: B, kernel: GpuKernel, initial_bits: UInt64, element_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
+        let output = input.sized_like(element_bytes)?
+        let handle = linea_gpu_reduce(gpu_identity(input), gpu_identity(output), kernel.handle, input._bytes() / element_bytes, initial_bits)
         _gpu_job(output, handle)
     }
 
     internal fn _uniform(input: B, kernel: GpuKernel, uniform: Float32) -> Result[Self, Int64] where carries(.Ok: input) {
-        let output = input.sized_like(input._length() * 4)?
-        let handle = linea_gpu_map_uniform(gpu_identity(input), gpu_identity(output), kernel.handle, input._length(), UInt64(uniform.to_bits()))
+        let output = input.sized_like(input._bytes())?
+        let handle = linea_gpu_map_uniform(gpu_identity(input), gpu_identity(output), kernel.handle, input._bytes() / 4, UInt64(uniform.to_bits()))
         _gpu_job(output, handle)
     }
 
-    internal fn _zip(left: B, right: B, kernel: GpuKernel) -> Result[Self, Int64] where carries(.Ok: left) {
-        if left._length() != right._length() {
+    internal fn _zip(left: B, right: B, kernel: GpuKernel, source_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: left) {
+        if left._bytes() != right._bytes() {
             return .Err(-22)
         }
-        let output = left.sized_like(left._length() * 4)?
-        let handle = linea_gpu_zip(gpu_identity(left), gpu_identity(right), gpu_identity(output), kernel.handle, left._length())
+        let count = left._bytes() / source_bytes
+        if count > UInt64.max / result_bytes {
+            return .Err(-75)
+        }
+        let output = left.sized_like(count * result_bytes)?
+        let handle = linea_gpu_zip(gpu_identity(left), gpu_identity(right), gpu_identity(output), kernel.handle, count)
         _gpu_job(output, handle)
     }
 
-    internal fn _outer(columns: B, rows: B, kernel: GpuKernel) -> Result[Self, Int64] where carries(.Ok: columns) {
-        let width = columns._length()
-        let height = rows._length()
+    internal fn _outer(columns: B, rows: B, kernel: GpuKernel, source_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: columns) {
+        let width = columns._bytes() / source_bytes
+        let height = rows._bytes() / source_bytes
         let limit = UInt64(UInt32.max)
         if width > limit || height > limit || (width != 0 && height > limit / width) {
             return .Err(-75)
         }
-        let output = columns.sized_like(width * height * 4)?
+        let output = columns.sized_like(width * height * result_bytes)?
         let handle = linea_gpu_outer_words(gpu_identity(columns), gpu_identity(rows), gpu_identity(output), kernel.handle, width, height)
         _gpu_job(output, handle)
     }
 
-    internal fn _matmul(left: B, right: B, kernel: GpuKernel, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, Int64] where carries(.Ok: left) {
-        if columns != 0 && rows > UInt64.max / columns {
-            return .Err(-75)
-        }
-        let count = rows * columns
-        if count > UInt64.max / 4 {
-            return .Err(-75)
-        }
-        let output = left.sized_like(count * 4)?
+    internal fn _matmul(left: B, right: B, kernel: GpuKernel, rows: UInt64, inner: UInt64, columns: UInt64, element_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: left) {
+        let bytes = gpu_row_bytes(rows, columns, element_bytes)?
+        let output = left.sized_like(bytes)?
         let handle = linea_gpu_matmul(gpu_identity(left), gpu_identity(right), gpu_identity(output), kernel.handle, rows, inner, columns)
         _gpu_job(output, handle)
     }
@@ -507,10 +521,118 @@ internal fn _gpu_reducer(body: fn(left: Float32, right: Float32) -> Float32) -> 
     .{ handle = linea_gpu_reduce_function(body) }
 }
 
-internal fn _gpu_zip_words(body: fn(left: Float32, right: Float32) -> UInt32) -> GpuKernel {
-    .{ handle = linea_gpu_zip_words_function(body) }
+// Admitted elements have a fully initialized scalar representation and a
+// fixed size. Only the mem module can supply these methods or their permit.
+internal trait GpuElement: Release + Copyable {
+    fn _gpu_size(permit: _GpuPermit) -> UInt64
+
+    fn _gpu_value(self: Self) -> Self where carries()
+
+    fn _gpu_bits(self: Self, permit: _GpuPermit) -> UInt64
+
+    fn _gpu_matrix(permit: _GpuPermit) -> GpuKernel
 }
 
-internal fn _gpu_matmul() -> GpuKernel {
-    .{ handle = linea_gpu_matmul_function() }
+impl GpuElement for Float32 {
+    fn _gpu_size(_permit: _GpuPermit) -> UInt64 {
+        4
+    }
+
+    fn _gpu_value(self: Self) -> Self {
+        self
+    }
+
+    fn _gpu_bits(self: Self, _permit: _GpuPermit) -> UInt64 {
+        UInt64(self.to_bits())
+    }
+
+    fn _gpu_matrix(_permit: _GpuPermit) -> GpuKernel {
+        .{ handle = linea_gpu_matmul_function() }
+    }
+}
+
+impl GpuElement for UInt32 {
+    fn _gpu_size(_permit: _GpuPermit) -> UInt64 {
+        4
+    }
+
+    fn _gpu_value(self: Self) -> Self {
+        self
+    }
+
+    fn _gpu_bits(self: Self, _permit: _GpuPermit) -> UInt64 {
+        UInt64(self)
+    }
+
+    fn _gpu_matrix(_permit: _GpuPermit) -> GpuKernel {
+        GpuKernel.none()
+    }
+}
+
+impl GpuElement for Float64 {
+    fn _gpu_size(_permit: _GpuPermit) -> UInt64 {
+        8
+    }
+
+    fn _gpu_value(self: Self) -> Self {
+        self
+    }
+
+    fn _gpu_bits(self: Self, _permit: _GpuPermit) -> UInt64 {
+        self.to_bits()
+    }
+
+    fn _gpu_matrix(_permit: _GpuPermit) -> GpuKernel {
+        .{ handle = linea_gpu_matmul_function_f64() }
+    }
+}
+
+internal trait GpuPairOutput[I: GpuElement]: GpuElement {
+    fn _gpu_binary(body: fn(left: I, right: I) -> Self where carries(), permit: _GpuPermit) -> GpuKernel
+}
+
+impl GpuPairOutput[Float32] for Float32 {
+    fn _gpu_binary(body: fn(left: Float32, right: Float32) -> Float32, _permit: _GpuPermit) -> GpuKernel {
+        _gpu_reducer(body)
+    }
+}
+
+impl GpuPairOutput[Float32] for UInt32 {
+    fn _gpu_binary(body: fn(left: Float32, right: Float32) -> UInt32, _permit: _GpuPermit) -> GpuKernel {
+        .{ handle = linea_gpu_zip_words_function(body) }
+    }
+}
+
+impl GpuPairOutput[Float64] for Float64 {
+    fn _gpu_binary(body: fn(left: Float64, right: Float64) -> Float64, _permit: _GpuPermit) -> GpuKernel {
+        _gpu_reducer_f64(body)
+    }
+}
+
+internal fn _gpu_kernel_f64(body: fn(value: Float64) -> Float64) -> GpuKernel {
+    .{ handle = linea_gpu_function_f64(body) }
+}
+
+internal fn _gpu_reducer_f64(body: fn(left: Float64, right: Float64) -> Float64) -> GpuKernel {
+    .{ handle = linea_gpu_reduce_function_f64(body) }
+}
+
+internal fn _gpu_binary[I: GpuElement, T: GpuPairOutput[I]](body: fn(left: I, right: I) -> T where carries()) -> GpuKernel {
+    T._gpu_binary(body, .{ seal = 0 })
+}
+
+internal fn _gpu_value[T: GpuElement](value: T) -> T where carries() {
+    T._gpu_value(value)
+}
+
+internal fn _gpu_size[T: GpuElement]() -> UInt64 {
+    T._gpu_size(.{ seal = 0 })
+}
+
+internal fn _gpu_bits[T: GpuElement](value: T) -> UInt64 {
+    T._gpu_bits(value, .{ seal = 0 })
+}
+
+internal fn _gpu_matrix[T: GpuElement]() -> GpuKernel {
+    T._gpu_matrix(.{ seal = 0 })
 }

@@ -175,9 +175,10 @@ strict floating-point arithmetic.
 `std.tensor` provides Float32 tensors with CPU or GPU storage. The same
 ordinary functions can run on either backend through `map`, `zip_with`,
 reductions, and matrix operations. Upload and download are explicit.
-The compiler checks which functions can run on the device, and an
-unavailable GPU reports an error. The current backend is Vulkan, including
-Apple GPUs through MoltenVK.
+Device tensors can also store UInt32 results and Float64 values. The compiler
+checks which ordinary functions the device can run, and Float64 arithmetic
+requires a qualified device. The GPU backend is Vulkan, including Apple GPUs
+through MoltenVK.
 
 The [shared tensor pipeline](examples/tensor_pipeline.lin) runs the same
 algorithm on CPU and GPU. See the [tensor guide](docs/learn/15-gpu-tensors.md)
@@ -235,7 +236,7 @@ rows on the calling thread.
 ```linea
 let execution = io.system()
 let batches: UInt64 = 1
-let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
+let timing = fill_frame_views(&target, axes, size, batches, kernel, execution)
 ```
 
 **8.333 ms per frame** on one CPU thread.
@@ -249,7 +250,7 @@ processors and give it row batches. The render call stays the same.
 + let workers = env.available_parallelism()
 + let execution = io.Loop.open(carriers: workers)?
 + let batches = workers * batches_per_worker
-  let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
+  let timing = fill_frame_views(&target, axes, size, batches, kernel, execution)
 ```
 
 **1.871 ms per frame** with parallel CPU, **4.45× as fast** as one thread.
@@ -257,9 +258,9 @@ processors and give it row batches. The render call stays the same.
 **Add SIMD.** Borrow the same coordinates with an `@simd` request.
 
 ```diff
-- let timing = fill_frame_views(&target, axes, colors, size, batches, kernel, execution)
+- let timing = fill_frame_views(&target, axes, size, batches, kernel, execution)
 + let requested: borrow Coordinates[CoordinateTile[@simd [Float32; tile_width]]] = borrow axes
-+ let timing = fill_frame_views(&target, *requested, colors, size, batches, kernel, execution)
++ let timing = fill_frame_views(&target, *requested, size, batches, kernel, execution)
 ```
 
 The parallel renderer gained a **1.69× speedup** just by adding `@simd`,

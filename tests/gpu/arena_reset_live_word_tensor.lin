@@ -9,7 +9,7 @@ fn main() -> UInt8 {
     defer let device = gpu.Device.open().unwrap()
     defer var arena = gpu.Arena.open(device, 65536).unwrap()
     let value = tensor.matrix_in(arena.handle(), [[Float32(1.0)]]).unwrap()
-    let words = gpu.zip_with_words(value, value, pair).unwrap()
+    let words = gpu.zip_with(value, value, pair).unwrap()
     &arena.reset().unwrap()
     let _dimensions = words.dimensions()
     0

@@ -33,6 +33,7 @@ test "text is lent at its first byte" {
 internal trait _ByteRepresentation {}
 
 impl _ByteRepresentation for UInt8 {}
+
 impl _ByteRepresentation for UInt32 {}
 
 // Lend the native representation to C, at a non-null address even for an

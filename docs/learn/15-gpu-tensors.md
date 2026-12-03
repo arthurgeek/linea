@@ -1,6 +1,6 @@
 # Numerical tensors on CPU and GPU
 
-`std.tensor` provides shaped Float32 computations on CPU or GPU storage. You choose
+`std.tensor` provides shaped computations on CPU or GPU storage. You choose
 a device, upload a shaped array, submit work and download when the CPU needs the
 result. The numerical functions are ordinary Linea functions; they need no GPU
 attributes or separate kernel language.
@@ -55,6 +55,62 @@ calling fiber through its existing executor. Independent device storage is linea
 `defer let` releases its allocation. CPU storage preserves its allocator's
 settlement and borrowing rules. There are no implicit transfers or CPU fallbacks.
 Use ordinary tasks when operations should run concurrently.
+
+## Produce a typed GPU result
+
+`gpu.zip_with` applies a binary function to corresponding elements of
+two device tensors of the same shape. `gpu.outer_map` visits every pair
+from two device vectors, with one result row per element of its second
+input. Both infer the output element type from the callable. Float32 inputs can
+produce Float32 or UInt32 results. Float64 inputs and results use the same
+operations on devices that meet the Float64 numerical requirements.
+
+<!-- guide: check requires an available GPU device -->
+```linea
+import std.gpu
+
+struct Difference {}
+struct Bits {}
+
+impl gpu.ZipStage for Difference {
+    type Left = Float32
+    type Right = Float32
+    type Output = Float32
+
+    fn apply(sink left: Float32, sink right: Float32) -> Float32 {
+        left - right
+    }
+}
+
+impl gpu.MapStage for Bits {
+    type Input = Float32
+    type Output = UInt32
+
+    fn apply(sink value: Float32) -> UInt32 {
+        value.to_bits()
+    }
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let columns = [Float32(2.0), 4.0]
+    let rows = [Float32(1.0), 2.0, 3.0]
+    defer let device = gpu.Device.open()?
+    defer let x = device.upload(columns.as_slice(), [columns.length()])?
+    defer let y = device.upload(rows.as_slice(), [rows.length()])?
+    let expression = gpu.column().zip(gpu.row(), gpu.stage[Difference]())
+        .map(gpu.stage[Bits]())
+    let pipeline = gpu.prepare_outer(x, y, expression.body())?
+    defer let resident = pipeline.complete()?
+    defer let bits = gpu.download(resident)?
+    .Ok(if resident.dimensions() == [UInt64(3), 2] && bits[2] == UInt32(0) { 0 } else { 1 })
+}
+```
+
+The expression composes two independently declared stages. Preparing the
+pipeline validates their combined callable and retains the inputs. The
+device output is allocated when `complete()` runs. One GPU dispatch performs
+both stages and stores the final UInt32 results. Use `gpu.outer_map` directly
+for immediate completion.
 
 ## The same operations on the CPU
 
