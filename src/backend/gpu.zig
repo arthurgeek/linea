@@ -22,6 +22,7 @@ pub const Kind = enum(u64) { map, reduce, matmul };
 pub const Format = enum { spirv, staging };
 const arithmetic = @import("gpu/arithmetic.zig");
 const matmul = @import("gpu/matmul.zig");
+const reduction = @import("gpu/reduce.zig");
 pub const Profile = arithmetic.Profile;
 pub const Source = struct { profile: Profile = .software, function: FunctionId, mlir: []const u8, kind: Kind = .map, format: Format = .spirv };
 pub const Image = struct {
@@ -881,18 +882,16 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         var name: std.Io.Writer.Allocating = .init(gpa);
         defer name.deinit();
         try writeDeviceName(&name.writer, root, projection);
-        const template = switch (kind) {
-            .map => @embedFile("gpu/map.mlir"),
-            .reduce => @embedFile("gpu/reduce.mlir"),
-            .matmul => unreachable,
-        };
         const native_entry = profile != .software;
         if (native_entry) try writeNativeEntry(w, root, kind == .reduce);
         const entry = if (native_entry) "@linea_native_entry" else name.written();
         const map_entry = if (replay) "@linea_replayed_kernel" else entry;
-        try writeEntryTemplate(gpa, w, template, if (kind == .map) map_entry else entry);
-        if (kind == .reduce)
+        if (kind == .reduce) {
+            try reduction.write(w, entry, if (native_entry) .staged_prefetch else .staged);
             try writeEntryTemplate(gpa, w, @embedFile("gpu/binary_map.mlir"), map_entry);
+        } else {
+            try writeEntryTemplate(gpa, w, @embedFile("gpu/map.mlir"), map_entry);
+        }
     }
     if (launch) {
         const entries: []const []const u8 = switch (kind) {

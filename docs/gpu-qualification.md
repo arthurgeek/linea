@@ -1730,3 +1730,53 @@ byte. The focused shader transcripts passed, as did the GPU gate
 (444 steps) and GPU-disabled CPU-only gate (154 steps). The GPU gate
 included 195 fault and lifetime cases, including the two indirect
 dispatch outcomes and failed classifier resource construction.
+
+### Load prefetch in ordered reductions
+
+The 64 logical lanes still fold the same strided sequence and combine in
+the same widths 32 through 1. The native kernel loads four consecutive
+words of a lane before applying the callback four times in that order.
+The scalar tail handles counts where the last packet is partial. The
+length of the input prefix also determines presence in the halving tree,
+so the shader no longer needs a shared array of flags. The right subtree
+at width w has minimum source index i+w for lane i. When it is present,
+the left subtree is present as well. The initial value still participates
+exactly once at the end, and empty inputs return its original bits.
+
+The M1 Pro capture showed that putting four scalar loads ahead of their
+callbacks in SPIR-V alone was insufficient. The Metal translation
+forwarded them into nested calls, and the million-input Vulkan median
+remained about 5.34 ms. Keeping the four words in a private four-component
+register value forced the translated Metal shader to read the packet
+before the dependent arithmetic. A handwritten Metal loop with the same
+ordered callback and exact arithmetic helpers reproduced the benefit.
+
+The weighted benchmark used the callback `left * 0.5 + right`. Normal
+inputs were dyadic values between -15/16 and 15/16. The mixed run
+inserted zeros, subnormals, infinities and NaNs among the same values.
+There were three trials with five warmups and 33 measured submissions
+per image, alternating the Vulkan images on resident input and output.
+Metal used the same sample count and completion boundary. Timings below
+are medians of trial medians or, for tails, medians of trial p90s.
+
+| Weighted reduction | Previous Vulkan median (ms) | Prefetched Vulkan median (ms) | Previous Vulkan p90 (ms) | Prefetched Vulkan p90 (ms) | Strict prefetched Metal median (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 73 normal words | 0.277 | 0.278 | 0.307 | 0.302 | — |
+| 65,539 normal words | 0.595 | 0.472 | 0.646 | 0.492 | 0.394 |
+| 65,539 mixed words | 0.601 | 0.472 | 0.651 | 0.518 | 0.392 |
+| 1,048,576 normal words | 5.378 | 3.101 | 5.458 | 3.164 | 3.000 |
+| 1,048,576 mixed words | 5.386 | 3.098 | 5.460 | 3.129 | 2.994 |
+
+Changing the callback to plain addition gave 5.399 → 2.714 ms on
+1,048,576 normal words and 5.219 → 2.502 ms on mixed words. The
+CPU oracle folded every lane and the tree independently using separately
+rounded operations. Every measured result matched its raw word. The
+authored hardware regression also exercises the first complete packet,
+partial packets, empty input with a raw initial NaN, and subnormal values.
+
+The GPU gate passed all 444 steps and the GPU-disabled CPU gate passed
+all 154 steps. At native 1920 × 1536, the 120 Hz Mandelbrot window
+presented 119.99–120.03 newly computed FPS with synchronization off and
+119.96–120.03 with it on across seven viewports, measured over 360 frames
+per view. All seven checked captures matched the serial renderer byte
+for byte.

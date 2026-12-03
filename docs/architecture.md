@@ -2959,8 +2959,14 @@ output pins, the argument buffer, and all pipeline references survive
 until the one fence settles. The ordinary matrix path also serves
 unsupported devices and shapes.
 
-Reduction uses the fixed strided/halving order specified in the
-language definition, with explicit absent-lane state.
+Reduction uses the fixed strided and halving order specified in the
+language definition. The native fold loads four successive words of
+each lane into a register value before making the same ordered callback
+calls. A scalar tail handles partial packets. At width w the smallest
+source index in lane i's right subtree is i+w. The input length determines
+its presence, and a nonempty right subtree implies a nonempty left
+sibling. The tree keeps its synchronization and skips absent inputs
+without a shared presence array or a synthetic identity.
 
 Whole-array Float32 arithmetic uses ordinary scalar MIR and the same private
 storage and aggregate call ABI. Device admission checks the generated counted

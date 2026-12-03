@@ -6,4 +6,3 @@
   spirv.GlobalVariable @global built_in("LocalInvocationId") : !spirv.ptr<vector<3xi32>, Input>
   spirv.GlobalVariable @element_global built_in("GlobalInvocationId") : !spirv.ptr<vector<3xi32>, Input>
   spirv.GlobalVariable @partial : !spirv.ptr<!spirv.array<64 x i32>, Workgroup>
-  spirv.GlobalVariable @present : !spirv.ptr<!spirv.array<64 x i32>, Workgroup>
