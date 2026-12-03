@@ -501,6 +501,28 @@ static void wide_dispatch(void) {
     REQUIRE(linea_gpu_map((unsigned long)a, (unsigned long)output, (uintptr_t)&image, 1) == -EINVAL);
     image.kind = LINEA_GPU_KERNEL_F64 | LINEA_GPU_KERNEL_CLASSIFIED_MATRIX | 2u;
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2, 1, 1) == -EINVAL);
+
+    const unsigned long typed = LINEA_GPU_KERNEL_I64 | LINEA_GPU_KERNEL_BINDING_WIDTHS;
+    const unsigned long narrow_wide_narrow = UINT64_C(0x0004080400000000);
+    const unsigned long narrow_narrow_wide = UINT64_C(0x0008040400000000);
+    image.kind = typed | narrow_narrow_wide;
+    REQUIRE(linea_gpu_map((unsigned long)a, (unsigned long)b, (uintptr_t)&image, 2) == -EINVAL);
+    job = linea_gpu_map((unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2);
+    REQUIRE(job > 0 && state.push_words[0] == 2);
+    linea_gpu_submission_drop((unsigned long)job);
+    image.kind = typed | narrow_wide_narrow | LINEA_GPU_KERNEL_ZIP_WORDS;
+    REQUIRE(linea_gpu_zip((unsigned long)b, (unsigned long)small, (unsigned long)output, (uintptr_t)&image, 1) == -EINVAL);
+    job = linea_gpu_zip((unsigned long)b, (unsigned long)a, (unsigned long)output, (uintptr_t)&image, 2);
+    REQUIRE(job > 0 && state.push_words[0] == 2);
+    linea_gpu_submission_drop((unsigned long)job);
+    state.dispatched_y = 2;
+    job = linea_gpu_outer_words((unsigned long)b, (unsigned long)a, (unsigned long)output, (uintptr_t)&image, 2, 2);
+    REQUIRE(job > 0 && state.push_words[0] == 2 && state.push_words[1] == 2);
+    linea_gpu_submission_drop((unsigned long)job);
+    state.dispatched_y = 1;
+    REQUIRE(linea_gpu_reduce((unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2, 0) == -EINVAL);
+    image.kind = (typed & ~LINEA_GPU_KERNEL_I64) | narrow_narrow_wide;
+    REQUIRE(linea_gpu_map((unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2) == -EINVAL);
     linea_gpu_buffer_drop((unsigned long)small);
     owners(d, a, b, output);
     clean();

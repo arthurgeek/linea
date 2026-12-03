@@ -87,6 +87,9 @@ struct linea_gpu_kernel {
  * strict Float64 and Int64. I64 requires only Int64. Both carry one image. */
 #define LINEA_GPU_KERNEL_F64 64ul
 #define LINEA_GPU_KERNEL_I64 128ul
+/* Independent input, right input and output byte strides occupy bytes 4–6
+ * of kind. Unary entries repeat the input stride for the unused right binding. */
+#define LINEA_GPU_KERNEL_BINDING_WIDTHS 256ul
 struct linea_gpu_image {
     const void *image;
     unsigned long bytes;

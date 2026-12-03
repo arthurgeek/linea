@@ -1177,7 +1177,7 @@ static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsign
 
 struct gpu_kernel_selection {
     const void *image;
-    unsigned long bytes, element_bytes;
+    unsigned long bytes, input_bytes, right_bytes, output_bytes;
     int linear_grid;
     uint32_t matrix_minimum;
 };
@@ -1322,7 +1322,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)right;
     struct gpu_device *d = a->device;
     if (b->device != d || c->device != d || buffer_overlap(a, b) || buffer_overlap(c, b) ||
-        a->offset % kernel.element_bytes || b->offset % kernel.element_bytes || c->offset % kernel.element_bytes ||
+        a->offset % kernel.input_bytes || b->offset % kernel.output_bytes || c->offset % kernel.right_bytes ||
         !kernel.image || kernel.bytes < 20 || kernel.bytes % 4 || (uintptr_t)kernel.image % 4) return -EINVAL;
     uint32_t dispatch_x, dispatch_y;
     const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
@@ -1480,14 +1480,15 @@ static long submit_map(unsigned long input, unsigned long output, struct gpu_ker
                        unsigned long count) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
-    if (count > UINT32_MAX || count > a->bytes / kernel.element_bytes || count > b->bytes / kernel.element_bytes) return -EINVAL;
+    if (count > UINT32_MAX || count > a->bytes / kernel.input_bytes || count > b->bytes / kernel.output_bytes) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
     return gpu_dispatch(input, input, output, kernel, "linea_map", push, 4, ceil_div(count, gpu_workgroup_width), 0);
 }
 
 long linea_gpu_submit(unsigned long input, unsigned long output, const void *image,
                       unsigned long image_bytes, unsigned long count) {
-    return submit_map(input, output, (struct gpu_kernel_selection){ .image = image, .bytes = image_bytes, .element_bytes = 4 }, count);
+    return submit_map(input, output, (struct gpu_kernel_selection){ .image = image, .bytes = image_bytes,
+        .input_bytes = 4, .right_bytes = 4, .output_bytes = 4 }, count);
 }
 
 long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes) {
@@ -1563,13 +1564,26 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
     const unsigned long wide_profiles = LINEA_GPU_KERNEL_F64 | LINEA_GPU_KERNEL_I64;
     const unsigned long flags = kernel->kind & UINT32_MAX;
     const unsigned long wide = flags & wide_profiles;
-    const unsigned long kind = flags & ~(profiles | LINEA_GPU_KERNEL_LINEAR_GRID | wide_profiles);
-    const uint32_t minimum = (uint32_t)(kernel->kind >> 32);
+    const int typed = !!(flags & LINEA_GPU_KERNEL_BINDING_WIDTHS);
+    const unsigned long kind = flags & ~(profiles | LINEA_GPU_KERNEL_LINEAR_GRID | wide_profiles | LINEA_GPU_KERNEL_BINDING_WIDTHS);
+    const uint32_t payload = (uint32_t)(kernel->kind >> 32);
+    const uint32_t minimum = typed ? 0 : payload;
     if (minimum && (kind != 2 || (flags & profiles) != profiles ||
         !(flags & LINEA_GPU_KERNEL_LINEAR_GRID) || minimum > UINT32_C(0x7fffffff))) return -EINVAL;
     if (kind > LINEA_GPU_KERNEL_ZIP_WORDS || !(allowed_kinds & (1u << kind))) return -EINVAL;
-    if (wide && (wide == wide_profiles || (flags & profiles) || kind == LINEA_GPU_KERNEL_ZIP_WORDS))
+    if (wide && (wide == wide_profiles || (flags & profiles) || (!typed && kind == LINEA_GPU_KERNEL_ZIP_WORDS)))
         return -EINVAL;
+    unsigned long input_bytes = wide ? 8 : 4, right_bytes = input_bytes, output_bytes = input_bytes;
+    if (typed) {
+        if ((kind != 0 && kind != LINEA_GPU_KERNEL_ZIP_WORDS) || payload >> 24 || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX))
+            return -EINVAL;
+        input_bytes = payload & 255u;
+        right_bytes = (payload >> 8) & 255u;
+        output_bytes = (payload >> 16) & 255u;
+        if ((input_bytes != 4 && input_bytes != 8) || (right_bytes != 4 && right_bytes != 8) ||
+            (output_bytes != 4 && output_bytes != 8) || (kind == 0 && input_bytes != right_bytes) ||
+            (!wide && (input_bytes == 8 || right_bytes == 8 || output_bytes == 8))) return -EINVAL;
+    }
     if ((wide == LINEA_GPU_KERNEL_F64 && !d->f64_native) ||
         (wide == LINEA_GPU_KERNEL_I64 && !d->shader_int64)) return -ENODEV;
     struct linea_gpu_image image = { kernel->image, kernel->bytes };
@@ -1588,7 +1602,7 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
         }
     }
     *selected = (struct gpu_kernel_selection){ .image = image.image, .bytes = image.bytes,
-        .element_bytes = wide ? 8 : 4,
+        .input_bytes = input_bytes, .right_bytes = right_bytes, .output_bytes = output_bytes,
         .linear_grid = !!(flags & LINEA_GPU_KERNEL_LINEAR_GRID), .matrix_minimum = matrix_minimum };
     return 0;
 }
@@ -1623,10 +1637,10 @@ long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long k
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     long status = kernel_image(a->device, kernel, 1u << 1, &image);
     if (status < 0) return status;
-    if (count > UINT32_MAX || (image.element_bytes == 4 && initial_bits > UINT32_MAX) ||
-        count > a->bytes / image.element_bytes || b->bytes < image.element_bytes) return -EINVAL;
+    if (count > UINT32_MAX || (image.input_bytes == 4 && initial_bits > UINT32_MAX) ||
+        count > a->bytes / image.input_bytes || b->bytes < image.output_bytes) return -EINVAL;
     uint32_t push[4] = {0};
-    const uint32_t push_bytes = push_scalar_bits(push, count, initial_bits, image.element_bytes);
+    const uint32_t push_bytes = push_scalar_bits(push, count, initial_bits, image.input_bytes);
     return gpu_dispatch(input, input, output, image, "linea_reduce", push, push_bytes, 1, 0);
 }
 
@@ -1637,10 +1651,10 @@ long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned l
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     long status = kernel_image(a->device, kernel, 1u << 1, &image);
     if (status < 0) return status;
-    if (count > UINT32_MAX || (image.element_bytes == 4 && uniform_bits > UINT32_MAX) ||
-        count > a->bytes / image.element_bytes || count > b->bytes / image.element_bytes) return -EINVAL;
+    if (count > UINT32_MAX || (image.right_bytes == 4 && uniform_bits > UINT32_MAX) ||
+        count > a->bytes / image.input_bytes || count > b->bytes / image.output_bytes) return -EINVAL;
     uint32_t push[4] = {0};
-    const uint32_t push_bytes = push_scalar_bits(push, count, uniform_bits, image.element_bytes);
+    const uint32_t push_bytes = push_scalar_bits(push, count, uniform_bits, image.right_bytes);
     return gpu_dispatch(input, input, output, image, "linea_uniform", push, push_bytes,
                         ceil_div(count, gpu_workgroup_width), 0);
 }
@@ -1653,8 +1667,8 @@ long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
     long status = kernel_image(a->device, kernel, (1u << 1) | (1u << LINEA_GPU_KERNEL_ZIP_WORDS), &image);
     if (status < 0) return status;
-    if (count > UINT32_MAX || count > a->bytes / image.element_bytes ||
-        count > b->bytes / image.element_bytes || count > c->bytes / image.element_bytes) return -EINVAL;
+    if (count > UINT32_MAX || count > a->bytes / image.input_bytes ||
+        count > b->bytes / image.right_bytes || count > c->bytes / image.output_bytes) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
     return gpu_dispatch(left, right, output, image, "linea_zip", push, 4,
                         ceil_div(count, gpu_workgroup_width), 0);
@@ -1670,8 +1684,8 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
     struct gpu_kernel_selection image;
     long status = kernel_image(a->device, kernel, (1u << 1) | (1u << LINEA_GPU_KERNEL_ZIP_WORDS), &image);
     if (status < 0) return status;
-    if (width > a->bytes / image.element_bytes || height > b->bytes / image.element_bytes ||
-        count > c->bytes / image.element_bytes) return -EINVAL;
+    if (width > a->bytes / image.input_bytes || height > b->bytes / image.right_bytes ||
+        count > c->bytes / image.output_bytes) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)width, (uint32_t)height, 0, 0 };
     const unsigned long column_groups = ceil_div(width, gpu_workgroup_width);
     if (count && column_groups <= a->device->properties.limits.maxComputeWorkGroupCount[0] &&
@@ -1695,8 +1709,8 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
         (columns && inner > UINT32_MAX / columns) ||
         (columns && rows > UINT32_MAX / columns)) return -EOVERFLOW;
     const unsigned long ac = rows * inner, bc = inner * columns, cc = rows * columns;
-    if (ac > a->bytes / image.element_bytes || bc > b->bytes / image.element_bytes ||
-        cc > c->bytes / image.element_bytes) return -EINVAL;
+    if (ac > a->bytes / image.input_bytes || bc > b->bytes / image.right_bytes ||
+        cc > c->bytes / image.output_bytes) return -EINVAL;
     /* The tiled entry has no partial tiles. Device-specific measurements
      * choose between legal recordings independently of this shape check. */
     if (!rows || !inner || !columns || rows % matrix_tile_width || columns % matrix_tile_width)
