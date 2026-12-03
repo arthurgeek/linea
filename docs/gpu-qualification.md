@@ -1680,11 +1680,9 @@ workgroups on the M1 Pro.
 ### Classified matrix multiplication through production Vulkan
 
 The guarded explicit-FMA image carries the classifier, the tiled matrix
-entry and the guarded matrix entry. The runtime selects this plan for
-matrix dimensions of at least 512 with the output dimensions divisible
-by 16. These are the shapes qualified for this plan. The regular entry
-handles the remaining shapes and other arithmetic profiles. The runtime
-validates the scan and both output grids against the device limits.
+entry and the guarded matrix entry. In this historical comparison the
+runtime selected the plan for all dimensions at least 512 and output
+dimensions divisible by 16. The planner below replaces that threshold.
 
 The classifier scans just the two logical input extents. It writes the
 indirect arguments only when a workgroup finds a value below the magnitude
@@ -1718,7 +1716,46 @@ oracle. The authored device test also checks a 512 × 512 by 512 × 528
 product with cancellation around the threshold, signs on alternating
 rows and columns, and canonical NaNs.
 
-With the updated runtime, the native 1920 × 1536 Mandelbrot window
+### Measured Vulkan matrix planning
+
+The runtime separates device and shape legality from profitability. For
+each eligible device, pipeline, shape and pair of immutable input contents,
+it compares three paired samples after one warmup per variant. Each sample
+is a requested operation and includes command preparation through fence
+completion. A sample with overlapping GPU submissions is discarded. The
+bounded cache uses the faster median. If the input classifier requests the
+regular kernel, an exact observation of that decision selects regular for
+the same inputs. A write or storage reuse invalidates the input identity.
+
+Three M1 Pro trials ran forced regular and selected execution alternately,
+with eight planning calls and 31 measured calls per variant. Each output
+matched the ordered CPU oracle bit for bit. Times are medians of the
+trial medians through result completion, in milliseconds.
+
+| Shape and input | Regular | Selected | Plan |
+| --- | ---: | ---: | --- |
+| 16 × 7 × 32, normal | 0.283 | 0.282 | Regular |
+| 512 × 512 × 528, normal | 2.113 | 1.306 | Classified |
+| 528 × 511 × 512, normal | 2.150 | 1.332 | Classified |
+| 512 × 512 × 512, normal | 2.261 | 1.367 | Classified |
+| 1024 × 1024 × 1024, normal | 14.461 | 7.434 | Classified |
+| 1024 × 1024 × 1024, mixed | 29.444 | 29.626 | Regular |
+
+All mixed inputs used regular after classification, and the unaligned
+511 × 512 × 528 shape used regular by legality. There were 12,730,272
+output-word comparisons per path across the three trials, with zero
+differences.
+
+The runtime's local fault suite passed 340 cases, including 129 focused
+reuse and concurrency cases. These cover a worker accepting its next job
+while the prior completion still holds a submission reference, last-device
+release, rejected submissions, concurrent device loss, recording eviction,
+and resetting an arena while another submission holds storage. Linux
+sanitizer CI runs the focused suite. On macOS 27.0 both Apple and Nix Clang
+ThreadSanitizer binaries exited 139 before a standalone pthread smoke test
+entered application code.
+
+With the earlier threshold-based runtime, the native 1920 × 1536 Mandelbrot window
 presented 119.85–120.02 newly computed frames per second with display
 synchronization off and 119.98–120.04 with it on. Each rate covers 360
 measured frames in one of seven viewports. The maximum-zoom boundary
@@ -2548,7 +2585,7 @@ All output words matched the corresponding CPU oracle.
 The matrix and ordered reduction use the ordinary standard library
 entry points exercised by
 [`numerical_matmul.lin`](../runtime/tests/gpu_runtime/numerical_matmul.lin)
-and [`numerical_reduce.lin`](../runtime/tests/gpu_runtime/numerical_reduce.lin).
+and [`numerical_irregular.lin`](../runtime/tests/gpu_runtime/numerical_irregular.lin).
 Division applies `left / right` through tensor zip with two resident
 input arrays. Its native control uses the same restoring algorithm
 described in the strict division comparison above.
@@ -2655,6 +2692,40 @@ steps, the GPU-disabled CPU gate passed 154, and the release sweep passed
 101. A narrowed conformance walk passed all 32 changed or directly
 affected cases and transcripts, including Mandelbrot.
 
+### Independent Metal frame control
+
+The independent Metal control implements the Float32 recurrence separately
+from the generated shader. It uses separately rounded operations, the same
+coordinate axes and packed palette, and the existing strict exceptional
+fallback and interior tests. The captured Metal control instead compiles
+the translated production shader directly through Metal. Both use retained
+storage, a 64 × 1 workgroup, and a host-visible copy of the RGBA results.
+Both returned the same pixel words as the CPU reference across all tested
+viewports. These controls compare generation through readback. They exclude
+SDL upload and presentation.
+
+Three alternating trials used six warmups and 65 samples per viewport at
+1920 × 1536. The Vulkan run used the typed renderer from `86aa4953` and
+required exact agreement with its CPU renderer in each viewport. The table
+reports the median of the three per-trial medians.
+
+| Viewport | Independent Metal | Captured Metal | Linea Vulkan |
+| --- | ---: | ---: | ---: |
+| Reset | 1.783 ms | 1.710 ms | 1.705 ms |
+| Boundary, 4× | 1.665 ms | 0.930 ms | 1.308 ms |
+| Boundary, 16× | 2.127 ms | 1.554 ms | 1.152 ms |
+| Boundary, 100× | 2.450 ms | 1.683 ms | 1.693 ms |
+| Boundary, 2,400× | 3.110 ms | 2.995 ms | 2.987 ms |
+| Interior, 2,400× | 0.779 ms | 0.849 ms | 0.706 ms |
+| Exterior, 2,400× | 0.875 ms | 0.886 ms | 1.160 ms |
+
+The 2,400× boundary Vulkan trial medians were 2.922–3.017 ms. At the
+2,400× exterior, the Vulkan median was 33% above the independent control,
+with trial medians of 0.755–1.183 ms. Earlier control trials also gave
+a 2.128 ms median for the independent 2,400× boundary. The variation makes
+the comparison hardware- and run-specific. The captured control reuses an
+earlier production shader so it provides an additional dispatch reference.
+
 ### Native Float64 capability follow-up
 
 A Vulkan capability query on this machine enumerated one adapter, the
@@ -2663,9 +2734,131 @@ Apple M1 Pro reporting Vulkan 1.2.350. It returned
 The signed-zero, infinity and NaN preservation property and the
 round-to-nearest-even property for Float64 both reported true.
 
-Vulkan requires enabling `shaderFloat64` for Float64 shader types. A
-future strict Float64 profile can begin on hardware that advertises that
-feature and qualify separate rounding, subnormals, signed zero, NaN
-representations and correctly rounded division against a bit-level oracle.
+The strict Float64 shader requires `shaderFloat64`, `shaderInt64`,
+round-to-nearest-even, denormal preservation, and signed-zero, infinity and
+NaN preservation. Unsupported devices report `.Unavailable` for numerical
+dispatch. Float64 tensor allocation, transfer and raw readback use the
+storage layout independently of the numerical profile.
+
+Division uses a separately rounded integer implementation. On the M1 Pro,
+`zig build test-gpu-float64-division` executed its production helper in an
+Int64 shader and matched the binary64 CPU oracle on all 420,418 input pairs,
+with no writes beyond the requested output. The validated image declares
+no floating-point types. This qualifies the divider on the local device.
+Use `zig build test-gpu-float64-native` on a physical device with the full
+set of capabilities. This gate requires actual native execution of the
+typed arithmetic fixture and treats a capability refusal as a failure.
 [Vulkan device features](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html)
 [Vulkan floating-point controls](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html)
+
+### Vulkan 1.1 loader and executed arithmetic profile
+
+The Float32 hardware harness records a profile word written by the actual
+shader. `LINEA_GPU_REQUIRE_FLOAT32_PROFILE=preserve` requires the preserving
+shader wherever the suite offers one. The M1 Pro passes with `guarded` and
+fails with `preserve`, with the witness reporting `guarded` in each refusal.
+Both passes compare results against the CPU oracle and retain unwritten
+trailing guard words. [Hardware harness](../runtime/tests/gpu_float32/README.md)
+
+The Apple M1 Pro also ran the arithmetic and comparison executables through
+the Khronos Vulkan 1.1.130 loader built for arm64 from `1830f45e904b685a6f8c7137409890df9f349f8`.
+The loader reported instance version 1.1.130. MoltenVK 1.4.1 advertised Vulkan
+1.1 via `MVK_CONFIG_API_VERSION_TO_ADVERTISE=11` and its driver manifest was
+provided through `VK_ICD_FILENAMES`. The dynamic loader traced both test
+executables loading the Khronos 1.1.130 library. With `guarded` required,
+all 23 arithmetic and comparison runs had zero mismatches. This exercised
+the older loader and Vulkan 1.1 extension path on the physical M1 Pro.
+[Khronos Vulkan Loader release source](https://github.com/KhronosGroup/Vulkan-Loader/tree/v1.1.130)
+
+### Completed presentations after the typed renderer changes
+
+The production GPU window, instrumented in a scratch copy after
+`86aa4953`, ran at 1920 × 1536 on the 120 Hz M1 Pro display. It counted
+360 newly rendered presentations after 16 warmup frames per viewport and
+synchronization mode. Timing includes generation, texture upload and SDL
+presentation. The harness checked the drawable dimensions and completion
+of each frame before recording its interval.
+
+| Viewport | Sync off FPS | Sync on FPS | Sync off p99 | Sync on p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 119.902 | 120.036 | 9.378 ms | 9.178 ms |
+| Boundary, 4× | 119.842 | 120.001 | 9.310 ms | 9.406 ms |
+| Boundary, 16× | 120.004 | 119.715 | 9.191 ms | 9.669 ms |
+| Boundary, 100× | 119.976 | 119.757 | 9.254 ms | 9.487 ms |
+| Boundary, 2,400× | 120.026 | 119.984 | 9.149 ms | 9.369 ms |
+| Interior, 2,400× | 120.016 | 119.716 | 9.196 ms | 9.470 ms |
+| Exterior, 2,400× | 119.981 | 119.892 | 9.179 ms | 9.459 ms |
+
+The largest observed interval was 14.477 ms, at the 100× boundary with
+synchronization off. Disabling synchronization left the window near the
+same presentation cadence.
+
+### Interactive renderer stress
+
+With a physical GPU and an SDL-capable display, run:
+
+```sh
+nix develop --command zig build
+nix develop --command sh runtime/tests/gpu_runtime/mandelbrot_interaction.sh
+```
+
+The harness copies the example and drives its SDL event queue for two minutes.
+It changes renderer mode and window size, zooms to the viewport limit,
+zooms out, pans, and resets. It checks actual completed presentations in all
+four renderer modes and observes the changed drawable sizes. Revision
+`513290bc` passed on the M1 Pro with 1,472 view changes and 1,472 resize
+presentations. The measured frames include 2,208 GPU, 2,214 SIMD, 2,208
+parallel CPU, and 2,208 sequential CPU presentations.
+
+### Small and irregular typed tensor shapes
+
+The [irregular shape fixture](../runtime/tests/gpu_runtime/numerical_irregular.lin)
+checks exact result bits for 35 public GPU operations. Typed zip and outer map
+use the same Float32 arithmetic and return UInt32 words. Ordered reduction
+compares a Float32 result with an independent scalar implementation of the
+specified tree. The cases cover empty axes in either position, one element,
+partial 64-lane workgroups, odd rectangular shapes, and an outer map with
+65,537 rows. Empty reduction also checks that storing the initial value
+preserves its signaling NaN bits.
+
+Three M1 Pro runs used the production runtime and the same optimized fixture.
+Each shape retained its uploaded inputs, discarded eight warmups, and stored
+31 timing samples before printing. Stage medians and p90 are medians of the
+three per-run statistics, in microseconds. Completion starts at the public
+operation call and includes allocation, dispatch and the wait. Readback
+includes allocation of the owned host snapshot. CPU reference calculations
+and output comparisons are outside both intervals. The first warmup and
+last sample of each case matched the host word for word in every trial.
+
+| Operation and input shape | Completion median | Completion p90 | Readback median |
+| --- | ---: | ---: | ---: |
+| Zip, 1 × 1 | 266 | 411 | 1 |
+| Zip, 63 × 1 | 244 | 344 | 1 |
+| Zip, 64 × 1 | 270 | 336 | 1 |
+| Zip, 65 × 1 | 275 | 320 | 1 |
+| Zip, 17 × 19 | 275 | 362 | 1 |
+| Outer, 1 × 1 | 248 | 312 | 1 |
+| Outer, 65 × 3 | 273 | 356 | 1 |
+| Outer, 5 × 257 | 277 | 335 | 1 |
+| Outer, 3 × 65,537 | 678 | 865 | 20 |
+| Reduce, 0 values | 269 | 320 | 1 |
+| Reduce, 65 values | 285 | 358 | 1 |
+| Reduce, 257 values | 302 | 369 | 1 |
+| Reduce, 65,539 values | 801 | 894 | 1 |
+
+Empty zip and outer maps submit no work and measured at most 1 µs at p90.
+Reduction still dispatches to produce its scalar output on an empty input.
+The 63-, 64-, and 65-element cases vary by tens of microseconds, with
+overlapping trial tails. The results characterize completed operations on
+these shapes without establishing a threshold for choosing a GPU backend.
+
+Run the fixture with `--profile` to capture both timings as CSV. Its default
+invocation runs each correctness case once.
+
+```sh
+work=$(mktemp -d)
+linea build -O3 runtime/tests/gpu_runtime/numerical_irregular.lin -o "$work/irregular"
+for trial in 0 1 2; do
+    "$work/irregular" --profile > "$work/trial-$trial.csv"
+done
+```

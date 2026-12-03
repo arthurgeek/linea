@@ -2889,10 +2889,12 @@ cannot produce a subnormal through cancellation, and flushing a subnormal
 second operand cannot change its rounded result. Two adjacent small normals
 can subtract to a subnormal and take the software path. A known operand may
 establish the guard during emission. Arithmetic requests separate rounding
-with `NoContraction`. A backward walk tracks which computed NaN bits and zero
-signs can reach returns, calls, bitcasts or addressable storage. It follows
-negation and all reachable stores to observed scalar slots. Addition,
-subtraction and multiplication can propagate a zero sign, and division can
+with `NoContraction`. The shared floating-point representation analysis
+tracks which computed NaN bits and zero signs can reach returns, calls,
+bitcasts or addressable storage. It follows negation and stores to observed
+scalar slots. SIMD uses the same operand rules with its reaching snapshots.
+Ordinary emission uses the same walk with calls treated as ABI boundaries.
+Addition, subtraction and multiplication can propagate a zero sign, and division can
 turn a zero sign into an infinity sign. Native helpers omit NaN canonicalization
 or multiplication sign repair when their respective bits are unobservable.
 A forward walk over private scalar slots also proves some products' signs
@@ -2936,8 +2938,13 @@ two finite nonzero values with magnitudes at least 2^-50 rounds to a
 multiple of 2^-123. The ordered sum stays on that grid, so neither the
 products nor the sums can be subnormal. The classifier checks both
 input extents for that operand bound before the tiled entry uses native
-arithmetic. The runtime only selects this plan with strict explicit FMA
-support and sufficiently large, aligned matrix shapes.
+arithmetic. Strict explicit FMA support, aligned output tiles and device
+dispatch limits establish legality. The runtime measures profitability for
+each device, pipeline, shape and pair of input contents. It records one
+warmup and three paired samples per path through fence completion, ignoring
+samples that overlap other submissions. Each invocation submits once.
+The eight-entry device cache retains the faster median's choice. A write
+or reuse changes the buffer's content identity and requires a new decision.
 
 The classified submission initializes indirect arguments for the tiled
 grid and disables the ordinary grid. Rejecting workgroups disable the
@@ -2947,8 +2954,10 @@ makes the writes visible to both recorded dispatches. The classifier
 uses the submission's private argument buffer at the ordinary output
 binding. Both matrix entries use the real output binding. Input and
 output pins, the argument buffer, and all pipeline references survive
-until the one fence settles. The ordinary matrix path also serves
-unsupported devices and shapes.
+until the one fence settles. If classification selects the ordinary entry,
+the runtime observes the private dispatch arguments after the fence and
+records the ordinary choice for those inputs. The ordinary matrix path also
+serves unsupported devices and shapes.
 
 Reduction uses the fixed strided and halving order specified in the
 language definition. The native fold loads four successive words of
@@ -2973,12 +2982,31 @@ by value still copies into function storage. The address proof excludes
 writes into the static even though its SPIR-V storage class is Private.
 
 Bounded Float32 induction uses the same natural-loop proof for guarded
-replay and checked GPU integer conversion. Each reached return contributes
-an exact count interval or makes the function's summary unknown. The
-GPU index analysis can carry a proved conversion into later integer checks
-while the source result type remains UInt32 or UInt64. Replay can read
-proved static table offsets because the bounds hold even for early exits
-from speculative loop execution.
+replay and checked GPU integer conversion. SIMD and GPU share the exact
+count interval and the representation check for integer storage of a
+counter initializer. Each reached device return contributes an exact count
+interval or makes the function's summary unknown. The GPU index analysis
+carries a proved conversion into later integer checks while the source
+result type remains UInt32 or UInt64.
+
+An invocation with a set replay mask substitutes the proved minimum
+before a speculative Float32-to-integer conversion. The unchanged-mask
+path already satisfies the interval proof. Both cases give an integer
+in that interval, including when a failed comparison takes a different
+branch or leaves a loop early. This keeps all dependent arithmetic,
+including nonzero divisor proofs and static table offsets, inside their
+proved domains before exact replay can replace the discarded result.
+
+The strict Float64 image uses Float64 SSA for the ordinary callable and
+aligns its storage elements to eight bytes. Numerical submission requires
+native Float64 and Int64 support, plus rounding-to-nearest-even, denormal
+preservation and signed-zero, infinity and NaN preservation. Addition,
+subtraction and multiplication set `NoContraction` and canonicalize
+computed NaNs. Division calls the Int64 quotient helper, which rounds
+binary64 significands exactly, including subnormal results. The helper
+uses the integer representation only at this boundary. The device tensor
+interface reports unavailable capability before dispatch on an
+incompatible device, and typed transfers can still preserve all input bits.
 
 Whole-array Float32 arithmetic uses ordinary scalar MIR and the same private
 storage and aggregate call ABI. Device admission checks the generated counted
@@ -3157,6 +3185,18 @@ storage to the slot. Cached storage holds no device reference and is destroyed
 on device close. A fresh device allocation first discards any unmatched idle
 output. Arena-backed jobs retain the arena's own allocation and lifetime rules.
 
+Typed tensor storage keeps the result element in its type after submission.
+The library's sealed element capability selects the matching compiler image
+and admits only storage representations that can be copied into a typed
+object without an invalid bit pattern. A prepared elementwise pipeline
+holds observations of its inputs and one certified callable; it has no
+output allocation or pending native state. Completion consumes the
+plan, produces the final tensor in the left input's allocation domain
+and validates its shape. A typed elementwise expression composes independently
+declared map and zip stages over its input elements. Instance discovery resolves
+the stage calls to concrete functions, and the backend admits that entire
+call graph as one body. Its intermediate values remain local to each invocation.
+
 Tensor download allocates its owned host snapshot in the runtime. The
 runtime copies the mapped range before handing the allocation to the
 library, which settles it through the ordinary system allocator. A failed
@@ -3174,18 +3214,6 @@ a new owned snapshot before the library replaces and releases the old one.
 The C runtime retains the device through buffers and buffers through submissions,
 including repeated references when matrix operands alias. Queue submission is
 externally synchronized. Each pending submission has a detached native fence
-Typed tensor storage keeps the result element in its type after submission.
-The library's sealed element capability selects the matching compiler image
-and admits only storage representations that can be copied into a typed
-object without an invalid bit pattern. A prepared elementwise pipeline
-holds observations of its inputs and one certified callable; it has no
-output allocation or pending native state. Completion consumes the
-plan, produces the final tensor in the left input's allocation domain
-and validates its shape. A typed elementwise expression composes independently
-declared map and zip stages over its input elements. Instance discovery resolves
-the stage calls to concrete functions, and the backend admits that entire
-call graph as one body. Its intermediate values remain local to each invocation.
-
 waiter. A device can keep one idle waiter and wakes it when it has a job or
 when the device closes. Callers use the existing park and fiber machinery,
 so a pending GPU wait does not occupy a carrier. Failure paths release acquired resources exactly once and
@@ -3300,10 +3328,10 @@ No temporary runtime buffer becomes a Str, and both sides use bounded storage.
 (`linea_float64_to_bits` and its kin) whose provider is lowering: the checker
 holds them to the runtime table, `RawAccesses.float_bits` records the checked
 declarations, and lowering replaces each call with one `bit_cast`
-instruction, emitted as `arith.bitcast`. Emission writes every NaN-producing
-float result (`addf`, `subf`, `mulf`, `divf`, `extf`, `truncf`, math calls) as
-`%nr`, then defines the value with `canonicalNan`: a select of the positive
-quiet NaN where the result is unordered with itself (ADR 0249). A `Float64`
+instruction, emitted as `arith.bitcast`. When arithmetic results can expose
+NaN bits, emission writes the raw result as `%nr`, then defines the value
+with `canonicalNan`, a select of the positive quiet NaN where the result is
+unordered with itself (ADR 0249). Math calls keep this boundary. A `Float64`
 from C passes through the same writer, `writeCanonicalNan`, where it crosses:
 an extern call's result, a value C left behind an `inout` argument, and each
 float parameter of an export or callback entry. Negation, loads, stores and
