@@ -3182,6 +3182,24 @@ Completion keeps one recording per pipeline and evicts the oldest idle
 entry when both slots are occupied. Classified matrix dispatches use
 their own two-set recordings.
 
+The device keeps eight matrix timing records keyed by concrete pipeline
+and shape. A legal aligned output can start on the regular recording,
+then warm and time both recordings on real requests. Regular calibration
+samples use pinned input bytes to establish a comparable input range.
+One compiler constant supplies the magnitude bound in both the shader
+and the host descriptor. Every classified recording runs the device
+classifier before its indirect launch. Only accepted classifications
+contribute tiled samples. A ready recommendation can guide concurrent
+requests, which leave timing and generation evidence untouched.
+
+A separate cache keeps up to sixteen input-generation pairs. Classifier
+rejections dispatch regular execution for those generations, and host
+writes, device writes and storage reuse advance the generation. Repeated
+rejections space fresh-input probes farther apart. An accepted probe
+restores the ordinary sampling interval. Calibration scans run only on
+isolated regular samples while the device reference lock excludes new
+reservations and host access.
+
 Each device can retain one idle tensor job output allocation up to 32 MiB.
 A new job can take an exact-size allocation from that slot. Its result stays
 private until dispatch succeeds and fully writes it. Live outputs and pending

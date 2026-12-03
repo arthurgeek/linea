@@ -1718,16 +1718,25 @@ rows and columns, and canonical NaNs.
 
 ### Measured Vulkan matrix planning
 
-The runtime separates device and shape legality from profitability. For
-each eligible device, pipeline, shape and pair of immutable input contents,
-it compares three paired samples after one warmup per variant. Each sample
-is a requested operation and includes command preparation through fence
-completion. A sample with overlapping GPU submissions is discarded. The
-bounded cache uses the faster median. If the input classifier requests the
-regular kernel, an exact observation of that decision selects regular for
-the same inputs. A write or storage reuse invalidates the input identity.
+The runtime separates device and shape legality from profitability. A
+bounded timing record per device, concrete pipeline and shape compares
+three samples on each recording, after one warmup per recording. This
+policy applies across independently allocated inputs. Each sample is a
+requested operation that includes command preparation through fence
+completion and, for classified trials, reading the classifier outcome.
+Regular calibration scans the pinned inputs before timing the operation.
+Overlapping submissions leave the sample window unchanged.
 
-Three M1 Pro trials ran forced regular and selected execution alternately,
+A separate cache retains classifier outcomes for exact input-generation
+pairs. Rejected generations use regular execution. Host and device writes
+and storage reuse invalidate the old evidence. The device classifier
+checks the actual inputs on every tiled submission, including those
+chosen through a learned shape recommendation. A stream of rejected
+inputs spaces subsequent probes farther apart until an eligible sample
+succeeds.
+
+The earlier planner kept separate measurements for each resident input
+pair. Three M1 Pro trials alternated forced regular and selected execution,
 with eight planning calls and 31 measured calls per variant. Each output
 matched the ordered CPU oracle bit for bit. Times are medians of the
 trial medians through result completion, in milliseconds.
@@ -1746,14 +1755,50 @@ All mixed inputs used regular after classification, and the unaligned
 output-word comparisons per path across the three trials, with zero
 differences.
 
-The runtime's local fault suite passed 340 cases, including 129 focused
-reuse and concurrency cases. These cover a worker accepting its next job
+The next measurements used new input allocations and uploads for every
+operation. Three M1 Pro trials alternated forced regular and production
+planning with compiler and guide builds idle. The regular pipeline and
+worker were warmed once.
+Cold wall time includes input allocation, upload, any host calibration
+scan, submission, completion and input release. Output readback and
+comparison took place after timing. Each run executed eight calibration
+requests on eligible streams and measured 25 more requests per path.
+The table reports medians across the three trials in milliseconds. The
+two steady columns show median and p90 within each trial.
+
+| Shape | First forced / planned | First eight forced / planned | Steady forced median / p90 | Steady planned median / p90 | Classified selections |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 × 7 × 32 | 0.345 / 0.314 | 3.082 / 12.795 | 0.321 / 0.547 | 0.325 / 0.456 | 0 / 3 |
+| 512 × 512 × 528 | 5.283 / 4.684 | 34.079 / 35.576 | 3.082 / 3.765 | 2.184 / 2.852 | 2 / 3 |
+| 512 × 512 × 512 | 2.809 / 3.246 | 25.702 / 30.862 | 4.179 / 6.768 | 2.875 / 4.568 | 3 / 3 |
+| 1024 × 1024 × 1024 | 19.140 / 21.370 | 150.733 / 139.628 | 18.869 / 21.699 | 10.335 / 11.948 | 3 / 3 |
+
+The internal regular and classified sample medians for the small shape
+were 0.266 and 0.401 ms. For the 1024 cube they were 16.440 and
+8.209 ms. The small shape gained no steady throughput from calibration
+and incurred more wall time during its first eight calls, which include
+candidate pipeline preparation. The rectangular shape chose regular in one trial.
+
+A separate 512-cube stream started with 24 new pairs containing a
+subnormal, then switched to new eligible pairs. Planning converged on
+classified execution ten requests after the switch in all three trials.
+The first 34 calls totaled 124.846 ms forced regular and 120.947 ms
+with planning. The ten calls after the switch totaled 38.395 and
+41.383 ms, respectively. Steady medians were 3.278 and 2.783 ms,
+with p90s of 4.880 and 5.498 ms. The forced and planned outputs
+across all cold trials made 405,949,440 word comparisons against the
+CPU result with zero mismatches. The generated hardware matrix fixture
+also passed with the current runtime.
+
+The runtime's local fault suite passed 375 cases, with 164 in the focused
+reuse and concurrency suite. These cover a worker accepting its next job
 while the prior completion still holds a submission reference, last-device
-release, rejected submissions, concurrent device loss, recording eviction,
-and resetting an arena while another submission holds storage. Linux
-sanitizer CI runs the focused suite. On macOS 27.0 both Apple and Nix Clang
-ThreadSanitizer binaries exited 139 before a standalone pthread smoke test
-entered application code.
+release, rejected submissions, recording eviction, and resetting an arena
+while another submission holds storage. The transfer fault cases cover
+device loss while invalidating or flushing host memory as a separate fence
+reports successful completion. Linux sanitizer CI runs the focused suite.
+On macOS 27.0 both Apple and Nix Clang ThreadSanitizer binaries exited
+139 before a standalone pthread smoke test entered application code.
 
 With the earlier threshold-based runtime, the native 1920 × 1536 Mandelbrot window
 presented 119.85–120.02 newly computed frames per second with display
