@@ -209,6 +209,22 @@ spirv.func @linea_f32_mul(%a: i32, %b: i32) -> i32 "None" attributes {sym_visibi
   %v19 = spirv.BitwiseOr %v16, %v18 : i32
   %v20 = spirv.IEqual %v15, %v6 : i32
   %v21 = spirv.Select %v20, %v12, %v15 : i1, i32
+  %v35 = spirv.BitwiseXor %a, %b : i32
+  %v36 = spirv.Constant -2147483648 : i32
+  %v37 = spirv.BitwiseAnd %v35, %v36 : i32
+  // Each finite operand is below 2^(effective exponent - 126).
+  // A sum of 102 bounds the product below 2^-150. Exponent 255
+  // keeps infinities and NaNs on the path that handles special values.
+  %exponent_sum = spirv.IAdd %v13, %v21 : i32
+  %zero_limit = spirv.Constant 102 : i32
+  %rounds_to_zero = spirv.ULessThanEqual %exponent_sum, %zero_limit : i32
+  spirv.mlir.selection {
+    spirv.BranchConditional %rounds_to_zero, ^zero, ^merge
+  ^zero:
+    spirv.ReturnValue %v37 : i32
+  ^merge:
+    spirv.mlir.merge
+  }
   %v22 = spirv.INotEqual %v10, %v6 : i32
   %v23 = spirv.FunctionCall @linea_f32_clz(%v10) : (i32) -> i32
   %v24 = spirv.Constant 8 : i32
@@ -222,9 +238,6 @@ spirv.func @linea_f32_mul(%a: i32, %b: i32) -> i32 "None" attributes {sym_visibi
   %v32 = spirv.Select %v29, %v31, %v6 : i1, i32
   %v33 = spirv.ShiftLeftLogical %v19, %v32 : i32, i32
   %v34 = spirv.ISub %v21, %v32 : i32
-  %v35 = spirv.BitwiseXor %a, %b : i32
-  %v36 = spirv.Constant -2147483648 : i32
-  %v37 = spirv.BitwiseAnd %v35, %v36 : i32
   %v38 = spirv.Constant 4095 : i32
   %v39 = spirv.BitwiseAnd %v27, %v38 : i32
   %v40 = spirv.Constant 12 : i32

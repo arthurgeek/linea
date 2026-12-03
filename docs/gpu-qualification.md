@@ -2029,3 +2029,73 @@ All seven 1920 × 1536 framebuffer captures matched the serial
 reference byte for byte. The focused shader transcript passed, as
 did the full GPU gate (448 steps) and GPU-disabled CPU gate (154
 steps).
+
+### Early signed zero in exact GPU multiplication
+
+The exact product can skip significand normalization and multiplication
+when the effective biased exponents sum to at most 102. The exponent
+for a zero or subnormal is treated as 1 for this bound. Each operand is
+strictly below 2^(effective exponent − 126), so the product magnitude
+is below 2^−150 and rounds to zero. The result uses the XOR of the operand
+sign bits. Encodings of NaNs and infinities lie outside the bound.
+
+The same M1 Pro Vulkan process alternated prior and candidate shader
+images, with resident buffers, 64-thread groups, four warmups and
+33 measured dispatches per image. Each dispatch ran the 64-step
+relaxation on 2,949,120 pairs. At index `i` the subnormal case uses
+magnitude bits `i + 1` and `1`, with the first operand's sign
+alternating. The normal case uses the same sign pattern and magnitude
+1.0 for both operands. Both images matched the CPU oracle at every
+index. The table shows medians of three trial medians from submission
+through completion.
+
+| Workload | Prior (ms) | Early signed zero (ms) |
+| --- | ---: | ---: |
+| Normal inputs, guarded-FMA | 0.831 | 0.825 |
+| Subnormal inputs, guarded-FMA | 36.952 | 21.395 |
+
+Another three paired guarded-FMA trials recorded the upper tail.
+Subnormal p90 fell from 36.982 to 21.423 ms. Normal p90 measured
+0.853 and 0.856 ms. The paired portable shader trials had the
+following medians across trials, with zero word mismatches.
+
+| Portable inputs | Prior median (ms) | Early zero median (ms) | Prior p90 (ms) | Early zero p90 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Normal | 54.636 | 55.062 | 54.687 | 55.111 |
+| Subnormal | 42.807 | 27.075 | 42.847 | 27.126 |
+
+A mixed input alternated normal and subnormal pairs within every
+workgroup, alternating the first operand's sign independently.
+Its guarded-FMA median fell from 37.633 to 22.235 ms, with p90
+falling from 37.684 to 22.287 ms. Its portable median increased
+from 54.625 to 55.088 ms, with p90 increasing from 54.683 to
+55.153 ms. All compared words matched.
+
+An alternative replaced the four partial significand products with
+one `OpUMulExtended` while preserving all 48 bits. It also matched
+every oracle word, but increased the subnormal completion median from
+36.952 to 40.022 ms in its paired trials, about 8%. The generated
+binary was smaller and took longer to run on the measured GPU. The
+exact path retains the partial products for cases that need them.
+
+The Metal sources translated by MoltenVK were captured and compiled
+directly with the recorded math mode, precision and language version.
+They retained the argument buffers and launch geometry. Three
+alternating direct Metal trials matched the CPU oracle and measured
+36.527 to 20.968 ms on device, and 36.900 to 21.335 ms from host
+submission preparation through completion. Most of the improvement
+therefore follows the shader to direct Metal. The optimized Vulkan
+and direct Metal completion medians were 21.395 and 21.335 ms.
+
+The unprofiled 1920 × 1536 window presented 119.958–120.006 newly
+computed FPS across the seven viewports with SDL synchronization off
+and 119.965–120.012 FPS with it on. Each viewport contributed 360
+successful presentations after six warmups on the 120 Hz panel.
+At maximum zoom the boundary measured 119.958 and 119.982 FPS, with
+presentation interval p90 values of 9.211 and 9.131 ms, respectively.
+
+All seven RGBA captures matched the serial renderer byte for byte.
+The focused shader transcript and the full GPU and GPU-disabled CPU
+gates passed (448 and 154 build steps). The software and selected
+arithmetic tests each checked 1,048,937 multiplication pairs with
+zero mismatches.

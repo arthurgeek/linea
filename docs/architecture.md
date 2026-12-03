@@ -2926,6 +2926,11 @@ each image.
 The integer reference normalizes significands with a highest-set-bit
 instruction. Subtracting its index from 31 gives the leading-zero count,
 including 32 when the input is zero and the instruction returns −1.
+Before multiplying significands, it can return signed zero when the
+sum of effective biased exponents is at most 102. Each finite operand
+is strictly below the next power of two, so the bound proves a product
+below half the smallest subnormal. Infinity and NaN encodings cannot
+pass the bound.
 General division uses the reference because Vulkan permits a larger error than
 correctly rounded binary32 division. Division by a signed power of two with a
 normal, exact reciprocal uses strict multiplication. Both operations round the
