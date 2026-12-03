@@ -5,6 +5,24 @@ const std = @import("std");
 
 pub const Profile = enum(u64) { software, guarded, preserve };
 
+pub const positive_product = "linea_f32_positive_product";
+
+pub fn writePositiveProduct(w: *std.Io.Writer) !void {
+    try w.writeAll(
+        \\spirv.func @
+    ++ positive_product ++
+        \\(%x: f32, %y: f32) -> f32 "None" attributes {sym_visibility = "private"} {
+        \\  %rounded = spirv.FMul %x, %y {no_contraction} : f32
+        \\  %bits = spirv.Bitcast %rounded : f32 to i32
+        \\  %mask = spirv.Constant 2147483647 : i32
+        \\  %positive_bits = spirv.BitwiseAnd %bits, %mask : i32
+        \\  %positive = spirv.Bitcast %positive_bits : i32 to f32
+        \\  spirv.ReturnValue %positive : f32
+        \\}
+        \\
+    );
+}
+
 pub const Observation = enum {
     none,
     zero_sign,
@@ -15,6 +33,28 @@ pub const Observation = enum {
             .none => "_unobserved",
             .zero_sign => "_unobserved_nan",
             .all => "",
+        };
+    }
+};
+
+pub const ProductSign = enum {
+    unknown,
+    positive,
+    negative,
+
+    pub fn negated(self: ProductSign) ProductSign {
+        return switch (self) {
+            .unknown => .unknown,
+            .positive => .negative,
+            .negative => .positive,
+        };
+    }
+
+    pub fn suffix(self: ProductSign, observation: Observation) []const u8 {
+        return switch (self) {
+            .unknown => observation.suffix(),
+            .positive => if (observation == .all) "_positive" else "_unobserved_nan_positive",
+            .negative => if (observation == .all) "_negative" else "_unobserved_nan_negative",
         };
     }
 };
@@ -163,7 +203,7 @@ pub fn writeHelpers(w: *std.Io.Writer, profile: Profile) !void {
         \\
     );
     for (std.enums.values(Operation)) |op| {
-        try writeNativeOperation(w, op, .all);
+        try writeNativeOperation(w, op, .all, .unknown);
         if (profile == .guarded) try writeGuardedOperation(w, op, "");
         try writeWordAdapter(w, profile, op);
     }
@@ -172,30 +212,44 @@ pub fn writeHelpers(w: *std.Io.Writer, profile: Profile) !void {
 
 const operation_signature = "(%x: f32, %y: f32) -> {s} \"None\" attributes {{sym_visibility = \"private\"}} {{\n";
 
-fn writeNativeOperation(w: *std.Io.Writer, op: Operation, observation: Observation) !void {
+fn writeNativeOperation(w: *std.Io.Writer, op: Operation, observation: Observation, product_sign: ProductSign) !void {
     const result = if (op.comparison()) "i1" else "f32";
-    try w.print("spirv.func @linea_native_f32_{s}{s}" ++ operation_signature, .{ @tagName(op), observation.suffix(), result });
+    try w.print("spirv.func @linea_native_f32_{s}{s}" ++ operation_signature, .{ @tagName(op), product_sign.suffix(observation), result });
     var returned: []const u8 = "result";
     if (op.comparison()) {
         try w.print("  %result = spirv.{s} %x, %y : f32\n", .{op.opcode()});
     } else {
-        try w.print("  %rounded = spirv.{s} %x, %y {{no_contraction}} : f32\n", .{op.opcode()});
+        if (product_sign == .positive) {
+            try w.writeAll("  %rounded = spirv.FunctionCall @" ++ positive_product ++ "(%x, %y) : (f32, f32) -> f32\n");
+        } else {
+            try w.print("  %rounded = spirv.{s} %x, %y {{no_contraction}} : f32\n", .{op.opcode()});
+        }
         returned = "rounded";
-        if (op == .mul and observation != .none) {
-            // Multiplication sets the XOR sign even on a zero result.
-            // Some drivers lose that sign despite the requested mode.
-            try writeOperandBits(w);
-            try w.writeAll(
-                \\  %bits = spirv.Bitcast %rounded : f32 to i32
-                \\  %sign_mask = spirv.Constant -2147483648 : i32
-                \\  %mag_mask = spirv.Constant 2147483647 : i32
-                \\  %signs = spirv.BitwiseXor %a, %b : i32
-                \\  %sign = spirv.BitwiseAnd %signs, %sign_mask : i32
-                \\  %magnitude = spirv.BitwiseAnd %bits, %mag_mask : i32
-                \\  %product_bits = spirv.BitwiseOr %magnitude, %sign : i32
-                \\  %product = spirv.Bitcast %product_bits : i32 to f32
-                \\
-            );
+        if (op == .mul and observation != .none and product_sign != .positive) {
+            // Some drivers lose the sign of a zero product. Set it
+            // directly when proven, otherwise reconstruct the XOR sign.
+            if (product_sign == .negative) {
+                try w.writeAll(
+                    \\  %bits = spirv.Bitcast %rounded : f32 to i32
+                    \\  %mask = spirv.Constant -2147483648 : i32
+                    \\  %product_bits = spirv.BitwiseOr %bits, %mask : i32
+                    \\  %product = spirv.Bitcast %product_bits : i32 to f32
+                    \\
+                );
+            } else {
+                try writeOperandBits(w);
+                try w.writeAll(
+                    \\  %bits = spirv.Bitcast %rounded : f32 to i32
+                    \\  %sign_mask = spirv.Constant -2147483648 : i32
+                    \\  %mag_mask = spirv.Constant 2147483647 : i32
+                    \\  %signs = spirv.BitwiseXor %a, %b : i32
+                    \\  %sign = spirv.BitwiseAnd %signs, %sign_mask : i32
+                    \\  %magnitude = spirv.BitwiseAnd %bits, %mag_mask : i32
+                    \\  %product_bits = spirv.BitwiseOr %magnitude, %sign : i32
+                    \\  %product = spirv.Bitcast %product_bits : i32 to f32
+                    \\
+                );
+            }
             returned = "product";
         }
         if (observation == .all) {
@@ -298,11 +352,13 @@ fn writeReplayOperation(w: *std.Io.Writer, op: Operation, suffix: []const u8) !v
 
 /// Denormal guards and exact fallback also apply when the result's NaN
 /// payload or zero sign is unobservable.
-pub fn writeUnobservedHelpers(w: *std.Io.Writer, profile: Profile, operation: []const u8, replay: bool, observation: Observation) !void {
+pub fn writeSpecializedHelpers(w: *std.Io.Writer, profile: Profile, operation: []const u8, replay: bool, observation: Observation, product_sign: ProductSign) !void {
     const op = std.meta.stringToEnum(Operation, operation).?;
-    std.debug.assert(profile != .software and !op.comparison() and observation != .all);
-    const suffix = observation.suffix();
-    try writeNativeOperation(w, op, observation);
+    std.debug.assert(profile != .software and !op.comparison());
+    std.debug.assert(observation != .all or product_sign != .unknown);
+    std.debug.assert(product_sign == .unknown or (op == .mul and observation != .none));
+    const suffix = product_sign.suffix(observation);
+    try writeNativeOperation(w, op, observation, product_sign);
     if (profile == .guarded) try writeGuardedOperation(w, op, suffix);
     if (replay) try writeReplayOperation(w, op, suffix);
     if (profile == .guarded and op == .mul) {

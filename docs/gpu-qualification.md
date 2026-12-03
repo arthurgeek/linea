@@ -1514,3 +1514,53 @@ The general-purpose sign repair accounts for most of the remaining
 shader cost on this workload. These are direct Metal controls. The
 production compiler still requires a sign-bit proof, including zero,
 before choosing the simpler repair.
+
+### Proven product signs in native Float32
+
+The device compiler tracks a product's sign bit independently of operand
+magnitude facts. Squaring proves a positive sign, including for negative
+zero. Multiplying a value with a proven sign by a signed literal can keep
+or flip that sign. Older native images set the known bit directly. The
+strict explicit-FMA images use positive zero as the addend for a product
+whose sign is proven positive. They round each written multiplication
+once and keep the existing denormal guards and NaN canonicalization.
+
+An absolute-value instruction after multiplication accelerated the normal
+recurrence, but it also slowed the subnormal workload even when used only
+in the magnitude-qualified replay arm. Running the translated shaders
+directly on Metal reproduced the penalty. Substituting positive-zero FMA
+in that arm preserved the normal improvement and brought subnormal
+device time from 43.374 ms back to 37.055 ms. Changing the representation
+of the normalization bit scan did not remove the absolute-value penalty.
+
+The production comparison used three alternating trials with the same
+64-thread workgroups and 2,949,120 elements. Times are the medians of
+each trial's median from submission through GPU completion. All result
+words matched the CPU oracle or the preceding production shader as
+applicable.
+
+| Workload | Before (ms) | After (ms) | Matched strict Metal (ms) |
+| --- | ---: | ---: | ---: |
+| Normal relaxation | 1.474 | 0.843 | 0.808 |
+| Subnormal relaxation | 37.503 | 36.984 | 37.299 |
+| Mandelbrot reset | 0.621 | 0.617 | — |
+| Mandelbrot 2,400× boundary | 1.686 | 1.682 | — |
+
+The normal Metal completion medians ranged from 0.754 to 0.928 ms.
+The Vulkan specialization measured 0.842–0.846 ms. The throughput
+comparison applies to this M1 Pro and workload. The preserving
+explicit-FMA image was validated as SPIR-V. Hardware execution of that
+profile still needs a device exposing the requisite denormal mode.
+
+The same compiler sustained 119.90–120.02 newly computed presentations
+per second with display synchronization off and 119.97–120.01 with it
+on. This used 360 measured frames in each of seven native 1920 × 1536
+viewports on the 120 Hz window. The maximum-zoom boundary measured
+119.97 FPS and 120.00 FPS respectively. These are presentation
+measurements, including generation, upload and presentation. They do not
+measure the ceiling on a faster display.
+
+All seven RGBA captures matched the serial renderer byte for byte with
+the checked allocator. The six focused shader transcripts passed.
+The GPU gate completed all 444 steps and the GPU-disabled CPU gate
+completed all 154 steps.

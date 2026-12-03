@@ -2914,7 +2914,15 @@ signs can reach returns, calls, bitcasts or addressable storage. It follows
 negation and all reachable stores to observed scalar slots. Addition,
 subtraction and multiplication can propagate a zero sign, and division can
 turn a zero sign into an infinity sign. Native helpers omit NaN canonicalization
-or multiplication sign repair only when their respective bits are unobservable.
+or multiplication sign repair when their respective bits are unobservable.
+A forward walk over private scalar slots also proves some products' signs
+from identical operands or known operand sign bits. This proof includes
+positive and negative zero and does not depend on a successful replay guard.
+Legacy native images set a proven sign with a bit operation. The strict FMA
+image uses a positive-zero addend when the product has a proven positive sign.
+It rounds that product once and yields positive zero when the product rounds
+to zero. NaN canonicalization and denormal checks follow the same rules in
+each image.
 The integer reference normalizes significands with a highest-set-bit
 instruction. Subtracting its index from 31 gives the leading-zero count,
 including 32 when the input is zero and the instruction returns −1.

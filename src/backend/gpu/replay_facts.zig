@@ -9,6 +9,11 @@ const LocalId = mir.LocalId;
 
 pub const CheckedOperands = enum(u2) { none, left, right, both };
 
+pub const Proof = struct {
+    operands: CheckedOperands = .none,
+    product_sign: arithmetic.ProductSign = .unknown,
+};
+
 pub const ExactBits = struct {
     operand: InstId,
     negate: bool = false,
@@ -101,6 +106,7 @@ const Sign = enum {
 const Bound = struct {
     minimum: u32 = 0,
     sign: Sign = .unknown,
+    sign_bit: arithmetic.ProductSign = .unknown,
 };
 
 fn constantBits(f: *const mir.Mir, value: InstId) ?u32 {
@@ -205,7 +211,7 @@ fn slotMinimums(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const Block
 
 /// Use the stronger entry predicate only when it removes additional
 /// arithmetic guards from the recurrence. Both analyses are linear walks.
-pub fn qualifyLoop(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId, inside: []const bool, parameters: []const bool) ![]CheckedOperands {
+pub fn qualifyLoop(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId, inside: []const bool, parameters: []const bool) ![]Proof {
     if (parameters.len == 0) return &.{};
     const slots = try slotMinimums(gpa, f, blocks, parameters);
     defer gpa.free(slots);
@@ -216,7 +222,7 @@ pub fn qualifyLoop(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const Bl
     for (blocks) |block| {
         if (!inside[block.index()]) continue;
         for (f.instsOf(block)) |inst| {
-            if (qualified[inst.index()] != .both or generic[inst.index()] == .both) continue;
+            if (qualified[inst.index()].operands != .both or generic[inst.index()].operands == .both) continue;
             switch (f.tagOf(inst)) {
                 .mul => removed += 1,
                 .add, .sub => if (addendParam(f, inst, parameters) == null) {
@@ -255,6 +261,7 @@ const Facts = struct {
             return .{
                 .minimum = if (magnitude == 0) magnitude_mask else magnitude,
                 .sign = if (bits & 0x80000000 == 0) .nonnegative else .nonpositive,
+                .sign_bit = if (bits & 0x80000000 == 0) .positive else .negative,
             };
         }
         return self.bounds[source.index()];
@@ -265,9 +272,10 @@ const Facts = struct {
         const entry = &self.bounds[source.index()];
         const minimum = @max(entry.minimum, known.minimum);
         const sign = if (known.sign == .unknown) entry.sign else known.sign;
-        if (entry.minimum == minimum and entry.sign == sign) return;
+        const sign_bit = if (known.sign_bit == .unknown) entry.sign_bit else known.sign_bit;
+        if (entry.minimum == minimum and entry.sign == sign and entry.sign_bit == sign_bit) return;
         try self.undo.append(self.allocator, .{ .bound = .{ .at = source, .old = entry.* } });
-        entry.* = .{ .minimum = minimum, .sign = sign };
+        entry.* = .{ .minimum = minimum, .sign = sign, .sign_bit = sign_bit };
     }
 
     fn setSlot(self: *Facts, slot: LocalId, source: InstId) !void {
@@ -284,7 +292,7 @@ const Facts = struct {
         };
     }
 
-    fn multiply(self: *Facts, f: *const mir.Mir, inst: InstId) !CheckedOperands {
+    fn multiply(self: *Facts, f: *const mir.Mir, inst: InstId) !Proof {
         const pair = f.binaryOf(inst);
         const lhs = self.bound(f, pair.lhs);
         const rhs = self.bound(f, pair.rhs);
@@ -315,8 +323,19 @@ const Facts = struct {
             .nonnegative
         else
             .nonpositive;
-        try self.record(inst, .{ .minimum = result_floor, .sign = result_sign });
-        return proven;
+        // A product's non-NaN sign is the XOR of its operand sign bits,
+        // including when the result rounds to zero. The sign of a NaN
+        // follows the separate canonicalization rule.
+        const sign_bit: arithmetic.ProductSign = if (self.origin(pair.lhs) == self.origin(pair.rhs))
+            .positive
+        else if (lhs.sign_bit == .unknown or rhs.sign_bit == .unknown)
+            .unknown
+        else if (lhs.sign_bit == rhs.sign_bit)
+            .positive
+        else
+            .negative;
+        try self.record(inst, .{ .minimum = result_floor, .sign = result_sign, .sign_bit = sign_bit });
+        return .{ .operands = proven, .product_sign = sign_bit };
     }
 
     /// Normal-or-zero operands moving in the same direction cannot cancel
@@ -339,12 +358,12 @@ const Facts = struct {
     }
 };
 
-/// Replay is admitted only for scalar locals with no addressable aliases.
+/// Analyze a body with private scalar slots.
 /// Follow unique incoming edges, stopping at joins and loop headers.
 /// Each block and instruction is visited once, with an undo log restoring
-/// path facts before visiting a sibling. Facts rely on the exact flag
-/// staying true. An earlier failed check already commits to exact replay.
-pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId, seed_minimums: []const ?u32) ![]CheckedOperands {
+/// path facts before visiting a sibling. Operand bounds rely on the exact
+/// flag staying true. Product signs hold independently of the guards.
+pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId, seed_minimums: []const ?u32) ![]Proof {
     const parents = try gpa.alloc(?BlockId, f.blocks.len);
     defer gpa.free(parents);
     @memset(parents, null);
@@ -372,9 +391,9 @@ pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockI
     const bounds = try gpa.alloc(Bound, f.insts.len);
     defer gpa.free(bounds);
     @memset(bounds, .{});
-    const proven = try gpa.alloc(CheckedOperands, f.insts.len);
+    const proven = try gpa.alloc(Proof, f.insts.len);
     errdefer gpa.free(proven);
-    @memset(proven, .none);
+    @memset(proven, .{});
     var facts: Facts = .{ .allocator = gpa, .slots = slots, .origins = origins, .bounds = bounds };
     defer facts.undo.deinit(gpa);
 
@@ -409,23 +428,28 @@ pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockI
                         if (exactBitsOf(f, inst)) |exact| {
                             // The bit operation accepts subnormals, so it proves no new bound.
                             var known = facts.bound(f, exact.operand);
-                            if (exact.negate) known.sign = known.sign.negated();
+                            if (exact.negate) {
+                                known.sign = known.sign.negated();
+                                known.sign_bit = known.sign_bit.negated();
+                            }
+                            if (exact.positive_zero and known.sign_bit == .negative) known.sign_bit = .unknown;
                             try facts.record(inst, known);
                         } else if (f.tagOf(inst) == .mul) {
                             proven[inst.index()] = try facts.multiply(f, inst);
                         } else {
-                            proven[inst.index()] = try facts.sum(f, inst);
+                            proven[inst.index()].operands = try facts.sum(f, inst);
                         }
                     },
                     .neg => if (f.typeOf(inst) == .f32) {
                         var known = facts.bound(f, f.unaryOf(inst));
                         known.sign = known.sign.negated();
+                        known.sign_bit = known.sign_bit.negated();
                         try facts.record(inst, known);
                     },
                     .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                         const pair = f.binaryOf(inst);
                         if (f.typeOf(pair.lhs) == .f32 and facts.bound(f, pair.lhs).minimum >= normal_minimum and
-                            facts.bound(f, pair.rhs).minimum >= normal_minimum) proven[inst.index()] = .both;
+                            facts.bound(f, pair.rhs).minimum >= normal_minimum) proven[inst.index()].operands = .both;
                     },
                     else => {},
                 };

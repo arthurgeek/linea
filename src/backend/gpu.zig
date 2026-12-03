@@ -90,6 +90,7 @@ const DeviceUsage = struct {
     helpers: std.EnumSet(Helper) = .initEmpty(),
     unobserved: std.EnumSet(Helper) = .initEmpty(),
     mul_observes_zero_sign: bool = false,
+    signed_products: std.EnumArray(arithmetic.ProductSign, std.EnumSet(arithmetic.Observation)) = .initFill(.initEmpty()),
     calls: std.AutoHashMapUnmanaged(FunctionId, void) = .empty,
 
     fn deinit(self: *DeviceUsage, gpa: std.mem.Allocator) void {
@@ -153,7 +154,7 @@ fn writeGuardedScale(w: *std.Io.Writer, n: u32, replay: bool, suffix: []const u8
     });
 }
 
-fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool, observed: arithmetic.Observation, checked_operands: replay_facts.CheckedOperands) !void {
+fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: InstId, helper: Helper, profile: Profile, replay: bool, observed: arithmetic.Observation, checked_operands: replay_facts.CheckedOperands, known_sign: arithmetic.ProductSign) !void {
     if (helper == .add or helper == .sub or helper == .mul) {
         if (replay_facts.exactBitsOf(f, inst)) |exact| return writeExactBits(w, inst, exact, profile, observed);
     }
@@ -181,12 +182,15 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
         .zero_sign
     else
         .none;
-    switch (observation) {
+    const product_sign = if (observation != .none) known_sign else .unknown;
+    if (product_sign != .unknown) {
+        usage.signed_products.getPtr(product_sign).insert(observation);
+    } else switch (observation) {
         .none => usage.unobserved.insert(helper),
         .zero_sign => usage.mul_observes_zero_sign = true,
         .all => {},
     }
-    const suffix = observation.suffix();
+    const suffix = product_sign.suffix(observation);
     const name = @tagName(helper);
     if (profile == .software) {
         try w.print("      %v{d} = spirv.FunctionCall @linea_f32_{s}(%v{d}, %v{d}) : (i32, i32) -> {s}\n", .{
@@ -232,10 +236,10 @@ fn nativeOperands(f: *const Mir, inst: InstId, helper: Helper, profile: Profile,
     return false;
 }
 
-fn checkedOperands(f: *const Mir, inst: InstId, checks: []const replay_facts.CheckedOperands, addends: []const bool) replay_facts.CheckedOperands {
+fn checkedOperands(f: *const Mir, inst: InstId, checks: []const replay_facts.Proof, addends: []const bool) replay_facts.CheckedOperands {
     const tag = f.tagOf(inst);
     if ((tag == .add or tag == .sub) and replay_facts.addendParam(f, inst, addends) != null) return .both;
-    return if (checks.len != 0) checks[inst.index()] else .none;
+    return if (checks.len != 0) checks[inst.index()].operands else .none;
 }
 
 fn writeHelperImports(w: *std.Io.Writer, helpers: std.EnumSet(Helper)) !void {
@@ -334,7 +338,7 @@ const ReplayLoop = struct {
     continue_when: bool,
     count: ?replay_induction.Count,
     qualified_addends: []const bool,
-    qualified_checks: []const replay_facts.CheckedOperands,
+    qualified_checks: []const replay_facts.Proof,
     poll_on_entry: bool = false,
 };
 
@@ -344,7 +348,7 @@ const Body = struct {
     indices: Ranges,
     addresses: []?Address,
     replay_loop: ?ReplayLoop = null,
-    replay_checks: ?[]const replay_facts.CheckedOperands = null,
+    replay_checks: ?[]const replay_facts.Proof = null,
     replay_mask_unchanged: bool = false,
     state: Visit = .visiting,
 
@@ -641,7 +645,7 @@ fn appendBlock(gpa: std.mem.Allocator, blocks: *std.ArrayList(BlockId), seen: []
 }
 
 /// The body's scalar lowering may poll the mask, but cannot set it.
-fn replayMaskUnchanged(plan: *const Plan, f: *const Mir, blocks: []const BlockId, checks: []const replay_facts.CheckedOperands, addends: []const bool, count: ?replay_induction.Count) bool {
+fn replayMaskUnchanged(plan: *const Plan, f: *const Mir, blocks: []const BlockId, checks: []const replay_facts.Proof, addends: []const bool, count: ?replay_induction.Count) bool {
     for (blocks) |block| for (f.instsOf(block)) |inst| {
         if (count) |counter| {
             if (inst == counter.condition or inst == counter.update) continue;
@@ -658,11 +662,22 @@ fn replayMaskUnchanged(plan: *const Plan, f: *const Mir, blocks: []const BlockId
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                 if (f.typeOf(f.binaryOf(inst).lhs) != .f32) continue;
-                if (!nativeOperands(f, inst, Helper.comparison(tag), .guarded, checks[inst.index()])) return false;
+                if (!nativeOperands(f, inst, Helper.comparison(tag), .guarded, checks[inst.index()].operands)) return false;
             },
             else => return false,
         }
     };
+    return true;
+}
+
+fn privateScalarSlots(f: *const Mir, blocks: []const BlockId) bool {
+    for (f.locals) |ty| if (!scalar(ty)) return false;
+    for (blocks) |block| {
+        for (f.instsOf(block)) |inst| switch (f.tagOf(inst)) {
+            .addr_of, .field_addr, .load_indirect, .store_indirect, .copy_value, .move_value, .check => return false,
+            else => {},
+        };
+    }
     return true;
 }
 
@@ -675,14 +690,7 @@ fn prepareReplay(plan: *Plan) !bool {
     for (plan.bodies.items) |id| {
         const f = plan.module.functionOf(id);
         const body = plan.functions.getPtr(id).?;
-        if (!scalar(f.return_type)) return false;
-        for (f.locals) |ty| if (!scalar(ty)) return false;
-        for (body.blocks) |block| {
-            for (f.instsOf(block)) |inst| switch (f.tagOf(inst)) {
-                .addr_of, .field_addr, .load_indirect, .store_indirect, .copy_value, .move_value, .check => return false,
-                else => {},
-            };
-        }
+        if (!scalar(f.return_type) or !privateScalarSlots(f, body.blocks)) return false;
         var flow = try control_flow.analyze(plan.gpa, f);
         defer flow.deinit(plan.gpa);
         const cycle = flow.cycle_edge orelse continue;
@@ -840,8 +848,14 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         }
         var ops = usage.unobserved.iterator();
         while (ops.next()) |helper|
-            try arithmetic.writeUnobservedHelpers(w, profile, @tagName(helper), replay, .none);
-        if (usage.mul_observes_zero_sign) try arithmetic.writeUnobservedHelpers(w, profile, "mul", replay, .zero_sign);
+            try arithmetic.writeSpecializedHelpers(w, profile, @tagName(helper), replay, .none, .unknown);
+        if (usage.mul_observes_zero_sign) try arithmetic.writeSpecializedHelpers(w, profile, "mul", replay, .zero_sign, .unknown);
+        if (usage.signed_products.get(.positive).count() != 0) try arithmetic.writePositiveProduct(w);
+        for ([_]arithmetic.ProductSign{ .positive, .negative }) |sign| {
+            var observations = usage.signed_products.get(sign).iterator();
+            while (observations.next()) |observation|
+                try arithmetic.writeSpecializedHelpers(w, profile, "mul", replay, observation, sign);
+        }
     }
     if (projection) |view| {
         if (launch and kind != .matmul) try usage.calls.put(gpa, root, {});
@@ -1109,10 +1123,14 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
     const observed: []const arithmetic.Observation = if (profile == .software) &.{} else try observedFloatBits(gpa, f, body.blocks);
     defer if (profile != .software) gpa.free(observed);
     const bounded_checks = if (version == .qualified) body.replay_loop.?.qualified_checks else &.{};
-    const cached_checks: ?[]const replay_facts.CheckedOperands = if (bounded_checks.len != 0) bounded_checks else body.replay_checks;
-    const owned_checks = if (replay and cached_checks == null) try replay_facts.analyze(gpa, f, body.blocks, &.{}) else &.{};
+    const cached_checks: ?[]const replay_facts.Proof = if (bounded_checks.len != 0) bounded_checks else body.replay_checks;
+    const owned_checks = if (cached_checks == null and profile != .software and (replay or privateScalarSlots(f, body.blocks)))
+        try replay_facts.analyze(gpa, f, body.blocks, &.{})
+    else
+        &.{};
     defer gpa.free(owned_checks);
-    const checked_operands = if (replay) cached_checks orelse owned_checks else &.{};
+    const proofs = cached_checks orelse owned_checks;
+    const checked_operands = if (replay) proofs else &.{};
     const poll_header = replay and !(version == .qualified and body.replay_loop.?.poll_on_entry);
     const counter = if (replay and body.replay_loop != null) body.replay_loop.?.count else null;
     try w.writeAll("    func.func ");
@@ -1214,7 +1232,8 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     if (f.typeOf(inst) == .f32) {
                         const op = Helper.arithmetic(f.tagOf(inst));
                         const checked = checkedOperands(f, inst, checked_operands, qualified_addends);
-                        try writeHelperCall(w, usage, f, inst, op, profile, replay, if (profile == .software) .all else observed[n], checked);
+                        const sign = if (profile != .software and proofs.len != 0) proofs[n].product_sign else .unknown;
+                        try writeHelperCall(w, usage, f, inst, op, profile, replay, if (profile == .software) .all else observed[n], checked, sign);
                     } else {
                         const op = switch (f.tagOf(inst)) {
                             .add => "addi",
@@ -1280,7 +1299,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const binary = f.binaryOf(inst);
                     const name = @tagName(f.tagOf(inst))[4..];
                     if (f.typeOf(binary.lhs) == .f32) {
-                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay, .all, if (replay) checked_operands[n] else .none);
+                        try writeHelperCall(w, usage, f, inst, Helper.comparison(f.tagOf(inst)), profile, replay, .all, if (replay) checked_operands[n].operands else .none, .unknown);
                     } else {
                         try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs), profile) });
                     }
