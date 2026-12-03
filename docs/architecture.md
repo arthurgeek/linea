@@ -3082,6 +3082,19 @@ by a literal of magnitude at least one also retains the operand's lower
 bound. These facts hold while the exact flag is true. A failed earlier
 check still triggers the same exact replay.
 
+A bounded scalar entry can also prove a complete invocation on a
+Float32 lattice. One magnitude check on each entry operand establishes
+the initial lattice and a lower bound on nonzero finite values.
+Constants, private slots, joins and acyclic scalar callees propagate
+both facts. Multiplication combines the operand spacings and
+magnitude bounds. Addition and subtraction use the finer operand
+spacing to allow for cancellation. The counter update must dominate
+every backedge before the analysis uses the iteration limit.
+The analysis has a fixed work budget and requires every floating
+operation to exclude subnormal effects. A successful proof emits a
+native body reached by the entry check. Other input lanes take the
+existing guarded and exact paths.
+
 The host embeds immutable kernel descriptors. Each has the portable image
 address, length and operation kind. A tagged kind adds two address/length
 pairs for the guarded and full native images. On device creation the runtime

@@ -1958,8 +1958,8 @@ of an integer counter gave 0.084 ms without guards and 0.431 ms
 with them. All four controls agreed with the CPU. The guarded Metal
 completion medians were 0.650–0.663 ms, close to Linea's 0.638–0.641 ms
 in those trials. The remaining normal-input gap is therefore dominated
-by checking general Float32 inputs in the loop. The current GPU
-image does not specialize the loop to this input domain.
+by checking general Float32 inputs in the loop. The GPU image used
+in those trials did not specialize the loop to this input domain.
 
 The focused composition and NaN-observation transcripts passed. The
 full GPU gate passed 446 steps and the GPU-disabled CPU gate passed
@@ -1975,3 +1975,57 @@ from 117.93 to 119.88 FPS. The two binaries' Mach-O sections,
 including machine code, embedded shaders and data, were byte-identical.
 The runtime archives also had identical hashes. The measured cadence
 variation occurred with identical renderer instructions and shaders.
+
+### Entry range proof for counted device loops
+
+The compiler can prove that qualifying inputs stay on a Float32 lattice
+coarse enough to exclude subnormal operands and results throughout a
+bounded loop. One check per input selects a native body that retains
+separate rounding and the required NaN and signed-zero behavior. Other
+inputs use the existing guarded and exact replay bodies. The proof
+requires the counter update to dominate every backedge.
+
+The same composed threshold workload, inputs and timing boundaries
+were used for three paired Vulkan trials and three matched strict
+Metal trials. The Vulkan pairs held the buffers and runtime fixed and
+alternated shader images. The table reports medians across trials.
+Every measured image matched the CPU oracle at every index.
+
+| Input pairs | Prior Vulkan median (ms) | Qualified Vulkan median (ms) | Qualified Vulkan in Metal comparison (ms) | Strict Metal median (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 65,539 normal | 0.308 | 0.276 | 0.273 | 0.240 |
+| 65,539 mixed | 0.459 | 0.453 | 0.426 | 0.373 |
+| 1,048,576 normal | 0.673 | 0.420 | 0.397 | 0.319 |
+| 1,048,576 mixed | 2.758 | 2.839 | 2.932 | 2.671 |
+
+For one million normal pairs, the qualified shader cut median
+completion time by 38%, with a p90 of 0.751 ms vs. 1.197 ms in
+the paired trials. The million-pair mixed case paid about 3% more
+at the median and p90. In the strict Metal comparison, Linea's
+median overhead was 24% for the million normal pairs and 10% for
+the million mixed pairs. The threshold shader grew from 15,628 to
+17,660 bytes. The Mandelbrot window's machine code and embedded
+shader data were byte-identical before and after the change.
+
+The old and new Retina presentation harness executables and their
+runtime archives were byte-identical. Two trials per build and
+synchronization setting ran in old–new–new–old order on the 120 Hz
+panel. For each viewport, 360 successful presentations of newly
+computed frames were timed after six warmups. Profiling was off.
+
+| SDL synchronization | Old range (FPS) | New range (FPS) | Old maximum-zoom boundary (FPS) | New maximum-zoom boundary (FPS) |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 112.08–120.02 | 118.89–120.03 | 120.00–120.01 | 119.96–120.00 |
+| On | 117.51–120.03 | 113.31–120.03 | 117.58–120.03 | 119.27–119.34 |
+
+The lowest unsynchronized trial came from the old executable at an
+intermediate zoom. The same executable reached 120.02 FPS at that
+viewport in its other trial. Its lower result included eight
+presentation intervals above 16.67 ms, with a longest interval of
+49.9 ms. These trials show that presentation stalls can change the
+reported cadence with identical executable code.
+
+All seven 1920 × 1536 framebuffer captures matched the serial
+reference byte for byte. The focused shader transcript passed, as
+did the full GPU gate (448 steps) and GPU-disabled CPU gate (154
+steps).

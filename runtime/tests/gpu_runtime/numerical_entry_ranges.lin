@@ -1,0 +1,57 @@
+import std.gpu
+
+fn scaled(value: Float32, gain: Float32) -> Float32 {
+    value * gain
+}
+
+fn above(value: Float32) -> Bool {
+    value > 0.75
+}
+
+fn bounded(initial: Float32, gain: Float32) -> Float32 {
+    var value = initial
+    var hits = Float32(0.0)
+    var step = Float32(0.0)
+    while step < 32.0 {
+        if above(scaled(value, gain)) {
+            hits += 1.0
+        }
+        value = value * 0.875 + 0.0625
+        step += 1.0
+    }
+    hits
+}
+
+fn unchecked_backedge(initial: Float32, gain: Float32) -> Float32 {
+    var value = initial
+    var step = Float32(0.0)
+    while step < 32.0 {
+        value = value * 0.875 + 0.0625
+        if value > 2.0 && value < 128.0 {
+            continue
+        }
+        step += 1.0
+    }
+    scaled(value, gain)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let xs = [Float32(1.5), -1.25, -0.0, Float32.from_bits(1), Float32.from_bits(1065353215), Float32.from_bits(2139095040), Float32.from_bits(2139095041), 64.0]
+    let ys = [Float32(1.75), -1.5, 4.0, Float32.from_bits(2139095039), 0.5, 0.0, 1.0, -2.0]
+    defer let device = gpu.Device.open()?
+    defer let first = device.upload(xs.as_slice(), [UInt64(xs.length())])?
+    defer let second = device.upload(ys.as_slice(), [UInt64(ys.length())])?
+    defer let answers = first.zip_with(second, bounded)?
+    defer let words = gpu.download(answers)?
+    defer let checks = first.zip_with(second, unchecked_backedge)?
+    defer let other = gpu.download(checks)?
+    for i in UInt64(0)..xs.length() {
+        if words[i].to_bits() != bounded(xs[i], ys[i]).to_bits() {
+            return .Ok(1)
+        }
+        if other[i].to_bits() != unchecked_backedge(xs[i], ys[i]).to_bits() {
+            return .Ok(2)
+        }
+    }
+    .Ok(0)
+}
