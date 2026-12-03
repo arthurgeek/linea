@@ -7577,14 +7577,19 @@ comparisons, Boolean operations, local loads and stores, conditionals, loops,
 early returns and statically named calls whose complete reachable call graph
 is admitted. Float32 and UInt32 bit reinterpretations preserve every bit.
 Internal helpers can pass, return and compare the resulting UInt32 values.
-Internal
-helpers may accept fixed Float32 arrays or fixed matrices by read or sink and
-return them by value. Arguments are independent copies; results use caller-owned
-storage. Parameters that require a stable address remain outside admission
+Internal helpers may accept fixed Float32 or UInt32 arrays and fixed Float32
+matrices by read or sink and return them by value. Each argument is an
+independent copy. Results use caller-owned storage. Parameters that require
+a stable address remain outside admission
 ([ADR 0316](adr/0316-device-aggregate-calls-use-independent-caller-storage.md)).
-Local fixed Float32 arrays admit scalar operations and copies when device
-admission proves word alignment and containment within their originating
-allocation. Compiler-generated counted index loops retain independently checked
+Local fixed Float32 and UInt32 arrays admit loads, stores and copies when
+device admission proves word alignment, matching element storage and
+containment within the originating allocation. A UInt32 index converted to
+UInt64 retains its exact value in a single device word. Later arithmetic and
+index checks still require independent range proofs. A nonempty fixed UInt32
+array constant can be indexed from read-only device storage under the same
+proof. Reading an array or subarray by value makes an independent copy.
+Compiler-generated counted index loops retain independently checked
 MIR witnesses; their UInt64 values use a narrower device representation only
 where exact ranges prove it preserves the value. Unproved indexes, narrowing
 overflow and unresolved copy overlap refuse admission

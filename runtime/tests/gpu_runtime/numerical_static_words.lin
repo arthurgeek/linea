@@ -1,0 +1,30 @@
+import std.gpu
+
+let table: [[UInt32; 4]; 2] = [[0, 2147483648, 4278190080, UInt32.max], [31, 37, 41, 43]]
+
+fn read_copied(row: [UInt32; 4], bits: UInt32) -> UInt32 {
+    row[UInt64(bits) % 4]
+}
+
+fn classify(left: Float32, right: Float32) -> UInt32 {
+    if (right + left) < 0.0 {
+        return read_copied(table[1], left.to_bits())
+    }
+    table[0][UInt64(left.to_bits()) % 4]
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let bits = [Float32.from_bits(0), Float32.from_bits(1), Float32.from_bits(2), Float32.from_bits(4294967295)]
+    let modes = [-1.0, 0.0, -1.0, 0.0]
+    defer let device = gpu.Device.open()?
+    defer let indices = device.upload(bits.as_slice(), [UInt64(4)])?
+    defer let selectors = device.upload(modes.as_slice(), [UInt64(4)])?
+    defer let image = gpu.zip_with_words(indices, selectors, classify)?
+    defer let output = gpu.download_words(image)?
+    for i in UInt64(0)..bits.length() {
+        if output[i] != classify(bits[i], modes[i]) {
+            return .Ok(1)
+        }
+    }
+    .Ok(0)
+}

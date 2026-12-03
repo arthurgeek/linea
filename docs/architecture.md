@@ -2983,6 +2983,19 @@ its presence, and a nonempty right subtree implies a nonempty left
 sibling. The tree keeps its synchronization and skips absent inputs
 without a shared presence array or a synthetic identity.
 
+Fixed Float32 and UInt32 arrays use the same private aggregate ABI. A buffer's
+element type determines its device memref type. Address proofs check that a
+load, store or copy uses that element representation and remains aligned and
+within the originating buffer. The range proof can encode an exact UInt32 to
+UInt64 conversion in one device word, including when a subsequent bounded
+operation uses it as an array index.
+
+Dense, nonempty UInt32 array constants use their verified MIR static layout
+as a module-scope SPIR-V initializer. The emitter writes each referenced static
+once per image, and a checked lookup addresses it directly. An aggregate read
+by value still copies into function storage. The address proof excludes
+writes into the static even though its SPIR-V storage class is Private.
+
 Whole-array Float32 arithmetic uses ordinary scalar MIR and the same private
 storage and aggregate call ABI. Device admission checks the generated counted
 loop and its index witnesses, scalar operations, and the source and destination

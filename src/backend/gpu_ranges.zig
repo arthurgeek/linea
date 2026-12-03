@@ -86,8 +86,14 @@ pub const Ranges = struct {
             },
             .check => blk: {
                 const check = mir.checkOf(id);
+                if (mir.resultRoleOf(check.value) != .value) break :blk null;
+                if (check.kind == .conversion_out_of_range and ty == .u64 and mir.typeOf(check.value) == .u32) {
+                    // A UInt32-to-UInt64 conversion is exact in one device word.
+                    if (mir.tagOf(check.value) == .constant) break :blk Interval.constant(@intCast(mir.constantOf(check.value)));
+                    break :blk .{ .min = 0, .max = std.math.maxInt(u32) };
+                }
                 const value = self.at(check.value, id) orelse break :blk null;
-                if (value.empty or mir.resultRoleOf(check.value) != .value or ty != mir.typeOf(check.value)) break :blk null;
+                if (value.empty or ty != mir.typeOf(check.value)) break :blk null;
                 const proven = switch (check.kind) {
                     // An exact UInt32 interval is also an exact UInt64 result.
                     .overflow, .conversion_out_of_range => ty == .u64,

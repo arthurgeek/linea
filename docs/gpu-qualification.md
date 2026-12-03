@@ -2247,10 +2247,47 @@ and 33 measured dispatches per trial. Normal-input dispatch and completion
 medians were 0.799–0.812 ms for Float32 and 0.795–0.808 ms for UInt32.
 Subnormal-input medians were 8.442–8.448 ms and 8.440–8.450 ms respectively.
 Every result matched the scalar oracle bit for bit in all six trials.
-Checked numerical conversion and device table lookup remain prerequisites
-for using this path to produce Mandelbrot pixel colors.
+Mandelbrot still needs a proved conversion from its Float32 escape counts
+to index the device table qualified below.
 
 All seven checked-runtime Mandelbrot captures matched the serial renderer
 byte for byte. The GPU qualification passed 450 steps, including the 198
 runtime failure and lifetime cases. The GPU-disabled CPU gate passed 154
 steps.
+
+### Checked device word tables
+
+An unrelated calibration kernel mapped 2,949,120 pairs of raw 32-bit input
+words through a 65-entry UInt32 table. It took the remainder of each
+input modulo 65, then the remainder of their sum, and indexed the table.
+Both implementations used 64-thread workgroups, resident inputs and reusable
+output buffers. Timing starts before submission and ends when the same
+caller-owned host buffer holds the completed output. Six warmups preceded
+65 measured frames per path and trial. The order of Vulkan and direct Metal
+rotated across trials. Every warmup and measured frame matched an independent
+CPU calculation.
+
+| Implementation | Median across three trials (ms) | Trial p90 range (ms) |
+| --- | ---: | ---: |
+| Linea, local table initialized by each invocation | 4.320 | 4.341–5.183 |
+| Linea, module constant table | 0.845 | 0.860–0.996 |
+| Matched direct Metal constant table | 0.779 | 0.799–0.866 |
+
+The module constant uses the checked MIR static layout as a shader initializer.
+The captured MoltenVK shader accessed that table in Metal constant storage.
+The static lookup was 5.1× faster than the local table, and its matched
+end-to-end median was 8.5% above Metal's. It used only bit reinterpretation
+and integer arithmetic, so the comparison required no floating-point
+approximation. The validation case also checks a nested table lookup and an
+independent subarray copy on hardware. The dynamic lookup cases exercise
+all arithmetic profiles and reject a function with an unproved index.
+
+These measurements omit upload to a display texture and presentation.
+The Mandelbrot renderer still consumes Float32 counts on the host.
+The existing renderer emitted the same 11 SPIR-V images byte for byte and
+all seven 1920 × 1536 captures matched the serial renderer. Over 360 newly
+computed presentations per viewport on the 120 Hz display, the rate was
+119.785–120.016 FPS with SDL synchronization off and 119.705–120.030 FPS
+with it on. The maximum-zoom boundary reached 119.974 and 119.960 FPS,
+respectively. The GPU gate passed 452 steps and the GPU-disabled CPU gate
+passed 154.

@@ -95,9 +95,11 @@ const DeviceUsage = struct {
     mul_observes_zero_sign: bool = false,
     signed_products: std.EnumArray(arithmetic.ProductSign, std.EnumSet(arithmetic.Observation)) = .initFill(.initEmpty()),
     calls: std.AutoHashMapUnmanaged(FunctionId, void) = .empty,
+    statics: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
 
     fn deinit(self: *DeviceUsage, gpa: std.mem.Allocator) void {
         self.calls.deinit(gpa);
+        self.statics.deinit(gpa);
     }
 };
 
@@ -295,13 +297,15 @@ const Buffer = union(enum) {
     local: LocalId,
     returned: InstId,
     argument: struct { call: InstId, index: u32 },
+    static: u32,
     output,
 
-    fn ty(self: Buffer, f: *const Mir) TypeId {
+    fn ty(self: Buffer, module: *const Module, f: *const Mir) TypeId {
         return switch (self) {
             .local => |local| f.locals[local.index()],
             .returned => |call| f.typeOf(call),
             .argument => |arg| f.typeOf(f.callOf(arg.call).args[arg.index]),
+            .static => |index| module.statics[index].ty,
             .output => f.return_type,
         };
     }
@@ -311,6 +315,7 @@ const Buffer = union(enum) {
             .local => |local| try w.print("%s{d}", .{local.index()}),
             .returned => |call| try w.print("%r{d}", .{call.index()}),
             .argument => |arg| try w.print("%arg{d}_{d}", .{ arg.call.index(), arg.index }),
+            .static => unreachable,
             .output => try w.writeAll("%result"),
         }
     }
@@ -321,13 +326,15 @@ const Address = struct {
 
     fn fits(self: Address, module: *const Module, f: *const Mir, ty: TypeId) bool {
         const words = numericWords(module, ty) orelse return false;
-        const capacity = module.layoutOf(self.buffer.ty(f)).size;
+        const storage = self.buffer.ty(module, f);
+        if (numericElement(module, ty) != numericElement(module, storage)) return false;
+        const capacity = module.layoutOf(storage).size;
         return !self.offset.empty and self.offset.alignment >= 2 and
             @as(u64, self.offset.max) + @as(u64, words) * 4 <= capacity;
     }
 
     fn canCopy(source: Address, destination: Address, module: *const Module, f: *const Mir, ty: TypeId) bool {
-        if (!source.fits(module, f, ty) or !destination.fits(module, f, ty)) return false;
+        if (destination.buffer == .static or !source.fits(module, f, ty) or !destination.fits(module, f, ty)) return false;
         const bytes = module.layoutOf(ty).size;
         if (bytes == 0 or !std.meta.eql(source.buffer, destination.buffer)) return true;
         const a = source.offset;
@@ -368,15 +375,17 @@ const Body = struct {
     }
 };
 
-fn numericWords(module: *const Module, ty: TypeId) ?u32 {
-    if (ty == .f32) return 1;
+fn numericElement(module: *const Module, ty: TypeId) ?TypeId {
     if (module.types.matrixInfo(ty)) |matrix| {
-        if (matrix.element != .f32) return null;
-    } else {
-        var element = ty;
-        while (module.types.get(element) == .array) element = module.types.get(element).array.element;
-        if (element != .f32) return null;
+        return if (matrix.element == .f32) .f32 else null;
     }
+    var element = ty;
+    while (module.types.get(element) == .array) element = module.types.get(element).array.element;
+    return if (element == .f32 or element == .u32) element else null;
+}
+
+fn numericWords(module: *const Module, ty: TypeId) ?u32 {
+    _ = numericElement(module, ty) orelse return null;
     const layout = module.layoutOf(ty);
     if (layout.too_wide or layout.size % 4 != 0) return null;
     return layout.size / 4;
@@ -387,7 +396,7 @@ fn aggregate(module: *const Module, ty: TypeId) bool {
 }
 
 fn writeBufferType(w: *std.Io.Writer, module: *const Module, ty: TypeId, profile: Profile) !void {
-    const element = if (aggregate(module, ty)) TypeId.f32 else ty;
+    const element = numericElement(module, ty) orelse ty;
     try w.print("memref<{d}x{s}, #spirv.storage_class<Function>>", .{ slotWords(module, ty), storageScalarType(element, profile) });
 }
 
@@ -423,6 +432,9 @@ fn addressFacts(gpa: std.mem.Allocator, module: *const Module, f: *const Mir, ra
             },
             .call => if (aggregate(module, f.typeOf(inst))) {
                 address.* = .{ .buffer = .{ .returned = inst } };
+            },
+            .static_addr => if (aggregate(module, f.typeOf(inst)) and numericElement(module, f.typeOf(inst)) == .u32) {
+                address.* = .{ .buffer = .{ .static = f.staticOf(inst) } };
             },
             .field_addr => {
                 const field = f.fieldAddrOf(inst);
@@ -468,6 +480,7 @@ const Plan = struct {
     module: *const Module,
     functions: std.AutoHashMapUnmanaged(FunctionId, Body) = .empty,
     bodies: std.ArrayList(FunctionId) = .empty,
+    checked_statics: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     fn deinit(self: *Plan) void {
         var bodies = self.functions.valueIterator();
@@ -476,6 +489,7 @@ const Plan = struct {
         }
         self.functions.deinit(self.gpa);
         self.bodies.deinit(self.gpa);
+        self.checked_statics.deinit(self.gpa);
     }
 
     fn admits(self: *Plan, root: FunctionId) std.mem.Allocator.Error!bool {
@@ -512,6 +526,18 @@ const Plan = struct {
         var owned = body;
         errdefer owned.deinit(self.gpa);
         try self.functions.put(self.gpa, id, body);
+    }
+
+    fn admitsStatic(self: *Plan, index: u32) !bool {
+        if (self.checked_statics.contains(index)) return true;
+        const data = self.module.statics[index];
+        const words = numericWords(self.module, data.ty) orelse return false;
+        if (words == 0 or data.parts.len != words) return false;
+        for (data.parts, 0..) |part, word| {
+            if (part.offset != word * 4 or part.ty != .u32 or part.value != .constant) return false;
+        }
+        try self.checked_statics.put(self.gpa, index, {});
+        return true;
     }
 
     fn prepare(self: *Plan, id: FunctionId) std.mem.Allocator.Error!?Body {
@@ -580,14 +606,17 @@ const Plan = struct {
                     if (!scalar(ty) and (ty != .u64 or indices.at(operands.lhs, inst) == null or indices.at(operands.rhs, inst) == null)) return null;
                 },
                 .addr_of, .field_addr => if (addresses[inst.index()] == null) return null,
+                .static_addr => if (addresses[inst.index()] == null or !try self.admitsStatic(f.staticOf(inst))) return null,
                 .load_indirect => {
                     const address = addresses[f.unaryOf(inst).index()] orelse return null;
-                    if (f.typeOf(inst) != .f32 or !address.fits(self.module, f, .f32)) return null;
+                    const ty = f.typeOf(inst);
+                    if (!scalar(ty) or !address.fits(self.module, f, ty)) return null;
                 },
                 .store_indirect => {
                     const pair = f.binaryOf(inst);
                     const address = addresses[pair.lhs.index()] orelse return null;
-                    if (f.typeOf(inst) != .f32 or !valueOfType(f, pair.rhs, .f32) or !address.fits(self.module, f, .f32)) return null;
+                    const ty = f.typeOf(inst);
+                    if (address.buffer == .static or !scalar(ty) or !valueOfType(f, pair.rhs, ty) or !address.fits(self.module, f, ty)) return null;
                 },
                 .copy_value, .move_value => {
                     const pair = f.binaryOf(inst);
@@ -873,6 +902,16 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         if (projection) |view| {
             if (!view.definitions[id.index()]) continue;
         }
+        const f = module.functionOf(id);
+        for (plan.functions.get(id).?.blocks) |block| for (f.instsOf(block)) |inst| {
+            if (f.tagOf(inst) == .static_addr) try usage.statics.put(gpa, f.staticOf(inst), {});
+        };
+    }
+    for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
+    for (plan.bodies.items) |id| {
+        if (projection) |view| {
+            if (!view.definitions[id.index()]) continue;
+        }
         try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, .ordinary, observed_bits.get(id) orelse &.{});
     }
     if (replay) {
@@ -969,6 +1008,30 @@ fn writeGlobals(w: *std.Io.Writer, kind: Kind) !void {
     });
 }
 
+fn writeStaticTable(w: *std.Io.Writer, module: *const Module, index: u32) !void {
+    const parts = module.statics[index].parts;
+    // MLIR gives the initializer a symbol through the specialization constant
+    // operations. There are no SpecId decorations or runtime overrides.
+    for (parts, 0..) |part, word| {
+        const bits: i32 = @bitCast(@as(u32, @intCast(part.value.constant)));
+        try w.print("    spirv.SpecConstant @linea_word{d}_{d} = {d} : i32\n", .{ index, word, bits });
+    }
+    try w.print("    spirv.SpecConstantComposite @linea_words{d} (", .{index});
+    for (0..parts.len) |word| {
+        if (word != 0) try w.writeAll(", ");
+        try w.print("@linea_word{d}_{d}", .{ index, word });
+    }
+    try w.print(") : !spirv.array<{d} x i32>\n", .{parts.len});
+    try w.print("    spirv.GlobalVariable @linea_table{d} initializer(@linea_words{d}) : !spirv.ptr<!spirv.array<{d} x i32>, Private>\n", .{ index, index, parts.len });
+}
+
+fn writeStaticRead(w: *std.Io.Writer, module: *const Module, table: u32, prefix: []const u8, index: []const u8, result: []const u8) !void {
+    const words = module.statics[table].parts.len;
+    try w.print("      %{s}_base = spirv.mlir.addressof @linea_table{d} : !spirv.ptr<!spirv.array<{d} x i32>, Private>\n", .{ prefix, table, words });
+    try w.print("      %{s}_p = spirv.AccessChain %{s}_base[%{s}] : !spirv.ptr<!spirv.array<{d} x i32>, Private>, i32 -> !spirv.ptr<i32, Private>\n", .{ prefix, prefix, index, words });
+    try w.print("      %{s} = spirv.Load \"Private\" %{s}_p : i32\n", .{ result, prefix });
+}
+
 /// SPIR-V conversion preserves the unprefixed linkage attribute. An ordinary
 /// external func without this would become an invalid external spirv.func.
 fn writeDeclaration(w: *std.Io.Writer, module: *const Module, id: FunctionId, projection: ?Projection) !void {
@@ -1008,14 +1071,24 @@ fn writeBufferCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, pref
     try w.print("      %{s}_count = arith.constant {d} : index\n      scf.for %{s}_i = %slot_index to %{s}_count step %index_one {{\n", .{ prefix, words, prefix, prefix });
     try w.print("        %{s}_from = arith.addi %{s}, %{s}_i : index\n", .{ prefix, if (source_offset != null) try std.fmt.bufPrint(&source_name, "{s}_src", .{prefix}) else "slot_index", prefix });
     try w.print("        %{s}_to = arith.addi %{s}, %{s}_i : index\n", .{ prefix, if (destination_offset != null) try std.fmt.bufPrint(&destination_name, "{s}_dst", .{prefix}) else "slot_index", prefix });
-    try w.print("        %{s}_value = memref.load ", .{prefix});
-    try source.write(w);
-    try w.print("[%{s}_from] : ", .{prefix});
-    try writeBufferType(w, module, source.ty(f), profile);
-    try w.print("\n        memref.store %{s}_value, ", .{prefix});
+    if (source == .static) {
+        var index_name: [96]u8 = undefined;
+        var result_name: [96]u8 = undefined;
+        const index = try std.fmt.bufPrint(&index_name, "{s}_word", .{prefix});
+        const result = try std.fmt.bufPrint(&result_name, "{s}_value", .{prefix});
+        try w.print("        %{s} = arith.index_castui %{s}_from : index to i32\n", .{ index, prefix });
+        try writeStaticRead(w, module, source.static, prefix, index, result);
+    } else {
+        try w.print("        %{s}_value = memref.load ", .{prefix});
+        try source.write(w);
+        try w.print("[%{s}_from] : ", .{prefix});
+        try writeBufferType(w, module, source.ty(module, f), profile);
+        try w.writeByte('\n');
+    }
+    try w.print("        memref.store %{s}_value, ", .{prefix});
     try destination.write(w);
     try w.print("[%{s}_to] : ", .{prefix});
-    try writeBufferType(w, module, destination.ty(f), profile);
+    try writeBufferType(w, module, destination.ty(module, f), profile);
     try w.writeAll("\n      }\n");
 }
 
@@ -1227,7 +1300,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                         try w.print("      %v{d} = arith.{s} %v{d}, %v{d} : i32\n", .{ n, op, binary.lhs.index(), binary.rhs.index() });
                     }
                 },
-                .addr_of => try w.print("      %a{d} = arith.constant 0 : i32\n", .{n}),
+                .addr_of, .static_addr => try w.print("      %a{d} = arith.constant 0 : i32\n", .{n}),
                 .field_addr => {
                     const field = f.fieldAddrOf(inst);
                     try w.print("      %words{d} = arith.divui %v{d}, %word_bytes : i32\n      %a{d} = arith.addi %a{d}, %words{d} : i32\n", .{ n, field.offset.index(), n, field.base.index(), n });
@@ -1235,10 +1308,20 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 .load_indirect => {
                     const pointer = f.unaryOf(inst);
                     const address = body.addresses[pointer.index()].?;
+                    if (address.buffer == .static) {
+                        var prefix_name: [32]u8 = undefined;
+                        var index_name: [32]u8 = undefined;
+                        var result_name: [32]u8 = undefined;
+                        const prefix = try std.fmt.bufPrint(&prefix_name, "table{d}", .{n});
+                        const index = try std.fmt.bufPrint(&index_name, "a{d}", .{pointer.index()});
+                        const result = try std.fmt.bufPrint(&result_name, "v{d}", .{n});
+                        try writeStaticRead(w, module, address.buffer.static, prefix, index, result);
+                        continue;
+                    }
                     try w.print("      %index{d} = arith.index_castui %a{d} : i32 to index\n      %v{d} = memref.load ", .{ n, pointer.index(), n });
                     try address.buffer.write(w);
                     try w.print("[%index{d}] : ", .{n});
-                    try writeBufferType(w, module, address.buffer.ty(f), profile);
+                    try writeBufferType(w, module, address.buffer.ty(module, f), profile);
                     try w.writeByte('\n');
                 },
                 .store_indirect => {
@@ -1247,7 +1330,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     try w.print("      %index{d} = arith.index_castui %a{d} : i32 to index\n      memref.store %v{d}, ", .{ n, pair.lhs.index(), pair.rhs.index() });
                     try address.buffer.write(w);
                     try w.print("[%index{d}] : ", .{n});
-                    try writeBufferType(w, module, address.buffer.ty(f), profile);
+                    try writeBufferType(w, module, address.buffer.ty(module, f), profile);
                     try w.writeByte('\n');
                 },
                 .copy_value, .move_value => try writeCopy(w, module, f, body, inst, profile),
