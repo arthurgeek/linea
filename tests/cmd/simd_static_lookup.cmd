@@ -40,3 +40,26 @@ A smaller table keeps the comparison when the exact count can exceed its bounds.
   $ grep -Eq 'arith[.]cmpi ult, .* : vector<' small-table.mlir
   $ if sh -c 'linea run --check-storage -O3 small-table.lin 2> small-table.err' 2>/dev/null; then exit 1; fi
   $ grep -q 'index out of bounds' small-table.err
+
+A paired group reports the first scalar trap when lanes in its two packets
+fail for different reasons.
+
+  $ ordered="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/ordered_static_replay.lin"
+  $ PATH="$PWD/cross-tools:$PATH" linea dump-mlir --function=output "$ordered" > ordered.mlir
+  $ grep -Eq 'func.call @linea[.]lanes[.].*[.]w4[.]p2\(' ordered.mlir
+  $ for first in bounds conversion; do
+  >     if [ "$first" = bounds ]; then
+  >         cp "$ordered" ordered-simd.lin
+  >         trap_text='index out of bounds'
+  >     else
+  >         sed -e 's/values\[1\] = -100\.0/values[1] = -10000.0/' -e 's/values\[5\] = -10000\.0/values[5] = -100.0/' "$ordered" > ordered-simd.lin
+  >         trap_text='value out of range'
+  >     fi
+  >     sed 's/@simd //g' ordered-simd.lin > ordered-scalar.lin
+  >     for mode in simd scalar; do
+  >         if sh -c 'linea run --check-storage -O3 "ordered-$1.lin" 2> "$1.err"' sh "$mode" 2>/dev/null; then exit 1; fi
+  >     done
+  >     grep -q "$trap_text" simd.err || exit 1
+  >     sed 's/ordered-simd[.]lin/ordered-scalar.lin/g' simd.err > ordered.err
+  >     cmp ordered.err scalar.err || exit 1
+  > done

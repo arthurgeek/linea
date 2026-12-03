@@ -1220,3 +1220,52 @@ pub fn analyzeMany(parent: Allocator, module: *const mir.Module, requests: []con
 pub fn analyze(parent: Allocator, module: *const mir.Module, function: mir.FunctionId, parameters: []const Role, known: KnownCalls) !Report {
     return analyzeMany(parent, module, &.{.{ .function = function, .parameters = parameters }}, known);
 }
+
+test "a static gather omits only its private byte scale" {
+    const Harness = @import("../mir/verify.zig").Harness;
+    const span = @import("../support/span.zig").Span.empty;
+    const Consumer = enum { address_only, second_address, arithmetic, terminator };
+    for (std.enums.values(Consumer)) |consumer| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var builder = mir.Mir.Builder.init(gpa);
+        defer builder.deinit();
+        builder.return_type = if (consumer == .terminator) .u64 else .f32;
+        builder.param_count = 1;
+        const block = try builder.addBlock();
+        const parameter = try builder.addLocal(.u64, .value);
+        const index = try builder.addInst(block, .{ .tag = .load, .ty = .u64, .span = span, .data = .{ .local = parameter } });
+        const base = try builder.addInst(block, .{ .tag = .static_addr, .ty = Harness.float_pair, .result_role = .managed_address, .span = span, .data = .{ .static = 0 } });
+        const count = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = span, .data = .{ .constant = 2 } });
+        const within = try builder.addInst(block, .{ .tag = .cmp_lt, .ty = .bool_, .span = span, .data = .{ .binary = .{ .lhs = index, .rhs = count } } });
+        _ = try builder.addInst(block, .{ .tag = .check, .ty = .bool_, .span = span, .data = .{ .check = .{ .kind = .index_out_of_bounds, .value = within } } });
+        const width = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = span, .data = .{ .constant = 4 } });
+        const scale = try builder.addInst(block, .{ .tag = .mul, .ty = .u64, .span = span, .data = .{ .binary = .{ .lhs = index, .rhs = width } } });
+        const address = try builder.addInst(block, .{ .tag = .field_addr, .ty = .f32, .result_role = .managed_address, .span = span, .data = .{ .field = .{ .base = base, .offset = scale } } });
+        const element = try builder.addInst(block, .{ .tag = .load_indirect, .ty = .f32, .span = span, .data = .{ .unary = address } });
+        const result = switch (consumer) {
+            .address_only => element,
+            .terminator => scale,
+            .second_address => blk: {
+                const other = try builder.addInst(block, .{ .tag = .field_addr, .ty = .f32, .result_role = .managed_address, .span = span, .data = .{ .field = .{ .base = base, .offset = scale } } });
+                const second = try builder.addInst(block, .{ .tag = .load_indirect, .ty = .f32, .span = span, .data = .{ .unary = other } });
+                break :blk try builder.addInst(block, .{ .tag = .add, .ty = .f32, .span = span, .data = .{ .binary = .{ .lhs = element, .rhs = second } } });
+            },
+            .arithmetic => blk: {
+                const converted = try builder.addInst(block, .{ .tag = .int_to_float, .ty = .f32, .span = span, .data = .{ .unary = scale } });
+                break :blk try builder.addInst(block, .{ .tag = .add, .ty = .f32, .span = span, .data = .{ .binary = .{ .lhs = element, .rhs = converted } } });
+            },
+        };
+        _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = span, .data = .{ .unary = result } });
+        const functions = try gpa.alloc(mir.Mir, 1);
+        functions[0] = try builder.finish(block, .none);
+        var harness = try Harness.initShaped(gpa, functions, &.{});
+        defer harness.deinit();
+        harness.module.statics = try gpa.dupe(mir.Static, &.{.{ .ty = Harness.float_pair, .parts = &.{} }});
+        const proof = try proveStaticReads(gpa, gpa, &harness.module, &functions[0], &.{block});
+        try std.testing.expect(proof.loads[element.index()] != null);
+        try std.testing.expect(proof.addresses[address.index()]);
+        try std.testing.expectEqual(consumer == .address_only, proof.addresses[scale.index()]);
+    }
+}
