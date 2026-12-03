@@ -76,6 +76,46 @@ pub const CountedLoop = struct {
     payloads: []const mir.InstId,
     omitted: []const bool,
 };
+pub const CheckedArrayIndex = struct {
+    index: mir.InstId,
+    check: mir.InstId,
+};
+
+/// Recover one index checked against precisely the same immutable extent
+/// from which the load reads. The check must execute before the byte address
+/// and use the same unscaled ordinal as the address calculation.
+pub fn checkedArrayIndex(f: *const mir.Mir, instructions: []const mir.InstId, position: usize, address: mir.InstId, bytes: u64, extent: u64) ?CheckedArrayIndex {
+    if (position < 4 or position >= instructions.len or instructions[position - 1] != address or
+        bytes == 0 or bytes > extent or @rem(extent, bytes) != 0 or
+        f.tagOf(address) != .field_addr) return null;
+    const check_id = instructions[position - 4];
+    if (!boundsCheck(f, check_id)) return null;
+    const check = f.checkOf(check_id);
+    if (f.tagOf(check.value) != .cmp_lt) return null;
+    const comparison = f.binaryOf(check.value);
+    if (f.typeOf(comparison.lhs) != .u64 or f.tagOf(comparison.rhs) != .constant or
+        f.typeOf(comparison.rhs) != .u64 or f.constantOf(comparison.rhs) != extent / bytes) return null;
+    const offset = f.fieldAddrOf(address).offset;
+    if (instructions[position - 2] != offset or f.tagOf(offset) != .mul or f.typeOf(offset) != .u64) return null;
+    const scale = f.binaryOf(offset);
+    if (scale.lhs != comparison.lhs or f.tagOf(scale.rhs) != .constant or f.typeOf(scale.rhs) != .u64 or
+        f.constantOf(scale.rhs) != bytes) return null;
+    return .{ .index = comparison.lhs, .check = check_id };
+}
+
+pub fn boundsCheck(f: *const mir.Mir, id: mir.InstId) bool {
+    if (f.tagOf(id) != .check or f.typeOf(id) != .bool_) return false;
+    const check = f.checkOf(id);
+    return check.kind == .index_out_of_bounds and f.typeOf(check.value) == .bool_;
+}
+
+pub const StaticRead = struct {
+    checked: CheckedArrayIndex,
+    table: u32,
+    bytes: u64,
+    offset_bits: u8,
+};
+
 pub const FunctionPlan = struct {
     function: mir.FunctionId,
     /// Reachable blocks in emission order, with the certified backedge cut.
@@ -91,6 +131,8 @@ pub const FunctionPlan = struct {
     join_offsets: []const u32,
     block_joins: []const JoinId,
     selected_calls: []const CallSite,
+    static_reads: []const ?StaticRead = &.{},
+    static_addresses: []const bool = &.{},
     targets: []const mir.FunctionId,
     counted: ?CountedLoop = null,
     divergent: ?local_values.Loop = null,
@@ -98,7 +140,13 @@ pub const FunctionPlan = struct {
     may_iterate: bool = false,
 
     pub fn omits(self: *const FunctionPlan, instruction: mir.InstId) bool {
+        if (self.static_addresses.len != 0 and self.static_addresses[instruction.index()]) return true;
         return if (self.counted) |loop| loop.omitted[instruction.index()] else false;
+    }
+
+    pub fn staticRead(self: *const FunctionPlan, instruction: mir.InstId) ?StaticRead {
+        if (self.static_reads.len == 0) return null;
+        return self.static_reads[instruction.index()];
     }
 };
 
@@ -176,7 +224,10 @@ pub fn divergentInduction(module: *const mir.Module, plan: *const FunctionPlan, 
         .guard = branch.cond,
         .limit = end,
         .steps = (end -| first) + 1,
-        .count_result = if (@as(u64, @bitCast(initial_float)) >> 63 == 0) countResult(f, plan, loop.header, branch.else_block, counter.join, back.value.instruction, first) else null,
+        .count_result = if (@import("floating.zig").exactStoredCount(initial_float)) |stored|
+            countResult(f, plan, loop.header, branch.else_block, counter.join, back.value.instruction, stored)
+        else
+            null,
     };
 }
 
@@ -692,6 +743,55 @@ const Targets = struct {
     }
 };
 
+const StaticReads = struct {
+    loads: []?StaticRead = &.{},
+    addresses: []bool = &.{},
+    guards: []bool = &.{},
+};
+
+fn proveStaticReads(gpa: Allocator, scratch: Allocator, module: *const mir.Module, f: *const mir.Mir, order: []const mir.BlockId) !StaticReads {
+    var result: StaticReads = .{};
+    for (order) |block| {
+        const instructions = f.instsOf(block);
+        for (instructions, 0..) |id, position| {
+            const ty = f.typeOf(id);
+            if (f.tagOf(id) != .load_indirect or
+                (ty.integerInfo() == null and !ty.isFloat())) continue;
+            const address = f.unaryOf(id);
+            if (f.tagOf(address) != .field_addr) continue;
+            const base = f.fieldAddrOf(address).base;
+            if (f.tagOf(base) != .static_addr) continue;
+            const table = f.staticOf(base);
+            const array_ty = module.statics[table].ty;
+            if (f.typeOf(base) != array_ty) continue;
+            const array = module.types.get(array_ty);
+            if (array != .array or array.array.element != ty) continue;
+            const bytes = module.layoutOf(ty).size;
+            const extent = module.layoutOf(array_ty).size;
+            const checked = checkedArrayIndex(f, instructions, position, address, bytes, extent) orelse continue;
+            if (extent - bytes > std.math.maxInt(i64)) continue;
+            if (result.loads.len == 0) {
+                result.loads = try gpa.alloc(?StaticRead, f.insts.len);
+                @memset(result.loads, null);
+                result.addresses = try gpa.alloc(bool, f.insts.len);
+                @memset(result.addresses, false);
+                result.guards = try scratch.alloc(bool, f.insts.len);
+                @memset(result.guards, false);
+            }
+            result.loads[id.index()] = .{
+                .checked = checked,
+                .table = table,
+                .bytes = bytes,
+                .offset_bits = if (extent - bytes <= std.math.maxInt(i32)) 32 else 64,
+            };
+            result.addresses[base.index()] = true;
+            result.addresses[address.index()] = true;
+            result.guards[checked.check.index()] = true;
+        }
+    }
+    return result;
+}
+
 fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module, function: mir.FunctionId, known: KnownCalls, stats: *Stats) !Prepared {
     const f = module.functionOf(function);
     if (module.external[function.index()]) return .{ .refused = refusal(.opaque_call, function, .none) };
@@ -713,6 +813,7 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
             divergent = divergentLoop(f, &flow) orelse return .{ .refused = refusal(.cyclic_control_flow, function, f.terminatorOf(flow.cycle_edge.?.from)) };
         }
     }
+    const statics = try proveStaticReads(gpa, scratch, module, f, order);
     // Classify effects before scalar reaching queries; address-based valid
     // MIR is outside this proof rather than an undefined scalar definition.
     // Divergent work needs a bounded packet even if its arithmetic cannot
@@ -721,7 +822,21 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
     for (order) |block| {
         for (f.instsOf(block)) |id| {
             if (counted) |loop| if (loop.omitted[id.index()]) continue;
-            if (operationReason(module, f, id)) |reason| return .{ .refused = refusal(reason, function, id) };
+            if (statics.addresses.len != 0 and statics.addresses[id.index()]) continue;
+            if (statics.loads.len != 0 and statics.loads[id.index()] != null) continue;
+            if (statics.guards.len == 0 or !statics.guards[id.index()]) {
+                if (operationReason(module, f, id)) |reason| return .{ .refused = refusal(reason, function, id) };
+            }
+            if (statics.addresses.len != 0) {
+                var storage: [6]mir.InstId = undefined;
+                const refs = f.operandRefs(id, &storage);
+                for ([_][]const mir.InstId{ refs.fixed, refs.args }) |operands| {
+                    for (operands) |operand| {
+                        if (operand != .none and statics.addresses[operand.index()])
+                            return .{ .refused = refusal(.unsupported_memory, function, id) };
+                    }
+                }
+            }
             may_fail = may_fail or f.tagOf(id) == .float_to_int or
                 (f.tagOf(id) == .check and !redundantConversionCheck(f, id)) or checkedDivision(f, id);
         }
@@ -760,7 +875,7 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
         try calls.append(gpa, .{ .function = function, .instruction = id, .target = target });
     };
     stats.functions += 1;
-    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .targets = targets, .counted = counted, .divergent = divergent, .may_fail = may_fail, .may_iterate = cut != null } };
+    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .static_reads = statics.loads, .static_addresses = statics.addresses, .targets = targets, .counted = counted, .divergent = divergent, .may_fail = may_fail, .may_iterate = cut != null } };
 }
 
 /// Entry supplies the initial state; one dominated latch supplies the next
@@ -1013,6 +1128,7 @@ const Contexts = struct {
                         },
                         .neg, .float_extend, .float_truncate, .int_to_float, .float_to_int, .bit_cast => row.instructions[f.unaryOf(inst).index()],
                         .check => row.instructions[f.checkOf(inst).value.index()],
+                        .load_indirect => .varying,
                         else => unreachable,
                     };
                 }

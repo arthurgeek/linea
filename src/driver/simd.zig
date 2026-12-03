@@ -201,7 +201,15 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 const callee = module.functionOf(recipe.function);
                 const plan = &functions.plans[recipe.plan.index()];
                 for (plan.blocks) |block| for (callee.instsOf(block)) |id| {
-                    if (!plan.omits(id)) try body.instruction(callee, id, false);
+                    if (plan.omits(id)) continue;
+                    if (plan.staticRead(id)) |access| {
+                        const kind: target.NumericKind = if (callee.typeOf(id).isFloat()) .float else .integer;
+                        try body.add("gather", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+                        try body.add("mul", .integer, access.offset_bits, null, null);
+                        try body.add("and", .integer, 1, null, null);
+                    } else {
+                        try body.instruction(callee, id, false);
+                    }
                 };
             };
             try costs.append(retained, .{ .id = @enumFromInt(costs.items.len), .count = region.count, .operations = try body.operations.toOwnedSlice(retained) });
@@ -285,10 +293,12 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                     for (answer.outcome.plan.candidates) |candidate| {
                         if (candidate.vf != selection.width or candidate.max_interleave < 2) continue;
                         selection.interleave_divergent = vectors.canInterleaveDivergent(module, selection.*);
-                        if (selection.interleave_divergent and selection.exact_count != null and candidate.max_interleave >= 4) {
-                            // The exact count removes the helper's budget
-                            // check. LLVM can legalize each of
-                            // the two wider values into two target packets.
+                        const functions = &selection.report.functions.?;
+                        const bounded_pair = selection.interleave_divergent and @import("../backend/lane_vector.zig").boundedPair(module, functions, functions.roots[0]);
+                        if (bounded_pair and candidate.max_interleave >= 4) {
+                            // The certified integer-count leaf needs no budget
+                            // check. LLVM can legalize each of the two wider
+                            // values into two target packets.
                             var wider = selection.*;
                             wider.width *= 2;
                             if (vectors.canInterleaveDivergent(module, wider)) selection.width = wider.width;

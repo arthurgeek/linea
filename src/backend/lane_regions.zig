@@ -47,25 +47,12 @@ pub const Access = struct {
     /// checked against the same nonempty extent used by the address.
     pub fn checkedIndex(self: Access, f: *const mir.Mir) ?Indexed {
         const indexed = self.indexed orelse return null;
-        if (self.writes or self.borrowed != null or self.origin != .readonly_parameter or self.bytes == 0 or
-            self.bytes > self.extent or @rem(self.extent, self.bytes) != 0 or
-            indexed.index.index() >= f.insts.len or indexed.check.index() >= f.insts.len or
-            f.typeOf(indexed.index) != .u64 or f.tagOf(indexed.check) != .check or
-            f.typeOf(indexed.check) != .bool_ or f.tagOf(self.address) != .field_addr) return null;
-        if (indexed.block.index() >= f.blocks.len or indexed.position < 4) return null;
+        if (self.writes or self.borrowed != null or self.origin != .readonly_parameter or
+            indexed.block.index() >= f.blocks.len) return null;
         const instructions = f.instsOf(indexed.block);
-        if (indexed.position >= instructions.len or instructions[indexed.position] != self.instruction or
-            instructions[indexed.position - 1] != self.address or instructions[indexed.position - 4] != indexed.check) return null;
-        const check = f.checkOf(indexed.check);
-        if (check.kind != .index_out_of_bounds or f.tagOf(check.value) != .cmp_lt or f.typeOf(check.value) != .bool_) return null;
-        const comparison = f.binaryOf(check.value);
-        if (comparison.lhs != indexed.index or f.tagOf(comparison.rhs) != .constant or f.typeOf(comparison.rhs) != .u64 or
-            f.constantOf(comparison.rhs) != self.extent / self.bytes) return null;
-        const offset = f.fieldAddrOf(self.address).offset;
-        if (instructions[indexed.position - 2] != offset or f.tagOf(offset) != .mul or f.typeOf(offset) != .u64) return null;
-        const scale = f.binaryOf(offset);
-        if (scale.lhs != indexed.index or f.tagOf(scale.rhs) != .constant or f.typeOf(scale.rhs) != .u64 or
-            f.constantOf(scale.rhs) != self.bytes) return null;
+        if (indexed.position >= instructions.len or instructions[indexed.position] != self.instruction) return null;
+        const checked = lanes.checkedArrayIndex(f, instructions, indexed.position, self.address, self.bytes, self.extent) orelse return null;
+        if (checked.index != indexed.index or checked.check != indexed.check) return null;
         return indexed;
     }
 

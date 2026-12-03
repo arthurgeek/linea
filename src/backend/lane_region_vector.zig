@@ -340,40 +340,8 @@ fn accessType(buffer: *[40]u8, width: ?u32, value: vector.Value, bytes: u64) std
 
 fn loadIndexed(operations: *vector.Operations, access: regions.Access, header: u32, values: []const ?vector.Value, mask: ?vector.Value, result: vector.Value, storage_type: []const u8) vector.ComputationError!void {
     const indexed = access.indexed.?;
-    var index = try operations.promote(values[indexed.index.index()].?, .varying);
-    const offset_bits = access.indexedOffsetBits();
-    if (index.integer_bits != offset_bits) {
-        var converted = operations.fresh(.u64, .varying);
-        converted.integer_bits = offset_bits;
-        var from_buffer: [40]u8 = undefined;
-        var to_buffer: [40]u8 = undefined;
-        try operations.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
-            converted.text(),                            if (offset_bits == 32) "trunci" else "extui",
-            index.text(),                                operations.valueType(&from_buffer, index),
-            operations.valueType(&to_buffer, converted),
-        });
-        index = converted;
-    }
-    const predicate = try operations.promote(values[indexed.check.index()].?, .varying);
-    const active = if (mask) |guard| try vector.combineMask(operations, "andi", predicate, guard) else predicate;
-    const stride = operations.fresh(.u64, .varying);
-    const offsets = operations.fresh(.u64, .varying);
-    const pointers = operations.fresh(.u64, .varying);
-    const zeros = operations.fresh(result.ty, .varying);
-    var index_buffer: [40]u8 = undefined;
-    var mask_buffer: [40]u8 = undefined;
-    const index_type = operations.valueType(&index_buffer, index);
-    const mask_type = operations.valueType(&mask_buffer, active);
-    const w = operations.w;
-    try w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ stride.text(), access.bytes, index_type });
-    try w.print("    {s} = arith.muli {s}, {s} : {s}\n", .{ offsets.text(), index.text(), stride.text(), index_type });
-    try w.print("    {s} = llvm.getelementptr %l{d}_base{d}[{s}] : (!llvm.ptr, {s}) -> vector<{d}x!llvm.ptr>, i8\n", .{ pointers.text(), header, access.storage.index(), offsets.text(), index_type, operations.width });
-    try w.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ zeros.text(), storage_type });
-    // These addresses carry no LLVM inbounds promise. The mask suppresses
-    // every out-of-range or inactive read before the packet can commit.
-    try w.print("    {s} = llvm.intr.masked.gather {s}, {s}, {s} {{alignment = {d} : i32}} : (vector<{d}x!llvm.ptr>, {s}, {s}) -> {s}\n", .{
-        result.text(), pointers.text(), active.text(), zeros.text(), access.bytes, operations.width, mask_type, storage_type, storage_type,
-    });
+    const base = vector.Value.named("%l{d}_base{d}", .{ header, access.storage.index() }, .u64, .uniform);
+    try vector.checkedGather(operations, base.text(), values[indexed.index.index()].?, values[indexed.check.index()].?, mask, result, access.bytes, access.indexedOffsetBits(), storage_type);
 }
 
 fn storePacket(w: *std.Io.Writer, header: u32, access: regions.Access, stored: StagedValue, width: u32, mask_type: []const u8) std.Io.Writer.Error!void {
