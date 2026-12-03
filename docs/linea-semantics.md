@@ -7574,7 +7574,14 @@ Device bodies are ordinary source functions. The homogeneous numerical
 operations take and return Float32 values. `gpu.zip_with_words` takes two
 Float32 tensors of equal shape and a binary body returning UInt32. It
 returns a completed `gpu.WordTensor` with the input dimensions and the
-left input's allocation domain. `gpu.download_words` copies that result to
+left input's allocation domain. `gpu.outer_map_words(columns, rows, body)`
+accepts two rank-one Float32 tensors on the same device. Its completed word
+tensor has dimensions `[rows.length, columns.length]` in row-major order.
+The element at row `y` and column `x` is `body(columns[x], rows[y])`.
+The result uses the columns' allocation domain. An empty axis produces
+an empty result with the corresponding shape. The axis lengths and their
+product must fit UInt32, and the device's storage and launch limits apply.
+`gpu.download_words` copies a word tensor's result to
 an owned host vector of UInt32, which can outlive the device allocation
 or its arena. A word tensor's `download_bytes()` copies its four native-order
 bytes per element into an owned byte vector. The current profile admits

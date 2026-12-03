@@ -7,6 +7,49 @@ fn bits(left: Float32, right: Float32) -> UInt32 {
     (left + right).to_bits()
 }
 
+fn pair_bits(column: Float32, row: Float32) -> UInt32 {
+    (column - row).to_bits()
+}
+
+fn check_outer(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let cols = [-0.0, 2.0, Float32.from_bits(1)]
+    let rows = [0.0, Float32.from_bits(1)]
+    defer let x = device.upload(cols.as_slice(), [cols.length()])?
+    defer let y = device.upload(rows.as_slice(), [rows.length()])?
+    defer let grid = gpu.outer_map_words(x, y, pair_bits)?
+    defer let result = gpu.download_words(grid)?
+    if grid.dimensions() != [rows.length(), cols.length()] || result.length() != 6 {
+        return .Ok(false)
+    }
+    for row in UInt64(0)..rows.length() {
+        for column in UInt64(0)..cols.length() {
+            if result[row * cols.length() + column] != pair_bits(cols[column], rows[row]) {
+                return .Ok(false)
+            }
+        }
+    }
+    defer let paired = gpu.zip_with_words(x, x, pair_bits)?
+    defer let paired_result = gpu.download_words(paired)?
+    if paired_result.length() != cols.length() || paired_result[2] != pair_bits(cols[2], cols[2]) {
+        return .Ok(false)
+    }
+    var tall: [Float32; 65537] = mem.filled(0.5)
+    tall[65536] = -1.0
+    defer let tall_axis = device.upload(tall.as_slice(), [tall.length()])?
+    defer let tall_grid = gpu.outer_map_words(x, tall_axis, pair_bits)?
+    defer let tall_result = gpu.download_words(tall_grid)?
+    if tall_grid.dimensions() != [tall.length(), cols.length()] ||
+        tall_result.length() != tall.length() * cols.length() ||
+        tall_result[tall_result.length() - 1] != pair_bits(cols[2], tall[65536]) {
+        return .Ok(false)
+    }
+    let none: [Float32; 0] = []
+    defer let empty = device.upload(none.as_slice(), [UInt64(0)])?
+    defer let empty_grid = gpu.outer_map_words(x, empty, pair_bits)?
+    defer let empty_result = gpu.download_words(empty_grid)?
+    .Ok(empty_grid.dimensions() == [UInt64(0), cols.length()] && empty_result.length() == 0)
+}
+
 fn loop_bits(left: Float32, right: Float32) -> UInt32 {
     var value = left
     var step = Float32(0.0)
@@ -46,6 +89,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     let lhs = [Float32.from_bits(1), -0.0, Float32.from_bits(2139095040), -1.5]
     let rhs = [Float32.from_bits(1), -0.0, Float32.from_bits(4286578688), -0.125]
     defer let device = gpu.Device.open()?
+    if !check_outer(device)? {
+        return .Ok(15)
+    }
     defer let left = device.upload(lhs.as_slice(), [UInt64(2), 2])?
     defer let right = device.upload(rhs.as_slice(), [UInt64(2), 2])?
     defer let image = gpu.zip_with_words(left, right, bits)?

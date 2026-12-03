@@ -3143,7 +3143,11 @@ lookup. The runtime uses storage bindings input/left 0, output 1 and
 right 2, a 16-byte push-constant range and local size 64. Map uses the count
 word; binary images also expose uniform-map and zip entry points. Uniform map
 uses count and uniform bits; zip uses count and right binding 2; reduction uses
-count and initial bits; matrix multiplication uses output
+count and initial bits. A word outer map passes width and height. Its
+rectangular dispatch reads the two axes independently and writes in row-major
+order. If the rectangle exceeds device workgroup-count limits, the same
+body runs under linear dispatch and derives the two indices from the
+invocation offset. Matrix multiplication uses output
 count, rows, inner dimension and columns. Runtime validation checks kind,
 extents, dimensions, overflow and common device ownership before dispatch.
 Only successful constructor outputs become owned handles, apart from a valid

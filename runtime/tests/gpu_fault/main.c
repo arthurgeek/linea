@@ -854,6 +854,10 @@ static void narrowing(void) {
     long words = linea_gpu_zip((unsigned long)a, (unsigned long)b, (unsigned long)c, (uintptr_t)&kernel, 1);
     REQUIRE(words > 0 && linea_gpu_wait((unsigned long)words) == 0);
     linea_gpu_submission_drop((unsigned long)words);
+    REQUIRE(linea_gpu_outer_words((unsigned long)a, (unsigned long)b, (unsigned long)c, (uintptr_t)&kernel, wide, 1) == -EOVERFLOW);
+    REQUIRE(linea_gpu_outer_words((unsigned long)a, (unsigned long)b, (unsigned long)c, (uintptr_t)&kernel, UINT32_MAX, 2) == -EOVERFLOW);
+    REQUIRE(linea_gpu_outer_words((unsigned long)a, (unsigned long)b, (unsigned long)c, (uintptr_t)&kernel, 1, 17) == -EINVAL);
+    REQUIRE(linea_gpu_outer_words((unsigned long)a, (unsigned long)b, (unsigned long)c, (uintptr_t)&kernel, 5, 5) == -EINVAL);
     kernel.kind = 2;
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, wide, 0, 0) == -EOVERFLOW);
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, 0, wide, 0) == -EOVERFLOW);
@@ -862,6 +866,29 @@ static void narrowing(void) {
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, 1, UINT32_MAX, 2) == -EOVERFLOW);
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)(uintptr_t)&kernel, UINT32_MAX, 1, 2) == -EOVERFLOW);
     owners(d, a, b, c); clean();
+}
+
+static void outer_dispatch_grid(void) {
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_ZIP_WORDS | LINEA_GPU_KERNEL_LINEAR_GRID};
+    for (unsigned rectangular = 0; rectangular <= 1; ++rectangular) {
+        reset();
+        state.group_limit_y = rectangular ? 2 : 1;
+        state.dispatched_x = rectangular ? 2 : 3;
+        state.dispatched_y = rectangular ? 2 : 1;
+        const unsigned long width = 65, height = 2;
+        long d = device();
+        long columns = linea_gpu_buffer_new((unsigned long)d, width * 4);
+        long rows = linea_gpu_buffer_new((unsigned long)d, height * 4);
+        long output = linea_gpu_buffer_new((unsigned long)d, width * height * 4);
+        REQUIRE(columns > 0 && rows > 0 && output > 0);
+        long job = linea_gpu_outer_words((unsigned long)columns, (unsigned long)rows,
+            (unsigned long)output, (uintptr_t)&kernel, width, height);
+        REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+        owners(d, columns, rows, output);
+        clean();
+    }
 }
 static void release_completion(void) { lock_state(); state.allow_completion = 1; changed(); unlock_state(); }
 static void wait_started(void) {
@@ -1253,7 +1280,7 @@ int main(int argc, char **argv) {
     result_buffer_reuse();
     pending_result_buffer();
     evict_in_flight_pipeline();
-    system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown(); arena_submission_paths(); arena_alias_pins(); arena_independent_completion(); loader_policy(); constructors(); dispatch_failures(); transfers(); concurrent_host_access(); linear_dispatch_grid(); narrowing(); pending_and_aliases(); single_carrier();
+    system_buffer_independence(); arena_geometry(); arena_allocation_fallback(); arena_failures(); arena_teardown(); arena_submission_paths(); arena_alias_pins(); arena_independent_completion(); loader_policy(); constructors(); dispatch_failures(); transfers(); concurrent_host_access(); linear_dispatch_grid(); outer_dispatch_grid(); narrowing(); pending_and_aliases(); single_carrier();
     REQUIRE(pthread_mutex_lock(&watchdog_lock) == 0); watchdog_finished = 1;
     REQUIRE(pthread_cond_broadcast(&watchdog_changed) == 0); REQUIRE(pthread_mutex_unlock(&watchdog_lock) == 0);
     REQUIRE(pthread_join(watcher, NULL) == 0);

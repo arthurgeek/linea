@@ -39,6 +39,8 @@ extern fn linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> F
 
 extern fn linea_gpu_zip_words_function(body: fn(left: Float32, right: Float32) -> UInt32) -> UInt64
 
+extern fn linea_gpu_outer_words(columns: UInt64, rows: UInt64, output: UInt64, kernel: UInt64, width: UInt64, height: UInt64) -> Int64
+
 extern fn linea_gpu_matmul_function() -> UInt64
 
 extern fn linea_gpu_wait(submission: UInt64) -> Int64
@@ -439,6 +441,18 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         }
         let output = left.sized_like(left._length() * 4)?
         let handle = linea_gpu_zip(gpu_identity(left), gpu_identity(right), gpu_identity(output), kernel.handle, left._length())
+        _gpu_job(output, handle)
+    }
+
+    internal fn _outer(columns: B, rows: B, kernel: GpuKernel) -> Result[Self, Int64] where carries(.Ok: columns) {
+        let width = columns._length()
+        let height = rows._length()
+        let limit = UInt64(UInt32.max)
+        if width > limit || height > limit || (width != 0 && height > limit / width) {
+            return .Err(-75)
+        }
+        let output = columns.sized_like(width * height * 4)?
+        let handle = linea_gpu_outer_words(gpu_identity(columns), gpu_identity(rows), gpu_identity(output), kernel.handle, width, height)
         _gpu_job(output, handle)
     }
 

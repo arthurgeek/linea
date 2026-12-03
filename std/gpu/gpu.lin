@@ -380,6 +380,26 @@ pub fn zip_with_words[B: mem.GpuResidentBuffer, let rank: UInt64](
     .Ok(.{ data, shape })
 }
 
+/// Apply a binary body to every pair of coordinates. The output has one row
+/// per element of rows, with columns varying fastest.
+pub fn outer_map_words[B: mem.GpuResidentBuffer](
+    columns: tensor.Vector[Float32, Resident[B]],
+    rows: tensor.Vector[Float32, Resident[B]],
+    body: fn(column: Float32, row: Float32) -> UInt32,
+) -> Result[WordTensor[B, 2], GpuError] where carries(.Ok: columns) {
+    let shape = [rows.dimensions()[0], columns.dimensions()[0]]
+    let kernel = mem._gpu_zip_words(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let job = match mem.GpuJob._outer((*columns.storage()).buffer, (*rows.storage()).buffer, kernel) {
+        Ok(job) => job,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    let data = completed(job)?
+    .Ok(.{ data, shape })
+}
+
 /// Copy a completed UInt32 result into an independently owned host vector.
 pub fn download_words[B: mem.GpuResidentBuffer, let rank: UInt64](value: WordTensor[B, rank]) -> Result[mem.Vec[UInt32, mem.SystemAllocator], GpuError] {
     match mem.Vec._gpu_download_words(value.data.buffer) {

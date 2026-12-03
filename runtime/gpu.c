@@ -994,7 +994,8 @@ static VkResult acquire_recording(struct gpu_submission *s) {
  * and in-flight counts, so aliased matrix operands have symmetric settlement. */
 static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long output,
                          struct gpu_kernel_selection kernel, const char *entry,
-                         const uint32_t push_words[4], uint32_t push_bytes, unsigned long groups) {
+                         const uint32_t push_words[4], uint32_t push_bytes, unsigned long groups,
+                         uint32_t grid_rows) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)right;
@@ -1002,10 +1003,16 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     if (b->device != d || c->device != d || buffer_overlap(a, b) || buffer_overlap(c, b) ||
         !kernel.image || kernel.bytes < 20 || kernel.bytes % 4 || (uintptr_t)kernel.image % 4) return -EINVAL;
     uint32_t dispatch_x, dispatch_y;
-    if (!dispatch_grid(groups, d->properties.limits.maxComputeWorkGroupCount[0],
-                       d->properties.limits.maxComputeWorkGroupCount[1], kernel.linear_grid,
-                       &dispatch_x, &dispatch_y) ||
-        d->properties.limits.maxComputeWorkGroupInvocations < gpu_workgroup_width ||
+    const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t max_y = d->properties.limits.maxComputeWorkGroupCount[1];
+    if (grid_rows) {
+        if (groups > max_x || grid_rows > max_y) return -EOVERFLOW;
+        dispatch_x = (uint32_t)groups;
+        dispatch_y = grid_rows;
+    } else if (!dispatch_grid(groups, max_x, max_y, kernel.linear_grid, &dispatch_x, &dispatch_y)) {
+        return -EOVERFLOW;
+    }
+    if (d->properties.limits.maxComputeWorkGroupInvocations < gpu_workgroup_width ||
         d->properties.limits.maxComputeWorkGroupSize[0] < gpu_workgroup_width) return -EOVERFLOW;
     uint32_t scan_x, scan_y, fast_x, fast_y;
     int classified = 0;
@@ -1013,8 +1020,6 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
         const unsigned long left_words = (unsigned long)push_words[1] * push_words[2];
         const unsigned long right_words = (unsigned long)push_words[2] * push_words[3];
         const unsigned long scan = left_words > right_words ? left_words : right_words;
-        const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
-        const uint32_t max_y = d->properties.limits.maxComputeWorkGroupCount[1];
         classified = dispatch_grid(ceil_div(scan, gpu_workgroup_width), max_x, max_y, 1, &scan_x, &scan_y) &&
             dispatch_grid(push_words[0] / matrix_cells_per_tile, max_x, max_y, 1, &fast_x, &fast_y);
     }
@@ -1126,7 +1131,7 @@ static long submit_map(unsigned long input, unsigned long output, struct gpu_ker
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     if (count > UINT32_MAX || count > a->bytes / 4 || count > b->bytes / 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
-    return gpu_dispatch(input, input, output, kernel, "linea_map", push, 4, ceil_div(count, gpu_workgroup_width));
+    return gpu_dispatch(input, input, output, kernel, "linea_map", push, 4, ceil_div(count, gpu_workgroup_width), 0);
 }
 
 long linea_gpu_submit(unsigned long input, unsigned long output, const void *image,
@@ -1233,7 +1238,7 @@ long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long k
     if (!kernel_image(a->device, kernel, 1, &image) || count > UINT32_MAX || initial_bits > UINT32_MAX ||
         count > a->bytes / 4 || b->bytes < 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, (uint32_t)initial_bits, 0, 0 };
-    return gpu_dispatch(input, input, output, image, "linea_reduce", push, 8, 1);
+    return gpu_dispatch(input, input, output, image, "linea_reduce", push, 8, 1, 0);
 }
 
 long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned long kernel,
@@ -1245,7 +1250,7 @@ long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned l
         count > a->bytes / 4 || count > b->bytes / 4) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, (uint32_t)uniform_bits, 0, 0 };
     return gpu_dispatch(input, input, output, image, "linea_uniform", push, 8,
-                        ceil_div(count, gpu_workgroup_width));
+                        ceil_div(count, gpu_workgroup_width), 0);
 }
 
 long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output,
@@ -1259,7 +1264,26 @@ long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output
         !kernel_image(a->device, kernel, LINEA_GPU_KERNEL_ZIP_WORDS, &image)) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
     return gpu_dispatch(left, right, output, image, "linea_zip", push, 4,
-                        ceil_div(count, gpu_workgroup_width));
+                        ceil_div(count, gpu_workgroup_width), 0);
+}
+
+long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
+                           unsigned long kernel, unsigned long width, unsigned long height) {
+    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)columns;
+    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)rows;
+    struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
+    if (width > UINT32_MAX || height > UINT32_MAX || (width && height > UINT32_MAX / width)) return -EOVERFLOW;
+    const unsigned long count = width * height;
+    if (width > a->bytes / 4 || height > b->bytes / 4 || count > c->bytes / 4) return -EINVAL;
+    struct gpu_kernel_selection image;
+    if (!kernel_image(a->device, kernel, LINEA_GPU_KERNEL_ZIP_WORDS, &image)) return -EINVAL;
+    const uint32_t push[4] = { (uint32_t)width, (uint32_t)height, 0, 0 };
+    const unsigned long column_groups = ceil_div(width, gpu_workgroup_width);
+    if (count && column_groups <= a->device->properties.limits.maxComputeWorkGroupCount[0] &&
+        height <= a->device->properties.limits.maxComputeWorkGroupCount[1])
+        return gpu_dispatch(columns, rows, output, image, "linea_outer_words", push, 8, column_groups, (uint32_t)height);
+    return gpu_dispatch(columns, rows, output, image, "linea_outer_words_flat", push, 8,
+                        ceil_div(count, gpu_workgroup_width), 0);
 }
 
 long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,
@@ -1282,5 +1306,5 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
         rows % matrix_tile_width == 0 && columns % matrix_tile_width == 0;
     const uint32_t push[4] = { (uint32_t)cc, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
     return gpu_dispatch(left, right, output, image, "linea_matmul", push, 16,
-                        ceil_div(cc, gpu_workgroup_width));
+                        ceil_div(cc, gpu_workgroup_width), 0);
 }

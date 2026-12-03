@@ -848,6 +848,14 @@ fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []con
     try w.writeAll(entry);
 }
 
+fn writeOuterEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, body: []const u8, symbol: []const u8, indices: []const u8) !void {
+    const named = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/outer.mlir"), "@ENTRY", symbol);
+    defer gpa.free(named);
+    const indexed = try std.mem.replaceOwned(u8, gpa, named, "    // LOAD_INDICES", indices);
+    defer gpa.free(indexed);
+    try writeEntryTemplate(gpa, w, indexed, body);
+}
+
 /// An unavailable device profile writes nothing. Its caller can preserve a
 /// host function without pretending that function has a device implementation.
 fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
@@ -978,13 +986,28 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             try reduction.write(w, entry, if (native_entry) .staged_prefetch else .staged);
             try writeEntryTemplate(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry);
         }
-        const template = if (kind == .map) @embedFile("gpu/map.mlir") else @embedFile("gpu/zip.mlir");
-        try writeEntryTemplate(gpa, w, template, map_entry);
+        switch (kind) {
+            .map => try writeEntryTemplate(gpa, w, @embedFile("gpu/map.mlir"), map_entry),
+            .reduce => try writeEntryTemplate(gpa, w, @embedFile("gpu/zip.mlir"), map_entry),
+            .zip_words => {
+                try writeEntryTemplate(gpa, w, @embedFile("gpu/zip.mlir"), map_entry);
+                try writeOuterEntry(gpa, w, map_entry, "@linea_outer_words",
+                    \\    %column = spirv.CompositeExtract %ids[0 : i32] : vector<3xi32>
+                    \\    %row = spirv.CompositeExtract %ids[1 : i32] : vector<3xi32>
+                );
+                try writeOuterEntry(gpa, w, map_entry, "@linea_outer_words_flat",
+                    \\    %index = spirv.FunctionCall @linea_dispatch_index(%ids) : (vector<3xi32>) -> i32
+                    \\    %column = spirv.UMod %index, %width : i32
+                    \\    %row = spirv.UDiv %index, %width : i32
+                );
+            },
+            .matmul => unreachable,
+        }
     }
     if (launch) {
         const entries: []const []const u8 = switch (kind) {
             .map => &.{"linea_map"},
-            .zip_words => &.{"linea_zip"},
+            .zip_words => &.{ "linea_zip", "linea_outer_words", "linea_outer_words_flat" },
             .reduce => &.{ "linea_reduce", "linea_uniform", "linea_zip" },
             .matmul => &.{"linea_matmul"},
         };

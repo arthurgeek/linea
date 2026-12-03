@@ -136,6 +136,17 @@ long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output
     return -ENODEV;
 }
 
+long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
+                           unsigned long kernel, unsigned long width, unsigned long height) {
+    (void)columns;
+    (void)rows;
+    (void)output;
+    (void)kernel;
+    (void)width;
+    (void)height;
+    return -ENODEV;
+}
+
 long linea_gpu_arena_new(unsigned long device, unsigned long limit) {
     (void)device; (void)limit; return -ENODEV;
 }
