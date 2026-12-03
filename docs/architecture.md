@@ -3131,6 +3131,14 @@ operation to exclude subnormal effects. A successful proof emits a
 native body reached by the entry check. Other input lanes take the
 existing guarded and exact paths.
 
+The entry proof also tracks whether an observable arithmetic result can
+be NaN. A finite literal added to a known non-NaN value cannot produce
+NaN, even if the other value is infinite. The proof merges all visits to
+an instruction, including calls to a shared helper and loop iterations.
+Only a native entry-qualified operation proved on every visit can omit
+its canonicalization. Signed-zero handling follows the same representation
+demands as in the guarded and exact paths.
+
 The host embeds immutable kernel descriptors. Each has the portable image
 address, length and operation kind. A tagged kind adds two address/length
 pairs for the guarded and full native images. On device creation the runtime

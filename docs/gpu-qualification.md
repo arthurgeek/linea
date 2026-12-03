@@ -2472,3 +2472,44 @@ Both controls checked every viewport's output against a serial oracle.
 The medians differ by at most 4.4% on this M1 Pro. These figures exclude
 SDL texture upload and presentation. The separate window trial above
 includes both.
+
+### NaN exclusion in qualified device arithmetic
+
+The counted entry proof tracks whether an arithmetic result can be NaN
+in addition to tracking its lattice and magnitude. It preserves
+canonicalization when any call site or loop iteration can produce a NaN,
+and retains the existing signed-zero rules. The shader fixture checks
+the observable accumulator and the addition of potentially opposite
+infinities. A checked device run compares both outputs with the ordinary
+CPU functions, including subnormal inputs, signed zero and signaling NaN.
+
+For the composed threshold workload, the generated guarded-FMA assembly
+changed one call. The qualified Float32 tally uses the native add helper
+without canonicalization. The guarded replay and exact paths are identical.
+A diagnostic that changed the qualified tally to a branchless integer
+accumulator took 0.368 ms versus 0.365 ms for the Float32 tally with the
+check removed, as medians of four paired trials on 1,048,576 normal pairs.
+
+The production comparison used five alternating trials with identical
+resident buffers, current runtime, and compiled numerical source.
+Each paired Vulkan trial measured 146 submissions per image. Each
+matched Metal trial measured 140 submissions per backend, including
+command preparation and completion. The same raw-word CPU oracle
+checked every input pair for both backends. All comparisons agreed.
+
+| Input pairs | Prior Vulkan median, ms | Qualified Vulkan median, ms | Prior p90, ms | Qualified p90, ms | Qualified Vulkan in Metal pair, ms | Strict Metal, ms | Median overhead |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 65,539 normal | 0.2780 | 0.2680 | 0.3080 | 0.2980 | 0.2742 | 0.2498 | 9.8% |
+| 65,539 mixed | 0.4410 | 0.4390 | 0.4560 | 0.4550 | 0.4430 | 0.3953 | 12.1% |
+| 1,048,576 normal | 0.3800 | 0.3540 | 0.4100 | 0.3800 | 0.3560 | 0.3217 | 10.7% |
+| 1,048,576 mixed | 2.8820 | 2.8580 | 2.9390 | 2.9090 | 2.8627 | 2.5390 | 12.7% |
+
+The native-resolution Mandelbrot executable's Mach-O sections, including
+the machine code and embedded shaders, were byte-identical. In the
+retest, SDL completed 119.970–120.003 newly computed FPS with
+synchronization off and 119.968–120.013 FPS with it on. The 2,400×
+boundary measured 120.003 and 120.004 FPS respectively. Each sample
+included 360 successful presentations after six warmups. All seven
+checked-runtime images matched the serial frames byte for byte.
+The shader transcript, full GPU gate (454 steps), and GPU-disabled
+CPU gate (154 steps) passed.

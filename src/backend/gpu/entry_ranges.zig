@@ -13,12 +13,25 @@ const max_parameters = 8;
 const max_slot_cells = 8192;
 const max_instructions = 65536;
 
+const FloatClass = enum {
+    finite,
+    non_nan,
+    unknown,
+};
+
+pub const NaNResult = enum {
+    unseen,
+    excluded,
+    possible,
+};
+
 /// Every finite value is a multiple of 2^grid. A nonzero finite value has
-/// magnitude at least 2^minimum. Either sign of zero, infinity and NaN may
-/// occur. Native legalization still supplies the required special results.
+/// magnitude at least 2^minimum. The class tracks exceptional values
+/// independently of the lattice and does not constrain the sign of zero.
 const Fact = struct {
     grid: i16,
     minimum: i16,
+    class: FloatClass = .unknown,
 
     const unrestricted: Fact = .{ .grid = -149, .minimum = -149 };
     const special: Fact = .{ .grid = 127, .minimum = 127 };
@@ -27,17 +40,24 @@ const Fact = struct {
     fn literal(bits: u32) Fact {
         const exponent: i16 = @intCast((bits >> 23) & 255);
         const fraction = bits & 0x7fffff;
-        if (exponent == 255 or (exponent == 0 and fraction == 0)) return special;
+        if (exponent == 255) {
+            return if (fraction == 0) .{ .grid = special.grid, .minimum = special.minimum, .class = .non_nan } else special;
+        }
+        if (exponent == 0 and fraction == 0) return .{ .grid = special.grid, .minimum = special.minimum, .class = .finite };
         const significand = if (exponent == 0) fraction else fraction | 0x800000;
         const low: i16 = @intCast(@ctz(significand));
         const high: i16 = 31 - @as(i16, @intCast(@clz(significand)));
         const biased: i16 = @max(exponent, 1);
         const unit: i16 = biased - 150;
-        return .{ .grid = unit + low, .minimum = unit + high };
+        return .{ .grid = unit + low, .minimum = unit + high, .class = .finite };
     }
 
     fn join(a: Fact, b: Fact) Fact {
-        return .{ .grid = @min(a.grid, b.grid), .minimum = @min(a.minimum, b.minimum) };
+        return .{
+            .grid = @min(a.grid, b.grid),
+            .minimum = @min(a.minimum, b.minimum),
+            .class = @enumFromInt(@max(@intFromEnum(a.class), @intFromEnum(b.class))),
+        };
     }
 
     // Rounding an exact multiple of a power of two to binary32 keeps
@@ -66,6 +86,7 @@ const State = struct {
     incoming: []Fact,
     reached: []bool,
     backedge: []Fact,
+    nan_results: []NaNResult,
     saw_backedge: bool = false,
 
     fn slots(state: State, block: mir.BlockId) []Fact {
@@ -109,19 +130,29 @@ fn boundedLoop(state: State, header: mir.BlockId, count: Count) ?Loop {
     return .{ .header = header, .exit = f.branchOf(f.terminatorOf(header)).else_block, .rounds = count.limit -| count.initial };
 }
 
-pub fn prove(arena: std.mem.Allocator, module: *const mir.Module, bodies: []const mir.FunctionId, root: mir.FunctionId, header: mir.BlockId, count: Count) !bool {
+pub const Qualification = struct {
+    states: std.AutoHashMapUnmanaged(mir.FunctionId, State),
+
+    pub fn nanResults(self: Qualification, id: mir.FunctionId) []const NaNResult {
+        return self.states.get(id).?.nan_results;
+    }
+};
+
+pub fn prove(arena: std.mem.Allocator, module: *const mir.Module, bodies: []const mir.FunctionId, root: mir.FunctionId, header: mir.BlockId, count: Count) !?Qualification {
     const rounds = count.limit -| count.initial;
-    if (rounds < 8 or rounds > max_rounds or bodies.len > max_functions) return false;
+    if (rounds < 8 or rounds > max_rounds or bodies.len > max_functions) return null;
     var proof: Interpreter = .{};
     var cells: usize = 0;
     for (bodies) |id| {
         const f = module.functionOf(id);
         if (f.param_count > max_parameters or f.insts.len > max_instructions or
-            f.blocks.len > max_slot_cells or f.locals.len > max_slot_cells) return false;
+            f.blocks.len > max_slot_cells or f.locals.len > max_slot_cells) return null;
         cells += f.blocks.len * f.locals.len;
-        if (cells > max_slot_cells) return false;
+        if (cells > max_slot_cells) return null;
         const flow = try control_flow.analyze(arena, f);
-        if (flow.irreducible or (id != root and !flow.acyclic())) return false;
+        if (flow.irreducible or (id != root and !flow.acyclic())) return null;
+        const nan_results = try arena.alloc(NaNResult, f.insts.len);
+        @memset(nan_results, .unseen);
         try proof.states.put(arena, id, .{
             .f = f,
             .flow = flow,
@@ -129,12 +160,14 @@ pub fn prove(arena: std.mem.Allocator, module: *const mir.Module, bodies: []cons
             .incoming = try arena.alloc(Fact, f.blocks.len * f.locals.len),
             .reached = try arena.alloc(bool, f.blocks.len),
             .backedge = try arena.alloc(Fact, f.locals.len),
+            .nan_results = nan_results,
         });
     }
     const state = proof.states.getPtr(root).?;
-    const loop = boundedLoop(state.*, header, count) orelse return false;
+    const loop = boundedLoop(state.*, header, count) orelse return null;
     const input = [_]Fact{Fact.entry} ** max_parameters;
-    return proof.evaluate(state, input[0..state.f.param_count], loop) != null;
+    _ = proof.evaluate(state, input[0..state.f.param_count], loop) orelse return null;
+    return .{ .states = proof.states };
 }
 
 const Interpreter = struct {
@@ -210,11 +243,30 @@ const Interpreter = struct {
                 const operands = f.binaryOf(inst);
                 const a = values[operands.lhs.index()];
                 const b = values[operands.rhs.index()];
-                const result: Fact = if (f.tagOf(inst) == .mul)
+                const product = f.tagOf(inst) == .mul;
+                var result: Fact = if (product)
                     .rounded(a.grid + b.grid, a.minimum + b.minimum)
                 else
                     .rounded(@min(a.grid, b.grid), -149);
                 if (!a.normal() or !b.normal() or !result.normal()) return false;
+                // Finite products may overflow to infinity but cannot
+                // produce NaN. For sums with a finite addend, an infinity
+                // on the other side likewise cannot cancel.
+                if (product) {
+                    if (a.class == .finite and b.class == .finite) result.class = .non_nan;
+                } else if (a.class != .unknown and b.class != .unknown and
+                    (a.class == .finite or b.class == .finite))
+                {
+                    result.class = .non_nan;
+                }
+                // A shared helper may be evaluated at multiple call sites
+                // or loop iterations. One possible NaN keeps the check.
+                const nan = &state.nan_results[inst.index()];
+                if (result.class == .unknown) {
+                    nan.* = .possible;
+                } else if (nan.* == .unseen) {
+                    nan.* = .excluded;
+                }
                 values[inst.index()] = result;
             },
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {

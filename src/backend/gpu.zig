@@ -870,13 +870,13 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     const launch = if (projection) |view| view.launch_support else true;
     const software = if (projection) |view| view.software_bodies else true;
     const replay = projection == null and profile == .guarded and staged and try prepareReplay(plan);
-    const entry_qualified = if (replay) blk: {
-        const loop = plan.functions.get(root).?.replay_loop orelse break :blk false;
-        const count = loop.count orelse break :blk false;
-        var scratch = std.heap.ArenaAllocator.init(gpa);
-        defer scratch.deinit();
-        break :blk try entry_ranges.prove(scratch.allocator(), module, plan.bodies.items, root, loop.header, count);
-    } else false;
+    var entry_arena = std.heap.ArenaAllocator.init(gpa);
+    defer entry_arena.deinit();
+    const entry_qualification = if (replay) blk: {
+        const loop = plan.functions.get(root).?.replay_loop orelse break :blk null;
+        const count = loop.count orelse break :blk null;
+        break :blk try entry_ranges.prove(entry_arena.allocator(), module, plan.bodies.items, root, loop.header, count);
+    } else null;
     var observation_arena = std.heap.ArenaAllocator.init(gpa);
     defer observation_arena.deinit();
     const observed_bits: float_observations.Results = if (staged and profile != .software) blk: {
@@ -915,7 +915,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         if (projection) |view| {
             if (!view.definitions[id.index()]) continue;
         }
-        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, .ordinary, observed_bits.get(id) orelse &.{});
+        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, .ordinary, observed_bits.get(id) orelse &.{}, &.{});
     }
     if (replay) {
         try arithmetic.writeReplayHelpers(w);
@@ -923,18 +923,18 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             const body = plan.functions.get(id).?;
             const observed = observed_bits.get(id).?;
             if (body.replay_loop != null and body.replay_loop.?.qualified_addends.len != 0) {
-                try writeFunction(gpa, w, module, id, body, null, usage, profile, .generic, observed);
-                try writeFunction(gpa, w, module, id, body, null, usage, profile, .qualified, observed);
+                try writeFunction(gpa, w, module, id, body, null, usage, profile, .generic, observed, &.{});
+                try writeFunction(gpa, w, module, id, body, null, usage, profile, .qualified, observed, &.{});
                 try writeReplayDispatch(w, module.functionOf(id), id, body.replay_loop.?);
             } else {
-                try writeFunction(gpa, w, module, id, body, null, usage, profile, .replay, observed);
+                try writeFunction(gpa, w, module, id, body, null, usage, profile, .replay, observed, &.{});
             }
         }
-        if (entry_qualified) for (plan.bodies.items) |id| {
+        if (entry_qualification) |qualification| for (plan.bodies.items) |id| {
             const body = plan.functions.get(id).?;
-            try writeFunction(gpa, w, module, id, body, null, usage, profile, .entry_qualified, observed_bits.get(id).?);
+            try writeFunction(gpa, w, module, id, body, null, usage, profile, .entry_qualified, observed_bits.get(id).?, qualification.nanResults(id));
         };
-        try writeReplayWrapper(w, root, kind, entry_qualified);
+        try writeReplayWrapper(w, root, kind, entry_qualification != null);
     }
     if (profile != .software) {
         if (kind == .matmul and launch) {
@@ -1188,7 +1188,7 @@ fn writeReplayDispatch(w: *std.Io.Writer, f: *const Mir, id: FunctionId, loop: R
     try w.writeAll("    }\n");
 }
 
-fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, version: ReplayVersion, observed: []const arithmetic.Observation) !void {
+fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, version: ReplayVersion, observed: []const arithmetic.Observation, entry_nan_results: []const entry_ranges.NaNResult) !void {
     const f = module.functionOf(id);
     const entry_qualified = version == .entry_qualified;
     const replay = version != .ordinary and !entry_qualified;
@@ -1305,7 +1305,10 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                         const op = Helper.arithmetic(f.tagOf(inst));
                         const checked = if (entry_qualified) .both else checkedOperands(f, inst, checked_operands, qualified_addends);
                         const sign = if (profile != .software and proofs.len != 0) proofs[n].product_sign else .unknown;
-                        try writeHelperCall(w, usage, f, inst, op, profile, replay, if (profile == .software) .all else observed[n], checked, sign);
+                        var observation: arithmetic.Observation = if (profile == .software) .all else observed[n];
+                        if (observation == .all and entry_nan_results.len != 0 and entry_nan_results[n] == .excluded)
+                            observation = .zero_sign;
+                        try writeHelperCall(w, usage, f, inst, op, profile, replay, observation, checked, sign);
                     } else {
                         const op = switch (f.tagOf(inst)) {
                             .add => "addi",
