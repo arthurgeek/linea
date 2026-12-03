@@ -364,6 +364,14 @@ static void VKAPI_CALL fake_CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer bu
 static VkResult VKAPI_CALL fake_EndCommandBuffer(VkCommandBuffer commandBuffer) {
     struct object *command = &state.objects[ID(commandBuffer)];
     REQUIRE(command->barriers == (command->indirect_buffer ? 4u : 2u));
+    lock_state();
+    if (command->indirect_buffer && state.hold_matrix_recording) {
+        struct timespec end = deadline();
+        state.matrix_recorded = 1;
+        changed();
+        while (!state.resume_matrix_recording) wait_changed(&end);
+    }
+    unlock_state();
     return tick("EndCommandBuffer");
 }
 static VkResult VKAPI_CALL fake_CreateFence(VkDevice device, const VkFenceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkFence* pFence) {

@@ -96,6 +96,7 @@ struct fake_state {
     uint32_t shader_bound;
     uint32_t group_limit_x, group_limit_y, dispatched_x, dispatched_y;
     unsigned classifier_reject, indirect_calls;
+    int hold_matrix_recording, matrix_recorded, resume_matrix_recording;
     unsigned queue_submits;
     uint32_t storage_limit;
     uint64_t plan_clock, regular_ns, classified_ns;
@@ -774,6 +775,81 @@ static void matrix_training_recovers_after_rejections(void) {
     REQUIRE(plan->trials == matrix_plan_trials && plan->classified && plan->misses == 0);
     owners(d, output, 0, 0);
     clean();
+}
+
+struct blocked_matrix {
+    long left, right, output, job;
+};
+
+static void *submit_blocked_matrix(void *opaque) {
+    struct blocked_matrix *work = opaque;
+    work->job = linea_gpu_matmul((unsigned long)work->left, (unsigned long)work->right,
+        (unsigned long)work->output, (uintptr_t)&matrix_images, 16, 16, 16);
+    return NULL;
+}
+
+static void matrix_evidence_across_submissions(void) {
+    for (unsigned written = 0; written < 3; ++written) {
+        reset();
+        enable_classified_image();
+        state.plan_clock = 1;
+        state.regular_ns = 100; state.classified_ns = 50;
+        const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+        const long d = device();
+        struct blocked_matrix work = {
+            .left = linea_gpu_buffer_new((unsigned long)d, bytes),
+            .right = linea_gpu_buffer_new((unsigned long)d, bytes),
+            .output = linea_gpu_buffer_new((unsigned long)d, bytes),
+        };
+        long scratch = buffer(d);
+        REQUIRE(work.left > 0 && work.right > 0 && work.output > 0 && scratch > 0);
+        struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+        measured_matrix(work.left, work.right, work.output, 16, 16, 16, 0);
+        struct gpu_matrix_plan *plan = &device_state->matrix_plans[0];
+        REQUIRE(plan->trials == 1);
+        struct gpu_matrix_contents observed = {
+            .key = plan->key,
+            .left = ((struct gpu_buffer *)(uintptr_t)work.left)->content_identity,
+            .right = ((struct gpu_buffer *)(uintptr_t)work.right)->content_identity,
+        };
+
+        state.hold_matrix_recording = 1;
+        state.classifier_reject = 1;
+        state.dispatched_x = 4;
+        pthread_t matrix_thread;
+        REQUIRE(pthread_create(&matrix_thread, NULL, submit_blocked_matrix, &work) == 0);
+        struct timespec end = deadline();
+        lock_state();
+        while (!state.matrix_recorded) wait_changed(&end);
+        REQUIRE(state.indirect_calls == 2);
+        state.dispatched_x = 1;
+        unlock_state();
+
+        /* Queue another request ahead of the classified recording. Its
+         * timing interferes in all cases, but read-only overlap preserves
+         * the operand generations. */
+        long input = written ? scratch : work.left;
+        long output = written == 1 ? work.left : (written == 2 ? work.right : scratch);
+        long concurrent = linea_gpu_submit((unsigned long)input, (unsigned long)output,
+            image_words, sizeof(image_words), 1);
+        REQUIRE(concurrent > 0);
+        REQUIRE(linea_gpu_wait((unsigned long)concurrent) == 0);
+        linea_gpu_submission_drop((unsigned long)concurrent);
+        lock_state();
+        state.resume_matrix_recording = 1;
+        changed();
+        unlock_state();
+        REQUIRE(pthread_join(matrix_thread, NULL) == 0 && work.job > 0);
+        REQUIRE(linea_gpu_wait((unsigned long)work.job) == 0);
+        linea_gpu_submission_drop((unsigned long)work.job);
+        REQUIRE(plan->trials == 1);
+        const struct gpu_matrix_contents *known = matrix_find_contents(device_state, observed);
+        if (written) REQUIRE(!known);
+        else REQUIRE(known && known->evidence == matrix_rejected);
+        linea_gpu_buffer_drop((unsigned long)scratch);
+        owners(d, work.left, work.right, work.output);
+        clean();
+    }
 }
 
 static void matrix_planning(void) {
@@ -1886,6 +1962,7 @@ int main(int argc, char **argv) {
     matrix_rejection_does_not_train_shape();
     matrix_training_recovers_after_rejections();
     matrix_planning();
+    matrix_evidence_across_submissions();
     reuse_stress();
     if (!stress_only) {
         float_images(); fma_images(); wide_images(); wide_dispatch(); empty_wide_arena(); classified_matrix();

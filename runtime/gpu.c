@@ -870,7 +870,13 @@ static uint64_t matrix_median(const uint64_t samples[matrix_plan_samples]) {
 
 static void matrix_plan_finish(struct gpu_submission *s, uint64_t finished) {
     struct gpu_device *d = s->device;
-    const enum gpu_matrix_evidence outcome = s->matrix_content.evidence;
+    /* A competing write clears the generation at reservation time.
+     * Queue order can differ from reservation order, so publish evidence
+     * only while both observed generations are still current. Read-only
+     * overlap invalidates timing without invalidating the evidence. */
+    const int current = s->input->content_identity == s->matrix_content.left &&
+        s->right->content_identity == s->matrix_content.right;
+    const enum gpu_matrix_evidence outcome = current ? s->matrix_content.evidence : matrix_unknown;
     const int live = !atomic_load(&d->terminal);
     if (live && s->matrix_inspect && outcome != matrix_unknown) {
         matrix_remember_contents(d, s->matrix_content, outcome);
