@@ -1389,3 +1389,63 @@ Deepest-view completion time fell from 2.112 ms to 1.641 ms with one
 check, and to 1.529 ms with the counted loop. These are scratch controls.
 Production removal of repeated checks requires an effect proof that no
 reachable operation or call in the qualified loop can change the mask.
+
+### Entry polling in a qualified replay loop
+
+The guarded compiler now checks the replay flag at dispatch when the
+qualified body and its callees leave the flag unchanged. Generic loops
+and qualified loops with an unproved operation keep polling at the
+header. The exact wrapper still discards every flagged result. The
+shader regression checks the poll location, continued polling for an
+unproved seed and a mask-writing call, and entry through a verified
+constant-returning callee. The hardware oracle exercises a failure
+before entering the specialized function and requires recovery of the
+original subnormal result.
+
+Three alternating retained-buffer trials used 129 dispatches per
+image, with all 2,949,120 raw words matching in every pair.
+
+| Workload | Before, dispatch and wait (ms) | After, dispatch and wait (ms) |
+| --- | ---: | ---: |
+| Mandelbrot reset | 0.687 | 0.609 |
+| Mandelbrot 100× boundary | 1.387 | 1.119 |
+| Mandelbrot 2,400× boundary | 2.176 | 1.697 |
+| Independent 64-step relaxation, normal inputs | 1.471 | 1.471 |
+| Independent 64-step relaxation, subnormal inputs | 25.357 | 25.342 |
+
+The relaxation kernel iterates two updates of the form
+`state = ((state * state) * 0.125) + input` and returns their sum. It
+emits the same entry-poll transformation. The subnormal-heavy workload
+continues to exercise the expensive exact fallback. A separate CPU
+oracle agreed on raw results for ordinary and exceptional inputs.
+
+A separate matched comparison used identical full coordinate grids,
+64-thread groups, and raw result buffers. Three alternating trials
+measured submission through completion before readback.
+
+| Viewport | Strict Metal (ms) | Linea Vulkan (ms) | Relative time |
+| --- | ---: | ---: | ---: |
+| Reset | 0.563 | 0.610 | 8.3% longer |
+| Boundary 100× | 1.119 | 1.119 | Equal at reported precision |
+| Boundary 2,400× | 1.750 | 1.697 | 3.0% shorter |
+
+The native reference matched all seven CPU escape-count frames. A
+separate window run with the checked runtime compared all seven
+1920 × 1536 RGBA buffers against the serial renderer byte for byte.
+
+The current double-buffered application was also run with both
+compilers, verified synchronization off and on, and 360 presentations
+per viewport after six warmups. Both compilers averaged about 120
+newly computed, successfully presented frames per second across
+all seven viewports on this 120 Hz window. With the optimization,
+the lowest measured rates were 119.98 FPS with synchronization off
+and 119.97 FPS with it on. At the deepest boundary the paired
+sustained rates were 120.05 and 119.99 FPS with synchronization off,
+and 120.00 and 119.99 FPS with it on. The deepest p90 interval rose
+from 8.588 to 8.730 ms with synchronization off and from 8.578 to
+8.745 ms with it on. This run shows compute headroom at the display
+ceiling. It does not establish better presentation tails or
+eliminate the previously observed unsynchronized dip.
+
+The revision passed the full GPU gate (444 steps) and the GPU-disabled
+CPU gate (154 steps).

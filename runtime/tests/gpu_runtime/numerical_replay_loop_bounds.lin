@@ -1,10 +1,14 @@
 import std.gpu
 
+fn iteration_cap() -> Float32 {
+    16.0
+}
+
 fn bounded(left: Float32, right: Float32) -> Float32 {
     var x = Float32(0.0)
     var y = Float32(0.0)
     var round = Float32(0.0)
-    while round < 16.0 {
+    while round < iteration_cap() {
         let a = x * x
         let b = y * y
         if a + b > 8.0 {
@@ -34,6 +38,36 @@ fn tiny_seed(left: Float32, right: Float32) -> Float32 {
     x - y
 }
 
+fn guarded_product(value: Float32) -> Float32 {
+    value * value
+}
+
+fn calling_guard(left: Float32, right: Float32) -> Float32 {
+    var x = Float32(0.0)
+    var y = Float32(0.0)
+    var round = Float32(0.0)
+    while round < 16.0 {
+        let a = x * x
+        let b = y * y
+        if a + b > 8.0 || guarded_product(y) > 8.0 {
+            break
+        }
+        y = (x * 2.0) * y + right
+        x = a - b + left
+        round += 1.0
+    }
+    x * x - y * y
+}
+
+fn failed_before_entry(left: Float32, right: Float32) -> Float32 {
+    let prior = left * Float32.from_bits(1)
+    if bounded(left, right) > 3.0 {
+        -prior
+    } else {
+        prior
+    }
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     let xs = [Float32.from_bits(478150656), Float32.from_bits(461373440), Float32(0.125), -0.125, Float32.from_bits(847249408), Float32.from_bits(847249407), Float32.from_bits(1), -0.0, Float32.from_bits(2139095040), Float32.from_bits(2143289345), 1.0, -1.0]
     let ys = [Float32.from_bits(461373440), Float32.from_bits(478150656), Float32(0.125), 0.125, -0.125, 0.125, Float32.from_bits(8388608), 0.0, Float32.from_bits(4286578688), 0.125, 1.0, -1.0]
@@ -43,14 +77,18 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let fast = left.zip_with(right, bounded)?
     defer let guarded = left.zip_with(right, tiny_seed)?
     defer let a = gpu.download(fast)?
+    defer let called = left.zip_with(right, calling_guard)?
     defer let b = gpu.download(guarded)?
+    defer let failed = left.zip_with(right, failed_before_entry)?
+    defer let c = gpu.download(called)?
+    defer let d = gpu.download(failed)?
     for i in UInt64(0)..12 {
-        if a[i].to_bits() != bounded(xs[i], ys[i]).to_bits() || b[i].to_bits() != tiny_seed(xs[i], ys[i]).to_bits() {
+        if a[i].to_bits() != bounded(xs[i], ys[i]).to_bits() || b[i].to_bits() != tiny_seed(xs[i], ys[i]).to_bits() || c[i].to_bits() != calling_guard(xs[i], ys[i]).to_bits() || d[i].to_bits() != failed_before_entry(xs[i], ys[i]).to_bits() {
             return .Ok(1)
         }
     }
     // Below the entry threshold the nonzero squared differences are subnormal.
-    if a[0].to_bits() != 480 || a[1].to_bits() != 2147484128 {
+    if a[0].to_bits() != 480 || a[1].to_bits() != 2147484128 || d[10].to_bits() != 1 {
         return .Ok(2)
     }
     .Ok(0)

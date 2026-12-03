@@ -3009,6 +3009,16 @@ spacing to prevent subnormal cancellation. The stronger entry predicate
 is used only when it removes additional guards from the counted loop.
 The generic guarded path and exact replay remain available.
 
+When every operation in the stronger qualified body leaves the replay
+mask unchanged, its dispatch checks the mask before entering that
+body. The qualified loop then needs only its ordinary condition.
+Mask effects use the same arithmetic admission used by emission, and
+the acyclic call graph is visited in callee-first order. A qualified
+body with a potentially mask-writing operation or callee keeps the
+header check. The generic path still polls at its original header,
+including when entered with a mask already set. The invocation wrapper
+continues to reject every speculative result with a set mask.
+
 Speculative multiplication can reuse a previous magnitude check along a
 path with a single incoming edge. The analysis ties repeated loads to the
 current local value and restores facts before following a sibling edge.

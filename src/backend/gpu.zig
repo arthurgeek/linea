@@ -214,16 +214,28 @@ fn writeHelperCall(w: *std.Io.Writer, usage: *DeviceUsage, f: *const Mir, inst: 
             return writeGuardedScale(w, n, replay, suffix, other, "v", known.index(), threshold);
         }
     }
-    const proven = checked_operands == .both or profile == .preserve or for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
-        if (f.tagOf(value) == .constant) {
-            const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(value))));
-            if (arithmetic.canUseNativeWithOperand(profile, name, bits)) break true;
-        }
-    } else false;
+    const proven = nativeOperands(f, inst, helper, profile, checked_operands);
     const variant = if (proven) "native" else if (replay) "replay" else "guarded";
     try w.print("      %v{d} = spirv.FunctionCall @linea_{s}_f32_{s}{s}(%v{d}, %v{d}) : (f32, f32) -> {s}\n", .{
         n, variant, name, suffix, pair.lhs.index(), pair.rhs.index(), gpuType(f.typeOf(inst), profile),
     });
+}
+
+fn nativeOperands(f: *const Mir, inst: InstId, helper: Helper, profile: Profile, checked: replay_facts.CheckedOperands) bool {
+    if (checked == .both or profile == .preserve) return true;
+    const pair = f.binaryOf(inst);
+    for ([_]InstId{ pair.lhs, pair.rhs }) |value| {
+        if (f.tagOf(value) != .constant) continue;
+        const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(value))));
+        if (arithmetic.canUseNativeWithOperand(profile, @tagName(helper), bits)) return true;
+    }
+    return false;
+}
+
+fn checkedOperands(f: *const Mir, inst: InstId, checks: []const replay_facts.CheckedOperands, addends: []const bool) replay_facts.CheckedOperands {
+    const tag = f.tagOf(inst);
+    if ((tag == .add or tag == .sub) and replay_facts.addendParam(f, inst, addends) != null) return .both;
+    return if (checks.len != 0) checks[inst.index()] else .none;
 }
 
 fn writeHelperImports(w: *std.Io.Writer, helpers: std.EnumSet(Helper)) !void {
@@ -323,6 +335,7 @@ const ReplayLoop = struct {
     count: ?replay_induction.Count,
     qualified_addends: []const bool,
     qualified_checks: []const replay_facts.CheckedOperands,
+    poll_on_entry: bool = false,
 };
 
 const Body = struct {
@@ -331,6 +344,8 @@ const Body = struct {
     indices: Ranges,
     addresses: []?Address,
     replay_loop: ?ReplayLoop = null,
+    replay_checks: ?[]const replay_facts.CheckedOperands = null,
+    replay_mask_unchanged: bool = false,
     state: Visit = .visiting,
 
     fn deinit(self: *Body, gpa: std.mem.Allocator) void {
@@ -341,6 +356,7 @@ const Body = struct {
             gpa.free(loop.qualified_addends);
             gpa.free(loop.qualified_checks);
         }
+        if (self.replay_checks) |checks| gpa.free(checks);
         self.indices.deinit(gpa);
     }
 };
@@ -624,6 +640,32 @@ fn appendBlock(gpa: std.mem.Allocator, blocks: *std.ArrayList(BlockId), seen: []
     try blocks.append(gpa, id);
 }
 
+/// The body's scalar lowering may poll the mask, but cannot set it.
+fn replayMaskUnchanged(plan: *const Plan, f: *const Mir, blocks: []const BlockId, checks: []const replay_facts.CheckedOperands, addends: []const bool, count: ?replay_induction.Count) bool {
+    for (blocks) |block| for (f.instsOf(block)) |inst| {
+        if (count) |counter| {
+            if (inst == counter.condition or inst == counter.update) continue;
+        }
+        const tag = f.tagOf(inst);
+        switch (tag) {
+            .constant, .load, .store, .neg, .bit_cast, .rem => {},
+            .call => if (!plan.functions.get(f.callOf(inst).func).?.replay_mask_unchanged) return false,
+            .div => if (f.typeOf(inst) == .f32 and
+                replay_facts.exactDivisionReciprocal(f, f.binaryOf(inst).rhs) != null) return false,
+            .add, .sub, .mul => {
+                if (f.typeOf(inst) != .f32 or replay_facts.exactBitsOf(f, inst) != null) continue;
+                if (!nativeOperands(f, inst, Helper.arithmetic(tag), .guarded, checkedOperands(f, inst, checks, addends))) return false;
+            },
+            .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
+                if (f.typeOf(f.binaryOf(inst).lhs) != .f32) continue;
+                if (!nativeOperands(f, inst, Helper.comparison(tag), .guarded, checks[inst.index()])) return false;
+            },
+            else => return false,
+        }
+    };
+    return true;
+}
+
 // Only a pure scalar body may follow control flow computed from unchecked
 // intermediate results. Calls have already been proved acyclic. Comparisons
 // can change branch selection, but no branch can make a memory address or a
@@ -682,7 +724,23 @@ fn prepareReplay(plan: *Plan) !bool {
         };
         loop = true;
     }
-    return loop;
+    if (!loop) return false;
+    // Admission records callees before callers. A qualified loop can move
+    // the poll into its dispatch when no instruction or callee can change
+    // the mask. Generic replay loops remain conservative call effects.
+    for (plan.bodies.items) |id| {
+        const f = plan.module.functionOf(id);
+        const body = plan.functions.getPtr(id).?;
+        if (body.replay_loop) |*recurrence| {
+            if (recurrence.qualified_checks.len != 0)
+                recurrence.poll_on_entry = replayMaskUnchanged(plan, f, body.blocks, recurrence.qualified_checks, recurrence.qualified_addends, recurrence.count);
+        } else {
+            const checks = try replay_facts.analyze(plan.gpa, f, body.blocks, &.{});
+            body.replay_checks = checks;
+            body.replay_mask_unchanged = replayMaskUnchanged(plan, f, body.blocks, checks, &.{}, null);
+        }
+    }
+    return true;
 }
 
 fn writeNativeEntry(w: *std.Io.Writer, root: FunctionId, binary: bool) !void {
@@ -1027,7 +1085,13 @@ fn writeReplayDispatch(w: *std.Io.Writer, f: *const Mir, id: FunctionId, loop: R
         try w.writeAll(" : i1\n");
         previous = i;
     }
-    try w.print("      cf.cond_br %all{d}, ^qualified, ^generic\n", .{previous.?});
+    if (loop.poll_on_entry) {
+        try w.writeAll("      %exact = spirv.FunctionCall @linea_replay_can_continue() : () -> i1\n");
+        try w.print("      %qualified = arith.andi %all{d}, %exact : i1\n", .{previous.?});
+        try w.writeAll("      cf.cond_br %qualified, ^qualified, ^generic\n");
+    } else {
+        try w.print("      cf.cond_br %all{d}, ^qualified, ^generic\n", .{previous.?});
+    }
     for ([_][]const u8{ "qualified", "generic" }) |branch| {
         try w.print("    ^{s}:\n      %answer_{s} = func.call @linea_replay_{s}{d}(", .{ branch, branch, branch, id.index() });
         try writeReplayParameters(w, f, .values);
@@ -1045,9 +1109,11 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
     const observed: []const arithmetic.Observation = if (profile == .software) &.{} else try observedFloatBits(gpa, f, body.blocks);
     defer if (profile != .software) gpa.free(observed);
     const bounded_checks = if (version == .qualified) body.replay_loop.?.qualified_checks else &.{};
-    const owned_checks = if (replay and bounded_checks.len == 0) try replay_facts.analyze(gpa, f, body.blocks, &.{}) else &.{};
+    const cached_checks: ?[]const replay_facts.CheckedOperands = if (bounded_checks.len != 0) bounded_checks else body.replay_checks;
+    const owned_checks = if (replay and cached_checks == null) try replay_facts.analyze(gpa, f, body.blocks, &.{}) else &.{};
     defer gpa.free(owned_checks);
-    const checked_operands: []const replay_facts.CheckedOperands = if (bounded_checks.len != 0) bounded_checks else owned_checks;
+    const checked_operands = if (replay) cached_checks orelse owned_checks else &.{};
+    const poll_header = replay and !(version == .qualified and body.replay_loop.?.poll_on_entry);
     const counter = if (replay and body.replay_loop != null) body.replay_loop.?.count else null;
     try w.writeAll("    func.func ");
     switch (version) {
@@ -1147,12 +1213,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     const binary = f.binaryOf(inst);
                     if (f.typeOf(inst) == .f32) {
                         const op = Helper.arithmetic(f.tagOf(inst));
-                        const checked = if ((op == .add or op == .sub) and replay_facts.addendParam(f, inst, qualified_addends) != null)
-                            .both
-                        else if (replay)
-                            checked_operands[n]
-                        else
-                            .none;
+                        const checked = checkedOperands(f, inst, checked_operands, qualified_addends);
                         try writeHelperCall(w, usage, f, inst, op, profile, replay, if (profile == .software) .all else observed[n], checked);
                     } else {
                         const op = switch (f.tagOf(inst)) {
@@ -1279,7 +1340,7 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 if (body.indices.knownBranch(term)) |target| {
                     try w.print("      cf.br ^b{d}\n", .{target.index()});
                 } else {
-                    if (replay) if (body.replay_loop) |replay_loop| {
+                    if (poll_header) if (body.replay_loop) |replay_loop| {
                         if (block == replay_loop.header) {
                             try w.writeAll("      %exact = spirv.FunctionCall @linea_replay_can_continue() : () -> i1\n");
                             const continuing = if (replay_loop.continue_when) branch.then_block else branch.else_block;
