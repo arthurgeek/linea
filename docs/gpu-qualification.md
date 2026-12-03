@@ -2654,3 +2654,18 @@ On the repaired revision `ae0d31ef`, the GPU gate passed 454 build
 steps, the GPU-disabled CPU gate passed 154, and the release sweep passed
 101. A narrowed conformance walk passed all 32 changed or directly
 affected cases and transcripts, including Mandelbrot.
+
+### Native Float64 capability follow-up
+
+A Vulkan capability query on this machine enumerated one adapter, the
+Apple M1 Pro reporting Vulkan 1.2.350. It returned
+`shaderFloat64 = false` and `shaderDenormPreserveFloat64 = false`.
+The signed-zero, infinity and NaN preservation property and the
+round-to-nearest-even property for Float64 both reported true.
+
+Vulkan requires enabling `shaderFloat64` for Float64 shader types. A
+future strict Float64 profile can begin on hardware that advertises that
+feature and qualify separate rounding, subnormals, signed zero, NaN
+representations and correctly rounded division against a bit-level oracle.
+[Vulkan device features](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html)
+[Vulkan floating-point controls](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html)
