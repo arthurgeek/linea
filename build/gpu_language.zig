@@ -45,6 +45,10 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
     wide.addArgs(&.{ "--", "--require-native" });
     native_f64.dependOn(&wide.step);
+    const direct_f64 = b.step("test-gpu-float64-direct", "Require strict Float64 execution without Int64 instructions");
+    const direct = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_heterogeneous.lin");
+    direct.addArgs(&.{ "--", "--require-direct" });
+    direct_f64.dependOn(&direct.step);
     const mixed = b.step("test-gpu-mixed-native", "Require strict mixed Float32 and Float64 tensor execution");
     const mixed_run = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_heterogeneous.lin");
     mixed_run.addArgs(&.{ "--", "--require-mixed" });

@@ -21,6 +21,14 @@ use Float64 storage directly without requiring Int64.
   $ grep -q 'OpDecorate .* NoContraction' add_mixed.dis
   $ grep -q 'OpEntryPoint GLCompute .* "linea_zip"' add_mixed.dis
   $ grep -q 'OpEntryPoint GLCompute .* "linea_outer_words"' add_mixed.dis
+  $ linea dump-mlir --target=gpu --stage=image --function=add_wide "$fixture" > direct.dis
+  $ grep -q 'OpFAdd %double' direct.dis
+  $ grep -q 'OpExecutionMode .* DenormPreserve 64' direct.dis
+  $ if grep -Eq 'OpCapability Int64|OpExecutionMode .* DenormPreserve 32' direct.dis; then exit 1; fi
+  $ linea dump-mlir --target=gpu --stage=image --function=round_trip "$fixture" > round_trip.dis
+  $ grep -q 'OpFConvert %float' round_trip.dis
+  $ grep -q 'OpFConvert %double' round_trip.dis
+  $ if grep -q 'OpCapability Int64' round_trip.dis; then exit 1; fi
 
 Checked UInt32 arithmetic is admitted only when its operations are valid for
 the complete input range.

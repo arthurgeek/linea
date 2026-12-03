@@ -8630,7 +8630,8 @@ test "slow: GPU selector declarations have their certified signatures" {
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32) -> UInt64", .after = "linea_gpu_function(body: fn(value: Float32) -> Float32) -> UInt64 where carries(body)", .refusal = null },
         .{ .before = "linea_gpu_matmul_function() -> UInt64", .after = "linea_gpu_matmul_function(count: UInt64 = 0) -> UInt64", .refusal = .t_extern_runtime },
         .{ .before = "linea_gpu_matmul_function() -> UInt64", .after = "linea_gpu_matmul_function() -> UInt32" },
-        .{ .before = "linea_gpu_zip_words_function(body: fn(left: Float32, right: Float32) -> UInt32)", .after = "linea_gpu_zip_words_function(body: fn(left: Float32, right: Float32) -> Float32)" },
+        .{ .before = "linea_gpu_unary_typed[I, T](body: fn(value: I) -> T where carries())", .after = "linea_gpu_unary_typed[I, T](body: fn(value: T) -> I where carries())" },
+        .{ .before = "linea_gpu_binary_typed[L, R, T](body: fn(left: L, right: R) -> T where carries())", .after = "linea_gpu_binary_typed[L, R, T](body: fn(left: R, right: L) -> T where carries())" },
     };
     for (cases) |case| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -8661,11 +8662,15 @@ test "slow: GPU selector declarations have their certified signatures" {
                 .{ .decl = raw.gpu_function, .kind = .map },
                 .{ .decl = raw.gpu_reduce_function, .kind = .reduce },
                 .{ .decl = raw.gpu_matmul_function, .kind = .matmul },
-                .{ .decl = raw.gpu_zip_words_function, .kind = .zip_words },
             }) |selector| {
                 try testing.expect(selector.decl != .none);
                 const signature = held.typing.get(held.typing.declSignature(selector.decl)).callable;
                 try testing.expect(held.typing.validGpuSelectorSignature(signature, selector.kind));
+            }
+            for ([_]DeclId{ raw.gpu_unary_typed, raw.gpu_binary_typed }, 1..) |decl, arity| {
+                try testing.expect(decl != .none);
+                const signature = held.typing.get(held.typing.declSignature(decl)).callable;
+                try testing.expect(held.typing.validTypedGpuSelectorSignature(signature, @intCast(arity), decl));
             }
         } else |err| if (err != error.InvalidLibraryPrefix) return err;
         if (case.refusal) |code| {

@@ -51,8 +51,6 @@ extern fn linea_gpu_function_f64(body: fn(value: Float64) -> Float64) -> UInt64
 
 extern fn linea_gpu_reduce_function(body: fn(left: Float32, right: Float32) -> Float32) -> UInt64
 
-extern fn linea_gpu_zip_words_function(body: fn(left: Float32, right: Float32) -> UInt32) -> UInt64
-
 extern fn linea_gpu_outer_words(columns: UInt64, rows: UInt64, output: UInt64, kernel: UInt64, width: UInt64, height: UInt64) -> Int64
 
 extern fn linea_gpu_matmul_function() -> UInt64
@@ -616,38 +614,12 @@ impl GpuElement for Float64 {
     }
 }
 
-internal trait GpuPairOutput[I: GpuElement]: GpuElement {
-    fn _gpu_binary(body: fn(left: I, right: I) -> Self where carries(), permit: _GpuPermit) -> GpuKernel
-}
-
-impl GpuPairOutput[Float32] for Float32 {
-    fn _gpu_binary(body: fn(left: Float32, right: Float32) -> Float32, _permit: _GpuPermit) -> GpuKernel {
-        _gpu_reducer(body)
-    }
-}
-
-impl GpuPairOutput[Float32] for UInt32 {
-    fn _gpu_binary(body: fn(left: Float32, right: Float32) -> UInt32, _permit: _GpuPermit) -> GpuKernel {
-        .{ handle = linea_gpu_zip_words_function(body) }
-    }
-}
-
-impl GpuPairOutput[Float64] for Float64 {
-    fn _gpu_binary(body: fn(left: Float64, right: Float64) -> Float64, _permit: _GpuPermit) -> GpuKernel {
-        _gpu_reducer_f64(body)
-    }
-}
-
 internal fn _gpu_kernel_f64(body: fn(value: Float64) -> Float64) -> GpuKernel {
     .{ handle = linea_gpu_function_f64(body) }
 }
 
 internal fn _gpu_reducer_f64(body: fn(left: Float64, right: Float64) -> Float64) -> GpuKernel {
     .{ handle = linea_gpu_reduce_function_f64(body) }
-}
-
-internal fn _gpu_binary[I: GpuElement, T: GpuPairOutput[I]](body: fn(left: I, right: I) -> T where carries()) -> GpuKernel {
-    T._gpu_binary(body, .{ seal = 0 })
 }
 
 internal fn _gpu_matmul_map_typed[I: GpuElement, T: GpuElement](body: fn(value: I) -> T where carries()) -> GpuKernel {

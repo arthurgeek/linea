@@ -8106,7 +8106,7 @@ pub const Typing = struct {
 
     fn gpuTypedParameter(self: *const Typing, ty: TypeId, ordinal: u32, declaration: ?DeclId) bool {
         if (declaration) |decl| return switch (self.get(ty)) {
-            .parameter => |p| p.owner == decl.index() and p.index == ordinal,
+            .parameter => |p| !p.length and p.owner == decl.index() and p.index == ordinal,
             else => false,
         };
         return gpuElementType(ty);

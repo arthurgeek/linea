@@ -2851,7 +2851,9 @@ paths. The native differential execution still needs a capable device.
 Use `zig build test-gpu-mixed-native` to require execution of mixed-precision
 unary maps, binary maps and Cartesian maps. The general language gate always
 builds those images and reports a skip when the selected device lacks their
-arithmetic capabilities.
+arithmetic capabilities. Use `zig build test-gpu-float64-direct` to require
+native Float64 elementwise execution on a device with strict Float64
+capabilities, independently of Int64 and the Float32 preserving profile.
 [Vulkan device features](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html)
 [Vulkan floating-point controls](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html)
 

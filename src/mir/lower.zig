@@ -474,7 +474,6 @@ pub fn lower(
         .source_file_count = source_file_count,
         .gpu_function = functionIfReached(instances, library.raw.gpu_function),
         .gpu_reduce_function = functionIfReached(instances, library.raw.gpu_reduce_function),
-        .gpu_zip_words_function = functionIfReached(instances, library.raw.gpu_zip_words_function),
         .gpu_unary_typed_decl = gpu_unary_typed_decl,
         .gpu_binary_typed_decl = gpu_binary_typed_decl,
         .gpu_matmul_map_typed_decl = gpu_matmul_map_typed_decl,
