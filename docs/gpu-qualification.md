@@ -1780,3 +1780,64 @@ presented 119.99–120.03 newly computed FPS with synchronization off and
 119.96–120.03 with it on across seven viewports, measured over 360 frames
 per view. All seven checked captures matched the serial renderer byte
 for byte.
+
+### Reusing completed Vulkan submissions
+
+For a weighted reduction with 73 resident input words on the M1 Pro,
+an instrumented build spent about 225 µs inside the Vulkan fence wait.
+That interval includes driver scheduling and device execution. A
+separate strict Metal run reported about 25 µs of device execution for
+the same reduction. The Vulkan trace also measured about 9 µs starting a
+completion thread, 7 µs setting up descriptors and recording commands,
+and 8 µs retiring the submission. The trace was gathered separately
+from the comparison timings.
+
+Four scratch variants used the same packed reduction image, input words
+and resident output storage. Four rotated trials per input size each
+used 20 warmups and 129 samples per image. The table shows medians of
+the trial medians from submission through wait and release.
+
+| Normal input words | Fresh resources (ms) | Reused recording (ms) | Reused waiter (ms) | Both reused (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 73 | 0.289 | 0.297 | 0.274 | 0.252 |
+| 65,539 | 0.488 | 0.468 | 0.464 | 0.449 |
+| 1,048,576 | 3.089 | 3.069 | 3.066 | 3.053 |
+
+The runtime retains at most one completed single-set recording and one
+idle waiter per device. It resets the fence and records fresh commands
+with all descriptors rewritten on reuse. Concurrent submissions retain
+independent waiters and exclusive recordings. The fault test holds one
+fence pending while another finishes, checks that its arena can reset
+independently, and injects a fence-reset failure before retrying.
+
+The production comparison linked the old and new installed runtime
+archives and rotated their order with the strict Metal prefetch control
+described above. Vulkan used the same guarded-FMA image in both builds.
+Each normal-input comparison used four trials with 20 warmups and 129
+samples per image. The single mixed-input run used the same warmup and
+sample counts. All checked output words matched the ordered CPU oracle.
+
+| Weighted reduction | Previous Vulkan median (ms) | Reuse Vulkan median (ms) | Previous p90 (ms) | Reuse p90 (ms) | Strict Metal median (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 73 normal words | 0.284 | 0.269 | 0.314 | 0.299 | 0.229 |
+| 65,539 normal words | 0.486 | 0.447 | 0.504 | 0.459 | 0.397 |
+| 65,539 mixed words | 0.489 | 0.450 | 0.508 | 0.462 | 0.407 |
+| 1,048,576 normal words | 3.091 | 3.051 | 3.113 | 3.112 | 3.003 |
+
+The measured Vulkan completion overhead versus strict Metal was 17%
+for 73 words, 13% for 65,539 normal words, and 2% for 1,048,576
+normal words. At 73 words the individual Vulkan reuse medians ranged
+from 0.248 to 0.311 ms. Metal's ranged from 0.227 to 0.256 ms.
+The measured comparison therefore includes run-to-run variation in
+device and host wakeup time.
+
+With reuse enabled, the native 1920 × 1536 window presented
+119.95–120.02 newly computed FPS with synchronization off and
+119.97–120.04 with it on on the 120 Hz display. Each of the seven
+viewports contributed 360 measured frames. The maximum-zoom boundary
+measured 119.99 and 120.01 FPS respectively, with p90 intervals of
+8.820 and 8.801 ms. All seven checked RGBA captures matched the serial
+renderer byte for byte. The full GPU gate passed 444 steps and the
+GPU-disabled CPU gate passed 154 steps. The runtime fault suite passed
+197 cases, including the warmed paths through independent arena
+completion, reuse failure, and command-pool teardown.

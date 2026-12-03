@@ -39,7 +39,7 @@ typedef char linea_gpu_fma_variants_width[sizeof(struct linea_gpu_kernel_fma_var
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) \
     X(CmdPipelineBarrier) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) \
-    X(CmdUpdateBuffer) X(CmdDispatch) X(CmdDispatchIndirect) X(EndCommandBuffer) X(CreateFence) X(DestroyFence) X(QueueSubmit) X(WaitForFences)
+    X(CmdUpdateBuffer) X(CmdDispatch) X(CmdDispatchIndirect) X(EndCommandBuffer) X(CreateFence) X(DestroyFence) X(ResetFences) X(QueueSubmit) X(WaitForFences)
 
 struct gpu_api {
 #define FIELD(name) PFN_vk##name name;
@@ -57,6 +57,23 @@ struct gpu_pipeline {
     const char *entry; /* internal entry-point literal */
     unsigned long image_bytes;
     uint32_t image[];
+};
+
+struct gpu_recording {
+    VkDescriptorPool descriptors;
+    VkDescriptorSet sets[2];
+    VkCommandPool commands;
+    VkCommandBuffer command;
+    VkFence fence;
+    struct gpu_pipeline *pipeline; /* owned while idle */
+};
+
+struct gpu_submission;
+
+struct gpu_completion_worker {
+    struct linea_park park;
+    struct gpu_submission *job;
+    int stopping;
 };
 
 struct gpu_device {
@@ -77,7 +94,10 @@ struct gpu_device {
     struct gpu_pipeline *pipelines[pipeline_cache_slots];
     unsigned next_pipeline;
     unsigned long references;
-    struct gpu_buffer *idle_result; /* guarded by references_lock, owns no device reference */
+    /* Idle slots are guarded by references_lock and own no device reference. */
+    struct gpu_recording idle_recording;
+    struct gpu_completion_worker *idle_worker;
+    struct gpu_buffer *idle_result;
     struct linea_park storage_changed;
     int terminal;
 };
@@ -127,7 +147,24 @@ static void buffer_destroy(struct gpu_device *d, struct gpu_buffer *b) {
     free(b);
 }
 
+static void recording_destroy(struct gpu_device *d, struct gpu_recording *r) {
+    if (r->fence) d->api.DestroyFence(d->logical, r->fence, NULL);
+    if (r->commands) d->api.DestroyCommandPool(d->logical, r->commands, NULL);
+    if (r->descriptors) d->api.DestroyDescriptorPool(d->logical, r->descriptors, NULL);
+    pipeline_release(d, r->pipeline);
+}
+
 static void device_destroy(struct gpu_device *d) {
+    struct gpu_completion_worker *worker = d->idle_worker;
+    if (worker) {
+        /* The worker owns its park and frees it after observing shutdown.
+         * It may be the thread that just released the last device reference. */
+        linea_park_lock(&worker->park);
+        worker->stopping = 1;
+        linea_unpark(&worker->park);
+        linea_park_unlock(&worker->park);
+    }
+    recording_destroy(d, &d->idle_recording);
     buffer_destroy(d, d->idle_result);
     for (unsigned i = 0; i < pipeline_cache_slots; ++i) pipeline_release(d, d->pipelines[i]);
     if (pthread_mutex_destroy(&d->pipeline_lock) != 0) abort();
@@ -582,11 +619,8 @@ struct gpu_submission {
     struct gpu_pipeline *classifier;
     struct gpu_pipeline *tiled;
     struct gpu_buffer *dispatch_arguments;
-    VkDescriptorPool descriptors;
-    VkCommandPool commands;
-    VkFence fence;
+    struct gpu_recording recording;
     unsigned references;
-    int ready;
     int done;
     long status;
 };
@@ -594,11 +628,21 @@ struct gpu_submission {
 /* Lock order: storage_changed, then references_lock. Neither is held during
  * queue calls, fence waits or Vulkan submission teardown. Each argument occurrence
  * owns one pin; repeated read inputs acquire and release identically. */
-static void submission_detach(struct gpu_submission *s) {
+static void submission_detach(struct gpu_submission *s, int completed) {
     struct gpu_device *d = s->device;
-    if (s->fence) d->api.DestroyFence(d->logical, s->fence, NULL);
-    if (s->commands) d->api.DestroyCommandPool(d->logical, s->commands, NULL);
-    if (s->descriptors) d->api.DestroyDescriptorPool(d->logical, s->descriptors, NULL);
+    if (completed && !s->classifier) {
+        if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+        if (!d->idle_recording.pipeline) {
+            /* The recorded work is finished. Transfer the layout's reference
+             * with the recording, but let the old buffer pins go below. */
+            s->recording.pipeline = s->kernel;
+            d->idle_recording = s->recording;
+            s->recording = (struct gpu_recording){0};
+            s->kernel = NULL;
+        }
+        if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    }
+    recording_destroy(d, &s->recording);
     pipeline_release(d, s->kernel);
     pipeline_release(d, s->classifier);
     pipeline_release(d, s->tiled);
@@ -607,8 +651,6 @@ static void submission_detach(struct gpu_submission *s) {
         linea_gpu_buffer_drop((unsigned long)(uintptr_t)s->dispatch_arguments);
         s->dispatch_arguments = NULL;
     }
-    s->fence = VK_NULL_HANDLE; s->commands = VK_NULL_HANDLE;
-    s->descriptors = VK_NULL_HANDLE;
     linea_park_lock(&d->storage_changed);
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     struct gpu_buffer *buffers[3] = {s->input, s->output, s->right};
@@ -633,15 +675,10 @@ static void submission_release(struct gpu_submission *s) {
     linea_gpu_close((unsigned long)(uintptr_t)d);
 }
 
-static void *submission_complete(void *argument) {
-    struct gpu_submission *s = argument;
+static int complete_submission(struct gpu_completion_worker *worker, struct gpu_submission *s) {
     struct gpu_device *d = s->device;
-    linea_park_lock(&s->park);
-    while (!s->ready) (void)linea_park(&s->park, 0);
-    int submitted = s->ready > 0;
-    linea_park_unlock(&s->park);
-    if (submitted) {
-        VkResult r = d->api.WaitForFences(d->logical, 1, &s->fence, VK_TRUE, UINT64_MAX);
+    if (s->status == 0) {
+        VkResult r = d->api.WaitForFences(d->logical, 1, &s->recording.fence, VK_TRUE, UINT64_MAX);
         /* Only completion or device loss permits destruction of resources
          * referenced by submitted commands. Other results leave completion
          * indeterminate: abort the process without clearing in-flight state or
@@ -651,13 +688,66 @@ static void *submission_complete(void *argument) {
         s->status = r == VK_SUCCESS ? 0 : gpu_error(r);
         if (r == VK_ERROR_DEVICE_LOST) { linea_park_lock(&d->storage_changed); d->terminal = 1; linea_park_unlock(&d->storage_changed); }
     }
-    submission_detach(s);
+    int completed = s->status == 0;
+    submission_detach(s, completed);
+    int retained = 0;
+    if (completed) {
+        if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+        retained = d->idle_worker == NULL;
+        if (retained) d->idle_worker = worker;
+        if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    }
     linea_park_lock(&s->park);
     s->done = 1;
     linea_unpark(&s->park);
     linea_park_unlock(&s->park);
     submission_release(s);
+    return retained;
+}
+
+static void *submission_complete(void *argument) {
+    struct gpu_completion_worker *worker = argument;
+    for (;;) {
+        linea_park_lock(&worker->park);
+        while (!worker->job && !worker->stopping) (void)linea_park(&worker->park, 0);
+        struct gpu_submission *s = worker->job;
+        worker->job = NULL;
+        linea_park_unlock(&worker->park);
+        if (!s || !complete_submission(worker, s)) break;
+    }
+    linea_park_destroy(&worker->park);
+    free(worker);
     return NULL;
+}
+
+/* Reserve an idle worker or create one before queuing commands. Each pending
+ * submission has its own waiter, including independent arena submissions. */
+static int acquire_completion_worker(struct gpu_device *d, struct gpu_completion_worker **result) {
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    struct gpu_completion_worker *worker = d->idle_worker;
+    d->idle_worker = NULL;
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    if (!worker) {
+        worker = calloc(1, sizeof(*worker));
+        if (!worker) return ENOMEM;
+        int error = linea_park_init(&worker->park);
+        if (error) { free(worker); return error; }
+        pthread_attr_t attributes;
+        error = pthread_attr_init(&attributes);
+        if (!error) {
+            error = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+            pthread_t thread;
+            if (!error) error = pthread_create(&thread, &attributes, submission_complete, worker);
+            if (pthread_attr_destroy(&attributes) != 0) abort();
+        }
+        if (error) {
+            linea_park_destroy(&worker->park);
+            free(worker);
+            return error;
+        }
+    }
+    *result = worker;
+    return 0;
 }
 
 long linea_gpu_wait(unsigned long submission) {
@@ -842,6 +932,47 @@ static void record_classified_matrix(struct gpu_submission *s, VkCommandBuffer c
     d->api.CmdDispatchIndirect(command, buffer, matrix_exact_offset);
 }
 
+static VkResult acquire_recording(struct gpu_submission *s) {
+    struct gpu_device *d = s->device;
+    struct gpu_recording *r = &s->recording;
+    if (!s->classifier) {
+        if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+        struct gpu_recording idle = d->idle_recording;
+        d->idle_recording = (struct gpu_recording){0};
+        if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+        if (idle.pipeline == s->kernel) {
+            *r = idle;
+            pipeline_release(d, r->pipeline);
+            r->pipeline = NULL;
+            return d->api.ResetFences(d->logical, 1, &r->fence);
+        }
+        recording_destroy(d, &idle);
+    }
+    const uint32_t set_count = s->classifier ? 2u : 1u;
+    VkDescriptorPoolSize pool_size = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = set_count * 3 };
+    VkDescriptorPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = set_count, .poolSizeCount = 1, .pPoolSizes = &pool_size };
+    VkDescriptorPool descriptors;
+    VkResult status = d->api.CreateDescriptorPool(d->logical, &pool_info, NULL, &descriptors);
+    if (status != VK_SUCCESS) return status;
+    r->descriptors = descriptors;
+    const VkDescriptorSetLayout layouts[2] = { s->kernel->set_layout,
+        s->classifier ? s->classifier->set_layout : VK_NULL_HANDLE };
+    VkDescriptorSetAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = r->descriptors, .descriptorSetCount = set_count, .pSetLayouts = layouts };
+    status = d->api.AllocateDescriptorSets(d->logical, &allocate, r->sets);
+    if (status != VK_SUCCESS) return status;
+    VkCommandPoolCreateInfo command_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = s->classifier ? 0 : VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = d->family };
+    VkCommandPool commands;
+    status = d->api.CreateCommandPool(d->logical, &command_info, NULL, &commands);
+    if (status != VK_SUCCESS) return status;
+    r->commands = commands;
+    VkCommandBufferAllocateInfo command_allocate = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = r->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    return d->api.AllocateCommandBuffers(d->logical, &command_allocate, &r->command);
+}
+
 /* One command path owns layouts, synchronization and completion for every
  * kernel kind. Repeated input handles deliberately acquire repeated references
  * and in-flight counts, so aliased matrix operands have symmetric settlement. */
@@ -898,7 +1029,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     }
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     linea_park_unlock(&d->storage_changed);
-    if (!groups) { submission_detach(s); s->done = 1; return (long)(uintptr_t)s; }
+    if (!groups) { submission_detach(s, 0); s->done = 1; return (long)(uintptr_t)s; }
     long error = -EIO;
     VkResult r;
 #define GPU_CHECK(expr) do { r = (expr); if (r != VK_SUCCESS) { if (r == VK_ERROR_DEVICE_LOST) { linea_park_lock(&d->storage_changed); d->terminal = 1; linea_park_unlock(&d->storage_changed); } error = gpu_error(r); goto fail; } } while (0)
@@ -913,36 +1044,17 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
         if (scratch < 0) { error = scratch; goto fail; }
         s->dispatch_arguments = (struct gpu_buffer *)(uintptr_t)scratch;
     }
-    uint32_t set_count = classified ? 2 : 1;
-    VkDescriptorPoolSize pool_size = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = set_count * 3 };
-    VkDescriptorPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = set_count, .poolSizeCount = 1, .pPoolSizes = &pool_size };
-    VkDescriptorPool made_descriptors;
-    GPU_CHECK(d->api.CreateDescriptorPool(d->logical, &pool_info, NULL, &made_descriptors));
-    s->descriptors = made_descriptors;
-    VkDescriptorSet sets[2];
-    const VkDescriptorSetLayout layouts[2] = { s->kernel->set_layout,
-        classified ? s->classifier->set_layout : VK_NULL_HANDLE };
-    VkDescriptorSetAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = s->descriptors, .descriptorSetCount = set_count, .pSetLayouts = layouts };
-    GPU_CHECK(d->api.AllocateDescriptorSets(d->logical, &allocate, sets));
+    GPU_CHECK(acquire_recording(s));
+    const VkDescriptorSet *sets = s->recording.sets;
+    VkCommandBuffer command = s->recording.command;
+    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    GPU_CHECK(d->api.BeginCommandBuffer(command, &begin));
     write_dispatch_descriptors(d, sets[0], buffers);
     if (classified) {
         struct gpu_buffer *classifier_buffers[3] = { a, s->dispatch_arguments, c };
         write_dispatch_descriptors(d, sets[1], classifier_buffers);
     }
-    VkCommandPoolCreateInfo command_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .queueFamilyIndex = d->family };
-    VkCommandPool made_commands;
-    GPU_CHECK(d->api.CreateCommandPool(d->logical, &command_info, NULL, &made_commands));
-    s->commands = made_commands;
-    VkCommandBuffer command;
-    VkCommandBufferAllocateInfo command_allocate = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = s->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
-    GPU_CHECK(d->api.AllocateCommandBuffers(d->logical, &command_allocate, &command));
-    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    GPU_CHECK(d->api.BeginCommandBuffer(command, &begin));
     VkMemoryBarrier before = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
@@ -960,47 +1072,33 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
         0, 1, &after, 0, NULL, 0, NULL);
     GPU_CHECK(d->api.EndCommandBuffer(command));
-    VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VkFence made_fence;
-    GPU_CHECK(d->api.CreateFence(d->logical, &fence_info, NULL, &made_fence));
-    s->fence = made_fence;
-    pthread_attr_t attributes;
-    status = pthread_attr_init(&attributes);
+    if (!s->recording.fence) {
+        VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        VkFence fence;
+        GPU_CHECK(d->api.CreateFence(d->logical, &fence_info, NULL, &fence));
+        s->recording.fence = fence;
+    }
+    struct gpu_completion_worker *worker;
+    status = acquire_completion_worker(d, &worker);
     if (status != 0) { error = -status; goto fail; }
-    status = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    if (status != 0) {
-        if (pthread_attr_destroy(&attributes) != 0) abort();
-        error = -status;
-        goto fail;
-    }
-    /* Allocate completion execution before submitting commands, so failure
-     * never forces a carrier to wait for a GPU merely to recover resources. */
     s->references = 2;
-    pthread_t worker;
-    status = pthread_create(&worker, &attributes, submission_complete, s);
-    if (pthread_attr_destroy(&attributes) != 0) abort();
-    if (status != 0) {
-        s->references = 1;
-        error = -status;
-        goto fail;
-    }
     VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1, .pCommandBuffers = &command };
     if (pthread_mutex_lock(&d->queue_lock) != 0) abort();
-    r = d->api.QueueSubmit(d->queue, 1, &submit, s->fence);
+    r = d->api.QueueSubmit(d->queue, 1, &submit, s->recording.fence);
     if (pthread_mutex_unlock(&d->queue_lock) != 0) abort();
-    linea_park_lock(&s->park);
-    s->ready = r == VK_SUCCESS ? 1 : -1;
     if (r != VK_SUCCESS) s->status = gpu_error(r);
     if (r == VK_ERROR_DEVICE_LOST) { linea_park_lock(&d->storage_changed); d->terminal = 1; linea_park_unlock(&d->storage_changed); }
-    linea_unpark(&s->park);
-    linea_park_unlock(&s->park);
+    linea_park_lock(&worker->park);
+    worker->job = s;
+    linea_unpark(&worker->park);
+    linea_park_unlock(&worker->park);
     if (r == VK_SUCCESS) return (long)(uintptr_t)s;
     error = gpu_error(r);
     submission_release(s);
     return error;
 fail:
-    submission_detach(s);
+    submission_detach(s, 0);
     submission_release(s);
     return error;
 #undef GPU_CHECK

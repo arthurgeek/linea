@@ -202,11 +202,17 @@ static void VKAPI_CALL fake_UpdateDescriptorSets(VkDevice device, uint32_t descr
         REQUIRE(info->offset % state.descriptor_align == 0);
         REQUIRE(info->offset <= state.objects[ID(info->buffer)].size);
         REQUIRE(info->range <= state.objects[ID(info->buffer)].size - info->offset);
-        state.objects[ID(pDescriptorWrites[i].dstSet)].bindings[i] = *info; }
+        struct object *set = &state.objects[ID(pDescriptorWrites[i].dstSet)];
+        REQUIRE(set->alive && !set->pending);
+        set->bindings[i] = *info;
+    }
 }
 static VkResult VKAPI_CALL fake_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkCommandPool* pCommandPool) {
     (void)device; (void)pCreateInfo; (void)pAllocator; (void)pCommandPool;
-    VkResult r = tick("CreateCommandPool"); *pCommandPool = HANDLE(VkCommandPool, r == VK_SUCCESS ? acquired(COMMAND_POOL, 0) : 0xdead); return r;
+    VkResult r = tick("CreateCommandPool");
+    unsigned id = r == VK_SUCCESS ? acquired(COMMAND_POOL, 0) : 0xdead;
+    if (r == VK_SUCCESS) state.objects[id].usage = pCreateInfo->flags;
+    *pCommandPool = HANDLE(VkCommandPool, id); return r;
 }
 static void VKAPI_CALL fake_DestroyCommandPool(VkDevice device, VkCommandPool commandPool, const VkAllocationCallbacks* pAllocator) {
     (void)device; (void)commandPool; (void)pAllocator;
@@ -220,8 +226,17 @@ static VkResult VKAPI_CALL fake_AllocateCommandBuffers(VkDevice device, const Vk
     VkResult r = tick("AllocateCommandBuffers"); *pCommandBuffers = HANDLE(VkCommandBuffer, r == VK_SUCCESS ? acquired(COMMAND_BUFFER, ID(pAllocateInfo->commandPool)) : 0xdead); return r;
 }
 static VkResult VKAPI_CALL fake_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo) {
-    (void)commandBuffer; (void)pBeginInfo;
-    return tick("BeginCommandBuffer");
+    (void)pBeginInfo;
+    VkResult status = tick("BeginCommandBuffer");
+    struct object *command = &state.objects[ID(commandBuffer)];
+    REQUIRE(command->alive && !command->pending);
+    if (command->barriers) {
+        REQUIRE(state.objects[command->owner].usage & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
+        command->barriers = 0;
+        command->dispatch_count = 0;
+        command->indirect_buffer = 0;
+    }
+    return status;
 }
 static void VKAPI_CALL fake_CmdPipelineBarrier(VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask, VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers, uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
     (void)pBufferMemoryBarriers; (void)pImageMemoryBarriers;
@@ -320,6 +335,21 @@ static void VKAPI_CALL fake_DestroyFence(VkDevice device, VkFence fence, const V
     (void)device; (void)fence; (void)pAllocator;
     released(ID(fence), FENCE);
 }
+static VkResult VKAPI_CALL fake_ResetFences(VkDevice device, uint32_t count, const VkFence *fences) {
+    (void)device;
+    REQUIRE(count == 1);
+    VkResult status = tick("ResetFences");
+    lock_state();
+    struct object *fence = &state.objects[ID(*fences)];
+    REQUIRE(fence->alive && fence->kind == FENCE && !fence->pending && fence->signaled);
+    if (status == VK_SUCCESS) {
+        fence->signaled = 0;
+        state.fence_entered[ID(*fences)] = 0;
+        state.fence_allowed[ID(*fences)] = 0;
+    }
+    unlock_state();
+    return status;
+}
 /* Count use per fence and per resource, including repeated bindings and two
  * simultaneous jobs. A global pending bit cannot validate shared-block use. */
 static void pending_resources(unsigned fence, int delta) {
@@ -339,7 +369,7 @@ static void pending_resources(unsigned fence, int delta) {
 }
 static VkResult VKAPI_CALL fake_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
     (void)queue; (void)submitCount; (void)pSubmits; (void)fence;
-    VkResult r = tick("QueueSubmit"); if (r == VK_SUCCESS) { lock_state(); REQUIRE(!state.objects[ID(fence)].pending); state.objects[ID(fence)].pending = 1; state.objects[ID(fence)].bound = ID(*pSubmits->pCommandBuffers); pending_resources(ID(fence), 1); if (state.host_active) state.submit_host_overlap = 1; ++state.gpu_pending; unlock_state(); } return r;
+    VkResult r = tick("QueueSubmit"); if (r == VK_SUCCESS) { lock_state(); REQUIRE(!state.objects[ID(fence)].pending && !state.objects[ID(fence)].signaled); state.objects[ID(fence)].pending = 1; state.objects[ID(fence)].bound = ID(*pSubmits->pCommandBuffers); pending_resources(ID(fence), 1); if (state.host_active) state.submit_host_overlap = 1; ++state.gpu_pending; unlock_state(); } return r;
 }
 static VkResult VKAPI_CALL fake_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
     (void)device; (void)fenceCount; (void)pFences; (void)waitAll; (void)timeout;
@@ -352,6 +382,7 @@ static VkResult VKAPI_CALL fake_WaitForFences(VkDevice device, uint32_t fenceCou
     /* Timeout/allocation failure does not prove that queued work completed. */
     if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
         pending_resources(fence, -1); state.objects[fence].pending = 0; --state.gpu_pending;
+        state.objects[fence].signaled = result == VK_SUCCESS;
     }
     changed(); unlock_state(); return result;
 }
@@ -407,6 +438,7 @@ static void *test_dlsym(void *library, const char *name) {
     if (!strcmp(name, "vkCreateFence")) { PFN_vkCreateFence function = fake_CreateFence; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkDestroyFence")) { PFN_vkDestroyFence function = fake_DestroyFence; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkQueueSubmit")) { PFN_vkQueueSubmit function = fake_QueueSubmit; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
+    if (!strcmp(name, "vkResetFences")) { PFN_vkResetFences function = fake_ResetFences; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkWaitForFences")) { PFN_vkWaitForFences function = fake_WaitForFences; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     REQUIRE(0); return NULL;
 }

@@ -3096,8 +3096,13 @@ partial pipeline returned on pipeline-creation failure, which is also released.
 Each device caches up to eight compute pipelines and their descriptor and
 pipeline layouts. The key consists of the SPIR-V bytes and entry point.
 Each submission retains its pipeline through completion, so replacing a
-cache entry leaves in-flight work valid. Descriptor sets, commands and
-fences belong to individual submissions.
+cache entry leaves in-flight work valid. A device can keep one completed
+single-set recording with its descriptor pool, command pool and fence.
+The idle recording retains its pipeline layout and holds no buffer pins.
+A submission of the same pipeline can take the recording exclusively,
+reset the fence, record its commands, and update every storage binding.
+A different pipeline discards the idle recording on acquisition.
+Classified matrix dispatches use their own two-set recordings.
 
 Each device can retain one idle tensor job output allocation up to 32 MiB.
 A new job can take an exact-size allocation from that slot. Its result stays
@@ -3116,9 +3121,10 @@ tracks the extent.
 
 The C runtime retains the device through buffers and buffers through submissions,
 including repeated references when matrix operands alias. Queue submission is
-externally synchronized. A detached native completion thread waits for a fence;
-callers use the existing park and fiber machinery, so a pending GPU wait does not
-occupy a carrier. Failure paths release acquired resources exactly once and
+externally synchronized. Each pending submission has a detached native fence
+waiter. A device can keep one idle waiter and wakes it when it has a job or
+when the device closes. Callers use the existing park and fiber machinery,
+so a pending GPU wait does not occupy a carrier. Failure paths release acquired resources exactly once and
 never destroy a resource still referenced by pending commands. `std.tensor`
 owns rank, shapes and completed-value operations; sequential CPU and GPU storage
 implement the same storage trait. The GPU adapter waits directly in the calling

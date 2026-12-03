@@ -65,7 +65,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define ID(handle) ((unsigned)(uintptr_t)(handle))
 #define HANDLE(type, id) ((type)(uintptr_t)(id))
 enum object_kind { INSTANCE=1, DEVICE, BUFFER, MEMORY, SHADER, SET_LAYOUT, PIPELINE_LAYOUT, PIPELINE, DESCRIPTOR_POOL, DESCRIPTOR_SET, COMMAND_POOL, COMMAND_BUFFER, FENCE };
-struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending;
+struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped, signaled; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending;
     unsigned dispatch_count, dispatch_sets[3], dispatch_pipelines[3], indirect_buffer;
     VkBufferUsageFlags usage;
 };
@@ -74,7 +74,7 @@ struct fake_state {
     void *allocations[64];
     pthread_mutex_t *mutexes[8];
     unsigned next, live, cpu_live, cpu_calls, mutex_live, mutex_calls, attr_live;
-    unsigned fail_cpu, fail_mutex, dlsym_calls, fail_symbol;
+    unsigned fail_cpu, fail_mutex, dlsym_calls, fail_symbol, thread_calls;
     const char *fail_name, *fail_host;
     unsigned fail_nth, named_calls;
     VkResult fail_result, wait_result;
@@ -220,6 +220,7 @@ static int test_attr_destroy(pthread_attr_t *attr) {
 }
 static int test_thread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg) {
     if (host_failure("pthread_create")) return EAGAIN;
+    lock_state(); ++state.thread_calls; unlock_state();
     return pthread_create(thread, attr, entry, arg);
 }
 static void *test_dlopen(const char *path, int flags) {
@@ -492,6 +493,30 @@ static void pipeline_reuse(void) {
     owners(d, a, b, 0);
     clean();
 }
+static void submission_reuse(void) {
+    reset();
+    long d = device(), input = buffer(d), a = buffer(d), b = buffer(d);
+    long job = linea_gpu_submit((unsigned long)input, (unsigned long)a, image_words, sizeof(image_words), 1);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    state.fail_host = "pthread_create";
+    inject("CreateCommandPool", 1);
+    job = linea_gpu_submit((unsigned long)input, (unsigned long)b, image_words, sizeof(image_words), 2);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    REQUIRE(state.thread_calls == 1 && state.named_calls == 0);
+    state.fail_host = NULL;
+    inject("ResetFences", 1);
+    REQUIRE(linea_gpu_submit((unsigned long)input, (unsigned long)a, image_words, sizeof(image_words), 1) == -ENOMEM);
+    accessible(input); accessible(a); accessible(b);
+    job = linea_gpu_submit((unsigned long)input, (unsigned long)a, image_words, sizeof(image_words), 1);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    REQUIRE(state.thread_calls == 1 && state.named_calls == 1);
+    owners(d, input, a, b);
+    clean();
+}
+
 static void transfers(void) {
     reset(); long d = device(), a = buffer(d); uint32_t value = 0x12345678;
     REQUIRE(linea_gpu_upload((unsigned long)a, (unsigned long)(uintptr_t)&value, sizeof(value)) == 0);
@@ -919,7 +944,7 @@ static void arena_alias_pins(void) {
  * occurrences in the other arena. Run both physical arena orderings. */
 static void arena_independent_completion(void) {
     for (unsigned first = 0; first < 2; ++first) {
-        reset(); state.selective_completion = 1;
+        reset();
         long d = device(), owners_[2], inputs[2], outputs[2];
         for (unsigned i = 0; i < 2; ++i) {
             owners_[i] = linea_gpu_arena_new((unsigned long)d, 256); REQUIRE(owners_[i] > 0);
@@ -927,18 +952,24 @@ static void arena_independent_completion(void) {
             outputs[i] = linea_gpu_buffer_sized_like((unsigned long)inputs[i], 4);
             REQUIRE(inputs[i] > 0 && outputs[i] > 0);
         }
+        struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 1};
+        long warm = linea_gpu_zip((unsigned long)inputs[first], (unsigned long)inputs[first],
+            (unsigned long)outputs[first], (unsigned long)(uintptr_t)&kernel, 1);
+        REQUIRE(warm > 0 && linea_gpu_wait((unsigned long)warm) == 0);
+        linea_gpu_submission_drop((unsigned long)warm);
+        lock_state(); state.selective_completion = 1; unlock_state();
         /* The arenas, not the original public handle, must retain the device. */
         linea_gpu_close((unsigned long)d);
         unsigned held = 1 - first;
-        struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 1};
         long cross = linea_gpu_zip((unsigned long)inputs[first], (unsigned long)inputs[held],
             (unsigned long)outputs[first], (unsigned long)(uintptr_t)&kernel, 1);
         long other = linea_gpu_zip((unsigned long)inputs[held], (unsigned long)inputs[held],
             (unsigned long)outputs[held], (unsigned long)(uintptr_t)&kernel, 1);
         REQUIRE(cross > 0 && other > 0);
         struct gpu_submission *jobs[2] = {(struct gpu_submission *)(uintptr_t)cross, (struct gpu_submission *)(uintptr_t)other};
-        unsigned fences[2] = {ID(jobs[0]->fence), ID(jobs[1]->fence)};
+        unsigned fences[2] = {ID(jobs[0]->recording.fence), ID(jobs[1]->recording.fence)};
         struct timespec end = deadline(); lock_state();
+        REQUIRE(fences[0] != fences[1] && state.thread_calls == 2);
         while (!state.fence_entered[fences[0]] || !state.fence_entered[fences[1]]) wait_changed(&end);
         state.fence_allowed[fences[0]] = 1; changed(); unlock_state();
         REQUIRE(linea_gpu_wait((unsigned long)cross) == 0);
@@ -1052,13 +1083,29 @@ static void teardown_task(unsigned long endpoint, unsigned long at, unsigned lon
 }
 static void arena_teardown(void) {
     for (unsigned drop = 0; drop < 2; ++drop) {
-        reset(); state.teardown_gate = 1; long d = device();
+        reset(); state.selective_completion = 1; long d = device();
         long arena = linea_gpu_arena_new((unsigned long)d, 256); REQUIRE(arena > 0);
         long other = linea_gpu_arena_new((unsigned long)d, 256); REQUIRE(other > 0);
         long first = linea_gpu_arena_buffer_new((unsigned long)arena, 4), second = linea_gpu_buffer_sized_like((unsigned long)first, 4);
         REQUIRE(first > 0 && second > 0);
         long job = linea_gpu_submit((unsigned long)first, (unsigned long)second, image_words, sizeof(image_words), 1); REQUIRE(job > 0);
-        struct timespec end = deadline(); lock_state(); while (!state.teardown_entered) wait_changed(&end); unlock_state();
+        /* Fill the idle recording slot while the arena submission is still
+         * pending, so the arena job must actually destroy its command pool. */
+        long input = buffer(d), output = buffer(d);
+        long spare = linea_gpu_submit((unsigned long)input, (unsigned long)output, image_words, sizeof(image_words), 1);
+        REQUIRE(spare > 0);
+        unsigned spare_fence = ID(((struct gpu_submission *)(uintptr_t)spare)->recording.fence);
+        unsigned arena_fence = ID(((struct gpu_submission *)(uintptr_t)job)->recording.fence);
+        lock_state(); state.fence_allowed[spare_fence] = 1; changed(); unlock_state();
+        REQUIRE(linea_gpu_wait((unsigned long)spare) == 0);
+        linea_gpu_submission_drop((unsigned long)spare);
+        linea_gpu_buffer_drop((unsigned long)input);
+        linea_gpu_buffer_drop((unsigned long)output);
+        struct timespec end = deadline();
+        lock_state();
+        state.teardown_gate = 1; state.fence_allowed[arena_fence] = 1; changed();
+        while (!state.teardown_entered) wait_changed(&end);
+        unlock_state();
         struct gpu_arena *a = (struct gpu_arena *)(uintptr_t)arena;
         struct arena_teardown_work work = {
             .arena = (unsigned long)arena, .other = (unsigned long)other, .job = (unsigned long)job,
@@ -1098,7 +1145,7 @@ static void test_abort(void) {
         REQUIRE(fatal_arena->blocks->cursor == fatal_cursor);
         REQUIRE(fatal_input->in_flight == 2 && fatal_output->in_flight == 1);
         REQUIRE(fatal_job->input == fatal_input && fatal_job->right == fatal_input && fatal_job->output == fatal_output);
-        REQUIRE(fatal_job->fence && state.objects[ID(fatal_job->fence)].pending && state.gpu_pending == 1);
+        REQUIRE(fatal_job->recording.fence && state.objects[ID(fatal_job->recording.fence)].pending && state.gpu_pending == 1);
     }
     abort();
 }
@@ -1143,6 +1190,7 @@ int main(int argc, char **argv) {
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
     float_images(); fma_images(); classified_matrix();
     pipeline_reuse();
+    submission_reuse();
     result_buffer_reuse();
     pending_result_buffer();
     evict_in_flight_pipeline();
