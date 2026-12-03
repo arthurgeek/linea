@@ -7604,6 +7604,14 @@ callable independently to successive or concurrent sets of inputs. Each
 binding retains only its own observations and follows the same preparation
 and completion rules.
 
+`gpu.matmul_map(left, right, body)` checks the ordinary matrix shape rules
+for two Float32 or two Float64 inputs on the same device. A unary callable
+receives each completed dot product, including its separate rounding and
+canonical NaN representation. Only the mapped values are written to the
+result tensor. Its element type is the callable result, and its storage
+uses the left input's allocation domain. Eager matrix multiplication and
+map each retain their own completion boundary.
+
 `gpu.download` copies a resident tensor's elements to an independently owned
 host vector of their original type. `gpu.download_into` replaces an exclusively
 lent typed vector with the same snapshot and reuses sufficient capacity.

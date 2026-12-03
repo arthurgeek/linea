@@ -5112,6 +5112,7 @@ test "foreign frame guards balance calls and C entries while runtime callbacks s
 fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gpu.Image, link_symbols: []const []const u8) !void {
     for (images) |image| {
         const n = image.function.index();
+        const mode = image.kind.imageSuffix();
         const variants = image.guarded != null;
         std.debug.assert(variants == (image.preserve != null));
         const fma_variants = image.guarded_fma != null or image.preserve_fma != null;
@@ -5125,11 +5126,11 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
             "!llvm.struct<(ptr, i64, i64)>";
         for (parts, 0..) |part, i| {
             const bytes = part orelse continue;
-            try w.print("  llvm.mlir.global internal constant @linea_gpu_image{d}_{d}(\"", .{ n, i });
+            try w.print("  llvm.mlir.global internal constant @linea_gpu_image{d}{s}_{d}(\"", .{ n, mode, i });
             try writeMlirString(w, bytes);
             try w.print("\") {{alignment = 4 : i64}} : !llvm.array<{d} x i8>\n", .{bytes.len});
         }
-        try w.print("  llvm.mlir.global internal constant @linea_gpu_kernel{d}() {{alignment = 8 : i64}} : {s} {{\n", .{ n, descriptor });
+        try w.print("  llvm.mlir.global internal constant @linea_gpu_kernel{d}{s}() {{alignment = 8 : i64}} : {s} {{\n", .{ n, mode, descriptor });
         try w.print("    %empty = llvm.mlir.zero : {s}\n", .{descriptor});
         const matrix_tag = if (image.kind == .matmul and image.guarded_fma != null)
             32 | (@as(u64, @import("gpu/matmul.zig").classification_minimum) << 32)
@@ -5144,7 +5145,7 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         for (parts, 0..) |part, i| {
             const bytes = part orelse continue;
             const slot = if (i == 0) 0 else 2 * i + 1;
-            try w.print("    %image{d} = llvm.mlir.addressof @linea_gpu_image{d}_{d} : !llvm.ptr\n", .{ i, n, i });
+            try w.print("    %image{d} = llvm.mlir.addressof @linea_gpu_image{d}{s}_{d} : !llvm.ptr\n", .{ i, n, mode, i });
             try w.print("    %size{d} = llvm.mlir.constant({d} : i64) : i64\n", .{ i, bytes.len });
             try w.print("    %field{d} = llvm.insertvalue %image{d}, %field{d}[{d}] : {s}\n", .{ last + 1, i, last, slot, descriptor });
             try w.print("    %field{d} = llvm.insertvalue %size{d}, %field{d}[{d}] : {s}\n", .{ last + 2, i, last + 1, slot + 1, descriptor });
@@ -5173,12 +5174,14 @@ fn gpuSelector(module: *const Module, id: FunctionId) bool {
 fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId, kind: gpu.Kind, images: []const gpu.Image, link_symbols: []const []const u8) !void {
     try w.writeAll("  func.func private @");
     try writeCallee(w, module, link_symbols, selector);
-    try w.writeAll(if (kind.base() == .matmul) "() -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
+    const matrix = kind.arity() == null;
+    try w.writeAll(if (matrix) "() -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
     for (images, 0..) |image, i| {
         if (kind.isTyped()) {
-            if (!gpu.typedSelectorMatches(module, selector, image.function)) continue;
+            if (!kind.acceptsImageOf(image.kind) or
+                !gpu.typedSelectorMatches(module, selector, image.function)) continue;
         } else if (image.kind != kind) continue;
-        if (kind.base() != .matmul) {
+        if (!matrix) {
             try w.print("    %function{d} = func.constant @", .{i});
             try writeCallee(w, module, link_symbols, image.function);
             try w.writeAll(" : ");
@@ -5189,10 +5192,10 @@ fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId
             try w.print("    %matches{d} = llvm.icmp \"eq\" %function, %pointer{d} : !llvm.ptr\n", .{ i, i });
             try w.print("    cf.cond_br %matches{d}, ^found{d}, ^next{d}\n  ^found{d}:\n", .{ i, i, i, i });
         }
-        try w.print("    %kernel{d} = llvm.mlir.addressof @linea_gpu_kernel{d} : !llvm.ptr\n", .{ i, image.function.index() });
+        try w.print("    %kernel{d} = llvm.mlir.addressof @linea_gpu_kernel{d}{s} : !llvm.ptr\n", .{ i, image.function.index(), image.kind.imageSuffix() });
         try w.print("    %handle{d} = llvm.ptrtoint %kernel{d} : !llvm.ptr to i64\n", .{ i, i });
         try w.print("    func.return %handle{d} : i64\n", .{i});
-        if (kind.base() == .matmul) {
+        if (matrix) {
             try w.writeAll("  }\n");
             return;
         }

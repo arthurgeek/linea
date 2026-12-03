@@ -282,7 +282,11 @@ test "device arithmetic import signatures match the production helpers" {
     }
 }
 
-const Candidate = struct { function: FunctionId, kind: Kind };
+const Candidate = struct {
+    function: FunctionId,
+    kind: Kind,
+    typed_fallback: ?Kind = null,
+};
 
 const ElementwiseSignature = struct {
     left: TypeId,
@@ -332,33 +336,42 @@ pub fn typedSelectorMatches(module: *const Module, selector: FunctionId, functio
 fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
     var typed: std.AutoHashMapUnmanaged(ElementwiseSignature, Kind) = .empty;
     defer typed.deinit(gpa);
+    var epilogues: std.AutoHashMapUnmanaged(ElementwiseSignature, void) = .empty;
+    defer epilogues.deinit(gpa);
     for (0..module.functions.len) |i| {
         const id = FunctionId.at(@intCast(i));
-        if (module.typedGpuSelector(id)) |kind| try typed.put(gpa, ElementwiseSignature.ofSelector(module, id), kind);
+        const kind = module.typedGpuSelector(id) orelse continue;
+        const signature = ElementwiseSignature.ofSelector(module, id);
+        if (kind == .matmul_map_typed) {
+            if (signature.left == .f32 or signature.left == .f64) try epilogues.put(gpa, signature, {});
+        } else try typed.put(gpa, signature, kind);
     }
     var roots: std.AutoHashMapUnmanaged(FunctionId, void) = .empty;
     defer roots.deinit(gpa);
     var ordered: std.ArrayList(Candidate) = .empty;
     errdefer ordered.deinit(gpa);
     for (module.functions) |*f| {
-        addresses: for (f.insts.items(.tag), 0..) |tag, i| {
+        for (f.insts.items(.tag), 0..) |tag, i| {
             if (tag != .function_addr) continue;
             const target = f.functionOf(InstId.at(@intCast(i)));
             const body = module.functionOf(target);
-            if (module.isExternal(target) or roots.contains(target)) continue;
+            if (module.isExternal(target) or (body.param_count != 1 and body.param_count != 2) or
+                (try roots.getOrPut(gpa, target)).found_existing) continue;
+            const signature = ElementwiseSignature.ofFunction(body);
+            if (epilogues.contains(signature))
+                try ordered.append(gpa, .{ .function = target, .kind = .matmul_map_typed });
+            var typed_kind = typed.get(signature);
             for (std.enums.values(Kind)) |kind| {
                 const arity = kind.arity() orelse continue;
                 if (module.gpuSelector(kind) == .none or body.param_count != arity or body.return_type != kind.bodyResult()) continue;
                 if (!std.mem.allEqual(TypeId, body.locals[0..arity], kind.inputType())) continue;
-                try roots.put(gpa, target, {});
-                try ordered.append(gpa, .{ .function = target, .kind = kind });
-                continue :addresses;
+                // Compatible narrow images can share code. Wide typed images
+                // have their own binding representation and capabilities.
+                const fallback = if (typed_kind != null and typed_kind.?.acceptsImageOf(kind)) typed_kind else null;
+                if (fallback != null) typed_kind = null;
+                try ordered.append(gpa, .{ .function = target, .kind = kind, .typed_fallback = fallback });
             }
-            if (body.param_count != 1 and body.param_count != 2) continue;
-            const signature = ElementwiseSignature.ofFunction(body);
-            const kind = typed.get(signature) orelse continue;
-            try roots.put(gpa, target, {});
-            try ordered.append(gpa, .{ .function = target, .kind = kind });
+            if (typed_kind) |kind| try ordered.append(gpa, .{ .function = target, .kind = kind });
         }
     }
     return ordered.toOwnedSlice(gpa);
@@ -564,6 +577,18 @@ const Plan = struct {
     functions: std.AutoHashMapUnmanaged(FunctionId, Body) = .empty,
     bodies: std.ArrayList(FunctionId) = .empty,
     checked_statics: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    fn forSelector(gpa: std.mem.Allocator, module: *const Module, kind: Kind) Plan {
+        return .{
+            .gpa = gpa,
+            .module = module,
+            .input_type = kind.inputType(),
+            .typed = kind.isTyped(),
+            .strict_f64 = kind.inputType() == .f64,
+            .int64_storage = kind.inputType() == .f64,
+            .counts = .{ .gpa = gpa, .module = module },
+        };
+    }
 
     fn deinit(self: *Plan) void {
         var bodies = self.functions.valueIterator();
@@ -988,11 +1013,12 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         if (!any) return false;
     }
     const staged = kind != .matmul;
+    const matrix = kind.base() == .matmul;
     const launch = if (projection) |view| view.launch_support else true;
     const software = if (projection) |view| view.software_bodies else true;
     const signature = if (staged) ElementwiseSignature.ofFunction(module.functionOf(root)) else undefined;
     // The invocation-wide replay wrapper currently requires Float32 inputs.
-    const replay = projection == null and profile == .guarded and staged and signature.left == .f32 and
+    const replay = projection == null and profile == .guarded and staged and !matrix and signature.left == .f32 and
         (signature.right == .unit or signature.right == .f32) and try prepareReplay(plan);
     var entry_arena = std.heap.ArenaAllocator.init(gpa);
     defer entry_arena.deinit();
@@ -1061,7 +1087,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         try writeReplayWrapper(w, root, signature, entry_qualification != null);
     }
     if (profile != .software) {
-        if (kind == .matmul and launch) {
+        if (matrix and launch) {
             // The ordered sum exposes only the final canonical NaN
             // and cannot distinguish either sign of a zero product.
             usage.unobserved.insert(.add);
@@ -1086,7 +1112,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         if (software) {
             try arithmetic.writeHelpers(w, profile);
         } else {
-            if (kind == .matmul and launch) {
+            if (matrix and launch) {
                 usage.helpers.insert(.mul);
                 usage.helpers.insert(.add);
             }
@@ -1113,6 +1139,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         switch (kind.base()) {
             .map => try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), map_entry, "linea_map", Bindings.homogeneous(.narrow)),
             .reduce, .zip_words => try writeBinaryEntries(gpa, w, map_entry, Bindings.homogeneous(.narrow)),
+            .matmul => try matmul.writeEpilogue(w, profile, Bindings.homogeneous(.narrow), entry),
             else => unreachable,
         }
     }
@@ -1233,7 +1260,9 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
     }
     for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
     if (divides) try w.writeAll(@embedFile("gpu/float64_division.mlir"));
-    if (usage.helpers.count() != 0) try arithmetic.writeHelpers(w, .software);
+    const epilogue = kind == .matmul_map_typed;
+    if (usage.helpers.count() != 0 or (epilogue and bindings.input == .narrow))
+        try arithmetic.writeHelpers(w, .software);
     if (projection) |view| {
         if (launch) try usage.calls.put(gpa, root, {});
         for (plan.bodies.items) |id| {
@@ -1244,7 +1273,10 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
         const binary = signature.right != .unit;
         const entry = "@linea_f64_entry";
         try writeMixedEntry(w, root, projection, signature, bindings);
-        if (binary) {
+        if (epilogue) {
+            try matmul.writeEpilogue(w, .software, bindings, entry);
+            try writeWideModes(w, "linea_matmul", plan.mixed_conversion);
+        } else if (binary) {
             if (kind == .reduce_f64) {
                 try reduction.writeFor(w, entry, .staged, .wide);
                 try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), entry, "linea_uniform", Bindings.homogeneous(.wide));
@@ -1846,30 +1878,29 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
     }
     for (all.items) |root| {
         const matrix = root.kind.base() == .matmul;
-        var plan: Plan = .{
-            .gpa = gpa,
-            .module = module,
-            .input_type = root.kind.inputType(),
-            .typed = root.kind.isTyped(),
-            .strict_f64 = root.kind.inputType() == .f64,
-            .int64_storage = root.kind.inputType() == .f64,
-            .counts = .{ .gpa = gpa, .module = module },
-        };
+        const eager_matrix = matrix and !root.kind.isTyped();
+        var kind = root.kind;
+        var plan = Plan.forSelector(gpa, module, kind);
         defer plan.deinit();
-        if (!matrix and !try plan.admits(root.function)) continue;
+        if (!eager_matrix and !try plan.admits(root.function)) {
+            kind = root.typed_fallback orelse continue;
+            plan.deinit();
+            plan = Plan.forSelector(gpa, module, kind);
+            if (!try plan.admits(root.function)) continue;
+        }
         var usage: DeviceUsage = .{};
         defer usage.deinit(gpa);
         for (std.enums.values(Profile)) |profile| {
             var output = std.Io.Writer.Allocating.init(gpa);
             defer output.deinit();
-            if (!try emit(&plan, &output.writer, root.function, root.kind, projection, profile, &usage)) break;
+            if (!try emit(&plan, &output.writer, root.function, kind, projection, profile, &usage)) break;
             const source = try output.toOwnedSlice();
             errdefer gpa.free(source);
             try sources.append(gpa, .{
                 .profile = profile,
                 .function = root.function,
-                .kind = root.kind,
-                .format = if (matrix) .spirv else .staging,
+                .kind = kind,
+                .format = if (eager_matrix) .spirv else .staging,
                 .mlir = source,
                 .strict_f64 = plan.strict_f64,
                 .mixed_conversion = plan.mixed_conversion,

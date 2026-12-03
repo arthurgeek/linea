@@ -512,6 +512,34 @@ pub fn map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
     tensor.Tensor.from_storage(result, value.dimensions())
 }
 
+/// Multiply two floating-point matrices and map each rounded result in the same dispatch.
+pub fn matmul_map[B: mem.GpuResidentBuffer, I: Element, T: Element](
+    left: tensor.Matrix[I, Resident[B, I]],
+    right: tensor.Matrix[I, Resident[B, I]],
+    body: fn(value: I) -> T where carries(),
+) -> Result[tensor.Matrix[T, Resident[B, T]], GpuError] where carries(.Ok: left) {
+    let left_shape = left.dimensions()
+    let right_shape = right.dimensions()
+    let rows = left_shape[0]
+    let inner = left_shape[1]
+    let columns = right_shape[1]
+    let shape = [rows, columns]
+    if inner != right_shape[0] || element_count[T, 2](shape).is_none() {
+        return .Err(.Shape)
+    }
+    let kernel = mem._gpu_matmul_map_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let pending = mem.GpuJob._matmul((*left.storage()).buffer, (*right.storage()).buffer, kernel, rows, inner, columns, mem._gpu_size[T]())
+    let job = match pending {
+        Ok(job) => job,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    let result: Resident[B, T] = completed(job)?
+    tensor.Tensor.from_storage(result, shape)
+}
+
 /// Copy tensor elements into an independently owned, typed host vector.
 pub fn download[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: tensor.Tensor[T, rank, Resident[B, T]]) -> Result[mem.Vec[T, mem.SystemAllocator], GpuError] {
     let downloaded: Result[mem.Vec[T, mem.SystemAllocator], Int64] = mem.Vec._gpu_download((*value.storage()).buffer)

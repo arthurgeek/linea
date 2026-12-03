@@ -337,16 +337,21 @@ pub fn lower(
     var named: usize = 0;
     var gpu_unary_typed_decl: DeclId = .none;
     var gpu_binary_typed_decl: DeclId = .none;
+    var gpu_matmul_map_typed_decl: DeclId = .none;
     errdefer {
         for (names[0..named]) |name| gpa.free(name);
         gpa.free(names);
     }
     for (instances.instances, 0..) |instance, i| {
         const declaration = if (instance.key.body == .declaration) instance.key.body.declaration else .none;
-        const arity = library.raw.typedGpuArity(declaration);
-        if (arity == 1) gpu_unary_typed_decl = declaration;
-        if (arity == 2) gpu_binary_typed_decl = declaration;
-        names[i] = if (arity != null) try std.fmt.allocPrint(gpa, "{s}.{d}", .{ instance.name, i }) else try gpa.dupe(u8, instance.name);
+        const kind = library.raw.typedGpuKind(declaration);
+        if (kind) |mode| switch (mode) {
+            .map_typed => gpu_unary_typed_decl = declaration,
+            .zip_typed => gpu_binary_typed_decl = declaration,
+            .matmul_map_typed => gpu_matmul_map_typed_decl = declaration,
+            else => unreachable,
+        };
+        names[i] = if (kind != null) try std.fmt.allocPrint(gpa, "{s}.{d}", .{ instance.name, i }) else try gpa.dupe(u8, instance.name);
         named += 1;
     }
 
@@ -472,6 +477,7 @@ pub fn lower(
         .gpu_zip_words_function = functionIfReached(instances, library.raw.gpu_zip_words_function),
         .gpu_unary_typed_decl = gpu_unary_typed_decl,
         .gpu_binary_typed_decl = gpu_binary_typed_decl,
+        .gpu_matmul_map_typed_decl = gpu_matmul_map_typed_decl,
         .gpu_matmul_function = functionIfReached(instances, library.raw.gpu_matmul_function),
         .gpu_function_f64 = functionIfReached(instances, library.raw.gpu_function_f64),
         .gpu_reduce_function_f64 = functionIfReached(instances, library.raw.gpu_reduce_function_f64),

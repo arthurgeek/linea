@@ -590,7 +590,7 @@ const NativeAction = struct {
         program: struct { args: []const []const u8, output: ?toolchain.RunOutput = null },
     };
     options: toolchain.Options,
-    gpu_functions: []const mir.FunctionId = &.{},
+    gpu_inputs: []const gpu_driver.Input = &.{},
     keep: bool,
     execution: Execution,
 
@@ -599,8 +599,8 @@ const NativeAction = struct {
     fn retained(self: NativeAction, gpa: std.mem.Allocator) !NativeAction {
         const options = try retainOptions(gpa, self.options);
         errdefer freeOptions(gpa, options);
-        const functions = try gpa.dupe(mir.FunctionId, self.gpu_functions);
-        errdefer gpa.free(functions);
+        const inputs = try gpa.dupe(gpu_driver.Input, self.gpu_inputs);
+        errdefer gpa.free(inputs);
         const execution: Execution = switch (self.execution) {
             .build => .build,
             .tests => |job| blk: {
@@ -623,12 +623,12 @@ const NativeAction = struct {
                 break :blk .{ .program = .{ .args = args, .output = output } };
             },
         };
-        return .{ .options = options, .gpu_functions = functions, .keep = self.keep, .execution = execution };
+        return .{ .options = options, .gpu_inputs = inputs, .keep = self.keep, .execution = execution };
     }
 
     fn deinit(self: NativeAction, gpa: std.mem.Allocator) void {
         freeOptions(gpa, self.options);
-        gpa.free(self.gpu_functions);
+        gpa.free(self.gpu_inputs);
         switch (self.execution) {
             .build => {},
             .tests => |job| {
@@ -651,7 +651,7 @@ const NativeAction = struct {
             .tests => {
                 std.Io.Dir.cwd().deleteFile(io, self.options.out_path) catch {};
                 self.options.mid.remove(io);
-                gpu_driver.removeFunctionInputs(gpa, io, self.options.out_path, self.gpu_functions);
+                gpu_driver.removeRecordedInputs(gpa, io, self.options.out_path, self.gpu_inputs);
             },
             .program => |*job| if (job.output) |*output| output.remove(io),
         }
@@ -670,7 +670,7 @@ const NativeAction = struct {
         }
         if (!self.keep) {
             self.options.mid.remove(io);
-            gpu_driver.removeFunctionInputs(gpa, io, self.options.out_path, self.gpu_functions);
+            gpu_driver.removeRecordedInputs(gpa, io, self.options.out_path, self.gpu_inputs);
         }
         switch (self.execution) {
             .tests => |job| {
@@ -900,10 +900,10 @@ fn prepareArtifact(
         .native = req.native,
         .link = req.link,
     };
-    const functions = try gpa.alloc(mir.FunctionId, gpu_images.len);
-    defer gpa.free(functions);
-    for (gpu_images, functions) |image, *function| function.* = image.function;
-    const borrowed: NativeAction = .{ .options = build_opts, .gpu_functions = functions, .keep = req.keep, .execution = execution };
+    const inputs = try gpa.alloc(gpu_driver.Input, gpu_images.len);
+    defer gpa.free(inputs);
+    for (gpu_images, inputs) |image, *input| input.* = .{ .function = image.function, .kind = image.kind };
+    const borrowed: NativeAction = .{ .options = build_opts, .gpu_inputs = inputs, .keep = req.keep, .execution = execution };
     const owned = try retainNativeAction(gpa, durable, io, borrowed);
     handed_off = true;
     return .{ .ready = owned };
@@ -1877,7 +1877,7 @@ test "driver compilation releases source storage before native action and retain
     const target = try source.dupe(u8, "/tmp/owned-test");
     const borrowed: NativeAction = .{
         .options = .{ .mid = try toolchain.Intermediates.of(source, target), .out_path = target, .runtime_path = try source.dupe(u8, "/tmp/runtime.a"), .opt = try source.dupe(u8, "0"), .sanitize = try source.dupe(u8, "address"), .native = native, .link = links },
-        .gpu_functions = try source.dupe(mir.FunctionId, &.{.at(3)}),
+        .gpu_inputs = try source.dupe(gpu_driver.Input, &.{.{ .function = .at(3), .kind = .zip_typed }}),
         .keep = false,
         .execution = .{ .tests = .{ .all = tests, .root = try source.dupe(u8, "library root"), .filter = try source.dupe(u8, "owned"), .benchmarks = true, .deny_skips = true } },
     };
@@ -1898,7 +1898,7 @@ test "driver compilation releases source storage before native action and retain
     try testing.expectEqualStrings("/tmp/runtime.a", owned.options.runtime_path.?);
     try testing.expectEqualStrings("/tmp/owned-test.mlir", owned.options.mid.ir);
     try testing.expectEqualStrings("address", owned.options.sanitize.?);
-    try testing.expectEqual(mir.FunctionId.at(3), owned.gpu_functions[0]);
+    try testing.expectEqual(gpu_driver.Input{ .function = .at(3), .kind = .zip_typed }, owned.gpu_inputs[0]);
 }
 
 test "driver compilation retains run arguments and janitor paths past source release" {
@@ -1919,7 +1919,7 @@ test "driver compilation retains run arguments and janitor paths past source rel
     args[1] = try source.dupe(u8, "λ");
     const borrowed: NativeAction = .{
         .options = .{ .mid = try toolchain.Intermediates.of(source, output.path), .out_path = output.path, .runtime_path = null, .opt = "0" },
-        .gpu_functions = &.{},
+        .gpu_inputs = &.{},
         .keep = false,
         .execution = .{ .program = .{ .args = args, .output = output } },
     };
@@ -1942,7 +1942,7 @@ fn retainNativeFailureCase(gpa: std.mem.Allocator) !void {
     const all = [_]NativeAction.Test{.{ .decl = .at(9), .qualified_name = "module.case", .expects_trap = true }};
     const borrowed: NativeAction = .{
         .options = .{ .mid = .{ .ir = "a.mlir", .lowered = "a.mlir.llvm", .assembly = "a.ll" }, .out_path = "a", .runtime_path = "runtime.a", .opt = "0", .sanitize = "address", .native = &.{"source.c"}, .link = &.{"sqlite3"} },
-        .gpu_functions = &.{.at(3)},
+        .gpu_inputs = &.{.{ .function = .at(3), .kind = .matmul_map_typed }},
         .keep = true,
         .execution = .{ .tests = .{ .all = &all, .root = "root", .filter = "case" } },
     };
@@ -2025,7 +2025,7 @@ test "driver compilation failed handoff settles test artifacts and preserves fai
         for (paths) |path| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "prepared" });
         const borrowed: NativeAction = .{
             .options = .{ .mid = mid, .out_path = target, .runtime_path = null, .opt = "0" },
-            .gpu_functions = &.{.at(7)},
+            .gpu_inputs = &.{.{ .function = .at(7), .kind = .map }},
             .keep = false,
             .execution = if (is_test) .{ .tests = .{ .all = &.{}, .root = "test.lin", .filter = "" } } else .build,
         };

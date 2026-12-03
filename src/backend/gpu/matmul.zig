@@ -2,17 +2,27 @@
 const std = @import("std");
 const arithmetic = @import("arithmetic.zig");
 const Word = @import("templates.zig").Word;
+const Bindings = @import("templates.zig").Bindings;
 
 pub fn write(w: *std.Io.Writer, profile: arithmetic.Profile) !void {
     return writeFor(w, profile, .narrow);
 }
 
 pub fn writeFor(w: *std.Io.Writer, profile: arithmetic.Profile, word: Word) !void {
+    return writeProduct(w, profile, Bindings.homogeneous(word), null);
+}
+
+pub fn writeEpilogue(w: *std.Io.Writer, profile: arithmetic.Profile, bindings: Bindings, entry: []const u8) !void {
+    return writeProduct(w, profile, bindings, entry);
+}
+
+fn writeProduct(w: *std.Io.Writer, profile: arithmetic.Profile, bindings: Bindings, epilogue: ?[]const u8) !void {
     const Field = enum { value_type, initialize, step, store };
-    const native = profile != .software or word == .wide;
-    const float_type = if (word == .wide) "f64" else "f32";
+    const wide = bindings.input != .narrow;
+    const native = profile != .software or wide;
+    const float_type = if (wide) "f64" else "f32";
     var parts = std.mem.splitScalar(u8, @embedFile("matmul.mlir"), '$');
-    try word.write(w, parts.first());
+    try bindings.write(w, parts.first());
     while (parts.next()) |field| {
         switch (std.meta.stringToEnum(Field, field).?) {
             .value_type => try w.writeAll(if (native) float_type else "i32"),
@@ -22,12 +32,18 @@ pub fn writeFor(w: *std.Io.Writer, profile: arithmetic.Profile, word: Word) !voi
             , .{float_type}) else try w.writeAll(
                 \\      spirv.Store "Function" %acc, %z : i32
             ),
-            .step => if (word == .wide) try w.writeAll(
-                \\        %x = spirv.Bitcast %a : i64 to f64
-                \\        %y = spirv.Bitcast %b : i64 to f64
-                \\        %product = spirv.FMul %x, %y {no_contraction} : f64
-                \\        %sum = spirv.FAdd %old, %product {no_contraction} : f64
-            ) else if (native) {
+            .step => if (wide) {
+                const bits = bindings.input == .wide;
+                if (bits) try w.writeAll(
+                    \\        %x = spirv.Bitcast %a : i64 to f64
+                    \\        %y = spirv.Bitcast %b : i64 to f64
+                    \\
+                );
+                try w.print(
+                    \\        %product = spirv.FMul %{s}, %{s} {{no_contraction}} : f64
+                    \\        %sum = spirv.FAdd %old, %product {{no_contraction}} : f64
+                , .{ if (bits) "x" else "a", if (bits) "y" else "b" });
+            } else if (native) {
                 // The accumulator starts at +0. Under nearest-even,
                 // binary32 addition can produce -0 only from two -0s.
                 // Any nonzero exact sum is at least one subnormal unit.
@@ -43,17 +59,31 @@ pub fn writeFor(w: *std.Io.Writer, profile: arithmetic.Profile, word: Word) !voi
                 \\        %product = spirv.FunctionCall @linea_f32_mul(%a, %b) : (i32, i32) -> i32
                 \\        %sum = spirv.FunctionCall @linea_f32_add(%old, %product) : (i32, i32) -> i32
             ),
-            .store => if (native) try w.print(
-                \\      %nan = spirv.IsNan %answer : {0s}
-                \\      %canonical = spirv.Constant {1d} : {2s}
-                \\      %bits = spirv.Bitcast %answer : {0s} to {2s}
-                \\      %word = spirv.Select %nan, %canonical, %bits : i1, {2s}
-                \\      spirv.Store "StorageBuffer" %cp, %word : {2s}
-            , .{ float_type, if (word == .wide) @as(u64, 0x7ff8000000000000) else 0x7fc00000, word.ty() }) else try w.writeAll(
-                \\      spirv.Store "StorageBuffer" %cp, %answer : i32
-            ),
+            .store => {
+                if (native) {
+                    const bit_word = if (wide) "i64" else "i32";
+                    try w.print("      %nan = spirv.IsNan %answer : {s}\n", .{float_type});
+                    if (bindings.input == .float64) {
+                        try w.writeAll(
+                            \\      %canonical = spirv.Constant 0x7FF8000000000000 : f64
+                            \\      %word = spirv.Select %nan, %canonical, %answer : i1, f64
+                            \\
+                        );
+                    } else try w.print(
+                        \\      %canonical = spirv.Constant {1d} : {2s}
+                        \\      %bits = spirv.Bitcast %answer : {0s} to {2s}
+                        \\      %word = spirv.Select %nan, %canonical, %bits : i1, {2s}
+                        \\
+                    , .{ float_type, if (wide) @as(u64, 0x7ff8000000000000) else 0x7fc00000, bit_word });
+                }
+                const value = if (native) "%word" else "%answer";
+                if (epilogue) |entry| {
+                    try w.print("      %mapped = func.call {s}({s}) : ({s}) -> {s}\n", .{ entry, value, bindings.input.ty(), bindings.output.ty() });
+                }
+                try w.print("      spirv.Store \"StorageBuffer\" %cp, {s} : {s}", .{ if (epilogue != null) "%mapped" else value, bindings.output.ty() });
+            },
         }
-        try word.write(w, parts.next().?);
+        try bindings.write(w, parts.next().?);
     }
 }
 

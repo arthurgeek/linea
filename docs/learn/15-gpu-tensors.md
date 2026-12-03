@@ -309,6 +309,13 @@ dimension in order, rounding each product and sum separately. A zero shared
 dimension produces positive zeros; zero output rows or columns produce an empty
 matrix.
 
+Use `gpu.matmul_map(left, right, body)` when every completed dot product
+immediately feeds the same ordinary unary function. Each dot product rounds
+as in `matmul` and then becomes the function's argument. The function's
+return type determines the output element type. The GPU stores the mapped
+elements directly without allocating a matrix for the intermediate dot
+products.
+
 The [complete matrix example](../../examples/gpu_matrix.lin) multiplies two
 matrices, maps over the resident product, and downloads once. Its CPU test
 checks the ordinary `half` function. A separate GPU test uploads both matrices,

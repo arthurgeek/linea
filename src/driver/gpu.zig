@@ -19,19 +19,19 @@ const Intermediates = struct {
     image: []const u8,
     fma_image: ?[]const u8,
 
-    fn init(gpa: std.mem.Allocator, prefix: []const u8, function: mir.FunctionId, profile: backend.Profile) !Intermediates {
+    fn init(gpa: std.mem.Allocator, prefix: []const u8, function: mir.FunctionId, mode: []const u8, profile: backend.Profile) !Intermediates {
         const suffix = switch (profile) {
             .software => "",
             .guarded => ".guarded",
             .preserve => ".preserve",
         };
-        const source = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}.mlir", .{ prefix, function.index(), suffix });
+        const source = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}{s}.mlir", .{ prefix, function.index(), mode, suffix });
         errdefer gpa.free(source);
-        const checked = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}.checked.mlir", .{ prefix, function.index(), suffix });
+        const checked = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}{s}.checked.mlir", .{ prefix, function.index(), mode, suffix });
         errdefer gpa.free(checked);
-        const image = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}.spv", .{ prefix, function.index(), suffix });
+        const image = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}{s}.spv", .{ prefix, function.index(), mode, suffix });
         errdefer gpa.free(image);
-        const fma_image = if (profile == .software) null else try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}-fma.spv", .{ prefix, function.index(), suffix });
+        const fma_image = if (profile == .software) null else try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}{s}-fma.spv", .{ prefix, function.index(), mode, suffix });
         return .{ .source = source, .checked = checked, .image = image, .fma_image = fma_image };
     }
 
@@ -77,18 +77,22 @@ pub fn removeInputs(
     prefix: []const u8,
     images: []const backend.Image,
 ) void {
-    for (images) |image| removeInput(gpa, io, prefix, image.function);
+    for (images) |image| removeInput(gpa, io, prefix, image.function, image.kind.imageSuffix());
 }
 
-/// Cleanup after host emission needs only the source identities, not MIR or
-/// the image bytes already embedded in the host module.
-pub fn removeFunctionInputs(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, functions: []const mir.FunctionId) void {
-    for (functions) |function| removeInput(gpa, io, prefix, function);
+/// Host emission only retains the identities of its device images.
+pub const Input = struct {
+    function: mir.FunctionId,
+    kind: backend.Kind,
+};
+
+pub fn removeRecordedInputs(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, inputs: []const Input) void {
+    for (inputs) |input| removeInput(gpa, io, prefix, input.function, input.kind.imageSuffix());
 }
 
-fn removeInput(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, function: mir.FunctionId) void {
+fn removeInput(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, function: mir.FunctionId, mode: []const u8) void {
     for (std.enums.values(backend.Profile)) |profile| {
-        const path = Intermediates.init(gpa, prefix, function, profile) catch continue;
+        const path = Intermediates.init(gpa, prefix, function, mode, profile) catch continue;
         defer path.deinit(gpa);
         path.remove(io);
     }
@@ -136,7 +140,7 @@ pub fn prepare(
     };
 
     for (sources, 0..) |source, i| {
-        paths[i] = try Intermediates.init(gpa, prefix, source.function, source.profile);
+        paths[i] = try Intermediates.init(gpa, prefix, source.function, source.kind.imageSuffix(), source.profile);
         path_count += 1;
         const path = paths[i];
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path.source, .data = source.mlir });
@@ -160,7 +164,7 @@ pub fn prepare(
             },
             .guarded, .preserve => {
                 const image = &images[image_count - 1];
-                std.debug.assert(image.function == source.function);
+                std.debug.assert(image.function == source.function and image.kind == source.kind);
                 if (source.profile == .guarded) image.guarded = bytes else image.preserve = bytes;
                 const fma_path = path.fma_image.?;
                 if (try spirv_fma.variant(gpa, bytes)) |fma_bytes| {
@@ -185,7 +189,7 @@ test "driver compilation GPU preparation failures settle test inputs only" {
     const prefix = try std.fs.path.join(t.allocator, &.{ directory, "artifact" });
     defer t.allocator.free(prefix);
     for (std.enums.values(backend.Profile)) |profile| {
-        const paths = try Intermediates.init(t.allocator, prefix, .at(7), profile);
+        const paths = try Intermediates.init(t.allocator, prefix, .at(7), "", profile);
         defer paths.deinit(t.allocator);
         for ([_]bool{ true, false }) |retain_failure| {
             for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path|

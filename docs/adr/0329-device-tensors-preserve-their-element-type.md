@@ -38,6 +38,11 @@ Selecting a reusable elementwise computation retains the admitted image
 identity. Each binding creates a prepared pipeline with its own shape and
 input observations.
 
+An explicit matrix epilogue admits an ordinary unary callable for each
+completed dot product, publishing only the mapped elements. Each dot
+product keeps the same ordered rounding and canonical result as eager
+matrix multiplication.
+
 ## Consequences
 
 A device computation can produce a different representation without changing

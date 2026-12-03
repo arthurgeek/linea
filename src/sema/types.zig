@@ -104,16 +104,34 @@ pub const GpuSelectorKind = enum(u64) {
     matmul_f64 = 66,
     map_typed = 256,
     zip_typed,
+    matmul_map_typed,
 
     pub fn isTyped(self: GpuSelectorKind) bool {
-        return self == .map_typed or self == .zip_typed;
+        return self == .map_typed or self == .zip_typed or self == .matmul_map_typed;
+    }
+
+    pub fn imageSuffix(self: GpuSelectorKind) []const u8 {
+        return switch (self) {
+            .map_typed => "_map",
+            .zip_typed => "_zip",
+            .matmul_map_typed => "_matmul_map",
+            else => "",
+        };
+    }
+
+    pub fn acceptsImageOf(self: GpuSelectorKind, actual: GpuSelectorKind) bool {
+        return self == actual or switch (self) {
+            .map_typed => actual == .map,
+            .zip_typed => actual == .reduce,
+            else => false,
+        };
     }
 
     pub fn base(self: GpuSelectorKind) GpuSelectorKind {
         return switch (self) {
             .map_f64, .map_typed => .map,
             .reduce_f64 => .reduce,
-            .matmul_f64 => .matmul,
+            .matmul_f64, .matmul_map_typed => .matmul,
             .zip_typed => .zip_words,
             else => self,
         };
@@ -125,7 +143,7 @@ pub const GpuSelectorKind = enum(u64) {
 
     pub fn arity(self: GpuSelectorKind) ?u32 {
         return switch (self) {
-            .map, .map_f64, .map_typed => 1,
+            .map, .map_f64, .map_typed, .matmul_map_typed => 1,
             .reduce, .zip_words, .reduce_f64, .zip_typed => 2,
             .matmul, .matmul_f64 => null,
         };

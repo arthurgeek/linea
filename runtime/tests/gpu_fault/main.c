@@ -531,6 +531,16 @@ static void wide_dispatch(void) {
     linea_gpu_submission_drop((unsigned long)job);
     state.dispatched_y = 1;
     REQUIRE(linea_gpu_reduce((unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2, 0) == -EINVAL);
+    image.kind = LINEA_GPU_KERNEL_F64 | LINEA_GPU_KERNEL_F64_DIRECT |
+        LINEA_GPU_KERNEL_BINDING_WIDTHS | narrow_narrow_wide | 2u;
+    REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)b, (uintptr_t)&image, 2, 1, 1) == -EINVAL);
+    job = linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2, 1, 1);
+    REQUIRE(job > 0 && state.push_bytes == 16 && state.push_words[0] == 2 &&
+        state.push_words[1] == 2 && state.push_words[2] == 1 && state.push_words[3] == 1);
+    linea_gpu_submission_drop((unsigned long)job);
+    image.kind = LINEA_GPU_KERNEL_F64 | LINEA_GPU_KERNEL_F64_DIRECT |
+        LINEA_GPU_KERNEL_BINDING_WIDTHS | narrow_wide_narrow | 2u;
+    REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2, 1, 1) == -EINVAL);
     image.kind = (typed & ~LINEA_GPU_KERNEL_I64) | narrow_narrow_wide;
     REQUIRE(linea_gpu_map((unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2) == -EINVAL);
     linea_gpu_buffer_drop((unsigned long)small);

@@ -1806,13 +1806,13 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
     if ((converts || direct_f64) && (!typed || wide != LINEA_GPU_KERNEL_F64)) return -EINVAL;
     unsigned long input_bytes = wide ? 8 : 4, right_bytes = input_bytes, output_bytes = input_bytes;
     if (typed) {
-        if ((kind != 0 && kind != LINEA_GPU_KERNEL_ZIP_WORDS) || payload >> 24 || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX))
+        if ((kind != 0 && kind != 2 && kind != LINEA_GPU_KERNEL_ZIP_WORDS) || payload >> 24 || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX))
             return -EINVAL;
         input_bytes = payload & 255u;
         right_bytes = (payload >> 8) & 255u;
         output_bytes = (payload >> 16) & 255u;
         if ((input_bytes != 4 && input_bytes != 8) || (right_bytes != 4 && right_bytes != 8) ||
-            (output_bytes != 4 && output_bytes != 8) || (kind == 0 && input_bytes != right_bytes) ||
+            (output_bytes != 4 && output_bytes != 8) || ((kind == 0 || kind == 2) && input_bytes != right_bytes) ||
             (!wide && (input_bytes == 8 || right_bytes == 8 || output_bytes == 8))) return -EINVAL;
     }
     if ((wide == LINEA_GPU_KERNEL_F64 && (!d->f64_native || (!direct_f64 && !d->shader_int64))) ||
