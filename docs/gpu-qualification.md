@@ -2579,3 +2579,41 @@ At the 2,400× boundary those medians were 2.407 and 2.771 ms, with p90
 of 4.250 and 4.609 ms. This comparison correlates the delay with the
 preceding renderer. It does not isolate the hardware cause. The
 GPU-only window measurements above include actual presenter pacing.
+
+### Sustained native-resolution presentation retest
+
+The generation retest used the same M1 Pro binary, retained buffers, seven
+1920 × 1536 views and alternating renderer order as the paired runs above.
+It repeated five trials of 65 measured frames after six warmups. The test
+runner was suspended during measurement and resumed afterward. GPU and
+SIMD output agreed pixel for pixel in every trial. GPU generation medians
+differed from the earlier measurements by −1.1% to +3.5%. Reset measured
+1.234 ms versus 1.237 ms previously. The 2,400× boundary measured 2.442 ms
+versus 2.468 ms, and its p90 was 4.297 ms versus 4.425 ms.
+
+The window retest counted 1,200 successful presentations of freshly
+computed frames after six warmups at each viewport and synchronization
+setting. SDL reported a 120 Hz display at 1920 × 1536 and confirmed each
+requested synchronization setting. The application ran with profiling
+disabled. The probe retained timing samples in memory and wrote them
+after the last viewport. Intervals span consecutive completed frame
+presentations, including the effects of computation, synchronization,
+texture upload and presentation. The application overlaps generation
+and presentation, so their individual durations are measured separately.
+
+| Viewport | Sync off, FPS | Sync on, FPS | Sync off interval p99, ms | Sync on interval p99, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 120.004 | 119.989 | 9.289 | 9.411 |
+| Boundary 4× | 119.996 | 119.995 | 9.276 | 9.349 |
+| Boundary 16× | 120.002 | 119.998 | 9.361 | 9.359 |
+| Boundary 100× | 119.993 | 119.988 | 9.419 | 9.387 |
+| Boundary 2,400× | 120.006 | 119.943 | 9.489 | 9.449 |
+| Interior 2,400× | 119.988 | 120.009 | 9.362 | 9.406 |
+| Exterior 2,400× | 119.986 | 119.999 | 9.388 | 9.377 |
+
+Across 16,800 measured presentations, one interval exceeded 12.5 ms.
+At the 2,400× boundary with synchronization enabled, an interval of
+12.631 ms coincided with a 9.467 ms presentation call. The next
+presentation completed 3.675 ms later. The longer capture sustained
+the approximately 120 FPS cadence measured by the SDL pacing control
+with both synchronization settings.
