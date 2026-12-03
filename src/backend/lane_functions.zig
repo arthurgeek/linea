@@ -751,6 +751,7 @@ const StaticReads = struct {
 
 fn proveStaticReads(gpa: Allocator, scratch: Allocator, module: *const mir.Module, f: *const mir.Mir, order: []const mir.BlockId) !StaticReads {
     var result: StaticReads = .{};
+    var scales: []bool = &.{};
     for (order) |block| {
         const instructions = f.instsOf(block);
         for (instructions, 0..) |id, position| {
@@ -775,6 +776,8 @@ fn proveStaticReads(gpa: Allocator, scratch: Allocator, module: *const mir.Modul
                 @memset(result.loads, null);
                 result.addresses = try gpa.alloc(bool, f.insts.len);
                 @memset(result.addresses, false);
+                scales = try scratch.alloc(bool, f.insts.len);
+                @memset(scales, false);
                 result.guards = try scratch.alloc(bool, f.insts.len);
                 @memset(result.guards, false);
             }
@@ -786,10 +789,32 @@ fn proveStaticReads(gpa: Allocator, scratch: Allocator, module: *const mir.Modul
             };
             result.addresses[base.index()] = true;
             result.addresses[address.index()] = true;
+            scales[f.fieldAddrOf(address).offset.index()] = true;
             result.guards[checked.check.index()] = true;
         }
     }
+    // The gather forms its own narrowed byte offset. Omit the original
+    // scale only if every use is in an address replaced by the gather.
+    if (scales.len != 0) {
+        for (order) |block| {
+            for (f.instsOf(block)) |id| {
+                if (!result.addresses[id.index()]) clearUsedScales(f, id, scales);
+            }
+            clearUsedScales(f, f.terminatorOf(block), scales);
+        }
+        for (scales, result.addresses) |scale, *omitted| omitted.* = omitted.* or scale;
+    }
     return result;
+}
+
+fn clearUsedScales(f: *const mir.Mir, id: mir.InstId, scales: []bool) void {
+    var storage: [6]mir.InstId = undefined;
+    const refs = f.operandRefs(id, &storage);
+    for ([_][]const mir.InstId{ refs.fixed, refs.args }) |operands| {
+        for (operands) |operand| {
+            if (operand != .none) scales[operand.index()] = false;
+        }
+    }
 }
 
 fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module, function: mir.FunctionId, known: KnownCalls, stats: *Stats) !Prepared {

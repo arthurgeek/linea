@@ -287,9 +287,9 @@ counted branch while preserving dependencies between blocks.
 
 The emitter can advance two independent packets in a single divergent loop
 when the selected target width permits interleaving. The eligible call path
-has one divergent loop, and any other numerical helpers are non-iterating and
-non-failing. Acyclic wrappers pass independent activity masks into the paired
-callee. Each packet keeps its own lane activity, numerical snapshots and
+has one divergent loop. Other numerical helpers are non-iterating, and
+potentially failing checks run only after the iterative call returns.
+Acyclic wrappers pass independent activity masks into the paired callee. Each packet keeps its own lane activity, numerical snapshots and
 results. A common countdown is sufficient because every active packet charges
 one unit per step. The paired traversal admits immutable fixed-array reads
 and writes to fresh storage or a borrowed view. A borrowed destination
@@ -300,7 +300,12 @@ slot and checks the shifted end before using the shifted base for packet
 addresses and overlap checks. Checked table reads gather under the lane bounds
 predicate. The traversal stages the group's writes until both packets complete
 and all active checks pass. A failed check or budget exhaustion replays the
-group from its first element in the original scalar traversal. The same planner-selected
+group from its first element in the original scalar traversal. The target
+planner receives a separate operation list when the paired proof eliminates
+a bounded conversion or comparison. The compiler uses that list only for a
+supported paired schedule. Static gathers account for their narrowed offset
+once, and an original offset used only by replaced addresses is omitted.
+The same planner-selected
 width applies to each of the two independent recurrences.
 When the paired leaf has an exact floating-point induction with a constant
 limit, the header guard and backedge prove how many steps can run. The

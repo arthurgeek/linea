@@ -28,7 +28,7 @@ pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) b
     return true;
 }
 
-fn supportsInterleaving(module: *const mir.Module, selection: Selection) bool {
+pub fn supportsInterleaving(module: *const mir.Module, selection: Selection) bool {
     const region = selection.report.outcome.accepted;
     if (selection.stages != null or region.runtime_bound != null or region.conditional or
         !region.checked_calls or region.calls.len != 1) return false;

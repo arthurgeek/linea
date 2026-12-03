@@ -149,13 +149,45 @@ pub fn boundedPair(module: *const mir.Module, report: *const lanes.Report, root:
     return false;
 }
 
-const CountEpilogue = struct {
+pub const CountEpilogue = struct {
     conversion: mir.InstId,
     maximum: u32,
+
+    fn provesComparison(self: CountEpilogue, f: *const mir.Mir, id: mir.InstId) bool {
+        if (f.tagOf(id) != .cmp_lt) return false;
+        const cmp = f.binaryOf(id);
+        return cmp.lhs == self.conversion and f.tagOf(cmp.rhs) == .constant and
+            f.typeOf(cmp.rhs) == .u64 and self.maximum < f.constantOf(cmp.rhs);
+    }
+
+    pub fn removes(self: CountEpilogue, f: *const mir.Mir, id: mir.InstId) bool {
+        return id == self.conversion or self.provesComparison(f, id);
+    }
 };
 
+/// Visit only the call path that paired emission follows. The exact count
+/// proof then visits direct-return wrappers below an epilogue until the
+/// next conversion or the leaf, so each interval is visited once.
+pub fn pairedCostEpilogues(gpa: std.mem.Allocator, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) ![]const ?CountEpilogue {
+    var proofs: []?CountEpilogue = &.{};
+    var current = root;
+    while (pairStep(module, report, current)) |step| switch (step) {
+        .loop => break,
+        .call => |call| {
+            if (countEpilogue(module, report, current, call)) |proof| {
+                if (proofs.len == 0) {
+                    proofs = try gpa.alloc(?CountEpilogue, report.recipes.len);
+                    @memset(proofs, null);
+                }
+                proofs[current.index()] = proof;
+            }
+            current = call.callee;
+        },
+    };
+    return proofs;
+}
+
 fn countEpilogue(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, call: lanes.Call) ?CountEpilogue {
-    const maximum = pairedCountMaximum(module, report, call.callee) orelse return null;
     const recipe = report.recipes[root.index()];
     const plan = &report.plans[recipe.plan.index()];
     const f = module.functionOf(recipe.function);
@@ -168,11 +200,12 @@ fn countEpilogue(module: *const mir.Module, report: *const lanes.Report, root: l
             if (std.mem.indexOfScalar(mir.InstId, refs.fixed, call.instruction) == null and
                 std.mem.indexOfScalar(mir.InstId, refs.args, call.instruction) == null) continue;
             if (conversion != .none or f.tagOf(id) != .float_to_int) return null;
-            if (maximum > (f.typeOf(id).bounds() orelse return null).max) return null;
             conversion = id;
         }
     }
     if (conversion == .none) return null;
+    const maximum = pairedCountMaximum(module, report, call.callee) orelse return null;
+    if (maximum > (f.typeOf(conversion).bounds() orelse return null).max) return null;
     return .{ .conversion = conversion, .maximum = maximum };
 }
 
@@ -465,17 +498,12 @@ fn emitPairedWrapper(gpa: std.mem.Allocator, packets: *[2]Function, call: lanes.
                     }
                     continue;
                 }
-                if (f.tagOf(id) == .cmp_lt) {
-                    const cmp = f.binaryOf(id);
-                    if (cmp.lhs == count.conversion and f.tagOf(cmp.rhs) == .constant and
-                        f.typeOf(cmp.rhs) == .u64 and count.maximum < f.constantOf(cmp.rhs))
-                    {
-                        for (packets) |*packet| {
-                            var operations = packet.primitiveEmitter();
-                            packet.values[id.index()] = try operations.allLanes();
-                        }
-                        continue;
+                if (count.provesComparison(f, id)) {
+                    for (packets) |*packet| {
+                        var operations = packet.primitiveEmitter();
+                        packet.values[id.index()] = try operations.allLanes();
                     }
+                    continue;
                 }
             }
             if (id != call.instruction) {
