@@ -16,6 +16,7 @@ const verify = @import("../mir/verify.zig").verify;
 const control_flow = @import("../mir/control_flow.zig");
 const replay_facts = @import("gpu/replay_facts.zig");
 const replay_induction = @import("gpu/replay_induction.zig");
+const float_observations = @import("gpu/observations.zig");
 const writeString = @import("text.zig").writeString;
 
 pub const Kind = enum(u64) { map, reduce, matmul };
@@ -806,6 +807,16 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     const launch = if (projection) |view| view.launch_support else true;
     const software = if (projection) |view| view.software_bodies else true;
     const replay = projection == null and profile == .guarded and staged and try prepareReplay(plan);
+    var observation_arena = std.heap.ArenaAllocator.init(gpa);
+    defer observation_arena.deinit();
+    const observed_bits: float_observations.Results = if (staged and profile != .software) blk: {
+        const arena = observation_arena.allocator();
+        const functions = try arena.alloc(float_observations.Function, plan.bodies.items.len);
+        for (plan.bodies.items, functions) |id, *function| {
+            function.* = .{ .id = id, .body = module.functionOf(id), .blocks = plan.functions.get(id).?.blocks };
+        }
+        break :blk try float_observations.analyze(arena, functions, root, projection != null);
+    } else .empty;
     if (staged and projection != null) {
         try w.print("module {{\n  gpu.module @linea_device{d} attributes {{sym_visibility = \"private\", spirv.target_env = #spirv.target_env<#spirv.vce<v1.3, [Shader], []>, #spirv.resource_limits<>>}} {{\n", .{root.index()});
     } else {
@@ -824,18 +835,19 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         if (projection) |view| {
             if (!view.definitions[id.index()]) continue;
         }
-        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, .ordinary);
+        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, profile, .ordinary, observed_bits.get(id) orelse &.{});
     }
     if (replay) {
         try arithmetic.writeReplayHelpers(w);
         for (plan.bodies.items) |id| {
             const body = plan.functions.get(id).?;
+            const observed = observed_bits.get(id).?;
             if (body.replay_loop != null and body.replay_loop.?.qualified_addends.len != 0) {
-                try writeFunction(gpa, w, module, id, body, null, usage, profile, .generic);
-                try writeFunction(gpa, w, module, id, body, null, usage, profile, .qualified);
+                try writeFunction(gpa, w, module, id, body, null, usage, profile, .generic, observed);
+                try writeFunction(gpa, w, module, id, body, null, usage, profile, .qualified, observed);
                 try writeReplayDispatch(w, module.functionOf(id), id, body.replay_loop.?);
             } else {
-                try writeFunction(gpa, w, module, id, body, null, usage, profile, .replay);
+                try writeFunction(gpa, w, module, id, body, null, usage, profile, .replay, observed);
             }
         }
         try writeReplayWrapper(w, root, kind == .reduce);
@@ -971,82 +983,6 @@ fn writeCopy(w: *std.Io.Writer, module: *const Module, f: *const Mir, body: Body
     try writeBufferCopy(w, module, f, prefix, body.addresses[pair.rhs.index()].?.buffer, pair.rhs, body.addresses[pair.lhs.index()].?.buffer, pair.lhs, numericWords(module, f.typeOf(inst)).?, profile);
 }
 
-/// Comparisons ignore NaN payloads and zero signs. Arithmetic canonicalizes
-/// its computed NaNs, but addition, subtraction and multiplication can
-/// propagate a zero sign, and division can turn it into an infinity sign.
-/// Addressed slots, indirect stores, returns and calls can expose all bits.
-fn observedFloatBits(gpa: std.mem.Allocator, f: *const Mir, blocks: []const BlockId) ![]arithmetic.Observation {
-    const Observation = arithmetic.Observation;
-    const Slot = struct { first_store: InstId = .none, addressed: bool = false, observed: Observation = .none };
-    const Use = struct { value: InstId, observation: Observation };
-    const slots = try gpa.alloc(Slot, f.locals.len);
-    defer gpa.free(slots);
-    @memset(slots, .{});
-    const next_store = try gpa.alloc(InstId, f.insts.len);
-    defer gpa.free(next_store);
-    const observed = try gpa.alloc(Observation, f.insts.len);
-    errdefer gpa.free(observed);
-    @memset(observed, .none);
-    var pending: std.ArrayList(Use) = .empty;
-    defer pending.deinit(gpa);
-
-    for (blocks) |block| for (f.instsOf(block)) |inst| {
-        if (f.tagOf(inst) == .addr_of) slots[f.localOf(inst).index()].addressed = true;
-    };
-    for (blocks) |block| {
-        const terminal = f.terminatorOf(block);
-        if (f.tagOf(terminal) == .ret) {
-            const returned = f.unaryOf(terminal);
-            if (returned != .none and f.typeOf(returned) == .f32)
-                try pending.append(gpa, .{ .value = returned, .observation = .all });
-        }
-        for (f.instsOf(block)) |inst| switch (f.tagOf(inst)) {
-            .store => {
-                const store = f.storeOf(inst);
-                if (f.typeOf(store.value) != .f32) continue;
-                const slot = &slots[store.local.index()];
-                next_store[inst.index()] = slot.first_store;
-                slot.first_store = inst;
-                if (slot.addressed) try pending.append(gpa, .{ .value = store.value, .observation = .all });
-            },
-            .load, .neg, .add, .sub, .mul, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {},
-            else => {
-                const observation: Observation = if (f.tagOf(inst) == .div) .zero_sign else .all;
-                var scratch: [6]InstId = undefined;
-                const operands = f.operandRefs(inst, &scratch);
-                for ([_][]const InstId{ operands.fixed, operands.args }) |run|
-                    for (run) |value| {
-                        if (value != .none and f.typeOf(value) == .f32)
-                            try pending.append(gpa, .{ .value = value, .observation = observation });
-                    };
-            },
-        };
-    }
-    while (pending.pop()) |use| {
-        const previous = &observed[use.value.index()];
-        if (@intFromEnum(previous.*) >= @intFromEnum(use.observation)) continue;
-        previous.* = use.observation;
-        switch (f.tagOf(use.value)) {
-            .neg => try pending.append(gpa, .{ .value = f.unaryOf(use.value), .observation = use.observation }),
-            .add, .sub, .mul => {
-                const pair = f.binaryOf(use.value);
-                try pending.append(gpa, .{ .value = pair.lhs, .observation = .zero_sign });
-                try pending.append(gpa, .{ .value = pair.rhs, .observation = .zero_sign });
-            },
-            .load => {
-                const slot = &slots[f.localOf(use.value).index()];
-                if (@intFromEnum(slot.observed) >= @intFromEnum(use.observation)) continue;
-                slot.observed = use.observation;
-                var store = slot.first_store;
-                while (store != .none) : (store = next_store[store.index()])
-                    try pending.append(gpa, .{ .value = f.storeOf(store).value, .observation = use.observation });
-            },
-            else => {},
-        }
-    }
-    return observed;
-}
-
 fn writeCounterOperation(w: *std.Io.Writer, f: *const Mir, inst: InstId, count: replay_induction.Count) !bool {
     const n = inst.index();
     if (inst == count.condition) {
@@ -1118,12 +1054,10 @@ fn writeReplayDispatch(w: *std.Io.Writer, f: *const Mir, id: FunctionId, loop: R
     try w.writeAll("    }\n");
 }
 
-fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, version: ReplayVersion) !void {
+fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Module, id: FunctionId, body: Body, projection: ?Projection, usage: *DeviceUsage, profile: Profile, version: ReplayVersion, observed: []const arithmetic.Observation) !void {
     const f = module.functionOf(id);
     const replay = version != .ordinary;
     const qualified_addends = if (version == .qualified) body.replay_loop.?.qualified_addends else &.{};
-    const observed: []const arithmetic.Observation = if (profile == .software) &.{} else try observedFloatBits(gpa, f, body.blocks);
-    defer if (profile != .software) gpa.free(observed);
     const bounded_checks = if (version == .qualified) body.replay_loop.?.qualified_checks else &.{};
     const cached_checks: ?[]const replay_facts.Proof = if (bounded_checks.len != 0) bounded_checks else body.replay_checks;
     const owned_checks = if (cached_checks == null and profile != .software and (replay or privateScalarSlots(f, body.blocks)))

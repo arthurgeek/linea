@@ -19,6 +19,7 @@ const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_matmul.lin",
     "runtime/tests/gpu_runtime/numerical_control_flow.lin",
     "runtime/tests/gpu_runtime/numerical_pipeline.lin",
+    "runtime/tests/gpu_runtime/numerical_composition.lin",
     "runtime/tests/gpu_runtime/numerical_failures.lin",
     "runtime/tests/gpu_runtime/numerical_tasks.lin",
     "runtime/tests/gpu_runtime/numerical_shared.lin",

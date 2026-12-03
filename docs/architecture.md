@@ -3068,6 +3068,13 @@ guard checks the other at the generic multiplication threshold.
 Multiplication by `1.0` or `-1.0` preserves the operand bits or flips the
 sign bit, with canonicalization where the NaN representation is observable.
 It accepts subnormals and establishes no new magnitude bound for replay.
+Float32 representation demands cross direct calls in a complete device image.
+An observed parameter propagates its demand to the corresponding argument at
+every call site. An observed call result propagates to the callee's returns.
+One shared body takes the strongest demand from its callers. The entry result,
+bit observations and addressed slots retain their representation guarantees.
+An inspection projection can omit called bodies, so it treats call and return
+boundaries conservatively.
 Joins and loop headers retain proven bounds on private slots and start with
 fresh path facts. A checked multiplication
 establishes a normal-or-zero result or a nonfinite result. Multiplication

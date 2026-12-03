@@ -1,0 +1,69 @@
+import std.gpu
+
+fn product(left: Float32, right: Float32) -> Float32 {
+    left * right
+}
+
+fn negative(value: Float32) -> Bool {
+    var stored = value
+    if value == 0.0 {
+        stored = -value
+    }
+    stored < 0.0
+}
+
+fn classify(left: Float32, right: Float32) -> Float32 {
+    if negative(product(left, right)) {
+        1.0
+    } else {
+        2.0
+    }
+}
+
+fn expose(value: Float32) -> Float32 {
+    Float32.from_bits((-value).to_bits())
+}
+
+fn join_calls(left: Float32, right: Float32) -> Float32 {
+    if negative(product(left, right)) {
+        1.0
+    } else {
+        expose(product(right, left))
+    }
+}
+
+fn reciprocal(value: Float32) -> Float32 {
+    1.0 / value
+}
+
+fn inverse(left: Float32, right: Float32) -> Float32 {
+    reciprocal(product(left, right))
+}
+
+fn subtract_one(value: Float32) -> Float32 {
+    value - 1.0
+}
+
+fn separate(left: Float32, right: Float32) -> Float32 {
+    subtract_one(product(left, right))
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let xs = [Float32(0.0), -3.0, Float32.from_bits(2139095041), -0.0, Float32.from_bits(1), Float32.from_bits(1065353217)]
+    let ys = [Float32.from_bits(2139095040), 3.0, 4.0, 1.0, -1.0, Float32.from_bits(1065353215)]
+    defer let device = gpu.Device.open()?
+    defer let left = device.upload(xs.as_slice(), [UInt64(6)])?
+    defer let right = device.upload(ys.as_slice(), [UInt64(6)])?
+    let bodies: [fn(left: Float32, right: Float32) -> Float32; 4] = [classify, join_calls, inverse, separate]
+    for i in UInt64(0)..4 {
+        let body = copy(bodies[i])
+        defer let answer = left.zip_with(right, body)?
+        defer let words = gpu.download(answer)?
+        for at in UInt64(0)..6 {
+            if words[at].to_bits() != body(xs[at], ys[at]).to_bits() {
+                return .Ok(UInt8(i + 1))
+            }
+        }
+    }
+    .Ok(0)
+}

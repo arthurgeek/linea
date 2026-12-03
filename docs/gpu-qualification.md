@@ -1899,3 +1899,79 @@ correction. The best improvements after device warmup were roughly 2%
 on the million-pair map. A separate reciprocal prototype seeded by a
 full-width unsigned divide produced a mixed-input mismatch. Production
 continues to use the existing restoring quotient.
+
+### Float32 observation in composed device functions
+
+A whole device image now follows representation demand through named
+calls. A comparison-only consumer leaves its Float32 argument's raw
+bits unobserved, even across a local slot and a Boolean helper return.
+A bitcast, an observable result or a division that uses the sign of
+zero applies the corresponding demand through the same call edges.
+A helper used by both an observer and a comparison emits one body
+with the stronger demand. The emitter still lowers each operation
+with its own rounding.
+
+The production shader regression checks those three call patterns.
+The checked hardware program compares all four device functions with
+their ordinary CPU definitions on signed zeros, subnormals, infinities,
+signalling NaNs and operands that distinguish separately rounded
+multiplication and subtraction from contraction.
+
+A separate composed numerical workload counted samples above a
+threshold while evolving a Float32 signal over 32 steps. Each step
+compared the result of a named multiplication helper with 0.75 and
+updated the signal using `value * 0.875 + 0.0625`. Both images used the
+same resident input and output buffers and the same runtime archive.
+The Vulkan harness alternated images within the same process over
+146 measured dispatches per image and repeated the comparison three
+times. Transfers and the independent CPU result check were outside
+the timing. The normal and mixed generators use the same seed and
+distribution as the division workload above. All checked words matched.
+
+| Input pairs | Previous Vulkan median (ms) | After analysis median (ms) | Previous p90 (ms) | After analysis p90 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 65,539 normal | 0.328 | 0.318 | 0.380 | 0.368 |
+| 65,539 mixed | 0.460 | 0.441 | 0.478 | 0.458 |
+| 1,048,576 normal | 0.770 | 0.655 | 0.787 | 0.676 |
+| 1,048,576 mixed | 3.004 | 2.730 | 3.055 | 2.783 |
+
+In a same-process Metal comparison, both paths used resident buffers
+and 64-thread workgroups. Three trials measured 140 submissions per
+path after 20 warmups, alternating in groups of four. The strict
+mixed-input control used per-operation magnitude guards and the
+integer Float32 fallback. The normal-input control used ordinary
+separately rounded arithmetic. On that tested domain the signal
+begins on a 2^-23 grid, refining at most three bits per update, and
+the gain has magnitude at least one. Subnormal differences cannot
+arise in the 32 iterations. Both controls matched the same CPU oracle.
+
+| Input pairs | Linea Vulkan median (ms) | Strict Metal median (ms) | Linea Vulkan p90 (ms) | Strict Metal p90 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 65,539 normal | 0.284 | 0.231 | 0.351 | 0.283 |
+| 65,539 mixed | 0.415 | 0.370 | 0.465 | 0.412 |
+| 1,048,576 normal | 0.624 | 0.304 | 0.703 | 0.359 |
+| 1,048,576 mixed | 2.780 | 2.577 | 2.974 | 2.956 |
+
+Using the guarded Metal control on the normal inputs increased its
+device median from 0.091 to 0.430 ms. Using a Float32 counter instead
+of an integer counter gave 0.084 ms without guards and 0.431 ms
+with them. All four controls agreed with the CPU. The guarded Metal
+completion medians were 0.650–0.663 ms, close to Linea's 0.638–0.641 ms
+in those trials. The remaining normal-input gap is therefore dominated
+by checking general Float32 inputs in the loop. The current GPU
+image does not specialize the loop to this input domain.
+
+The focused composition and NaN-observation transcripts passed. The
+full GPU gate passed 446 steps and the GPU-disabled CPU gate passed
+154. All seven Retina framebuffer captures matched the serial
+renderer byte for byte.
+
+At 1920 × 1536 the window presented 119.30–120.02 newly computed FPS
+with synchronization off and 119.83–120.00 with it on over seven
+viewports. The maximum-zoom boundary measured 119.30 and 119.92 FPS,
+respectively. In a back-to-back unsynchronized rerun, the preceding
+binary ranged from 119.26 to 120.00 FPS and the updated binary ranged
+from 117.93 to 119.88 FPS. The two binaries' Mach-O sections,
+including machine code, embedded shaders and data, were byte-identical.
+The runtime archives also had identical hashes. The measured cadence
+variation occurred with identical renderer instructions and shaders.
