@@ -72,6 +72,8 @@ struct linea_gpu_kernel {
 #define LINEA_GPU_KERNEL_FMA_VARIANTS 8ul
 /* Elementwise entries flatten a two-dimensional dispatch to linear indices. */
 #define LINEA_GPU_KERNEL_LINEAR_GRID 16ul
+/* The guarded FMA matrix image also has classifier and tiled entry points. */
+#define LINEA_GPU_KERNEL_CLASSIFIED_MATRIX 32ul
 struct linea_gpu_image {
     const void *image;
     unsigned long bytes;

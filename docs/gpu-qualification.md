@@ -1673,8 +1673,60 @@ the admitted exponent boundary. A second cancellation case at (2^{-52})
 selected the exact path. A qualified special-value case included zeros of
 both signs, adjacent values at (2^{-50}), infinities and both kinds of NaN.
 
-These are direct Metal controls. Production Linea still uses the guarded
-one-output kernel for these matrices. A Vulkan implementation needs to
-validate its device-side dispatch arguments and the visibility of writes
-from the classifier to indirect command reads. The Metal control covered
-square shapes and 64-thread workgroups on the M1 Pro.
+These are direct Metal controls. At this stage Linea used the guarded
+one-output kernel. The Metal control covered square shapes and 64-thread
+workgroups on the M1 Pro.
+
+### Classified matrix multiplication through production Vulkan
+
+The guarded explicit-FMA image carries the classifier, the tiled matrix
+entry and the guarded matrix entry. The runtime selects this plan for
+matrix dimensions of at least 512 with the output dimensions divisible
+by 16. These are the shapes qualified for this plan. The regular entry
+handles the remaining shapes and other arithmetic profiles. The runtime
+validates the scan and both output grids against the device limits.
+
+The classifier scans just the two logical input extents. It writes the
+indirect arguments only when a workgroup finds a value below the magnitude
+bound. Transfer-to-compute and compute-to-indirect barriers connect
+argument initialization, classification and the selected dispatch on the
+same queue submission. Active jobs retain their matrix buffers, private
+argument buffer and all three pipelines until completion.
+
+Three M1 Pro trials alternated the preceding Vulkan shader and the new
+plan on the same resident matrices. Each used four warmups and 129
+measured submissions per image. Measurements include creation of private
+arguments, command recording, submission and fence completion. The
+reported medians and p90s are the medians of the corresponding trial
+statistics. Metal comparison times come from the classified controls above.
+
+| Matrix input | Previous median (ms) | Classified median (ms) | Previous p90 (ms) | Classified p90 (ms) | Classified Metal median (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 512 × 512, normal | 2.273 | 1.209 | 2.290 | 1.248 | 1.074 |
+| 512 × 512, mixed | 2.334 | 2.452 | 2.356 | 2.479 | 2.299 |
+| 1024 × 1024, normal | 14.104 | 7.110 | 14.436 | 7.177 | 6.968 |
+| 1024 × 1024, mixed | 14.677 | 14.923 | 14.713 | 14.977 | 14.687 |
+
+Normal inputs benefited from tiling. Mixed inputs selected the exact
+one-output dispatch and paid the input scan and the extra setup. A
+dense-rejection input used adjacent values around 2^-52 to exercise
+subnormal intermediate sums. Per-lane global atomics took 8.669 ms in
+the initial implementation. Combining failures in each workgroup took
+8.113 ms, compared with 7.874 ms in the corresponding baseline.
+All benchmark outputs matched the preceding image and the ordered CPU
+oracle. The authored device test also checks a 512 × 512 by 512 × 528
+product with cancellation around the threshold, signs on alternating
+rows and columns, and canonical NaNs.
+
+With the updated runtime, the native 1920 × 1536 Mandelbrot window
+presented 119.85–120.02 newly computed frames per second with display
+synchronization off and 119.98–120.04 with it on. Each rate covers 360
+measured frames in one of seven viewports. The maximum-zoom boundary
+measured 120.00 and 120.01 FPS respectively. These runs exercised a
+120 Hz display and include presentation.
+
+All seven checked Retina captures matched the serial renderer byte for
+byte. The focused shader transcripts passed, as did the GPU gate
+(444 steps) and GPU-disabled CPU-only gate (154 steps). The GPU gate
+included 195 fault and lifetime cases, including the two indirect
+dispatch outcomes and failed classifier resource construction.

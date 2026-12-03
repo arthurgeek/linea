@@ -39,7 +39,7 @@ typedef char linea_gpu_fma_variants_width[sizeof(struct linea_gpu_kernel_fma_var
     X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) \
     X(CmdPipelineBarrier) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) \
-    X(CmdDispatch) X(EndCommandBuffer) X(CreateFence) X(DestroyFence) X(QueueSubmit) X(WaitForFences)
+    X(CmdUpdateBuffer) X(CmdDispatch) X(CmdDispatchIndirect) X(EndCommandBuffer) X(CreateFence) X(DestroyFence) X(QueueSubmit) X(WaitForFences)
 
 struct gpu_api {
 #define FIELD(name) PFN_vk##name name;
@@ -340,16 +340,18 @@ void linea_gpu_buffer_drop(unsigned long buffer) {
     linea_gpu_close((unsigned long)(uintptr_t)d);
 }
 
-static long buffer_new(unsigned long device, unsigned long bytes, unsigned long budget) {
+static long buffer_new_with_usage(unsigned long device, unsigned long bytes, unsigned long budget, VkBufferUsageFlags usage) {
     struct gpu_device *d = (struct gpu_device *)(uintptr_t)device;
     if (bytes > d->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
     /* Make the idle allocation available before asking the driver for more
      * memory, including allocations on behalf of a different owner. */
-    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-    struct gpu_buffer *idle = d->idle_result;
-    d->idle_result = NULL;
-    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
-    buffer_destroy(d, idle);
+    if (usage == VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) {
+        if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+        struct gpu_buffer *idle = d->idle_result;
+        d->idle_result = NULL;
+        if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+        buffer_destroy(d, idle);
+    }
     struct gpu_buffer *b = calloc(1, sizeof(*b));
     if (!b) return -ENOMEM;
     device_retain(d);
@@ -359,7 +361,7 @@ static long buffer_new(unsigned long device, unsigned long bytes, unsigned long 
     b->references = 1;
     long error = -ENOMEM;
     VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = bytes ? bytes : 4, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .size = bytes ? bytes : 4, .usage = usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
     VkBuffer made_buffer;
     VkResult r = d->api.CreateBuffer(d->logical, &info, NULL, &made_buffer);
@@ -397,6 +399,10 @@ static long buffer_new(unsigned long device, unsigned long bytes, unsigned long 
 fail:
     linea_gpu_buffer_drop((unsigned long)(uintptr_t)b);
     return error;
+}
+
+static long buffer_new(unsigned long device, unsigned long bytes, unsigned long budget) {
+    return buffer_new_with_usage(device, bytes, budget, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 }
 
 long linea_gpu_buffer_new(unsigned long device, unsigned long bytes) {
@@ -573,6 +579,9 @@ struct gpu_submission {
     struct gpu_buffer *output;
     struct gpu_buffer *right;
     struct gpu_pipeline *kernel;
+    struct gpu_pipeline *classifier;
+    struct gpu_pipeline *tiled;
+    struct gpu_buffer *dispatch_arguments;
     VkDescriptorPool descriptors;
     VkCommandPool commands;
     VkFence fence;
@@ -591,7 +600,13 @@ static void submission_detach(struct gpu_submission *s) {
     if (s->commands) d->api.DestroyCommandPool(d->logical, s->commands, NULL);
     if (s->descriptors) d->api.DestroyDescriptorPool(d->logical, s->descriptors, NULL);
     pipeline_release(d, s->kernel);
-    s->kernel = NULL;
+    pipeline_release(d, s->classifier);
+    pipeline_release(d, s->tiled);
+    s->kernel = s->classifier = s->tiled = NULL;
+    if (s->dispatch_arguments) {
+        linea_gpu_buffer_drop((unsigned long)(uintptr_t)s->dispatch_arguments);
+        s->dispatch_arguments = NULL;
+    }
     s->fence = VK_NULL_HANDLE; s->commands = VK_NULL_HANDLE;
     s->descriptors = VK_NULL_HANDLE;
     linea_park_lock(&d->storage_changed);
@@ -744,6 +759,7 @@ struct gpu_kernel_selection {
     const void *image;
     unsigned long bytes;
     int linear_grid;
+    int classified_matrix;
 };
 
 static unsigned long ceil_div(unsigned long count, unsigned long divisor) {
@@ -773,6 +789,59 @@ static int dispatch_grid(unsigned long groups, uint32_t max_x, uint32_t max_y,
     return 1;
 }
 
+static void write_dispatch_descriptors(struct gpu_device *d, VkDescriptorSet set, struct gpu_buffer *const buffers[3]) {
+    VkDescriptorBufferInfo buffer_info[3];
+    VkWriteDescriptorSet writes[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        buffer_info[i] = (VkDescriptorBufferInfo){ .buffer = buffers[i]->buffer, .offset = buffers[i]->offset,
+            .range = buffers[i]->bytes ? buffers[i]->bytes : 4 };
+        writes[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set, .dstBinding = i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_info[i] };
+    }
+    d->api.UpdateDescriptorSets(d->logical, 3, writes, 0, NULL);
+}
+
+static void bind_dispatch(struct gpu_device *d, VkCommandBuffer command, struct gpu_pipeline *pipeline,
+                          VkDescriptorSet set, const uint32_t push[4], uint32_t bytes) {
+    d->api.CmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline);
+    d->api.CmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, 0, 1, &set, 0, NULL);
+    d->api.CmdPushConstants(command, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, bytes, push);
+}
+
+enum {
+    matrix_tile_width = 16,
+    matrix_cells_per_tile = matrix_tile_width * matrix_tile_width,
+    matrix_indirect_words = 7,
+    matrix_exact_offset = sizeof(VkDispatchIndirectCommand),
+};
+
+static void record_classified_matrix(struct gpu_submission *s, VkCommandBuffer command, VkDescriptorSet classifier_set,
+                                     VkDescriptorSet matrix_set, const uint32_t push[4],
+                                     uint32_t scan_x, uint32_t scan_y, uint32_t fast_x, uint32_t fast_y,
+                                     uint32_t exact_x, uint32_t exact_y) {
+    struct gpu_device *d = s->device;
+    VkBuffer buffer = s->dispatch_arguments->buffer;
+    const uint32_t initial[matrix_indirect_words] = { fast_x, fast_y, 1, 0, exact_y, 1, exact_x };
+    d->api.CmdUpdateBuffer(command, buffer, 0, sizeof(initial), initial);
+    VkMemoryBarrier initialize = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT };
+    d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &initialize, 0, NULL, 0, NULL);
+    const uint32_t scan[4] = { push[1] * push[2], push[2] * push[3], 0, 0 };
+    bind_dispatch(d, command, s->classifier, classifier_set, scan, 8);
+    d->api.CmdDispatch(command, scan_x, scan_y, 1);
+    VkMemoryBarrier classified = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT };
+    d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+        0, 1, &classified, 0, NULL, 0, NULL);
+    bind_dispatch(d, command, s->tiled, matrix_set, push, 16);
+    d->api.CmdDispatchIndirect(command, buffer, 0);
+    bind_dispatch(d, command, s->kernel, matrix_set, push, 16);
+    d->api.CmdDispatchIndirect(command, buffer, matrix_exact_offset);
+}
+
 /* One command path owns layouts, synchronization and completion for every
  * kernel kind. Repeated input handles deliberately acquire repeated references
  * and in-flight counts, so aliased matrix operands have symmetric settlement. */
@@ -791,6 +860,17 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
                        &dispatch_x, &dispatch_y) ||
         d->properties.limits.maxComputeWorkGroupInvocations < gpu_workgroup_width ||
         d->properties.limits.maxComputeWorkGroupSize[0] < gpu_workgroup_width) return -EOVERFLOW;
+    uint32_t scan_x, scan_y, fast_x, fast_y;
+    int classified = 0;
+    if (kernel.classified_matrix) {
+        const unsigned long left_words = (unsigned long)push_words[1] * push_words[2];
+        const unsigned long right_words = (unsigned long)push_words[2] * push_words[3];
+        const unsigned long scan = left_words > right_words ? left_words : right_words;
+        const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
+        const uint32_t max_y = d->properties.limits.maxComputeWorkGroupCount[1];
+        classified = dispatch_grid(ceil_div(scan, gpu_workgroup_width), max_x, max_y, 1, &scan_x, &scan_y) &&
+            dispatch_grid(push_words[0] / matrix_cells_per_tile, max_x, max_y, 1, &fast_x, &fast_y);
+    }
     struct gpu_buffer *buffers[3] = { a, b, c };
     struct gpu_submission *s = calloc(1, sizeof(*s));
     if (!s) return -ENOMEM;
@@ -823,26 +903,34 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     VkResult r;
 #define GPU_CHECK(expr) do { r = (expr); if (r != VK_SUCCESS) { if (r == VK_ERROR_DEVICE_LOST) { linea_park_lock(&d->storage_changed); d->terminal = 1; linea_park_unlock(&d->storage_changed); } error = gpu_error(r); goto fail; } } while (0)
     GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, entry, &s->kernel));
-    VkDescriptorPoolSize pool_size = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 3 };
+    if (classified) {
+        GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, "linea_matmul_classify", &s->classifier));
+        GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, "linea_matmul_tiled", &s->tiled));
+        linea_park_lock(&d->storage_changed);
+        long scratch = d->terminal ? -EIO : buffer_new_with_usage((uintptr_t)d, matrix_indirect_words * sizeof(uint32_t),
+            ULONG_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        linea_park_unlock(&d->storage_changed);
+        if (scratch < 0) { error = scratch; goto fail; }
+        s->dispatch_arguments = (struct gpu_buffer *)(uintptr_t)scratch;
+    }
+    uint32_t set_count = classified ? 2 : 1;
+    VkDescriptorPoolSize pool_size = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = set_count * 3 };
     VkDescriptorPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pool_size };
+        .maxSets = set_count, .poolSizeCount = 1, .pPoolSizes = &pool_size };
     VkDescriptorPool made_descriptors;
     GPU_CHECK(d->api.CreateDescriptorPool(d->logical, &pool_info, NULL, &made_descriptors));
     s->descriptors = made_descriptors;
-    VkDescriptorSet set;
+    VkDescriptorSet sets[2];
+    const VkDescriptorSetLayout layouts[2] = { s->kernel->set_layout,
+        classified ? s->classifier->set_layout : VK_NULL_HANDLE };
     VkDescriptorSetAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = s->descriptors, .descriptorSetCount = 1, .pSetLayouts = &s->kernel->set_layout };
-    GPU_CHECK(d->api.AllocateDescriptorSets(d->logical, &allocate, &set));
-    VkDescriptorBufferInfo buffer_info[3];
-    for (unsigned i = 0; i < 3; ++i)
-        buffer_info[i] = (VkDescriptorBufferInfo){ .buffer = buffers[i]->buffer, .offset = buffers[i]->offset,
-            .range = buffers[i]->bytes ? buffers[i]->bytes : 4 };
-    VkWriteDescriptorSet writes[3];
-    for (uint32_t i = 0; i < 3; ++i)
-        writes[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = set, .dstBinding = i, .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_info[i] };
-    d->api.UpdateDescriptorSets(d->logical, 3, writes, 0, NULL);
+        .descriptorPool = s->descriptors, .descriptorSetCount = set_count, .pSetLayouts = layouts };
+    GPU_CHECK(d->api.AllocateDescriptorSets(d->logical, &allocate, sets));
+    write_dispatch_descriptors(d, sets[0], buffers);
+    if (classified) {
+        struct gpu_buffer *classifier_buffers[3] = { a, s->dispatch_arguments, c };
+        write_dispatch_descriptors(d, sets[1], classifier_buffers);
+    }
     VkCommandPoolCreateInfo command_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .queueFamilyIndex = d->family };
     VkCommandPool made_commands;
@@ -860,10 +948,13 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
     d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
-    d->api.CmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->kernel->pipeline);
-    d->api.CmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, s->kernel->layout, 0, 1, &set, 0, NULL);
-    d->api.CmdPushConstants(command, s->kernel->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_words);
-    d->api.CmdDispatch(command, dispatch_x, dispatch_y, 1);
+    if (classified) {
+        record_classified_matrix(s, command, sets[1], sets[0], push_words, scan_x, scan_y,
+                                 fast_x, fast_y, dispatch_x, dispatch_y);
+    } else {
+        bind_dispatch(d, command, s->kernel, sets[0], push_words, push_bytes);
+        d->api.CmdDispatch(command, dispatch_x, dispatch_y, 1);
+    }
     VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
     d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -926,7 +1017,7 @@ static long submit_map(unsigned long input, unsigned long output, struct gpu_ker
 
 long linea_gpu_submit(unsigned long input, unsigned long output, const void *image,
                       unsigned long image_bytes, unsigned long count) {
-    return submit_map(input, output, (struct gpu_kernel_selection){image, image_bytes, 0}, count);
+    return submit_map(input, output, (struct gpu_kernel_selection){ .image = image, .bytes = image_bytes }, count);
 }
 
 long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes) {
@@ -988,8 +1079,9 @@ long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes) {
 static int kernel_image(struct gpu_device *d, unsigned long handle, unsigned long kind,
                         struct gpu_kernel_selection *selected) {
     const struct linea_gpu_kernel *kernel = (const struct linea_gpu_kernel *)(uintptr_t)handle;
-    if ((kernel->kind & ~(LINEA_GPU_KERNEL_VARIANTS | LINEA_GPU_KERNEL_FMA_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID)) != kind) return 0;
+    if ((kernel->kind & ~(LINEA_GPU_KERNEL_VARIANTS | LINEA_GPU_KERNEL_FMA_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_CLASSIFIED_MATRIX)) != kind) return 0;
     struct linea_gpu_image image = { kernel->image, kernel->bytes };
+    int classified = 0;
     if (kernel->kind & LINEA_GPU_KERNEL_VARIANTS) {
         const struct linea_gpu_kernel_variants *variants = (const struct linea_gpu_kernel_variants *)kernel;
         if (d->float_mode == f32_native && variants->native.image) image = variants->native;
@@ -997,10 +1089,14 @@ static int kernel_image(struct gpu_device *d, unsigned long handle, unsigned lon
         if (d->f32_fma && (kernel->kind & LINEA_GPU_KERNEL_FMA_VARIANTS)) {
             const struct linea_gpu_kernel_fma_variants *fma = (const struct linea_gpu_kernel_fma_variants *)kernel;
             if (d->float_mode == f32_native && fma->native_fma.image) image = fma->native_fma;
-            else if (d->float_mode == f32_guarded && fma->guarded_fma.image) image = fma->guarded_fma;
+            else if (d->float_mode == f32_guarded && fma->guarded_fma.image) {
+                image = fma->guarded_fma;
+                classified = kind == 2 && (kernel->kind & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX);
+            }
         }
     }
-    *selected = (struct gpu_kernel_selection){image.image, image.bytes, !!(kernel->kind & LINEA_GPU_KERNEL_LINEAR_GRID)};
+    *selected = (struct gpu_kernel_selection){ .image = image.image, .bytes = image.bytes,
+        .linear_grid = !!(kernel->kind & LINEA_GPU_KERNEL_LINEAR_GRID), .classified_matrix = classified };
     return 1;
 }
 
@@ -1061,6 +1157,10 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
         (columns && rows > UINT32_MAX / columns)) return -EOVERFLOW;
     const unsigned long ac = rows * inner, bc = inner * columns, cc = rows * columns;
     if (ac > a->bytes / 4 || bc > b->bytes / 4 || cc > c->bytes / 4) return -EINVAL;
+    // The measured benefit begins at large aligned problems. The portable
+    // one-output entry handles small or unaligned shapes on all profiles.
+    image.classified_matrix = image.classified_matrix && rows >= 512 && inner >= 512 && columns >= 512 &&
+        rows % matrix_tile_width == 0 && columns % matrix_tile_width == 0;
     const uint32_t push[4] = { (uint32_t)cc, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
     return gpu_dispatch(left, right, output, image, "linea_matmul", push, 16,
                         ceil_div(cc, gpu_workgroup_width));

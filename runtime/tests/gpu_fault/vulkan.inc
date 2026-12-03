@@ -104,7 +104,7 @@ static void VKAPI_CALL fake_GetDeviceQueue(VkDevice device, uint32_t queueFamily
 }
 static VkResult VKAPI_CALL fake_CreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkBuffer* pBuffer) {
     (void)device; (void)pCreateInfo; (void)pAllocator; (void)pBuffer;
-    VkResult r = tick("CreateBuffer"); *pBuffer = HANDLE(VkBuffer, r == VK_SUCCESS ? acquired(BUFFER, 0) : 0xdead); if (r == VK_SUCCESS) state.objects[ID(*pBuffer)].size = pCreateInfo->size; return r;
+    VkResult r = tick("CreateBuffer"); *pBuffer = HANDLE(VkBuffer, r == VK_SUCCESS ? acquired(BUFFER, 0) : 0xdead); if (r == VK_SUCCESS) { state.objects[ID(*pBuffer)].size = pCreateInfo->size; state.objects[ID(*pBuffer)].usage = pCreateInfo->usage; } return r;
 }
 static void VKAPI_CALL fake_DestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* pAllocator) {
     (void)device; (void)buffer; (void)pAllocator;
@@ -190,7 +190,10 @@ static void VKAPI_CALL fake_DestroyDescriptorPool(VkDevice device, VkDescriptorP
 }
 static VkResult VKAPI_CALL fake_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo* pAllocateInfo, VkDescriptorSet* pDescriptorSets) {
     (void)device; (void)pAllocateInfo; (void)pDescriptorSets;
-    VkResult r = tick("AllocateDescriptorSets"); *pDescriptorSets = HANDLE(VkDescriptorSet, r == VK_SUCCESS ? acquired(DESCRIPTOR_SET, ID(pAllocateInfo->descriptorPool)) : 0xdead); return r;
+    VkResult r = tick("AllocateDescriptorSets");
+    for (unsigned i = 0; i < pAllocateInfo->descriptorSetCount; ++i)
+        pDescriptorSets[i] = HANDLE(VkDescriptorSet, r == VK_SUCCESS ? acquired(DESCRIPTOR_SET, ID(pAllocateInfo->descriptorPool)) : 0xdead);
+    return r;
 }
 static void VKAPI_CALL fake_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites, uint32_t descriptorCopyCount, const VkCopyDescriptorSet* pDescriptorCopies) {
     (void)device; (void)descriptorWriteCount; (void)pDescriptorWrites; (void)descriptorCopyCount; (void)pDescriptorCopies;
@@ -223,13 +226,23 @@ static VkResult VKAPI_CALL fake_BeginCommandBuffer(VkCommandBuffer commandBuffer
 static void VKAPI_CALL fake_CmdPipelineBarrier(VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask, VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers, uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
     (void)pBufferMemoryBarriers; (void)pImageMemoryBarriers;
     REQUIRE(!dependencyFlags && memoryBarrierCount == 1 && !bufferMemoryBarrierCount && !imageMemoryBarrierCount);
-    unsigned barrier = state.objects[ID(commandBuffer)].barriers++;
-    REQUIRE(barrier < 2);
+    struct object *command = &state.objects[ID(commandBuffer)];
+    unsigned barrier = command->barriers++;
+    REQUIRE(barrier < (command->indirect_buffer ? 4u : 2u));
     if (barrier == 0) {
         REQUIRE(srcStageMask == (VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
         REQUIRE(dstStageMask == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         REQUIRE(pMemoryBarriers[0].srcAccessMask == (VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT));
         REQUIRE(pMemoryBarriers[0].dstAccessMask == (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT));
+    } else if (command->indirect_buffer && barrier == 1) {
+        REQUIRE(srcStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT);
+        REQUIRE(dstStageMask == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
+        REQUIRE(pMemoryBarriers[0].srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
+        REQUIRE(pMemoryBarriers[0].dstAccessMask == (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT));
+    } else if (command->indirect_buffer && barrier == 2) {
+        REQUIRE(srcStageMask == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && dstStageMask == VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+        REQUIRE(pMemoryBarriers[0].srcAccessMask == VK_ACCESS_SHADER_WRITE_BIT);
+        REQUIRE(pMemoryBarriers[0].dstAccessMask == VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     } else {
         REQUIRE(srcStageMask == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && dstStageMask == VK_PIPELINE_STAGE_HOST_BIT);
         REQUIRE(pMemoryBarriers[0].srcAccessMask == VK_ACCESS_SHADER_WRITE_BIT && pMemoryBarriers[0].dstAccessMask == VK_ACCESS_HOST_READ_BIT);
@@ -247,13 +260,56 @@ static void VKAPI_CALL fake_CmdPushConstants(VkCommandBuffer commandBuffer, VkPi
     (void)commandBuffer; (void)layout; (void)stageFlags; (void)offset; (void)size; (void)pValues;
     REQUIRE(offset == 0 && (size == 4 || size == 8 || size == 16));
 }
+static void record_dispatch(struct object *command) {
+    unsigned i = command->dispatch_count++;
+    REQUIRE(i < 3 && command->pipeline && command->bound);
+    command->dispatch_pipelines[i] = command->pipeline;
+    command->dispatch_sets[i] = command->bound;
+}
+static void VKAPI_CALL fake_CmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, const void *data) {
+    struct object *command = &state.objects[ID(cmd)];
+    struct object *target = &state.objects[ID(buffer)];
+    REQUIRE(command->barriers == 1 && !command->indirect_buffer);
+    REQUIRE(target->usage == (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
+    REQUIRE(offset == 0 && size == 7 * sizeof(uint32_t) && target->size == size);
+    uint32_t words[7]; memcpy(words, data, size);
+    REQUIRE(words[0] == 1024 && words[1] == 1 && words[2] == 1 && words[3] == 0 && words[4] == 1 && words[5] == 1 && words[6] == 4096);
+    memcpy(state.objects[target->bound].bytes, data, size);
+    command->indirect_buffer = ID(buffer);
+}
 static void VKAPI_CALL fake_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) {
-    (void)commandBuffer; (void)groupCountX; (void)groupCountY; (void)groupCountZ;
-    REQUIRE(state.objects[ID(commandBuffer)].barriers == 1);
+    struct object *command = &state.objects[ID(commandBuffer)];
+    REQUIRE(command->barriers == (command->indirect_buffer ? 2u : 1u));
     REQUIRE(groupCountX == state.dispatched_x && groupCountY == state.dispatched_y && groupCountZ == 1);
+    if (command->indirect_buffer) {
+        struct object *set = &state.objects[command->bound];
+        REQUIRE(ID(set->bindings[1].buffer) == command->indirect_buffer);
+        if (state.classifier_reject) {
+            struct object *scratch = &state.objects[command->indirect_buffer];
+            uint32_t words[7]; memcpy(words, state.objects[scratch->bound].bytes, sizeof(words));
+            words[0] = 0; words[3] = words[6];
+            memcpy(state.objects[scratch->bound].bytes, words, sizeof(words));
+        }
+    }
+    record_dispatch(command);
+}
+static void VKAPI_CALL fake_CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) {
+    struct object *command = &state.objects[ID(cmd)];
+    REQUIRE(command->barriers == 3 && ID(buffer) == command->indirect_buffer);
+    REQUIRE(command->dispatch_count == 1 || command->dispatch_count == 2);
+    unsigned alternative = command->dispatch_count - 1;
+    REQUIRE(offset == alternative * 3 * sizeof(uint32_t));
+    struct object *set = &state.objects[command->bound];
+    REQUIRE(ID(set->bindings[1].buffer) != command->indirect_buffer);
+    uint32_t groups[3]; memcpy(groups, state.objects[state.objects[ID(buffer)].bound].bytes + offset, sizeof(groups));
+    REQUIRE(groups[0] == (alternative ? (state.classifier_reject ? 4096u : 0u) : (state.classifier_reject ? 0u : 1024u)));
+    REQUIRE(groups[1] == 1 && groups[2] == 1);
+    record_dispatch(command);
+    ++state.indirect_calls;
 }
 static VkResult VKAPI_CALL fake_EndCommandBuffer(VkCommandBuffer commandBuffer) {
-    REQUIRE(state.objects[ID(commandBuffer)].barriers == 2);
+    struct object *command = &state.objects[ID(commandBuffer)];
+    REQUIRE(command->barriers == (command->indirect_buffer ? 4u : 2u));
     return tick("EndCommandBuffer");
 }
 static VkResult VKAPI_CALL fake_CreateFence(VkDevice device, const VkFenceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkFence* pFence) {
@@ -268,14 +324,17 @@ static void VKAPI_CALL fake_DestroyFence(VkDevice device, VkFence fence, const V
  * simultaneous jobs. A global pending bit cannot validate shared-block use. */
 static void pending_resources(unsigned fence, int delta) {
     struct object *command = &state.objects[state.objects[fence].bound];
-    struct object *set = &state.objects[command->bound];
-    REQUIRE(state.objects[command->pipeline].alive);
-    state.objects[command->pipeline].pending += delta;
     command->pending += delta; state.objects[command->owner].pending += delta;
-    set->pending += delta; state.objects[set->owner].pending += delta;
-    for (unsigned i = 0; i < 3; ++i) {
-        struct object *buffer = &state.objects[ID(set->bindings[i].buffer)];
-        buffer->pending += delta; state.objects[buffer->bound].pending += delta;
+    for (unsigned pass = 0; pass < command->dispatch_count; ++pass) {
+        struct object *set = &state.objects[command->dispatch_sets[pass]];
+        struct object *pipeline = &state.objects[command->dispatch_pipelines[pass]];
+        REQUIRE(pipeline->alive);
+        pipeline->pending += delta;
+        set->pending += delta; state.objects[set->owner].pending += delta;
+        for (unsigned i = 0; i < 3; ++i) {
+            struct object *buffer = &state.objects[ID(set->bindings[i].buffer)];
+            buffer->pending += delta; state.objects[buffer->bound].pending += delta;
+        }
     }
 }
 static VkResult VKAPI_CALL fake_QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
@@ -341,6 +400,8 @@ static void *test_dlsym(void *library, const char *name) {
     if (!strcmp(name, "vkCmdBindPipeline")) { PFN_vkCmdBindPipeline function = fake_CmdBindPipeline; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkCmdBindDescriptorSets")) { PFN_vkCmdBindDescriptorSets function = fake_CmdBindDescriptorSets; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkCmdPushConstants")) { PFN_vkCmdPushConstants function = fake_CmdPushConstants; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
+    if (!strcmp(name, "vkCmdUpdateBuffer")) { PFN_vkCmdUpdateBuffer function = fake_CmdUpdateBuffer; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
+    if (!strcmp(name, "vkCmdDispatchIndirect")) { PFN_vkCmdDispatchIndirect function = fake_CmdDispatchIndirect; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkCmdDispatch")) { PFN_vkCmdDispatch function = fake_CmdDispatch; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkEndCommandBuffer")) { PFN_vkEndCommandBuffer function = fake_EndCommandBuffer; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }
     if (!strcmp(name, "vkCreateFence")) { PFN_vkCreateFence function = fake_CreateFence; void *address = NULL; REQUIRE(sizeof(address) == sizeof(function)); memcpy(&address, &function, sizeof(address)); return address; }

@@ -2939,9 +2939,28 @@ positive zero. Binary32 addition rounded to nearest-even can produce
 negative zero only when both operands are negative zero. Any nonzero exact
 sum has magnitude at least one subnormal unit. The accumulator therefore
 cannot distinguish the signs of zero products, and native multiplication
-omits zero-sign repair in this kernel. Reduction uses the fixed
-strided/halving order specified in the language definition, with explicit
-absent-lane state.
+omits zero-sign repair in this kernel. The guarded matrix image also
+carries an input classifier and a four-output tiled entry. A product of
+two finite nonzero values with magnitudes at least 2^-50 rounds to a
+multiple of 2^-123. The ordered sum stays on that grid, so neither the
+products nor the sums can be subnormal. The classifier checks both
+input extents for that operand bound before the tiled entry uses native
+arithmetic. The runtime only selects this plan with strict explicit FMA
+support and sufficiently large, aligned matrix shapes.
+
+The classified submission initializes indirect arguments for the tiled
+grid and disables the ordinary grid. Rejecting workgroups disable the
+tiled grid and enable the ordinary one. All rejecting workgroups write
+the same arguments atomically. A compute-to-indirect memory barrier
+makes the writes visible to both recorded dispatches. The classifier
+uses the submission's private argument buffer at the ordinary output
+binding. Both matrix entries use the real output binding. Input and
+output pins, the argument buffer, and all pipeline references survive
+until the one fence settles. The ordinary matrix path also serves
+unsupported devices and shapes.
+
+Reduction uses the fixed strided/halving order specified in the
+language definition, with explicit absent-lane state.
 
 Whole-array Float32 arithmetic uses ordinary scalar MIR and the same private
 storage and aggregate call ABI. Device admission checks the generated counted

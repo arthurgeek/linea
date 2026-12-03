@@ -45,3 +45,41 @@ pub fn write(w: *std.Io.Writer, profile: arithmetic.Profile) !void {
         try w.writeAll(parts.next().?);
     }
 }
+
+pub fn writeClassified(w: *std.Io.Writer) !void {
+    try w.writeAll(@embedFile("matmul_classify.mlir"));
+    const Field = enum { variables, initialize, step, store };
+    var parts = std.mem.splitScalar(u8, @embedFile("matmul_tiled.mlir"), '$');
+    try w.writeAll(parts.first());
+    while (parts.next()) |field| {
+        const section = std.meta.stringToEnum(Field, field).?;
+        for (0..4) |i| {
+            const row = i / 2;
+            const col = i % 2;
+            switch (section) {
+                .variables => try w.print("  %acc{d} = spirv.Variable : !spirv.ptr<f32, Function>\n", .{i}),
+                .initialize => try w.print("    spirv.Store \"Function\" %acc{d}, %initial : f32\n", .{i}),
+                .step => try w.print(
+                    \\      %old{d} = spirv.Load "Function" %acc{d} : f32
+                    \\      %product{d} = spirv.FunctionCall @linea_native_f32_mul_unobserved(%a{d}, %b{d}) : (f32, f32) -> f32
+                    \\      %sum{d} = spirv.FunctionCall @linea_native_f32_add_unobserved(%old{d}, %product{d}) : (f32, f32) -> f32
+                    \\      spirv.Store "Function" %acc{d}, %sum{d} : f32
+                    \\
+                , .{ i, i, i, row, col, i, i, i, i, i }),
+                .store => try w.print(
+                    \\    %index{d} = spirv.IAdd %out_row{d}, %col{d} : i32
+                    \\    %output{d} = spirv.AccessChain %out[%zero, %index{d}] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+                    \\    %value{d} = spirv.Load "Function" %acc{d} : f32
+                    \\    %nan{d} = spirv.IsNan %value{d} : f32
+                    \\    %bits{d} = spirv.Bitcast %value{d} : f32 to i32
+                    \\    %word{d} = spirv.Select %nan{d}, %canonical, %bits{d} : i1, i32
+                    \\    spirv.Store "StorageBuffer" %output{d}, %word{d} : i32
+                    \\
+                , .{ i, row, col, i, i, i, i, i, i, i, i, i, i, i, i, i }),
+            }
+        }
+        try w.writeAll(parts.next().?);
+    }
+    try arithmetic.writeModes(w, .guarded, "linea_matmul_classify");
+    try arithmetic.writeModes(w, .guarded, "linea_matmul_tiled");
+}

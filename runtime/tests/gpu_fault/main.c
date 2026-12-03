@@ -65,7 +65,10 @@ static void test_abort(void) __attribute__((noreturn));
 #define ID(handle) ((unsigned)(uintptr_t)(handle))
 #define HANDLE(type, id) ((type)(uintptr_t)(id))
 enum object_kind { INSTANCE=1, DEVICE, BUFFER, MEMORY, SHADER, SET_LAYOUT, PIPELINE_LAYOUT, PIPELINE, DESCRIPTOR_POOL, DESCRIPTOR_SET, COMMAND_POOL, COMMAND_BUFFER, FENCE };
-struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending; };
+struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending;
+    unsigned dispatch_count, dispatch_sets[3], dispatch_pipelines[3], indirect_buffer;
+    VkBufferUsageFlags usage;
+};
 struct fake_state {
     struct object objects[256];
     void *allocations[64];
@@ -86,6 +89,7 @@ struct fake_state {
     unsigned controls_queries;
     uint32_t shader_bound;
     uint32_t group_limit_x, group_limit_y, dispatched_x, dispatched_y;
+    unsigned classifier_reject, indirect_calls;
     size_t shader_bytes;
     int standard_only, pinned_only;
     int library_live, fail_loader, no_devices, unsuitable_device, no_queues, no_host_memory;
@@ -415,6 +419,47 @@ static void dispatch_failures(void) {
     }
     reset(); d = device(); a = buffer(d); c = buffer(d); state.fail_cpu = state.cpu_calls + 1;
     REQUIRE(linea_gpu_submit((unsigned long)a, (unsigned long)c, image_words, sizeof(image_words), 1) == -ENOMEM); owners(d, a, c, 0); clean();
+}
+static void classified_matrix(void) {
+    static const uint32_t fma_words[] = {0x07230203, 0x00010300, 0, 4, 0};
+    const struct linea_gpu_kernel_fma_variants images = {
+        {{image_words, sizeof(image_words), 2 | LINEA_GPU_KERNEL_VARIANTS | LINEA_GPU_KERNEL_FMA_VARIANTS |
+          LINEA_GPU_KERNEL_LINEAR_GRID | LINEA_GPU_KERNEL_CLASSIFIED_MATRIX},
+         {image_words, sizeof(image_words)}, {image_words, sizeof(image_words)}},
+        {fma_words, sizeof(fma_words)}, {fma_words, sizeof(fma_words)}
+    };
+    const struct { const char *fail; unsigned nth; } failures[] = {
+        { NULL, 0 }, { NULL, 0 }, { "CreateComputePipelines", 2 }, { "CreateComputePipelines", 3 },
+        { "AllocateMemory", 1 }, { "BindBufferMemory", 1 }, { "MapMemory", 1 },
+        { "AllocateDescriptorSets", 1 }, { "EndCommandBuffer", 1 }, { "QueueSubmit", 1 },
+    };
+    const unsigned long bytes = 512 * 512 * 4;
+    for (unsigned i = 0; i < sizeof(failures)/sizeof(*failures); ++i) {
+        reset();
+        state.device_version = VK_API_VERSION_1_2;
+        state.controls2_extension = state.fma_extension = 1;
+        state.controls2 = state.fma32 = state.rte = state.preserve_special = VK_TRUE;
+        state.classifier_reject = i == 1;
+        state.dispatched_x = 4096;
+        long d = device();
+        long a = linea_gpu_buffer_new((unsigned long)d, bytes);
+        long c = linea_gpu_buffer_new((unsigned long)d, bytes);
+        REQUIRE(a > 0 && c > 0);
+        unsigned cpu = state.cpu_live, handles = state.live;
+        if (failures[i].fail) inject(failures[i].fail, failures[i].nth);
+        long job = linea_gpu_matmul((unsigned long)a, (unsigned long)a, (unsigned long)c, (uintptr_t)&images, 512, 512, 512);
+        if (failures[i].fail) {
+            REQUIRE(job == -ENOMEM);
+            unsigned cached = i == 2 ? 1 : (i == 3 ? 2 : 3);
+            dispatch_clean(cpu + cached, handles + 3 * cached);
+            accessible(a); accessible(c);
+        } else {
+            REQUIRE(job > 0 && state.indirect_calls == 2 && state.shader_bound == 4);
+            REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+            linea_gpu_submission_drop((unsigned long)job);
+        }
+        owners(d, a, c, 0); clean();
+    }
 }
 static void pipeline_reuse(void) {
     reset();
@@ -1096,7 +1141,7 @@ int main(int argc, char **argv) {
     }
     fatal_fence_policy(argv[0], 0);
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
-    float_images(); fma_images();
+    float_images(); fma_images(); classified_matrix();
     pipeline_reuse();
     result_buffer_reuse();
     pending_result_buffer();

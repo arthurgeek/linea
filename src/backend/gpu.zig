@@ -873,7 +873,10 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         }
         if (launch) try writeGlobals(w, kind);
     }
-    if (launch and kind == .matmul) try matmul.write(w, profile);
+    if (launch and kind == .matmul) {
+        try matmul.write(w, profile);
+        if (profile == .guarded) try matmul.writeClassified(w);
+    }
     if (launch and staged) {
         var name: std.Io.Writer.Allocating = .init(gpa);
         defer name.deinit();
