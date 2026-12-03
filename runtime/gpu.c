@@ -58,6 +58,7 @@ struct gpu_pipeline {
     atomic_ulong references;
     const char *entry; /* internal entry-point literal */
     unsigned long image_bytes, identity;
+    uint64_t creation_ns;
     uint32_t image[];
 };
 
@@ -94,11 +95,13 @@ struct gpu_matrix_key {
 struct gpu_matrix_plan {
     struct gpu_matrix_key key;
     uint64_t elapsed[2][matrix_plan_samples];
-    unsigned trials, misses, delay, skip;
+    uint64_t validation[matrix_plan_samples], regular_spent;
+    unsigned trials, misses, delay, skip, until_validation, validations;
     int classified;
 };
 
 enum gpu_matrix_evidence { matrix_unknown, matrix_admitted, matrix_rejected };
+enum gpu_matrix_measurement { matrix_calibration, matrix_budget, matrix_validation };
 
 struct gpu_matrix_contents {
     struct gpu_matrix_key key;
@@ -701,6 +704,7 @@ struct gpu_submission {
     struct gpu_matrix_plan *matrix_plan;
     struct gpu_matrix_contents matrix_content;
     uint64_t matrix_started;
+    enum gpu_matrix_measurement matrix_measurement;
     int matrix_inspect;
     unsigned references;
     int done;
@@ -790,6 +794,18 @@ static enum gpu_matrix_evidence matrix_regular_evidence(struct gpu_submission *s
         ? matrix_admitted : matrix_rejected;
 }
 
+static int matrix_start_measurement(struct gpu_submission *s, enum gpu_matrix_measurement measurement) {
+    s->matrix_started = matrix_time();
+    if (!s->matrix_started) return 0;
+    s->matrix_measurement = measurement;
+    s->device->matrix_sample = s;
+    return 1;
+}
+
+static uint64_t matrix_saturated_add(uint64_t left, uint64_t right) {
+    return left > UINT64_MAX - right ? UINT64_MAX : left + right;
+}
+
 /* Warm each path once, then time three alternating samples on this device
  * and shape. Content identities only record whether an input was accepted
  * by the classifier. They never partition the shape's profitability samples. */
@@ -838,6 +854,10 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
         }
         classified = plan->classified;
         s->matrix_inspect = classified && evidence == matrix_unknown;
+        if (++plan->until_validation == matrix_plan_trials) {
+            plan->until_validation = 0;
+            (void)matrix_start_measurement(s, matrix_validation);
+        }
         goto done;
     }
     if (plan->skip) {
@@ -853,13 +873,18 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
             goto done;
         }
     }
-    s->matrix_started = matrix_time();
-    if (!s->matrix_started) {
+    /* Two extra pipelines are needed for the classified path. Estimate
+     * their startup cost from this device's observed cost to prepare the
+     * regular entry in the same image. Real regular work earns that budget
+     * before an optional warmup on a shape that may never be used again. */
+    const uint64_t preparation_ns = s->kernel->creation_ns;
+    const uint64_t budget = matrix_saturated_add(preparation_ns, preparation_ns);
+    const int defer_classified = trial_classified && plan->trials == 1 && plan->regular_spent < budget;
+    if (!matrix_start_measurement(s, defer_classified ? matrix_budget : matrix_calibration)) {
         matrix_missed_probe(plan);
         goto done;
     }
-    d->matrix_sample = s;
-    classified = trial_classified;
+    classified = trial_classified && !defer_classified;
     s->matrix_inspect = classified;
 done:
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
@@ -871,6 +896,21 @@ static uint64_t matrix_median(const uint64_t samples[matrix_plan_samples]) {
     if (left > middle) { uint64_t first = left; left = middle; middle = first; }
     if (middle > right) middle = right;
     return left > middle ? left : middle;
+}
+
+static void matrix_validate_plan(struct gpu_matrix_plan *plan, uint64_t elapsed) {
+    plan->validation[plan->validations++] = elapsed;
+    if (plan->validations < matrix_plan_samples) return;
+    plan->validations = 0;
+    const uint64_t recent = matrix_median(plan->validation);
+    const uint64_t *previous = plan->elapsed[plan->classified];
+    if ((recent < previous[0] && recent < previous[1] && recent < previous[2]) ||
+        (recent > previous[0] && recent > previous[1] && recent > previous[2])) {
+        /* Observed performance has moved outside the calibrated range.
+         * Keep the earned preparation budget and sample the two paths again. */
+        plan->trials = 0;
+        plan->classified = 0;
+    }
 }
 
 static void matrix_plan_finish(struct gpu_submission *s, uint64_t finished) {
@@ -896,12 +936,20 @@ static void matrix_plan_finish(struct gpu_submission *s, uint64_t finished) {
     if (!live) return;
     struct gpu_matrix_plan *plan = s->matrix_plan;
     if (finished <= s->matrix_started || (s->matrix_inspect && outcome != matrix_admitted)) {
-        matrix_missed_probe(plan);
+        if (s->matrix_measurement == matrix_calibration) matrix_missed_probe(plan);
         return;
     }
+    const uint64_t elapsed = finished - s->matrix_started;
+    if (s->matrix_measurement == matrix_validation) {
+        matrix_validate_plan(plan, elapsed);
+        return;
+    }
+    if (s->matrix_measurement == matrix_budget || plan->trials == 0)
+        plan->regular_spent = matrix_saturated_add(plan->regular_spent, elapsed);
+    if (s->matrix_measurement == matrix_budget) return;
     plan->misses = plan->delay = 0;
     if (plan->trials >= 2)
-        plan->elapsed[plan->trials % 2][(plan->trials - 2) / 2] = finished - s->matrix_started;
+        plan->elapsed[plan->trials % 2][(plan->trials - 2) / 2] = elapsed;
     if (++plan->trials == matrix_plan_trials)
         plan->classified = matrix_median(plan->elapsed[1]) < matrix_median(plan->elapsed[0]);
 }
@@ -1158,8 +1206,11 @@ static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsign
         p = NULL;
     }
     if (!p) {
+        const uint64_t started = strcmp(entry, "linea_matmul") == 0 ? matrix_time() : 0;
         result = make_pipeline(d, image, image_bytes, entry, &p);
         if (result == VK_SUCCESS) {
+            const uint64_t finished = started ? matrix_time() : 0;
+            if (finished > started) p->creation_ns = finished - started;
             if (d->next_pipeline_identity != ULONG_MAX) p->identity = ++d->next_pipeline_identity;
             evicted = d->pipelines[d->next_pipeline];
             d->pipelines[d->next_pipeline] = p;

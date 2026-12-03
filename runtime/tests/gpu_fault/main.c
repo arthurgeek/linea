@@ -99,7 +99,7 @@ struct fake_state {
     int hold_matrix_recording, matrix_recorded, resume_matrix_recording;
     unsigned queue_submits;
     uint32_t storage_limit;
-    uint64_t plan_clock, regular_ns, classified_ns, matrix_observation_ns;
+    uint64_t plan_clock, regular_ns, classified_ns, matrix_observation_ns, matrix_pipeline_ns;
     size_t shader_bytes;
     int standard_only, pinned_only;
     int library_live, fail_loader, no_devices, unsuitable_device, no_queues, no_host_memory;
@@ -718,6 +718,60 @@ static void fresh_matrix_training(void) {
         linea_gpu_buffer_drop((unsigned long)b);
     }
     owners(d, output, 0, 0);
+    clean();
+}
+
+static void matrix_exploration_earns_setup(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 10; state.classified_ns = 5; state.matrix_pipeline_ns = 40;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    long d = device();
+    long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(input > 0 && output > 0);
+    /* Two optional entries cost one ordinary pipeline acquisition each.
+     * A sequence of small submissions should defer that exploration. */
+    for (unsigned i = 0; i < 8; ++i)
+        measured_matrix(input, input, output, 16, 16, 16, 0);
+    measured_matrix(input, input, output, 16, 16, 16, 2);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void matrix_ready_policy_expires_on_observed_change(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100; state.classified_ns = 50;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    long d = device();
+    long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(input > 0 && output > 0);
+    for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
+        measured_matrix(input, input, output, 16, 16, 16, (trial % 2) * 2);
+    struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+    struct gpu_matrix_plan *plan = &device_state->matrix_plans[0];
+    for (unsigned ready = 0; ready < matrix_plan_trials; ++ready)
+        measured_matrix(input, input, output, 16, 16, 16, 2);
+    REQUIRE(plan->validations == 1 && plan->classified);
+    for (unsigned repeat = 1; repeat < matrix_plan_samples; ++repeat) {
+        plan->until_validation = matrix_plan_trials - 1;
+        measured_matrix(input, input, output, 16, 16, 16, 2);
+    }
+    REQUIRE(plan->validations == 0 && plan->classified);
+    state.classified_ns = 150;
+    for (unsigned repeat = 0; repeat < matrix_plan_samples; ++repeat) {
+        plan->until_validation = matrix_plan_trials - 1;
+        measured_matrix(input, input, output, 16, 16, 16, 2);
+    }
+    REQUIRE(plan->trials == 0);
+    for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
+        measured_matrix(input, input, output, 16, 16, 16, (trial % 2) * 2);
+    measured_matrix(input, input, output, 16, 16, 16, 0);
+    owners(d, input, output, 0);
     clean();
 }
 
@@ -1985,6 +2039,8 @@ int main(int argc, char **argv) {
     if (!stress_only) fatal_fence_policy(argv[0], 0);
     pthread_t watcher; REQUIRE(pthread_create(&watcher, NULL, watchdog, NULL) == 0);
     fresh_matrix_training();
+    matrix_exploration_earns_setup();
+    matrix_ready_policy_expires_on_observed_change();
     matrix_rejection_does_not_train_shape();
     matrix_training_recovers_after_rejections();
     matrix_planning();

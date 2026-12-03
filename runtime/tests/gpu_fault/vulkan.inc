@@ -204,6 +204,7 @@ static void VKAPI_CALL fake_DestroyPipelineLayout(VkDevice device, VkPipelineLay
 }
 static VkResult VKAPI_CALL fake_CreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount, const VkComputePipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
     (void)device; (void)pipelineCache; (void)createInfoCount; (void)pCreateInfos; (void)pAllocator; (void)pPipelines;
+    lock_state(); state.plan_clock += state.matrix_pipeline_ns; unlock_state();
     VkResult r = tick("CreateComputePipelines"); REQUIRE(createInfoCount == 1); *pPipelines = (r == VK_SUCCESS || state.partial_pipeline) ? HANDLE(VkPipeline, acquired(PIPELINE, 0)) : VK_NULL_HANDLE; return r;
 }
 static void VKAPI_CALL fake_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
