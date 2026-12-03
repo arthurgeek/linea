@@ -2915,6 +2915,9 @@ negation and all reachable stores to observed scalar slots. Addition,
 subtraction and multiplication can propagate a zero sign, and division can
 turn a zero sign into an infinity sign. Native helpers omit NaN canonicalization
 or multiplication sign repair only when their respective bits are unobservable.
+The integer reference normalizes significands with a highest-set-bit
+instruction. Subtracting its index from 31 gives the leading-zero count,
+including 32 when the input is zero and the instruction returns −1.
 General division uses the reference because Vulkan permits a larger error than
 correctly rounded binary32 division. Division by a signed power of two with a
 normal, exact reciprocal uses strict multiplication. Both operations round the

@@ -1449,3 +1449,68 @@ eliminate the previously observed unsynchronized dip.
 
 The revision passed the full GPU gate (444 steps) and the GPU-disabled
 CPU gate (154 steps).
+
+### Exact bit scan in software Float32 normalization
+
+The software arithmetic helper uses `FindUMsb` to find the high bit.
+Subtracting that index from 31 preserves the previous leading-zero
+count for every word, including 32 for zero. This is an integer
+instruction in both the portable and guarded profiles. The serialized
+shader regression checks each profile.
+
+An unrelated 64-step relaxation used the same two resident inputs,
+64-thread groups, raw output and submission-to-completion boundary on
+Vulkan and strict Metal. Its normal workload alternated the sign of
+one input. Its subnormal workload supplied subnormal words on both
+inputs, so the tiny results remained directly observable. Independent
+CPU arithmetic matched all 2,949,120 result words in each trial.
+
+Three alternating trials used 33 timed dispatches per image for
+relaxation. The Retina recurrence comparisons used 129 dispatches.
+The table shows median completion times, in milliseconds.
+
+| Workload | Before bit scan | Production bit scan | Strict Metal with bit scan |
+| --- | ---: | ---: | ---: |
+| Normal relaxation | 1.486 | 1.482 | 0.757 |
+| Subnormal relaxation | 46.014 | 37.510 | 37.288 |
+| Mandelbrot reset | 0.634 | 0.636 | — |
+| Mandelbrot 2,400× boundary | 1.708 | 1.703 | — |
+
+For normal relaxation the capture of the generated shader took
+1.404 ms directly through Metal, with device time 1.162 ms. The
+handwritten strict control took 0.512 ms of device time in the same
+series. Most of the normal-workload gap follows the generated shader.
+The strict Metal subnormal path uses the same individually guarded
+arithmetic and an equivalent native bit scan, which keeps the
+comparison after the optimization on the same numerical footing.
+
+The normalized revision passed the full GPU gate (444 steps) and the
+GPU-disabled CPU gate (154 steps). The 360-frame presentation run on this
+revision measured 119.97–120.01 FPS with synchronization off and
+119.99–120.01 FPS with it on across all seven views. The deepest view
+measured 120.00 and 119.99 FPS respectively. These rates include
+successful presentation of newly computed frames. The checked-runtime
+RGBA snapshots matched the serial renderer byte for byte in all seven
+viewports.
+
+### Isolating the normal relaxation gap
+
+Three direct Metal controls changed only the qualified body of the
+captured shader. A conventional counted loop retained all arithmetic
+helpers. A second kept the emitted loop and omitted its multiplication
+sign repair. A third replaced that repair with an absolute value for
+the products in this recurrence, which are squares or positive scales
+of squared values. All raw outputs matched the CPU on the normal
+workload in each of three alternating trials.
+
+| Variant | Median device time (ms) | Median completion time (ms) |
+| --- | ---: | ---: |
+| Captured shader | 1.162 | 1.409 |
+| Conventional counted loop | 1.162 | 1.406 |
+| Multiplication sign repair omitted | 0.539 | 0.790 |
+| Absolute value for nonnegative products | 0.539 | 0.789 |
+
+The general-purpose sign repair accounts for most of the remaining
+shader cost on this workload. These are direct Metal controls. The
+production compiler still requires a sign-bit proof, including zero,
+before choosing the simpler repair.

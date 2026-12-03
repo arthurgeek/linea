@@ -37,48 +37,13 @@ spirv.func @linea_f32_jam(%x: i32, %distance: i32) -> i32 "None" attributes {sym
   spirv.ReturnValue %v14 : i32
 }
 
-// Count leading zeros, with clz(0) = 32. Five bounded binary-search steps.
+// FindUMsb returns -1 for zero. Subtraction in a 32-bit word therefore
+// gives 32 for zero and the number of leading zeros for every other word.
 spirv.func @linea_f32_clz(%x: i32) -> i32 "None" attributes {sym_visibility = "private"} {
-  %v0 = spirv.Constant 0 : i32
-  %v1 = spirv.Constant 65536 : i32
-  %v2 = spirv.ULessThan %x, %v1 : i32
-  %v3 = spirv.Constant 16 : i32
-  %v4 = spirv.Select %v2, %v3, %v0 : i1, i32
-  %v5 = spirv.IAdd %v0, %v4 : i32
-  %v6 = spirv.ShiftLeftLogical %x, %v3 : i32, i32
-  %v7 = spirv.Select %v2, %v6, %x : i1, i32
-  %v8 = spirv.Constant 16777216 : i32
-  %v9 = spirv.ULessThan %v7, %v8 : i32
-  %v10 = spirv.Constant 8 : i32
-  %v11 = spirv.Select %v9, %v10, %v0 : i1, i32
-  %v12 = spirv.IAdd %v5, %v11 : i32
-  %v13 = spirv.ShiftLeftLogical %v7, %v10 : i32, i32
-  %v14 = spirv.Select %v9, %v13, %v7 : i1, i32
-  %v15 = spirv.Constant 268435456 : i32
-  %v16 = spirv.ULessThan %v14, %v15 : i32
-  %v17 = spirv.Constant 4 : i32
-  %v18 = spirv.Select %v16, %v17, %v0 : i1, i32
-  %v19 = spirv.IAdd %v12, %v18 : i32
-  %v20 = spirv.ShiftLeftLogical %v14, %v17 : i32, i32
-  %v21 = spirv.Select %v16, %v20, %v14 : i1, i32
-  %v22 = spirv.Constant 1073741824 : i32
-  %v23 = spirv.ULessThan %v21, %v22 : i32
-  %v24 = spirv.Constant 2 : i32
-  %v25 = spirv.Select %v23, %v24, %v0 : i1, i32
-  %v26 = spirv.IAdd %v19, %v25 : i32
-  %v27 = spirv.ShiftLeftLogical %v21, %v24 : i32, i32
-  %v28 = spirv.Select %v23, %v27, %v21 : i1, i32
-  %v29 = spirv.Constant -2147483648 : i32
-  %v30 = spirv.ULessThan %v28, %v29 : i32
-  %v31 = spirv.Constant 1 : i32
-  %v32 = spirv.Select %v30, %v31, %v0 : i1, i32
-  %v33 = spirv.IAdd %v26, %v32 : i32
-  %v34 = spirv.ShiftLeftLogical %v28, %v31 : i32, i32
-  %v35 = spirv.Select %v30, %v34, %v28 : i1, i32
-  %v36 = spirv.IEqual %v35, %v0 : i32
-  %v37 = spirv.Select %v36, %v31, %v0 : i1, i32
-  %v38 = spirv.IAdd %v33, %v37 : i32
-  spirv.ReturnValue %v38 : i32
+  %highest = spirv.GL.FindUMsb %x : i32
+  %last = spirv.Constant 31 : i32
+  %zeros = spirv.ISub %last, %highest : i32
+  spirv.ReturnValue %zeros : i32
 }
 
 // Normalize a significand with three rounding bits, then round and encode.
