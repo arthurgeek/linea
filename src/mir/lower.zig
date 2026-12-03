@@ -170,8 +170,6 @@ pub fn lower(
         .iterate = traitMemberNamed(ast, resolution, sequenceDecl(ast, resolution), "iterate"),
         .iterator = iteratorDecl(ast, resolution),
         .next = traitMemberNamed(ast, resolution, iteratorDecl(ast, resolution), "next"),
-        .range = program.libraryDeclIn("range", "Range"),
-        .standard_sequence = program.libraryDeclIn("iter", "Sequence"),
     };
 
     z_idx.end();
@@ -926,8 +924,6 @@ const LibraryDecls = struct {
     iterate: ?DeclId = null,
     iterator: ?DeclId = null,
     next: ?DeclId = null,
-    range: ?DeclId = null,
-    standard_sequence: ?DeclId = null,
 };
 
 /// The entry point of a test binary, which no source declares.
@@ -1418,7 +1414,6 @@ const Carried = union(enum) {
 
 const Lowerer = struct {
     array_elisions: ?*const array_initialization.Elisions = null,
-    has_lane_requests: ?bool = null,
     ast: *const Ast,
     res: *const Resolution,
     typing: *const Typing,
@@ -1569,25 +1564,6 @@ const Lowerer = struct {
     fn representationMode(self: *const Lowerer, id: ExprId) bool {
         if (!self.hasRepresentationFacts()) return false;
         return self.mono.instances.modeAt(self.instance_id, id, self.placement);
-    }
-
-    /// Range loops with SIMD requests still need the iterator shape used by
-    /// the backend's runtime-bound induction proof. Inspect each instance's
-    /// expressions at most once, and only when it contains a candidate range.
-    fn hasLaneRequests(self: *Lowerer) bool {
-        if (!self.hasRepresentationFacts()) return false;
-        if (self.has_lane_requests) |present| return present;
-        const found = self.mono.instances.factsFor(self.instance_id).?;
-        const graph = self.mono.instances.representation_graph.?;
-        const present = blk: {
-            var expressions = found.expressions.valueIterator();
-            while (expressions.next()) |value| if (graph.qualified(value.*)) break :blk true;
-            var placed = found.placed_expressions.valueIterator();
-            while (placed.next()) |value| if (graph.qualified(value.*)) break :blk true;
-            break :blk false;
-        };
-        self.has_lane_requests = present;
-        return present;
     }
 
     fn emit(self: *Lowerer, tag: Inst.Tag, ty: TypeId, span: Span, data: Inst.Data) !InstId {
@@ -4444,22 +4420,12 @@ const Lowerer = struct {
         else
             try self.expr(f.callee);
         if (base == InstId.none) return self.poison(span);
-        return self.countedWalk(id, ty, span, .{ .array = .{ .base = base, .length = count } });
-    }
 
-    const CountedItems = union(enum) {
-        array: struct { base: InstId, length: u32 },
-        range: struct { end: InstId, integer: TypeId },
-    };
-
-    fn countedWalk(self: *Lowerer, id: ExprId, ty: TypeId, span: Span, items: CountedItems) std.mem.Allocator.Error!InstId {
-        const f = self.ast.call(id);
         const yields = ty != .unit and ty != .poison;
         const slot = if (yields) try self.b.addLocal(ty, .value) else null;
 
-        const counter_type = if (items == .range) items.range.integer else .u64;
-        const counter = try self.b.addLocal(counter_type, .value);
-        try self.storeLocal(counter, counter_type, span, try self.emit(.constant, counter_type, span, .{ .constant = 0 }));
+        const counter = try self.b.addLocal(.u64, .value);
+        try self.storeLocal(counter, .u64, span, try self.emit(.constant, .u64, span, .{ .constant = 0 }));
 
         const header = try self.b.addBlock();
         const body = try self.b.addBlock();
@@ -4475,11 +4441,8 @@ const Lowerer = struct {
         });
 
         self.block = header;
-        const position = try self.loadLocal(counter, counter_type, span);
-        const length = switch (items) {
-            .array => |array| try self.emit(.constant, .u64, span, .{ .constant = array.length }),
-            .range => |range| range.end,
-        };
+        const position = try self.loadLocal(counter, .u64, span);
+        const length = try self.emit(.constant, .u64, span, .{ .constant = count });
         const more = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = position, .rhs = length } });
         _ = try self.b.setTerminator(self.block, .{
             .tag = .branch,
@@ -4511,13 +4474,10 @@ const Lowerer = struct {
         // reads there cannot come apart.
         self.block = body;
         const item = try self.typeAt(f.args[0]);
-        const value = if (items == .array) blk: {
-            const stride = try self.emit(.constant, .u64, span, .{ .constant = self.types().strideOf(item) });
-            const offset = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = position, .rhs = stride } });
-            const place = try self.emit(.field_addr, item, span, .{ .field = .{ .base = items.array.base, .offset = offset } });
-            break :blk try self.readThrough(place, item, span);
-        } else position;
-        try self.takeWalked(f.args[0], item, value, span);
+        const stride = try self.emit(.constant, .u64, span, .{ .constant = self.types().strideOf(item) });
+        const offset = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = position, .rhs = stride } });
+        const place = try self.emit(.field_addr, item, span, .{ .field = .{ .base = base, .offset = offset } });
+        try self.takeWalked(f.args[0], item, try self.readThrough(place, item, span), span);
 
         try self.loops.append(self.gpa, .{
             .header = header,
@@ -4528,7 +4488,7 @@ const Lowerer = struct {
             // This owning walk already extracted its scalar element before
             // the frame was installed. Attribute that access to this frame,
             // rather than an enclosing loop or a later use of the binder.
-            .requested = items == .array and self.types().numericArrayInfo(try self.typeAt(f.callee)) != null and self.representationMode(f.callee),
+            .requested = self.types().numericArrayInfo(try self.typeAt(f.callee)) != null and self.representationMode(f.callee),
         });
         _ = try self.expr(f.args[1]);
         var frame = self.loops.pop().?;
@@ -4551,12 +4511,10 @@ const Lowerer = struct {
         // well -- an iteration ending early and an iteration running out are
         // the same next position, so there is one site that decides it.
         self.block = step;
-        // Reaching the body proved position < length, so the step fits the
-        // counter even when an exclusive range ends at the type's maximum.
-        const reached = try self.loadLocal(counter, counter_type, span);
-        const one = try self.emit(.constant, counter_type, span, .{ .constant = 1 });
-        const next = try self.emit(.add, counter_type, span, .{ .binary = .{ .lhs = reached, .rhs = one } });
-        try self.storeLocal(counter, counter_type, span, next);
+        const reached = try self.loadLocal(counter, .u64, span);
+        const one = try self.emit(.constant, .u64, span, .{ .constant = 1 });
+        const next = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = reached, .rhs = one } });
+        try self.storeLocal(counter, .u64, span, next);
         _ = try self.b.setTerminator(self.block, .{
             .tag = .jump,
             .ty = .unit,
@@ -4569,34 +4527,6 @@ const Lowerer = struct {
         self.block = exit;
         if (slot) |s| return self.loadLocal(s, ty, span);
         return self.unitOrPoison(ty, span);
-    }
-
-    /// A direct zero-based, exclusive unsigned range can only step forward.
-    /// Recognize the selected library members so a different iterator never
-    /// has its effects or order replaced by the counter.
-    fn countedRangeEnd(self: *Lowerer, head: ExprId, walked: TypeId, begins: Implemented, steps: Implemented) std.mem.Allocator.Error!?ExprId {
-        const range = self.library.range orelse return null;
-        const sequence = self.library.standard_sequence orelse return null;
-        if (self.ast.exprTag(head) != .range or self.ast.rangeInclusive(head)) return null;
-        if (self.library.sequence != sequence or self.types().declOfType(walked) != range or
-            self.ast.fileOfDecl(begins.member) != self.ast.fileOfDecl(sequence) or
-            self.ast.fileOfDecl(steps.member) != self.ast.fileOfDecl(range)) return null;
-
-        const ends = self.ast.rangeEnds(head);
-        const integer = (try self.typeAt(ends.lhs)).integerInfo() orelse return null;
-        if (integer.signed) return null;
-
-        var zero = self.ast.withoutGroups(ends.lhs);
-        // A primitive integer conversion of zero is exact and has no effect.
-        if (self.ast.exprTag(zero) == .call and self.typing.conversionTarget(zero) != null) {
-            const args = self.ast.call(zero).args;
-            if (args.len != 1) return null;
-            zero = self.ast.withoutGroups(args[0]);
-        }
-        if (self.ast.exprTag(zero) != .int_literal) return null;
-        const value = self.typing.literalValue(zero) orelse return null;
-        if (value != .integer or value.integer != 0) return null;
-        return if (self.hasLaneRequests()) null else ends.rhs;
     }
 
     /// The walk a `Sequence` says how to make: the iterator `xs` vends, a
@@ -4624,34 +4554,27 @@ const Lowerer = struct {
         var iter_ty = walked;
         var holds: ?mir_mod.LocalId = null;
         var lent_at: InstId = InstId.none;
-        var begins: ?Implemented = null;
         if (lent) {
             lent_at = try self.addressOf(f.callee, span);
             if (lent_at == InstId.none) return self.poison(span);
         } else {
-            begins = try self.implementedMember(self.library.sequence, self.library.iterate, &.{}, walked) orelse
+            const begins = try self.implementedMember(self.library.sequence, self.library.iterate, &.{}, walked) orelse
                 return self.poison(span);
             // What the implementation's own `iterate` answers with, substituted
             // for this receiver. Read off the row rather than settled a second
             // time: the type a member returns is one question.
-            iter_ty = try self.mono.pool.settledBy(begins.?.row, (self.library.iterate orelse
-                return self.poison(span)), begins.?.impl_args) orelse return self.poison(span);
+            iter_ty = try self.mono.pool.settledBy(begins.row, (self.library.iterate orelse
+                return self.poison(span)), begins.impl_args) orelse return self.poison(span);
+
+            const from = try self.expr(f.callee);
+            const walking = try self.callProtocolImplemented(f.callee, .iterate, begins, iter_ty, span, &.{from});
+
+            holds = try self.b.addLocal(iter_ty, .value);
+            try self.storeLocal(holds.?, iter_ty, span, walking);
         }
 
         const steps = try self.implementedMember(self.library.iterator, self.library.next, &.{}, iter_ty) orelse
             return self.poison(span);
-        if (begins) |start| {
-            const head = self.ast.withoutGroups(f.callee);
-            if (iter_ty == walked) if (try self.countedRangeEnd(head, walked, start, steps)) |end| {
-                const length = try self.expr(end);
-                return self.countedWalk(id, ty, span, .{ .range = .{ .end = length, .integer = try self.typeAt(end) } });
-            };
-
-            const from = try self.expr(f.callee);
-            const walking = try self.callProtocolImplemented(f.callee, .iterate, start, iter_ty, span, &.{from});
-            holds = try self.b.addLocal(iter_ty, .value);
-            try self.storeLocal(holds.?, iter_ty, span, walking);
-        }
         const answer = try self.mono.pool.settledBy(steps.row, (self.library.next orelse
             return self.poison(span)), steps.impl_args) orelse return self.poison(span);
 

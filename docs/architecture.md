@@ -2618,30 +2618,6 @@ It renders the recorded direct call, function address, or indirect call. It
 does not reconstruct callable signatures, select generated bodies, add a
 runtime environment, or renormalise arguments.
 
-`backend/slot_loops.zig` recognizes a counted walk with one checked slot
-read range and one checked slot write range. It proves the counter is
-private, the loop's instruction values stay inside the loop, and the body
-can write only its destination element and private locals. A leaf call may
-read its arguments and write its own locals or result storage. Before the
-fast loop, emission tests the two live counts and byte extents and checks
-that the write range is disjoint from both descriptor objects. The guarded
-region then reuses the descriptor fields and omits the implied slot checks.
-It executes all other operations in their original order. If the guard
-fails, the original loop still reaches any error at its original operation.
-The proof uses verified MIR and never depends on a container's spelling.
-
-A further proof admits four-lane packets for a Float32-to-UInt64 conversion
-feeding a checked fixed-array lookup. It accounts for every operation in the
-scalar body and the lookup leaf. The returned bytes form an integer word or
-a packed integer array. The packet path also guards the write range against
-the input and table ranges before reading ahead. A single unsigned comparison
-of the Float32 encodings admits a prefix of nonnegative packets below the
-exact upper limit. The first rejected packet passes to the ordered
-comparisons at the same index, which also admit negative fractions that
-truncate to zero. Only an entirely valid packet is converted and written.
-A failed ordered packet or partial tail resumes the scalar region from the
-first unprocessed element.
-
 `backend/bulk.zig` proves a bounded scalar-composition scheduling case from
 verified MIR. A module-owned call index and iterative memo summarize unary
 Float32/Float64 value functions with no captures, address parameters, effects

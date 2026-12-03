@@ -642,7 +642,8 @@ stack stores and descending control path. This measures the potential of
 counted-loop lowering for an unsigned range starting at zero. The renderer
 still uses its original range loop.
 
-The compiler now lowers eligible ordinary range loops to a counted loop.
+The counted-range lowering converted eligible ordinary range loops to a
+scalar counter.
 Three alternating pairs of 65-frame profiles on the M1 Pro at 1920 × 1536
 used identical source and retained storage. The median palette pass went
 from 4.135 to 3.625 ms at reset and from 4.104 to 3.597 ms at the boundary.
@@ -677,12 +678,11 @@ The probe matched every reset pixel with the storage-checking runtime.
 It isolates the benefit available to a compiler that can prove
 loop-invariant storage bounds for the ordinary indexed loop.
 
-The guarded counted loop at `60d152e1` realizes that optimization with the
-original renderer source. The ARM64 fast path advances two pointers without
-descriptor reloads or per-slot bounds checks. It retains the checked cast
-and palette lookup. Failing the preflight executes the original loop, and a
-regression covers its bounds error and the fast path's original lookup trap.
-The reset and maximum-zoom boundary frames match every CPU pixel with the
+The guarded counted loop at `60d152e1` realized that optimization with the
+original renderer source. The ARM64 fast path advanced two pointers without
+descriptor reloads or per-slot bounds checks. It retained the checked cast
+and palette lookup. Failing the preflight executed the original loop.
+The reset and maximum-zoom boundary frames matched every CPU pixel with the
 storage-checking runtime.
 
 Three alternating pairs of 65-frame profiles used the same M1 Pro,
@@ -731,11 +731,11 @@ order on failure.
 
 ### Checked lookup packet lowering
 
-The compiler now applies the packet path to eligible guarded slot loops.
-The packet test verifies both the scalar tail and original trap order when
-two lanes fail in the same packet. The renderer reaches the path from its
+The packet lowering applied to eligible guarded slot loops. The test
+verified both the scalar tail and original trap order when two lanes
+failed in the same packet. The renderer reached the path from its
 original source, and its 1920 × 1536 reset and maximum-zoom boundary frames
-match every CPU pixel using the storage-checking runtime.
+matched every CPU pixel using the storage-checking runtime.
 
 Three alternating 65-frame profiles on the M1 Pro put reset palette time
 at 1.982 ms before and 1.059 ms after, and the boundary at 1.983 and
@@ -2617,3 +2617,20 @@ At the 2,400× boundary with synchronization enabled, an interval of
 presentation completed 3.675 ms later. The longer capture sustained
 the approximately 120 FPS cadence measured by the SDL pacing control
 with both synchronization settings.
+
+### Iterator MIR compatibility
+
+Lowering a zero-based range directly to a counter removed the iterator
+calls that the existing lane-induction and dynamic-staging proofs need.
+Lowering now retains those calls. The host lookup packet emitter that
+depended on the early rewrite was also removed. Device rendering already
+produces finished RGBA pixels.
+
+Six alternating pairs ran the earlier and canonical-iterator compilers
+using the same 1920 × 1536 generation harness and runtime. Every trial's
+GPU and SIMD pixels agreed at all seven viewports. SIMD median generation
+times varied by −1.3% to +0.8%, and GPU medians by −5.6% to +3.2%. Reset GPU
+generation measured 1.226 ms before and 1.220 ms after. The 2,400× boundary
+measured 2.636 ms before and 2.487 ms after, with p90 of 4.338 ms and
+4.476 ms respectively. Removing the host lookup emitter from the repaired
+compiler left the renderer's executable code and data sections byte-identical.

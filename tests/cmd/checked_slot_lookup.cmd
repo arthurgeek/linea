@@ -1,7 +1,6 @@
-An ordinary counted loop checks two storage ranges before processing any
-elements. A failed conversion or lookup packet resumes the scalar checks
-at its first lane, keeping the first trap in source order. Nonnegative
-packets use one range comparison before the ordered fallback.
+Indexed writes and checked lookups preserve bounds and report the first
+failure in source order. Negative fractions that truncate to zero are valid
+indices.
 
   $ cat > slots.lin <<'EOF'
   > import std.mem
@@ -22,11 +21,6 @@ packets use one range comparison before the ordered fallback.
   > EOF
   $ linea run --check-storage -O0 slots.lin
   $ linea run --check-storage -O3 slots.lin
-  $ linea dump-mlir --function=fill slots.lin > fill.mlir
-  $ grep -q 'cf.cond_br %slot_fast' fill.mlir
-  $ grep -q 'arith.fptoui %slot_packet_values : vector<4xf32> to vector<4xi32>' fill.mlir
-  $ grep -q 'arith.cmpi ult, %slot_nonnegative_bits, %slot_nonnegative_upper' fill.mlir
-  $ grep -q '\^slot_packet_header(%slot_nonnegative_index : i64)' fill.mlir
   $ sed 's/Float32(i % 4) - 0.5/if i % 4 == 0 { Float32(0.0) } else { Float32(i % 4) - 0.5 }/' slots.lin > positive.lin
   $ linea run --check-storage -O3 positive.lin
   $ sed 's/Float32(i % 4) - 0.5/if i < 8 { Float32(i % 4) } else { if i == 8 { Float32.from_bits(2147483648) } else { Float32(i % 4) - 0.5 } }/' slots.lin > mixed.lin
@@ -37,11 +31,3 @@ packets use one range comparison before the ordered fallback.
   $ sed 's/Float32(i % 4) - 0.5/if i == 36 { Float32(4.0) } else { if i == 37 { Float32.from_bits(2143289344) } else { Float32(0.0) } }/' slots.lin > bad-lookup.lin
   $ if sh -c 'linea run --check-storage -O3 bad-lookup.lin > bad-lookup.out 2> bad-lookup.err; exit "$?"' 2>/dev/null; then exit 1; fi
   $ grep -Eq 'index out of bounds at .*bad-lookup.lin:3:' bad-lookup.err
-  $ sed 's/target\[i\] = lookup(table, UInt64(source\[i\]))/target[i] = lookup(table, UInt64(source[i])) + 1/' slots.lin > arithmetic.lin
-  $ linea dump-mlir --function=fill arithmetic.lin > arithmetic.mlir
-  $ grep -q 'cf.cond_br %slot_fast' arithmetic.mlir
-  $ if grep -q 'arith.fptoui %slot_packet_values' arithmetic.mlir; then exit 1; fi
-  $ sed '/for i in UInt64(0)\.\.count {/a\
-  >         \&target.reserve(128).unwrap()' slots.lin > grows.lin
-  $ linea dump-mlir --function=fill grows.lin > grows.mlir
-  $ if grep -q 'cf.cond_br %slot_fast' grows.mlir; then exit 1; fi

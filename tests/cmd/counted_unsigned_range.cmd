@@ -1,5 +1,6 @@
-An exclusive unsigned range starting at zero can walk a scalar counter.
-The dynamic upper bound is evaluated once and continue still advances it.
+An exclusive unsigned range evaluates its dynamic upper bound once, and
+continue advances the iteration. Inclusive and descending ranges keep
+their endpoints.
 
   $ cat > range.lin <<'EOF'
   > fn upper(inout calls: UInt64, count: UInt64) -> UInt64 {
@@ -33,5 +34,3 @@ The dynamic upper bound is evaluated once and continue still advances it.
   > }
   > EOF
   $ linea run -O3 range.lin
-  $ linea dump-mlir --function=sum range.lin > range.mlir
-  $ ! grep -E 'func.call .*next' range.mlir

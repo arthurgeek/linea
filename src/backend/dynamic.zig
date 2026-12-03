@@ -273,13 +273,13 @@ pub const CursorShape = struct {
 };
 
 const Attributes = @import("../mir/verify.zig");
-pub const Places = struct {
+const Places = struct {
     gpa: std.mem.Allocator,
     f: *const mir.Mir,
     values: []Attributes.Address,
     scalar: View,
 
-    pub fn init(gpa: std.mem.Allocator, module: *const mir.Module, f: *const mir.Mir) !Places {
+    fn init(gpa: std.mem.Allocator, module: *const mir.Module, f: *const mir.Mir) !Places {
         const values = try gpa.alloc(Attributes.Address, f.insts.len);
         errdefer gpa.free(values);
         Attributes.attribute(module, f, values);
@@ -287,16 +287,12 @@ pub const Places = struct {
         return .{ .gpa = gpa, .f = f, .values = values, .scalar = scalar };
     }
 
-    pub fn deinit(self: Places) void {
+    fn deinit(self: Places) void {
         self.scalar.deinit(self.gpa);
         self.gpa.free(self.values);
     }
 
-    pub fn source(self: Places, id: mir.InstId) mir.InstId {
-        return self.scalar.scalar(id);
-    }
-
-    pub fn at(self: Places, id: mir.InstId, ty: TypeId) ?Projection {
+    fn at(self: Places, id: mir.InstId, ty: TypeId) ?Projection {
         const value = self.values[id.index()];
         if (value.malformed or value.computed()) return null;
         const root, const offset = switch (value.origin) {
@@ -314,7 +310,7 @@ pub const Places = struct {
         return .{ .root = root, .byte_offset = offset, .ty = ty };
     }
 
-    pub fn read(self: Places, value: mir.InstId) ?Projection {
+    fn read(self: Places, value: mir.InstId) ?Projection {
         const id = self.scalar.scalar(value);
         if (id == .none or self.f.tagOf(id) != .load_indirect) return null;
         return self.at(self.f.unaryOf(id), self.f.typeOf(id));
