@@ -164,7 +164,6 @@ pub fn add(
     const numerical = b.step("test-gpu-numerical", "Check fixed-tree reduction and strict matrix multiplication on hardware");
     const shaders = b.step("test-gpu-shaders", "Validate portable and native numerical SPIR-V contracts without hardware");
     all.dependOn(float32);
-    all.dependOn(float64);
     all.dependOn(numerical);
     const checker = b.addExecutable(.{
         .name = "gpu-spirv-check",
@@ -184,6 +183,11 @@ pub fn add(
     division_cases.addFileArg(divider.bytes);
     division_cases.step.dependOn(divider.validation);
     float64.dependOn(&division_cases.step);
+    const optional_division_cases = harness(b, archive, target, sanitize, "gpu-float64-division-if-supported", "runtime/tests/gpu_float64/division.c", &.{"runtime/gpu.h"});
+    optional_division_cases.addFileArg(divider.bytes);
+    optional_division_cases.addArg("--if-supported");
+    optional_division_cases.step.dependOn(divider.validation);
+    all.dependOn(&optional_division_cases.step);
     shaders.dependOn(divider.validation);
     // A transfer-only kernel needs none of the arithmetic library. Half uses
     // multiply and its transitive strict helpers, but no add/divide/comparisons.

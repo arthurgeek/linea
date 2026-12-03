@@ -419,6 +419,7 @@ static void wide_images(void) {
         state.preserve_special64 = devices[i].special;
         state.preserve_denorm64 = devices[i].denorm;
         long d = device(), a = buffer(d), b = buffer(d);
+        REQUIRE(linea_gpu_supports_int64((unsigned long)d) == (devices[i].int64 != VK_FALSE));
         REQUIRE(state.enabled_float64 == devices[i].enabled);
         REQUIRE(state.enabled_int64 == devices[i].int64);
         REQUIRE(state.enabled_float_extension == (devices[i].enabled && devices[i].extension));

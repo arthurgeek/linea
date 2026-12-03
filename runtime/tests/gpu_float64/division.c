@@ -117,10 +117,22 @@ static void fill_cases(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || sizeof(double) != sizeof(uint64_t) || FLT_RADIX != 2 ||
+    const int optional = argc == 3 && strcmp(argv[2], "--if-supported") == 0;
+    if ((argc != 2 && !optional) || sizeof(double) != sizeof(uint64_t) || FLT_RADIX != 2 ||
         DBL_MANT_DIG != 53 || DBL_MAX_EXP != 1024 || FLT_EVAL_METHOD != 0 || fesetround(FE_TONEAREST)) {
         fputs("expected a SPIR-V image and strict binary64 CPU arithmetic\n", stderr);
         return 2;
+    }
+    const long device = linea_gpu_open();
+    checked(device, "open GPU");
+    if (!linea_gpu_supports_int64(device)) {
+        linea_gpu_close(device);
+        if (optional) {
+            puts("SKIP Int64 binary64 divide: selected device lacks shaderInt64");
+            return 0;
+        }
+        fputs("Int64 binary64 divide requires shaderInt64 on the selected device\n", stderr);
+        return 1;
     }
     fill_cases();
     FILE *file = fopen(argv[1], "rb");
@@ -130,8 +142,6 @@ int main(int argc, char **argv) {
     void *image = malloc((size_t)bytes);
     if (!image || fread(image, 1, (size_t)bytes, file) != (size_t)bytes || fclose(file)) return 2;
     const struct linea_gpu_kernel kernel = {image, (unsigned long)bytes, 1ul | LINEA_GPU_KERNEL_I64};
-    const long device = linea_gpu_open();
-    checked(device, "open GPU");
     const unsigned long input_bytes = count * sizeof(uint64_t);
     const unsigned long output_bytes = (count + GUARDS) * sizeof(uint64_t);
     const long a = linea_gpu_buffer_new(device, input_bytes);

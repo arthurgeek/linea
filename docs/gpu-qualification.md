@@ -2802,6 +2802,10 @@ Division uses a separately rounded integer implementation. On the M1 Pro,
 Int64 shader and matched the binary64 CPU oracle on all 420,418 input pairs,
 with no writes beyond the requested output. The validated image declares
 no floating-point types. This qualifies the divider on the local device.
+The general `zig build test-gpu-kernels` gate runs this comparison on devices
+with `shaderInt64` and prints a skip when the selected device lacks it.
+The dedicated division gate requires the feature. Offline shader validation
+still checks the division image on any host.
 Use `zig build test-gpu-float64-native` on a physical device with the full
 set of capabilities. This gate requires actual native execution of the
 typed arithmetic fixture and treats a capability refusal as a failure.

@@ -9,6 +9,8 @@
  * Missing loaders/devices remain errors; no CPU execution is substituted. */
 long linea_gpu_open(void);
 void linea_gpu_close(unsigned long device);
+/* Report the enabled shader feature before running optional qualification. */
+int linea_gpu_supports_int64(unsigned long device);
 /* Arena limits charge actual VkDeviceMemory commitments. Views are arena-owned;
  * reset/drop park until native pins detach, then invalidate every old view.
  * Empty views reserve one descriptor element, eight bytes on Int64-capable
