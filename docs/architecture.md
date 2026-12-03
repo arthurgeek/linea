@@ -2997,6 +2997,18 @@ then uses native additive operations with those operands and keeps the
 rest of the replay machinery. The generic version runs whenever any
 entry predicate fails. Short counted loops retain a single version.
 
+A stronger predicate can qualify unchanged addends with magnitude at
+least 2⁻²⁶. A nonzero finite sum with such an addend has magnitude at
+least 2⁻⁵⁰, the minimum spacing near cancellation. A private Float32 slot
+can carry a magnitude bound across a control-flow join only when every
+store, including initialization, proves it. The analysis uses constant
+stores and additions or subtractions with qualified parameters to
+establish these bounds. Products propagate the sum of operand exponents.
+A sum or difference is safe when both operands are zero or have sufficient
+spacing to prevent subnormal cancellation. The stronger entry predicate
+is used only when it removes additional guards from the counted loop.
+The generic guarded path and exact replay remain available.
+
 Speculative multiplication can reuse a previous magnitude check along a
 path with a single incoming edge. The analysis ties repeated loads to the
 current local value and restores facts before following a sibling edge.
@@ -3005,7 +3017,8 @@ guard checks the other at the generic multiplication threshold.
 Multiplication by `1.0` or `-1.0` preserves the operand bits or flips the
 sign bit, with canonicalization where the NaN representation is observable.
 It accepts subnormals and establishes no new magnitude bound for replay.
-Joins and loop headers start with fresh facts. A checked multiplication
+Joins and loop headers retain proven bounds on private slots and start with
+fresh path facts. A checked multiplication
 establishes a normal-or-zero result or a nonfinite result. Multiplication
 by a literal of magnitude at least one also retains the operand's lower
 bound. These facts hold while the exact flag is true. A failed earlier

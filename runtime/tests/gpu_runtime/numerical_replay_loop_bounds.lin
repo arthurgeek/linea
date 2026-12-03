@@ -1,0 +1,57 @@
+import std.gpu
+
+fn bounded(left: Float32, right: Float32) -> Float32 {
+    var x = Float32(0.0)
+    var y = Float32(0.0)
+    var round = Float32(0.0)
+    while round < 16.0 {
+        let a = x * x
+        let b = y * y
+        if a + b > 8.0 {
+            break
+        }
+        y = (x * 2.0) * y + right
+        x = a - b + left
+        round += 1.0
+    }
+    x * x - y * y
+}
+
+fn tiny_seed(left: Float32, right: Float32) -> Float32 {
+    var x = left * Float32.from_bits(1)
+    var y = right * Float32.from_bits(1)
+    var round = Float32(0.0)
+    while round < 16.0 {
+        let a = x * x
+        let b = y * y
+        if a + b > 8.0 {
+            break
+        }
+        y = (x * 2.0) * y + right
+        x = a - b + left
+        round += 1.0
+    }
+    x - y
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let xs = [Float32.from_bits(478150656), Float32.from_bits(461373440), Float32(0.125), -0.125, Float32.from_bits(847249408), Float32.from_bits(847249407), Float32.from_bits(1), -0.0, Float32.from_bits(2139095040), Float32.from_bits(2143289345), 1.0, -1.0]
+    let ys = [Float32.from_bits(461373440), Float32.from_bits(478150656), Float32(0.125), 0.125, -0.125, 0.125, Float32.from_bits(8388608), 0.0, Float32.from_bits(4286578688), 0.125, 1.0, -1.0]
+    defer let device = gpu.Device.open()?
+    defer let left = device.upload(xs.as_slice(), [UInt64(12)])?
+    defer let right = device.upload(ys.as_slice(), [UInt64(12)])?
+    defer let fast = left.zip_with(right, bounded)?
+    defer let guarded = left.zip_with(right, tiny_seed)?
+    defer let a = gpu.download(fast)?
+    defer let b = gpu.download(guarded)?
+    for i in UInt64(0)..12 {
+        if a[i].to_bits() != bounded(xs[i], ys[i]).to_bits() || b[i].to_bits() != tiny_seed(xs[i], ys[i]).to_bits() {
+            return .Ok(1)
+        }
+    }
+    // Below the entry threshold the nonzero squared differences are subnormal.
+    if a[0].to_bits() != 480 || a[1].to_bits() != 2147484128 {
+        return .Ok(2)
+    }
+    .Ok(0)
+}

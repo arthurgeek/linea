@@ -66,6 +66,21 @@ pub fn scaleOf(f: *const mir.Mir, inst: InstId) ?Scale {
 
 const magnitude_mask: u32 = 0x7fffffff;
 const normal_minimum: u32 = 0x00800000;
+const cancellation_minimum: u32 = 0x0c800000; // 2^-102, with a predecessor gap of 2^-126.
+pub const qualified_addend_minimum: u32 = 0x32800000; // 2^-26.
+
+fn floorExponent(minimum: u32) i32 {
+    return @as(i32, @intCast(@min(minimum >> 23, 254)));
+}
+
+fn cancellationFloor(minimum: u32) u32 {
+    return @as(u32, @intCast(floorExponent(minimum) - 24)) << 23;
+}
+
+fn productFloor(left: u32, right: u32) u32 {
+    const product = floorExponent(left) + floorExponent(right) - 127;
+    return @as(u32, @intCast(std.math.clamp(product, 1, 254))) << 23;
+}
 
 // Both directions include either sign of zero. NaNs are unordered, so their
 // sign never constrains an arithmetic or comparison proof here.
@@ -161,6 +176,61 @@ pub fn invariantAddends(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []con
     return &.{};
 }
 
+/// A slot may seed every control-flow entry only when every write proves
+/// its bound, including initialization and exits. For a known nonzero
+/// additive operand, a nonzero sum is at least the gap below its magnitude.
+fn slotMinimums(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId, parameters: []const bool) ![]?u32 {
+    const slots = try gpa.alloc(?u32, f.locals.len);
+    @memset(slots, null);
+    for (parameters, 0..) |qualified, i| if (qualified) {
+        slots[i] = qualified_addend_minimum;
+    };
+    for (blocks) |block| for (f.instsOf(block)) |inst| {
+        if (f.tagOf(inst) != .store) continue;
+        const store = f.storeOf(inst);
+        if (f.typeOf(store.value) != .f32) continue;
+        const value = store.value;
+        const tag = f.tagOf(value);
+        const minimum: u32 = if (constantBits(f, value)) |bits|
+            if (bits & magnitude_mask == 0) magnitude_mask else bits & magnitude_mask
+        else if ((tag == .add or tag == .sub) and addendParam(f, value, parameters) != null)
+            cancellationFloor(qualified_addend_minimum)
+        else
+            0;
+        const entry = &slots[store.local.index()];
+        entry.* = @min(entry.* orelse minimum, minimum);
+    };
+    return slots;
+}
+
+/// Use the stronger entry predicate only when it removes additional
+/// arithmetic guards from the recurrence. Both analyses are linear walks.
+pub fn qualifyLoop(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId, inside: []const bool, parameters: []const bool) ![]CheckedOperands {
+    if (parameters.len == 0) return &.{};
+    const slots = try slotMinimums(gpa, f, blocks, parameters);
+    defer gpa.free(slots);
+    const generic = try analyze(gpa, f, blocks, &.{});
+    defer gpa.free(generic);
+    const qualified = try analyze(gpa, f, blocks, slots);
+    var removed: usize = 0;
+    for (blocks) |block| {
+        if (!inside[block.index()]) continue;
+        for (f.instsOf(block)) |inst| {
+            if (qualified[inst.index()] != .both or generic[inst.index()] == .both) continue;
+            switch (f.tagOf(inst)) {
+                .mul => removed += 1,
+                .add, .sub => if (addendParam(f, inst, parameters) == null) {
+                    removed += 1;
+                },
+                else => {},
+            }
+        }
+    }
+    if (removed >= 2) return qualified;
+    gpa.free(qualified);
+    return &.{};
+}
+
 const Undo = union(enum) {
     slot: struct { at: LocalId, old: InstId },
     bound: struct { at: InstId, old: Bound },
@@ -225,13 +295,16 @@ const Facts = struct {
             const previous = self.bound(f, scale.other).minimum;
             try self.record(scale.other, .{ .minimum = scale.threshold });
             if (scale.grows_magnitude) result_floor = @max(previous, result_floor);
-            break :blk if (previous >= scale.threshold) .both else .none;
+            if (previous < scale.threshold) break :blk .none;
+            result_floor = @max(result_floor, productFloor(lhs.minimum, rhs.minimum));
+            break :blk .both;
         } else blk: {
             const minimum = arithmetic.multiplication_operand_minimum;
             const left = lhs.minimum >= minimum;
             const right = rhs.minimum >= minimum;
             try self.record(pair.lhs, .{ .minimum = minimum });
             try self.record(pair.rhs, .{ .minimum = minimum });
+            if (left and right) result_floor = productFloor(lhs.minimum, rhs.minimum);
             break :blk if (left) (if (right) .both else .left) else (if (right) .right else .none);
         };
         const result_sign: Sign = if (self.origin(pair.lhs) == self.origin(pair.rhs))
@@ -254,8 +327,14 @@ const Facts = struct {
         const right = self.bound(f, pair.rhs);
         const minimum = @min(left.minimum, right.minimum);
         const right_sign = if (f.tagOf(inst) == .sub) right.sign.negated() else right.sign;
-        if (minimum < normal_minimum or left.sign == .unknown or left.sign != right_sign) return .none;
-        try self.record(inst, .{ .minimum = minimum, .sign = left.sign });
+        if (minimum >= normal_minimum and left.sign != .unknown and left.sign == right_sign) {
+            try self.record(inst, .{ .minimum = minimum, .sign = left.sign });
+            return .both;
+        }
+        // Either both inputs are zero, or any nonzero operand supplies
+        // enough spacing that the smallest nonzero difference is normal.
+        if (minimum < cancellation_minimum) return .none;
+        try self.record(inst, .{ .minimum = cancellationFloor(minimum) });
         return .both;
     }
 };
@@ -265,7 +344,7 @@ const Facts = struct {
 /// Each block and instruction is visited once, with an undo log restoring
 /// path facts before visiting a sibling. Facts rely on the exact flag
 /// staying true. An earlier failed check already commits to exact replay.
-pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId) ![]CheckedOperands {
+pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockId, seed_minimums: []const ?u32) ![]CheckedOperands {
     const parents = try gpa.alloc(?BlockId, f.blocks.len);
     defer gpa.free(parents);
     @memset(parents, null);
@@ -313,7 +392,14 @@ pub fn analyze(gpa: std.mem.Allocator, f: *const mir.Mir, blocks: []const BlockI
                     .load => if (f.typeOf(inst) == .f32) {
                         const slot = f.localOf(inst);
                         const source = slots[slot.index()];
-                        if (source == .none) try facts.setSlot(slot, inst) else origins[inst.index()] = source;
+                        if (source == .none) {
+                            try facts.setSlot(slot, inst);
+                            if (slot.index() < seed_minimums.len) {
+                                if (seed_minimums[slot.index()]) |minimum| try facts.record(inst, .{ .minimum = minimum });
+                            }
+                        } else {
+                            origins[inst.index()] = source;
+                        }
                     },
                     .store => {
                         const store = f.storeOf(inst);

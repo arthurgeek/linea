@@ -322,6 +322,7 @@ const ReplayLoop = struct {
     continue_when: bool,
     count: ?replay_induction.Count,
     qualified_addends: []const bool,
+    qualified_checks: []const replay_facts.CheckedOperands,
 };
 
 const Body = struct {
@@ -336,7 +337,10 @@ const Body = struct {
         gpa.free(self.blocks);
         gpa.free(self.calls);
         gpa.free(self.addresses);
-        if (self.replay_loop) |loop| gpa.free(loop.qualified_addends);
+        if (self.replay_loop) |loop| {
+            gpa.free(loop.qualified_addends);
+            gpa.free(loop.qualified_checks);
+        }
         self.indices.deinit(gpa);
     }
 };
@@ -660,15 +664,21 @@ fn prepareReplay(plan: *Plan) !bool {
         const continue_when = inside[branch.then_block.index()];
         if (continue_when == inside[branch.else_block.index()]) return false;
         const count = replay_induction.prove(plan.module, f, flow, header, inside);
+        // A short loop cannot amortize another shader copy and branch.
+        const addends = if (count != null and count.?.limit -| count.?.initial > 4)
+            try replay_facts.invariantAddends(plan.gpa, f, body.blocks, inside)
+        else
+            &.{};
+        const checks = replay_facts.qualifyLoop(plan.gpa, f, body.blocks, inside, addends) catch |err| {
+            plan.gpa.free(addends);
+            return err;
+        };
         body.replay_loop = .{
             .header = header,
             .continue_when = continue_when,
             .count = count,
-            // A short loop cannot amortize another shader copy and branch.
-            .qualified_addends = if (count != null and count.?.limit -| count.?.initial > 4)
-                try replay_facts.invariantAddends(plan.gpa, f, body.blocks, inside)
-            else
-                &.{},
+            .qualified_addends = addends,
+            .qualified_checks = checks,
         };
         loop = true;
     }
@@ -756,7 +766,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             if (body.replay_loop != null and body.replay_loop.?.qualified_addends.len != 0) {
                 try writeFunction(gpa, w, module, id, body, null, usage, profile, .generic);
                 try writeFunction(gpa, w, module, id, body, null, usage, profile, .qualified);
-                try writeReplayDispatch(w, module.functionOf(id), id, body.replay_loop.?.qualified_addends);
+                try writeReplayDispatch(w, module.functionOf(id), id, body.replay_loop.?);
             } else {
                 try writeFunction(gpa, w, module, id, body, null, usage, profile, .replay);
             }
@@ -993,20 +1003,25 @@ fn writeReplayParameters(w: *std.Io.Writer, f: *const Mir, form: enum { declarat
     }
 }
 
-fn writeReplayDispatch(w: *std.Io.Writer, f: *const Mir, id: FunctionId, parameters: []const bool) !void {
+fn writeReplayDispatch(w: *std.Io.Writer, f: *const Mir, id: FunctionId, loop: ReplayLoop) !void {
     const result = gpuType(f.return_type, .guarded);
     try w.print("    func.func @linea_replay_dev{d}(", .{id.index()});
     try writeReplayParameters(w, f, .declaration);
-    try w.print(") -> {s} {{\n      %mask = arith.constant {d} : i32\n      %zero = arith.constant 0 : i32\n      %initial = arith.constant true\n", .{ result, arithmetic.sum_exponent_mask });
+    const stronger = loop.qualified_checks.len != 0;
+    try w.print(") -> {s} {{\n      %mask = arith.constant {d} : i32\n      %minimum = arith.constant {d} : i32\n      %initial = arith.constant true\n", .{
+        result,
+        if (stronger) @as(u32, 0x7fffffff) else arithmetic.sum_exponent_mask,
+        if (stronger) replay_facts.qualified_addend_minimum else @as(u32, 0),
+    });
     var previous: ?usize = null;
-    for (parameters, 0..) |qualified, i| {
+    for (loop.qualified_addends, 0..) |qualified, i| {
         if (!qualified) continue;
         try w.print(
             \\      %bits{0d} = arith.bitcast %p{0d} : f32 to i32
-            \\      %large{0d} = arith.andi %bits{0d}, %mask : i32
-            \\      %safe{0d} = arith.cmpi ne, %large{0d}, %zero : i32
+            \\      %magnitude{0d} = arith.andi %bits{0d}, %mask : i32
+            \\      %safe{0d} = arith.cmpi {1s}, %magnitude{0d}, %minimum : i32
             \\
-        , .{i});
+        , .{ i, if (stronger) "uge" else "ne" });
         try w.print("      %all{d} = arith.andi %safe{d}, ", .{ i, i });
         if (previous) |p| try w.print("%all{d}", .{p}) else try w.writeAll("%initial");
         try w.writeAll(" : i1\n");
@@ -1029,8 +1044,10 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
     const qualified_addends = if (version == .qualified) body.replay_loop.?.qualified_addends else &.{};
     const observed: []const arithmetic.Observation = if (profile == .software) &.{} else try observedFloatBits(gpa, f, body.blocks);
     defer if (profile != .software) gpa.free(observed);
-    const checked_operands: []const replay_facts.CheckedOperands = if (replay) try replay_facts.analyze(gpa, f, body.blocks) else &.{};
-    defer if (replay) gpa.free(checked_operands);
+    const bounded_checks = if (version == .qualified) body.replay_loop.?.qualified_checks else &.{};
+    const owned_checks = if (replay and bounded_checks.len == 0) try replay_facts.analyze(gpa, f, body.blocks, &.{}) else &.{};
+    defer gpa.free(owned_checks);
+    const checked_operands: []const replay_facts.CheckedOperands = if (bounded_checks.len != 0) bounded_checks else owned_checks;
     const counter = if (replay and body.replay_loop != null) body.replay_loop.?.count else null;
     try w.writeAll("    func.func ");
     switch (version) {
