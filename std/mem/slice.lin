@@ -560,7 +560,7 @@ test "slice iteration collects observations and transformed values" {
 // The address of a byte view's first byte, which `std.ffi` lends to C for the
 // length of a call. It carries what the view carries, so it lives no longer
 // than the view's owner.
-internal fn foreign_address(view: Slice[UInt8]) -> address.Address[UInt8] where carries(view) {
+internal fn foreign_address[T](view: Slice[T]) -> address.Address[T] where carries(view) {
     slice_address(view)
 }
 

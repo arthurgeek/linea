@@ -2276,7 +2276,9 @@ owns text with a NUL after it. A `Bytes`, `CText` or `CTextList` is a copyable
 newtype over the address whose dependencies originate at the value, as a
 `mem.Slice`'s do, so a contract ties it to what it views: `ffi.bytes(text)`
 carries `text`, and an `extern` answering a pointer into a handle declares
-`borrows(handle)`. Their operations trust what C supplied, such as a length,
+`borrows(handle)`. `ffi.bytes_of(view)` lends the native representation of
+initialized `UInt8` or `UInt32` slice elements and carries `view`. Their
+operations trust what C supplied, such as a length,
 which is why they stay inside the module the grant names
 ([ADR 0228](adr/0228-a-granted-module-calls-c.md)).
 
