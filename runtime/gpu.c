@@ -220,9 +220,13 @@ void linea_gpu_close(unsigned long device) {
 
 /* Serialize loss with acquiring and returning idle resources. Operations
  * already admitted at loss retain their resources until the driver settles. */
+static void device_mark_lost_locked(struct gpu_device *d) {
+    atomic_store(&d->terminal, 1);
+}
+
 static void device_mark_lost(struct gpu_device *d) {
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-    atomic_store(&d->terminal, 1);
+    device_mark_lost_locked(d);
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
 }
 
@@ -636,10 +640,12 @@ static int buffer_access_begin(struct gpu_buffer *b) {
     return 0;
 }
 
-static void buffer_access_end(struct gpu_buffer *b) {
+static long buffer_access_end(struct gpu_buffer *b, VkResult result) {
     struct gpu_device *d = b->device;
+    if (result == VK_ERROR_DEVICE_LOST) device_mark_lost_locked(d);
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     linea_park_unlock(&d->storage_changed);
+    return result == VK_SUCCESS ? 0 : gpu_error(result);
 }
 
 long linea_gpu_buffer_write(unsigned long buffer, const void *source, unsigned long bytes) {
@@ -651,9 +657,7 @@ long linea_gpu_buffer_write(unsigned long buffer, const void *source, unsigned l
     memcpy(b->mapped, source, bytes);
     VkMappedMemoryRange range = cache_range(b, bytes);
     VkResult r = b->device->api.FlushMappedMemoryRanges(b->device->logical, 1, &range);
-    if (r == VK_ERROR_DEVICE_LOST) atomic_store(&b->device->terminal, 1);
-    buffer_access_end(b);
-    return r == VK_SUCCESS ? 0 : gpu_error(r);
+    return buffer_access_end(b, r);
 }
 
 long linea_gpu_buffer_read(unsigned long buffer, void *destination, unsigned long bytes) {
@@ -664,9 +668,7 @@ long linea_gpu_buffer_read(unsigned long buffer, void *destination, unsigned lon
     VkMappedMemoryRange range = cache_range(b, bytes);
     VkResult r = b->device->api.InvalidateMappedMemoryRanges(b->device->logical, 1, &range);
     if (r == VK_SUCCESS) memcpy(destination, b->mapped, bytes);
-    if (r == VK_ERROR_DEVICE_LOST) atomic_store(&b->device->terminal, 1);
-    buffer_access_end(b);
-    return r == VK_SUCCESS ? 0 : gpu_error(r);
+    return buffer_access_end(b, r);
 }
 
 struct gpu_submission {

@@ -1399,6 +1399,54 @@ static void concurrent_device_loss(void) {
     linea_gpu_submission_drop((unsigned long)completed);
     clean();
 }
+static void host_transfer_device_loss(void) {
+    for (int write = 0; write <= 1; ++write) {
+        reset();
+        state.allow_completion = 0;
+        long d = device(), input = buffer(d), output = buffer(d), independent = buffer(d);
+        struct gpu_device *dev = (struct gpu_device *)(uintptr_t)d;
+        long job = linea_gpu_submit((unsigned long)input, (unsigned long)output,
+            image_words, sizeof(image_words), 1);
+        REQUIRE(job > 0);
+        wait_started();
+
+        lock_state();
+        state.monitor_host = 1;
+        state.host_reference_lock = &dev->references_lock;
+        inject(write ? "FlushMappedMemoryRanges" : "InvalidateMappedMemoryRanges", 1);
+        state.fail_result = VK_ERROR_DEVICE_LOST;
+        unlock_state();
+        struct host_work work = { .buffer = independent, .write = write, .word = UINT32_C(0xdecafbad) };
+        pthread_t transfer;
+        REQUIRE(pthread_create(&transfer, NULL, host_worker, &work) == 0);
+        struct timespec end = deadline();
+        lock_state();
+        while (!state.host_active) wait_changed(&end);
+        REQUIRE(state.host_guarded);
+
+        /* Allow the unrelated successful fence to retire while the transfer
+         * holds the lock that protects the idle worker and recording slots. */
+        state.allow_completion = 1;
+        changed();
+        while (state.gpu_pending) wait_changed(&end);
+        state.allow_host = 1;
+        changed();
+        unlock_state();
+        REQUIRE(pthread_join(transfer, NULL) == 0);
+        REQUIRE(work.result == -EIO && work.word == UINT32_C(0xdecafbad));
+        REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        REQUIRE(pthread_mutex_lock(&dev->references_lock) == 0);
+        REQUIRE(atomic_load(&dev->terminal) && !dev->idle_worker && !dev->idle_recordings[0].fence);
+        REQUIRE(pthread_mutex_unlock(&dev->references_lock) == 0);
+        REQUIRE(linea_gpu_buffer_new((unsigned long)d, 64) == -EIO);
+        REQUIRE(linea_gpu_submit((unsigned long)input, (unsigned long)output,
+            image_words, sizeof(image_words), 1) == -EIO);
+        owners(d, input, output, independent);
+        linea_gpu_submission_drop((unsigned long)job);
+        clean();
+    }
+}
+
 static void evict_in_flight_pipeline(void) {
     reset();
     state.allow_completion = 0;
@@ -1677,6 +1725,7 @@ static void reuse_stress(void) {
         alternating_recordings();
         evict_in_flight_pipeline();
         concurrent_device_loss();
+        host_transfer_device_loss();
         arena_independent_completion();
     }
 }
