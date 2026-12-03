@@ -67,6 +67,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     step.dependOn(&benchmark.step);
     const mandelbrot = hardwareTests(b, compiler, runtime, "examples/mandelbrot", "GPU", &.{
         "Mandelbrot GPU matches the CPU frame bit for bit",
+        "Mandelbrot GPU overlap returns a complete frame",
         "the GPU shader selects the expected colors",
     });
     step.dependOn(&mandelbrot.step);

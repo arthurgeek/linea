@@ -417,24 +417,28 @@ fn fill_frame_while[H, Present: inout fn() -> H](inout target: mem.Vec[Pixel], a
     (presented, timing, finished)
 }
 
+fn draw_completed(previous: mem.Vec[Pixel], inout window: sdl.Window, completed: Option[(UInt64, UInt64, sdl.RenderMode)], size: Dimensions, workers: UInt64, mode: sdl.RenderMode, profile: Bool) -> Result[(), sdl.WindowError] {
+    match copy(completed) {
+        Some((samples, elapsed, last_mode)) => {
+            if last_mode != mode {
+                return .Ok(())
+            }
+            let stats = sdl.FrameStats {
+                samples = samples,
+                generation_ns = elapsed,
+                worker_limit = workers,
+                profile = profile,
+            }
+            &window.draw(previous.as_slice().flatten(), size.width, size.height, mode, stats)
+        },
+        None => .Ok(()),
+    }
+}
+
 fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[Pixel], inout window: sdl.Window, completed: Option[(UInt64, UInt64, sdl.RenderMode)], axes: FrameAxes, colors: Palette, size: Dimensions, workers: UInt64, mode: sdl.RenderMode, kernel: FrameKernel, execution: io.Io) -> (Result[(), sdl.WindowError], TileTiming, time.Instant) {
     let profile = kernel.profile
     var present = inout [inout window, read previous, completed, size, workers, mode, profile] || -> Result[(), sdl.WindowError] {
-        match copy(completed) {
-            Some((samples, elapsed, last_mode)) => {
-                if last_mode != mode {
-                    return .Ok(())
-                }
-                let stats = sdl.FrameStats {
-                    samples = samples,
-                    generation_ns = elapsed,
-                    worker_limit = workers,
-                    profile = profile,
-                }
-                &window.draw(previous.as_slice().flatten(), size.width, size.height, mode, stats)
-            },
-            None => .Ok(()),
-        }
+        draw_completed(previous, &window, completed, size, workers, mode, profile)
     }
     let batches = if mode == .Sequential { UInt64(1) } else { workers * batches_per_worker }
     with_cpu_axes(
@@ -446,14 +450,54 @@ fn draw_previous_while_writing(inout target: mem.Vec[Pixel], previous: mem.Vec[P
     )
 }
 
+fn fill_gpu_frame(inout target: mem.Vec[Pixel], coordinates: DeviceCoordinates, colors: Palette, kernel: FrameKernel) -> Result[time.Instant, DemoError] {
+    let escape = gpu_escape_body(kernel)
+    let compute = time.Instant.now()
+    defer let image = coordinates.real.zip_with(coordinates.imaginary, escape)?
+    let download = time.Instant.now()
+    defer let counts = gpu.download(image)?
+    let color = time.Instant.now()
+    color_frame(&target, counts, colors)?
+    let finished = time.Instant.now()
+    if kernel.profile {
+        let compute_ns = download.since(compute).nanoseconds()
+        let download_ns = color.since(download).nanoseconds()
+        let color_ns = finished.since(color).nanoseconds()
+        io.eprintln("GPU profile ns: compute {compute_ns}, download {download_ns}, palette {color_ns}")
+    }
+    .Ok(finished)
+}
+
+fn fill_gpu_frame_while[H, Present: inout fn() -> H](inout target: mem.Vec[Pixel], coordinates: DeviceCoordinates, colors: Palette, kernel: FrameKernel, execution: io.Io, inout present: Present) -> (H, Result[time.Instant, DemoError]) {
+    let worker = task.start(
+        sink [inout target, read coordinates, colors, kernel] |sink me: Chan[Send[Result[time.Instant, DemoError], End]]| {
+            me.send(fill_gpu_frame(&target, coordinates, colors, kernel)).close()
+        },
+        on: execution,
+    ) else |_error| {
+        let finished = fill_gpu_frame(&target, coordinates, colors, kernel)
+        return (&present(), finished)
+    }
+    let presented = &present()
+    let (finished, closed) = worker.recv()
+    closed.close()
+    (presented, finished)
+}
+
+fn draw_previous_while_gpu(inout target: mem.Vec[Pixel], previous: mem.Vec[Pixel], inout window: sdl.Window, completed: Option[(UInt64, UInt64, sdl.RenderMode)], coordinates: DeviceCoordinates, colors: Palette, size: Dimensions, workers: UInt64, kernel: FrameKernel, execution: io.Io) -> (Result[(), sdl.WindowError], Result[time.Instant, DemoError]) {
+    let profile = kernel.profile
+    var present = inout [inout window, read previous, completed, size, workers, profile] || -> Result[(), sdl.WindowError] {
+        draw_completed(previous, &window, completed, size, workers, .Vulkan, profile)
+    }
+    fill_gpu_frame_while(&target, coordinates, colors, kernel, execution, &present)
+}
+
 fn show_window(profile: Bool) -> Result[(), DemoError] {
     defer var window = sdl.Window.open()?
     defer let device = gpu.Device.open()
     defer var axes = empty_axes()
     defer var grids: mem.Vec[DeviceCoordinates] = mem.Vec.new()
     var grids_for: Option[(fractal.Viewport, Dimensions)] = .None
-    var pixels: mem.Vec[Pixel] = mem.Vec.new()
-    defer release_pixel_rows(pixels)
     var view_first: mem.Vec[Pixel] = mem.Vec.new()
     defer release_pixel_rows(view_first)
     var view_second: mem.Vec[Pixel] = mem.Vec.new()
@@ -525,13 +569,13 @@ fn show_window(profile: Bool) -> Result[(), DemoError] {
             let axes_ns = started.elapsed().nanoseconds()
             io.eprintln("Frame profile ns: axes {axes_ns}, axes rebuilt {refill}")
         }
+        if view_size != .Some(copy(drawable)) {
+            resize_view_pixels(&view_first, width * height)?
+            resize_view_pixels(&view_second, width * height)?
+            view_size = .Some(copy(drawable))
+            completed = .None
+        }
         if mode != .Vulkan {
-            if view_size != .Some(copy(drawable)) {
-                resize_view_pixels(&view_first, width * height)?
-                resize_view_pixels(&view_second, width * height)?
-                view_size = .Some(copy(drawable))
-                completed = .None
-            }
             let workers = if mode == .Sequential { UInt64(1) } else { worker_limit }
             let work_started = time.Instant.now()
             let (presented, timing, finished) = if render_first {
@@ -554,7 +598,6 @@ fn show_window(profile: Bool) -> Result[(), DemoError] {
             render_first = !render_first
             continue
         }
-        completed = .None
         if grids_for != .Some(copy(key)) {
             let ready = match read device {
                 Ok(available) => upload_coordinates(available, axes, drawable)?,
@@ -565,26 +608,15 @@ fn show_window(profile: Bool) -> Result[(), DemoError] {
             grids_for = .Some(key)
         }
         let coordinates = borrow grids[0]
-        let escape = gpu_escape_body(kernel)
-        let compute = time.Instant.now()
-        defer let image = coordinates.real.zip_with(coordinates.imaginary, escape)?
-        let download = time.Instant.now()
-        defer let counts = gpu.download(image)?
-        let color = time.Instant.now()
-        color_frame(&pixels, counts, colors)?
-        if profile {
-            let compute_ns = download.since(compute).nanoseconds()
-            let download_ns = color.since(download).nanoseconds()
-            let color_ns = color.elapsed().nanoseconds()
-            io.eprintln("GPU profile ns: compute {compute_ns}, download {download_ns}, palette {color_ns}")
+        let (presented, generated) = if render_first {
+            draw_previous_while_gpu(&view_first, view_second, &window, completed, *coordinates, colors, drawable, worker_limit, kernel, execution)
+        } else {
+            draw_previous_while_gpu(&view_second, view_first, &window, completed, *coordinates, colors, drawable, worker_limit, kernel, execution)
         }
-        let stats = sdl.FrameStats {
-            samples = width * height,
-            generation_ns = started.elapsed().nanoseconds(),
-            worker_limit = worker_limit,
-            profile = profile,
-        }
-        &window.draw(pixels.as_slice().flatten(), width, height, mode, stats)?
+        let finished = generated?
+        presented?
+        completed = .Some((width * height, finished.since(started).nanoseconds(), mode))
+        render_first = !render_first
     }
     .Ok(())
 }
@@ -705,6 +737,35 @@ test "Mandelbrot GPU matches the CPU frame bit for bit" {
     defer let counts = gpu.download(image).unwrap()
     color_frame(&actual, counts, make_palette()).unwrap()
     testing.assert(actual.as_slice() == expected.as_slice(), "GPU and CPU frames differ")?
+}
+
+test "Mandelbrot GPU overlap returns a complete frame" {
+    defer let device = match gpu.Device.open() {
+        Ok(value) => value,
+        Err(Unavailable) => return .Err(testing.skip("GPU device unavailable")),
+        Err(error) => return testing.assert_eq(error, gpu.GpuError.Unavailable, "GPU opening failed"),
+    }
+    let size = Dimensions { width = 259, height = 29 }
+    let view = fractal.Viewport.initial().zoom(0.42, 0.67, Float64(size.width) / Float64(size.height), true)
+    let expected = render_image(view, size, .Sequential, 1, io.system()).unwrap()
+    defer release_pixel_rows(expected)
+    defer let axes = frame_coordinates(view, size.width, size.height).unwrap()
+    defer let coordinates = upload_coordinates(device, axes, size).unwrap()
+    var actual: mem.Vec[Pixel] = mem.Vec.new()
+    defer release_pixel_rows(actual)
+    let kernel = frame_kernel(view, size, false)
+    var presented = UInt64(0)
+    var present = inout [inout presented, read expected] || -> UInt64 {
+        presented += 1
+        expected.length()
+    }
+    let execution = io.Loop.open(carriers: 2).unwrap()
+    let (samples, result) = fill_gpu_frame_while(&actual, coordinates, make_palette(), kernel, execution, &present)
+    let _ = result.unwrap()
+    testing.assert_eq(presented, UInt64(1), "the previous frame was not presented once")?
+    testing.assert_eq(samples, actual.length(), "the worker returned an incomplete frame")?
+    testing.assert(actual.as_slice() == expected.as_slice(), "overlapping GPU frame differs from the scalar renderer")?
+    .Ok(())
 }
 
 test "distinct escape counts have distinct palette colors" {
