@@ -1200,3 +1200,91 @@ control's 1.532 ms, but the two medians came from separate trials.
 The result motivates a compiler proof that establishes loop-carried
 bounds from invariant additive operands and checks those bounds at
 entry. The timings include no production compiler change.
+
+### Production loop-bound qualification and matched completion times
+
+The guarded compiler now proves a floor on each applicable loop slot by
+checking every store. It uses the stronger entry predicate when the
+bound removes at least two additional arithmetic guards from the loop.
+The shader regression checks that the qualified recurrence sheds guards
+and that an unproved seed still requires them. The physical GPU fixture
+checks the stronger entry boundary, observable positive and negative
+subnormal differences, signed zeros, infinities and NaNs.
+
+Alternating Vulkan runs used retained resources, the same 64-thread
+groups, and 129 measured submissions per image in each of three trials.
+The medians of submission-to-completion medians were:
+
+| Workload | Before, ms | After, ms |
+| --- | ---: | ---: |
+| Reset, ordinary recurrence | 0.861 | 0.725 |
+| Boundary 100×, ordinary recurrence | 1.862 | 1.420 |
+| Boundary 100×, periodicity variant | 3.778 | 3.392 |
+| Boundary 2,400×, ordinary recurrence | 3.013 | 2.224 |
+
+The paired readbacks matched all 2,949,120 raw words in every trial. The
+original images for reset and the deepest boundary were byte-identical
+from the replay-mask commit through the power-of-two division commit.
+
+A separate strict Metal control used the entry proof, full row-major
+coordinate grids, UInt32 words containing the raw escape results, and
+the same linear 64-thread groups as Vulkan. Both timing boundaries ran
+from host submission preparation through completion, before reading
+the outputs. The native control matched the CPU raw counts on all
+seven viewports. In three alternating trials the reset medians were
+0.582 ms for Metal and 0.723 ms for Linea. The deepest boundary took
+1.771 ms and 2.223 ms respectively. Linea took about 24% and 26% longer
+on these matched recurrence tests. These figures cover dispatch and
+completion. The common output has no palette or presentation work.
+
+### Sustained completed-frame cadence with synchronization off and on
+
+A scratch copy used the original rendering path and HUD in a 1920 × 1536
+SDL window, recorded completed presentations to a fixed buffer, and
+printed the buffer after all frames finished. It required exactly one
+successful `SDL_RenderPresent` per newly computed frame and verified the
+physical drawable. Per-frame profiling output was disabled. SDL confirmed
+the requested synchronization setting and reported a 120 Hz display in
+both modes. Each viewport contributed 60 timed frames after six warmups.
+Rates divide those 60 completed presentations by their summed elapsed
+intervals, then take the median of three alternating trial pairs.
+
+| Viewport | Sync off before, FPS | Sync off after, FPS | Sync on before, FPS | Sync on after, FPS |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 120.04 | 120.02 | 119.86 | 120.04 |
+| Boundary 4× | 119.84 | 119.98 | 119.87 | 120.11 |
+| Boundary 16× | 119.41 | 120.01 | 119.73 | 119.93 |
+| Boundary 100× | 115.84 | 115.87 | 115.46 | 116.88 |
+| Boundary 2,400× | 119.64 | 117.58 | 119.72 | 117.39 |
+| Interior 2,400× | 120.01 | 119.92 | 120.08 | 119.99 |
+| Exterior 2,400× | 119.94 | 120.00 | 119.86 | 119.92 |
+
+The deepest viewport's p90 interval rose from 9.037 to 9.286 ms with
+synchronization off, and from 8.922 to 9.188 ms with it on. The same ordinary
+recurrence was selected at both 100× and 2,400×, so a periodicity-path
+switch cannot account for these window measurements. Another instrumented
+run put deepest-view texture upload medians around 1.8–1.9 ms and color
+conversion around 1 ms. With synchronization disabled, deepest-view
+compute p90 rose from 4.291 to 5.210 ms in the window despite the
+isolated improvement. With synchronization enabled, compute p90 fell
+from 5.029 to 3.812 ms, while presentation p90 rose from 1.458 to
+2.437 ms. Even the inexpensive interior viewport stayed
+near the refresh cadence with synchronization disabled, where SDL
+presentation accounted for about 4.7 ms. The measurements count successful
+application submissions and include rendering, transfer, and presentation
+time. Physical scanout was not independently measured. Sustained 120 FPS
+across the tested viewports remains unmet.
+
+A pacing control linked the same SDL version and used the same Metal
+renderer, Retina drawable and 120 Hz display. It either drew a different
+solid color directly every frame, or generated and uploaded a new full-size
+RGBA buffer every frame. After 30 warmups, each trial counted 240 successful
+presentation calls. Across three alternating trials the direct control
+ran at medians of 119.01 presentations per second with synchronization
+off and 119.01 with it on. The upload control ran at 119.97 and 119.98
+respectively. These controls isolate pacing in this window stack even
+without a fractal workload. They do not measure another display or window
+configuration.
+
+The revision passed all 444 steps of the full GPU gate and all 154 steps
+of the CPU-only gate with GPU support disabled.
