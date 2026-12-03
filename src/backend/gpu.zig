@@ -1498,11 +1498,10 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                         name = "count_float";
                         value = n;
                     } else if (replay) {
-                        // Failed speculation may reach this conversion even
-                        // when exact execution never takes the path. Supply
-                        // a count in the same interval for all subsequent
-                        // integer checks and addresses. Replay replaces the
-                        // result; choosing zero could invalidate those proofs.
+                        // After failure, supply a member of this conversion's
+                        // interval. Later integer proofs hold for independent
+                        // choices of all operands, including exact conversions
+                        // made before failure and substitutions made after it.
                         const range = body.indices.at(inst, inst).?;
                         const safe_bits: u32 = @bitCast(@as(f32, @floatFromInt(range.min)));
                         try w.print(

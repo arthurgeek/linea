@@ -2,6 +2,8 @@ import std.gpu
 
 let weights: [UInt32; 7] = [2, 3, 5, 7, 11, 13, 17]
 
+let nested_weights: [[UInt32; 2]; 6] = [[101, 102], [201, 202], [301, 302], [401, 402], [501, 502], [601, 602]]
+
 fn count_updates(sample: Float32, maximum: Float32) -> Float32 {
     var value = sample
     var count = Float32(0.0)
@@ -56,6 +58,37 @@ fn indexed_after_failure(sample: Float32, maximum: Float32) -> UInt32 {
     weights[UInt64(positive_count(value, maximum)) - 3]
 }
 
+fn small_count(sample: Float32, maximum: Float32) -> Float32 {
+    var count = Float32(1.0)
+    while count < 2.0 {
+        if sample > maximum {
+            break
+        }
+        count += 1.0
+    }
+    count
+}
+
+fn nested_after_failure(sample: Float32, maximum: Float32) -> UInt32 {
+    // The first conversion has a safe normal comparison even for subnormal
+    // inputs. The product between conversions can set the sticky replay mask.
+    nested_weights[(UInt64(positive_count(maximum, 1.0)) - UInt64(small_count(sample * 0.5, maximum))) / UInt64(small_count(maximum, -1.0))][UInt64(small_count(sample, 1.0)) - 1]
+}
+
+fn order_dependent(sample: Float32, maximum: Float32) -> UInt32 {
+    if sample <= maximum {
+        return weights[UInt64(small_count(sample, 1.0)) - UInt64(small_count(maximum, 1.0))]
+    }
+    0
+}
+
+fn branch_nonzero(sample: Float32, _maximum: Float32) -> UInt32 {
+    if sample <= 1.0 {
+        return weights[4 / (UInt64(small_count(sample, 1.0)) - 1)]
+    }
+    0
+}
+
 fn short_table(sample: Float32, maximum: Float32) -> UInt32 {
     let short = [UInt32(2), 3, 5, 7, 11, 13]
     short[UInt64(selected_count(sample, maximum))]
@@ -107,6 +140,27 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     // Two units halve to one, so that invocation stops at three.
     if indexed[0] != weights[3] || indexed[1] != weights[0] {
         return .Ok(8)
+    }
+    defer let nested_image = gpu.zip_with(samples, bounds, nested_after_failure)?
+    defer let nested = gpu.download(nested_image)?
+    for i in UInt64(0)..small.length() {
+        if nested[i] != nested_after_failure(small[i], thresholds[i]) {
+            return .Ok(9)
+        }
+    }
+    if nested[0] != 502 || nested[1] != 602 {
+        return .Ok(10)
+    }
+    for candidate in [order_dependent, branch_nonzero] {
+        match gpu.zip_with(samples, bounds, candidate) {
+            Ok(unexpected) => {
+                unexpected.release()
+                return .Ok(11)
+            },
+            Err(error) => if error != .UnsupportedFunction {
+                return .Ok(12)
+            },
+        }
     }
     match gpu.zip_with(left, right, short_table) {
         Ok(unexpected) => {

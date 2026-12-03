@@ -125,8 +125,9 @@ pub const Ranges = struct {
     }
 };
 
-/// Every accepted arithmetic result is exact, rather than a modulo-32
-/// approximation. An unknown or overflowing range makes admission refuse it.
+/// Every accepted arithmetic result is exact for the Cartesian product of
+/// the operand intervals. The same rule proves comparisons used to prune
+/// branches. Admission refuses unknown or overflowing ranges.
 pub fn operation(tag: mir_mod.Inst.Tag, left: Interval, right: Interval) ?Interval {
     if (left.empty or right.empty) return .{ .min = 0, .max = 0, .empty = true };
     const a: u64 = left.min;
