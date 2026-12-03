@@ -54,22 +54,26 @@ fn classified_matrix(device: gpu.Device, base: UInt32, difference: UInt32) -> Bo
     ).unwrap()
     defer let left = device.upload(a.as_slice(), [rows, inner]).unwrap()
     defer let right = device.upload(b.as_slice(), [inner, columns]).unwrap()
-    defer let result = left.matmul(right).unwrap()
-    defer let host = gpu.download(result).unwrap()
-    for i in UInt64(0)..rows * columns {
-        let row = i / columns
-        let sign = if (row % 2) == ((i % columns) % 2) {
-            UInt32(0)
-        } else {
-            2147483648
-        }
-        let expected = if row < 2 {
-            UInt32(2143289344)
-        } else {
-            difference + sign
-        }
-        if host[i].to_bits() != expected {
-            return false
+    // This executes the same resident rectangular operands through both
+    // recordings during planning, then through the selected recording.
+    for _ in UInt64(0)..9 {
+        defer let result = left.matmul(right).unwrap()
+        defer let host = gpu.download(result).unwrap()
+        for i in UInt64(0)..rows * columns {
+            let row = i / columns
+            let sign = if (row % 2) == ((i % columns) % 2) {
+                UInt32(0)
+            } else {
+                2147483648
+            }
+            let expected = if row < 2 {
+                UInt32(2143289344)
+            } else {
+                difference + sign
+            }
+            if host[i].to_bits() != expected {
+                return false
+            }
         }
     }
     true

@@ -37,6 +37,25 @@ fn direct_count(sample: Float32, maximum: Float32) -> UInt32 {
     UInt32(count)
 }
 
+// A rejected comparison may select the other return, or exit the loop
+// before its first update. The resulting interval is [3, 6], so a replay
+// placeholder must respect its positive lower bound as well as the table size.
+fn positive_count(sample: Float32, maximum: Float32) -> Float32 {
+    var count = Float32(3.0)
+    while count < 6.0 {
+        if sample > maximum {
+            break
+        }
+        count += 1.0
+    }
+    count
+}
+
+fn indexed_after_failure(sample: Float32, maximum: Float32) -> UInt32 {
+    let value = sample * 0.5
+    weights[UInt64(positive_count(value, maximum)) - 3]
+}
+
 fn short_table(sample: Float32, maximum: Float32) -> UInt32 {
     let short = [UInt32(2), 3, 5, 7, 11, 13]
     short[UInt64(selected_count(sample, maximum))]
@@ -54,7 +73,7 @@ fn unknown_count(sample: Float32, maximum: Float32) -> UInt32 {
 
 fn main() -> Result[UInt8, gpu.GpuError] {
     let values = [9.0, 0.0, Float32.from_bits(1), Float32.from_bits(2143289344), -0.0]
-    let limits = [2.0, 1.25, 0.25, 2.0, -1.0]
+    let limits = [Float32(2.0), 1.25, 0.25, 2.0, -1.0]
     defer let device = gpu.Device.open()?
     defer let left = device.upload(values.as_slice(), [UInt64(5)])?
     defer let right = device.upload(limits.as_slice(), [UInt64(5)])?
@@ -71,6 +90,23 @@ fn main() -> Result[UInt8, gpu.GpuError] {
         if direct[i] != direct_count(values[i], limits[i]) {
             return .Ok(6)
         }
+    }
+    let small = [Float32.from_bits(1), Float32.from_bits(2), Float32.from_bits(4), Float32.from_bits(2155872256), 1.0, 0.0]
+    let thresholds = [Float32.from_bits(1), Float32.from_bits(0), Float32.from_bits(1), Float32.from_bits(2147483648), 0.25, -1.0]
+    defer let samples = device.upload(small.as_slice(), [UInt64(small.length())])?
+    defer let bounds = device.upload(thresholds.as_slice(), [UInt64(thresholds.length())])?
+    defer let after_failure = gpu.zip_with(samples, bounds, indexed_after_failure)?
+    defer let indexed = gpu.download(after_failure)?
+    for i in UInt64(0)..small.length() {
+        if indexed[i] != indexed_after_failure(small[i], thresholds[i]) {
+            return .Ok(7)
+        }
+    }
+    // Both products fail the native guard before entering positive_count.
+    // One subnormal unit halves to zero, so only exact replay reaches six.
+    // Two units halve to one, so that invocation stops at three.
+    if indexed[0] != weights[3] || indexed[1] != weights[0] {
+        return .Ok(8)
     }
     match gpu.zip_with(left, right, short_table) {
         Ok(unexpected) => {

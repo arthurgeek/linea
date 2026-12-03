@@ -19,7 +19,7 @@ const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_nan_observation.lin",
     "runtime/tests/gpu_runtime/numerical_arena.lin",
     "runtime/tests/gpu_runtime/numerical_values.lin",
-    "runtime/tests/gpu_runtime/numerical_reduce.lin",
+    "runtime/tests/gpu_runtime/numerical_irregular.lin",
     "runtime/tests/gpu_runtime/numerical_matmul.lin",
     "runtime/tests/gpu_runtime/numerical_control_flow.lin",
     "runtime/tests/gpu_runtime/numerical_pipeline.lin",
@@ -39,6 +39,10 @@ const programs = [_][]const u8{
 /// Execute through the actual driver, with mandatory hardware discovery.
 pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-language", "Execute Linea tensor programs on a real GPU");
+    const native_f64 = b.step("test-gpu-float64-native", "Require and exercise strict native Float64 tensor operations");
+    const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
+    wide.addArgs(&.{ "--", "--require-native" });
+    native_f64.dependOn(&wide.step);
     for (programs) |path| {
         const variants: usize = if (std.mem.endsWith(u8, path, "numerical_pipeline.lin")) 2 else 1;
         for (0..variants) |variant| {
