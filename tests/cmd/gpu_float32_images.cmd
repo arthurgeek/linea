@@ -11,6 +11,13 @@ two hardware profiles differ in their subnormal guarantee.
   >     grep -q 'OpExecutionMode .* RoundingModeRTE 32' "$profile.dis" || exit 1
   >     grep -q 'OpExecutionMode .* SignedZeroInfNanPreserve 32' "$profile.dis" || exit 1
   >     grep -q 'OpDecorate .* NoContraction' "$profile.dis" || exit 1
+  >     grep -q 'OpExecutionMode %linea_map LocalSize 64 1 1' "$profile.dis" || exit 1
+  >     grep -q 'OpExecutionMode %linea_map_32 LocalSize 32 1 1' "$profile.dis" || exit 1
+  >     grep -q 'OpExecutionMode %linea_map_128 LocalSize 128 1 1' "$profile.dis" || exit 1
+  >     for entry in linea_map linea_map_32 linea_map_128; do
+  >         grep -q "OpExecutionMode %$entry RoundingModeRTE 32" "$profile.dis" || exit 1
+  >         grep -q "OpExecutionMode %$entry SignedZeroInfNanPreserve 32" "$profile.dis" || exit 1
+  >     done
   > done
   $ grep -q 'OpExecutionMode .* DenormPreserve 32' preserve.dis
   $ if grep -q 'OpExecutionMode .* DenormPreserve 32' guarded.dis; then exit 1; fi

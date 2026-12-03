@@ -25,7 +25,8 @@ spirv.func @linea_matmul_classify() "None" {
   spirv.Store "Function" %failed, %false : i1
   %gid = spirv.mlir.addressof @global : !spirv.ptr<vector<3xi32>, Input>
   %ids = spirv.Load "Input" %gid : vector<3xi32>
-  %i = spirv.FunctionCall @linea_dispatch_index(%ids) : (vector<3xi32>) -> i32
+  %local_width = spirv.Constant 64 : i32
+  %i = spirv.FunctionCall @linea_dispatch_index(%ids, %local_width) : (vector<3xi32>, i32) -> i32
   %lane = spirv.UMod %i, %width : i32
   %leader = spirv.IEqual %lane, %zero : i32
   %rejected = spirv.mlir.addressof @matrix_rejected : !spirv.ptr<i32, Workgroup>

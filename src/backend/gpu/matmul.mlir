@@ -9,7 +9,8 @@
     %three = spirv.Constant 3 : i32
     %gid = spirv.mlir.addressof @global : !spirv.ptr<vector<3xi32>, Input>
     %ids = spirv.Load "Input" %gid : vector<3xi32>
-    %i = spirv.FunctionCall @linea_dispatch_index(%ids) : (vector<3xi32>) -> i32
+    %local_width = spirv.Constant 64 : i32
+    %i = spirv.FunctionCall @linea_dispatch_index(%ids, %local_width) : (vector<3xi32>, i32) -> i32
     %pc = spirv.mlir.addressof @count : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>
     %np = spirv.AccessChain %pc[%z] : !spirv.ptr<!spirv.struct<(i32 [0], i32 [4], i32 [8], i32 [12])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
     %n = spirv.Load "PushConstant" %np : i32

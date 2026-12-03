@@ -34,4 +34,4 @@
     spirv.Return
   }
   spirv.EntryPoint "GLCompute" @ENTRY, @element_global, @dispatch_groups
-  spirv.ExecutionMode @ENTRY "LocalSize", 64, 1, 1
+  spirv.ExecutionMode @ENTRY "LocalSize", @LOCAL_WIDTH, 1, 1

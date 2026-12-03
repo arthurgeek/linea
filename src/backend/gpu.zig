@@ -948,24 +948,32 @@ fn writeReplayWrapper(w: *std.Io.Writer, root: FunctionId, signature: Elementwis
     try w.writeAll("    }\n");
 }
 
-fn writeEntryTemplate(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8, word: Word) !void {
-    return writeBoundEntry(gpa, w, template, name, Bindings.homogeneous(word));
-}
+const elementwise_widths = [_]struct { width: []const u8, suffix: []const u8 }{
+    .{ .width = "64", .suffix = "" },
+    .{ .width = "32", .suffix = "_32" },
+    .{ .width = "128", .suffix = "_128" },
+};
 
-fn writeBoundEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8, bindings: Bindings) !void {
+fn writeBoundEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const u8, name: []const u8, symbol: []const u8, bindings: Bindings) !void {
     const calls = try std.mem.replaceOwned(u8, gpa, template, "spirv.FunctionCall @ROOT", "func.call @ROOT");
     defer gpa.free(calls);
-    const entry = try std.mem.replaceOwned(u8, gpa, calls, "@ROOT", name);
-    defer gpa.free(entry);
-    try bindings.write(w, entry);
+    const body = try std.mem.replaceOwned(u8, gpa, calls, "@ROOT", name);
+    defer gpa.free(body);
+    for (elementwise_widths) |variant| {
+        const entry_name = try std.fmt.allocPrint(gpa, "@{s}{s}", .{ symbol, variant.suffix });
+        defer gpa.free(entry_name);
+        const entry = try std.mem.replaceOwned(u8, gpa, body, "@ENTRY", entry_name);
+        defer gpa.free(entry);
+        const sized = try std.mem.replaceOwned(u8, gpa, entry, "@LOCAL_WIDTH", variant.width);
+        defer gpa.free(sized);
+        try bindings.write(w, sized);
+    }
 }
 
 fn writeOuterEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, body: []const u8, symbol: []const u8, indices: []const u8, bindings: Bindings) !void {
-    const named = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/outer.mlir"), "@ENTRY", symbol);
-    defer gpa.free(named);
-    const indexed = try std.mem.replaceOwned(u8, gpa, named, "    // LOAD_INDICES", indices);
+    const indexed = try std.mem.replaceOwned(u8, gpa, @embedFile("gpu/outer.mlir"), "    // LOAD_INDICES", indices);
     defer gpa.free(indexed);
-    try writeBoundEntry(gpa, w, indexed, body, bindings);
+    try writeBoundEntry(gpa, w, indexed, body, symbol, bindings);
 }
 
 /// An unavailable device profile writes nothing. Its caller can preserve a
@@ -1100,10 +1108,10 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         const map_entry = if (replay) "@linea_replayed_kernel" else entry;
         if (kind == .reduce) {
             try reduction.write(w, entry, if (native_entry) .staged_prefetch else .staged);
-            try writeEntryTemplate(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry, .narrow);
+            try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), map_entry, "linea_uniform", Bindings.homogeneous(.narrow));
         }
         switch (kind.base()) {
-            .map => try writeEntryTemplate(gpa, w, @embedFile("gpu/map.mlir"), map_entry, .narrow),
+            .map => try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), map_entry, "linea_map", Bindings.homogeneous(.narrow)),
             .reduce, .zip_words => try writeBinaryEntries(gpa, w, map_entry, Bindings.homogeneous(.narrow)),
             else => unreachable,
         }
@@ -1116,20 +1124,31 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             .matmul => &.{"linea_matmul"},
             else => unreachable,
         };
-        for (entries) |symbol| try arithmetic.writeModes(w, profile, symbol);
+        for (entries) |symbol| {
+            if (std.mem.eql(u8, symbol, "linea_reduce") or std.mem.eql(u8, symbol, "linea_matmul")) {
+                try arithmetic.writeModes(w, profile, symbol);
+            } else {
+                for (elementwise_widths) |variant| {
+                    const variant_name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ symbol, variant.suffix });
+                    defer gpa.free(variant_name);
+                    try arithmetic.writeModes(w, profile, variant_name);
+                }
+            }
+        }
     }
     try w.writeAll(if (staged) "  }\n}\n" else "}\n");
     return true;
 }
 
 fn writeBinaryEntries(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, bindings: Bindings) !void {
-    try writeBoundEntry(gpa, w, @embedFile("gpu/zip.mlir"), entry, bindings);
-    try writeOuterEntry(gpa, w, entry, "@linea_outer_words",
+    try writeBoundEntry(gpa, w, @embedFile("gpu/zip.mlir"), entry, "linea_zip", bindings);
+    try writeOuterEntry(gpa, w, entry, "linea_outer_words",
         \\    %column = spirv.CompositeExtract %ids[0 : i32] : vector<3xi32>
         \\    %row = spirv.CompositeExtract %ids[1 : i32] : vector<3xi32>
     , bindings);
-    try writeOuterEntry(gpa, w, entry, "@linea_outer_words_flat",
-        \\    %index = spirv.FunctionCall @linea_dispatch_index(%ids) : (vector<3xi32>) -> i32
+    try writeOuterEntry(gpa, w, entry, "linea_outer_words_flat",
+        \\    %local_width = spirv.Constant @LOCAL_WIDTH : i32
+        \\    %index = spirv.FunctionCall @linea_dispatch_index(%ids, %local_width) : (vector<3xi32>, i32) -> i32
         \\    %column = spirv.UMod %index, %width : i32
         \\    %row = spirv.UDiv %index, %width : i32
     , bindings);
@@ -1139,6 +1158,14 @@ fn writeWideModes(w: *std.Io.Writer, entry: []const u8, converts: bool) !void {
     for ([_][]const u8{ "SignedZeroInfNanPreserve", "RoundingModeRTE", "DenormPreserve" }) |mode| {
         try w.print("  spirv.ExecutionMode @{s} \"{s}\", 64\n", .{ entry, mode });
         if (converts) try w.print("  spirv.ExecutionMode @{s} \"{s}\", 32\n", .{ entry, mode });
+    }
+}
+
+fn writeWideElementwiseModes(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: []const u8, converts: bool) !void {
+    for (elementwise_widths) |variant| {
+        const variant_name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ entry, variant.suffix });
+        defer gpa.free(variant_name);
+        try writeWideModes(w, variant_name, converts);
     }
 }
 
@@ -1220,16 +1247,16 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
         if (binary) {
             if (kind == .reduce_f64) {
                 try reduction.writeFor(w, entry, .staged, .wide);
-                try writeEntryTemplate(gpa, w, @embedFile("gpu/uniform_map.mlir"), entry, .wide);
+                try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), entry, "linea_uniform", Bindings.homogeneous(.wide));
                 try writeWideModes(w, "linea_reduce", false);
-                try writeWideModes(w, "linea_uniform", false);
+                try writeWideElementwiseModes(gpa, w, "linea_uniform", false);
             }
             try writeBinaryEntries(gpa, w, entry, bindings);
             for ([_][]const u8{ "linea_zip", "linea_outer_words", "linea_outer_words_flat" }) |symbol|
-                try writeWideModes(w, symbol, plan.mixed_conversion);
+                try writeWideElementwiseModes(gpa, w, symbol, plan.mixed_conversion);
         } else {
-            try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), entry, bindings);
-            try writeWideModes(w, "linea_map", plan.mixed_conversion);
+            try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), entry, "linea_map", bindings);
+            try writeWideElementwiseModes(gpa, w, "linea_map", plan.mixed_conversion);
         }
     }
     try w.writeAll("  }\n}\n");

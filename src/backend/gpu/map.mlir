@@ -1,8 +1,9 @@
-  spirv.func @linea_map() "None" {
+  spirv.func @ENTRY() "None" {
     %z = spirv.Constant 0 : i32
     %gid = spirv.mlir.addressof @global : !spirv.ptr<vector<3xi32>, Input>
     %ids = spirv.Load "Input" %gid : vector<3xi32>
-    %i = spirv.FunctionCall @linea_dispatch_index(%ids) : (vector<3xi32>) -> i32
+    %local_width = spirv.Constant @LOCAL_WIDTH : i32
+    %i = spirv.FunctionCall @linea_dispatch_index(%ids, %local_width) : (vector<3xi32>, i32) -> i32
     %pc = spirv.mlir.addressof @count : !spirv.ptr<!spirv.struct<(i32 [0])>, PushConstant>
     %np = spirv.AccessChain %pc[%z] : !spirv.ptr<!spirv.struct<(i32 [0])>, PushConstant>, i32 -> !spirv.ptr<i32, PushConstant>
     %n = spirv.Load "PushConstant" %np : i32
@@ -23,5 +24,5 @@
     }
     spirv.Return
   }
-  spirv.EntryPoint "GLCompute" @linea_map, @global, @dispatch_groups
-  spirv.ExecutionMode @linea_map "LocalSize", 64, 1, 1
+  spirv.EntryPoint "GLCompute" @ENTRY, @global, @dispatch_groups
+  spirv.ExecutionMode @ENTRY "LocalSize", @LOCAL_WIDTH, 1, 1
