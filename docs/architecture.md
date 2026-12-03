@@ -3215,9 +3215,9 @@ object without an invalid bit pattern. A prepared elementwise pipeline
 holds observations of its inputs and one certified callable; it has no
 output allocation or pending native state. Completion consumes the
 plan, produces the final tensor in the left input's allocation domain
-and validates its shape. A typed elementwise expression composes independently
-declared map and zip stages over its input elements. Instance discovery resolves
-the stage calls to concrete functions, and the backend admits that entire
+and validates its shape. A named function or captureless lambda can compose
+ordinary numerical functions over its input elements. Instance discovery
+resolves the calls to concrete functions, and the backend admits the entire
 call graph as one body. Its intermediate values remain local to each invocation.
 
 Tensor download allocates its owned host snapshot in the runtime. The

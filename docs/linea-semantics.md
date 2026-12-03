@@ -7593,12 +7593,10 @@ and launch limits apply.
 observations of the inputs. Preparation may report a shape or admission
 error. It allocates no output and submits no work. `complete()` consumes
 the pipeline, dispatches the prepared callable and returns a completed
-tensor or a device error. An elementwise expression joins typed input elements
-with static `MapStage` and `ZipStage` implementations. Each stage consumes the
-value returned by its input expression. `body()` produces one ordinary
-callable whose complete reachable graph is subject to device admission.
-The stages run in the same invocation, and only its result becomes part
-of the output tensor.
+tensor or a device error. A named function or captureless lambda can compose
+ordinary functions inside the device invocation. Admission checks its entire
+reachable call graph. Each invocation stores only the final result in the
+output tensor.
 
 `gpu.download` copies a resident tensor's elements to an independently owned
 host vector of their original type. `gpu.download_into` replaces an exclusively

@@ -30,9 +30,8 @@ pipeline observes both inputs and carries an admitted kernel identity. It
 allocates no device storage. Completion consumes the plan, starts one
 submission and returns a completed value or error. A named function or a
 captureless lambda can call several ordinary functions in one invocation.
-An expression can also combine typed column and row inputs using static map
-and zip stages and submit the resulting callable through the same admission
-path. Intermediate values stay within the invocation. Existing eager
+Admission checks the complete call graph. Intermediate values stay within
+the invocation, and only the final result becomes a tensor element. Existing eager
 operations combine preparation and completion at the original call boundary.
 
 ## Consequences
@@ -58,6 +57,5 @@ the same type, so the type cannot name the selected body. Generic brackets
 accept types and UInt64 lengths. They cannot express a function-valued
 parameter. Returning a lambda that captures the function argument requires
 a closure environment, which the bare device callable does not carry.
-The stage types preserve identity for the expression API. A captureless
-lambda that names its callees gives device admission the same graph without
-a stage declaration.
+A captureless lambda names its callees directly, so device admission can
+follow the ordinary call graph.

@@ -20,60 +20,15 @@ fn transform(value: Float32) -> UInt32 {
 }
 
 fn negative_bits(value: UInt32) -> UInt32 {
-    if value >= 2147483648 { value } else { 0 }
+    if value >= 2147483648 {
+        value
+    } else {
+        0
+    }
 }
 
 fn composed(column: Float32, row: Float32) -> UInt32 {
     negative_bits(transform(pair_value(column, row)))
-}
-
-struct Difference {}
-struct DifferenceBits {}
-struct NegativeBits {}
-struct HostStage {}
-
-impl gpu.ZipStage for Difference {
-    type Left = Float32
-    type Right = Float32
-    type Output = Float32
-
-    fn apply(sink left: Float32, sink right: Float32) -> Float32 {
-        pair_value(left, right)
-    }
-}
-
-impl gpu.MapStage for DifferenceBits {
-    type Input = Float32
-    type Output = UInt32
-
-    fn apply(sink value: Float32) -> UInt32 {
-        transform(value)
-    }
-}
-
-impl gpu.MapStage for NegativeBits {
-    type Input = UInt32
-    type Output = UInt32
-
-    fn apply(sink value: UInt32) -> UInt32 {
-        negative_bits(value)
-    }
-}
-
-impl gpu.MapStage for HostStage {
-    type Input = Float32
-    type Output = UInt32
-
-    fn apply(sink value: Float32) -> UInt32 {
-        io.println("host-only stage").unwrap()
-        value.to_bits()
-    }
-}
-
-fn expression_body() -> fn(column: Float32, row: Float32) -> UInt32 {
-    let expression = gpu.column().zip(gpu.row(), gpu.stage[Difference]())
-        .map(gpu.stage[DifferenceBits]()).map(gpu.stage[NegativeBits]())
-    expression.body()
 }
 
 fn check_outer(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
@@ -97,12 +52,13 @@ fn check_outer(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
             }
         }
     }
-    let refused = gpu.column().map(gpu.stage[HostStage]())
-    match gpu.prepare_outer(x, y, refused.body()) {
+    match gpu.prepare_outer(x, y, |column, row| host_only(column, row)) {
         Ok(_) => return .Ok(false),
-        Err(error) => if error != .UnsupportedFunction { return .Ok(false) },
+        Err(error) => if error != .UnsupportedFunction {
+            return .Ok(false)
+        },
     }
-    let plan = gpu.prepare_outer(x, y, expression_body())?
+    let plan = gpu.prepare_outer(x, y, |column, row| negative_bits(transform(pair_value(column, row))))?
     defer let fused = plan.complete()?
     defer let fused_values = gpu.download(fused)?
     for row in UInt64(0)..rows.length() {
@@ -122,9 +78,7 @@ fn check_outer(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     defer let tall_axis = device.upload(tall.as_slice(), [tall.length()])?
     defer let tall_grid = gpu.outer_map(x, tall_axis, pair_bits)?
     defer let tall_result = gpu.download(tall_grid)?
-    if tall_grid.dimensions() != [tall.length(), cols.length()] ||
-        tall_result.length() != tall.length() * cols.length() ||
-        tall_result[tall_result.length() - 1] != pair_bits(cols[2], tall[65536]) {
+    if tall_grid.dimensions() != [tall.length(), cols.length()] || tall_result.length() != tall.length() * cols.length() || tall_result[tall_result.length() - 1] != pair_bits(cols[2], tall[65536]) {
         return .Ok(false)
     }
     let none: [Float32; 0] = []

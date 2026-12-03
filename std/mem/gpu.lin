@@ -526,8 +526,6 @@ internal fn _gpu_reducer(body: fn(left: Float32, right: Float32) -> Float32) -> 
 internal trait GpuElement: Release + Copyable {
     fn _gpu_size(permit: _GpuPermit) -> UInt64
 
-    fn _gpu_value(self: Self) -> Self where carries()
-
     fn _gpu_bits(self: Self, permit: _GpuPermit) -> UInt64
 
     fn _gpu_matrix(permit: _GpuPermit) -> GpuKernel
@@ -536,10 +534,6 @@ internal trait GpuElement: Release + Copyable {
 impl GpuElement for Float32 {
     fn _gpu_size(_permit: _GpuPermit) -> UInt64 {
         4
-    }
-
-    fn _gpu_value(self: Self) -> Self {
-        self
     }
 
     fn _gpu_bits(self: Self, _permit: _GpuPermit) -> UInt64 {
@@ -556,10 +550,6 @@ impl GpuElement for UInt32 {
         4
     }
 
-    fn _gpu_value(self: Self) -> Self {
-        self
-    }
-
     fn _gpu_bits(self: Self, _permit: _GpuPermit) -> UInt64 {
         UInt64(self)
     }
@@ -572,10 +562,6 @@ impl GpuElement for UInt32 {
 impl GpuElement for Float64 {
     fn _gpu_size(_permit: _GpuPermit) -> UInt64 {
         8
-    }
-
-    fn _gpu_value(self: Self) -> Self {
-        self
     }
 
     fn _gpu_bits(self: Self, _permit: _GpuPermit) -> UInt64 {
@@ -619,10 +605,6 @@ internal fn _gpu_reducer_f64(body: fn(left: Float64, right: Float64) -> Float64)
 
 internal fn _gpu_binary[I: GpuElement, T: GpuPairOutput[I]](body: fn(left: I, right: I) -> T where carries()) -> GpuKernel {
     T._gpu_binary(body, .{ seal = 0 })
-}
-
-internal fn _gpu_value[T: GpuElement](value: T) -> T where carries() {
-    T._gpu_value(value)
 }
 
 internal fn _gpu_size[T: GpuElement]() -> UInt64 {
