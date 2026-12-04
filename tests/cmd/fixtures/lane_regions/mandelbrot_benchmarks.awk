@@ -5,7 +5,7 @@ function symbol(line) {
     return ""
 }
 
-function check(name, expected, start, first, last, current, next_symbol, i, packed, scalar) {
+function check(name, expected, start, first, last, current, next_symbol, i, packed, recurrence, color) {
     start = "@\"source.\\22" name "\\22\""
     if (!defined[start]) {
         print "missing benchmark entry: " name > "/dev/stderr"
@@ -18,7 +18,8 @@ function check(name, expected, start, first, last, current, next_symbol, i, pack
     while (first <= last) {
         current = queue[first++]
         packed += divergent[current]
-        scalar += current == "@source.fractal.escape_rounds"
+        recurrence += current == "@source.fractal.escape_rounds"
+        color += current == "@source.visible_color"
         for (i = 1; i <= edges[current]; ++i) {
             next_symbol = target[current, i]
             if (visited[next_symbol] != walk && defined[next_symbol]) {
@@ -27,7 +28,7 @@ function check(name, expected, start, first, last, current, next_symbol, i, pack
             }
         }
     }
-    if ((packed > 0) == expected && (expected || scalar))
+    if ((packed > 0) == expected && recurrence && color)
         return 1
     print "unexpected numerical call path: " name > "/dev/stderr"
     return 0
@@ -55,15 +56,24 @@ function find_callee(start, pattern, need_divergence, first, last, current, next
     return ""
 }
 
+function color_path(tile, color, recurrence, numerical) {
+    color = find_callee(tile, "^@source[.]" color "$", 0)
+    if (color == "")
+        return 0
+    numerical = find_callee(color, "^@source[.]fractal[.]" recurrence "$", 0)
+    return find_callee(numerical, "^@source[.]fractal[.]escape_rounds$", 0) != ""
+}
+
 function check_window_worker(entry, name, worker, regular, periodic, regular_packed, periodic_packed, packed, scalar) {
     for (worker in defined) {
         if (worker !~ ("^@source[.]" name "([.]instance[0-9]+)?$"))
             continue
         if (!find_callee(entry, "^" worker "$", 0))
             continue
-        regular = find_callee(worker, "^@source[.]escape_tile([.]instance[0-9]+)?$", 0)
-        periodic = find_callee(worker, "^@source[.]escape_tile_periodic([.]instance[0-9]+)?$", 0)
-        if (regular == "" || periodic == "")
+        regular = find_callee(worker, "^@source[.]visible_tile([.]instance[0-9]+)?$", 0)
+        periodic = find_callee(worker, "^@source[.]periodic_tile([.]instance[0-9]+)?$", 0)
+        if (!color_path(regular, "visible_color", "visible_escape_rounds") ||
+            !color_path(periodic, "periodic_color", "visible_escape_rounds_periodic"))
             continue
         regular_packed = find_callee(regular, "^@linea[.]lanes[.]", 1) != ""
         periodic_packed = find_callee(periodic, "^@linea[.]lanes[.]", 1) != ""
@@ -71,9 +81,9 @@ function check_window_worker(entry, name, worker, regular, periodic, regular_pac
         scalar = scalar || (!regular_packed && !periodic_packed)
     }
     if (!packed)
-        print name " does not reach both packed escape recurrences" > "/dev/stderr"
+        print name " does not reach both color paths with packed recurrence" > "/dev/stderr"
     if (!scalar)
-        print name " does not reach both ordinary escape recurrences" > "/dev/stderr"
+        print name " does not reach both ordinary color paths and their shared recurrence" > "/dev/stderr"
     return packed && scalar
 }
 
