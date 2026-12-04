@@ -1864,16 +1864,20 @@ reports successful completion. Linux sanitizer CI runs the focused suite.
 On macOS 27.0 both Apple and Nix Clang ThreadSanitizer binaries exited
 139 before a standalone pthread smoke test entered application code.
 
-The production GPU reuse harness from commit `4163b15a` passed five
-ThreadSanitizer runs on AArch64 Ubuntu 24.04 with kernel 6.8.0-147.
-Each run completed 164 cases, for 820 total with zero sanitizer reports.
-The local run compiled the runtime objects with cached Zig 0.16.0 and
-linked the harness with Clang 21.1.8 using the repository's sanitizer
-flags and pinned Vulkan headers. It verified the linked ThreadSanitizer
-instrumentation and enabled halt on error for both ThreadSanitizer and
-UndefinedBehaviorSanitizer. This direct build used the same harness
-invocation (`--reuse-stress`) as `test-gpu-reuse` because the offline
-guest lacked dependencies for the complete development shell.
+The GPU reuse harness at signed commit `74409c06` passed five runs on
+AArch64 Ubuntu 24.04 with kernel `6.8.0-134-generic`. Each run passed 177
+cases, for 885 total with zero sanitizer reports. The harness exercises
+dependent submissions, measured workgroup selection, matrix planning and
+recording and completion-worker reuse.
+
+The offline Nix shell began building uncached dependencies and exceeded
+the 25-second probe. The direct build used cached Zig 0.16.0 for runtime
+objects, Clang 21.1.8 for the harness and link, pinned Vulkan headers,
+and the repository's
+thread, undefined, integer, implicit-conversion, local-bounds and
+nullability sanitizer flags with `LINEA_SANITIZED=1`. The run verified
+both sanitizer runtimes in the binary and enabled halt on error for each.
+It invoked the same `--reuse-stress` harness as `test-gpu-reuse`.
 
 With the earlier threshold-based runtime, the native 1920 × 1536 Mandelbrot window
 presented 119.85–120.02 newly computed frames per second with display
