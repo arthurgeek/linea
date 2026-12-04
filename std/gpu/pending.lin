@@ -2,6 +2,31 @@ import std.mem
 import std.tensor
 import std.testing
 
+internal trait PendingMapBody {
+    type Input
+    type Output
+
+    fn select_pending_map(self: Self) -> tensor.DeviceMap
+}
+
+default impl[B: tensor.MapBody] PendingMapBody for B {
+    type Input = B.Element
+    type Output = B.Element
+
+    fn select_pending_map(self: Self) -> tensor.DeviceMap {
+        tensor._device_map(self)
+    }
+}
+
+impl[I: Element, O: Element] PendingMapBody for fn(value: I) -> O where carries() {
+    type Input = I
+    type Output = O
+
+    fn select_pending_map(self: Self) -> tensor.DeviceMap {
+        .{ kernel = mem._gpu_unary_typed(self), uniform = 0.0, uses_uniform = false }
+    }
+}
+
 /// A queued tensor operation that still owns its unpublished result.
 @(opaque, linear)
 struct Pending[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64] {
@@ -12,15 +37,15 @@ struct Pending[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64] {
 
 impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank] {
     /// Queue a map that reads this result on its device.
-    pub fn then_map[B: tensor.MapBody](sink self: Self, body: B) -> Result[Self, GpuError] where B.Element == T, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+    pub fn then_map[B: PendingMapBody](sink self: Self, body: B) -> Result[Pending[R, B.Output, rank], GpuError] where B.Input == T, B.Output: Element, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
         let Pending { job, shape, inputs } = self
-        let selected = tensor._device_map(body)
+        let selected = body.select_pending_map()
         let kernel = copy(selected.kernel)
         if !kernel.is_available() {
             job.release()
             return .Err(.UnsupportedFunction)
         }
-        match job._then_map(kernel, selected.uses_uniform, selected.uniform, mem._gpu_size[T]()) {
+        match job._then_map(kernel, selected.uses_uniform, selected.uniform, mem._gpu_size[T](), mem._gpu_size[B.Output]()) {
             Ok(next) => .Ok(.{ job = next, shape, inputs }),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -64,11 +89,11 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Release for Pending
 }
 
 /// Submit an ordinary numerical map and keep its result on the device.
-pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: tensor.MapBody](
+pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: PendingMapBody](
     input: tensor.Tensor[T, rank, Resident[R, T]],
     body: B,
-) -> Result[Pending[R, T, rank], GpuError] where B.Element == T, carries(.Ok.job: input) {
-    let selected = tensor._device_map(body)
+) -> Result[Pending[R, B.Output, rank], GpuError] where B.Input == T, B.Output: Element, carries(.Ok.job: input) {
+    let selected = body.select_pending_map()
     let kernel = copy(selected.kernel)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
@@ -77,7 +102,7 @@ pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: ten
     let pending = if selected.uses_uniform {
         mem.GpuJob._uniform((*storage).buffer, kernel, selected.uniform)
     } else {
-        mem.GpuJob._start((*storage).buffer, kernel, mem._gpu_size[T]())
+        mem.GpuJob._start_typed((*storage).buffer, kernel, mem._gpu_size[T](), mem._gpu_size[B.Output]())
     }
     match pending {
         Ok(job) => .Ok(.{ job, shape = input.dimensions(), inputs = .{} }),

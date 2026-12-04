@@ -12,6 +12,10 @@ fn mix(left: Float32, right: UInt32) -> UInt32 {
     }
 }
 
+fn signed(value: UInt32) -> Int32 {
+    Int32(value % 64) - 32
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     defer let other_device = gpu.Device.open()?
@@ -34,10 +38,11 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     let right = right_arena.handle().upload(right_values.as_slice(), [UInt64(1), 2])?
     let mapped = gpu.submit_map(left, increment)?
     let zipped = mapped.then_zip(right, mix)?
-    let complete = zipped.wait()?
+    let converted = zipped.then_map(signed)?
+    let complete = converted.wait()?
     &right_arena.reset()?
     defer let actual = gpu.download(complete)?
-    if actual.length() != 2 || actual[0] != 42 || actual[1] != 22 {
+    if actual.length() != 2 || actual[0] != 10 || actual[1] != -10 {
         return .Ok(2)
     }
     &left_arena.reset()?
@@ -57,7 +62,7 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     let empty_right: [UInt32; 0] = []
     defer let left_empty = device.upload(empty_left.as_slice(), [UInt64(0)])?
     defer let right_empty = device.upload(empty_right.as_slice(), [UInt64(0)])?
-    let empty_pending = gpu.submit_map(left_empty, increment)?.then_zip(right_empty, mix)?
+    let empty_pending = gpu.submit_map(left_empty, increment)?.then_zip(right_empty, mix)?.then_map(signed)?
     defer let empty_output = empty_pending.wait()?
     defer let empty = gpu.download(empty_output)?
     .Ok(

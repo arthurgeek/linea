@@ -81,6 +81,44 @@ fn narrow(value: Float64) -> Float32 {
     Float32(value)
 }
 
+fn check_pending_words(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let values = [Float32(4.0), -6.0, Float32.from_bits(2)]
+    defer let input = device.upload(values.as_slice(), [values.length()])?
+    defer let encoded = gpu.submit_map(input, encode)?.wait()?
+    defer let bits = gpu.download(encoded)?
+    .Ok(bits.length() == 3 && bits[0] == 1073741824 && bits[1] == 3225419776 && bits[2] == 1)
+}
+
+fn check_pending_widths(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let values = [Float32(4.0), -6.0, Float32.from_bits(2)]
+    defer let input = device.upload(values.as_slice(), [UInt64(1), values.length()])?
+    defer let widened = gpu.submit_map(input, widen)?.wait()?
+    defer let wide = gpu.download(widened)?
+    if widened.dimensions() != [UInt64(1), 3] || wide.length() != 3 {
+        return .Ok(false)
+    }
+    let expected = [Float64(4.0), -6.0, Float64.from_bits(3940649673949184000)]
+    for i in UInt64(0)..expected.length() {
+        if wide[i].to_bits() != expected[i].to_bits() {
+            return .Ok(false)
+        }
+    }
+    let identity: fn(value: Float32) -> Float32 where carries() = |value| value
+    let pending = gpu.submit_map(input, identity)?
+    let expanded = pending.then_map(widen)?
+    defer let narrowed = expanded.then_map(narrow)?.wait()?
+    defer let actual = gpu.download(narrowed)?
+    if narrowed.dimensions() != [UInt64(1), 3] || actual.length() != 3 {
+        return .Ok(false)
+    }
+    for i in UInt64(0)..values.length() {
+        if actual[i].to_bits() != values[i].to_bits() {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
 fn add_mixed(left: Float64, right: Float32) -> Float64 {
     left + Float64(right)
 }
@@ -154,6 +192,9 @@ fn check_direct_precision(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
 }
 
 fn check_mixed_precision(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    if !check_pending_widths(device)? {
+        return .Ok(false)
+    }
     let narrow_values = [-0.0, Float32.from_bits(1), Float32.from_bits(2), Float32.from_bits(2139095041)]
     let wide_values = [Float64(-0.0), Float64.from_bits(3931642474694443008), Float64.from_bits(3931642474694443009), Float64.from_bits(9221120237041090561)]
     defer let left = device.upload(wide_values.as_slice(), [wide_values.length()])?
@@ -192,6 +233,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     }
     if !check_unsigned_conversions(device)? {
         return .Ok(7)
+    }
+    if !check_pending_words(device)? {
+        return .Ok(8)
     }
     let reals = [-0.0, 4.0, Float32.from_bits(3)]
     let words = [UInt32(0), 1065353216, UInt32.max]

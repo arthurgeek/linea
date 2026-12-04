@@ -514,9 +514,14 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         _gpu_job(output, handle)
     }
 
-    internal fn _then_map(sink self: Self, kernel: GpuKernel, uses_uniform: Bool, uniform: Float32, element_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+    internal fn _then_map(sink self: Self, kernel: GpuKernel, uses_uniform: Bool, uniform: Float32, source_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+        let count = self.output._bytes() / source_bytes
+        if count > UInt64.max / result_bytes {
+            self.release()
+            return .Err(-75)
+        }
         let GpuJob { handle, output: previous } = self
-        let next = match previous.sized_like(previous._bytes()) {
+        let next = match previous.sized_like(count * result_bytes) {
             Ok(buffer) => buffer,
             Err(code) => {
                 linea_gpu_submission_drop(handle)
@@ -529,7 +534,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         } else {
             0
         }
-        let submitted = linea_gpu_map_after(handle, gpu_identity(previous), gpu_identity(next), kernel.handle, previous._bytes() / element_bytes, uniform_flag, UInt64(uniform.to_bits()))
+        let submitted = linea_gpu_map_after(handle, gpu_identity(previous), gpu_identity(next), kernel.handle, count, uniform_flag, UInt64(uniform.to_bits()))
         if submitted < 0 {
             linea_gpu_submission_drop(handle)
         }
