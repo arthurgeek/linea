@@ -307,20 +307,25 @@ supported paired schedule. Static gathers account for their narrowed offset
 once, and an original offset used only by replaced addresses is omitted.
 For a complete private numerical array result, the emitter proves that the
 result slot is unobserved until the selected loop overwrites its full
-extent. A verified finite initializer whose writes stay private can be
-removed on this path. A conditional result can share its eventual slot
-when every source address use belongs to a direct initializer or the
-dominating transfer. Every destination observation must follow that transfer.
+extent. Initializer removal requires a reusable callee proof that every
+reachable operation is non-failing and uses only scalar values and private
+storage. Its sole backward edge, if any, must advance the counter of a
+MIR-verified constant-bound index loop. A conditional result can share its
+eventual slot when every source address use belongs to a direct initializer
+or the dominating transfer. Every destination observation must follow that
+transfer.
 
 A checked terminal copy into an exclusive view can use its proved contiguous
 prefix and replace the traversal with one guarded byte copy after production.
 The extent and descriptor overlap guards run before the copy. A complete
 transparent producer can receive the guarded view address through its ordinary
 result ABI when the destination also satisfies alignment and disjointness
-from the producer's incoming storage. The emitter proves each producer once
-and shares the answer with its call sites. The original traversal supplies
-ordered checks when a guard fails. Partial copies preserve all computation
-and checks in the original producer.
+from the producer's incoming storage. The complete overwrite must be
+non-failing, and any skipped setup must be unable to fail or alter the
+array being copied. The emitter proves each producer once and shares the
+answer with its call sites. The original traversal supplies ordered checks
+when a guard fails. Partial copies preserve all computation and checks in
+the original producer.
 
 The same planner-selected
 width applies to each of the two independent recurrences.

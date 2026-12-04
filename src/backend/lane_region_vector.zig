@@ -1,6 +1,7 @@
 //! Explicit vector entry code for independently admitted source loop regions.
 const std = @import("std");
 const mir = @import("../mir/mir.zig");
+const control_flow = @import("../mir/control_flow.zig");
 const regions = @import("lane_regions.zig");
 const lanes = @import("lane_functions.zig");
 const bulk = @import("bulk.zig");
@@ -191,9 +192,11 @@ pub const Index = struct {
     /// Compute each producer's information once for both its definition
     /// and every call site that can supply the caller's destination.
     pub fn planReturnedArrays(self: *Index, gpa: Allocator, module: *const mir.Module) !void {
+        var initializers: InitializerProofs = .empty;
+        defer initializers.deinit(gpa);
         var owners = self.first.keyIterator();
         while (owners.next()) |owner| {
-            if (try returnedArraySlot(gpa, module, owner.*, self)) |proof|
+            if (try returnedArraySlot(gpa, module, owner.*, self, &initializers)) |proof|
                 try self.returned_arrays.put(gpa, owner.*, proof);
         }
     }
@@ -236,7 +239,7 @@ pub const ReturnedArray = struct {
     initializer: ?struct { call: mir.InstId, transfer: mir.InstId } = null,
 };
 
-fn returnedArraySlot(gpa: Allocator, module: *const mir.Module, function: mir.FunctionId, index: *const Index) Allocator.Error!?ReturnedArray {
+fn returnedArraySlot(gpa: Allocator, module: *const mir.Module, function: mir.FunctionId, index: *const Index, initializers: *InitializerProofs) Allocator.Error!?ReturnedArray {
     var selections = index.of(function);
     if (selections.row == null or module.exportedNameOf(function) != null) return null;
     const f = module.functionOf(function);
@@ -269,8 +272,9 @@ fn returnedArraySlot(gpa: Allocator, module: *const mir.Module, function: mir.Fu
     }
     const whole = coverage orelse return null;
     var destination: ReturnedArray = .{ .slot = result };
-    var flow = try @import("../mir/control_flow.zig").analyze(gpa, f);
+    var flow = try control_flow.analyze(gpa, f);
     defer flow.deinit(gpa);
+    if (!flow.dominates(whole.region.header, whole.region.exit)) return null;
     for (flow.reversePostorder()) |block| {
         const term = f.terminatorOf(block);
         if (f.tagOf(term) == .ret and !flow.dominates(whole.region.exit, block)) return null;
@@ -289,8 +293,13 @@ fn returnedArraySlot(gpa: Allocator, module: *const mir.Module, function: mir.Fu
                     if (f.tagOf(init) == .call and f.callOf(init).initializes == id and
                         !module.isExternal(f.callOf(init).func))
                     {
-                        if (destination.initializer == null and try privateInitializer(gpa, module, f.callOf(init).func))
-                            destination.initializer = .{ .call = init, .transfer = id };
+                        if (destination.initializer == null) {
+                            const callee = f.callOf(init).func;
+                            const proof = try initializers.getOrPut(gpa, callee);
+                            if (!proof.found_existing) proof.value_ptr.* = try InitializerEffect.prove(gpa, module, callee);
+                            if (proof.value_ptr.* != null)
+                                destination.initializer = .{ .call = init, .transfer = id };
+                        }
                         continue;
                     }
                 }
@@ -312,50 +321,62 @@ fn returnStorageOperand(f: *const mir.Mir, operand: mir.InstId, result: mir.Loca
     };
 }
 
-/// An initializer may disappear only when its complete reachable execution
-/// is finite and all writes are to its own frame, including its result.
-fn privateInitializer(gpa: Allocator, module: *const mir.Module, target: mir.FunctionId) !bool {
-    const f = module.functionOf(target);
-    for (0..f.param_count) |i| {
-        if (module.arrivesByAddress(f, i) or !lanes.scalarValue(f.locals[i])) return false;
-    }
-    var cfg = try @import("../mir/control_flow.zig").analyze(gpa, f);
-    defer cfg.deinit(gpa);
-    for (cfg.reversePostorder()) |block| {
-        const terminal = f.terminatorOf(block);
-        switch (f.tagOf(terminal)) {
-            .branch, .jump, .ret => {},
-            else => return false,
-        }
-        for (f.successorsOf(terminal)) |maybe| if (maybe) |successor| {
-            if (cfg.rpo_index[successor.index()] <= cfg.rpo_index[block.index()]) {
-                const edge = cfg.cycle_edge orelse return false;
-                if (block != edge.from or successor != edge.to) return false;
-            }
-        };
-        for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
-            .constant, .load, .store, .addr_of, .field_addr, .add, .sub, .mul, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .bit_cast => {},
-            .store_indirect => if (!privateAddress(f, f.binaryOf(id).lhs)) return false,
-            else => return false,
-        };
-    }
-    if (cfg.cycle_edge) |edge| {
-        // MIR verification has already proved this counted loop's
-        // guarded entry, private induction and finite constant limit.
-        if (f.index_loops.len != 1 or f.index_loops[0].header != edge.to or
-            f.index_loops[0].body != edge.from) return false;
-    }
-    return true;
-}
+const InitializerProofs = std.AutoHashMapUnmanaged(mir.FunctionId, ?InitializerEffect);
 
-fn privateAddress(f: *const mir.Mir, start: mir.InstId) bool {
+/// A removable call returns after executing only non-failing operations
+/// on scalar values and its own frame. The callee proof is independent of
+/// which caller's initializer uses it.
+const InitializerEffect = union(enum) {
+    acyclic,
+    counted: mir.IndexLoopId,
+
+    fn prove(gpa: Allocator, module: *const mir.Module, target: mir.FunctionId) Allocator.Error!?InitializerEffect {
+        const f = module.functionOf(target);
+        for (0..f.param_count) |i| {
+            if (module.arrivesByAddress(f, i) or !lanes.scalarValue(f.locals[i])) return null;
+        }
+        var flow = try control_flow.analyze(gpa, f);
+        defer flow.deinit(gpa);
+        var proof: InitializerEffect = .acyclic;
+        for (flow.reversePostorder()) |block| {
+            const terminal = f.terminatorOf(block);
+            switch (f.tagOf(terminal)) {
+                .branch, .jump, .ret => {},
+                else => return null,
+            }
+            for (f.successorsOf(terminal)) |maybe| {
+                const successor = maybe orelse continue;
+                if (flow.rpo_index[successor.index()] > flow.rpo_index[block.index()]) continue;
+                // MIR verification proves a private counter initialized on
+                // entry and advanced by one on this very edge, with a
+                // constant limit. Any other cycle could delay observable work.
+                if (proof != .acyclic or f.index_loops.len != 1) return null;
+                const loop = f.index_loops[0];
+                const step = f.instsOf(block);
+                if (successor != loop.header or step.len == 0 or step[step.len - 1] != loop.step) return null;
+                proof = .{ .counted = .at(0) };
+            }
+            for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
+                .constant, .load, .store, .addr_of, .field_addr, .add, .sub, .mul, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .bit_cast => {},
+                .store_indirect => if (privateAddressRoot(f, f.binaryOf(id).lhs) == null) return null,
+                else => return null,
+            };
+        }
+        return proof;
+    }
+};
+
+fn privateAddressRoot(f: *const mir.Mir, start: mir.InstId) ?mir.LocalId {
     const address = if (f.tagOf(start) == .field_addr) f.fieldAddrOf(start).base else start;
-    return f.tagOf(address) == .addr_of and f.localOf(address).index() >= f.param_count;
+    if (f.tagOf(address) != .addr_of) return null;
+    const local = f.localOf(address);
+    return if (local.index() >= f.param_count and f.slotRoleOf(local) == .value) local else null;
 }
 
 pub const BorrowedCopy = struct {
     source: regions.Access,
     destination: regions.Access,
+    destination_first_byte: u64,
     entry: mir.BlockId,
     header: mir.BlockId,
     exit: mir.BlockId,
@@ -406,12 +427,15 @@ fn copyRegion(f: *const mir.Mir, index: *const Index, region: regions.Region) ?B
         f.binaryOf(write.instruction).rhs != read.instruction or
         read.bytes != write.bytes or read.offset != 0 or read.stride != read.bytes or
         (f.typeOf(read.instruction).integerInfo() == null and !f.typeOf(read.instruction).isFloat())) return null;
+    const first = write.firstBorrowedIndex(region.first, region.count) orelse return null;
+    if (first + region.count > std.math.maxInt(u64) / write.bytes) return null;
     for (f.instsOf(entry)) |id| {
         if (f.tagOf(id) != .call or f.callInitializationSlot(id) != read.storage) continue;
         if (!index.first.contains(f.callOf(id).func)) return null;
         return .{
             .source = read,
             .destination = write,
+            .destination_first_byte = first * write.bytes,
             .entry = entry,
             .header = region.header,
             .exit = region.exit,
@@ -428,7 +452,8 @@ fn copyRegion(f: *const mir.Mir, index: *const Index, region: regions.Region) ?B
 fn withDirectDestination(module: *const mir.Module, caller: *const mir.Mir, index: *const Index, plan: BorrowedCopy) BorrowedCopy {
     var selected = plan;
     if (plan.runtime_bound != null or plan.destination.borrowed.?.shift != null or
-        plan.count * plan.source.bytes != plan.source.extent) return selected;
+        plan.source.bytes == 0 or plan.source.extent % plan.source.bytes != 0 or
+        plan.count != plan.source.extent / plan.source.bytes) return selected;
     const call = caller.callOf(plan.producer);
     const output = index.returned_arrays.get(call.func) orelse return selected;
     if (!output.direct) return selected;
@@ -438,13 +463,13 @@ fn withDirectDestination(module: *const mir.Module, caller: *const mir.Mir, inde
             produced = true;
             continue;
         }
-        if (produced and id != call.initializes and !privateSetup(module, caller, id)) return selected;
+        if (produced and id != call.initializes and !privateSetup(module, caller, id, plan.source.storage)) return selected;
     }
     selected.direct = true;
     return selected;
 }
 
-fn transparentProducer(gpa: Allocator, module: *const mir.Module, function: mir.FunctionId, index: *const Index, region: regions.Region, output: ReturnedArray, flow: *const @import("../mir/control_flow.zig").Facts) !bool {
+fn transparentProducer(gpa: Allocator, module: *const mir.Module, function: mir.FunctionId, index: *const Index, region: regions.Region, output: ReturnedArray, flow: *const control_flow.Facts) !bool {
     const producer = module.functionOf(function);
     const signature = module.types.get(producer.signature).callable;
     for (module.types.callableParams(signature), 0..) |parameter, i| {
@@ -469,16 +494,21 @@ fn transparentProducer(gpa: Allocator, module: *const mir.Module, function: mir.
         if (producer.tagOf(terminator) != .jump and producer.tagOf(terminator) != .ret) return false;
         for (producer.instsOf(block)) |id| {
             if (output.initializer) |dead| if (id == dead.call or id == dead.transfer) continue;
-            if (!privateSetup(module, producer, id)) return false;
+            if (!privateSetup(module, producer, id, output.slot)) return false;
         }
     }
     return true;
 }
 
-fn privateSetup(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId) bool {
+/// Work outside the numerical traversal may initialize private iterator
+/// state. A write to the completed array would change the copied result.
+fn privateSetup(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, result: mir.LocalId) bool {
     return switch (f.tagOf(id)) {
         .constant, .addr_of, .field_addr => true,
-        .store_indirect, .move_value, .copy_value => privateAddress(f, f.binaryOf(id).lhs),
+        .store_indirect, .move_value, .copy_value => blk: {
+            const destination = privateAddressRoot(f, f.binaryOf(id).lhs) orelse break :blk false;
+            break :blk destination != result;
+        },
         .check => blk: {
             const checked = f.checkOf(id).value;
             if (f.tagOf(checked) != .constant or f.typeOf(checked).isFloat()) break :blk false;
@@ -486,6 +516,7 @@ fn privateSetup(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId) bo
             break :blk @import("state_intervals.zig").safeCheck(f, id, .{ .min = value, .max = value });
         },
         .call => blk: {
+            if (f.callInitializationSlot(id) == result) break :blk false;
             const callee = f.callOf(id).func;
             if (module.isExternal(callee)) break :blk false;
             const body = module.functionOf(callee);
@@ -524,7 +555,6 @@ pub fn emitBorrowedDestination(gpa: Allocator, emitter: anytype, plan: BorrowedC
     var temporary: u64 = 0;
     var operations: vector.Operations = .{ .w = w, .width = 1, .temporary = &temporary, .prefix = .at(n) };
     const count = (try guardedBorrowedCount(gpa, &operations, &.{plan.destination}, 0, plan.count, null, n)).?;
-    const first = plan.destination.firstBorrowedIndex(0, plan.count).?;
     try w.print(
         \\    %direct_first = arith.constant {d} : i64
         \\    %direct_target = llvm.getelementptr %l{d}_slice_base{d}[%direct_first] : (!llvm.ptr, i64) -> !llvm.ptr, i8
@@ -536,7 +566,7 @@ pub fn emitBorrowedDestination(gpa: Allocator, emitter: anytype, plan: BorrowedC
         \\    %direct_bounded = arith.cmpi ne, {s}, %direct_zero : i64
         \\    %direct_valid = arith.andi %direct_bounded, %direct_aligned : i1
         \\
-    , .{ first * plan.destination.bytes, n, id, module.layoutOf(f.typeOf(plan.producer)).alignment - 1, count.text() });
+    , .{ plan.destination_first_byte, n, id, module.layoutOf(f.typeOf(plan.producer)).alignment - 1, count.text() });
     var condition = vector.Value.named("%direct_valid", .{}, .bool_, .uniform);
     const output = ByteRange{
         .start = vector.Value.named("%direct_base", .{}, .u64, .uniform),
@@ -570,7 +600,6 @@ pub fn emitBorrowedCopy(gpa: Allocator, w: *std.Io.Writer, plan: BorrowedCopy) (
         break :interval .{ .end = count, .count = count };
     } else null;
     const elements = (try guardedBorrowedCount(gpa, &operations, &.{plan.destination}, 0, plan.count, runtime, n)).?;
-    const first = plan.destination.firstBorrowedIndex(0, plan.count).?;
     try w.print(
         \\    %copy_empty{0d} = arith.constant 0 : i64
         \\    %copy_nonempty{0d} = arith.cmpi ne, {1s}, %copy_empty{0d} : i64
@@ -583,7 +612,7 @@ pub fn emitBorrowedCopy(gpa: Allocator, w: *std.Io.Writer, plan: BorrowedCopy) (
         \\    "llvm.intr.memcpy"(%copy_target{0d}, %s{5d}, %copied_bytes{0d}) <{{isVolatile = false}}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
         \\    cf.br ^b{6d}
         \\
-    , .{ n, elements.text(), plan.destination.bytes, first * plan.destination.bytes, id, plan.source.storage.index(), plan.exit.index() });
+    , .{ n, elements.text(), plan.destination.bytes, plan.destination_first_byte, id, plan.source.storage.index(), plan.exit.index() });
 }
 
 pub const Invalid = struct { row: usize, reason: enum { duplicate, shape, source, entry, access, helper } };

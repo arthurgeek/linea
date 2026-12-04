@@ -25,9 +25,24 @@ where requires(active <= 64) {
     }
 }
 
+fn copy_far(real: [Float32; 64], inout destination: mem.View[Float32]) {
+    let finished = produce(real, 0.25)
+    for ordinal in UInt64(0)..64 {
+        destination[ordinal + 4611686018427387904] = finished[ordinal]
+    }
+}
+
 fn copy_observed(real: [Float32; 64], inout destination: mem.View[Float32]) {
     let finished = produce(real, 0.25)
     let _seen = bench.black_box(finished[63])
+    for ordinal in UInt64(0)..64 {
+        destination[ordinal] = finished[ordinal]
+    }
+}
+
+fn copy_edited(real: [Float32; 64], inout destination: mem.View[Float32]) {
+    var finished = produce(real, 0.25)
+    finished[63] = 42.0
     for ordinal in UInt64(0)..64 {
         destination[ordinal] = finished[ordinal]
     }
@@ -48,6 +63,49 @@ fn copy_checked(real: [Float32; 64], inout destination: mem.View[Float32]) {
     }
 }
 
+fn seed(failure: Float32, before: Bool) -> [Float32; 64] {
+    if before {
+        let _checked = UInt32(failure)
+    }
+    let values: [Float32; 64] = mem.filled(0.0)
+    if !before {
+        let _checked = UInt32(failure)
+    }
+    values
+}
+
+fn checked_seed(real: [Float32; 64], failure: Float32, before: Bool) -> [Float32; 64] {
+    var results: [Float32; 64] = seed(failure, before)
+    for ordinal in UInt64(0)..64 {
+        results[ordinal] = real[ordinal] + 1.0
+    }
+    results
+}
+
+fn checked_after(real: [Float32; 64], failure: Float32) -> [Float32; 64] {
+    var results: [Float32; 64] = mem.filled(0.0)
+    for ordinal in UInt64(0)..64 {
+        results[ordinal] = real[ordinal] + 1.0
+    }
+    let _checked = UInt32(failure)
+    results
+}
+
+fn copy_after(real: [Float32; 64], inout destination: mem.View[Float32], failure: Float32) {
+    let finished = checked_after(real, failure)
+    for ordinal in UInt64(0)..64 {
+        destination[ordinal] = finished[ordinal]
+    }
+}
+
+fn copy_intervening(real: [Float32; 64], inout destination: mem.View[Float32], failure: Float32) {
+    let finished = produce(real, 0.25)
+    let _checked = UInt32(failure)
+    for ordinal in UInt64(0)..64 {
+        destination[ordinal] = finished[ordinal]
+    }
+}
+
 fn joined(real: [Float32; 64], choose: Bool) -> [Float32; 64] {
     let finished = if choose {
         produce(real, 0.25)
@@ -64,13 +122,23 @@ fn main() -> UInt8 {
     let options = env.args()
     let argument = options.at(1)
     let short = argument == .Some("--short")
+    let short_full = argument == .Some("--short-full")
+    let far = argument == .Some("--far")
     let bad_tail = argument == .Some("--bad-tail")
+    let bad_seed_before = argument == .Some("--bad-seed-before")
+    let bad_seed_after = argument == .Some("--bad-seed-after")
+    let bad_after = argument == .Some("--bad-after")
+    let bad_intervening = argument == .Some("--bad-intervening")
     var input: [Float32; 64] = mem.filled(2.0)
     if bad_tail {
         input[63] = -1.0
     }
     let axis: @simd [Float32; 64] = input
-    let limit = if short {
+    if bad_seed_before || bad_seed_after {
+        let leaked = checked_seed(axis, -1.0, bad_seed_before)
+        return if leaked[63] == 3.0 { 10 } else { 11 }
+    }
+    let limit = if short || short_full || bad_after || bad_intervening {
         UInt64(36)
     } else {
         UInt64(128)
@@ -85,11 +153,30 @@ fn main() -> UInt8 {
         )
         return 8
     }
-    if short {
+    if bad_after || bad_intervening {
         &values.split(
             0,
-            inout [read axis] |inout _empty: mem.View[Float32], inout short: mem.View[Float32]| {
-                copy_prefix(axis, &short, 37, 0)
+            inout [read axis, read bad_after] |inout _empty: mem.View[Float32], inout short: mem.View[Float32]| {
+                if bad_after {
+                    copy_after(axis, &short, -1.0)
+                } else {
+                    copy_intervening(axis, &short, -1.0)
+                }
+            },
+        )
+        return 12
+    }
+    if short || short_full || far {
+        &values.split(
+            0,
+            inout [read axis, read short_full, read far] |inout _empty: mem.View[Float32], inout short: mem.View[Float32]| {
+                if far {
+                    copy_far(axis, &short)
+                } else if short_full {
+                    copy_full(axis, &short)
+                } else {
+                    copy_prefix(axis, &short, 37, 0)
+                }
             },
         )
         return 9
@@ -99,12 +186,15 @@ fn main() -> UInt8 {
         inout [read axis] |inout full: mem.View[Float32], inout prefix: mem.View[Float32]| {
             copy_observed(axis, &full)
             copy_full(axis, &full)
+            copy_edited(axis, &full)
             copy_prefix(axis, &prefix, 0, 2)
             copy_prefix(axis, &prefix, 37, 2)
         },
     )
     for ordinal in UInt64(0)..128 {
-        let expected = if ordinal < 64 || (ordinal >= 66 && ordinal < 103) {
+        let expected = if ordinal == 63 {
+            Float32(42.0)
+        } else if ordinal < 64 || (ordinal >= 66 && ordinal < 103) {
             Float32(4.25)
         } else {
             Float32(-1.0)
