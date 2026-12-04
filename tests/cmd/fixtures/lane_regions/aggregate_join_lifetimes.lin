@@ -1,0 +1,88 @@
+fn low(value: UInt64) -> [UInt64; 3] { [value, 2, 3] }
+fn high(value: UInt64) -> [UInt64; 3] { [4, value, 6] }
+
+fn joined_after_loop(flag: Bool, value: UInt64) -> UInt64 {
+    var count = UInt64(0)
+    while count < value {
+        count += 1
+    }
+    let array = if flag { low(count) } else { high(count) }
+    array[0] + array[1] + array[2]
+}
+
+fn repeated(limit: UInt64) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 { low(step) } else { high(step) }
+        answer += array[0] + array[1] + array[2]
+        step += 1
+    }
+    answer
+}
+
+fn run_column[F: inout fn(index: UInt64)](inout body: F) {
+    &body(0)
+    &body(1)
+    &body(2)
+}
+
+fn repeated_closure(limit: UInt64) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 { low(step) } else { high(step) }
+        var visit = inout [inout answer, array] |index: UInt64| {
+            answer += array[index]
+        }
+        run_column(&visit)
+        step += 1
+    }
+    answer
+}
+
+fn branch_closure(limit: UInt64, use_all: Bool) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 { low(step) } else { high(step) }
+        var visit = inout [inout answer, array] |index: UInt64| {
+            answer += array[index]
+        }
+        if use_all {
+            run_column(&visit)
+        } else {
+            &visit(0)
+        }
+        step += 1
+    }
+    answer
+}
+
+fn nested(limit: UInt64, stop: UInt64) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 {
+            if step < 2 { low(step) } else { high(step) }
+        } else {
+            low(step)
+        }
+        if step == stop {
+            return answer + array[1]
+        }
+        answer += array[0] + array[1] + array[2]
+        step += 1
+    }
+    answer
+}
+
+fn main() -> UInt8 {
+    if joined_after_loop(true, 4) == 9 && joined_after_loop(false, 3) == 13 &&
+        repeated(0) == 0 && repeated(3) == 23 && repeated_closure(3) == 23 && branch_closure(3, true) == 23 &&
+        branch_closure(3, false) == 6 && nested(3, 9) == 23 && nested(4, 2) == 13 {
+        0
+    } else {
+        1
+    }
+}

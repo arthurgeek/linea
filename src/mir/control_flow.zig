@@ -62,6 +62,32 @@ pub const Facts = struct {
         return .{ .next_edge = if (self.reachable(block)) self.pred_first[block.index()] else none, .links = self.pred_next, .blocks = self.pred_block };
     }
 
+    /// Topological ranks of reachable strongly connected components, indexed
+    /// by block. A strictly earlier rank cannot be revisited from a later one.
+    /// Reverse postorder supplies the starting order for the transpose walk.
+    pub fn componentRanks(self: *const Facts, gpa: std.mem.Allocator) ![]u32 {
+        const ranks = try gpa.alloc(u32, self.rpo_index.len);
+        errdefer gpa.free(ranks);
+        @memset(ranks, none);
+        var pending: std.ArrayList(BlockId) = .empty;
+        defer pending.deinit(gpa);
+        for (self.order, 0..) |root, index| {
+            if (ranks[root.index()] != none) continue;
+            const rank: u32 = @intCast(index);
+            ranks[root.index()] = rank;
+            try pending.append(gpa, root);
+            while (pending.pop()) |block| {
+                var incoming = self.predecessors(block);
+                while (incoming.next()) |previous| {
+                    if (ranks[previous.index()] != none) continue;
+                    ranks[previous.index()] = rank;
+                    try pending.append(gpa, previous);
+                }
+            }
+        }
+        return ranks;
+    }
+
     /// Marks the union of natural loops for all reachable backedges to the
     /// header. Returns an incoming block that bypasses header dominance.
     pub fn markNaturalLoop(self: *const Facts, gpa: std.mem.Allocator, header: BlockId, inside: []bool) !?BlockId {

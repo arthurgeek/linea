@@ -2416,8 +2416,15 @@ MIR function. Storage verification consumes those facts while keeping its entity
 state and join trails local; lane and region consumers use the same producer.
 Public queries use `BlockId`, report a located cycle edge, and define dominance
 only for reachable blocks. An acyclic reachable reverse postorder is a topological
-order. The extraction preserves the existing semidominator algorithm and ordering;
-its retained and construction storage is sized by the function's blocks and edges.
+order. A transpose walk in reverse postorder gives topological ranks of strongly
+connected components in one pass over the function's blocks and edges. Aggregate
+slot coalescing uses these ranks to prove which initializers cannot run again
+after the transfer. An initializer that can recur must lead directly to the
+transfer without intervening effects. Every destination borrow must be written
+to a private closure environment and spent in a single call in the same block.
+The callee lends the environment for the call and has no retention contract.
+The use index visits each operand once. Control-flow storage is sized by the
+function's blocks and edges.
 
 Function-local verification uses one reusable scratch arena, reset after each
 function description and body. Its retained capacity follows the largest body
