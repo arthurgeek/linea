@@ -112,6 +112,11 @@ pub const Ranges = struct {
                     if (mir.tagOf(check.value) == .constant) break :blk Interval.constant(@intCast(mir.constantOf(check.value)));
                     break :blk .{ .min = 0, .max = std.math.maxInt(u32) };
                 }
+                if (check.kind == .conversion_out_of_range and ty == .u32 and mir.typeOf(check.value) == .u64) {
+                    // A proved narrow device word already fits the destination.
+                    const known = self.at(check.value, id) orelse break :blk null;
+                    break :blk if (known.empty) null else known;
+                }
                 const value = self.at(check.value, id) orelse break :blk null;
                 if (value.empty or ty != mir.typeOf(check.value)) break :blk null;
                 const proven = switch (check.kind) {
@@ -342,11 +347,13 @@ test "device index checks require exact values and satisfied predicates" {
     const span = @import("../support/span.zig").Span.empty;
     const TypeId = @import("../sema/types.zig").TypeId;
     const gpa = std.testing.allocator;
-    const cases = [_]struct { kind: mir_mod.TrapKind, ty: TypeId, input: i128, accepted: bool }{
+    const cases = [_]struct { kind: mir_mod.TrapKind, ty: TypeId, source: ?TypeId = null, input: i128, accepted: bool }{
         .{ .kind = .overflow, .ty = .u64, .input = std.math.maxInt(u32), .accepted = true },
         .{ .kind = .overflow, .ty = .u64, .input = -1, .accepted = false },
         .{ .kind = .conversion_out_of_range, .ty = .u64, .input = std.math.maxInt(u32), .accepted = true },
         .{ .kind = .conversion_out_of_range, .ty = .u64, .input = @as(i128, 1) << 32, .accepted = false },
+        .{ .kind = .conversion_out_of_range, .ty = .u32, .source = .u64, .input = std.math.maxInt(u32), .accepted = true },
+        .{ .kind = .conversion_out_of_range, .ty = .u32, .source = .u64, .input = @as(i128, 1) << 32, .accepted = false },
         .{ .kind = .division_by_zero, .ty = .u64, .input = 1, .accepted = true },
         .{ .kind = .division_by_zero, .ty = .u64, .input = 0, .accepted = false },
         .{ .kind = .index_out_of_bounds, .ty = .bool_, .input = 1, .accepted = true },
@@ -359,7 +366,7 @@ test "device index checks require exact values and satisfied predicates" {
         var builder = Mir.Builder.init(gpa);
         defer builder.deinit();
         const block = try builder.addBlock();
-        const operand = try builder.addInst(block, .{ .tag = .constant, .ty = case.ty, .span = span, .data = .{ .constant = case.input } });
+        const operand = try builder.addInst(block, .{ .tag = .constant, .ty = case.source orelse case.ty, .span = span, .data = .{ .constant = case.input } });
         const check = try builder.addInst(block, .{ .tag = .check, .ty = case.ty, .span = span, .data = .{ .check = .{ .value = operand, .kind = case.kind } } });
         _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = span, .data = .{ .unary = check } });
         var mir = try builder.finish(block, .from(0));

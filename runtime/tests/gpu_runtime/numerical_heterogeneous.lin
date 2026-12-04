@@ -18,6 +18,53 @@ fn possibly_overflowing(value: UInt32) -> UInt32 {
     value + 1
 }
 
+fn unsigned_float(value: UInt32) -> Float32 {
+    Float32(value)
+}
+
+fn unsigned_double(value: UInt32) -> Float64 {
+    Float64(value)
+}
+
+fn checked_narrow(value: UInt32) -> UInt32 {
+    UInt32(UInt64(value) % 113 + 19)
+}
+
+fn check_unsigned_conversions(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let words = [
+        UInt32(0),
+        1,
+        7,
+        16777215,
+        16777216,
+        16777217,
+        16777218,
+        16777219,
+        33554431,
+        2147483584,
+        2147483648,
+        2147483776,
+        2147483777,
+        4294967167,
+        4294967168,
+        UInt32.max,
+    ]
+    defer let input = device.upload(words.as_slice(), [words.length()])?
+    defer let floats = gpu.map(input, unsigned_float)?
+    defer let narrowed = gpu.map(input, checked_narrow)?
+    defer let actual_floats = gpu.download(floats)?
+    defer let actual_narrowed = gpu.download(narrowed)?
+    if actual_floats.length() != words.length() || actual_narrowed.length() != words.length() {
+        return .Ok(false)
+    }
+    for index in UInt64(0)..words.length() {
+        if actual_floats[index].to_bits() != unsigned_float(words[index]).to_bits() || actual_narrowed[index] != checked_narrow(words[index]) {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
 fn choose(real: Float32, bits: UInt32) -> Float32 {
     if bits == 0 {
         real + 1.0
@@ -68,11 +115,18 @@ fn check_direct_precision(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     defer let right = device.upload(right_values.as_slice(), [right_values.length()])?
     defer let answer = gpu.zip_with(left, right, add_wide)?
     defer let actual = gpu.download(answer)?
-    if actual.length() != left_values.length() {
+    let words = [UInt32(0), 16777217, UInt32.max]
+    defer let integers = device.upload(words.as_slice(), [words.length()])?
+    defer let converted = gpu.map(integers, unsigned_double)?
+    defer let actual_converted = gpu.download(converted)?
+    if actual.length() != left_values.length() || actual_converted.length() != words.length() {
         return .Ok(false)
     }
     for i in UInt64(0)..actual.length() {
         if actual[i].to_bits() != add_wide(left_values[i], right_values[i]).to_bits() {
+            return .Ok(false)
+        }
+        if actual_converted[i].to_bits() != unsigned_double(words[i]).to_bits() {
             return .Ok(false)
         }
     }
@@ -115,6 +169,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     let required = env.args().at(1)
     if required == .Some("--legacy-wide-map") {
         return legacy_wide_map(device)
+    }
+    if !check_unsigned_conversions(device)? {
+        return .Ok(7)
     }
     let reals = [-0.0, 4.0, Float32.from_bits(3)]
     let words = [UInt32(0), 1065353216, UInt32.max]

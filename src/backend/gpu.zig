@@ -598,6 +598,7 @@ const Plan = struct {
     strict_f64: bool = false,
     mixed_conversion: bool = false,
     int64_storage: bool = false,
+    unsigned_to_f32: bool = false,
     functions: std.AutoHashMapUnmanaged(FunctionId, Body) = .empty,
     bodies: std.ArrayList(FunctionId) = .empty,
     checked_statics: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -746,6 +747,14 @@ const Plan = struct {
                         const from: TypeId, const to: TypeId = if (f.tagOf(inst) == .float_extend) .{ .f32, .f64 } else .{ .f64, .f32 };
                         if (!self.typed or !valueOfType(f, inst, to) or !valueOfType(f, f.unaryOf(inst), from)) return null;
                         self.mixed_conversion = true;
+                    },
+                    .int_to_float => {
+                        const input = f.unaryOf(inst);
+                        const from = f.typeOf(input);
+                        const to = f.typeOf(inst);
+                        if (!valueOfType(f, input, from) or !valueOfType(f, inst, to) or !to.isFloat() or
+                            (from != .u32 and (from != .u64 or indices.at(input, inst) == null))) return null;
+                        self.unsigned_to_f32 = self.unsigned_to_f32 or to == .f32;
                     },
                     .bit_cast => {
                         const input = f.unaryOf(inst);
@@ -1084,6 +1093,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         try writeGlobals(w, kind);
         try arithmetic.writeHelpers(w, profile);
     }
+    try writeUnsignedConversionSupport(w, plan, profile);
     for (plan.bodies.items) |id| {
         if (projection) |view| {
             if (!view.definitions[id.index()]) continue;
@@ -1251,6 +1261,11 @@ fn wideCapabilities(int64_storage: bool) []const u8 {
         "#spirv.vce<v1.3, [Shader, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>";
 }
 
+fn writeUnsignedConversionSupport(w: *std.Io.Writer, plan: *const Plan, profile: Profile) !void {
+    if (profile == .software and plan.unsigned_to_f32)
+        try w.writeAll(@embedFile("gpu/uint32_to_float32.mlir"));
+}
+
 fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, usage: *DeviceUsage) !bool {
     const module = plan.module;
     const gpa = plan.gpa;
@@ -1279,6 +1294,7 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
     const signature = ElementwiseSignature.ofFunction(module.functionOf(root));
     const bindings = signature.bindings(plan.int64_storage);
     if (launch) try writeBoundGlobals(w, kind, bindings);
+    try writeUnsignedConversionSupport(w, plan, .software);
     var divides = false;
     for (plan.bodies.items) |id| {
         if (projection) |view| if (!view.definitions[id.index()]) continue;
@@ -1381,6 +1397,7 @@ fn emitMappedReduction(plan: *Plan, w: *std.Io.Writer, root: Candidate, projecti
     for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
     if (divides) try w.writeAll(@embedFile("gpu/float64_division.mlir"));
     if (usage.helpers.count() != 0) try arithmetic.writeHelpers(w, profile);
+    try writeUnsignedConversionSupport(w, plan, profile);
     if (profile != .software) try writeUsedNumericSpecializations(w, profile, usage, false);
     if (projection) |view| {
         if (launch) {
@@ -1830,6 +1847,15 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     }
                     try w.print("      %v{d} = arith.fptoui %{s}{d} : f32 to i32\n", .{ n, name, value });
                 },
+                .int_to_float => {
+                    const input = f.unaryOf(inst).index();
+                    const to = f.typeOf(inst);
+                    if (to == .f32 and profile == .software) {
+                        try w.print("      %v{d} = spirv.FunctionCall @linea_u32_to_f32(%v{d}) : (i32) -> i32\n", .{ n, input });
+                    } else {
+                        try w.print("      %v{d} = arith.uitofp %v{d} : i32 to {s}\n", .{ n, input, gpuType(to, profile) });
+                    }
+                },
                 .float_extend => try w.print(
                     \\      %convert_input{0d} = arith.bitcast %v{1d} : i32 to f32
                     \\      %converted{0d} = arith.extf %convert_input{0d} : f32 to f64
@@ -2048,7 +2074,7 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
             });
             // Identity, integer-only and division-only bodies share one portable image.
             if (projection != null or plan.strict_f64) break;
-            if (!matrix and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
+            if (!matrix and !plan.unsigned_to_f32 and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
         }
     }
     return try sources.toOwnedSlice(gpa);

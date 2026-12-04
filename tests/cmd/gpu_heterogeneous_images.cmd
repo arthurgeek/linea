@@ -36,6 +36,13 @@ the complete input range.
   $ linea dump-mlir --target=gpu --stage=image --function=bounded_arithmetic "$fixture" > integer.dis
   $ grep -q 'OpUMod %uint' integer.dis
   $ grep -q 'OpIMul %uint' integer.dis
+  $ linea dump-mlir --target=gpu --stage=image --function=unsigned_float "$fixture" > unsigned-portable.dis
+  $ grep -q 'OpFunctionCall .*%linea_u32_to_f32 ' unsigned-portable.dis
+  $ linea dump-mlir --target=gpu --stage=image --gpu-profile=guarded --function=unsigned_float "$fixture" > unsigned-native.dis
+  $ grep -q 'OpConvertUToF %float' unsigned-native.dis
+  $ linea dump-mlir --target=gpu --stage=image --function=unsigned_double "$fixture" > double.dis
+  $ grep -q 'OpConvertUToF %double' double.dis
+  $ if grep -q 'OpCapability Int64' double.dis; then exit 1; fi
   $ linea dump-mlir --target=gpu --stage=lowered --function=possibly_overflowing "$fixture" > refused.mlir
   error: no admitted GPU implementation matches the selected source functions
   [64]
