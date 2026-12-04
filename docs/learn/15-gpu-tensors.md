@@ -58,12 +58,16 @@ Use ordinary tasks when operations should run concurrently.
 
 ## Produce a typed GPU result
 
-`gpu.zip_with` applies a binary function to corresponding elements of
+`gpu.map` applies an ordinary unary function to every element of a device
+tensor. `gpu.zip_with` applies a binary function to corresponding elements of
 two device tensors of the same shape. `gpu.outer_map` visits every pair
 from two device vectors, with one result row per element of its second
-input. Both infer the output element type from the callable. Float32 inputs can
-produce Float32 or UInt32 results. Float64 inputs and results use the same
-operations on devices that meet the Float64 numerical requirements.
+input. Each operation infers the output element type from the callable.
+Device inputs and results can be Float32, Int32, UInt32 or Float64. The
+compiler checks the callable's operations, including bounds for checked
+integer arithmetic. The typed GPU operations can change the result element
+type. The shared tensor methods preserve the input element type. Float64
+arithmetic requires a device that meets its numerical requirements.
 
 <!-- guide: check requires an available GPU device -->
 ```linea
@@ -283,10 +287,15 @@ the device adapter admits ordinary numerical functions and the uniform adapter.
 
 ## Which functions run on the device?
 
-Map accepts `fn(value: Float32) -> Float32`, and reduce accepts
-`fn(left: Float32, right: Float32) -> Float32`. A body may use Float32 and Bool
-locals, arithmetic and comparisons, mutation, `if`, `while`, early returns and
-statically named numerical helpers. Recursion, heap allocation, host I/O,
+`gpu.map(input, body)` admits ordinary unary functions whose parameter and
+result are device element types. The shared `input.map(body)` and
+`input.reduce(initial, body)` keep the input element type and use the storage's
+callable adapters. A device body may use floating-point arithmetic, comparisons,
+Boolean locals, mutation, `if`, `while`, early returns and statically named
+numerical helpers. Int32 comparisons use signed order. Checked integer
+arithmetic and conversions require the compiler to prove that every possible
+operand is safe. Converting Int32 to Float32 rounds to nearest with ties to
+even. Converting Int32 to Float64 is exact. Recursion, heap allocation, host I/O,
 `inout`, indirect calls within the body and captured closures are outside the
 current profile.
 
@@ -296,9 +305,11 @@ the admitted device implementations ahead of time; an unsupported choice returns
 
 Float32 operations preserve the CPU rules: each arithmetic operation rounds to
 nearest with ties to even, subnormals survive and computed NaNs are canonical.
-Comparisons handle signed zero and NaNs the same way too. Reduction uses a
-specified parallel tree, so its result need not equal a sequential fold. The
-initial value is applied once, last; empty input returns its bits unchanged.
+Comparisons handle signed zero and NaNs the same way too. Float64 arithmetic
+requires a device profile that preserves the corresponding Float64 rules.
+Reduction uses a specified parallel tree, so its result need not equal a
+sequential fold. The initial value is applied once, last. Empty input returns
+its bits unchanged.
 
 Use `gpu.reduce_map(input, initial, map, combine)` to apply an ordinary
 function to every input of an ordered GPU reduction in one dispatch. Pass
@@ -440,9 +451,15 @@ submission, completion and download errors all travel through the GPU Result.
 Use `gpu.submit_map(input, body)` when the caller can keep working before
 it needs the GPU result. The pending result owns its storage. Calling
 `pending.then_map(next_body)` takes that pending result and queues another
-ordinary numerical function on its output. Call `wait()` on the final
-pending value to take the finished tensor. A failure in an earlier
-submission reaches the final result even when a later fence completes.
+ordinary numerical function on its output. Each of these calls infers the
+pending element type from the callable's return type, so a single chain can
+keep consecutive results in different representations.
+`pending.then_zip(right, body)` queues a binary operation with a second resident
+tensor of the same shape and carries any arena observation of that tensor
+through subsequent stages.
+Call `wait()` on the final pending value to take the finished tensor in the
+original input's allocation domain. A failure in an earlier submission reaches
+the final result even when a later fence completes.
 
 ## Errors and verification
 
@@ -462,7 +479,9 @@ hardware checks, use `nix develop --command zig build test-gpu`. The
 without executing them. The `test-gpu-shaders` and `test-gpu-runtime` targets
 also need no device;
 `test-gpu-language`, `test-gpu-float32` and `test-gpu-numerical` execute on
-hardware. The [language definition](../linea-semantics.md#device-tensors) gives
+hardware. Required-profile commands and the devices used to validate them
+are listed in [GPU qualification](../gpu-qualification.md#physical-profile-availability-on-m1-pro).
+The [language definition](../linea-semantics.md#device-tensors) gives
 the exact reduction order, and [ADR 0308](../adr/0308-device-tensors-run-ordinary-numerical-functions.md)
 records the device boundary. [ADR 0309](../adr/0309-tensors-separate-storage-from-numerical-operations.md)
 records shared storage and completed-value operations.

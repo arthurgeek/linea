@@ -7471,8 +7471,8 @@ and `S: tensor.Storage[T]` determines storage and its error type. Sequential
 `tensor.Cpu[A]` stores Float32 elements in an allocator-backed Vec;
 `gpu.Storage[T]` stores admitted elements on a device
 ([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
-The storage type argument defaults to Float32. The current device tensor
-element types are Float32, Int32, UInt32 and Float64.
+Omitting the element type in `gpu.Storage` or `gpu.ArenaStorage` selects
+Float32. The device storage types admit Float32, Int32, UInt32 and Float64.
 Tensor ownership and borrowed dependencies follow its storage: system and device
 allocations require settlement, while arena-backed storage keeps the arena's
 borrowing and affine rules. Rank fixes the length of `dimensions()`' runtime
@@ -7511,29 +7511,26 @@ as other tensor operations. `device.upload(values, shape)` and
 Slice construction checks that the entire shape's element count equals the
 slice length and that its byte extent is representable. Any zero dimension
 makes the count zero, including `[UInt64.max, 2, 0]`; rank zero has one element.
-The nested-array `tensor.matrix[_in]` and `device.matrix` constructors infer both
-dimensions and their Float32 element type. `gpu.download(tensor)` returns a
-separate host Vec. Transfers retain no borrow of the source data and preserve
-every Float32 bit pattern. `gpu.download_bytes(tensor)` returns the same
-initialized representation as an owned host Vec of UInt8, with each four-byte
-element in native byte order. `gpu.download_bytes_into(tensor, &destination)`
-and a word tensor's `download_bytes_into(&destination)` replace the contents
-of an exclusively lent byte vector with the same snapshot. They reuse its
-allocation when it can hold the entire result. A failed download preserves
-the destination's contents and length. CPU tensor `values()` borrows its resident host data;
-there is no implicit host access to GPU storage.
+The nested-array constructors infer both dimensions. `tensor.matrix`
+and `tensor.matrix_in` take Float32 arrays. `Device.matrix` and
+`ArenaHandle.matrix` infer the admitted element type from the nested array.
+Transfers preserve every source element's bits, and each completed copy
+is independent of the source data. CPU tensor `values()` borrows its
+resident host data. GPU storage is accessed on the host through the
+explicit download operations described below.
 
-`map` accepts an ordinary unary Float32 function or a supported callable adapter
-and produces a fresh tensor of the same shape. `tensor.uniform(body, value)`
-supplies a runtime Float32 argument to a binary function for every map element.
-`zip_with` applies a binary body to corresponding elements of two identically
-shaped tensors. It performs no broadcasting. `reduce` takes an initial Float32
-and a binary body and produces a fresh rank-zero tensor. `matmul` takes rank-two
-`[M, K]` and `[K, N]` tensors and produces a fresh `[M, N]` tensor. These numerical
-operations do not modify their inputs. CPU callables may use host facilities
-and captured closures outside the device profile.
+The tensor methods use the input element type for the callable arguments
+and results. `map` applies a unary body and produces a fresh tensor of the
+same shape. `tensor.uniform(body, value)` supplies a runtime Float32
+argument to a binary function for each map element. `zip_with` applies a
+binary body to corresponding elements of two identically shaped tensors.
+It performs no broadcasting. `reduce` takes an initial element and a
+binary body, then produces a fresh rank-zero tensor. `matmul` takes
+rank-two `[M, K]` and `[K, N]` tensors and produces a fresh `[M, N]`
+tensor. These operations leave their inputs intact. CPU callables may use
+host facilities and captured closures outside the device profile.
 
-Operations return `Result[Output, S.Error]` after completion, with Output the
+Completed tensor operations return `Result[Output, S.Error]`, with Output the
 operation's tensor type. GPU waiting uses the calling task's existing park:
 a native thread waits, and a fiber releases its carrier until completion.
 Callers introduce concurrency through ordinary tasks and their execution context;
@@ -7583,6 +7580,9 @@ Device bodies are ordinary source functions. `Device.upload` and
 `ArenaHandle.upload` infer the device element type from a host slice.
 Homogeneous numerical operations admit supported bodies for their storage element.
 A Float64 submission requires the corresponding qualified device capability.
+`gpu.map(value, body)` applies a unary callable to each device element.
+The result preserves the input shape and allocation domain and has the
+callable's result element type.
 `gpu.zip_with(left, right, body)` takes two tensors of the same shape on
 one device. The callable's parameters match the two input element types.
 The completed tensor inhabits the left input's allocation domain.
@@ -7627,10 +7627,13 @@ Both ordinary callables must form a pair the compiler can establish at a
 reached direct call to `gpu.reduce_map`. A pair for which no admitted image exists returns
 `.UnsupportedFunction`.
 
-`gpu.submit_map(input, body)` queues a map and returns a pending result.
+`gpu.submit_map(input, body)` queues a map and returns a pending result with
+the input shape and the callable's result element type.
 `then_map(body)` and `then_zip(right, body)` consume a pending result and
-queue a dependent operation. The zip checks shape and device compatibility
-and carries the right input's arena observation until the chain settles.
+queue a dependent operation. Each infers the next pending element type from
+the callable's result and sizes its output in the original allocation domain.
+The zip checks shape and device compatibility and carries the right input's
+arena observation until the chain settles.
 `wait()` consumes the pending chain and returns its completed tensor or
 failure. The completed tensor carries the allocation domain of the
 original input, so an independent right arena can reset after the wait.
@@ -7641,7 +7644,8 @@ result.
 host vector of their original type. `gpu.download_into` replaces an exclusively
 lent typed vector with the same snapshot and reuses sufficient capacity.
 `gpu.download_bytes` and `gpu.download_bytes_into` expose the same
-representations in native byte order.
+representations as UInt8 elements in native byte order. Each `_into`
+operation updates the destination contents and length only on success.
 The current profile admits
 Float32 arithmetic and comparisons, Boolean operations, local loads and stores, conditionals, loops,
 early returns and statically named calls whose complete reachable call graph
@@ -7652,7 +7656,9 @@ subtraction, multiplication, negation, division and remainder only when all
 possible operands satisfy the ordinary checked operation. Division and remainder
 require a nonzero divisor and exclude the minimum Int32 divided by minus one.
 Conversions between Int32 and device-representable unsigned integers require
-a range proof that every operand fits the destination. A literal used in an
+a range proof that every operand fits the destination. Conversion from Int32
+to Float32 rounds to nearest with ties to even, and conversion from Int32 to
+Float64 is exact on a device that supports strict Float64. A literal used in an
 explicit checked integer conversion may use a single word when the literal
 fits both the destination and its device representation. Dynamic Int64
 arithmetic is outside device admission.

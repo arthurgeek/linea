@@ -2912,6 +2912,41 @@ capabilities, independently of Int64 and the Float32 preserving profile.
 [Vulkan device features](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFeatures.html)
 [Vulkan floating-point controls](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html)
 
+### Physical profile availability on M1 Pro
+
+The Apple M1 Pro reported the same relevant capabilities through MoltenVK
+1.4.1 (Vulkan 1.2.350) and 1.4.2 (Vulkan 1.2.363). Float32 round-to-nearest
+and signed-zero, infinity and NaN preservation were available. Float32
+subnormal preservation and `shaderFloat64` were unavailable. The runtime
+enabled guarded Float32 with explicit FMA support and `shaderInt64`.
+MoltenVK 1.4.2 also printed a SPIRV-Cross serialization diagnostic during
+device opening. The differential rerun used 1.4.1 and the proof
+consolidation candidate based on `a7706b12`.
+
+The selected Float32 images and their software controls had zero
+mismatches across 24,936,199 arithmetic and comparison results. The
+Int64 binary64 divider matched all 420,418 operand pairs and preserved
+its output guards. Those runs do not qualify native Float64 arithmetic.
+Requiring `preserve` failed with the shader witness reporting `guarded`.
+The required native Float64, direct Float64 and mixed-precision fixtures
+all exited with `Unavailable`. Each missing capability therefore
+prevents a passing result in its required gate.
+
+The combined kernel, language and offline SPIR-V gates passed 427 build
+steps and three checker tests on the candidate. The language run reported
+the direct Float64 and mixed-precision skips. It exercised the local
+profiles, the GPU comparison and overlap tests in Mandelbrot, and
+dependent map chains of 2, 16, 128 and 1,024 stages. The separate
+`test-cpu-only -Dgpu=false` gate passed 154 steps.
+
+Run these independent gates on a physical device that exposes the
+corresponding capabilities:
+
+```sh
+nix develop -c env LINEA_GPU_REQUIRE_FLOAT32_PROFILE=preserve zig build test-gpu-float32
+nix develop -c zig build test-gpu-float64-native test-gpu-float64-direct test-gpu-mixed-native
+```
+
 ### Vulkan 1.1 loader and executed arithmetic profile
 
 The Float32 hardware harness records a profile word written by the actual
@@ -3216,6 +3251,15 @@ ThreadSanitizer plus UBSan and leak-enabled AddressSanitizer plus UBSan.
 Both runs used pinned Zig 0.16.0, Clang 21.1.8 and Vulkan headers.
 They reported zero sanitizer failures.
 
+On the M1 Pro, the proof consolidation candidate based on `a7706b12`
+passed 443 GPU fault and lifetime cases and 214 recording and worker
+reuse cases with the default undefined-behavior sanitizer traps. The
+AddressSanitizer harness stalled during shadow-memory initialization
+before entering the test program. A minimal program linked against
+Apple Clang's AddressSanitizer also stalled before its main function.
+The local run therefore provides no AddressSanitizer result for this
+candidate.
+
 ### Explicit fusion against eager execution
 
 Three paired M1 Pro trials used pre-uploaded Float32 tensors and the same
@@ -3234,10 +3278,10 @@ the exact scalar oracle at the bit level.
 | Matrix epilogue | 128 × 128 × 128 | 0.675 | 0.363 | 1.86× |
 | Matrix epilogue | 512 × 512 × 512 | 2.668 | 2.836 | 0.94× |
 
-The 512-square paired trials ranged from 0.70× to 1.17×. The eager product
-can use a classified tiled kernel, while the fused product currently uses
-the ordinary ordered kernel with the epilogue at its output. Less dispatch
-work does not establish a benefit for every matrix shape.
+The 512-square paired trials ranged from 0.70× to 1.17×. In that revision,
+the eager product could use a classified tiled kernel and the fused product
+used the ordinary ordered kernel with the epilogue at its output. Less
+dispatch work does not establish a benefit for every matrix shape.
 
 ### Eager and dependent map chains
 
@@ -3274,6 +3318,43 @@ intermediate device storage and separate dispatches. A pipeline that
 crosses a matrix or ordered reduction boundary outside the explicit
 fused operations still completes that operation before building its
 consumer. Arbitrary eager calls expose allocation and failure boundaries.
+
+### Heterogeneous composition across a reduction
+
+A matched M1 Pro probe combined two resident Float32 tensors through a
+map to UInt32 bits, a heterogeneous zip back to Float32, a Float32 map
+and an ordered subtraction reduction. It ran three ways through the
+public API. The eager version completed four operations. The dependent
+version queued the first three with `submit_map`, `then_zip` and
+`then_map`, then waited before reducing. Both materialized three
+intermediate tensors. The composed version used an ordinary lambda in
+`zip_with` and then `reduce_map`. It dispatched twice and materialized
+only the zip output.
+
+Each of three runs measured 19 samples per strategy and shape after
+three warmups, rotating the strategy order. Times cover dispatch through
+completion with resident inputs, excluding upload and download. An
+independent CPU implementation followed the specified 64-lane reduction
+tree and matched the result bits on every trial. Inputs included negative
+zero and the smallest positive subnormal.
+
+| Elements | Eager | Dependent | Composed |
+| ---: | ---: | ---: | ---: |
+| 73 | 1.208 ms | 0.725 ms | 0.616 ms |
+| 65,539 | 1.704 ms | 1.128 ms | 1.409 ms |
+| 1,048,576 | 4.390 ms | 4.284 ms | 6.631 ms |
+
+The table shows medians of the three run medians. With one million
+elements, a separate stage-timed run measured 0.662 ms for the composed
+zip and 6.813 ms for the mapped reduction through completion. The
+dependent prefix took 0.926 ms and the plain reduction took 3.379 ms.
+The emitted reduction uses one workgroup of 64 invocations. Mapping in
+that workgroup puts extra work in each lane's ordered fold. A separate
+elementwise dispatch spreads the map across the device. A more general
+deferred pipeline needs the freedom to materialize a stage when fusing
+it would restrict parallelism, while preserving the specified reduction
+order. The current pending API covers the elementwise prefix and has no
+queued reduction operation.
 
 ### SIMD work partition
 
@@ -3355,3 +3436,290 @@ The retained objects and allocations grow with queued dispatches. The fault
 harness verifies teardown and rejection paths while holding completion and
 scans its mock objects during pool destruction. Its wall times include those
 checks.
+
+### Resource bounds and submission batching
+
+Each nonempty map in the held-head fixture retains five Vulkan objects
+for its recording: a descriptor pool and set, a command pool and buffer,
+and a fence. It also retains one host submission record and reserves one
+arena view. The fixed cost is two device-management objects, three shared
+pipeline objects, and two objects per arena block. Host allocations include
+the device, arena, pipeline, worker, initial view, and one record per block.
+With `N` stages and `B` blocks this gives `5N + 5 + 2B` mock objects and
+`2N + 5 + B` tracked host allocations. Each four-byte tensor begins at a
+64-byte cache-atom boundary in the mock. The 1,025 views at depth 1,024
+therefore need two blocks, accounting for the measured 5,129 and 2,055.
+
+A bounded recording pool could retain one synchronous queue acceptance and
+one fence per `then_map` or `then_zip` while limiting the number of live
+recordings. At capacity the caller would park until a slot retires. Credit
+must be acquired before allocating a job record or taking buffer pins.
+Pre-submit rejection returns it after cleanup. An accepted job returns it
+after fence settlement and resource teardown permit reuse. Even an empty
+dependent stage can hold a host submission record. A per-chain share and
+capacity reserved for independent submissions would preserve the unrelated-progress case
+when one chain's head is held. Sharing descriptor and command pools among
+slots can reduce constructor calls. Whole-pool reset requires every command
+buffer or descriptor set in that pool to finish, so pool pages must retire
+as a unit or reuse slots individually after completion.
+[Vulkan command pool reset](https://docs.vulkan.org/refpages/latest/refpages/source/vkResetCommandPool.html),
+[Vulkan descriptor pool reset](https://docs.vulkan.org/refpages/latest/refpages/source/vkResetDescriptorPool.html).
+
+This bounds in-flight job records and recordings. Completed job records
+can still be held by callers. Arena views remain charged to the current
+allocation epoch and their metadata survives until reset. System buffers
+likewise need a separate byte bound if tensor sizes vary. Queue admission
+still happens separately for each nonempty append. Each append can return
+its own allocation, preparation and submission errors, and a caller may
+wait on any prefix. One Vulkan submit with several commands has one return
+status and one terminal fence. Later calls from a
+sequential caller cannot contribute commands before an earlier append has
+returned its acceptance.
+[Vulkan queue submission](https://docs.vulkan.org/refpages/latest/refpages/source/vkQueueSubmit.html).
+
+An explicit deferred pipeline could expose separate append and submit
+boundaries. Appends can validate types, dimensions, device identity and
+admitted kernels as the pipeline is assembled. Submit can allocate scratch
+and prepare or queue bounded batches. Each batch could record several
+dispatches and the required barriers in one primary command buffer, with
+one fence per submission and separate bindings whenever stages differ.
+A batch queue failure has a batch-level status. Already accepted batches
+keep their pins through confirmed completion or device loss, including
+when the caller drops the pending result or a later batch fails.
+
+For a deferred linear chain, two suitably sized private storage ranges
+can alternate across map and zip stages. A general pipeline needs the last
+consumer of each intermediate before reusing its range. External inputs
+remain borrowed and pinned as required, including right operands from
+other arenas. Rank and element widths must follow every stage, and the
+published result must remain in its specified allocation domain. The
+current AOT backend can batch existing admitted kernels even when the
+caller assembles a pipeline at runtime. Generating a single shader across
+several stages requires the compiler to establish the participating
+functions at build time and preserve stage rounding, conversions and any
+ordered reduction or matrix accumulation. Eager operations expose their
+allocation and error boundaries, so storage reuse and omitted intermediate
+allocations belong in an explicit composition contract.
+
+#### Bounded chains and batched dispatch on M1 Pro
+
+Two probes ran 1,024 dependent maps that each add one to a Float32 element.
+Both used the same 73- and 4,099-element inputs. Each configuration had
+one warmup and nine measured trials with rotated configuration order.
+Every trial compared every downloaded word with the expected bit pattern,
+outside the timed interval. Timings include recording, submission and
+waiting. The compiler regression suite was running on the same host.
+
+The production probe uploaded the input into a fresh arena before timing.
+It chained up to the specified number of maps with `then_map` before
+waiting, then started the next segment from the completed output. It
+still made 1,024 Vulkan submissions. The segment size bounds the chain
+depth presented to the runtime between waits. Arena storage stays
+charged until the arena resets, so this does not bound arena bytes.
+
+The direct Vulkan probe reused the compiled guarded explicit-FMA
+`linea_map` shader with 64 threads per workgroup. It alternated two
+private buffers and reused two descriptor sets, one command buffer and
+one fence. It recorded all dispatches in a batch with compute barriers
+between stages and used a single queue submit and wait per batch.
+Pipeline and buffer allocation were outside the interval. This probe
+isolates batching with reusable storage. It bypasses public operation
+ownership and failure handling.
+
+| Maps per segment or batch | Vulkan submits in batching probe | Production 73 | Production 4,099 | Batched Vulkan 73 | Batched Vulkan 4,099 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,024 | 211.125 ms | 221.422 ms | 232.493 ms | 234.365 ms |
+| 16 | 64 | 58.324 ms | 58.862 ms | 37.230 ms | 37.074 ms |
+| 64 | 16 | 50.007 ms | 49.921 ms | 28.770 ms | 28.441 ms |
+| 256 | 4 | 44.125 ms | 45.778 ms | 30.205 ms | 30.116 ms |
+| 1,024 | 1 | 40.671 ms | 41.210 ms | 29.821 ms | 29.803 ms |
+
+At 64 maps per production segment, median time rose by 23% for 73
+elements and 21% for 4,099 compared with one unbounded segment. That
+limits the chain to 64 dispatches between waits. The direct probe's
+64-map batches were 8.08× and 8.24× faster than its single-map
+submissions. Its absolute times omit the runtime's ownership and failure
+handling, so they cannot predict the speedup of a public deferred
+pipeline. The fastest batch size is a result for this workload and
+device.
+
+### Rectangular fused products and signed conversions
+
+The classified Float32 matrix image now supports a callable epilogue for
+four-byte outputs. The emitted-image check follows the value written at
+each output store back to the epilogue call. It covers the four tiled
+stores and the ordinary store in each guarded image. The M1 Pro fixture
+matched the signed output bits for repeated 512 × 512 by 512 × 528
+products, including exceptional rows and inputs above and below the
+classifier's magnitude bound. The fixture checks the returned words
+independently of which recording the planner selects.
+
+A matched 512-square probe used resident inputs, the production runtime
+and the same negation epilogue. Every trial compared all 262,144 output
+words before timing. Two trials per compiler alternated eager and fused
+requests and measured 65 of each after 16 warmups per path. The earlier
+fused medians were 2.309 and 2.241 ms. The new fused medians were 3.196
+and 2.375 ms. The eager medians also varied by trial, from 1.667 to
+3.777 ms across both compilers. These timings do not establish a throughput
+improvement.
+
+A recording-level probe on the M1 Pro isolated the source of the difference.
+It used one emitted guarded explicit-FMA shader for a Float32-to-UInt32
+negation epilogue. A temporary copy of the runtime selected one of the two
+production recordings while retaining geometry checks and the device
+classifier. The classifier's indirect arguments verified whether it ran
+the tiled or regular entry. The timer covered dispatch preparation through
+fence completion. Classifier witness and output readback followed the
+timed interval.
+
+Each of three runs alternated both recordings with four warmups and 15
+timed requests per recording and shape. Every output matched the bits
+from the CPU's independently rounded dot product and negation. The
+inputs in the rejection case included the smallest positive subnormal.
+
+| Rows × inner × columns | Classifier outcome | Regular | Classified recording |
+| --- | --- | ---: | ---: |
+| 512 × 512 × 512 | Tiled | 3.136 ms | 1.706 ms |
+| 512 × 511 × 528 | Tiled | 2.679 ms | 1.426 ms |
+| 512 × 512 × 512 | Regular | 2.225 ms | 2.352 ms |
+
+These medians of run medians show a 1.84–1.88× speedup for admitted
+inputs and a 5.7% cost for classification when inputs are rejected.
+The production planner's selection and warmup costs are outside this
+comparison.
+
+The GPU signed-conversion fixture matched CPU Float32 bits on the M1 Pro,
+including both signs at halfway points and both Int32 limits. The shader
+inspection checked the portable magnitude conversion, the guarded signed
+conversion and the Float64 conversion image without Int64 capability.
+Float64 execution of this conversion still requires a capable GPU.
+
+### Borrowed destination overlap and alignment
+
+The expanded native harness swept 545 offsets, from −272 to +272 bytes,
+across the complete 256-byte producer result. Three seeded passes ran
+against both the scalar and SIMD entries at `-O0` and `-O3`, for
+6,540 invocations. The independent reference rounded the product before
+adding the bias and canonicalized computed NaNs. Inputs included signed
+zeros, subnormals, infinities and NaNs, along with generated Float32
+bit patterns.
+
+All invocations matched the entire backing allocation, including bytes
+outside the destination. The instrumented SIMD entry used direct
+forwarding only for aligned disjoint ranges. The transcript also
+matched scalar and SIMD diagnostics for short destinations, oversized
+indices, and failures before, during and after private production.
+
+### Default-viewport SIMD after the aggregate lifetime fix
+
+Two alternating comparisons used the same 640 × 360 Mandelbrot SIMD
+benchmark and production runtime. The first conservative lifetime proof
+restored a 1,024-byte tile copy at the conditional result join. In that
+comparison the earlier medians were 1.187 and 1.199 ms and the medians
+with the conservative proof were 1.273 and 1.278 ms.
+
+Commit `5e3ee7fe` bounds each captured observation by a synchronous
+closure call. Both emitted framebuffer writers share the two slots and
+omit the tile copy. In a fresh alternating comparison, the conservative
+compiler measured 1.254 ms in both runs and the scoped proof measured
+1.241 and 1.224 ms. These runs cover the 640 × 360 reset viewport only.
+
+### CPU partition and framebuffer costs
+
+An offscreen 1920 × 1536 probe ran on the eight-core M1 Pro with six
+performance and two efficiency cores. The executable used `-O3` and
+the production runtime. The probe retained the coordinate axes and output
+storage, disabled whole-frame shortcuts and periodic detection in the
+renderer, and made no thread-affinity assignments. The current unfiltered
+compiler suite ran concurrently, so these measurements reflect a shared
+machine.
+
+All four modes use the same view splits and task tree. The partition mode
+observes each leaf's length without writing pixels. The contiguous fill
+writes a constant pixel across each leaf. Cached tiles reuse one fixed
+256-pixel tile and exercise the renderer's per-row and per-tile traversal
+and destination writes. Render computes the tile colors normally. The
+cached tile stays hot and has no per-tile numerical producer. These are
+separately timed modes. Their medians are not additive components of a
+render time.
+
+The four viewports were reset, the analytic interior centered at
+`(0, 0)`, an exterior view centered at `(2.8, 0)`, and a long-orbit
+interior centered at `(-0.1225611668766536, 0.7448617666197442)`. The
+last three used span `0.001`. Three process rounds rotated the 1-, 4-,
+and 8-carrier order. Within each process, three trials rotated batch
+limits and modes. Each trial used 16 warmups and 33 timed frames per
+setting. The probe checked the entire output after each measured series
+against the scalar frame, the expected fill or tile pattern, or the
+unchanged buffer, as appropriate. The median of nine trial medians is
+reported below.
+
+| Carriers | Batches/carrier | Reset render (ms) | Analytic interior (ms) | Exterior (ms) | Long-orbit interior (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 12.318 | 5.254 | 6.546 | 58.839 |
+| 1 | 4 | 9.396 | 3.987 | 4.947 | 44.345 |
+| 1 | 12 | 11.771 | 4.953 | 6.127 | 54.223 |
+| 4 | 1 | 3.265 | 1.398 | 1.722 | 15.195 |
+| 4 | 4 | 3.443 | 1.463 | 1.787 | 15.082 |
+| 4 | 12 | 3.435 | 1.583 | 1.915 | 15.197 |
+| 8 | 1 | 3.113 | 1.409 | 1.735 | 14.792 |
+| 8 | 4 | 2.651 | 1.290 | 1.505 | 11.480 |
+| 8 | 12 | 2.887 | 1.576 | 1.790 | 11.406 |
+
+The eight-carrier probe separated the following costs. Each range spans
+the four viewport medians for that mode.
+
+| Batches/carrier | Partition (ms) | Contiguous fill (ms) | Cached tiles (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.139–0.150 | 0.568–0.586 | 0.565–0.580 |
+| 4 | 0.446–0.460 | 0.637–0.669 | 0.647–0.657 |
+| 12 | 1.115–1.156 | 1.186–1.217 | 1.174–1.211 |
+
+At eight carriers, raising the batch factor from four to twelve more than
+doubled the partition-only median at every viewport. Cached-tile and
+contiguous-fill medians were close at the same partition. At the exterior
+viewport, four batches per carrier rendered in 1.505 ms, compared with
+1.790 ms for twelve. The nine trial medians ranged from 1.469 to 1.699 ms
+for four and from 1.723 to 2.412 ms for twelve. In the long-orbit viewport,
+four and twelve had similar render medians, 11.480 and 11.406 ms, with
+overlapping trial ranges. At four carriers, one batch per carrier gave the
+lowest median at reset, analytic interior, and exterior. The results support
+using carrier count and expected work together when selecting granularity.
+The production default was held fixed during qualification.
+
+
+### Parallel checksum granularity
+
+A second M1 Pro probe used `task.map` on 65,536 modular checksums with
+one, four or eight carriers. Each job computed one contiguous chunk.
+The uniform workloads used one or 64 updates per element. The skewed
+workload used 253 updates per element in the first quarter and one in
+the remainder, the same total updates as the 64-update uniform case.
+
+Each of three rounds rotated carrier counts, chunk factors and
+workloads. It used four warmups and 15 timed runs per configuration.
+All 1,215 timed runs checked every chunk against its sequential
+checksum, after timing. The timed interval includes `task.map` setup,
+execution and collection. The input work list was allocated beforehand.
+Compiler qualification ran concurrently on the host.
+
+| Carriers | Chunks/carrier | One update (ms) | Uniform 64 updates (ms) | Skewed 64-update average (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 0.158 | 22.086 | 25.529 |
+| 1 | 4 | 0.158 | 25.116 | 24.916 |
+| 1 | 12 | 0.159 | 22.182 | 26.834 |
+| 4 | 1 | 0.262 | 15.799 | 26.715 |
+| 4 | 4 | 0.323 | 16.147 | 20.947 |
+| 4 | 12 | 0.519 | 13.073 | 23.691 |
+| 8 | 1 | 0.616 | 11.587 | 15.206 |
+| 8 | 4 | 0.639 | 12.631 | 14.029 |
+| 8 | 12 | 0.410 | 11.927 | 14.283 |
+
+The values are medians of round medians. Parallel assignment cost more
+than it saved for the one-update workload. With four carriers, splitting
+the skewed work into 16 chunks reduced its median by 21.6% relative to
+four chunks. The uniform 64-update case on those carriers saw its lowest
+median at 48 chunks. Total operation count alone missed the effect of
+where the work fell in the input. This probe and the renderer both show
+why a general granularity decision needs the cost of a job and the
+distribution of work across its partitions.

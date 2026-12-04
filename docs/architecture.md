@@ -310,10 +310,9 @@ result slot is unobserved until the selected loop overwrites its full
 extent. Initializer removal requires a reusable callee proof that every
 reachable operation is non-failing and uses only scalar values and private
 storage. Its sole backward edge, if any, must advance the counter of a
-MIR-verified constant-bound index loop. A conditional result can share its
-eventual slot when every source address use belongs to a direct initializer
-or the dominating transfer. Every destination observation must follow that
-transfer.
+MIR-verified constant-bound index loop. Conditional result slots share
+storage through the aggregate lifetime proof described in the MIR verifier
+section.
 
 A checked terminal copy into an exclusive view can use its proved contiguous
 prefix and replace the traversal with one guarded byte copy after production.
@@ -323,8 +322,10 @@ result ABI when the destination also satisfies alignment and disjointness
 from the producer's incoming storage. The complete overwrite must be
 non-failing, and any skipped setup must be unable to fail or alter the
 array being copied. The emitter proves each producer once and shares the
-answer with its call sites. The original traversal supplies ordered checks
-when a guard fails. Partial copies preserve all computation and checks in
+answer with its call sites. Setup and observation proofs use the same
+direct frame-slot origin. Skipped setup uses one constant-check rule in
+both lane functions and vector regions. The original traversal supplies
+ordered checks when a guard fails. Partial copies preserve all computation and checks in
 the original producer.
 
 The same planner-selected
@@ -2420,14 +2421,17 @@ multiplicity, immediate dominators and dominator-tree intervals for one checked
 MIR function. Storage verification consumes those facts while keeping its entity
 state and join trails local; lane and region consumers use the same producer.
 Public queries use `BlockId`, report a located cycle edge, and define dominance
-only for reachable blocks. An acyclic reachable reverse postorder is a topological
-order. A transpose walk in reverse postorder gives topological ranks of strongly
+only for reachable blocks. MIR local values, SIMD admission and GPU range
+propagation use the same reachable backward-edge query. An acyclic reachable
+reverse postorder is a topological order. A transpose walk in reverse postorder gives topological ranks of strongly
 connected components in one pass over the function's blocks and edges. Aggregate
-slot coalescing uses these ranks to prove which initializers cannot run again
-after the transfer. An initializer that can recur must lead directly to the
-transfer without intervening effects. Every destination borrow must be written
-to a private closure environment and spent in a single call in the same block.
-The callee lends the environment for the call and has no retention contract.
+slot coalescing first requires direct source initializers and a transfer
+that dominates every destination observation. These ranks show which
+initializers can run after the transfer. A recurring initializer must lead
+straight to the transfer without intervening effects. In that case each
+destination borrow must go into a private closure environment with one use
+by an inout call in the same block. The call returns Unit and has no
+retention contract.
 The use index visits each operand once. Control-flow storage is sized by the
 function's blocks and edges.
 
@@ -2888,6 +2892,10 @@ copy proves those facts at both ends for its full width, including copies into
 caller argument and return buffers. Within one allocation the byte ranges must
 be disjoint or designate the same fixed starting address.
 
+Host transfer proofs and GPU admission share checked integer endpoint and
+comparison arithmetic in `backend/integer_intervals.zig`. Each pass
+chooses its proof width and checks the result against the target representation.
+
 `backend/gpu_ranges.zig` derives integer intervals from the existing MIR and its
 verified generated-loop witnesses. Only exactly representable values use device
 i32 arithmetic; narrowing overflow, unknown values and unproved checks refuse
@@ -2982,12 +2990,10 @@ multiple of 2^-123. The ordered sum stays on that grid, so neither the
 products nor the sums can be subnormal. The classifier checks both
 input extents for that operand bound before the tiled entry uses native
 arithmetic. Strict explicit FMA support, aligned output tiles and device
-dispatch limits establish legality. The runtime measures profitability for
-each device, pipeline, shape and pair of input contents. It records one
-warmup and three paired samples per path through fence completion, ignoring
-samples that overlap other submissions. Each invocation submits once.
-The eight-entry device cache retains the faster median's choice. A write
-or reuse changes the buffer's content identity and requires a new decision.
+dispatch limits establish legality. The runtime's execution planner
+measures profitability by device, pipeline and shape. Separate classifier
+evidence follows the exact input generations. A write or reuse invalidates
+that evidence while leaving the shape's measurements available.
 
 The classified submission initializes indirect arguments for the tiled
 grid and disables the ordinary grid. Rejecting workgroups disable the
@@ -3077,9 +3083,8 @@ limits. Elementwise images provide 32-, 64-, and 128-thread entry points
 that call the same numerical body with the same arithmetic modes.
 The runtime admits only widths and grids the device can launch. It times
 legal widths on requested work and caches the faster median for each
-concrete pipeline and dispatch shape. Cold exploration waits for regular
-work to cover the pipeline preparation budget. Overlap discards the
-sample. Reduction and matrix entries encode the fixed size their
+concrete pipeline and dispatch shape. The shared runtime execution policy
+controls exploration, retry and resampling. Overlap discards the sample. Reduction and matrix entries encode the fixed size their
 algorithms require.
 
 A dispatch uses one row of workgroups when the work fits on the X axis
@@ -3242,17 +3247,25 @@ samples use pinned input bytes to establish a comparable input range.
 One compiler constant supplies the magnitude bound in both the shader
 and the host descriptor. Every classified recording runs the device
 classifier before its indirect launch. Only accepted classifications
-contribute tiled samples. A ready recommendation can guide a request
+contribute tiled samples. Matrix epilogues use the same classifier and
+tiled traversal as an unmapped product when all three buffers use four-byte
+elements. The epilogue receives the fully rounded and canonicalized dot
+product before storage. A ready recommendation can guide a request
 that starts with other work active. Its timing and operand evidence
 are left untouched. An observation from an isolated start can still
 publish evidence after overlap if both operand generations remain
 current. A competing write invalidates the generation when it reserves
 the buffer, before queue order is established.
 
-Candidate warmup stays deferred when recent regular intervals provide
-insufficient time savings across the calibration window to recover
-estimated pipeline preparation. A ready choice refreshes after measured
-incumbent time reaches the observed alternative median.
+Matrix and elementwise planning share a preparation budget. Candidate
+warmup waits until ordinary requests have funded estimated preparation and
+the recent ordinary interval could recover that cost within one calibration
+window. Initial calibration takes one warmup and three usable samples per
+explored candidate. A selected candidate is checked periodically against its rivals.
+Budgeted alternative probes also detect when a rival becomes faster.
+Preparation failures before submission retry the ordinary recording and
+back off the failing candidate for a bounded number of isolated requests.
+The planner updates its measurements only from usable samples.
 
 A separate cache keeps up to sixteen input-generation pairs. Classifier
 rejections dispatch regular execution for those generations, and host
@@ -3285,13 +3298,14 @@ A reusable elementwise computation stores the certified image identity.
 Each binding establishes fresh observations without changing that identity.
 
 A pending map owns its unpublished output and the submission. A dependent
-map consumes that pending value, reserves output in the same allocation
-domain and queues a read of the earlier output on the same device. The
-next dispatch's compute barrier makes the predecessor's writes visible.
-Its completion worker retains and settles the predecessor before the
-result can become observable. A later fence can report success before
-an earlier worker receives a failure, which still propagates to the
-dependent result. An empty dependent map settles the dependency without
+map or zip consumes that pending value, reserves output in the same
+allocation domain and queues a read of the earlier output on the same
+device. It can change the element type while retaining that allocation
+domain. The next dispatch's compute barrier makes the predecessor's writes
+visible.
+The submission retains its predecessor and settles the predecessor's
+status before publishing the result. Earlier failures propagate even
+when the successor's fence reports success. An empty dependent map settles the dependency without
 recording a device dispatch.
 
 Tensor download allocates its owned host snapshot in the runtime. The
@@ -3310,13 +3324,15 @@ a new owned snapshot before the library replaces and releases the old one.
 
 The C runtime retains the device through buffers and buffers through submissions,
 including repeated references when matrix operands alias. Queue submission is
-externally synchronized. Each pending submission has a detached native fence
-waiter. A device can keep one idle waiter and wakes it when it has a job or
-when the device closes. Callers use the existing park and fiber machinery,
-so a pending GPU wait does not occupy a carrier. Failure paths release acquired resources exactly once and
-never destroy a resource still referenced by pending commands. `std.tensor`
-owns rank, shapes and completed-value operations; sequential CPU and GPU storage
-implement the same storage trait. The GPU adapter waits directly in the calling
+externally synchronized. An independent submission acquires a detached
+native fence waiter. A successfully queued dependent submission can take
+over its predecessor's waiter and continue the chain with that same worker.
+A device can keep one idle waiter and wakes it when it has a job or when the
+device closes. Callers use the existing park and fiber machinery, so a
+pending GPU wait does not occupy a carrier. Failure paths release acquired
+resources exactly once and retain resources referenced by pending commands.
+`std.tensor` owns rank, shapes and completed-value operations. Sequential
+CPU and GPU storage implement the same storage trait. The GPU adapter waits directly in the calling
 task. Ordinary task startup selects concurrency and execution context, without
 a delivery task, private loop or new root-executor default. Public callable
 adapters carry an opaque `mem.GpuKernel` token, not a forgeable native address.

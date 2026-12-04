@@ -175,9 +175,10 @@ strict floating-point arithmetic.
 `std.tensor` provides Float32 tensors with CPU or GPU storage. The same
 ordinary functions can run on either backend through `map`, `zip_with`,
 reductions, and matrix operations. Upload and download are explicit.
-Device tensors can also store UInt32 results and Float64 values. The compiler
-checks which ordinary functions the device can run, and Float64 arithmetic
-requires a qualified device. The GPU backend is Vulkan, including Apple GPUs
+Device tensors also support Int32, UInt32 and Float64 elements. With
+`gpu.map` and `gpu.zip_with`, the callable determines the result element
+type. The compiler checks which functions the device can run, and Float64
+arithmetic requires a qualified device. The GPU backend is Vulkan, including Apple GPUs
 through MoltenVK.
 
 The [shared tensor pipeline](examples/tensor_pipeline.lin) runs the same
