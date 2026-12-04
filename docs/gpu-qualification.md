@@ -1880,6 +1880,14 @@ implicit-conversion, local-bounds and nullability sanitizer flags with
 and enabled halt on error for each. It invoked the same test binary and
 arguments as `test-gpu-reuse` and `test-gpu-runtime`.
 
+The same runtime revision passed the 885 reuse cases, 388 fault cases
+and native math reference tests under AddressSanitizer and
+UndefinedBehaviorSanitizer on the same Linux kernel. The binaries used
+the pinned toolchain and enabled leak detection and halt-on-error.
+They reported no sanitizer failures. On macOS 27.0, samples of the
+Nix AddressSanitizer binaries showed a spin lock in sanitizer
+initialization before application code.
+
 With the earlier threshold-based runtime, the native 1920 × 1536 Mandelbrot window
 presented 119.85–120.02 newly computed frames per second with display
 synchronization off and 119.98–120.04 with it on. Each rate covers 360
