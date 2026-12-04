@@ -4375,38 +4375,15 @@ const Lowerer = struct {
         const count = self.types().concreteCount(self.types().get(ty).array.length);
         const base = try self.baseFor(ty, span, null);
 
-        const counter = try self.b.addLocal(.u64, .value);
-        try self.storeLocal(counter, .u64, span, try self.emit(.constant, .u64, span, .{ .constant = 0 }));
-        const header = try self.b.addBlock();
-        const body = try self.b.addBlock();
-        const exit = try self.b.addBlock();
-        _ = try self.b.setTerminator(self.block, .{ .tag = .jump, .ty = .unit, .span = span, .data = .{ .target = header } });
-
-        self.block = header;
-        const position = try self.loadLocal(counter, .u64, span);
-        const length = try self.emit(.constant, .u64, span, .{ .constant = count });
-        const more = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = position, .rhs = length } });
-        _ = try self.b.setTerminator(self.block, .{
-            .tag = .branch,
-            .ty = .unit,
-            .span = span,
-            .data = .{ .branch = .{ .cond = more, .then_block = body, .else_block = exit } },
-        });
-
-        self.block = body;
-        const at = try self.loadLocal(counter, .u64, span);
+        const loop = try self.numericLoop(count, span);
         const stride = try self.emit(.constant, .u64, span, .{ .constant = self.types().strideOf(element) });
-        const offset = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = at, .rhs = stride } });
+        const offset = try self.numericIndex(.mul, loop.position, stride, span);
         const place = try self.emit(.field_addr, element, span, .{ .field = .{ .base = base, .offset = offset } });
         if (self.isAggregate(element)) {
             if (self.carriesBytes(element)) _ = try self.emit(.copy_value, element, span, .{ .binary = .{ .lhs = place, .rhs = value } });
         } else try self.writeThrough(place, element, value, span);
-        const one = try self.emit(.constant, .u64, span, .{ .constant = 1 });
-        const next = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = at, .rhs = one } });
-        try self.storeLocal(counter, .u64, span, next);
-        _ = try self.b.setTerminator(self.block, .{ .tag = .jump, .ty = .unit, .span = span, .data = .{ .target = header } });
+        try self.endNumericLoop(loop, span);
 
-        self.block = exit;
         return base;
     }
 

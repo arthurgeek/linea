@@ -221,6 +221,7 @@ pub fn emit(
         try sink.add(.{ .severity = .err, .message = try std.fmt.allocPrint(sink.arena, "compiler defect: invalid vector emission selection {d}: {s}", .{ failure.row, @tagName(failure.reason) }) });
         return false;
     }
+    try region_index.planReturnedArrays(gpa, module);
     var options = requested_options;
     options.region_index = &region_index;
     options.bulk_plans = &bulk_plans;
@@ -1709,11 +1710,22 @@ fn emitFunctionBody(
     // owns, handed in as a leading pointer. Asked of the module because the
     // call sites ask the same routine, so the two sides cannot disagree.
     const indirect = module.returnsIndirectly(id);
-    const returned_array = if (indirect and helper == null)
-        if (options.region_index) |index| try @import("lane_region_vector.zig").returnedArraySlot(gpa, module, id, index) else null
+    const array_destination = if (indirect and helper == null)
+        if (options.region_index) |index| index.returned_arrays.get(id) else null
     else
         null;
-    var structured = try @import("structured.zig").Plan.of(gpa, mir);
+    const returned_array = if (array_destination) |array| array.slot else null;
+    const dead_initializer = if (array_destination) |array| array.initializer else null;
+    const aggregate_slots = if (helper == null and returned_array == null)
+        try @import("aggregate_slots.zig").analyze(gpa, module, mir)
+    else
+        null;
+    defer if (aggregate_slots) |plan| plan.deinit(gpa);
+    const borrowed_copy = if (helper == null and options.region_index != null)
+        try @import("lane_region_vector.zig").borrowedCopy(gpa, module, id, options.region_index.?)
+    else
+        null;
+    var structured = if (borrowed_copy == null) try @import("structured.zig").Plan.of(gpa, mir) else null;
     defer if (structured) |*plan| plan.deinit(gpa);
     const runtime_callbacks = try runtimeCallbacks(gpa, module, mir);
     defer gpa.free(runtime_callbacks);
@@ -1771,6 +1783,7 @@ fn emitFunctionBody(
     // earning nothing.
     for (0..mir.locals.len) |i| {
         const local = mir_mod.LocalId.at(@intCast(i));
+        if (aggregate_slots) |plan| if (plan.aliases[i] != null) continue;
         if (returned_array == local) {
             try w.print("    %z{d} = arith.constant 0 : i64\n", .{i});
             try w.print("    %s{d} = llvm.getelementptr %sret[%z{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ i, i });
@@ -1799,6 +1812,12 @@ fn emitFunctionBody(
             .{ i, i, element, alignment },
         );
     }
+    if (aggregate_slots) |plan| for (plan.aliases, 0..) |destination, source| {
+        if (destination) |target| {
+            try w.print("    %z{d} = arith.constant 0 : i64\n", .{source});
+            try w.print("    %s{d} = llvm.getelementptr %s{d}[%z{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ source, target.index(), source });
+        }
+    };
     // A parameter arrives in a register and is written to its slot, so the
     // body reads it exactly as it reads any other binding. One arriving as an
     // address stores the address itself -- writing back through it is what the
@@ -1895,7 +1914,15 @@ fn emitFunctionBody(
         const overwritten = if (lanes_at_entry) |selection| @import("lane_region_vector.zig").overwrittenEntryStore(mir, selection, b) else null;
         const instructions = mir.instsOf(b);
         for (instructions, 0..) |inst_id, position| {
+            if (borrowed_copy) |plan| if (plan.direct and inst_id == plan.producer) {
+                e.call_destination = try @import("lane_region_vector.zig").emitBorrowedDestination(gpa, &e, plan);
+                try e.call(inst_id, false);
+                e.call_destination = null;
+                try w.print("    cf.br ^b{d}\n  ^private_result:\n", .{plan.exit.index()});
+            };
+            if (dead_initializer) |initializer| if (inst_id == initializer.call or inst_id == initializer.transfer) continue;
             if (overwritten == inst_id or redundantScaledCheck(mir, instructions, position)) continue;
+            if (aggregate_slots) |plan| if (plan.transfers[inst_id.index()]) continue;
             if (e.dynamic_plan) |plan| {
                 if (inst_id == plan.candidate.walk.callback) {
                     try e.dynamicCallback(plan);
@@ -1927,6 +1954,10 @@ fn emitFunctionBody(
             continue;
         }
         if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.entry_predecessor) try e.dynamicGuard(plan);
+        if (borrowed_copy) |plan| if (plan.entry == b) {
+            try @import("lane_region_vector.zig").emitBorrowedCopy(gpa, w, plan);
+            continue;
+        };
         if (lanes_at_entry) |selection| try @import("lane_region_vector.zig").emitEntry(gpa, &e, selection, b);
         // Every block has one: `Mir.Builder.finish` refuses to produce a
         // function where one does not.
@@ -2288,6 +2319,7 @@ const FunctionEmitter = struct {
     /// The terminal call writes directly to this function's caller-owned result.
     return_call: InstId = .none,
     returned_array: ?mir_mod.LocalId = null,
+    call_destination: ?[]const u8 = null,
     /// Names the temporaries a check expands into, and the trap blocks it
     /// branches to. Per function, so two functions' checks cannot collide.
     next: u32 = 0,
@@ -3018,7 +3050,9 @@ const FunctionEmitter = struct {
         } else try writeDisplayedCallee(w, module, self.link_symbols, c.func, self.options.display_names);
         try w.writeAll("(");
         if (indirect) {
-            if (id == self.return_call) try w.writeAll("%sret") else if (self.initializedSlot(id)) |slot| {
+            if (self.call_destination) |destination| {
+                try w.writeAll(destination);
+            } else if (id == self.return_call) try w.writeAll("%sret") else if (self.initializedSlot(id)) |slot| {
                 try w.print("%s{d}", .{slot.index()});
             } else try w.print("%rs{d}", .{n});
         }

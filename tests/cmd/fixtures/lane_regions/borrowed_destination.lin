@@ -1,0 +1,123 @@
+import std.mem
+import std.bench
+import std.env
+
+fn produce(real: [Float32; 64], bias: Float32) -> [Float32; 64] {
+    var results: [Float32; 64] = mem.filled(0.0)
+    for ordinal in UInt64(0)..64 {
+        results[ordinal] = real[ordinal] * real[ordinal] + bias
+    }
+    results
+}
+
+fn copy_full(real: [Float32; 64], inout destination: mem.View[Float32]) {
+    let finished = produce(real, 0.25)
+    for ordinal in UInt64(0)..64 {
+        destination[ordinal] = finished[ordinal]
+    }
+}
+
+fn copy_prefix(real: [Float32; 64], inout destination: mem.View[Float32], active: UInt64, shift: UInt64)
+where requires(active <= 64) {
+    let finished = produce(real, 0.25)
+    for ordinal in UInt64(0)..active {
+        destination[shift + ordinal] = finished[ordinal]
+    }
+}
+
+fn copy_observed(real: [Float32; 64], inout destination: mem.View[Float32]) {
+    let finished = produce(real, 0.25)
+    let _seen = bench.black_box(finished[63])
+    for ordinal in UInt64(0)..64 {
+        destination[ordinal] = finished[ordinal]
+    }
+}
+
+fn checked(real: [Float32; 64]) -> [Float32; 64] {
+    var results: [Float32; 64] = mem.filled(0.0)
+    for ordinal in UInt64(0)..64 {
+        results[ordinal] = Float32(UInt32(real[ordinal]))
+    }
+    results
+}
+
+fn copy_checked(real: [Float32; 64], inout destination: mem.View[Float32]) {
+    let finished = checked(real)
+    for ordinal in UInt64(0)..37 {
+        destination[ordinal] = finished[ordinal]
+    }
+}
+
+fn joined(real: [Float32; 64], choose: Bool) -> [Float32; 64] {
+    let finished = if choose {
+        produce(real, 0.25)
+    } else {
+        produce(real, 0.75)
+    }
+    if finished[63] < 4.0 {
+        panic("invalid result")
+    }
+    finished
+}
+
+fn main() -> UInt8 {
+    let options = env.args()
+    let argument = options.at(1)
+    let short = argument == .Some("--short")
+    let bad_tail = argument == .Some("--bad-tail")
+    var input: [Float32; 64] = mem.filled(2.0)
+    if bad_tail {
+        input[63] = -1.0
+    }
+    let axis: @simd [Float32; 64] = input
+    let limit = if short {
+        UInt64(36)
+    } else {
+        UInt64(128)
+    }
+    defer var values = mem.Vec.filled(limit, Float32(-1.0)).unwrap()
+    if bad_tail {
+        &values.split(
+            64,
+            inout [read axis] |inout failure: mem.View[Float32], inout _unused: mem.View[Float32]| {
+                copy_checked(axis, &failure)
+            },
+        )
+        return 8
+    }
+    if short {
+        &values.split(
+            0,
+            inout [read axis] |inout _empty: mem.View[Float32], inout short: mem.View[Float32]| {
+                copy_prefix(axis, &short, 37, 0)
+            },
+        )
+        return 9
+    }
+    &values.split(
+        64,
+        inout [read axis] |inout full: mem.View[Float32], inout prefix: mem.View[Float32]| {
+            copy_observed(axis, &full)
+            copy_full(axis, &full)
+            copy_prefix(axis, &prefix, 0, 2)
+            copy_prefix(axis, &prefix, 37, 2)
+        },
+    )
+    for ordinal in UInt64(0)..128 {
+        let expected = if ordinal < 64 || (ordinal >= 66 && ordinal < 103) {
+            Float32(4.25)
+        } else {
+            Float32(-1.0)
+        }
+        if values[ordinal].to_bits() != expected.to_bits() {
+            return 1
+        }
+    }
+    let yes = joined(axis, true)
+    let no = joined(axis, false)
+    if yes[41] == 4.25 && no[41] == 4.75 {
+        0
+    } else {
+        2
+    }
+}

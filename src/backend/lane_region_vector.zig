@@ -160,6 +160,7 @@ pub const Index = struct {
     selections: []const Selection,
     entries: std.AutoHashMapUnmanaged(Entry, usize) = .empty,
     headers: std.AutoHashMapUnmanaged(Entry, usize) = .empty,
+    returned_arrays: std.AutoHashMapUnmanaged(mir.FunctionId, ReturnedArray) = .empty,
     duplicate: ?usize = null,
     first: std.AutoHashMapUnmanaged(mir.FunctionId, usize) = .empty,
     next: []?usize = &.{},
@@ -187,7 +188,18 @@ pub const Index = struct {
         }
         return index;
     }
+    /// Compute each producer's information once for both its definition
+    /// and every call site that can supply the caller's destination.
+    pub fn planReturnedArrays(self: *Index, gpa: Allocator, module: *const mir.Module) !void {
+        var owners = self.first.keyIterator();
+        while (owners.next()) |owner| {
+            if (try returnedArraySlot(gpa, module, owner.*, self)) |proof|
+                try self.returned_arrays.put(gpa, owner.*, proof);
+        }
+    }
+
     pub fn deinit(self: *Index, gpa: Allocator) void {
+        self.returned_arrays.deinit(gpa);
         self.first.deinit(gpa);
         self.entries.deinit(gpa);
         self.headers.deinit(gpa);
@@ -218,7 +230,13 @@ pub const Index = struct {
 /// Bind a private, completely overwritten numerical result to its ABI
 /// destination. Returning early, observable addresses, and ordered replay
 /// all keep the ordinary result slot and its final copy.
-pub fn returnedArraySlot(gpa: Allocator, module: *const mir.Module, function: mir.FunctionId, index: *const Index) Allocator.Error!?mir.LocalId {
+pub const ReturnedArray = struct {
+    slot: mir.LocalId,
+    direct: bool = false,
+    initializer: ?struct { call: mir.InstId, transfer: mir.InstId } = null,
+};
+
+fn returnedArraySlot(gpa: Allocator, module: *const mir.Module, function: mir.FunctionId, index: *const Index) Allocator.Error!?ReturnedArray {
     var selections = index.of(function);
     if (selections.row == null or module.exportedNameOf(function) != null) return null;
     const f = module.functionOf(function);
@@ -250,6 +268,7 @@ pub fn returnedArraySlot(gpa: Allocator, module: *const mir.Module, function: mi
         }
     }
     const whole = coverage orelse return null;
+    var destination: ReturnedArray = .{ .slot = result };
     var flow = try @import("../mir/control_flow.zig").analyze(gpa, f);
     defer flow.deinit(gpa);
     for (flow.reversePostorder()) |block| {
@@ -262,23 +281,309 @@ pub fn returnedArraySlot(gpa: Allocator, module: *const mir.Module, function: mi
             for (refs.fixed, 0..) |operand, ordinal| {
                 if (!returnStorageOperand(f, operand, result, whole.write.address)) continue;
                 if (ordinal == 0 and (id == whole.write.address or id == whole.write.instruction)) continue;
+                if (ordinal == 1 and f.tagOf(operand) == .call and f.callOf(operand).initializes == id) continue;
                 // A fresh initialization transfer already passes its address
                 // through the internal result ABI, preserving eval order.
                 if (ordinal == 0 and block == whole.region.entry.? and f.tagOf(id) == .move_value) {
                     const init = f.binaryOf(id).rhs;
                     if (f.tagOf(init) == .call and f.callOf(init).initializes == id and
-                        !module.isExternal(f.callOf(init).func)) continue;
+                        !module.isExternal(f.callOf(init).func))
+                    {
+                        if (destination.initializer == null and try privateInitializer(gpa, module, f.callOf(init).func))
+                            destination.initializer = .{ .call = init, .transfer = id };
+                        continue;
+                    }
                 }
                 return null;
             }
             for (refs.args) |operand| if (returnStorageOperand(f, operand, result, whole.write.address)) return null;
         }
     }
-    return result;
+    destination.direct = try transparentProducer(gpa, module, function, index, whole.region, destination, &flow);
+    return destination;
 }
 
 fn returnStorageOperand(f: *const mir.Mir, operand: mir.InstId, result: mir.LocalId, projection: mir.InstId) bool {
-    return operand != .none and (operand == projection or (f.tagOf(operand) == .addr_of and f.localOf(operand) == result));
+    if (operand == .none) return false;
+    return operand == projection or switch (f.tagOf(operand)) {
+        .addr_of => f.localOf(operand) == result,
+        .call => f.callInitializationSlot(operand) == result,
+        else => false,
+    };
+}
+
+/// An initializer may disappear only when its complete reachable execution
+/// is finite and all writes are to its own frame, including its result.
+fn privateInitializer(gpa: Allocator, module: *const mir.Module, target: mir.FunctionId) !bool {
+    const f = module.functionOf(target);
+    for (0..f.param_count) |i| {
+        if (module.arrivesByAddress(f, i) or !lanes.scalarValue(f.locals[i])) return false;
+    }
+    var cfg = try @import("../mir/control_flow.zig").analyze(gpa, f);
+    defer cfg.deinit(gpa);
+    for (cfg.reversePostorder()) |block| {
+        const terminal = f.terminatorOf(block);
+        switch (f.tagOf(terminal)) {
+            .branch, .jump, .ret => {},
+            else => return false,
+        }
+        for (f.successorsOf(terminal)) |maybe| if (maybe) |successor| {
+            if (cfg.rpo_index[successor.index()] <= cfg.rpo_index[block.index()]) {
+                const edge = cfg.cycle_edge orelse return false;
+                if (block != edge.from or successor != edge.to) return false;
+            }
+        };
+        for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
+            .constant, .load, .store, .addr_of, .field_addr, .add, .sub, .mul, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .bit_cast => {},
+            .store_indirect => if (!privateAddress(f, f.binaryOf(id).lhs)) return false,
+            else => return false,
+        };
+    }
+    if (cfg.cycle_edge) |edge| {
+        // MIR verification has already proved this counted loop's
+        // guarded entry, private induction and finite constant limit.
+        if (f.index_loops.len != 1 or f.index_loops[0].header != edge.to or
+            f.index_loops[0].body != edge.from) return false;
+    }
+    return true;
+}
+
+fn privateAddress(f: *const mir.Mir, start: mir.InstId) bool {
+    const address = if (f.tagOf(start) == .field_addr) f.fieldAddrOf(start).base else start;
+    return f.tagOf(address) == .addr_of and f.localOf(address).index() >= f.param_count;
+}
+
+pub const BorrowedCopy = struct {
+    source: regions.Access,
+    destination: regions.Access,
+    entry: mir.BlockId,
+    header: mir.BlockId,
+    exit: mir.BlockId,
+    count: u64,
+    runtime_bound: ?mir.LocalId,
+    producer: mir.InstId,
+    direct: bool = false,
+};
+
+/// Recognize a finished numerical array whose consumer has no observable
+/// operation except copying the selected prefix into a checked borrowed view.
+pub fn borrowedCopy(gpa: Allocator, module: *const mir.Module, function: mir.FunctionId, index: *const Index) Allocator.Error!?BorrowedCopy {
+    const f = module.functionOf(function);
+    if (f.return_type != .unit or index.first.count() == 0) return null;
+    for (f.insts.items(.tag), 0..) |tag, i| {
+        if (tag != .call) continue;
+        const id = mir.InstId.at(@intCast(i));
+        const call = f.callOf(id);
+        if (call.initializes != .none and index.first.contains(call.func)) break;
+    } else return null;
+    var selections = index.of(function);
+    while (selections.next()) |selection| {
+        if (copyRegion(f, index, selection.report.outcome.accepted)) |plan|
+            return withDirectDestination(module, f, index, plan);
+    }
+    if (index.first.contains(function)) return null;
+    var flow = try @import("../mir/control_flow.zig").analyze(gpa, f);
+    defer flow.deinit(gpa);
+    const edge = flow.cycle_edge orelse return null;
+    var report = try regions.analyze(gpa, module, function, &flow, .{ .header = edge.to, .latch = edge.from }, .{});
+    defer report.deinit();
+    if (report.outcome != .accepted) return null;
+    const plan = copyRegion(f, index, report.outcome.accepted) orelse return null;
+    return withDirectDestination(module, f, index, plan);
+}
+
+fn copyRegion(f: *const mir.Mir, index: *const Index, region: regions.Region) ?BorrowedCopy {
+    const entry = region.entry orelse return null;
+    if (region.first != 0 or region.count == 0 or region.conditional or
+        region.requiresReplay() or region.calls.len != 0 or region.accesses.len != 2) return null;
+    if (!unitContinuation(f, region.exit)) return null;
+    const read, const write = if (region.accesses[0].writes)
+        .{ region.accesses[1], region.accesses[0] }
+    else
+        .{ region.accesses[0], region.accesses[1] };
+    if (read.writes or !write.writes or read.origin != .fresh_local or write.borrowed == null or
+        read.borrowed != null or read.indexed != null or read.guarded or write.guarded or
+        f.binaryOf(write.instruction).rhs != read.instruction or
+        read.bytes != write.bytes or read.offset != 0 or read.stride != read.bytes or
+        (f.typeOf(read.instruction).integerInfo() == null and !f.typeOf(read.instruction).isFloat())) return null;
+    for (f.instsOf(entry)) |id| {
+        if (f.tagOf(id) != .call or f.callInitializationSlot(id) != read.storage) continue;
+        if (!index.first.contains(f.callOf(id).func)) return null;
+        return .{
+            .source = read,
+            .destination = write,
+            .entry = entry,
+            .header = region.header,
+            .exit = region.exit,
+            .count = region.count,
+            .runtime_bound = region.runtime_bound,
+            .producer = id,
+        };
+    }
+    return null;
+}
+
+/// A complete direct write also needs a transparent producer and no
+/// observable operation between the result and the original traversal.
+fn withDirectDestination(module: *const mir.Module, caller: *const mir.Mir, index: *const Index, plan: BorrowedCopy) BorrowedCopy {
+    var selected = plan;
+    if (plan.runtime_bound != null or plan.destination.borrowed.?.shift != null or
+        plan.count * plan.source.bytes != plan.source.extent) return selected;
+    const call = caller.callOf(plan.producer);
+    const output = index.returned_arrays.get(call.func) orelse return selected;
+    if (!output.direct) return selected;
+    var produced = false;
+    for (caller.instsOf(plan.entry)) |id| {
+        if (id == plan.producer) {
+            produced = true;
+            continue;
+        }
+        if (produced and id != call.initializes and !privateSetup(module, caller, id)) return selected;
+    }
+    selected.direct = true;
+    return selected;
+}
+
+fn transparentProducer(gpa: Allocator, module: *const mir.Module, function: mir.FunctionId, index: *const Index, region: regions.Region, output: ReturnedArray, flow: *const @import("../mir/control_flow.zig").Facts) !bool {
+    const producer = module.functionOf(function);
+    const signature = module.types.get(producer.signature).callable;
+    for (module.types.callableParams(signature), 0..) |parameter, i| {
+        if (!module.arrivesByAddress(producer, i)) continue;
+        if (parameter.convention != .read or module.types.get(producer.locals[i]) != .array) return false;
+    }
+    const selection = index.at(function, region.entry.?) orelse return false;
+    if (selection.report.functions) |graph| {
+        for (graph.plans) |body| if (body.may_iterate) return false;
+    }
+    const inside = try gpa.alloc(bool, producer.blockCount());
+    defer gpa.free(inside);
+    @memset(inside, false);
+    for (region.blocks) |block| inside[block.index()] = true;
+    for (flow.reversePostorder()) |block| {
+        const terminator = producer.terminatorOf(block);
+        for (producer.successorsOf(terminator)) |maybe| if (maybe) |successor| {
+            if (flow.rpo_index[successor.index()] <= flow.rpo_index[block.index()] and
+                (!inside[block.index()] or !inside[successor.index()])) return false;
+        };
+        if (inside[block.index()]) continue;
+        if (producer.tagOf(terminator) != .jump and producer.tagOf(terminator) != .ret) return false;
+        for (producer.instsOf(block)) |id| {
+            if (output.initializer) |dead| if (id == dead.call or id == dead.transfer) continue;
+            if (!privateSetup(module, producer, id)) return false;
+        }
+    }
+    return true;
+}
+
+fn privateSetup(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId) bool {
+    return switch (f.tagOf(id)) {
+        .constant, .addr_of, .field_addr => true,
+        .store_indirect, .move_value, .copy_value => privateAddress(f, f.binaryOf(id).lhs),
+        .check => blk: {
+            const checked = f.checkOf(id).value;
+            if (f.tagOf(checked) != .constant or f.typeOf(checked).isFloat()) break :blk false;
+            const value = f.constantOf(checked);
+            break :blk @import("state_intervals.zig").safeCheck(f, id, .{ .min = value, .max = value });
+        },
+        .call => blk: {
+            const callee = f.callOf(id).func;
+            if (module.isExternal(callee)) break :blk false;
+            const body = module.functionOf(callee);
+            // An identity transfer of its first argument may construct the
+            // iterator's private initial state. No runtime work is skipped.
+            if (body.blocks.len != 1 or body.param_count != 1 or body.instsOf(body.entry).len != 1) break :blk false;
+            const exit = body.terminatorOf(body.entry);
+            if (body.tagOf(exit) != .ret) break :blk false;
+            const value = body.unaryOf(exit);
+            break :blk body.tagOf(value) == .addr_of and body.localOf(value).index() == 0;
+        },
+        else => false,
+    };
+}
+
+fn unitContinuation(f: *const mir.Mir, start: mir.BlockId) bool {
+    var block = start;
+    for (0..f.blocks.len) |_| {
+        for (f.instsOf(block)) |id| if (f.tagOf(id) != .constant) return false;
+        const terminator = f.terminatorOf(block);
+        switch (f.tagOf(terminator)) {
+            .ret => return f.tagOf(f.unaryOf(terminator)) == .constant and f.typeOf(f.unaryOf(terminator)) == .unit,
+            .jump => block = f.targetOf(terminator),
+            else => return false,
+        }
+    }
+    return false;
+}
+
+pub fn emitBorrowedDestination(gpa: Allocator, emitter: anytype, plan: BorrowedCopy) (Allocator.Error || std.Io.Writer.Error)![]const u8 {
+    const w = emitter.w;
+    const f = emitter.mir;
+    const module = emitter.module;
+    const n: u32 = @intCast(f.blockCount());
+    const id = plan.destination.instruction.index();
+    var temporary: u64 = 0;
+    var operations: vector.Operations = .{ .w = w, .width = 1, .temporary = &temporary, .prefix = .at(n) };
+    const count = (try guardedBorrowedCount(gpa, &operations, &.{plan.destination}, 0, plan.count, null, n)).?;
+    const first = plan.destination.firstBorrowedIndex(0, plan.count).?;
+    try w.print(
+        \\    %direct_first = arith.constant {d} : i64
+        \\    %direct_target = llvm.getelementptr %l{d}_slice_base{d}[%direct_first] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+        \\    %direct_base = llvm.ptrtoint %direct_target : !llvm.ptr to i64
+        \\    %direct_alignment = arith.constant {d} : i64
+        \\    %direct_low = arith.andi %direct_base, %direct_alignment : i64
+        \\    %direct_zero = arith.constant 0 : i64
+        \\    %direct_aligned = arith.cmpi eq, %direct_low, %direct_zero : i64
+        \\    %direct_bounded = arith.cmpi ne, {s}, %direct_zero : i64
+        \\    %direct_valid = arith.andi %direct_bounded, %direct_aligned : i1
+        \\
+    , .{ first * plan.destination.bytes, n, id, module.layoutOf(f.typeOf(plan.producer)).alignment - 1, count.text() });
+    var condition = vector.Value.named("%direct_valid", .{}, .bool_, .uniform);
+    const output = ByteRange{
+        .start = vector.Value.named("%direct_base", .{}, .u64, .uniform),
+        .size = try guardConstant(&operations, plan.source.extent),
+    };
+    const call = f.callOf(plan.producer);
+    const callee = module.functionOf(call.func);
+    for (call.args, 0..) |arg, i| {
+        if (!module.arrivesByAddress(callee, i)) continue;
+        const address = operations.fresh(.u64, .uniform);
+        try w.print("    {s} = llvm.ptrtoint ", .{address.text()});
+        try emitter.writeValue(arg);
+        try w.writeAll(" : !llvm.ptr to i64\n");
+        const disjoint = try guardDisjoint(&operations, output, .{
+            .start = address,
+            .size = try guardConstant(&operations, module.layoutOf(callee.locals[i]).size),
+        });
+        condition = try joinGuard(&operations, condition, disjoint);
+    }
+    try w.print("    cf.cond_br {s}, ^direct_result, ^private_result\n  ^direct_result:\n", .{condition.text()});
+    return "%direct_target";
+}
+
+pub fn emitBorrowedCopy(gpa: Allocator, w: *std.Io.Writer, plan: BorrowedCopy) (Allocator.Error || std.Io.Writer.Error)!void {
+    const n = plan.header.index();
+    const id = plan.destination.instruction.index();
+    var temporary: u64 = 0;
+    var operations: vector.Operations = .{ .w = w, .width = 1, .temporary = &temporary, .prefix = plan.header };
+    const runtime: ?IterationInterval = if (plan.runtime_bound) |parameter| interval: {
+        const count = vector.Value.named("%a{d}", .{parameter.index()}, .u64, .uniform);
+        break :interval .{ .end = count, .count = count };
+    } else null;
+    const elements = (try guardedBorrowedCount(gpa, &operations, &.{plan.destination}, 0, plan.count, runtime, n)).?;
+    const first = plan.destination.firstBorrowedIndex(0, plan.count).?;
+    try w.print(
+        \\    %copy_empty{0d} = arith.constant 0 : i64
+        \\    %copy_nonempty{0d} = arith.cmpi ne, {1s}, %copy_empty{0d} : i64
+        \\    cf.cond_br %copy_nonempty{0d}, ^copy_view{0d}, ^b{0d}
+        \\  ^copy_view{0d}:
+        \\    %copy_stride{0d} = arith.constant {2d} : i64
+        \\    %copied_bytes{0d} = arith.muli {1s}, %copy_stride{0d} : i64
+        \\    %copy_first{0d} = arith.constant {3d} : i64
+        \\    %copy_target{0d} = llvm.getelementptr %l{0d}_slice_base{4d}[%copy_first{0d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+        \\    "llvm.intr.memcpy"(%copy_target{0d}, %s{5d}, %copied_bytes{0d}) <{{isVolatile = false}}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
+        \\    cf.br ^b{6d}
+        \\
+    , .{ n, elements.text(), plan.destination.bytes, first * plan.destination.bytes, id, plan.source.storage.index(), plan.exit.index() });
 }
 
 pub const Invalid = struct { row: usize, reason: enum { duplicate, shape, source, entry, access, helper } };
@@ -522,19 +827,19 @@ fn guardDisjoint(operations: *vector.Operations, left: ByteRange, right: ByteRan
 
 /// A failed descriptor guard leaves the cursor untouched. The scalar loop
 /// keeps its original check and failure order in that case.
-fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: regions.Region, runtime: ?IterationInterval, header: u32) (Allocator.Error || std.Io.Writer.Error)!?vector.Value {
+fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, accesses: []const regions.Access, first_index: u64, iteration_count: u64, runtime: ?IterationInterval, header: u32) (Allocator.Error || std.Io.Writer.Error)!?vector.Value {
     const w = operations.w;
     var interval = runtime;
     var all_fit: ?vector.Value = null;
     var borrowed_writes = false;
-    for (region.accesses) |access| borrowed_writes = borrowed_writes or access.origin == .mutable_parameter;
-    const ranges = try gpa.alloc(?ByteRange, if (borrowed_writes) region.accesses.len else 0);
+    for (accesses) |access| borrowed_writes = borrowed_writes or access.origin == .mutable_parameter;
+    const ranges = try gpa.alloc(?ByteRange, if (borrowed_writes) accesses.len else 0);
     defer gpa.free(ranges);
     @memset(ranges, null);
     const descriptors = try gpa.alloc(?ByteRange, ranges.len);
     defer gpa.free(descriptors);
     @memset(descriptors, null);
-    for (region.accesses, 0..) |access, ordinal| {
+    for (accesses, 0..) |access, ordinal| {
         const fields = access.borrowed orelse {
             if (borrowed_writes and access.origin == .readonly_parameter) {
                 const start = operations.fresh(.u64, .uniform);
@@ -545,12 +850,12 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
         };
         const id = access.instruction.index();
         if (interval == null) {
-            const count = try guardConstant(operations, region.count);
-            const end = if (region.first == 0) count else try guardConstant(operations, region.first + region.count);
+            const count = try guardConstant(operations, iteration_count);
+            const end = if (first_index == 0) count else try guardConstant(operations, first_index + iteration_count);
             interval = .{ .end = end, .count = count };
         }
         const actual = interval.?;
-        const first = access.firstBorrowedIndex(region.first, region.count).?;
+        const first = access.firstBorrowedIndex(first_index, iteration_count).?;
         var end = if (access.offset == 0) actual.end else end: {
             const start = try guardConstant(operations, first);
             const exclusive = operations.fresh(.u64, .uniform);
@@ -626,9 +931,9 @@ fn guardedBorrowedCount(gpa: Allocator, operations: *vector.Operations, region: 
             descriptors[ordinal] = .{ .start = descriptor_start, .size = try guardConstant(operations, fields.descriptor_bytes) };
         }
     }
-    if (borrowed_writes) for (region.accesses, ranges) |writer, range| {
+    if (borrowed_writes) for (accesses, ranges) |writer, range| {
         if (writer.origin != .mutable_parameter) continue;
-        for (region.accesses, ranges, descriptors) |other, other_range, descriptor| {
+        for (accesses, ranges, descriptors) |other, other_range, descriptor| {
             if (descriptor) |metadata| {
                 const disjoint = try guardDisjoint(operations, range.?, metadata);
                 all_fit = try joinGuard(operations, all_fit, disjoint);
@@ -697,7 +1002,7 @@ pub fn emitEntry(gpa: Allocator, context: anytype, selection: *const Selection, 
         };
         break :interval .{ .end = end, .count = count };
     } else null;
-    const borrowed_count = try guardedBorrowedCount(gpa, &operations, region, runtime, n);
+    const borrowed_count = try guardedBorrowedCount(gpa, &operations, region.accesses, region.first, region.count, runtime, n);
     const dynamic_count = borrowed_count orelse if (runtime) |interval| interval.count else null;
     if (dynamic_count) |count| {
         try writer.print("    %l{d}_packets = arith.divui {s}, %l{d}_width : i64\n", .{ n, count.text(), n });
