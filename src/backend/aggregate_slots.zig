@@ -88,7 +88,7 @@ fn isDirectInitialization(module: *const mir.Module, f: *const mir.Mir, transfer
         f.callInitializationSlot(initializer) == source and call.initializes == transfer;
 }
 
-fn sourceIsPrivate(module: *const mir.Module, f: *const mir.Mir, candidate: Candidate, first: []const ?usize, uses: []const Use) bool {
+fn sourceIsPrivate(module: *const mir.Module, f: *const mir.Mir, flow: *const control_flow.Facts, candidate: Candidate, first: []const ?usize, uses: []const Use) bool {
     var first_initializer: ?mir.BlockId = null;
     var separate_arms = false;
     var next = first[candidate.source.index()];
@@ -99,6 +99,10 @@ fn sourceIsPrivate(module: *const mir.Module, f: *const mir.Mir, candidate: Cand
         if (use.instruction == candidate.instruction and use.ordinal == 1) continue;
         if (use.ordinal != 0 or !isDirectInitialization(module, f, use.instruction, candidate.source)) return false;
         const block = use.site.block;
+        // Each initializer must be reachable without the transfer. Combined
+        // with destination-use dominance, this makes every path from a
+        // renamed initializer to a destination observation cross a transfer.
+        if (flow.dominates(candidate.site.block, block)) return false;
         if (first_initializer == null) first_initializer = block else if (block != first_initializer.?) {
             separate_arms = true;
         }
@@ -165,7 +169,7 @@ pub fn analyze(gpa: std.mem.Allocator, module: *const mir.Module, f: *const mir.
     for (candidates.items) |candidate| {
         if (!flow.reachable(candidate.site.block)) continue;
         if (seen[candidate.source.index()] != 1 or seen[candidate.destination.index()] != 1) continue;
-        if (!sourceIsPrivate(module, f, candidate, first, uses.items) or !destinationIsFresh(&flow, candidate, first, uses.items)) continue;
+        if (!sourceIsPrivate(module, f, &flow, candidate, first, uses.items) or !destinationIsFresh(&flow, candidate, first, uses.items)) continue;
         if (result == null) {
             const aliases = try gpa.alloc(?mir.LocalId, f.locals.len);
             errdefer gpa.free(aliases);

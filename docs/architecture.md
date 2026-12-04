@@ -3051,8 +3051,8 @@ loop and its index witnesses, scalar operations, and the source and destination
 extents. Each loop writes independent elements using the strict Float32
 helpers. Negation flips each element's sign bit. The device selects its own
 execution profile. Other lane types and remainder remain outside this profile.
-Ordinary UInt64 loops without generated-loop witnesses, including the current
-`mem.filled` expansion, remain unsupported.
+The compiler-generated `mem.filled` loop carries the same counted-loop
+witness. Ordinary UInt64 loops without a witness remain unsupported.
 
 Source device functions are `func.func` with ordinary `cf` control flow and
 memref locals, staged with SPIR-V helpers, globals and wrappers in a private

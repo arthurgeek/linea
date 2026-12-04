@@ -750,8 +750,6 @@ fn _simd_gpu_double(value: Float32) -> Float32 {
     }
 }
 
-// The ordinary array_filled loop currently has no admitted device witness.
-// Keep that separate profile limitation explicit rather than weakening proof.
 fn _simd_gpu_filled(value: Float32) -> Float32 {
     let lanes: @simd [Float32; 3] = mem.filled(value)
     let doubled = lanes + lanes
@@ -873,12 +871,9 @@ test "SIMD GPU Float32 operations and helper calls preserve raw component bits" 
             false
         },
     }
-    let filled_refused = match input.map(_simd_gpu_filled) {
-        Err(error) => error == .UnsupportedFunction,
-        Ok(value) => {
-            value.release()
-            false
-        },
-    }
-    testing.assert(int_refused && double_refused && filled_refused, "unsupported SIMD body did not fail closed")?
+    testing.assert(int_refused && double_refused, "unsupported SIMD body did not fail closed")?
+    defer let filled = input.map(_simd_gpu_filled).unwrap()
+    defer let actual = download(filled).unwrap()
+    testing.assert_eq(actual.length(), UInt64(1), "filled array result length changed")?
+    testing.assert_eq(actual[0].to_bits(), Float32(14.0).to_bits(), "filled array component changed")?
 }
