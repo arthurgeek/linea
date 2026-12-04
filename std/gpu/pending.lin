@@ -7,12 +7,13 @@ import std.testing
 struct Pending[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64] {
     job: mem.GpuJob[B],
     shape: [UInt64; rank],
+    inputs: mem.Carried[B],
 }
 
 impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank] {
     /// Queue a map that reads this result on its device.
-    pub fn then_map[B: tensor.MapBody](sink self: Self, body: B) -> Result[Self, GpuError] where B.Element == T, carries(.Ok: self) {
-        let Pending { job, shape } = self
+    pub fn then_map[B: tensor.MapBody](sink self: Self, body: B) -> Result[Self, GpuError] where B.Element == T, carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape, inputs } = self
         let selected = tensor._device_map(body)
         let kernel = copy(selected.kernel)
         if !kernel.is_available() {
@@ -20,14 +21,36 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
             return .Err(.UnsupportedFunction)
         }
         match job._then_map(kernel, selected.uses_uniform, selected.uniform, mem._gpu_size[T]()) {
-            Ok(next) => .Ok(.{ job = next, shape }),
+            Ok(next) => .Ok(.{ job = next, shape, inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
+    /// Queue a binary map with another resident tensor of the same shape.
+    pub fn then_zip[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[R, U]],
+        body: fn(left: T, right: U) -> V where carries(),
+    ) -> Result[Pending[R, V, rank], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let Pending { job, shape, inputs } = self
+        if shape != right.dimensions() {
+            job.release()
+            return .Err(.Shape)
+        }
+        let kernel = mem._gpu_binary_typed(body)
+        if !kernel.is_available() {
+            job.release()
+            return .Err(.UnsupportedFunction)
+        }
+        match job._then_zip((*right.storage()).buffer, kernel, mem._gpu_size[T](), mem._gpu_size[U](), mem._gpu_size[V]()) {
+            Ok(next) => .Ok(.{ job = next, shape, inputs }),
             Err(code) => .Err(runtime_error(code)),
         }
     }
 
     /// Settle the queued operations and take ownership of the result.
-    pub fn wait(sink self: Self) -> Result[tensor.Tensor[T, rank, Resident[R, T]], GpuError] where carries(.Ok: self) {
-        let Pending { job, shape } = self
+    pub fn wait(sink self: Self) -> Result[tensor.Tensor[T, rank, Resident[R, T]], GpuError] where carries(.Ok: self.job) {
+        let Pending { job, shape, inputs: _ } = self
         let data: Resident[R, T] = completed(job)?
         tensor.Tensor.from_storage(data, shape)
     }
@@ -35,7 +58,7 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
 
 impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Release for Pending[R, T, rank] {
     fn release(sink self: Self) {
-        let Pending { job, shape: _ } = self
+        let Pending { job, shape: _, inputs: _ } = self
         job.release()
     }
 }
@@ -44,7 +67,7 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Release for Pending
 pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: tensor.MapBody](
     input: tensor.Tensor[T, rank, Resident[R, T]],
     body: B,
-) -> Result[Pending[R, T, rank], GpuError] where B.Element == T, carries(.Ok: input) {
+) -> Result[Pending[R, T, rank], GpuError] where B.Element == T, carries(.Ok.job: input) {
     let selected = tensor._device_map(body)
     let kernel = copy(selected.kernel)
     if !kernel.is_available() {
@@ -57,7 +80,7 @@ pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: ten
         mem.GpuJob._start((*storage).buffer, kernel, mem._gpu_size[T]())
     }
     match pending {
-        Ok(job) => .Ok(.{ job, shape = input.dimensions() }),
+        Ok(job) => .Ok(.{ job, shape = input.dimensions(), inputs = .{} }),
         Err(code) => .Err(runtime_error(code)),
     }
 }

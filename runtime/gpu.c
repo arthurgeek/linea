@@ -1998,8 +1998,8 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
     return result;
 }
 
-long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output,
-                   unsigned long kernel, unsigned long count) {
+static long submit_zip(unsigned long left, unsigned long right, unsigned long output,
+                       unsigned long kernel, unsigned long count, struct gpu_submission *prior) {
     struct gpu_kernel_selection image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
@@ -2010,7 +2010,21 @@ long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output
         count > b->bytes / image.right_bytes || count > c->bytes / image.output_bytes) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
     return gpu_dispatch(left, right, output, image, "linea_zip", push, 4,
-                        ceil_div(count, gpu_workgroup_width), 0, NULL);
+                        ceil_div(count, gpu_workgroup_width), 0, prior);
+}
+
+long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output,
+                   unsigned long kernel, unsigned long count) {
+    return submit_zip(left, right, output, kernel, count, NULL);
+}
+
+long linea_gpu_zip_after(unsigned long predecessor, unsigned long left, unsigned long right,
+                         unsigned long output, unsigned long kernel, unsigned long count) {
+    if (!predecessor) return -EINVAL;
+    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
+    long result = submit_zip(left, right, output, kernel, count, prior);
+    if (result >= 0) submission_release(prior);
+    return result;
 }
 
 long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,

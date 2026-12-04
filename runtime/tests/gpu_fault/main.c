@@ -2052,6 +2052,62 @@ static void long_dependent_chains(int report) {
     }
 }
 
+static void dependent_zip(void) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel binary = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_I64 | LINEA_GPU_KERNEL_BINDING_WIDTHS | LINEA_GPU_KERNEL_ZIP_WORDS |
+        UINT64_C(0x0008080400000000)};
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        reset();
+        state.int64 = VK_TRUE;
+        state.selective_completion = 1;
+        long d = device();
+        long input = linea_gpu_buffer_new((unsigned long)d, 8);
+        long middle = linea_gpu_buffer_new((unsigned long)d, 8);
+        long right = linea_gpu_buffer_new((unsigned long)d, 16);
+        long output = linea_gpu_buffer_new((unsigned long)d, 16);
+        REQUIRE(input > 0 && middle > 0 && right > 0 && output > 0);
+        long prior = linea_gpu_map((unsigned long)input, (unsigned long)middle, (uintptr_t)&unary, 2);
+        REQUIRE(prior > 0);
+        unsigned before = ID(((struct gpu_submission *)(uintptr_t)prior)->recording.fence);
+
+        REQUIRE(linea_gpu_zip_after((unsigned long)prior, (unsigned long)middle, (unsigned long)input,
+            (unsigned long)output, (uintptr_t)&binary, 2) == -EINVAL);
+        REQUIRE(linea_gpu_zip_after((unsigned long)prior, (unsigned long)middle, (unsigned long)right,
+            (unsigned long)input, (uintptr_t)&binary, 2) == -EINVAL);
+        REQUIRE(linea_gpu_zip_after((unsigned long)prior, (unsigned long)input, (unsigned long)right,
+            (unsigned long)output, (uintptr_t)&binary, 2) == -EINVAL);
+        if (scenario == 2) inject("QueueSubmit", 1);
+        long zipped = linea_gpu_zip_after((unsigned long)prior, (unsigned long)middle,
+            (unsigned long)right, (unsigned long)output, (uintptr_t)&binary, 2);
+
+        unsigned after = 0;
+        if (scenario == 2) REQUIRE(zipped == -ENOMEM);
+        else {
+            REQUIRE(zipped > 0);
+            after = ID(((struct gpu_submission *)(uintptr_t)zipped)->recording.fence);
+            uint32_t word = 0;
+            REQUIRE(linea_gpu_buffer_read((unsigned long)right, &word, sizeof(word)) == -EBUSY);
+        }
+        linea_gpu_buffer_drop((unsigned long)right);
+        lock_state();
+        REQUIRE(state.thread_calls == 1);
+        REQUIRE(state.queue_submits == (after ? 2u : 1u));
+        if (after) state.fence_allowed[after] = 1;
+        if (scenario == 1) state.fence_results[before] = VK_ERROR_DEVICE_LOST;
+        state.fence_allowed[before] = 1;
+        changed();
+        unlock_state();
+
+        const unsigned long final = (unsigned long)(after ? zipped : prior);
+        REQUIRE(linea_gpu_wait(final) == (scenario == 1 ? -EIO : 0));
+        linea_gpu_submission_drop(final);
+        linea_gpu_buffer_drop((unsigned long)output);
+        owners(d, input, middle, 0);
+        clean();
+    }
+}
+
 static void dependent_submission_empty_and_refused(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
     for (unsigned kind = 0; kind < 3; ++kind) {
@@ -2467,6 +2523,7 @@ int main(int argc, char **argv) {
     workgroup_overlap_discards_timing();
     dependent_submission();
     dependent_submission_empty_and_refused();
+    dependent_zip();
     long_dependent_chains(0);
     reuse_stress();
     if (!stress_only) {

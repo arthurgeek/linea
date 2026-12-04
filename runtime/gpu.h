@@ -130,6 +130,9 @@ long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned l
                            unsigned long count, unsigned long uniform_bits);
 long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output,
                    unsigned long kernel, unsigned long count);
+/* On success, the queued zip owns the predecessor reference and pins both inputs. */
+long linea_gpu_zip_after(unsigned long predecessor, unsigned long left, unsigned long right,
+                         unsigned long output, unsigned long kernel, unsigned long count);
 long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
                            unsigned long kernel, unsigned long width, unsigned long height);
 long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,

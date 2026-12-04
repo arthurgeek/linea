@@ -154,6 +154,12 @@ long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output
     return -ENODEV;
 }
 
+long linea_gpu_zip_after(unsigned long predecessor, unsigned long left, unsigned long right,
+                         unsigned long output, unsigned long kernel, unsigned long count) {
+    (void)predecessor;
+    return linea_gpu_zip(left, right, output, kernel, count);
+}
+
 long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
                            unsigned long kernel, unsigned long width, unsigned long height) {
     (void)columns;

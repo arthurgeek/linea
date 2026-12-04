@@ -1,0 +1,70 @@
+import std.gpu
+
+fn increment(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn mix(left: Float32, right: UInt32) -> UInt32 {
+    if left > 2.0 {
+        right
+    } else {
+        42
+    }
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    defer let other_device = gpu.Device.open()?
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let left_values = [Float32(1.0), 2.0]
+    let right_values = [UInt32(11), 22]
+    let left = left_arena.handle().upload(left_values.as_slice(), [UInt64(1), 2])?
+    let wrong_shape = right_arena.handle().upload(right_values.as_slice(), [UInt64(2), 1])?
+    let shape_error = gpu.submit_map(left, increment)?.then_zip(wrong_shape, mix)
+    match shape_error {
+        Ok(unexpected) => {
+            unexpected.release()
+            return .Ok(1)
+        },
+        Err(error) => if error != .Shape {
+            return .Err(error)
+        },
+    }
+    let right = right_arena.handle().upload(right_values.as_slice(), [UInt64(1), 2])?
+    let mapped = gpu.submit_map(left, increment)?
+    let zipped = mapped.then_zip(right, mix)?
+    let complete = zipped.wait()?
+    &right_arena.reset()?
+    defer let actual = gpu.download(complete)?
+    if actual.length() != 2 || actual[0] != 42 || actual[1] != 22 {
+        return .Ok(2)
+    }
+    &left_arena.reset()?
+    defer let independent_left = device.upload(left_values.as_slice(), [UInt64(2)])?
+    defer let foreign_right = other_device.upload(right_values.as_slice(), [UInt64(2)])?
+    let mismatch = gpu.submit_map(independent_left, increment)?.then_zip(foreign_right, mix)
+    match mismatch {
+        Ok(unexpected) => {
+            unexpected.release()
+            return .Ok(3)
+        },
+        Err(error) => if error != .Runtime(-22) {
+            return .Err(error)
+        },
+    }
+    let empty_left: [Float32; 0] = []
+    let empty_right: [UInt32; 0] = []
+    defer let left_empty = device.upload(empty_left.as_slice(), [UInt64(0)])?
+    defer let right_empty = device.upload(empty_right.as_slice(), [UInt64(0)])?
+    let empty_pending = gpu.submit_map(left_empty, increment)?.then_zip(right_empty, mix)?
+    defer let empty_output = empty_pending.wait()?
+    defer let empty = gpu.download(empty_output)?
+    .Ok(
+        if empty.length() == 0 {
+            0
+        } else {
+            4
+        },
+    )
+}

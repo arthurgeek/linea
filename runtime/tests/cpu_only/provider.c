@@ -26,6 +26,7 @@ int main(void) {
     assert(linea_gpu_map_after(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_map_uniform(0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_zip(0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_zip_after(0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_outer_words(0, 0, 0, 0, 0, 0) == -ENODEV);
     linea_gpu_close(0);
     linea_gpu_buffer_drop(0);
