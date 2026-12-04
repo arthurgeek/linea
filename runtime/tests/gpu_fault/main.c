@@ -103,6 +103,7 @@ struct fake_state {
     uint32_t storage_limit;
     uint64_t plan_clock, regular_ns, classified_ns, matrix_observation_ns, matrix_pipeline_ns;
     uint64_t local_ns[3];
+    unsigned refused_width, refused_width_attempts;
     size_t shader_bytes;
     int standard_only, pinned_only;
     int library_live, fail_loader, no_devices, unsuitable_device, no_queues, no_host_memory;
@@ -173,7 +174,10 @@ static void released(unsigned id, unsigned kind) {
 }
 static VkResult tick(const char *name) {
     lock_state(); VkResult result = VK_SUCCESS;
-    if (state.fail_name && !strcmp(state.fail_name, name) && ++state.named_calls == state.fail_nth) result = state.fail_result;
+    if (state.fail_name && !strcmp(state.fail_name, name)) {
+        ++state.named_calls;
+        if (!state.fail_nth || state.named_calls == state.fail_nth) result = state.fail_result;
+    }
     unlock_state(); return result;
 }
 /* Pause an actual production host-copy API inside its fake Vulkan call.
@@ -757,19 +761,25 @@ static void enable_classified_image(void) {
     state.controls2 = state.fma32 = state.rte = state.preserve_special = VK_TRUE;
 }
 
-static void measured_matrix(long left, long right, long output, unsigned rows, unsigned inner,
-                            unsigned columns, unsigned indirect) {
+static unsigned run_matrix_job(long left, long right, long output, unsigned rows, unsigned inner,
+                               unsigned columns) {
     const unsigned submits = state.queue_submits;
     const unsigned previous = state.indirect_calls;
+    long job = linea_gpu_matmul((unsigned long)left, (unsigned long)right, (unsigned long)output,
+        (uintptr_t)&matrix_images, rows, inner, columns);
+    REQUIRE(job > 0 && state.queue_submits == submits + 1);
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    return state.indirect_calls - previous;
+}
+
+static void measured_matrix(long left, long right, long output, unsigned rows, unsigned inner,
+                            unsigned columns, unsigned indirect) {
     const unsigned long left_words = (unsigned long)rows * inner;
     const unsigned long right_words = (unsigned long)inner * columns;
     const unsigned long scan = left_words > right_words ? left_words : right_words;
     state.dispatched_x = (unsigned)ceil_div(indirect ? scan : (unsigned long)rows * columns, gpu_workgroup_width);
-    long job = linea_gpu_matmul((unsigned long)left, (unsigned long)right, (unsigned long)output,
-        (uintptr_t)&matrix_images, rows, inner, columns);
-    REQUIRE(job > 0 && state.indirect_calls == previous + indirect && state.queue_submits == submits + 1);
-    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
-    linea_gpu_submission_drop((unsigned long)job);
+    REQUIRE(run_matrix_job(left, right, output, rows, inner, columns) == indirect);
 }
 
 static void release_completion(void);
@@ -882,6 +892,56 @@ static void matrix_ready_policy_expires_on_observed_change(void) {
     for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
         measured_matrix(input, input, output, 16, 16, 16, (trial % 2) * 2);
     measured_matrix(input, input, output, 16, 16, 16, 0);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void matrix_revisits_a_faster_classified_path(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100; state.classified_ns = 150;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    long d = device();
+    long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(input > 0 && output > 0);
+    for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
+        measured_matrix(input, input, output, 16, 16, 16, (trial % 2) * 2);
+    unsigned tiled = 0;
+    for (unsigned i = 0; i < 128; ++i)
+        tiled += run_matrix_job(input, input, output, 16, 16, 16) != 0;
+    REQUIRE(tiled <= 8);
+    state.classified_ns = 50;
+    tiled = 0;
+    for (unsigned i = 0; i < 384; ++i)
+        tiled += run_matrix_job(input, input, output, 16, 16, 16) != 0;
+    REQUIRE(tiled > 200);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void matrix_backs_off_failed_preparation(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100; state.classified_ns = 50;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    long d = device();
+    long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(input > 0 && output > 0);
+    for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
+        measured_matrix(input, input, output, 16, 16, 16, (trial % 2) * 2);
+    inject("AllocateMemory", 0);
+    for (unsigned i = 0; i < 64; ++i)
+        measured_matrix(input, input, output, 16, 16, 16, 0);
+    REQUIRE(state.named_calls > 1 && state.named_calls <= 8);
+    state.fail_name = NULL;
+    unsigned tiled = 0;
+    for (unsigned i = 0; i < 80; ++i)
+        tiled += run_matrix_job(input, input, output, 16, 16, 16) != 0;
+    REQUIRE(tiled > 16);
     owners(d, input, output, 0);
     clean();
 }
@@ -1818,8 +1878,10 @@ static unsigned run_workgroup_job(long input, long output) {
     const struct linea_gpu_kernel kernel = {
         image_words, sizeof(image_words), LINEA_GPU_KERNEL_WORKGROUP_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID
     };
+    const unsigned submits = state.queue_submits;
     long job = linea_gpu_map((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel, 1);
-    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    REQUIRE(job > 0 && state.queue_submits == submits + 1);
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
     linea_gpu_submission_drop((unsigned long)job);
     return state.launched_width;
 }
@@ -1836,6 +1898,44 @@ static void workgroup_reconsiders_measured_changes(void) {
     for (unsigned i = 0; i < 36; ++i) REQUIRE(run_workgroup_job(input, output) == 128);
     for (unsigned i = 0; i < 12; ++i) REQUIRE(run_workgroup_job(input, output) == widths[i % 3]);
     REQUIRE(run_workgroup_job(input, output) == 32);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void workgroup_revisits_a_faster_rival(void) {
+    reset();
+    state.plan_clock = 1;
+    state.max_local_width = 128;
+    state.local_ns[0] = 90; state.local_ns[1] = 60; state.local_ns[2] = 15;
+    long d = device(), input = buffer(d), output = buffer(d);
+    const unsigned widths[] = {64, 32, 128};
+    for (unsigned i = 0; i < 12; ++i) REQUIRE(run_workgroup_job(input, output) == widths[i % 3]);
+    unsigned incumbent = 0;
+    for (unsigned i = 0; i < 128; ++i) incumbent += run_workgroup_job(input, output) == 128;
+    REQUIRE(incumbent >= 120);
+    state.local_ns[1] = 5;
+    unsigned faster = 0;
+    for (unsigned i = 0; i < 512; ++i) faster += run_workgroup_job(input, output) == 32;
+    REQUIRE(faster > 175);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void workgroup_backs_off_one_failed_width(void) {
+    reset();
+    state.plan_clock = 1;
+    state.max_local_width = 128;
+    state.local_ns[0] = 90; state.local_ns[1] = 5; state.local_ns[2] = 15;
+    state.refused_width = 32;
+    long d = device(), input = buffer(d), output = buffer(d);
+    unsigned wide = 0;
+    for (unsigned i = 0; i < 64; ++i) wide += run_workgroup_job(input, output) == 128;
+    REQUIRE(state.refused_width_attempts > 1 && state.refused_width_attempts <= 8);
+    REQUIRE(wide > 32);
+    state.refused_width = 0;
+    unsigned recovered = 0;
+    for (unsigned i = 0; i < 80; ++i) recovered += run_workgroup_job(input, output) == 32;
+    REQUIRE(recovered > 32);
     owners(d, input, output, 0);
     clean();
 }
@@ -1913,7 +2013,11 @@ static void workgroup_optional_preparation(void) {
             REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
             REQUIRE(state.queue_submits == submits + 1);
             linea_gpu_submission_drop((unsigned long)job);
-            REQUIRE(run_workgroup_job(input, output) == 32);
+            REQUIRE(run_workgroup_job(input, output) != 32);
+            unsigned recovered = 0;
+            for (unsigned repeat = 0; repeat < 8; ++repeat)
+                recovered += run_workgroup_job(input, output) == 32;
+            REQUIRE(recovered);
         }
         owners(d, input, output, 0);
         clean();
@@ -2512,6 +2616,8 @@ int main(int argc, char **argv) {
     matrix_exploration_earns_setup();
     matrix_screens_unrecoverable_exploration_cost();
     matrix_ready_policy_expires_on_observed_change();
+    matrix_revisits_a_faster_classified_path();
+    matrix_backs_off_failed_preparation();
     matrix_rejection_does_not_train_shape();
     matrix_training_recovers_after_rejections();
     matrix_planning();
@@ -2519,6 +2625,8 @@ int main(int argc, char **argv) {
     calibrated_workgroup_width();
     workgroup_screens_unrecoverable_preparation();
     workgroup_reconsiders_measured_changes();
+    workgroup_revisits_a_faster_rival();
+    workgroup_backs_off_one_failed_width();
     workgroup_optional_preparation();
     workgroup_overlap_discards_timing();
     dependent_submission();

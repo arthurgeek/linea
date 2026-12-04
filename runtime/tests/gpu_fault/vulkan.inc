@@ -209,15 +209,17 @@ static VkResult VKAPI_CALL fake_CreateComputePipelines(VkDevice device, VkPipeli
     lock_state(); state.plan_clock += state.matrix_pipeline_ns; unlock_state();
     VkResult r = tick("CreateComputePipelines");
     REQUIRE(createInfoCount == 1);
-    *pPipelines = (r == VK_SUCCESS || state.partial_pipeline) ? HANDLE(VkPipeline, acquired(PIPELINE, 0)) : VK_NULL_HANDLE;
-    if (*pPipelines) {
-        const char *entry = pCreateInfos->stage.pName;
-        const size_t length = strlen(entry);
-        unsigned width = 64;
-        if (length >= 3 && strcmp(entry + length - 3, "_32") == 0) width = 32;
-        if (length >= 4 && strcmp(entry + length - 4, "_128") == 0) width = 128;
-        state.objects[ID(*pPipelines)].local_width = width;
+    const char *entry = pCreateInfos->stage.pName;
+    const size_t length = strlen(entry);
+    unsigned width = 64;
+    if (length >= 3 && strcmp(entry + length - 3, "_32") == 0) width = 32;
+    if (length >= 4 && strcmp(entry + length - 4, "_128") == 0) width = 128;
+    if (width == state.refused_width) {
+        ++state.refused_width_attempts;
+        r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
+    *pPipelines = (r == VK_SUCCESS || state.partial_pipeline) ? HANDLE(VkPipeline, acquired(PIPELINE, 0)) : VK_NULL_HANDLE;
+    if (*pPipelines) state.objects[ID(*pPipelines)].local_width = width;
     return r;
 }
 static void VKAPI_CALL fake_DestroyPipeline(VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
