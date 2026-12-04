@@ -7,6 +7,7 @@ const lanes = @import("lane_functions.zig");
 const local_values = @import("../mir/local_values.zig");
 const affine = @import("../support/affine_accesses.zig");
 const induction = @import("lane_induction.zig");
+const address_bounds = @import("address_bounds.zig");
 const Allocator = std.mem.Allocator;
 pub const Reason = enum { unsupported_induction, unsupported_access, unsupported_control, unsupported_operation, opaque_call, dependency, numerical, observation_effect };
 pub const Refusal = struct { reason: Reason, instruction: mir.InstId };
@@ -698,7 +699,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     }
                     return refused(&report, .unsupported_control, f.terminatorOf(block));
                 }
-                if (next != header and inside[next.index()] and cfg.rpo_index[next.index()] <= cfg.rpo_index[block.index()]) return refused(&report, .unsupported_control, f.terminatorOf(block));
+                if (next != header and inside[next.index()] and cfg.isBackwardEdge(block, next)) return refused(&report, .unsupported_control, f.terminatorOf(block));
             };
         }
         for (f.instsOf(block)) |id| {
@@ -925,7 +926,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     if (base_tag != .addr_of and base_tag != .load) return refused(&report, .unsupported_access, address);
                     const storage = f.localOf(projection.base);
                     const ty = f.locals[storage.index()];
-                    const origin: Access.Origin = if (base_tag == .addr_of and storage.index() >= f.param_count and f.slotRoleOf(storage) == .value)
+                    const origin: Access.Origin = if (address_bounds.privateValueSlot(f, projection.base) != null)
                         .fresh_local
                     else if (base_tag == .load and storage.index() < f.param_count and f.slotRoleOf(storage) == .managed_address and !writes)
                         .readonly_parameter

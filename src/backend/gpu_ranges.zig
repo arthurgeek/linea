@@ -4,6 +4,7 @@ const std = @import("std");
 const mir_mod = @import("../mir/mir.zig");
 const loops_mod = @import("../mir/index_loops.zig");
 const count_ranges = @import("gpu/count_ranges.zig");
+const integers = @import("integer_intervals.zig");
 const InstId = mir_mod.InstId;
 const Mir = mir_mod.Mir;
 const TypeId = @import("../sema/types.zig").TypeId;
@@ -274,21 +275,14 @@ pub fn operation(tag: mir_mod.Inst.Tag, left: Interval, right: Interval) ?Interv
     var max: u64 = 0;
     var alignment: u2 = 0;
     switch (tag) {
-        .add => {
-            min = a + c;
-            max = b + d;
-            alignment = @min(left.alignment, right.alignment);
-        },
-        .sub => {
-            if (a < d) return null;
-            min = a - d;
-            max = b - c;
-            alignment = @min(left.alignment, right.alignment);
-        },
-        .mul => {
-            min = a * c;
-            max = b * d;
-            alignment = @intCast(@min(@as(u3, left.alignment) + right.alignment, 3));
+        .add, .sub, .mul => {
+            const bounds = integers.operation(u64, tag, .{ .min = a, .max = b }, .{ .min = c, .max = d }) orelse return null;
+            min = bounds.min;
+            max = bounds.max;
+            alignment = if (tag == .mul)
+                @intCast(@min(@as(u3, left.alignment) + right.alignment, 3))
+            else
+                @min(left.alignment, right.alignment);
         },
         .div => {
             if (c == 0) return null;
@@ -312,15 +306,9 @@ pub fn operation(tag: mir_mod.Inst.Tag, left: Interval, right: Interval) ?Interv
 }
 
 fn compareBounds(tag: mir_mod.Inst.Tag, a: i64, b: i64, c: i64, d: i64) Interval {
-    return switch (tag) {
-        .cmp_lt => comparison(b < c, a >= d),
-        .cmp_le => comparison(b <= c, a > d),
-        .cmp_gt => comparison(a > d, b <= c),
-        .cmp_ge => comparison(a >= d, b < c),
-        .cmp_eq => comparison(a == b and c == d and a == c, b < c or d < a),
-        .cmp_ne => comparison(b < c or d < a, a == b and c == d and a == c),
-        else => unreachable,
-    };
+    const result = integers.operation(i64, tag, .{ .min = a, .max = b }, .{ .min = c, .max = d }).?;
+    if (result.min == result.max) return Interval.constant(@intCast(result.min));
+    return .{ .min = 0, .max = 1 };
 }
 
 /// Evaluate endpoints in a host type that contains products of two Int32
@@ -332,9 +320,10 @@ fn signedOperation(tag: mir_mod.Inst.Tag, left: SignedInterval, right: SignedInt
     const c: i64 = right.min;
     const d: i64 = right.max;
     const min, const max = switch (tag) {
-        .add => .{ a + c, b + d },
-        .sub => .{ a - d, b - c },
-        .mul => .{ @min(a * c, a * d, b * c, b * d), @max(a * c, a * d, b * c, b * d) },
+        .add, .sub, .mul => blk: {
+            const bounds = integers.operation(i64, tag, .{ .min = a, .max = b }, .{ .min = c, .max = d }) orelse return null;
+            break :blk .{ bounds.min, bounds.max };
+        },
         .div, .rem => blk: {
             // The host contract traps on MIN/-1 for both operations.
             if (right.contains(0) or (left.contains(std.math.minInt(i32)) and right.contains(-1))) return null;
@@ -355,10 +344,6 @@ fn signedOperation(tag: mir_mod.Inst.Tag, left: SignedInterval, right: SignedInt
         else => unreachable,
     };
     return .{ .min = std.math.cast(i32, min) orelse return null, .max = std.math.cast(i32, max) orelse return null };
-}
-
-fn comparison(always: bool, never: bool) Interval {
-    return if (always) Interval.constant(1) else if (never) Interval.constant(0) else .{ .min = 0, .max = 1 };
 }
 
 test "device index ranges reject narrowing overflow and preserve word alignment" {

@@ -346,7 +346,7 @@ const InitializerEffect = union(enum) {
             }
             for (f.successorsOf(terminal)) |maybe| {
                 const successor = maybe orelse continue;
-                if (flow.rpo_index[successor.index()] > flow.rpo_index[block.index()]) continue;
+                if (!flow.isBackwardEdge(block, successor)) continue;
                 // MIR verification proves a private counter initialized on
                 // entry and advanced by one on this very edge, with a
                 // constant limit. Any other cycle could delay observable work.
@@ -368,9 +368,7 @@ const InitializerEffect = union(enum) {
 
 fn privateAddressRoot(f: *const mir.Mir, start: mir.InstId) ?mir.LocalId {
     const address = if (f.tagOf(start) == .field_addr) f.fieldAddrOf(start).base else start;
-    if (f.tagOf(address) != .addr_of) return null;
-    const local = f.localOf(address);
-    return if (local.index() >= f.param_count and f.slotRoleOf(local) == .value) local else null;
+    return address_bounds.privateValueSlot(f, address);
 }
 
 pub const BorrowedCopy = struct {
@@ -487,7 +485,7 @@ fn transparentProducer(gpa: Allocator, module: *const mir.Module, function: mir.
     for (flow.reversePostorder()) |block| {
         const terminator = producer.terminatorOf(block);
         for (producer.successorsOf(terminator)) |maybe| if (maybe) |successor| {
-            if (flow.rpo_index[successor.index()] <= flow.rpo_index[block.index()] and
+            if (flow.isBackwardEdge(block, successor) and
                 (!inside[block.index()] or !inside[successor.index()])) return false;
         };
         if (inside[block.index()]) continue;
@@ -509,12 +507,7 @@ fn privateSetup(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, re
             const destination = privateAddressRoot(f, f.binaryOf(id).lhs) orelse break :blk false;
             break :blk destination != result;
         },
-        .check => blk: {
-            const checked = f.checkOf(id).value;
-            if (f.tagOf(checked) != .constant or f.typeOf(checked).isFloat()) break :blk false;
-            const value = f.constantOf(checked);
-            break :blk @import("state_intervals.zig").safeCheck(f, id, .{ .min = value, .max = value });
-        },
+        .check => @import("state_intervals.zig").safeConstantCheck(f, id),
         .call => blk: {
             if (f.callInitializationSlot(id) == result) break :blk false;
             const callee = f.callOf(id).func;

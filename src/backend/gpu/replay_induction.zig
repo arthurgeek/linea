@@ -23,7 +23,7 @@ pub fn guardedHeader(f: *const mir.Mir, cfg: Flow) ?mir.BlockId {
     for (cfg.reversePostorder()) |block| {
         for (f.successorsOf(f.terminatorOf(block))) |successor| {
             const target = successor orelse continue;
-            if (cfg.rpo_index[target.index()] <= cfg.rpo_index[block.index()] and target != header) return null;
+            if (cfg.isBackwardEdge(block, target) and target != header) return null;
         }
     }
     return header;

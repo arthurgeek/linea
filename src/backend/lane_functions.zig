@@ -498,9 +498,8 @@ fn privateAddress(module: *const mir.Module, f: *const mir.Mir, start: mir.InstI
     // Follow inline field projections. Loading an address from a private
     // field gives no provenance for the storage reached through that address.
     while (f.tagOf(id) == .field_addr) id = f.fieldAddrOf(id).base;
-    if (f.tagOf(id) != .addr_of) return false;
-    const slot = f.localOf(id);
-    return slot.index() >= f.param_count and f.slotRoleOf(slot) == .value and module.layoutOf(f.locals[slot.index()]).isAggregate();
+    const slot = address_bounds.privateValueSlot(f, id) orelse return false;
+    return module.layoutOf(f.locals[slot.index()]).isAggregate();
 }
 
 pub const ObservationFailure = struct {
@@ -594,12 +593,7 @@ fn removableSetup(scratch: Allocator, module: *const mir.Module, owner: mir.Func
     return switch (f.tagOf(id)) {
         .addr_of, .field_addr => privateAddress(module, f, id),
         .store_indirect, .copy_value, .move_value => privateAddress(module, f, f.binaryOf(id).lhs),
-        .check => blk: {
-            const operand = f.checkOf(id).value;
-            if (f.tagOf(operand) != .constant) break :blk false;
-            const value = f.constantOf(operand);
-            break :blk @import("state_intervals.zig").safeCheck(f, id, .{ .min = value, .max = value });
-        },
+        .check => @import("state_intervals.zig").safeConstantCheck(f, id),
         .call => blk: {
             if (!module.layoutOf(f.typeOf(id)).isAggregate()) break :blk false;
             var report = try transfer.analyze(scratch, module, .{ .caller = owner, .call = id });
@@ -637,7 +631,7 @@ fn countedLoop(gpa: Allocator, scratch: Allocator, module: *const mir.Module, ow
         } else {
             if (f.tagOf(terminator) != .jump) return null;
             const next = f.targetOf(terminator);
-            if (flow.rpo_index[next.index()] <= flow.rpo_index[exit.index()]) return null;
+            if (flow.isBackwardEdge(exit, next)) return null;
             exit = next;
         }
     }

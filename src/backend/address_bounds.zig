@@ -17,6 +17,13 @@ pub fn staticObject(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId
     return if (f.typeOf(id) == ty) .{ .index = index, .ty = ty } else null;
 }
 
+/// Resolves a direct address of a value slot owned by this function.
+pub fn privateValueSlot(f: *const mir.Mir, address: mir.InstId) ?mir.LocalId {
+    if (f.tagOf(address) != .addr_of) return null;
+    const slot = f.localOf(address);
+    return if (slot.index() >= f.param_count and f.slotRoleOf(slot) == .value) slot else null;
+}
+
 /// The upper endpoint of a nonempty set of offsets covers every access
 /// of the given width. For an empty access, a one-past-end address fits.
 pub fn fitsByteInterval(maximum_offset: u64, access_size: u64, storage_size: u64) bool {

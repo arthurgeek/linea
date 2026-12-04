@@ -35,6 +35,12 @@ pub const Facts = struct {
     pub fn reachable(self: *const Facts, block: BlockId) bool {
         return block.index() < self.rpo_index.len and self.rpo_index[block.index()] != none;
     }
+    /// Reports whether a CFG edge points backward or to itself in the
+    /// reachable reverse postorder. Callers pass blocks belonging to this CFG.
+    pub fn isBackwardEdge(self: *const Facts, from: BlockId, to: BlockId) bool {
+        const source = self.rpo_index[from.index()];
+        return source != none and self.rpo_index[to.index()] <= source;
+    }
     pub fn immediateDominator(self: *const Facts, block: BlockId) ?BlockId {
         return if (self.reachable(block)) BlockId.at(self.idom[block.index()]) else null;
     }
@@ -204,10 +210,10 @@ pub const Facts = struct {
         for (order) |b| {
             var p = self.pred_first[b.index()];
             while (p != none) : (p = pred_next[p]) {
-                const pb = pred_block[p];
-                if (self.rpo_index[pb] >= self.rpo_index[b.index()]) {
-                    if (self.cycle_edge == null) self.cycle_edge = .{ .from = BlockId.at(pb), .to = b };
-                    if (!self.dominatesByChain(b.index(), pb)) self.irreducible = true;
+                const pb = BlockId.at(pred_block[p]);
+                if (self.isBackwardEdge(pb, b)) {
+                    if (self.cycle_edge == null) self.cycle_edge = .{ .from = pb, .to = b };
+                    if (!self.dominatesByChain(b.index(), pb.index())) self.irreducible = true;
                 }
             }
         }
@@ -439,6 +445,7 @@ test "shared control flow preserves duplicate predecessor edges and excludes dea
         try std.testing.expect(flow.acyclic());
         try std.testing.expect(!flow.irreducible);
         try std.testing.expect(!flow.reachable(.at(2)));
+        try std.testing.expect(!flow.isBackwardEdge(.at(2), .at(2)));
         try std.testing.expect(flow.immediateDominator(.at(2)) == null);
         // Dominance is defined only between reachable blocks, including self.
         try std.testing.expect(!flow.dominates(.at(2), .at(2)));
@@ -466,7 +473,8 @@ test "shared control flow distinguishes reducible cycles from multiple entry cyc
             found = true;
         };
         try std.testing.expect(found);
-        try std.testing.expect(flow.reachable(edge.from) and flow.reachable(edge.to));
+        try std.testing.expect(flow.isBackwardEdge(edge.from, edge.to));
+        if (edge.from != edge.to) try std.testing.expect(!flow.isBackwardEdge(edge.to, edge.from));
     }
 }
 

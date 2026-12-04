@@ -123,7 +123,7 @@ fn boundedLoop(state: State, header: mir.BlockId, count: Count) ?Loop {
     for (state.flow.reversePostorder()) |block| {
         for (f.successorsOf(f.terminatorOf(block))) |successor| {
             const target = successor orelse continue;
-            if (state.flow.rpo_index[target.index()] > state.flow.rpo_index[block.index()]) continue;
+            if (!state.flow.isBackwardEdge(block, target)) continue;
             if (target != header or !state.flow.dominates(step, block)) return null;
         }
     }
@@ -207,7 +207,7 @@ const Interpreter = struct {
                 }
                 for (f.successorsOf(term)) |successor| {
                     const target = successor orelse continue;
-                    if (state.flow.rpo_index[target.index()] <= state.flow.rpo_index[block.index()]) {
+                    if (state.flow.isBackwardEdge(block, target)) {
                         if (loop == null or target != loop.?.header) return null;
                         merge(state.backedge, locals, &state.saw_backedge);
                     } else {
