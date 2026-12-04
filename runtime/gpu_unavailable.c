@@ -11,6 +11,11 @@ void linea_gpu_close(unsigned long device) {
     (void)device;
 }
 
+int linea_gpu_supports_int64(unsigned long device) {
+    (void)device;
+    return 0;
+}
+
 long linea_gpu_buffer_new(unsigned long device, unsigned long bytes) {
     (void)device;
     (void)bytes;

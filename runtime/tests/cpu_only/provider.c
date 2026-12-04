@@ -4,6 +4,7 @@
 
 int main(void) {
     assert(linea_gpu_open() == -ENODEV);
+    assert(linea_gpu_supports_int64(0) == 0);
     assert(linea_gpu_arena_new(0, 0) == -ENODEV);
     assert(linea_gpu_arena_buffer_new(0, 0) == -ENODEV);
     assert(linea_gpu_arena_reset(0) == -ENODEV);
