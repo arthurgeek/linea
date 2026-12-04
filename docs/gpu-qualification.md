@@ -3309,3 +3309,49 @@ RGBA byte in three paired trials. Reset improved in all three pairs, by
 a 14.1% slowdown. The timing variation prevents attributing a consistent
 deep-zoom change to removing the copy. The production tile-to-framebuffer
 write still uses its checked consumer.
+
+### Native-resolution retest after the runtime review
+
+The production compiler and runtime at `b0a7d170` were retested on the Apple
+M1 Pro. The two following commits changed conformance fixtures and the
+conformance rewriter. Renderer and numerical binaries used the same source
+algorithms and exact-output checks as the earlier qualification. Frame
+medians cover generation through host-visible pixels at 1920 × 1536 and
+exclude SDL upload and presentation.
+
+| Viewport | Strict Metal (ms) | Linea GPU (ms) | Matched SIMD control (ms) | Linea SIMD (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 1.031 | 0.939 | 1.860 | 2.857 |
+| Boundary 4× | 0.906 | 0.947 | 1.777 | 2.571 |
+| Boundary 16× | 1.060 | 1.116 | 3.153 | 3.427 |
+| Boundary 100× | 1.481 | 1.522 | 7.307 | 6.242 |
+| Boundary 2,400× | 2.104 | 2.104 | 13.522 | 10.169 |
+| Interior 2,400× | 0.690 | 0.695 | 0.392 | 1.595 |
+| Exterior 2,400× | 0.702 | 0.807 | 0.621 | 2.189 |
+
+The 14 strict matrix-product, reduction, and division configurations ranged
+from 7.2% faster to 14.2% slower than Metal at the median. The generated
+shader images for these workloads were byte-identical to the previous
+qualification. The application measured 720 completed presentations per
+viewport and synchronization mode, with cadence from 119.978 to 120.008 FPS.
+The deepest viewport measured 119.983 FPS with synchronization off and
+119.993 FPS with synchronization on, with p99 intervals of 9.495 and
+9.486 ms. SDL reported a 120 Hz display in every run.
+
+The fault harness held each dependent chain's head while queuing the rest.
+One native worker settled the chain, and an unrelated submission finished
+on a second worker. The physical M1 Pro timing uses one warm pass and five
+measured passes over three Float32 inputs in an arena per chain. The timer
+ends at `wait()` before download, and every output matched the scalar value.
+
+| Stages | Live mock Vulkan objects | Live host allocations in fault harness | M1 Pro median enqueue through completion (ms) | M1 Pro median terminal wait (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 17 | 10 | 0.390 | 0.279 |
+| 16 | 87 | 38 | 1.245 | 0.865 |
+| 128 | 647 | 262 | 8.312 | 1.732 |
+| 1,024 | 5,129 | 2,055 | 53.124 | 2.601 |
+
+The retained objects and allocations grow with queued dispatches. The fault
+harness verifies teardown and rejection paths while holding completion and
+scans its mock objects during pool destruction. Its wall times include those
+checks.
