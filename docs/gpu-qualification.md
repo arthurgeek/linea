@@ -3610,6 +3610,14 @@ forwarding only for aligned disjoint ranges. The transcript also
 matched scalar and SIMD diagnostics for short destinations, oversized
 indices, and failures before, during and after private production.
 
+The indexed candidate with these changes also passed the ownership
+soundness gate. The 1,989 matrix cells and 35 part-move cells all
+refused the live observation and ran clean after the observation
+ended. All 16 generated storage programs agreed across six
+optimization levels, and all 60 generated mutations were refused.
+The standalone signed tip `3befcaa2` passed all eight GPU range
+analysis unit tests under ReleaseSafe.
+
 ### Default-viewport SIMD after the aggregate lifetime fix
 
 Two alternating comparisons used the same 640 × 360 Mandelbrot SIMD
