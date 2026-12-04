@@ -40,9 +40,10 @@ extent after the complete producer, including any failures in its tail.
   > done
 
 
-Native callers exercise the alignment and overlap guards. A forward overlap
-must retain the producer's snapshot, and an unaligned view must use the
-private result path even though copying its bytes is valid.
+Native callers sweep byte offsets across both overlap boundaries, including
+identical, adjacent, disjoint and unaligned ranges. Each call checks the
+selected path and the whole backing allocation against a separately rounded
+oracle for boundary and seeded Float32 bit patterns.
 
   $ fixtures="$LINEA_ROOT/tests/cmd/fixtures/lane_regions"
   $ for packed in 0 1; do
