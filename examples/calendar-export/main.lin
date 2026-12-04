@@ -83,7 +83,8 @@ struct App {
 // closure captures the checked year with `[sink year]`, so the year is read
 // from the path once, and `http.stream` keeps the closure until the body runs.
 // A refused year is logged as a warning with the year the path asked for.
-fn calendar(inout app: App, request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn calendar(inout app: App, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     // `http.Path[UInt64]` reads the route's only path value, `{year}`, as a
     // `UInt64`, and refuses with 400 when it is not a number, naming the value
     // and why it could not be read. `else |error|` logs that refusal before

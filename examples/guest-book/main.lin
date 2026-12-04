@@ -208,7 +208,8 @@ test "releasing a context leaves its database owner serving" {
     testing.assert_eq(entries.length(), UInt64(0), "releasing a client closed its database")?
 }
 
-fn home(inout ctx: Ctx, request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn home(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     defer let entries = match ctx.book.newest(newest_shown) {
         Ok(entries) => entries,
         Err(error) => return .Err(unavailable(request, error)),
@@ -221,7 +222,8 @@ fn home(inout ctx: Ctx, request: http.Request, inout _incoming: http.RequestBody
     http.html(request, Page { action = "/sign", name, entries = entries.as_slice() })
 }
 
-fn favicon(inout _ctx: Ctx, request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn favicon(inout _ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     .Ok(http.no_content(request))
 }
 

@@ -33,12 +33,12 @@ let benchmark_count: UInt64 = 65536
 // Input setup is outside the timed body; the complete result stays observable.
 bench "CPU ordinary" -> Result[bench.Measurement, mem.Oom] {
     let values = bench.black_box(mem.filled[Float32, benchmark_count](1.0))
-    bench.iter([values] |_iteration| bench.black_box(transform(values)))
+    bench.iter([values] |_| bench.black_box(transform(values)))
 }
 
 bench "CPU @simd" -> Result[bench.Measurement, mem.Oom] {
     let values: @simd [Float32; benchmark_count] = bench.black_box(mem.filled[Float32, benchmark_count](1.0))
-    bench.iter([values] |_iteration| bench.black_box(transform(values)))
+    bench.iter([values] |_| bench.black_box(transform(values)))
 }
 
 test "an unchanged array function keeps strict floating bits for SIMD callers" {

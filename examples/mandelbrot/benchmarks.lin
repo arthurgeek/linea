@@ -36,7 +36,7 @@ fn measure_cpu(axes: FrameAxes, sequential: Bool) -> Result[bench.Measurement, F
     resize_view_pixels(&output, size.width * size.height)?
     .Ok(
         bench.iter(
-            inout [inout output, axes, size, kernel, batches, execution] |_iteration| {
+            inout [inout output, axes, size, kernel, batches, execution] |_| {
                 let _ = fill_frame_views(&output, axes, size, batches, kernel, execution)
                 let _ = bench.black_box(output.as_slice())
             },
@@ -73,7 +73,7 @@ bench "Mandelbrot GPU" -> Result[bench.Measurement, FrameBenchmarkError] {
     defer var output: mem.Vec[UInt32] = mem.Vec.new()
     .Ok(
         bench.try_iter(
-            inout [inout output, coordinates, kernel] |_iteration| -> Result[(), DemoError] {
+            inout [inout output, coordinates, kernel] |_| -> Result[(), DemoError] {
                 let _ = fill_gpu_frame(&output, coordinates, kernel)?
                 let _ = bench.black_box(output.as_slice())
                 .Ok(())

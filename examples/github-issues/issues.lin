@@ -406,11 +406,13 @@ fn recorded_api_over_tls() -> http.Router[()] {
     router
 }
 
-fn recorded_issues[P: Allocator](inout _: (), request: http.Request[P], inout _body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn recorded_issues[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     recorded_page(request, "http")
 }
 
-fn recorded_issues_over_tls[P: Allocator](inout _: (), request: http.Request[P], inout _body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn recorded_issues_over_tls[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     recorded_page(request, "https")
 }
 
