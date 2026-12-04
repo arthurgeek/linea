@@ -13,6 +13,7 @@ boundary. The image also declares the rounding and denormal modes.
   $ linea dump-mlir --target=gpu --stage=image --function=half "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_wide.lin" > multiply.dis
   $ grep -q 'OpFMul %double' multiply.dis
   $ grep -q 'OpDecorate .* NoContraction' multiply.dis
+  $ if grep -q 'OpCapability Int64' multiply.dis; then exit 1; fi
 
 The native profile keeps binary64 comparisons, raw sign negation, and
 aggregate storage at double precision. A product followed by subtraction
@@ -30,4 +31,23 @@ retains two individually rounded instructions.
   $ linea dump-mlir --target=gpu --stage=image --function=difference_of_product "$fixture" > separate.dis
   $ grep -q 'OpFMul %double' separate.dis
   $ grep -q 'OpFSub %double' separate.dis
-  $ test "$(grep -c 'OpDecorate .* NoContraction' separate.dis)" -eq 2
+  $ test "$(grep -c 'OpDecorate .* NoContraction' separate.dis)" -eq "$((2 * $(grep -c 'OpCapability Float64' separate.dis)))"
+
+Homogeneous reductions and matrix products use native Float64 storage
+when their callable requires no Int64 arithmetic.
+
+  $ linea dump-mlir --target=gpu --stage=image --function=add "$fixture" > reduce.dis
+  $ grep -q 'OpEntryPoint GLCompute .* "linea_reduce"' reduce.dis
+  $ grep -q 'OpMemberDecorate .* 2 Offset 8' reduce.dis
+  $ if grep -q 'OpCapability Int64' reduce.dis; then exit 1; fi
+  $ linea build -O3 --keep "$fixture" -o wide
+  $ for image in wide.gpu-*.spv; do
+  >   spirv-dis "$image" -o "$image.dis" || exit
+  >   if grep -q 'OpEntryPoint GLCompute .* "linea_matmul"' "$image.dis"; then
+  >     cp "$image.dis" matrix.dis || exit
+  >     break
+  >   fi
+  > done
+  $ grep -q 'OpFMul %double' matrix.dis
+  $ grep -q 'OpFAdd %double' matrix.dis
+  $ if grep -q 'OpCapability Int64' matrix.dis; then exit 1; fi

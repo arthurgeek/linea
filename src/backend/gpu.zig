@@ -341,13 +341,14 @@ const ElementwiseSignature = struct {
     }
 };
 
-pub fn typedBindingTag(module: *const Module, image: Image) u64 {
-    if (!image.kind.isTyped()) return 0;
+pub fn bindingTag(module: *const Module, image: Image) u64 {
+    const native_f64: u64 = if (image.strict_f64 and !image.int64_storage) 2048 else 0;
+    if (!image.kind.isTyped()) return native_f64;
     const bindings = ElementwiseSignature.ofFunction(module.functionOf(image.function)).bindings(image.int64_storage);
     return 256 | (@as(u64, bindings.input.bytes()) << 32) |
         (@as(u64, bindings.right.bytes()) << 40) | (@as(u64, bindings.output.bytes()) << 48) |
         (if (image.strict_f64) @as(u64, 64) else 0) | (if (image.mixed_conversion) @as(u64, 512) else 0) |
-        (if (image.strict_f64 and !image.int64_storage) @as(u64, 2048) else 0);
+        native_f64;
 }
 
 pub fn typedSelectorMatches(module: *const Module, selector: FunctionId, function: FunctionId) bool {
@@ -610,7 +611,6 @@ const Plan = struct {
             .input_type = kind.inputType(),
             .typed = kind.isTyped(),
             .strict_f64 = kind.inputType() == .f64,
-            .int64_storage = kind.inputType() == .f64,
             .counts = .{ .gpa = gpa, .module = module },
         };
     }
@@ -1276,8 +1276,8 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
     if (matrix) {
         try w.print("spirv.module Logical GLSL450 requires {s} {{\n", .{vce});
         if (launch) {
-            try writeGlobals(w, kind);
-            try matmul.writeFor(w, .software, .wide);
+            try writeBoundGlobals(w, kind, Bindings.homogeneous(.float64));
+            try matmul.writeFor(w, .software, .float64);
             try writeWideModes(w, "linea_matmul", false);
         }
         try w.writeAll("}\n");
@@ -1322,8 +1322,8 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
             try writeWideModes(w, "linea_matmul", plan.mixed_conversion);
         } else if (binary) {
             if (kind == .reduce_f64) {
-                try reduction.writeFor(w, entry, .staged, .wide);
-                try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), entry, "linea_uniform", Bindings.homogeneous(.wide));
+                try reduction.writeFor(w, entry, .staged, bindings.output);
+                try writeBoundEntry(gpa, w, @embedFile("gpu/uniform_map.mlir"), entry, "linea_uniform", bindings);
                 try writeWideModes(w, "linea_reduce", false);
                 try writeWideElementwiseModes(gpa, w, "linea_uniform", false);
             }

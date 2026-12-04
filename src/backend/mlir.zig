@@ -5141,7 +5141,7 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         const abi_kind = if (image.kind.isTyped()) image.kind.base() else image.kind;
         const workgroup_tag: u64 = if (image.kind.base() == .matmul or image.other != .none) 0 else 1024;
         const tag = @as(u64, @intFromEnum(abi_kind)) | 16 | @as(u64, if (variants) 4 else 0) |
-            @as(u64, if (fma_variants) 8 else 0) | matrix_tag | workgroup_tag | gpu.typedBindingTag(module, image);
+            @as(u64, if (fma_variants) 8 else 0) | matrix_tag | workgroup_tag | gpu.bindingTag(module, image);
         try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n    %field0 = llvm.insertvalue %kind, %empty[2] : {s}\n", .{ tag, descriptor });
         var last: usize = 0;
         for (parts, 0..) |part, i| {

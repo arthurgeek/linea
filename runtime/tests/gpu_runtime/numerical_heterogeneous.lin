@@ -130,6 +130,26 @@ fn check_direct_precision(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
             return .Ok(false)
         }
     }
+    defer let reduced = right.reduce(Float64(0.0), add_wide)?
+    defer let scalar = gpu.download(reduced)?
+    if scalar.length() != 1 || scalar[0].to_bits() != Float64(1.0).to_bits() {
+        return .Ok(false)
+    }
+    let matrix_values = [Float64.from_bits(1), 0.0, 2.0, -0.0]
+    let identity = [Float64(1.0), 0.0, 0.0, 1.0]
+    defer let matrix = device.upload(matrix_values.as_slice(), [UInt64(2), 2])?
+    defer let multiplier = device.upload(identity.as_slice(), [UInt64(2), 2])?
+    defer let product = matrix.matmul(multiplier)?
+    defer let pixels = gpu.download(product)?
+    let expected = [Float64.from_bits(1), 0.0, 2.0, 0.0]
+    if pixels.length() != expected.length() {
+        return .Ok(false)
+    }
+    for i in UInt64(0)..pixels.length() {
+        if pixels[i].to_bits() != expected[i].to_bits() {
+            return .Ok(false)
+        }
+    }
     .Ok(true)
 }
 

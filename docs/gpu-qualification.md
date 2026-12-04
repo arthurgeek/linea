@@ -2869,14 +2869,19 @@ round-to-nearest-even property for Float64 both reported true.
 
 Strict Float64 execution requires `shaderFloat64`, round-to-nearest-even,
 denormal preservation, and signed-zero, infinity and NaN preservation.
-Typed elementwise images use native floating-point storage when their
-callable needs no Int64 operations. Division and bit-exact Float64 negation
-still need `shaderInt64`, as do the homogeneous reduction and matrix profiles.
+Elementwise, reduction and matrix images use native floating-point storage
+when their callables need no Int64 operations. Division and bit-exact
+Float64 negation still need `shaderInt64`.
 Each typed tensor binding declares its own element width. Native precision
-conversions also require the preserving Float32 profile. Unsupported devices
+conversions require the preserving Float32 profile and use the same
+rounding and denormal modes at both widths. The fake Vulkan capability
+matrix accepts that shared mode under all three independence settings,
+including coupled modes, and rejects conversion when Float32 preservation
+is unavailable. Offline validation checks the emitted modes at each entry.
+Unsupported devices
 report `.Unavailable` for numerical dispatch. Float64 tensor allocation,
 transfer and raw readback use the storage layout independently of the
-numerical profile.
+numerical profile. [Vulkan floating-point mode requirements](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html)
 
 Division uses a separately rounded integer implementation. On the M1 Pro,
 `zig build test-gpu-float64-division` executed its production helper in an
@@ -3177,3 +3182,36 @@ The longest interval was 11.652 ms, at the exterior viewport with
 synchronization enabled. The texture upload took 11.145 ms in that
 interval. Disabling SDL synchronization retained the same display
 cadence. Presentation at 200–300 FPS needs a setup that permits it.
+
+## Dependent execution and measured planning
+
+The signed runtime `f579b9f3` uses the same timing and profitability
+policy for matrix and elementwise candidates. A cold plan warms each
+eligible candidate once and takes three measurements per candidate.
+Optional preparation requires a measured regular cost that could recover
+the preparation within the sampling window and enough completed regular
+work to pay that cost. An overlapping reservation invalidates the sample.
+The runtime reopens calibration when the sampled incumbent loses its
+previously measured advantage. Matrix numerical evidence remains specific
+to input generations and is verified independently of timing.
+
+A recoverable optional recording or fence-preparation failure reuses the
+buffer reservation and prepares one ordinary dispatch. Queue submission
+is a single attempt. A terminal failure prevents reuse.
+
+One native worker settles a dependent chain in queue order. The Vulkan
+fault harness held the head of each chain of 2, 16, 128 and 1,024 maps
+pending and checked that a different worker could finish an unrelated
+submission. The chain cases covered rejected submissions, early and late
+device loss, abandonment and arena teardown. The 1,024-stage mock held
+5,129 live mock Vulkan objects while all its commands were queued.
+The reworked runtime used 2,055 host allocations, down from 3,078 in
+the comparable former-runtime run. The real M1 Pro also returned exact
+downloaded values for all four depths using arena-backed tensors through
+the public pending map API.
+
+On AArch64 Ubuntu 24.04, kernel `6.8.0-134-generic`, the signed runtime
+passed 436 fault cases and five 207-case reuse runs under each of
+ThreadSanitizer plus UBSan and leak-enabled AddressSanitizer plus UBSan.
+Both runs used pinned Zig 0.16.0, Clang 21.1.8 and Vulkan headers.
+They reported zero sanitizer failures.

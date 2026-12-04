@@ -3013,12 +3013,18 @@ proved domains before exact replay can replace the discarded result.
 
 The strict Float64 image uses Float64 SSA for the ordinary callable and
 aligns its storage elements to eight bytes. Numerical submission requires
-native Float64 and Int64 support, plus rounding-to-nearest-even, denormal
-preservation and signed-zero, infinity and NaN preservation. Addition,
+native Float64 with rounding-to-nearest-even, denormal preservation and
+signed-zero, infinity and NaN preservation. Addition,
 subtraction and multiplication set `NoContraction` and canonicalize
-computed NaNs. Division calls the Int64 quotient helper, which rounds
-binary64 significands exactly, including subnormal results. The helper
-uses the integer representation only at this boundary. The device tensor
+computed NaNs. Homogeneous mapping, ordered reduction and matrix
+multiplication use native Float64 storage when their callables can execute
+without Int64. A native reduction seed occupies bytes 8–15 of the push
+constants. Division calls the Int64 quotient helper, which rounds binary64
+significands exactly, including subnormal results. Division and bit-exact
+negation require Int64. Mixed conversions request identical denormal and
+rounding modes for both widths, so they also work when the device couples
+those modes. Both widths must support the requested modes independently
+of the advertised independence level. The device tensor
 interface reports unavailable capability before dispatch on an
 incompatible device, and typed transfers can still preserve all input bits.
 
