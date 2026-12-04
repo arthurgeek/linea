@@ -13,7 +13,8 @@ const Shader = struct {
 const fp = @import("../src/backend/gpu/arithmetic.zig");
 const matrix_product = @import("../src/backend/gpu/matmul.zig");
 const reduction_kernel = @import("../src/backend/gpu/reduce.zig");
-const Word = @import("../src/backend/gpu/templates.zig").Word;
+const templates = @import("../src/backend/gpu/templates.zig");
+const Word = templates.Word;
 const helpers = @embedFile("../src/backend/gpu/float32.mlir");
 const pair_template = @embedFile("../runtime/tests/gpu_float32/pair.mlir");
 
@@ -50,8 +51,11 @@ fn numericalSource(b: *std.Build, reduction: ?[]const u8, extra: []const u8) []c
     var wrapper = std.Io.Writer.Allocating.init(b.allocator);
     if (reduction) |root| {
         reduction_kernel.write(&wrapper.writer, b.fmt("@{s}", .{root}), .standalone) catch @panic("OOM");
-        const map = std.mem.replaceOwned(u8, b.allocator, @embedFile("../src/backend/gpu/uniform_map.mlir") ++ @embedFile("../src/backend/gpu/zip.mlir"), "ROOT", root) catch @panic("OOM");
-        Word.narrow.write(&wrapper.writer, map) catch @panic("OOM");
+        const bindings = templates.Bindings.homogeneous(.narrow);
+        for ([_][]const u8{ @embedFile("../src/backend/gpu/uniform_map.mlir"), @embedFile("../src/backend/gpu/zip.mlir") }, [_][]const u8{ "@linea_uniform", "@linea_zip" }) |source, symbol| {
+            const body = std.mem.replaceOwned(u8, b.allocator, source, "ROOT", root) catch @panic("OOM");
+            bindings.writeEntry(b.allocator, &wrapper.writer, body, symbol, "64") catch @panic("OOM");
+        }
     } else {
         matrix_product.write(&wrapper.writer, .software) catch @panic("OOM");
     }

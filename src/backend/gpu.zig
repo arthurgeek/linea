@@ -1033,11 +1033,7 @@ fn writeBoundEntry(gpa: std.mem.Allocator, w: *std.Io.Writer, template: []const 
     for (elementwise_widths) |variant| {
         const entry_name = try std.fmt.allocPrint(gpa, "@{s}{s}", .{ symbol, variant.suffix });
         defer gpa.free(entry_name);
-        const entry = try std.mem.replaceOwned(u8, gpa, body, "@ENTRY", entry_name);
-        defer gpa.free(entry);
-        const sized = try std.mem.replaceOwned(u8, gpa, entry, "@LOCAL_WIDTH", variant.width);
-        defer gpa.free(sized);
-        try bindings.write(w, sized);
+        try bindings.writeEntry(gpa, w, body, entry_name, variant.width);
     }
 }
 

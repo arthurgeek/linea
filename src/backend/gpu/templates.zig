@@ -70,6 +70,14 @@ pub const Bindings = struct {
         return .{ .input = word, .right = word, .output = word };
     }
 
+    pub fn writeEntry(self: Bindings, gpa: std.mem.Allocator, w: *std.Io.Writer, source: []const u8, symbol: []const u8, width: []const u8) !void {
+        const named = try std.mem.replaceOwned(u8, gpa, source, "@ENTRY", symbol);
+        defer gpa.free(named);
+        const sized = try std.mem.replaceOwned(u8, gpa, named, "@LOCAL_WIDTH", width);
+        defer gpa.free(sized);
+        try self.write(w, sized);
+    }
+
     pub fn write(self: Bindings, w: *std.Io.Writer, source: []const u8) std.Io.Writer.Error!void {
         const Field = enum { word, stride, input_word, input_stride, right_word, right_stride, output_word, output_stride, binary_push, initial_load, uniform_load, zero_definition, zero_word, result_push, result_initial, result_zero_definition, result_zero_word };
         var rest = source;
