@@ -3215,3 +3215,70 @@ passed 436 fault cases and five 207-case reuse runs under each of
 ThreadSanitizer plus UBSan and leak-enabled AddressSanitizer plus UBSan.
 Both runs used pinned Zig 0.16.0, Clang 21.1.8 and Vulkan headers.
 They reported zero sanitizer failures.
+
+### Explicit fusion against eager execution
+
+Three paired M1 Pro trials used pre-uploaded Float32 tensors and the same
+ordinary functions. Each trial measured 31 completed results after 12
+warmups, alternating the order of the two implementations on each sample.
+The timed region includes job creation, device dispatch, synchronization,
+and intermediate release. It ends before readback. Every result matched
+the exact scalar oracle at the bit level.
+
+| Workload | Shape | Eager (ms) | Fused (ms) | Eager/fused |
+| --- | --- | ---: | ---: | ---: |
+| Mapped reduction | 73 | 0.604 | 0.284 | 2.13× |
+| Mapped reduction | 65,539 | 0.990 | 0.636 | 1.56× |
+| Mapped reduction | 1,048,576 | 3.022 | 2.555 | 1.18× |
+| Matrix epilogue | 16 × 7 × 32 | 0.562 | 0.273 | 2.06× |
+| Matrix epilogue | 128 × 128 × 128 | 0.675 | 0.363 | 1.86× |
+| Matrix epilogue | 512 × 512 × 512 | 2.668 | 2.836 | 0.94× |
+
+The 512-square paired trials ranged from 0.70× to 1.17×. The eager product
+can use a classified tiled kernel, while the fused product currently uses
+the ordinary ordered kernel with the epilogue at its output. Less dispatch
+work does not establish a benefit for every matrix shape.
+
+### Eager and dependent map chains
+
+An additional paired run released each eager intermediate as soon as its
+successor completed, so the eager path could reuse storage. The dependent
+path queued the same maps and waited for the last result. Inputs stayed
+resident. Three alternating trials measured 15 results after eight
+warmups per shape. The timer covers enqueue through completion, with
+intermediate release. Downloads and bit comparisons are outside that
+interval. Every output matched the expected value.
+
+| Elements × stages | Eager (ms) | Dependent (ms) | Eager/dependent |
+| --- | ---: | ---: | ---: |
+| 73 × 2 | 0.586 | 0.329 | 1.78× |
+| 73 × 16 | 4.386 | 1.037 | 4.23× |
+| 73 × 128 | 30.836 | 6.044 | 5.10× |
+| 65,539 × 16 | 3.985 | 1.051 | 3.79× |
+
+### SIMD work partition
+
+A qualification copy held SIMD code, worker count (eight), coordinate
+generation and output extent fixed. It changed only the maximum number
+of row batches per worker. The three batch counts ran in rotating order
+across three trials with 65 generation measurements per viewport.
+Every configuration matched every RGBA byte from the original
+qualification. Whole-viewport shortcuts and cycle detection were disabled
+as in that comparison. The medians include worker scheduling and balancing,
+coordinate preparation, numerical execution and framebuffer writes.
+
+| Viewport | 1 batch/worker (ms) | 4 batches/worker (ms) | 12 batches/worker (ms) |
+| --- | ---: | ---: | ---: |
+| Reset | 3.775 | 2.967 | 3.204 |
+| Boundary 4× | 3.745 | 2.733 | 2.842 |
+| Boundary 16× | 4.926 | 3.735 | 3.774 |
+| Boundary 100× | 8.814 | 7.119 | 6.935 |
+| Boundary 2,400× | 14.273 | 11.528 | 11.189 |
+| Interior 2,400× | 1.605 | 1.394 | 1.680 |
+| Exterior 2,400× | 2.729 | 2.226 | 2.406 |
+
+Relative to 12 batches, four saved 7.4% at reset, 17.0% in the interior
+and 7.5% in the exterior. Four increased maximum-boundary generation time
+by 3.0%. The row partition affects lightweight frames measurably, and more
+batches can help balance the expensive boundary. The broader gap on cheap
+frames includes other work. The production partition remains unchanged.
