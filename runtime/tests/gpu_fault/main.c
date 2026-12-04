@@ -804,6 +804,14 @@ static void matrix_ready_policy_expires_on_observed_change(void) {
         measured_matrix(input, input, output, 16, 16, 16, 2);
     }
     REQUIRE(plan->validations == 0 && plan->classified);
+    /* Ordinary timing variation can leave the narrow original range
+     * while the selected recording still has a measured advantage. */
+    state.classified_ns = 60;
+    for (unsigned repeat = 0; repeat < matrix_plan_samples; ++repeat) {
+        plan->until_validation = matrix_plan_trials - 1;
+        measured_matrix(input, input, output, 16, 16, 16, 2);
+    }
+    REQUIRE(plan->trials == matrix_plan_trials && plan->classified);
     state.classified_ns = 150;
     for (unsigned repeat = 0; repeat < matrix_plan_samples; ++repeat) {
         plan->until_validation = matrix_plan_trials - 1;

@@ -994,11 +994,10 @@ static void matrix_validate_plan(struct gpu_matrix_plan *plan, uint64_t elapsed)
     if (plan->validations < matrix_plan_samples) return;
     plan->validations = 0;
     const uint64_t recent = matrix_median(plan->validation);
-    const uint64_t *previous = plan->elapsed[plan->classified];
-    if ((recent < previous[0] && recent < previous[1] && recent < previous[2]) ||
-        (recent > previous[0] && recent > previous[1] && recent > previous[2])) {
-        /* Observed performance has moved outside the calibrated range.
-         * Keep the earned preparation budget and sample the two paths again. */
+    const uint64_t alternative = matrix_median(plan->elapsed[!plan->classified]);
+    if (recent >= alternative) {
+        /* The incumbent has lost its measured advantage. Keep the earned
+         * preparation budget and compare both paths again. */
         plan->trials = 0;
         plan->classified = 0;
     }
