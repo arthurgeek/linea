@@ -117,7 +117,7 @@ fn prepare[A: Allocator](allocator: A, path: Path) -> Result[Target[A], FsFailur
         parent.release()
         return .Err(FsFailure.new(.Allocation(reason)))
     }
-    let answer = mem._open_parent_fd(parent)
+    let answer = mem.open_parent_fd(parent)
     parent.release()
     if answer < 0 {
         name.release()
@@ -377,7 +377,7 @@ impl io.Close for File {
 // policy, closing the parent whether or not the open succeeds.
 fn open_file[A: Allocator](allocator: A, path: Path, policy: mem.OpenPolicy) -> Result[File, FsFailure] where carries() {
     let target = prepare(allocator, path)?
-    let answer = mem._open_at_fd(target.name, target.parent, policy, default_file_mode)
+    let answer = mem.open_at_fd(target.name, target.parent, policy, default_file_mode)
     if answer < 0 {
         let failure = FsFailure.new(.Io(io.IoError.from_os(.Open, Int32(-answer))))
         match complete(target, failure) {
@@ -507,7 +507,7 @@ test "direct file writes require a policy and report the accepted extent" {
 // and a failure to close the parent is kept beside it.
 pub fn remove_file_in[A: Allocator](allocator: A, path: Path) -> Result[(), FsFailure] where carries() {
     let target = prepare(allocator, path)?
-    let removed = mem._unlink_at_fd(target.name, target.parent)
+    let removed = mem.unlink_at_fd(target.name, target.parent)
     let failure = if removed < 0 {
         FsFailure.new(.Io(io.IoError.from_os(.Remove, Int32(-removed))))
     } else {

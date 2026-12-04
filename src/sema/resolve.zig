@@ -7739,7 +7739,7 @@ const Resolver = struct {
                 generated_calls.holds(self.program.get(self.current).name, text) or
                 (self.ast.declTag(d) != .import_ and std.mem.startsWith(u8, text, "_")) or
                 (self.ast.declTag(d) == .import_ and self.current == self.program.prelude) or
-                reachForVisibility(self.ast.declVisibility(d)) == .public,
+                self.mayHaveUnloadedCaller(self.current, reachForVisibility(self.ast.declVisibility(d))),
             .reach = reachForVisibility(self.ast.declVisibility(d)),
         });
 
@@ -7749,6 +7749,13 @@ const Resolver = struct {
         if (self.ast.declTag(d) == .import_) {
             try self.noteModule(BindingId.at(@intCast(self.bindings.items.len - 1)));
         }
+    }
+
+    /// A consumer need not load every sibling module of a library it uses.
+    /// Root-visible exports there may be reached from an unloaded sibling.
+    /// The primary root still checks its own internal names for disuse.
+    fn mayHaveUnloadedCaller(self: *const Resolver, module: ModuleId, reach: Reach) bool {
+        return reach == .public or (reach == .root and self.program.get(module).root != .primary);
     }
 
     /// Enters a declaration written inside a type or a trait into its
@@ -7836,7 +7843,7 @@ const Resolver = struct {
             // it through the type it is declared on, so no expression ever
             // spells its name and the unused rule would make it unwritable.
             .exempt = std.mem.startsWith(u8, text, "_") or
-                reachForVisibility(self.ast.declVisibility(d)) == .public or
+                self.mayHaveUnloadedCaller(in, reachForVisibility(self.ast.declVisibility(d))) or
                 self.ast.declTag(d) == .traversal_ or
                 self.ast.declIsTraitMember(d),
             .reach = reachForVisibility(self.ast.declVisibility(d)),

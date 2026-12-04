@@ -743,7 +743,7 @@ impl[A: Allocator] Walk[A] {
         let terminated = mem._terminated(allocator, root.as_bytes()) else |reason| {
             return .Err(.Allocation(reason))
         }
-        let opened = mem._open_dir(terminated, follow: true)
+        let opened = mem.open_dir(terminated, follow: true)
         terminated.release()
         let stream = match opened {
             Ok(stream) => stream,
@@ -1032,7 +1032,7 @@ impl[A: Allocator] Walk[A] {
         }
         let _end = put_name(&names, at, name)
         let answer = match read self.parents[anchor].stream {
-            Some(stream) => mem._reopen_dir(stream, names, identities, self.follow),
+            Some(stream) => mem.reopen_dir(stream, names, identities, self.follow),
             None => panic("a walk reopened below a closed directory"),
         }
         names.release()
@@ -1548,7 +1548,7 @@ impl Walk[mem.SystemAllocator] {
             defer let changed = joined(root.view(), "p/a")
             let place = prepare(mem.system(), Path.from_str(changed.view()).unwrap()).unwrap()
             let moved_name = mem._terminated(mem.system(), "a_old".as_bytes()).unwrap()
-            let moved = mem._publish_at_fd(place.name, moved_name, place.parent, 0)
+            let moved = mem.publish_at_fd(place.name, moved_name, place.parent, 0)
             moved_name.release()
             complete(place, FsFailure.empty()).unwrap()
             if moved != 0 {
@@ -1831,7 +1831,7 @@ internal fn walk_inside_closed(root: Str) -> Walk[mem.SystemAllocator] {
     let system = mem.system()
     let root_path = Path.from_str(root).unwrap()
     let terminated = mem._terminated(system, root_path.as_bytes()).unwrap()
-    let opened = mem._open_dir(terminated, follow: true)
+    let opened = mem.open_dir(terminated, follow: true)
     terminated.release()
     let stream = opened.unwrap()
     let (root_device, root_inode, root_birth) = stream.lasting_identity().unwrap()
@@ -1869,7 +1869,7 @@ internal fn closed_frame(root: Str, below: Str, depth: UInt64) -> Frame[mem.Syst
     let system = mem.system()
     let whole = joined(root, below)
     let terminated = mem._terminated(system, whole.view().as_bytes()).unwrap()
-    let opened = mem._open_dir(terminated, follow: false)
+    let opened = mem.open_dir(terminated, follow: false)
     terminated.release()
     let stream = opened.unwrap()
     let (device, inode, birth) = stream.lasting_identity().unwrap()
@@ -1946,7 +1946,7 @@ internal fn open_frame(root: Str, below: Str, depth: UInt64) -> Frame[mem.System
         joined(root, below)
     }
     let terminated = mem._terminated(system, whole.view().as_bytes()).unwrap()
-    let opened = mem._open_dir(terminated, follow: false)
+    let opened = mem.open_dir(terminated, follow: false)
     terminated.release()
     let stream = opened.unwrap()
     let (device, inode, birth) = stream.lasting_identity().unwrap()

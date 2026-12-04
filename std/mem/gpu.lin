@@ -111,7 +111,7 @@ impl GpuDevice {
     internal fn _upload_rows[T: GpuElement, let rows: UInt64, let columns: UInt64](self: Self, values: [[T; columns]; rows]) -> Result[GpuBuffer, Int64] {
         let bytes = gpu_row_bytes(rows, columns, _gpu_size[T]())?
         let buffer = self.allocate(bytes)?
-        _gpu_copy_rows(buffer, values)
+        gpu_copy_rows(buffer, values)
     }
 
     internal fn allocate(self: Self, bytes: UInt64) -> Result[GpuBuffer, Int64] {
@@ -199,7 +199,7 @@ impl GpuArenaHandle {
     internal fn _upload_rows[T: GpuElement, let rows: UInt64, let columns: UInt64](self: Self, values: [[T; columns]; rows]) -> Result[GpuArenaView, Int64] where carries(.Ok: self) {
         let bytes = gpu_row_bytes(rows, columns, _gpu_size[T]())?
         let buffer = self.allocate(bytes)?
-        _gpu_copy_rows(buffer, values)
+        gpu_copy_rows(buffer, values)
     }
 
     internal fn _upload[T: GpuElement](self: Self, values: Slice[T]) -> Result[GpuArenaView, Int64] where carries(.Ok: self) {
@@ -209,7 +209,7 @@ impl GpuArenaHandle {
         }
         let bytes = values.length() * size
         let buffer = self.allocate(bytes)?
-        _gpu_copy_slice(buffer, values)
+        gpu_copy_slice(buffer, values)
     }
 }
 
@@ -300,7 +300,7 @@ fn gpu_row_bytes(rows: UInt64, columns: UInt64, size: UInt64) -> Result[UInt64, 
 
 // Arrays have contiguous row-major layout. The byte extent is checked before
 // a host address is selected, and zero columns never require a source address.
-fn _gpu_copy_rows[B: GpuResidentBuffer, T: GpuElement, let rows: UInt64, let columns: UInt64](sink buffer: B, values: [[T; columns]; rows]) -> Result[B, Int64] where carries(.Ok: buffer) {
+fn gpu_copy_rows[B: GpuResidentBuffer, T: GpuElement, let rows: UInt64, let columns: UInt64](sink buffer: B, values: [[T; columns]; rows]) -> Result[B, Int64] where carries(.Ok: buffer) {
     let bytes = match gpu_row_bytes(rows, columns, _gpu_size[T]()) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -325,17 +325,17 @@ fn _gpu_copy_rows[B: GpuResidentBuffer, T: GpuElement, let rows: UInt64, let col
     }
 }
 
-internal fn _gpu_upload[T: GpuElement](device: GpuDevice, values: Slice[T]) -> Result[GpuBuffer, Int64] {
+internal fn gpu_upload[T: GpuElement](device: GpuDevice, values: Slice[T]) -> Result[GpuBuffer, Int64] {
     let size = _gpu_size[T]()
     if values.length() > UInt64.max / size {
         return .Err(-75)
     }
     let bytes = values.length() * size
     let buffer = device.allocate(bytes)?
-    _gpu_copy_slice(buffer, values)
+    gpu_copy_slice(buffer, values)
 }
 
-fn _gpu_copy_slice[B: GpuResidentBuffer, T: GpuElement](sink buffer: B, values: Slice[T]) -> Result[B, Int64] where carries(.Ok: buffer) {
+fn gpu_copy_slice[B: GpuResidentBuffer, T: GpuElement](sink buffer: B, values: Slice[T]) -> Result[B, Int64] where carries(.Ok: buffer) {
     let size = _gpu_size[T]()
     if values.length() > UInt64.max / size || values.length() * size != buffer._bytes() {
         buffer.release()
@@ -674,7 +674,7 @@ internal fn _gpu_reducer_f64(body: fn(left: Float64, right: Float64) -> Float64)
     .{ handle = linea_gpu_reduce_function_f64(body) }
 }
 
-internal fn _gpu_map_reduce_typed[I: GpuElement, T: GpuElement](
+internal fn gpu_map_reduce_typed[I: GpuElement, T: GpuElement](
     map: fn(value: I) -> T where carries(),
     combine: fn(left: T, right: T) -> T where carries(),
 ) -> GpuKernel {

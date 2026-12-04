@@ -51,7 +51,7 @@ impl Device {
         if element_count[T, rank](shape) != .Some(values.length()) {
             return .Err(.Shape)
         }
-        let buffer = match mem._gpu_upload(self.resource, values) {
+        let buffer = match mem.gpu_upload(self.resource, values) {
             Ok(buffer) => buffer,
             Err(code) => return .Err(runtime_error(code)),
         }
@@ -120,7 +120,7 @@ impl tensor.AllocationDomain for Device {
         if values.length() > UInt64.max / 4 {
             return .Err(.Shape)
         }
-        match mem._gpu_upload(self.resource, values) {
+        match mem.gpu_upload(self.resource, values) {
             Ok(buffer) => .Ok(.{ buffer }),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -521,7 +521,7 @@ pub fn reduce_map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UI
     map: fn(value: I) -> T where carries(),
     combine: fn(left: T, right: T) -> T where carries(),
 ) -> Result[tensor.Scalar[T, Resident[B, T]], GpuError] where carries(.Ok: value) {
-    let kernel = mem._gpu_map_reduce_typed(map, combine)
+    let kernel = mem.gpu_map_reduce_typed(map, combine)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }

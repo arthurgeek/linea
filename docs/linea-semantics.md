@@ -1234,7 +1234,12 @@ refers to nothing, and the report shows the pattern that holds its parts.
 declarations. A name beginning with `_` declares the value deliberately unused;
 the prefix marks intent only, so such a name may still be referred to
 ([ADR 0014](adr/0014-unused-declarations-are-errors.md)). `main` is exempt,
-because the runtime calls it.
+because the runtime calls it. Public declarations and members are exempt.
+An internal declaration or member in the standard library or a dependency
+is also exempt when checked as part of the consumer's compilation. A
+sibling module that uses it may be absent from the import graph. The primary
+root still checks its own internal declarations and members for disuse
+([ADR 0331](adr/0331-library-internal-exports-may-have-unloaded-callers.md)).
 
 A declaration determines whether a name refers to a local, a parameter, a
 constant or a function; the syntax represents these uses uniformly

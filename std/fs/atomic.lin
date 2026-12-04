@@ -21,7 +21,7 @@ pub fn save_atomic_in[A: Allocator](allocator: A, path: Path, bytes: mem.Slice[U
         Preserve => {},
     }
     let target = prepare(allocator, path)?
-    let observed = mem._mode_at_fd(target.name, target.parent)
+    let observed = mem.mode_at_fd(target.name, target.parent)
     var mode: Option[UInt64] = .None
     if observed < 0 {
         let error = io.IoError.from_os(.Metadata, Int32(-observed))
@@ -53,7 +53,7 @@ pub fn save_atomic_in[A: Allocator](allocator: A, path: Path, bytes: mem.Slice[U
             }
             continue
         }
-        let opened = mem._open_at_fd(temporary, target.parent, .CreateNew, default_file_mode)
+        let opened = mem.open_at_fd(temporary, target.parent, .CreateNew, default_file_mode)
         if opened < 0 {
             last_error = io.IoError.from_os(.Open, Int32(-opened))
             match read last_error.category {
@@ -89,7 +89,7 @@ pub fn save_atomic_in[A: Allocator](allocator: A, path: Path, bytes: mem.Slice[U
             None => {},
         }
         let replace: UInt8 = match read policy { CreateNew => 0, Replace => 1 }
-        let published = mem._publish_at_fd(temporary, target.name, target.parent, replace)
+        let published = mem.publish_at_fd(temporary, target.name, target.parent, replace)
         if published < 0 {
             return finish_atomic(target, temporary, .None, true, FsFailure.new(.Io(io.IoError.from_os(.Publish, Int32(-published))), written: bytes.length()))
         }
@@ -208,13 +208,13 @@ test "atomic save preserves old contents on create conflict and replaces permiss
         testing.assert_eq(bytes.load_byte(index), after.byte(index).unwrap(), "atomic replace changed output bytes")?
     }
     let target = prepare(allocator, path).unwrap()
-    let mode = mem._mode_at_fd(target.name, target.parent)
+    let mode = mem.mode_at_fd(target.name, target.parent)
     complete(target, FsFailure.empty()).unwrap()
     testing.assert_eq(mode, Int64(416), "replacement lost ordinary permissions")?
     // 384 is octal 0600 (rw-------), an explicit change from the preserved mode.
     save_atomic(path, before.as_bytes(), policy: .Replace, permissions: .Exact(384)).unwrap()
     let replaced = prepare(allocator, path).unwrap()
-    let exact = mem._mode_at_fd(replaced.name, replaced.parent)
+    let exact = mem.mode_at_fd(replaced.name, replaced.parent)
     complete(replaced, FsFailure.empty()).unwrap()
     testing.assert_eq(exact, Int64(384), "explicit permissions were not exact")?
     .Ok(())
@@ -257,7 +257,7 @@ fn random_name[A: Allocator](inout buffer: mem.Buffer[A]) -> Result[(), io.IoErr
         &buffer.store_byte(index, prefix.byte(index).unwrap())
     }
     // The 12-byte prefix is followed by 16 random bytes (128 bits).
-    let answer = mem._random_bytes(&buffer, offset: 12, count: 16)
+    let answer = mem.random_bytes(&buffer, offset: 12, count: 16)
     if answer < 0 {
         return .Err(io.IoError.from_os(.Random, Int32(-answer)))
     }
@@ -324,7 +324,7 @@ fn finish_atomic[A: Allocator](sink target: Target[A], sink temporary: mem.Buffe
         None => {},
     }
     if created && !result.published {
-        let removed = mem._unlink_at_fd(temporary, target.parent)
+        let removed = mem.unlink_at_fd(temporary, target.parent)
         if removed < 0 {
             result.remove = .Some(io.IoError.from_os(.Remove, Int32(-removed)))
         }

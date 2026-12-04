@@ -346,14 +346,14 @@ test "prompt reads through a reader in an arena" {
 fn open_empty_input() -> Int32 {
     let directory = mem._terminated(mem.system(), "/dev".as_bytes()).unwrap()
     let name = mem._terminated(mem.system(), "null".as_bytes()).unwrap()
-    let parent = mem._open_parent_fd(directory)
+    let parent = mem.open_parent_fd(directory)
     directory.release()
     if parent < 0 {
         name.release()
         panic("/dev could not be opened")
     }
     // Reading an existing file creates nothing, so the mode is unused.
-    let opened = mem._open_at_fd(name, Int32(parent), .ReadExisting, mode: 0)
+    let opened = mem.open_at_fd(name, Int32(parent), .ReadExisting, mode: 0)
     name.release()
     let _closed = mem._close_fd(Int32(parent))
     if opened < 0 {

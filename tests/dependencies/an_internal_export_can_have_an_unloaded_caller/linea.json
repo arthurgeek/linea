@@ -1,0 +1,5 @@
+{
+    "dependencies": {
+        "support": { "path": "support" }
+    }
+}

@@ -437,7 +437,7 @@ impl[A: Allocator] Command[A] {
             environment.release()
             return .Err(.Allocation(reason))
         }
-        let (answer, pipes) = mem._spawn(self.arguments.as_slice(), self.argument_count, environment.as_slice(), environment_count, self.directory.as_slice(), &table, setup)
+        let (answer, pipes) = mem.spawn_process(self.arguments.as_slice(), self.argument_count, environment.as_slice(), environment_count, self.directory.as_slice(), &table, setup)
         table.release()
         environment.release()
         if answer < 0 {

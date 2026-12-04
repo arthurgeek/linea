@@ -76,7 +76,7 @@ internal struct TlsConfig {
 // the PEM chain `chain` with its PEM private key `key` when both are given,
 // and offering the comma-separated protocols `alpn`. Answers the
 // configuration, or the negated rustls code that refused it.
-internal fn _tls_client_config(roots: Slice[UInt8], verify: UInt8, chain: Slice[UInt8], key: Slice[UInt8], alpn: Slice[UInt8]) -> Result[TlsConfig, Int64] {
+internal fn tls_client_config(roots: Slice[UInt8], verify: UInt8, chain: Slice[UInt8], key: Slice[UInt8], alpn: Slice[UInt8]) -> Result[TlsConfig, Int64] {
     var handle: UInt64 = 0
     let answer = linea_tls_client_config(address.raw(slice_address(roots)), roots.length(), verify, address.raw(slice_address(chain)), chain.length(), address.raw(slice_address(key)), key.length(), address.raw(slice_address(alpn)), alpn.length(), &handle)
     if answer < 0 {
@@ -89,7 +89,7 @@ internal fn _tls_client_config(roots: Slice[UInt8], verify: UInt8, chain: Slice[
 // private key `key`, asking clients for no certificate when `client_auth` is
 // 0, verifying an offered one against the PEM roots `clients` when it is 1
 // and requiring one when it is 2, and accepting the protocols `alpn`.
-internal fn _tls_server_config(chain: Slice[UInt8], key: Slice[UInt8], clients: Slice[UInt8], client_auth: UInt8, alpn: Slice[UInt8]) -> Result[TlsConfig, Int64] {
+internal fn tls_server_config(chain: Slice[UInt8], key: Slice[UInt8], clients: Slice[UInt8], client_auth: UInt8, alpn: Slice[UInt8]) -> Result[TlsConfig, Int64] {
     var handle: UInt64 = 0
     let answer = linea_tls_server_config(address.raw(slice_address(chain)), chain.length(), address.raw(slice_address(key)), key.length(), address.raw(slice_address(clients)), clients.length(), client_auth, address.raw(slice_address(alpn)), alpn.length(), &handle)
     if answer < 0 {
@@ -104,7 +104,7 @@ internal fn _tls_reason(code: Int64) -> UInt8 {
 }
 
 test "a configuration from text that is not PEM is refused" {
-    let refused = match _tls_server_config("x".as_bytes(), "y".as_bytes(), "".as_bytes(), 0, "".as_bytes()) {
+    let refused = match tls_server_config("x".as_bytes(), "y".as_bytes(), "".as_bytes(), 0, "".as_bytes()) {
         Ok(config) => {
             config.close()
             false
@@ -123,7 +123,7 @@ impl TlsConfig {
         let answer = if self.server {
             linea_tls_server_open(self.handle, &handle)
         } else {
-            _tls_client_open(self.handle, name, &handle)
+            tls_client_open(self.handle, name, &handle)
         }
         if answer < 0 {
             return .Err(answer)
@@ -132,7 +132,7 @@ impl TlsConfig {
     }
 
     test "a client session starts handshaking" {
-        let config = _tls_client_config("".as_bytes(), 1, "".as_bytes(), "".as_bytes(), "".as_bytes()).unwrap()
+        let config = tls_client_config("".as_bytes(), 1, "".as_bytes(), "".as_bytes(), "".as_bytes()).unwrap()
         let session = config.open_session("localhost".as_bytes()).unwrap()
         config.close()
         let state = session.state()
@@ -160,22 +160,22 @@ impl Release for TlsConfig {
 
 // Open a client session over the configuration `config` for the server
 // `name` names, writing it to `session`.
-internal fn _tls_client_open(config: UInt64, name: Slice[UInt8], inout session: UInt64) -> Int64 {
+internal fn tls_client_open(config: UInt64, name: Slice[UInt8], inout session: UInt64) -> Int64 {
     linea_tls_client_open(config, address.raw(slice_address(name)), name.length(), &session)
 }
 
 // Hand `session` the ciphertext `bytes` and answer how many it took.
-internal fn _tls_receive(session: UInt64, bytes: Slice[UInt8]) -> Int64 {
+internal fn tls_receive(session: UInt64, bytes: Slice[UInt8]) -> Int64 {
     linea_tls_receive(session, address.raw(slice_address(bytes)), bytes.length())
 }
 
 // Write the ciphertext `session` holds to the front of `buffer`.
-internal fn _tls_transmit[A: Allocator](session: UInt64, inout buffer: Buffer[A]) -> Int64 {
+internal fn tls_transmit[A: Allocator](session: UInt64, inout buffer: Buffer[A]) -> Int64 {
     linea_tls_transmit(session, address.raw(bytes_in(buffer, 0)), buffer.length())
 }
 
 // Read plaintext from `session` into `count` bytes of `buffer` from `offset`.
-internal fn _tls_decrypt[A: Allocator](session: UInt64, inout buffer: Buffer[A], offset: UInt64, count: UInt64) -> Int64 {
+internal fn tls_decrypt[A: Allocator](session: UInt64, inout buffer: Buffer[A], offset: UInt64, count: UInt64) -> Int64 {
     if offset > buffer.length() || count > buffer.length() - offset {
         panic("buffer I/O range is out of bounds")
     }
@@ -183,12 +183,12 @@ internal fn _tls_decrypt[A: Allocator](session: UInt64, inout buffer: Buffer[A],
 }
 
 // Hand `session` the plaintext `bytes` to send.
-internal fn _tls_encrypt(session: UInt64, bytes: Slice[UInt8]) -> Int64 {
+internal fn tls_encrypt(session: UInt64, bytes: Slice[UInt8]) -> Int64 {
     linea_tls_write(session, address.raw(slice_address(bytes)), bytes.length())
 }
 
 // Write the protocol `session` agreed on to the front of `buffer`.
-internal fn _tls_alpn[A: Allocator](session: UInt64, inout buffer: Buffer[A]) -> Int64 {
+internal fn tls_alpn[A: Allocator](session: UInt64, inout buffer: Buffer[A]) -> Int64 {
     linea_tls_alpn(session, address.raw(bytes_in(buffer, 0)), buffer.length())
 }
 
@@ -204,13 +204,13 @@ impl TlsSession {
     // Hand the session ciphertext the peer sent and answer how many bytes it
     // took, or the negated code of the error they revealed.
     internal fn receive(self: Self, bytes: Slice[UInt8]) -> Int64 {
-        _tls_receive(self.handle, bytes)
+        tls_receive(self.handle, bytes)
     }
 
     // Write ciphertext waiting to be sent to the front of `buffer` and answer
     // how many bytes.
     internal fn transmit[A: Allocator](self: Self, inout buffer: Buffer[A]) -> Int64 {
-        _tls_transmit(self.handle, &buffer)
+        tls_transmit(self.handle, &buffer)
     }
 
     // The session's state bits: `tls_handshaking`, `tls_wants_read`,
@@ -223,7 +223,7 @@ impl TlsSession {
     // how many, 0 after the peer's close_notify, `tls_empty` when none has
     // arrived, or a negated code.
     internal fn decrypted[A: Allocator](self: Self, inout buffer: Buffer[A], offset: UInt64, count: UInt64) -> Int64 {
-        _tls_decrypt(self.handle, &buffer, offset, count)
+        tls_decrypt(self.handle, &buffer, offset, count)
     }
 
     // Whether a read would answer without more ciphertext: plaintext is
@@ -234,7 +234,7 @@ impl TlsSession {
 
     // Take plaintext to send and answer how many bytes, or a negated code.
     internal fn write(self: Self, bytes: Slice[UInt8]) -> Int64 {
-        _tls_encrypt(self.handle, bytes)
+        tls_encrypt(self.handle, bytes)
     }
 
     // Queue the close_notify alert.
@@ -245,7 +245,7 @@ impl TlsSession {
     // Write the protocol the handshake agreed on to the front of `buffer` and
     // answer its length, 0 for none.
     internal fn alpn[A: Allocator](self: Self, inout buffer: Buffer[A]) -> Int64 {
-        _tls_alpn(self.handle, &buffer)
+        tls_alpn(self.handle, &buffer)
     }
 
     // Free the session.
@@ -262,8 +262,8 @@ impl Release for TlsSession {
 }
 
 test "a client and a server session carry a handshake between them" {
-    let server = _tls_server_config(embed("../tls/testdata/server.pem").as_bytes(), embed("../tls/testdata/server_key.pem").as_bytes(), "".as_bytes(), 0, "".as_bytes()).unwrap()
-    let client = _tls_client_config(embed("../tls/testdata/ca.pem").as_bytes(), 0, "".as_bytes(), "".as_bytes(), "".as_bytes()).unwrap()
+    let server = tls_server_config(embed("../tls/testdata/server.pem").as_bytes(), embed("../tls/testdata/server_key.pem").as_bytes(), "".as_bytes(), 0, "".as_bytes()).unwrap()
+    let client = tls_client_config(embed("../tls/testdata/ca.pem").as_bytes(), 0, "".as_bytes(), "".as_bytes(), "".as_bytes()).unwrap()
     defer let near = client.open_session("localhost".as_bytes()).unwrap()
     defer let far = server.open_session("".as_bytes()).unwrap()
     client.close()

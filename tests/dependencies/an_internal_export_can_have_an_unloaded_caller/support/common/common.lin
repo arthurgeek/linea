@@ -1,0 +1,7 @@
+pub fn answer() -> UInt8 {
+    0
+}
+
+internal fn diagnostic_status() -> UInt8 {
+    7
+}

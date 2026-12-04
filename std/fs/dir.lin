@@ -12,7 +12,7 @@ let default_dir_mode: UInt64 = 511
 // scratch storage from `allocator`.
 pub fn create_dir_in[A: Allocator](allocator: A, path: Path) -> Result[(), FsFailure] where carries() {
     let target = prepare(allocator, path)?
-    let made = mem._make_dir_at(target.name, target.parent, default_dir_mode)
+    let made = mem.make_dir_at(target.name, target.parent, default_dir_mode)
     let failure = if made < 0 {
         FsFailure.new(.Io(io.IoError.from_os(.Create, Int32(-made))))
     } else {
@@ -57,7 +57,7 @@ test "creating a directory refuses an existing entry" {
 // `allocator`.
 pub fn remove_dir_in[A: Allocator](allocator: A, path: Path) -> Result[(), FsFailure] where carries() {
     let target = prepare(allocator, path)?
-    let removed = mem._remove_dir_at(target.name, target.parent)
+    let removed = mem.remove_dir_at(target.name, target.parent)
     let failure = if removed < 0 {
         FsFailure.new(.Io(io.IoError.from_os(.Remove, Int32(-removed))))
     } else {
@@ -112,7 +112,7 @@ pub fn create_symlink_in[A: Allocator](allocator: A, target: Path, link: Path) -
     let named = mem._terminated(allocator, target.as_bytes()) else |reason| {
         return complete(place, FsFailure.new(.Allocation(reason)))
     }
-    let made = mem._symlink_at(place.name, named, place.parent)
+    let made = mem.symlink_at(place.name, named, place.parent)
     named.release()
     let failure = if made < 0 {
         FsFailure.new(.Io(io.IoError.from_os(.Create, Int32(-made))))
