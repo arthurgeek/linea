@@ -7467,7 +7467,7 @@ and `S: tensor.Storage[T]` determines storage and its error type. Sequential
 `gpu.Storage[T]` stores admitted elements on a device
 ([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
 The storage type argument defaults to Float32. The current device tensor
-element types are Float32, UInt32 and Float64.
+element types are Float32, Int32, UInt32 and Float64.
 Tensor ownership and borrowed dependencies follow its storage: system and device
 allocations require settlement, while arena-backed storage keeps the arena's
 borrowing and affine rules. Rank fixes the length of `dimensions()`' runtime
@@ -7576,12 +7576,13 @@ prepare device images. The default build keeps GPU support enabled.
 
 Device bodies are ordinary source functions. `Device.upload` and
 `ArenaHandle.upload` infer the device element type from a host slice.
-Homogeneous numerical operations admit supported Float32 and Float64 bodies.
+Homogeneous numerical operations admit supported bodies for their storage element.
 A Float64 submission requires the corresponding qualified device capability.
-`gpu.zip_with(left, right, body)` takes two tensors with a matching input type
-and shape. It returns a completed tensor in the left input's allocation domain.
-`gpu.outer_map(columns, rows, body)` takes two rank-one tensors of the same
-admitted input type on the same device. Its result has dimensions `[rows.length, columns.length]`
+`gpu.zip_with(left, right, body)` takes two tensors of the same shape on
+one device. The callable's parameters match the two input element types.
+The completed tensor inhabits the left input's allocation domain.
+`gpu.outer_map(columns, rows, body)` takes two rank-one tensors with admitted
+element types on the same device. Its result has dimensions `[rows.length, columns.length]`
 in row-major order. The element at row `y` and column `x` is
 `body(columns[x], rows[y])`. The result inhabits the columns' allocation
 domain. Both operations infer their element type from the callable result.
@@ -7621,6 +7622,16 @@ Both ordinary callables must form a pair the compiler can establish at a
 reached direct call to `gpu.reduce_map`. A pair for which no admitted image exists returns
 `.UnsupportedFunction`.
 
+`gpu.submit_map(input, body)` queues a map and returns a pending result.
+`then_map(body)` and `then_zip(right, body)` consume a pending result and
+queue a dependent operation. The zip checks shape and device compatibility
+and carries the right input's arena observation until the chain settles.
+`wait()` consumes the pending chain and returns its completed tensor or
+failure. The completed tensor carries the allocation domain of the
+original input, so an independent right arena can reset after the wait.
+Releasing a pending chain settles its queued operations and releases its
+result.
+
 `gpu.download` copies a resident tensor's elements to an independently owned
 host vector of their original type. `gpu.download_into` replaces an exclusively
 lent typed vector with the same snapshot and reuses sufficient capacity.
@@ -7630,13 +7641,22 @@ The current profile admits
 Float32 arithmetic and comparisons, Boolean operations, local loads and stores, conditionals, loops,
 early returns and statically named calls whose complete reachable call graph
 is admitted. Float32 and UInt32 bit reinterpretations preserve every bit.
-Internal helpers can pass, return and compare the resulting UInt32 values.
-Internal helpers may accept fixed Float32 or UInt32 arrays and fixed Float32
+Internal helpers can pass, return and compare Int32 and UInt32 values.
+Device Int32 comparisons use signed order. Admission permits Int32 addition,
+subtraction, multiplication, negation, division and remainder only when all
+possible operands satisfy the ordinary checked operation. Division and remainder
+require a nonzero divisor and exclude the minimum Int32 divided by minus one.
+Conversions between Int32 and device-representable unsigned integers require
+a range proof that every operand fits the destination. A literal used in an
+explicit checked integer conversion may use a single word when the literal
+fits both the destination and its device representation. Dynamic Int64
+arithmetic is outside device admission.
+Internal helpers may accept fixed Float32, Int32 or UInt32 arrays and fixed Float32
 matrices by read or sink and return them by value. Each argument is an
 independent copy. Results use caller-owned storage. Parameters that require
 a stable address remain outside admission
 ([ADR 0316](adr/0316-device-aggregate-calls-use-independent-caller-storage.md)).
-Local fixed Float32 and UInt32 arrays admit loads, stores and copies when
+Local fixed Float32, Int32 and UInt32 arrays admit loads, stores and copies when
 device admission proves word alignment, matching element storage and
 containment within the originating allocation. A UInt32 index converted to
 UInt64 retains its exact value in a single device word. Later arithmetic and

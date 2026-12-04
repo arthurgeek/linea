@@ -3256,6 +3256,25 @@ interval. Every output matched the expected value.
 | 73 × 128 | 30.836 | 6.044 | 5.10× |
 | 65,539 × 16 | 3.985 | 1.051 | 3.79× |
 
+The same dependency queue accepts a heterogeneous binary map through
+`Pending.then_zip`. Its shape must match the pending result and both
+inputs must belong to the same device. The right tensor's arena stays
+borrowed while the chain is pending. Waiting releases the right arena's
+borrow and returns the result in the left allocation domain.
+Physical tests cover mixed types, empty inputs, shape and device errors
+and a right-arena reset before reading the completed result.
+Runtime `33ab4d78` passed all 439 fault cases and 1,050 reuse cases under
+each of Linux TSan plus UBSan and leak-enabled ASan plus UBSan, with zero
+reports.
+
+Ordinary function composition inside an elementwise entry, mapped
+reduction and matrix epilogue each eliminate intermediate tensors at
+their respective boundaries. Queued map and zip stages preserve
+intermediate device storage and separate dispatches. A pipeline that
+crosses a matrix or ordered reduction boundary outside the explicit
+fused operations still completes that operation before building its
+consumer. Arbitrary eager calls expose allocation and failure boundaries.
+
 ### SIMD work partition
 
 A qualification copy held SIMD code, worker count (eight), coordinate
@@ -3282,3 +3301,11 @@ and 7.5% in the exterior. Four increased maximum-boundary generation time
 by 3.0%. The row partition affects lightweight frames measurably, and more
 batches can help balance the expensive boundary. The broader gap on cheap
 frames includes other work. The production partition remains unchanged.
+
+Compiler commit `781e6361` removed an explicit 1,024-byte tile-join copy
+from each generated CPU rendering path. All seven viewports matched every
+RGBA byte in three paired trials. Reset improved in all three pairs, by
+2.1–13.0%. The maximum-boundary pairs ranged from a 2.1% improvement to
+a 14.1% slowdown. The timing variation prevents attributing a consistent
+deep-zoom change to removing the copy. The production tile-to-framebuffer
+write still uses its checked consumer.

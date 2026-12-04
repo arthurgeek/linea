@@ -6,6 +6,7 @@ const loops_mod = @import("../mir/index_loops.zig");
 const count_ranges = @import("gpu/count_ranges.zig");
 const InstId = mir_mod.InstId;
 const Mir = mir_mod.Mir;
+const TypeId = @import("../sema/types.zig").TypeId;
 
 pub const Interval = struct {
     min: u32,
@@ -19,8 +20,61 @@ pub const Interval = struct {
     }
 };
 
+pub const SignedInterval = struct {
+    min: i32,
+    max: i32,
+
+    const full: SignedInterval = .{ .min = std.math.minInt(i32), .max = std.math.maxInt(i32) };
+
+    fn constant(value: i32) SignedInterval {
+        return .{ .min = value, .max = value };
+    }
+
+    fn contains(self: SignedInterval, value: i32) bool {
+        return self.min <= value and value <= self.max;
+    }
+};
+
+const SignedSlot = union(enum) {
+    unseen,
+    definition: InstId,
+    unknown,
+};
+
+/// A single direct store fixes the range of a scalar's value wherever it
+/// can be loaded. Parameters, addressed slots and slots with multiple
+/// writers keep their full range.
+fn signedSlots(gpa: std.mem.Allocator, mir: *const Mir) ![]SignedSlot {
+    const slots = try gpa.alloc(SignedSlot, mir.locals.len);
+    @memset(slots, .unseen);
+    for (slots[0..mir.param_count]) |*slot| slot.* = .unknown;
+    for (mir.insts.items(.tag), 0..) |tag, i| {
+        const inst = InstId.at(@intCast(i));
+        switch (tag) {
+            .addr_of => slots[mir.localOf(inst).index()] = .unknown,
+            .store => {
+                const store = mir.storeOf(inst);
+                const slot = &slots[store.local.index()];
+                slot.* = if (slot.* == .unseen) .{ .definition = store.value } else .unknown;
+            },
+            else => {},
+        }
+    }
+    return slots;
+}
+
+/// A checked conversion may consume an Int64 literal stored as a single
+/// word. Only its low bits are emitted, and the destination has to prove
+/// representability before using them. Dynamic Int64 values stay unavailable.
+pub fn literalWord(mir: *const Mir, id: InstId) ?i128 {
+    if (mir.tagOf(id) != .constant or mir.typeOf(id) != .i64 or mir.resultRoleOf(id) != .value) return null;
+    const value = mir.constantOf(id);
+    return if (value >= std.math.minInt(i32) and value <= std.math.maxInt(u32)) value else null;
+}
+
 pub const Ranges = struct {
     items: []?Interval,
+    signed: []?SignedInterval,
     loops: loops_mod.Facts,
     mir: *const Mir,
 
@@ -35,11 +89,21 @@ pub const Ranges = struct {
         const items = try gpa.alloc(?Interval, mir.insts.len);
         errdefer gpa.free(items);
         @memset(items, null);
-        var result: Ranges = .{ .items = items, .loops = loops, .mir = mir };
+        const has_signed = std.mem.indexOfScalar(TypeId, mir.insts.items(.ty), .i32) != null;
+        const signed: []?SignedInterval = if (has_signed) try gpa.alloc(?SignedInterval, mir.insts.len) else &.{};
+        errdefer gpa.free(signed);
+        @memset(signed, null);
+        const slots = if (has_signed) try signedSlots(gpa, mir) else &.{};
+        defer gpa.free(slots);
+        var result: Ranges = .{ .items = items, .signed = signed, .loops = loops, .mir = mir };
         for (items, 0..) |*item, i| {
             const id = InstId.at(@intCast(i));
+            const ty = mir.typeOf(id);
+            if (ty == .i32) {
+                signed[i] = result.deriveSigned(id, slots);
+                continue;
+            }
             if (conversions) |proof| {
-                const ty = mir.typeOf(id);
                 if (mir.tagOf(id) == .float_to_int and (ty == .u32 or ty == .u64)) {
                     if (try proof.counts.operand(proof.function, mir.unaryOf(id))) |range| {
                         if (range.fitsInteger(ty)) {
@@ -56,6 +120,7 @@ pub const Ranges = struct {
 
     pub fn deinit(self: *Ranges, gpa: std.mem.Allocator) void {
         gpa.free(self.items);
+        gpa.free(self.signed);
         self.loops.deinit(gpa);
         self.* = undefined;
     }
@@ -66,6 +131,52 @@ pub const Ranges = struct {
             return .{ .min = 0, .max = @intCast(bound.max), .empty = bound.empty };
         }
         return self.items[value.index()];
+    }
+
+    pub fn signedAt(self: *const Ranges, value: InstId) ?SignedInterval {
+        if (self.mir.typeOf(value) != .i32 or self.mir.resultRoleOf(value) != .value) return null;
+        return self.signed[value.index()];
+    }
+
+    fn deriveSigned(self: *const Ranges, id: InstId, slots: []const SignedSlot) ?SignedInterval {
+        const mir = self.mir;
+        if (mir.resultRoleOf(id) != .value) return null;
+        return switch (mir.tagOf(id)) {
+            .constant => if (std.math.cast(i32, mir.constantOf(id))) |value| SignedInterval.constant(value) else null,
+            .load => switch (slots[mir.localOf(id).index()]) {
+                .definition => |value| self.signedAt(value) orelse SignedInterval.full,
+                else => SignedInterval.full,
+            },
+            .call, .load_indirect => SignedInterval.full,
+            .neg => signedOperation(.sub, SignedInterval.constant(0), self.signedAt(mir.unaryOf(id)) orelse return null),
+            .add, .sub, .mul, .div, .rem => blk: {
+                const pair = mir.binaryOf(id);
+                const left = self.signedAt(pair.lhs) orelse break :blk null;
+                const right = self.signedAt(pair.rhs) orelse break :blk null;
+                break :blk signedOperation(mir.tagOf(id), left, right);
+            },
+            .check => blk: {
+                const check = mir.checkOf(id);
+                const source = mir.typeOf(check.value);
+                if (check.kind == .conversion_out_of_range and source == .i64) {
+                    const literal = literalWord(mir, check.value) orelse break :blk null;
+                    const narrowed = std.math.cast(i32, literal) orelse break :blk null;
+                    break :blk SignedInterval.constant(narrowed);
+                }
+                if (check.kind == .conversion_out_of_range and (source == .u32 or source == .u64)) {
+                    const value = self.at(check.value, id) orelse break :blk null;
+                    if (value.empty or value.max > std.math.maxInt(i32)) break :blk null;
+                    break :blk .{ .min = @intCast(value.min), .max = @intCast(value.max) };
+                }
+                const value = self.signedAt(check.value) orelse break :blk null;
+                break :blk switch (check.kind) {
+                    .overflow, .conversion_out_of_range => value,
+                    .division_by_zero => if (!value.contains(0)) value else null,
+                    else => null,
+                };
+            },
+            else => null,
+        };
     }
 
     pub fn knownBranch(self: *const Ranges, terminal: InstId) ?mir_mod.BlockId {
@@ -99,6 +210,12 @@ pub const Ranges = struct {
             .cmp_ge,
             => blk: {
                 const pair = mir.binaryOf(id);
+                if (mir.typeOf(pair.lhs) == .i32 and ty == .bool_) {
+                    const unknown: Interval = .{ .min = 0, .max = 1 };
+                    const left = self.signedAt(pair.lhs) orelse break :blk unknown;
+                    const right = self.signedAt(pair.rhs) orelse break :blk unknown;
+                    break :blk compareBounds(mir.tagOf(id), left.min, left.max, right.min, right.max);
+                }
                 const left = self.at(pair.lhs, id) orelse break :blk if (ty == .bool_) .{ .min = 0, .max = 1 } else null;
                 const right = self.at(pair.rhs, id) orelse break :blk if (ty == .bool_) .{ .min = 0, .max = 1 } else null;
                 break :blk operation(mir.tagOf(id), left, right);
@@ -106,6 +223,11 @@ pub const Ranges = struct {
             .check => blk: {
                 const check = mir.checkOf(id);
                 if (mir.resultRoleOf(check.value) != .value) break :blk null;
+                if (check.kind == .conversion_out_of_range and (ty == .u32 or ty == .u64) and mir.typeOf(check.value) == .i64) {
+                    const literal = literalWord(mir, check.value) orelse break :blk null;
+                    const narrowed = std.math.cast(u32, literal) orelse break :blk null;
+                    break :blk Interval.constant(narrowed);
+                }
                 if (check.kind == .conversion_out_of_range and ty == .u64 and mir.typeOf(check.value) == .u32) {
                     // A UInt32-to-UInt64 conversion is exact in one device word.
                     if (self.at(check.value, id)) |known| break :blk known;
@@ -116,6 +238,12 @@ pub const Ranges = struct {
                     // A proved narrow device word already fits the destination.
                     const known = self.at(check.value, id) orelse break :blk null;
                     break :blk if (known.empty) null else known;
+                }
+                if (check.kind == .conversion_out_of_range and (ty == .u32 or ty == .u64) and mir.typeOf(check.value) == .i32) {
+                    const bounds = self.signedAt(check.value) orelse break :blk null;
+                    if (bounds.min < 0) break :blk null;
+                    if (bounds.min == bounds.max) break :blk Interval.constant(@intCast(bounds.min));
+                    break :blk .{ .min = @intCast(bounds.min), .max = @intCast(bounds.max) };
                 }
                 const value = self.at(check.value, id) orelse break :blk null;
                 if (value.empty or ty != mir.typeOf(check.value)) break :blk null;
@@ -175,17 +303,58 @@ pub fn operation(tag: mir_mod.Inst.Tag, left: Interval, right: Interval) ?Interv
             // shared by x and y.
             alignment = @min(left.alignment, right.alignment);
         },
-        .cmp_lt => return comparison(b < c, a >= d),
-        .cmp_le => return comparison(b <= c, a > d),
-        .cmp_gt => return comparison(a > d, b <= c),
-        .cmp_ge => return comparison(a >= d, b < c),
-        .cmp_eq => return comparison(a == b and c == d and a == c, b < c or d < a),
-        .cmp_ne => return comparison(b < c or d < a, a == b and c == d and a == c),
+        .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .cmp_eq, .cmp_ne => return compareBounds(tag, @intCast(a), @intCast(b), @intCast(c), @intCast(d)),
         else => return null,
     }
     if (max > std.math.maxInt(u32)) return null;
     if (min == max) return Interval.constant(@intCast(min));
     return .{ .min = @intCast(min), .max = @intCast(max), .alignment = alignment };
+}
+
+fn compareBounds(tag: mir_mod.Inst.Tag, a: i64, b: i64, c: i64, d: i64) Interval {
+    return switch (tag) {
+        .cmp_lt => comparison(b < c, a >= d),
+        .cmp_le => comparison(b <= c, a > d),
+        .cmp_gt => comparison(a > d, b <= c),
+        .cmp_ge => comparison(a >= d, b < c),
+        .cmp_eq => comparison(a == b and c == d and a == c, b < c or d < a),
+        .cmp_ne => comparison(b < c or d < a, a == b and c == d and a == c),
+        else => unreachable,
+    };
+}
+
+/// Evaluate endpoints in a host type that contains products of two Int32
+/// values. The result is valid for independently chosen operands, including
+/// values reached only during speculative device execution.
+fn signedOperation(tag: mir_mod.Inst.Tag, left: SignedInterval, right: SignedInterval) ?SignedInterval {
+    const a: i64 = left.min;
+    const b: i64 = left.max;
+    const c: i64 = right.min;
+    const d: i64 = right.max;
+    const min, const max = switch (tag) {
+        .add => .{ a + c, b + d },
+        .sub => .{ a - d, b - c },
+        .mul => .{ @min(a * c, a * d, b * c, b * d), @max(a * c, a * d, b * c, b * d) },
+        .div, .rem => blk: {
+            // The host contract traps on MIN/-1 for both operations.
+            if (right.contains(0) or (left.contains(std.math.minInt(i32)) and right.contains(-1))) return null;
+            if (tag == .div) {
+                const ac = @divTrunc(a, c);
+                const ad = @divTrunc(a, d);
+                const bc = @divTrunc(b, c);
+                const bd = @divTrunc(b, d);
+                break :blk .{ @min(ac, ad, bc, bd), @max(ac, ad, bc, bd) };
+            }
+            if (a == b and c == d) {
+                const exact = a - @divTrunc(a, c) * c;
+                break :blk .{ exact, exact };
+            }
+            const magnitude: i64 = @intCast(@max(@abs(c), @abs(d)) - 1);
+            break :blk .{ @min(0, @max(a, -magnitude)), @max(0, @min(b, magnitude)) };
+        },
+        else => unreachable,
+    };
+    return .{ .min = std.math.cast(i32, min) orelse return null, .max = std.math.cast(i32, max) orelse return null };
 }
 
 fn comparison(always: bool, never: bool) Interval {
@@ -345,7 +514,6 @@ test "device nested index ranges preserve guarded bounds and empty derived facts
 
 test "device index checks require exact values and satisfied predicates" {
     const span = @import("../support/span.zig").Span.empty;
-    const TypeId = @import("../sema/types.zig").TypeId;
     const gpa = std.testing.allocator;
     const cases = [_]struct { kind: mir_mod.TrapKind, ty: TypeId, source: ?TypeId = null, input: i128, accepted: bool }{
         .{ .kind = .overflow, .ty = .u64, .input = std.math.maxInt(u32), .accepted = true },
@@ -400,4 +568,55 @@ test "device index intervals retain independently sampled full-width members" {
         }
         for (ops) |tag| try checkMembers(tag, inputs[0], inputs[1]);
     }
+}
+
+test "device signed ranges reject unsafe checked arithmetic at both extrema" {
+    const testing = std.testing;
+    const full = SignedInterval.full;
+    const minimum = SignedInterval.constant(std.math.minInt(i32));
+    const maximum = SignedInterval.constant(std.math.maxInt(i32));
+    const zero = SignedInterval.constant(0);
+    const one = SignedInterval.constant(1);
+    const minus_one = SignedInterval.constant(-1);
+
+    try testing.expect(signedOperation(.add, maximum, one) == null);
+    try testing.expect(signedOperation(.sub, minimum, one) == null);
+    try testing.expect(signedOperation(.mul, minimum, minus_one) == null);
+    try testing.expect(signedOperation(.div, full, zero) == null);
+    try testing.expect(signedOperation(.div, full, minus_one) == null);
+    try testing.expect(signedOperation(.rem, full, minus_one) == null);
+    try testing.expectEqual(full, signedOperation(.add, full, zero).?);
+    try testing.expectEqual(SignedInterval.constant(-1), signedOperation(.rem, SignedInterval.constant(-17), SignedInterval.constant(2)).?);
+    try testing.expectEqual(SignedInterval{ .min = -16, .max = 16 }, signedOperation(.rem, full, SignedInterval.constant(-17)).?);
+}
+
+test "device signed ranges contain every result for independent operands" {
+    const ops = [_]mir_mod.Inst.Tag{ .add, .sub, .mul, .div, .rem };
+    const values = [_]i32{ std.math.minInt(i32), -32, -3, -2, -1, 0, 1, 2, 3, 32, std.math.maxInt(i32) };
+    for (values, 0..) |a, start_left| for (values[start_left..], start_left..) |b, end_left| {
+        const left: SignedInterval = .{ .min = a, .max = b };
+        for (values, 0..) |c, start_right| for (values[start_right..], start_right..) |d, end_right| {
+            const right: SignedInterval = .{ .min = c, .max = d };
+            for (ops) |tag| {
+                const result = signedOperation(tag, left, right) orelse continue;
+                for (values[start_left .. end_left + 1]) |x| for (values[start_right .. end_right + 1]) |y| {
+                    const sx: i64 = x;
+                    const sy: i64 = y;
+                    const actual = switch (tag) {
+                        .add => sx + sy,
+                        .sub => sx - sy,
+                        .mul => sx * sy,
+                        .div, .rem => blk: {
+                            try std.testing.expect(y != 0);
+                            try std.testing.expect(x != std.math.minInt(i32) or y != -1);
+                            const quotient = @divTrunc(sx, sy);
+                            break :blk if (tag == .div) quotient else sx - quotient * sy;
+                        },
+                        else => unreachable,
+                    };
+                    try std.testing.expect(actual >= result.min and actual <= result.max);
+                };
+            }
+        };
+    };
 }

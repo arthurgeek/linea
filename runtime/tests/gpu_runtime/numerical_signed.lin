@@ -1,0 +1,189 @@
+import std.gpu
+
+fn bounded(value: Int32) -> Int32 {
+    let reduced = value % -17
+    return -(reduced * 3 + 2) / -2
+}
+
+fn compare_and_add(left: Int32, right: Int32) -> Int32 {
+    if left < right {
+        return left / 2 + right / 2
+    }
+    left - 0
+}
+
+fn mixed(value: Int32) -> UInt32 {
+    UInt32(value % 17 + 16)
+}
+
+fn narrow(value: UInt32) -> Int32 {
+    Int32(value % 429496729) * -4
+}
+
+fn explicit_signed(value: Int32) -> Int32 {
+    value % 2 + Int32(-91)
+}
+
+fn explicit_unsigned(value: UInt32) -> UInt32 {
+    value % 2 + UInt32(4294967294)
+}
+
+fn may_overflow_wide(value: Int32) -> Int32 {
+    Int32(Int64(value) + 4294967296)
+}
+
+fn extreme_divisor(value: Int32) -> Int32 {
+    value % Int32.min
+}
+
+fn copy_values(values: [Int32; 5]) -> [Int32; 5] {
+    copy(values)
+}
+
+fn lookup(value: Int32) -> Int32 {
+    let values = copy_values([value, -17, -2, 0, 115])
+    values[UInt64(value % 3 + 2)]
+}
+
+fn may_overflow(value: Int32) -> Int32 {
+    value + 1
+}
+
+fn may_underflow(value: Int32) -> Int32 {
+    value - 1
+}
+
+fn may_overflow_product(value: Int32) -> Int32 {
+    value * 2
+}
+
+fn may_overflow_signed_conversion(value: UInt32) -> Int32 {
+    Int32(value)
+}
+
+fn may_overflow_reassigned(value: Int32) -> Int32 {
+    var reduced = value % 17
+    if value > 100 {
+        reduced = value
+    }
+    reduced + 1
+}
+
+fn may_divide_by_zero(left: Int32, right: Int32) -> Int32 {
+    left / right
+}
+
+fn may_overflow_division(value: Int32) -> Int32 {
+    value / -1
+}
+
+fn may_overflow_remainder(value: Int32) -> Int32 {
+    value % -1
+}
+
+fn may_overflow_negation(value: Int32) -> Int32 {
+    -value
+}
+
+fn may_overflow_conversion(value: Int32) -> UInt32 {
+    UInt32(value)
+}
+
+fn smaller(left: Int32, right: Int32) -> Int32 {
+    if left < right {
+        return left
+    }
+    right
+}
+
+fn refused[T: Release](sink answer: Result[T, gpu.GpuError]) -> Result[Bool, gpu.GpuError] {
+    match answer {
+        Err(UnsupportedFunction) => .Ok(true),
+        Err(error) => .Err(error),
+        Ok(value) => {
+            value.release()
+            .Ok(false)
+        },
+    }
+}
+
+let replay_values: [UInt32; 4] = [3, 5, 17, 33]
+
+fn replay_lookup(sample: Float32) -> Int32 {
+    let stop = sample * 0.5
+    var rounds = Float32(3.0)
+    while rounds < 6.0 {
+        if stop > 0.0 {
+            break
+        }
+        rounds += 1.0
+    }
+    let adjusted = Int32(UInt32(rounds)) - 4
+    Int32(replay_values[UInt64(adjusted + 1)] % 64) - 32
+}
+
+fn check_replayed_lookup(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let inputs = [Float32.from_bits(2), Float32.from_bits(2147483650), 0.0, 1.0]
+    defer let input = device.upload(inputs.as_slice(), [inputs.length()])?
+    defer let output = gpu.map(input, replay_lookup)?
+    defer let host = gpu.download(output)?
+    for i in UInt64(0)..inputs.length() {
+        if host[i] != replay_lookup(inputs[i]) {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    let signed = [Int32.min, Int32.min + 1, -99, -1, 0, 1, 102, Int32.max]
+    let words = [UInt32(0), 1, 99, 429496728, 429496729, 2147483647, 2147483648, UInt32.max]
+    defer let input = device.upload(signed.as_slice(), [signed.length()])?
+    defer let unsigned = device.upload(words.as_slice(), [words.length()])?
+
+    if !refused(gpu.map(input, may_overflow))? || !refused(gpu.map(input, may_overflow_wide))? || !refused(gpu.map(input, may_underflow))? || !refused(gpu.map(input, may_overflow_product))? || !refused(gpu.map(unsigned, may_overflow_signed_conversion))? || !refused(gpu.map(input, may_overflow_reassigned))? || !refused(gpu.zip_with(input, input, may_divide_by_zero))? || !refused(gpu.map(input, may_overflow_division))? || !refused(gpu.map(input, may_overflow_remainder))? || !refused(gpu.map(input, may_overflow_negation))? || !refused(gpu.map(input, may_overflow_conversion))? {
+        return .Ok(1)
+    }
+
+    defer let mapped = gpu.map(input, bounded)?
+    defer let signed_literal = gpu.map(input, explicit_signed)?
+    defer let unsigned_literal = gpu.map(unsigned, explicit_unsigned)?
+    defer let compared = gpu.zip_with(input, input, compare_and_add)?
+    defer let outer = gpu.outer_map(input, input, compare_and_add)?
+    defer let encoded = gpu.map(input, mixed)?
+    defer let decoded = gpu.map(unsigned, narrow)?
+    defer let looked_up = gpu.map(input, lookup)?
+    defer let extreme = gpu.map(input, extreme_divisor)?
+    defer let host_mapped = gpu.download(mapped)?
+    defer let host_compared = gpu.download(compared)?
+    defer let host_outer = gpu.download(outer)?
+    defer let host_encoded = gpu.download(encoded)?
+    defer let host_decoded = gpu.download(decoded)?
+    defer let host_looked_up = gpu.download(looked_up)?
+    defer let host_extreme = gpu.download(extreme)?
+    defer let host_signed_literal = gpu.download(signed_literal)?
+    defer let host_unsigned_literal = gpu.download(unsigned_literal)?
+    defer let reduced = gpu.reduce_map(input, Int32.min, bounded, smaller)?
+    defer let host_reduced = gpu.download(reduced)?
+    if host_reduced.length() != 1 || host_reduced[0] != Int32.min {
+        return .Ok(4)
+    }
+    for x in UInt64(0)..signed.length() {
+        if host_signed_literal[x] != explicit_signed(signed[x]) || host_unsigned_literal[x] != explicit_unsigned(words[x]) {
+            return .Ok(6)
+        }
+        if host_mapped[x] != bounded(signed[x]) || host_compared[x] != compare_and_add(signed[x], signed[x]) || host_encoded[x] != mixed(signed[x]) || host_decoded[x] != narrow(words[x]) || host_looked_up[x] != lookup(signed[x]) || host_extreme[x] != extreme_divisor(signed[x]) {
+            return .Ok(2)
+        }
+        for y in UInt64(0)..signed.length() {
+            if host_outer[y * signed.length() + x] != compare_and_add(signed[x], signed[y]) {
+                return .Ok(3)
+            }
+        }
+    }
+    if !check_replayed_lookup(device)? {
+        return .Ok(5)
+    }
+    .Ok(0)
+}

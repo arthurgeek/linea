@@ -638,6 +638,20 @@ impl GpuElement for UInt32 {
     }
 }
 
+impl GpuElement for Int32 {
+    fn _gpu_size(_permit: _GpuPermit) -> UInt64 {
+        4
+    }
+
+    fn _gpu_bits(self: Self, _permit: _GpuPermit) -> UInt64 {
+        UInt64(Int64(self) + 4294967296) % 4294967296
+    }
+
+    fn _gpu_matrix(_permit: _GpuPermit) -> GpuKernel {
+        GpuKernel.none()
+    }
+}
+
 impl GpuElement for Float64 {
     fn _gpu_size(_permit: _GpuPermit) -> UInt64 {
         8

@@ -14,7 +14,7 @@ transport followed the same rules as other device tensors.
 
 Device upload infers the element type, and typed resident storage carries that
 element through tensor construction and typed download. A sealed element
-contract fixes which types have admitted storage representations. Float32 and
+contract fixes which types have admitted storage representations. Float32, Int32 and
 UInt32 each occupy four initialized bytes, and Float64 occupies eight. Admission
 independently checks each callable and operation. Unsupported operations report the same device capability
 error as other refused callables.

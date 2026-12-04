@@ -492,7 +492,7 @@ fn numericElement(module: *const Module, ty: TypeId) ?TypeId {
     }
     var element = ty;
     while (module.types.get(element) == .array) element = module.types.get(element).array.element;
-    return if (element.isFloat() or element == .u32) element else null;
+    return if (element.isFloat() or element == .u32 or element == .i32) element else null;
 }
 
 fn numericWords(module: *const Module, ty: TypeId) ?u32 {
@@ -565,7 +565,11 @@ fn addressFacts(gpa: std.mem.Allocator, module: *const Module, f: *const Mir, ra
 }
 
 fn scalar(ty: TypeId) bool {
-    return ty.isFloat() or ty == .u32 or ty == .bool_;
+    return ty.isFloat() or ty == .u32 or ty == .i32 or ty == .bool_;
+}
+
+fn hasIntegerProof(indices: *const Ranges, inst: InstId, ty: TypeId) bool {
+    return if (ty == .i32) indices.signedAt(inst) != null else indices.at(inst, inst) != null;
 }
 
 fn valueOfType(f: *const Mir, inst: InstId, ty: TypeId) bool {
@@ -730,7 +734,11 @@ const Plan = struct {
             for (f.instsOf(block)) |inst| {
                 if (!self.supportsFloat(f.typeOf(inst))) return null;
                 switch (f.tagOf(inst)) {
-                    .constant => if (!scalar(f.typeOf(inst)) and f.typeOf(inst) != .unit and indices.at(inst, inst) == null) return null,
+                    .constant => {
+                        const ty = f.typeOf(inst);
+                        if (!scalar(ty) and ty != .unit and
+                            indices.at(inst, inst) == null and gpu_ranges.literalWord(f, inst) == null) return null;
+                    },
                     .load => {
                         const ty = f.typeOf(inst);
                         if (aggregate(self.module, ty)) {
@@ -740,7 +748,8 @@ const Plan = struct {
                     },
                     .neg => {
                         const ty = f.typeOf(inst);
-                        if (!ty.isFloat() or !valueOfType(f, inst, ty) or !valueOfType(f, f.unaryOf(inst), ty)) return null;
+                        if (!valueOfType(f, inst, ty) or !valueOfType(f, f.unaryOf(inst), ty)) return null;
+                        if (!ty.isFloat() and (ty != .i32 or !hasIntegerProof(&indices, inst, ty))) return null;
                         self.int64_storage = self.int64_storage or ty == .f64;
                     },
                     .float_extend, .float_truncate => {
@@ -770,7 +779,7 @@ const Plan = struct {
                         if (ty.isFloat()) {
                             if (f.tagOf(inst) == .rem) return null;
                             self.int64_storage = self.int64_storage or (ty == .f64 and f.tagOf(inst) == .div);
-                        } else if ((ty != .u64 and ty != .u32) or indices.at(inst, inst) == null) return null;
+                        } else if ((ty != .u64 and ty != .u32 and ty != .i32) or !hasIntegerProof(&indices, inst, ty)) return null;
                     },
                     .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                         const operands = f.binaryOf(inst);
@@ -797,7 +806,7 @@ const Plan = struct {
                         const source = addresses[pair.rhs.index()] orelse return null;
                         if (!source.canCopy(destination, self.module, f, f.typeOf(inst))) return null;
                     },
-                    .check => if (indices.at(inst, inst) == null) return null,
+                    .check => if (!hasIntegerProof(&indices, inst, f.typeOf(inst))) return null,
                     .float_to_int => if (f.typeOf(f.unaryOf(inst)) != .f32 or indices.at(inst, inst) == null) return null,
                     .call => {
                         const call = f.callOf(inst);
@@ -1718,10 +1727,12 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                         const bits: u32 = @bitCast(@as(f32, @floatCast(f.floatConstantOf(inst))));
                         try w.print("      %v{d} = arith.constant 0x{X:0>8} : f32\n", .{ n, bits });
                     } else {
-                        const bits: i32 = if (f.typeOf(inst) == .u64 or f.typeOf(inst) == .u32)
-                            @bitCast(@as(u32, @intCast(f.constantOf(inst))))
-                        else
-                            @bitCast(@as(f32, @floatCast(f.floatConstantOf(inst))));
+                        const bits: i32 = switch (f.typeOf(inst)) {
+                            .i32 => @intCast(f.constantOf(inst)),
+                            .i64 => @truncate(f.constantOf(inst)),
+                            .u32, .u64 => @bitCast(@as(u32, @intCast(f.constantOf(inst)))),
+                            else => @bitCast(@as(f32, @floatCast(f.floatConstantOf(inst)))),
+                        };
                         try w.print("      %v{d} = arith.constant {d} : i32\n", .{ n, bits });
                     }
                 },
@@ -1762,12 +1773,24 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                         try writeHelperCall(w, usage, f, inst, op, profile, replay, observation, checked, sign);
                     } else if (f.typeOf(inst) == .f64) {
                         try writeWideArithmetic(w, f.tagOf(inst), n, binary.lhs.index(), binary.rhs.index());
+                    } else if (f.typeOf(inst) == .i32 and f.tagOf(inst) == .rem) {
+                        // Vulkan without maintenance8 cannot use SRem on
+                        // negative operands. Arith's absolute-value expansion
+                        // also loses the dividend's sign at Int32.min. Once
+                        // division is proved safe, trunc(x/y)*y has x's sign
+                        // and magnitude at most |x|, so both operations fit.
+                        try w.print(
+                            \\      %quotient{0d} = arith.divsi %v{1d}, %v{2d} : i32
+                            \\      %product{0d} = arith.muli %quotient{0d}, %v{2d} : i32
+                            \\      %v{0d} = arith.subi %v{1d}, %product{0d} : i32
+                            \\
+                        , .{ n, binary.lhs.index(), binary.rhs.index() });
                     } else {
                         const op = switch (f.tagOf(inst)) {
                             .add => "addi",
                             .sub => "subi",
                             .mul => "muli",
-                            .div => "divui",
+                            .div => if (f.typeOf(inst) == .i32) "divsi" else "divui",
                             .rem => "remui",
                             else => unreachable,
                         };
@@ -1870,6 +1893,10 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                 , .{ n, f.unaryOf(inst).index() }),
                 .neg => {
                     const input = f.unaryOf(inst).index();
+                    if (f.typeOf(inst) == .i32) {
+                        try w.print("      %zero{d} = arith.constant 0 : i32\n      %v{d} = arith.subi %zero{d}, %v{d} : i32\n", .{ n, n, n, input });
+                        continue;
+                    }
                     if (f.typeOf(inst) == .f64) {
                         try w.print(
                             \\      %sign{0d} = arith.constant -9223372036854775808 : i64
@@ -1907,7 +1934,12 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     } else if (f.typeOf(binary.lhs) == .f64) {
                         try w.print("      %v{d} = arith.cmpf {s}{s}, %v{d}, %v{d} : f64\n", .{ n, if (f.tagOf(inst) == .cmp_ne) "u" else "o", name, binary.lhs.index(), binary.rhs.index() });
                     } else {
-                        try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, if (f.tagOf(inst) == .cmp_eq or f.tagOf(inst) == .cmp_ne) "" else "u", name, binary.lhs.index(), binary.rhs.index(), gpuType(f.typeOf(binary.lhs), profile) });
+                        const ty = f.typeOf(binary.lhs);
+                        const predicate_prefix = switch (f.tagOf(inst)) {
+                            .cmp_eq, .cmp_ne => "",
+                            else => if (ty == .i32) "s" else "u",
+                        };
+                        try w.print("      %v{d} = arith.cmpi {s}{s}, %v{d}, %v{d} : {s}\n", .{ n, predicate_prefix, name, binary.lhs.index(), binary.rhs.index(), gpuType(ty, profile) });
                     }
                 },
                 .call => {
