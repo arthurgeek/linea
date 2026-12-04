@@ -3214,6 +3214,11 @@ publish evidence after overlap if both operand generations remain
 current. A competing write invalidates the generation when it reserves
 the buffer, before queue order is established.
 
+Candidate warmup stays deferred when recent regular intervals provide
+insufficient time savings across the calibration window to recover
+estimated pipeline preparation. A ready choice refreshes after measured
+incumbent time reaches the observed alternative median.
+
 A separate cache keeps up to sixteen input-generation pairs. Classifier
 rejections dispatch regular execution for those generations, and host
 writes, device writes and storage reuse advance the generation. Repeated

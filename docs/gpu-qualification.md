@@ -1750,9 +1750,13 @@ policy applies across independently allocated inputs. Each sample is a
 requested operation that includes command preparation through fence
 completion. The host calibration scan and classifier outcome readback
 qualify samples outside that interval. Overlap discards timing. The
-runtime observes regular pipeline preparation, defers the candidate
-warmup until regular work covers the startup budget, and reopens a
-calibrated choice when a fresh median leaves its observed timing range.
+runtime observes regular pipeline preparation and defers candidate
+warmup until regular work covers the startup budget. It also compares
+the estimated setup cost with the maximum savings across a full
+calibration window at the measured regular speed. When the cost
+exceeds that opportunity, regular requests update the estimate without
+preparing the candidate. A fresh incumbent median reopens calibration
+when it reaches the previously measured median for the alternative.
 
 A separate cache retains classifier outcomes for exact input-generation
 pairs. Rejected generations use regular execution. Host and device writes
@@ -1817,7 +1821,40 @@ across all cold trials made 405,949,440 word comparisons against the
 CPU result with zero mismatches. The generated hardware matrix fixture
 also passed with the current runtime.
 
-The runtime's local fault suite passed 375 cases, with 164 in the focused
+Three further M1 Pro trials measured the startup screen with fresh inputs
+at commit `0c82fbc1`. The regular image and worker were warmed once per
+shape, and the forced and planned requests alternated. Wall time includes
+input allocation, uploads, the calibration scan, dispatch, settlement
+and input release. Result comparison ran after timing. Entries are
+milliseconds and steady results are median / p90.
+
+| Shape | First forced / planned | First eight forced / planned | Steady forced | Steady planned | Calibrated request |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 × 7 × 32 | 0.337 / 0.337 | 2.643 / 2.484 | 0.277 / 0.307 | 0.286 / 0.306 | — |
+| 512 × 512 × 528 | 2.472 / 2.656 | 19.081 / 24.344 | 2.354 / 2.397 | 1.469 / 1.566 | 9 |
+| 528 × 511 × 512 | 2.424 / 2.633 | 19.235 / 22.135 | 2.379 / 2.409 | 1.445 / 1.476 | 8–9 |
+| 512 × 512 × 512 | 2.492 / 2.696 | 19.727 / 21.964 | 2.449 / 2.480 | 1.397 / 1.439 | 8 |
+| 1024 × 1024 × 1024 | 14.936 / 16.391 | 120.125 / 102.915 | 14.983 / 15.238 | 7.958 / 8.156 | 8 |
+
+For the smallest shape, all three runs used regular execution for all 128
+requests. A preceding diagnostic with startup budgeting alone prepared
+the candidate for that shape at request 24 and spent 85.597 ms compiling
+its two extra pipelines on that cold run. The later screen deferred
+that work entirely. In the irregular 512 × 512 × 528 case the full
+nine-call calibration window totaled 21.424 ms forced and 25.807 ms
+planned. The 528 × 511 × 512 case measured 19.259 and 22.135 ms over
+its calibration window.
+
+The mixed stream switched from 24 subnormal-containing pairs to
+eligible pairs and selected tiling 10–11 requests later. Its steady
+median went from 2.460 to 1.411 ms. Every paired output matched the
+CPU oracle across 462,454,784 comparisons. Minor changes in incumbent
+timing reopened calibration in the screened series. A subsequent
+deterministic regression checks that the plan now persists through
+such variation and refreshes when the incumbent loses its measured
+time advantage.
+
+The runtime's local fault suite passed 388 cases, with 177 in the focused
 reuse and concurrency suite. These cover a worker accepting its next job
 while the prior completion still holds a submission reference, last-device
 release, rejected submissions, recording eviction, and resetting an arena
