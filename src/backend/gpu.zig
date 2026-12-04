@@ -26,16 +26,37 @@ pub const Format = enum { spirv, staging };
 const arithmetic = @import("gpu/arithmetic.zig");
 const matmul = @import("gpu/matmul.zig");
 const reduction = @import("gpu/reduce.zig");
+const pairs = @import("gpu_pairs.zig");
 const Word = @import("gpu/templates.zig").Word;
 const Bindings = @import("gpu/templates.zig").Bindings;
 const address_bounds = @import("address_bounds.zig");
 pub const Profile = arithmetic.Profile;
+pub const ImageIdentity = struct {
+    function: FunctionId,
+    kind: Kind,
+    other: FunctionId = .none,
+
+    pub fn suffix(self: ImageIdentity, buffer: *[32]u8) []const u8 {
+        const operation = self.kind.imageSuffix();
+        if (self.other == .none) return operation;
+        @memcpy(buffer[0..operation.len], operation);
+        buffer[operation.len] = '_';
+        const digits = buffer[operation.len + 1 ..][0..8];
+        for (digits, 0..) |*digit, position| {
+            const shift: u5 = @intCast((digits.len - 1 - position) * 4);
+            const nibble: u4 = @truncate(self.other.index() >> shift);
+            digit.* = "0123456789abcdef"[nibble];
+        }
+        return buffer[0 .. operation.len + 1 + digits.len];
+    }
+};
 pub const Source = struct {
     profile: Profile = .software,
     function: FunctionId,
     mlir: []const u8,
     kind: Kind = .map,
     format: Format = .spirv,
+    other: FunctionId = .none,
     strict_f64: bool = false,
     mixed_conversion: bool = false,
     int64_storage: bool = false,
@@ -43,6 +64,7 @@ pub const Source = struct {
 pub const Image = struct {
     function: FunctionId,
     bytes: []const u8,
+    other: FunctionId = .none,
     kind: Kind = .map,
     strict_f64: bool = false,
     mixed_conversion: bool = false,
@@ -286,6 +308,7 @@ const Candidate = struct {
     function: FunctionId,
     kind: Kind,
     typed_fallback: ?Kind = null,
+    other: FunctionId = .none,
 };
 
 const ElementwiseSignature = struct {
@@ -341,6 +364,7 @@ fn candidates(gpa: std.mem.Allocator, module: *const Module) ![]Candidate {
     for (0..module.functions.len) |i| {
         const id = FunctionId.at(@intCast(i));
         const kind = module.typedGpuSelector(id) orelse continue;
+        if (kind == .map_reduce_typed) continue;
         const signature = ElementwiseSignature.ofSelector(module, id);
         if (kind == .matmul_map_typed) {
             if (signature.left == .f32 or signature.left == .f64) try epilogues.put(gpa, signature, {});
@@ -601,7 +625,16 @@ const Plan = struct {
         self.counts.deinit();
     }
 
+    fn observe(self: *Plan, arena: std.mem.Allocator, roots: []const FunctionId, external: bool) !float_observations.Results {
+        const functions = try arena.alloc(float_observations.Function, self.bodies.items.len);
+        for (self.bodies.items, functions) |id, *function| {
+            function.* = .{ .id = id, .body = self.module.functionOf(id), .blocks = self.functions.get(id).?.blocks };
+        }
+        return float_observations.analyzeRoots(arena, functions, roots, external);
+    }
+
     fn admits(self: *Plan, root: FunctionId) std.mem.Allocator.Error!bool {
+        if (self.functions.get(root)) |known| return known.state == .accepted;
         const Frame = struct { id: FunctionId, next: usize = 0 };
         var stack: std.ArrayList(Frame) = .empty;
         defer stack.deinit(self.gpa);
@@ -916,9 +949,13 @@ fn writeEntryResult(w: *std.Io.Writer, result: TypeId, value: []const u8, bits: 
 }
 
 fn writeNativeEntry(w: *std.Io.Writer, root: FunctionId, signature: ElementwiseSignature) !void {
+    return writeNamedNativeEntry(w, root, signature, "@linea_native_entry");
+}
+
+fn writeNamedNativeEntry(w: *std.Io.Writer, root: FunctionId, signature: ElementwiseSignature, name: []const u8) !void {
     const binary = signature.right != .unit;
     const result = signature.result;
-    try w.print("    func.func @linea_native_entry(%a: i32{s}) -> i32 {{\n", .{if (binary) ", %b: i32" else ""});
+    try w.print("    func.func {s}(%a: i32{s}) -> i32 {{\n", .{ name, if (binary) ", %b: i32" else "" });
     if (signature.left == .f32) try w.writeAll("      %x = arith.bitcast %a : i32 to f32\n");
     if (signature.right == .f32) try w.writeAll("      %y = arith.bitcast %b : i32 to f32\n");
     try w.print("      %value = func.call @linea_dev{d}(%{s}{s}) : ({s}", .{
@@ -1029,14 +1066,10 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     } else null;
     var observation_arena = std.heap.ArenaAllocator.init(gpa);
     defer observation_arena.deinit();
-    const observed_bits: float_observations.Results = if (staged and profile != .software) blk: {
-        const arena = observation_arena.allocator();
-        const functions = try arena.alloc(float_observations.Function, plan.bodies.items.len);
-        for (plan.bodies.items, functions) |id, *function| {
-            function.* = .{ .id = id, .body = module.functionOf(id), .blocks = plan.functions.get(id).?.blocks };
-        }
-        break :blk try float_observations.analyze(arena, functions, root, projection != null);
-    } else .empty;
+    const observed_bits: float_observations.Results = if (staged and profile != .software)
+        try plan.observe(observation_arena.allocator(), &.{root}, projection != null)
+    else
+        .empty;
     if (staged and projection != null) {
         try w.print("module {{\n  gpu.module @linea_device{d} attributes {{sym_visibility = \"private\", spirv.target_env = #spirv.target_env<#spirv.vce<v1.3, [Shader], []>, #spirv.resource_limits<>>}} {{\n", .{root.index()});
     } else {
@@ -1093,16 +1126,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
             usage.unobserved.insert(.add);
             usage.unobserved.insert(.mul);
         }
-        var ops = usage.unobserved.iterator();
-        while (ops.next()) |helper|
-            try arithmetic.writeSpecializedHelpers(w, profile, @tagName(helper), replay, .none, .unknown);
-        if (usage.mul_observes_zero_sign) try arithmetic.writeSpecializedHelpers(w, profile, "mul", replay, .zero_sign, .unknown);
-        if (usage.signed_products.get(.positive).count() != 0) try arithmetic.writePositiveProduct(w);
-        for ([_]arithmetic.ProductSign{ .positive, .negative }) |sign| {
-            var observations = usage.signed_products.get(sign).iterator();
-            while (observations.next()) |observation|
-                try arithmetic.writeSpecializedHelpers(w, profile, "mul", replay, observation, sign);
-        }
+        try writeUsedNumericSpecializations(w, profile, usage, replay);
     }
     if (projection) |view| {
         if (launch and kind != .matmul) try usage.calls.put(gpa, root, {});
@@ -1197,8 +1221,12 @@ fn writeWideElementwiseModes(gpa: std.mem.Allocator, w: *std.Io.Writer, entry: [
 }
 
 fn writeMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, bindings: Bindings) !void {
+    return writeNamedMixedEntry(w, root, projection, signature, bindings, "@linea_f64_entry");
+}
+
+fn writeNamedMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, bindings: Bindings, name: []const u8) !void {
     const binary = signature.right != .unit;
-    try w.print("    func.func @linea_f64_entry(%a: {s}", .{bindings.input.ty()});
+    try w.print("    func.func {s}(%a: {s}", .{ name, bindings.input.ty() });
     if (binary) try w.print(", %b: {s}", .{bindings.right.ty()});
     try w.print(") -> {s} {{\n", .{bindings.output.ty()});
     if (bindings.input == .wide) try w.writeAll("      %x = arith.bitcast %a : i64 to f64\n");
@@ -1216,6 +1244,13 @@ fn writeMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection,
     try w.print("      return %{s} : {s}\n    }}\n", .{ if (bindings.output == .wide) "bits" else "value", bindings.output.ty() });
 }
 
+fn wideCapabilities(int64_storage: bool) []const u8 {
+    return if (int64_storage)
+        "#spirv.vce<v1.3, [Shader, Int64, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>"
+    else
+        "#spirv.vce<v1.3, [Shader, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>";
+}
+
 fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection: ?Projection, usage: *DeviceUsage) !bool {
     const module = plan.module;
     const gpa = plan.gpa;
@@ -1226,10 +1261,7 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
         for (plan.bodies.items) |id| any = any or view.definitions[id.index()];
         if (!any) return false;
     }
-    const vce = if (plan.int64_storage)
-        "#spirv.vce<v1.3, [Shader, Int64, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>"
-    else
-        "#spirv.vce<v1.3, [Shader, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>";
+    const vce = wideCapabilities(plan.int64_storage);
     if (matrix) {
         try w.print("spirv.module Logical GLSL450 requires {s} {{\n", .{vce});
         if (launch) {
@@ -1290,6 +1322,100 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
             try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), entry, "linea_map", bindings);
             try writeWideElementwiseModes(gpa, w, "linea_map", plan.mixed_conversion);
         }
+    }
+    try w.writeAll("  }\n}\n");
+    return true;
+}
+
+fn writeUsedNumericSpecializations(w: *std.Io.Writer, profile: Profile, usage: *DeviceUsage, replay: bool) !void {
+    var ops = usage.unobserved.iterator();
+    while (ops.next()) |helper|
+        try arithmetic.writeSpecializedHelpers(w, profile, @tagName(helper), replay, .none, .unknown);
+    if (usage.mul_observes_zero_sign) try arithmetic.writeSpecializedHelpers(w, profile, "mul", replay, .zero_sign, .unknown);
+    if (usage.signed_products.get(.positive).count() != 0) try arithmetic.writePositiveProduct(w);
+    for ([_]arithmetic.ProductSign{ .positive, .negative }) |sign| {
+        var observations = usage.signed_products.get(sign).iterator();
+        while (observations.next()) |observation|
+            try arithmetic.writeSpecializedHelpers(w, profile, "mul", replay, observation, sign);
+    }
+}
+
+fn emitMappedReduction(plan: *Plan, w: *std.Io.Writer, root: Candidate, projection: ?Projection, profile: Profile, usage: *DeviceUsage) !bool {
+    const module = plan.module;
+    const gpa = plan.gpa;
+    const launch = if (projection) |view| view.launch_support else true;
+    if (projection) |view| {
+        var any = launch;
+        for (plan.bodies.items) |id| any = any or view.definitions[id.index()];
+        if (!any) return false;
+    }
+    const vce = if (plan.strict_f64)
+        wideCapabilities(plan.int64_storage)
+    else
+        arithmetic.capabilities(profile);
+    try w.writeAll("module {\n  gpu.module @linea_device");
+    if (projection != null) try w.print("{d}_{d}", .{ root.function.index(), root.other.index() });
+    try w.print(" attributes {{sym_visibility = \"private\", spirv.target_env = #spirv.target_env<{s}, #spirv.resource_limits<>>}} {{\n", .{vce});
+
+    const mapper = ElementwiseSignature.ofFunction(module.functionOf(root.function));
+    const combine = ElementwiseSignature.ofFunction(module.functionOf(root.other));
+    const bindings = mapper.bindings(plan.int64_storage);
+    if (launch) try reduction.writeMappedGlobals(w, bindings);
+    var observation_arena = std.heap.ArenaAllocator.init(gpa);
+    defer observation_arena.deinit();
+    const observed: float_observations.Results = if (profile != .software)
+        try plan.observe(observation_arena.allocator(), &.{ root.function, root.other }, projection != null)
+    else
+        .empty;
+    var divides = false;
+    for (plan.bodies.items) |id| {
+        if (projection) |view| if (!view.definitions[id.index()]) continue;
+        const f = module.functionOf(id);
+        const body = plan.functions.get(id).?;
+        for (body.blocks) |block| for (f.instsOf(block)) |inst| {
+            if (f.tagOf(inst) == .static_addr) try usage.statics.put(gpa, f.staticOf(inst), {});
+            if (f.tagOf(inst) == .div and f.typeOf(inst) == .f64) divides = true;
+        };
+        try writeFunction(gpa, w, module, id, body, projection, usage, profile, .ordinary, observed.get(id) orelse &.{}, &.{});
+    }
+    for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
+    if (divides) try w.writeAll(@embedFile("gpu/float64_division.mlir"));
+    if (usage.helpers.count() != 0) try arithmetic.writeHelpers(w, profile);
+    if (profile != .software) try writeUsedNumericSpecializations(w, profile, usage, false);
+    if (projection) |view| {
+        if (launch) {
+            try usage.calls.put(gpa, root.function, {});
+            try usage.calls.put(gpa, root.other, {});
+        }
+        for (plan.bodies.items) |id| {
+            if (!view.definitions[id.index()] and usage.calls.contains(id)) try writeDeclaration(w, module, id, projection);
+        }
+    }
+    if (launch) {
+        var map_name: std.Io.Writer.Allocating = .init(gpa);
+        defer map_name.deinit();
+        var combine_name: std.Io.Writer.Allocating = .init(gpa);
+        defer combine_name.deinit();
+        if (plan.strict_f64) {
+            try map_name.writer.writeAll("@linea_reduce_map");
+            try combine_name.writer.writeAll("@linea_reduce_combine");
+            try writeNamedMixedEntry(w, root.function, projection, mapper, bindings, map_name.written());
+            try writeNamedMixedEntry(w, root.other, projection, combine, Bindings.homogeneous(bindings.output), combine_name.written());
+        } else if (profile != .software) {
+            try map_name.writer.writeAll("@linea_reduce_map");
+            try combine_name.writer.writeAll("@linea_reduce_combine");
+            try writeNamedNativeEntry(w, root.function, mapper, map_name.written());
+            try writeNamedNativeEntry(w, root.other, combine, combine_name.written());
+        } else {
+            try writeDeviceName(&map_name.writer, root.function, projection);
+            try writeDeviceName(&combine_name.writer, root.other, projection);
+        }
+        const form: reduction.Form = if (profile != .software) .staged_prefetch else .staged;
+        try reduction.writeMapped(w, map_name.written(), combine_name.written(), form, bindings);
+        if (plan.strict_f64)
+            try writeWideModes(w, "linea_reduce", plan.mixed_conversion)
+        else
+            try arithmetic.writeModes(w, profile, "linea_reduce");
     }
     try w.writeAll("  }\n}\n");
     return true;
@@ -1872,6 +1998,14 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
     var all: std.ArrayList(Candidate) = .empty;
     defer all.deinit(gpa);
     try all.appendSlice(gpa, roots);
+    const paired = try pairs.collect(gpa, module);
+    defer gpa.free(paired);
+    for (paired) |pair| {
+        const map = ElementwiseSignature.ofFunction(module.functionOf(pair.map));
+        const combine = ElementwiseSignature.ofFunction(module.functionOf(pair.combine));
+        if (map.right != .unit or combine.left != map.result or combine.right != map.result or combine.result != map.result) continue;
+        try all.append(gpa, .{ .function = pair.map, .kind = .map_reduce_typed, .other = pair.combine });
+    }
     for ([_]Kind{ .matmul, .matmul_f64 }) |kind| {
         const function = module.gpuSelector(kind);
         if (function != .none) try all.append(gpa, .{ .function = function, .kind = kind });
@@ -1888,17 +2022,23 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
             plan = Plan.forSelector(gpa, module, kind);
             if (!try plan.admits(root.function)) continue;
         }
+        if (root.other != .none and !try plan.admits(root.other)) continue;
         var usage: DeviceUsage = .{};
         defer usage.deinit(gpa);
         for (std.enums.values(Profile)) |profile| {
             var output = std.Io.Writer.Allocating.init(gpa);
             defer output.deinit();
-            if (!try emit(&plan, &output.writer, root.function, kind, projection, profile, &usage)) break;
+            const emitted = if (root.other != .none)
+                try emitMappedReduction(&plan, &output.writer, root, projection, profile, &usage)
+            else
+                try emit(&plan, &output.writer, root.function, kind, projection, profile, &usage);
+            if (!emitted) break;
             const source = try output.toOwnedSlice();
             errdefer gpa.free(source);
             try sources.append(gpa, .{
                 .profile = profile,
                 .function = root.function,
+                .other = root.other,
                 .kind = kind,
                 .format = if (eager_matrix) .spirv else .staging,
                 .mlir = source,

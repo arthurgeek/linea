@@ -18,6 +18,19 @@ pub const Word = enum {
         return if (self == .wide) "i32 [0], i32 [4], i32 [8], i32 [12]" else "i32 [0], i32 [4]";
     }
 
+    fn reductionPush(self: Word) []const u8 {
+        return if (self == .float64) "i32 [0], i32 [4], f64 [8]" else self.push();
+    }
+
+    fn writeReductionSeed(self: Word, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self != .float64) return self.writeOperand(w, "initial", "    ");
+        try w.print(
+            \\    %seed_index = spirv.Constant 2 : i32
+            \\    %initialp = spirv.AccessChain %pc[%seed_index] : !spirv.ptr<!spirv.struct<({s})>, PushConstant>, i32 -> !spirv.ptr<f64, PushConstant>
+            \\    %initial = spirv.Load "PushConstant" %initialp : f64
+        , .{self.reductionPush()});
+    }
+
     pub fn bytes(self: Word) u8 {
         return if (self == .narrow) 4 else 8;
     }
@@ -58,7 +71,7 @@ pub const Bindings = struct {
     }
 
     pub fn write(self: Bindings, w: *std.Io.Writer, source: []const u8) std.Io.Writer.Error!void {
-        const Field = enum { word, stride, input_word, input_stride, right_word, right_stride, output_word, output_stride, binary_push, initial_load, uniform_load, zero_definition, zero_word };
+        const Field = enum { word, stride, input_word, input_stride, right_word, right_stride, output_word, output_stride, binary_push, initial_load, uniform_load, zero_definition, zero_word, result_push, result_initial, result_zero_definition, result_zero_word };
         var rest = source;
         while (std.mem.indexOf(u8, rest, "[[")) |start| {
             try w.writeAll(rest[0..start]);
@@ -72,6 +85,14 @@ pub const Bindings = struct {
                 .output_word => try w.writeAll(self.output.ty()),
                 .output_stride => try w.print("{d}", .{self.output.bytes()}),
                 .binary_push => try w.writeAll(self.input.push()),
+                .result_push => try w.writeAll(self.output.reductionPush()),
+                .result_initial => try self.output.writeReductionSeed(w),
+                .result_zero_definition => switch (self.output) {
+                    .narrow => {},
+                    .wide => try w.writeAll("    %z_word = spirv.Constant 0 : i64\n"),
+                    .float64 => try w.writeAll("    %z_word = spirv.Constant 0.0 : f64\n"),
+                },
+                .result_zero_word => try w.writeAll(if (self.output == .narrow) "z" else "z_word"),
                 .initial_load => try self.input.writeOperand(w, "initial", "    "),
                 .uniform_load => try self.input.writeOperand(w, "argument", "      "),
                 .zero_definition => if (self.input == .wide) try w.writeAll("    %z_word = spirv.Constant 0 : i64\n"),

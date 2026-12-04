@@ -226,7 +226,11 @@ pub fn verify(
         const id = FunctionId.at(@intCast(i));
         const kind = module.typedGpuSelector(id) orelse continue;
         const signature = module.types.get(function.signature).callable;
-        if (!module.isExternal(id) or !module.types.validTypedGpuSelectorSignature(signature, kind.arity().?, null)) {
+        const valid = if (kind == .map_reduce_typed)
+            module.types.validMapReduceSelectorSignature(signature, null)
+        else
+            module.types.validTypedGpuSelectorSignature(signature, kind.arity().?, null);
+        if (!module.isExternal(id) or !valid) {
             try sink.add(.{
                 .severity = .err,
                 .message = "compiler defect: typed GPU selector metadata does not name an external selector of the required shape",

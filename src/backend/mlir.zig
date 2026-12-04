@@ -5112,7 +5112,9 @@ test "foreign frame guards balance calls and C entries while runtime callbacks s
 fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gpu.Image, link_symbols: []const []const u8) !void {
     for (images) |image| {
         const n = image.function.index();
-        const mode = image.kind.imageSuffix();
+        var suffix: [32]u8 = undefined;
+        const identity: gpu.ImageIdentity = .{ .function = image.function, .kind = image.kind, .other = image.other };
+        const mode = identity.suffix(&suffix);
         const variants = image.guarded != null;
         std.debug.assert(variants == (image.preserve != null));
         const fma_variants = image.guarded_fma != null or image.preserve_fma != null;
@@ -5137,7 +5139,7 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         else
             0;
         const abi_kind = if (image.kind.isTyped()) image.kind.base() else image.kind;
-        const workgroup_tag: u64 = if (image.kind.base() == .matmul) 0 else 1024;
+        const workgroup_tag: u64 = if (image.kind.base() == .matmul or image.other != .none) 0 else 1024;
         const tag = @as(u64, @intFromEnum(abi_kind)) | 16 | @as(u64, if (variants) 4 else 0) |
             @as(u64, if (fma_variants) 8 else 0) | matrix_tag | workgroup_tag | gpu.typedBindingTag(module, image);
         try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n    %field0 = llvm.insertvalue %kind, %empty[2] : {s}\n", .{ tag, descriptor });
@@ -5175,7 +5177,8 @@ fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId
     try w.writeAll("  func.func private @");
     try writeCallee(w, module, link_symbols, selector);
     const matrix = kind.arity() == null;
-    try w.writeAll(if (matrix) "() -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
+    const pair = kind == .map_reduce_typed;
+    try w.writeAll(if (matrix) "() -> i64 {\n" else if (pair) "(%function: !llvm.ptr, %combine: !llvm.ptr) -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
     for (images, 0..) |image, i| {
         if (kind.isTyped()) {
             if (!kind.acceptsImageOf(image.kind) or
@@ -5190,9 +5193,22 @@ fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId
             try writeOrdinaryFunctionType(w, module, image.function);
             try w.writeAll(" to !llvm.ptr\n");
             try w.print("    %matches{d} = llvm.icmp \"eq\" %function, %pointer{d} : !llvm.ptr\n", .{ i, i });
-            try w.print("    cf.cond_br %matches{d}, ^found{d}, ^next{d}\n  ^found{d}:\n", .{ i, i, i, i });
+            if (pair) {
+                try w.print("    %combiner{d} = func.constant @", .{i});
+                try writeCallee(w, module, link_symbols, image.other);
+                try w.writeAll(" : ");
+                try writeOrdinaryFunctionType(w, module, image.other);
+                try w.print("\n    %combine_pointer{d} = builtin.unrealized_conversion_cast %combiner{d} : ", .{ i, i });
+                try writeOrdinaryFunctionType(w, module, image.other);
+                try w.writeAll(" to !llvm.ptr\n");
+                try w.print("    %combine_matches{d} = llvm.icmp \"eq\" %combine, %combine_pointer{d} : !llvm.ptr\n", .{ i, i });
+                try w.print("    %pair_matches{d} = arith.andi %matches{d}, %combine_matches{d} : i1\n", .{ i, i, i });
+            }
+            try w.print("    cf.cond_br %{s}{d}, ^found{d}, ^next{d}\n  ^found{d}:\n", .{ if (pair) "pair_matches" else "matches", i, i, i, i });
         }
-        try w.print("    %kernel{d} = llvm.mlir.addressof @linea_gpu_kernel{d}{s} : !llvm.ptr\n", .{ i, image.function.index(), image.kind.imageSuffix() });
+        var suffix: [32]u8 = undefined;
+        const identity: gpu.ImageIdentity = .{ .function = image.function, .kind = image.kind, .other = image.other };
+        try w.print("    %kernel{d} = llvm.mlir.addressof @linea_gpu_kernel{d}{s} : !llvm.ptr\n", .{ i, image.function.index(), identity.suffix(&suffix) });
         try w.print("    %handle{d} = llvm.ptrtoint %kernel{d} : !llvm.ptr to i64\n", .{ i, i });
         try w.print("    func.return %handle{d} : i64\n", .{i});
         if (matrix) {

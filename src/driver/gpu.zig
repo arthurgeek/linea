@@ -77,22 +77,21 @@ pub fn removeInputs(
     prefix: []const u8,
     images: []const backend.Image,
 ) void {
-    for (images) |image| removeInput(gpa, io, prefix, image.function, image.kind.imageSuffix());
+    for (images) |image| removeInput(gpa, io, prefix, .{ .function = image.function, .kind = image.kind, .other = image.other });
 }
 
 /// Host emission only retains the identities of its device images.
-pub const Input = struct {
-    function: mir.FunctionId,
-    kind: backend.Kind,
-};
+pub const Input = backend.ImageIdentity;
 
 pub fn removeRecordedInputs(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, inputs: []const Input) void {
-    for (inputs) |input| removeInput(gpa, io, prefix, input.function, input.kind.imageSuffix());
+    for (inputs) |input| removeInput(gpa, io, prefix, input);
 }
 
-fn removeInput(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, function: mir.FunctionId, mode: []const u8) void {
+fn removeInput(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, input: Input) void {
+    var suffix: [32]u8 = undefined;
+    const mode = input.suffix(&suffix);
     for (std.enums.values(backend.Profile)) |profile| {
-        const path = Intermediates.init(gpa, prefix, function, mode, profile) catch continue;
+        const path = Intermediates.init(gpa, prefix, input.function, mode, profile) catch continue;
         defer path.deinit(gpa);
         path.remove(io);
     }
@@ -140,7 +139,9 @@ pub fn prepare(
     };
 
     for (sources, 0..) |source, i| {
-        paths[i] = try Intermediates.init(gpa, prefix, source.function, source.kind.imageSuffix(), source.profile);
+        var suffix: [32]u8 = undefined;
+        const input: Input = .{ .function = source.function, .kind = source.kind, .other = source.other };
+        paths[i] = try Intermediates.init(gpa, prefix, source.function, input.suffix(&suffix), source.profile);
         path_count += 1;
         const path = paths[i];
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path.source, .data = source.mlir });
@@ -154,6 +155,7 @@ pub fn prepare(
             .software => {
                 images[image_count] = .{
                     .function = source.function,
+                    .other = source.other,
                     .bytes = bytes,
                     .kind = source.kind,
                     .strict_f64 = source.strict_f64,
@@ -164,7 +166,7 @@ pub fn prepare(
             },
             .guarded, .preserve => {
                 const image = &images[image_count - 1];
-                std.debug.assert(image.function == source.function and image.kind == source.kind);
+                std.debug.assert(image.function == source.function and image.kind == source.kind and image.other == source.other);
                 if (source.profile == .guarded) image.guarded = bytes else image.preserve = bytes;
                 const fma_path = path.fma_image.?;
                 if (try spirv_fma.variant(gpa, bytes)) |fma_bytes| {

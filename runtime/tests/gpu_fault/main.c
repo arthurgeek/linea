@@ -445,6 +445,16 @@ static void wide_images(void) {
             REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
             linea_gpu_submission_drop((unsigned long)job);
         } else REQUIRE(job == -ENODEV);
+        image.kind |= 1u;
+        const uint64_t seed = UINT64_C(0xfff0000012345678);
+        job = linea_gpu_reduce((unsigned long)a, (unsigned long)b, (uintptr_t)&image, 1, seed);
+        if (direct) {
+            uint64_t native_seed;
+            memcpy(&native_seed, &state.push_words[2], sizeof(native_seed));
+            REQUIRE(job > 0 && state.push_bytes == 16 && state.push_words[0] == 1 && native_seed == seed);
+            REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+            linea_gpu_submission_drop((unsigned long)job);
+        } else REQUIRE(job == -ENODEV);
         owners(d, a, b, 0);
         clean();
     }
@@ -541,6 +551,14 @@ static void wide_dispatch(void) {
     image.kind = LINEA_GPU_KERNEL_F64 | LINEA_GPU_KERNEL_F64_DIRECT |
         LINEA_GPU_KERNEL_BINDING_WIDTHS | narrow_wide_narrow | 2u;
     REQUIRE(linea_gpu_matmul((unsigned long)a, (unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2, 1, 1) == -EINVAL);
+    image.kind = LINEA_GPU_KERNEL_F64 | LINEA_GPU_KERNEL_BINDING_WIDTHS | LINEA_GPU_KERNEL_F64_DIRECT | narrow_narrow_wide | 1u;
+    REQUIRE(linea_gpu_reduce((unsigned long)a, (unsigned long)small, (uintptr_t)&image, 2, seed) == -EINVAL);
+    job = linea_gpu_reduce((unsigned long)a, (unsigned long)output, (uintptr_t)&image, 4, seed);
+    uint64_t direct_seed;
+    memcpy(&direct_seed, &state.push_words[2], sizeof(direct_seed));
+    REQUIRE(job > 0 && state.push_bytes == 16 && state.push_words[0] == 4 && state.push_words[1] == 0 &&
+        direct_seed == seed);
+    linea_gpu_submission_drop((unsigned long)job);
     image.kind = (typed & ~LINEA_GPU_KERNEL_I64) | narrow_narrow_wide;
     REQUIRE(linea_gpu_map((unsigned long)b, (unsigned long)output, (uintptr_t)&image, 2) == -EINVAL);
     linea_gpu_buffer_drop((unsigned long)small);

@@ -203,7 +203,7 @@ fn dumpGpuImageInspection(gpa: std.mem.Allocator, io: std.Io, module: *const mir
     const profile = request.gpu_profile orelse .software;
     var found = false;
     for (images) |image| {
-        if (!definitions[image.function.index()]) continue;
+        if (!definitions[image.function.index()] and (image.other == .none or !definitions[image.other.index()])) continue;
         const bytes = (switch (profile) {
             .software => image.bytes,
             .guarded => image.guarded,
@@ -902,7 +902,7 @@ fn prepareArtifact(
     };
     const inputs = try gpa.alloc(gpu_driver.Input, gpu_images.len);
     defer gpa.free(inputs);
-    for (gpu_images, inputs) |image, *input| input.* = .{ .function = image.function, .kind = image.kind };
+    for (gpu_images, inputs) |image, *input| input.* = .{ .function = image.function, .kind = image.kind, .other = image.other };
     const borrowed: NativeAction = .{ .options = build_opts, .gpu_inputs = inputs, .keep = req.keep, .execution = execution };
     const owned = try retainNativeAction(gpa, durable, io, borrowed);
     handed_off = true;

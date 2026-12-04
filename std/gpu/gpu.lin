@@ -512,6 +512,26 @@ pub fn map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
     tensor.Tensor.from_storage(result, value.dimensions())
 }
 
+/// Map each input and reduce in the ordinary device reduction order.
+pub fn reduce_map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
+    value: tensor.Tensor[I, rank, Resident[B, I]],
+    initial: T,
+    map: fn(value: I) -> T where carries(),
+    combine: fn(left: T, right: T) -> T where carries(),
+) -> Result[tensor.Scalar[T, Resident[B, T]], GpuError] where carries(.Ok: value) {
+    let kernel = mem._gpu_map_reduce_typed(map, combine)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let pending = mem.GpuJob._reduce_typed((*value.storage()).buffer, kernel, mem._gpu_bits(initial), mem._gpu_size[I](), mem._gpu_size[T]())
+    let job = match pending {
+        Ok(job) => job,
+        Err(code) => return .Err(runtime_error(code)),
+    }
+    let result: Resident[B, T] = completed(job)?
+    tensor.Tensor.from_storage(result, [])
+}
+
 /// Multiply two floating-point matrices and map each rounded result in the same dispatch.
 pub fn matmul_map[B: mem.GpuResidentBuffer, I: Element, T: Element](
     left: tensor.Matrix[I, Resident[B, I]],

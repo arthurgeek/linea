@@ -1339,7 +1339,7 @@ static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsign
 struct gpu_kernel_selection {
     const void *image;
     unsigned long bytes, input_bytes, right_bytes, output_bytes;
-    int linear_grid, tune_workgroup;
+    int linear_grid, tune_workgroup, direct_f64;
     uint32_t matrix_minimum;
 };
 
@@ -1815,7 +1815,7 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
     if ((converts || direct_f64) && (!typed || wide != LINEA_GPU_KERNEL_F64)) return -EINVAL;
     unsigned long input_bytes = wide ? 8 : 4, right_bytes = input_bytes, output_bytes = input_bytes;
     if (typed) {
-        if ((kind != 0 && kind != 2 && kind != LINEA_GPU_KERNEL_ZIP_WORDS) || payload >> 24 || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX))
+        if ((kind != 0 && kind != 1 && kind != 2 && kind != LINEA_GPU_KERNEL_ZIP_WORDS) || payload >> 24 || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX))
             return -EINVAL;
         input_bytes = payload & 255u;
         right_bytes = (payload >> 8) & 255u;
@@ -1844,6 +1844,7 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
     }
     *selected = (struct gpu_kernel_selection){ .image = image.image, .bytes = image.bytes,
         .input_bytes = input_bytes, .right_bytes = right_bytes, .output_bytes = output_bytes,
+        .direct_f64 = direct_f64,
         .linear_grid = !!(flags & LINEA_GPU_KERNEL_LINEAR_GRID),
         .tune_workgroup = !!(flags & LINEA_GPU_KERNEL_WORKGROUP_VARIANTS), .matrix_minimum = matrix_minimum };
     return 0;
@@ -1857,18 +1858,24 @@ long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kern
     return submit_map(input, output, image, count, NULL);
 }
 
-/* Both seed-bearing entries carry narrow bits at byte 4. Wide bits are
- * placed at byte 8 as low and high words, independent of host byte order. */
+/* Narrow seeds occupy byte 4. At byte 8, an integer-encoded seed uses
+ * explicit low/high words, while a native Float64 uses the same scalar
+ * byte representation as typed resident storage. */
 static uint32_t push_scalar_bits(uint32_t push[4], unsigned long count, unsigned long bits,
-                                 unsigned long element_bytes) {
+                                 unsigned long element_bytes, int direct_f64) {
     push[0] = (uint32_t)count;
     if (element_bytes == 4) {
         push[1] = (uint32_t)bits;
         return 8;
     }
     push[1] = 0;
-    push[2] = (uint32_t)bits;
-    push[3] = (uint32_t)(bits >> 32);
+    if (direct_f64) {
+        const uint64_t scalar_bits = (uint64_t)bits;
+        memcpy(&push[2], &scalar_bits, sizeof(scalar_bits));
+    } else {
+        push[2] = (uint32_t)bits;
+        push[3] = (uint32_t)(bits >> 32);
+    }
     return 16;
 }
 
@@ -1879,10 +1886,10 @@ long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long k
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     long status = kernel_image(a->device, kernel, 1u << 1, &image);
     if (status < 0) return status;
-    if (count > UINT32_MAX || (image.input_bytes == 4 && initial_bits > UINT32_MAX) ||
+    if (count > UINT32_MAX || (image.output_bytes == 4 && initial_bits > UINT32_MAX) ||
         count > a->bytes / image.input_bytes || b->bytes < image.output_bytes) return -EINVAL;
     uint32_t push[4] = {0};
-    const uint32_t push_bytes = push_scalar_bits(push, count, initial_bits, image.input_bytes);
+    const uint32_t push_bytes = push_scalar_bits(push, count, initial_bits, image.output_bytes, image.direct_f64);
     return gpu_dispatch(input, input, output, image, "linea_reduce", push, push_bytes, 1, 0, NULL);
 }
 
@@ -1893,7 +1900,7 @@ static long submit_uniform(unsigned long input, unsigned long output, struct gpu
     if (count > UINT32_MAX || (image.right_bytes == 4 && uniform_bits > UINT32_MAX) ||
         count > a->bytes / image.input_bytes || count > b->bytes / image.output_bytes) return -EINVAL;
     uint32_t push[4] = {0};
-    const uint32_t push_bytes = push_scalar_bits(push, count, uniform_bits, image.right_bytes);
+    const uint32_t push_bytes = push_scalar_bits(push, count, uniform_bits, image.right_bytes, 0);
     return gpu_dispatch(input, input, output, image, "linea_uniform", push, push_bytes,
                         ceil_div(count, gpu_workgroup_width), 0, predecessor);
 }

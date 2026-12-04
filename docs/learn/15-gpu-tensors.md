@@ -300,6 +300,13 @@ Comparisons handle signed zero and NaNs the same way too. Reduction uses a
 specified parallel tree, so its result need not equal a sequential fold. The
 initial value is applied once, last; empty input returns its bits unchanged.
 
+Use `gpu.reduce_map(input, initial, map, combine)` to apply an ordinary
+function to every input of an ordered GPU reduction in one dispatch. Pass
+the same mapper and combiner you would use in the eager sequence. The GPU
+uses the ordered reduction's existing fold and tree, returning the initial
+value unchanged for empty input. The compiler selects the callable pair
+from reached direct calls.
+
 ## Keep a matrix product on the device
 
 For rank-two tensors, `left.matmul(right)` checks that the left column count

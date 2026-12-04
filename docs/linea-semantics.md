@@ -7612,6 +7612,15 @@ result tensor. Its element type is the callable result, and its storage
 uses the left input's allocation domain. Eager matrix multiplication and
 map each retain their own completion boundary.
 
+`gpu.reduce_map(value, initial, map, combine)` returns a scalar in the
+input's allocation domain. Each element passed to the ordered device
+reduction is the result of applying `map` to the corresponding input.
+The combine order and empty input result follow ordinary device reduction.
+The seed has the mapper's result type and is passed directly to the reduction.
+Both ordinary callables must form a pair the compiler can establish at a
+reached direct call to `gpu.reduce_map`. A pair for which no admitted image exists returns
+`.UnsupportedFunction`.
+
 `gpu.download` copies a resident tensor's elements to an independently owned
 host vector of their original type. `gpu.download_into` replaces an exclusively
 lent typed vector with the same snapshot and reuses sufficient capacity.

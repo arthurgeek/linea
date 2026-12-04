@@ -105,9 +105,10 @@ pub const GpuSelectorKind = enum(u64) {
     map_typed = 256,
     zip_typed,
     matmul_map_typed,
+    map_reduce_typed,
 
     pub fn isTyped(self: GpuSelectorKind) bool {
-        return self == .map_typed or self == .zip_typed or self == .matmul_map_typed;
+        return self == .map_typed or self == .zip_typed or self == .matmul_map_typed or self == .map_reduce_typed;
     }
 
     pub fn imageSuffix(self: GpuSelectorKind) []const u8 {
@@ -115,6 +116,7 @@ pub const GpuSelectorKind = enum(u64) {
             .map_typed => "_map",
             .zip_typed => "_zip",
             .matmul_map_typed => "_matmul_map",
+            .map_reduce_typed => "_map_reduce",
             else => "",
         };
     }
@@ -130,7 +132,7 @@ pub const GpuSelectorKind = enum(u64) {
     pub fn base(self: GpuSelectorKind) GpuSelectorKind {
         return switch (self) {
             .map_f64, .map_typed => .map,
-            .reduce_f64 => .reduce,
+            .reduce_f64, .map_reduce_typed => .reduce,
             .matmul_f64, .matmul_map_typed => .matmul,
             .zip_typed => .zip_words,
             else => self,
@@ -144,7 +146,7 @@ pub const GpuSelectorKind = enum(u64) {
     pub fn arity(self: GpuSelectorKind) ?u32 {
         return switch (self) {
             .map, .map_f64, .map_typed, .matmul_map_typed => 1,
-            .reduce, .zip_words, .reduce_f64, .zip_typed => 2,
+            .reduce, .zip_words, .reduce_f64, .zip_typed, .map_reduce_typed => 2,
             .matmul, .matmul_f64 => null,
         };
     }
@@ -8127,6 +8129,30 @@ pub const Typing = struct {
         for (self.callableParams(body), 0..) |input, i| {
             if (input.convention != .read or input.stable_address or input.default != .absent or
                 !self.gpuTypedParameter(input.ty, @intCast(i), declaration)) return false;
+        }
+        return true;
+    }
+
+    pub fn validMapReduceSelectorSignature(self: *const Typing, signature: CallableSignature, declaration: ?DeclId) bool {
+        if (signature.result != .u64 or signature.invocation != .read or signature.contracts.len != 0) return false;
+        const parameters = self.callableParams(signature);
+        if (parameters.len != 2) return false;
+        var result: TypeId = .unit;
+        for (parameters, 0..) |callable, position| {
+            if (callable.convention != .read or callable.stable_address or callable.default != .absent) return false;
+            const body = switch (self.get(callable.ty)) {
+                .callable => |body| body,
+                else => return false,
+            };
+            if (body.invocation != .read or body.contracts.len != 0 or body.param_count != position + 1 or
+                !self.gpuTypedParameter(body.result, 1, declaration)) return false;
+            if (position == 0) result = body.result;
+            if (result != body.result) return false;
+            for (self.callableParams(body)) |input| {
+                if (input.convention != .read or input.stable_address or input.default != .absent or
+                    !self.gpuTypedParameter(input.ty, @intCast(position), declaration)) return false;
+                if (position == 1 and input.ty != result) return false;
+            }
         }
         return true;
     }

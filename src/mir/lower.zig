@@ -338,6 +338,7 @@ pub fn lower(
     var gpu_unary_typed_decl: DeclId = .none;
     var gpu_binary_typed_decl: DeclId = .none;
     var gpu_matmul_map_typed_decl: DeclId = .none;
+    var gpu_map_reduce_typed_decl: DeclId = .none;
     errdefer {
         for (names[0..named]) |name| gpa.free(name);
         gpa.free(names);
@@ -349,6 +350,7 @@ pub fn lower(
             .map_typed => gpu_unary_typed_decl = declaration,
             .zip_typed => gpu_binary_typed_decl = declaration,
             .matmul_map_typed => gpu_matmul_map_typed_decl = declaration,
+            .map_reduce_typed => gpu_map_reduce_typed_decl = declaration,
             else => unreachable,
         };
         names[i] = if (kind != null) try std.fmt.allocPrint(gpa, "{s}.{d}", .{ instance.name, i }) else try gpa.dupe(u8, instance.name);
@@ -477,6 +479,11 @@ pub fn lower(
         .gpu_unary_typed_decl = gpu_unary_typed_decl,
         .gpu_binary_typed_decl = gpu_binary_typed_decl,
         .gpu_matmul_map_typed_decl = gpu_matmul_map_typed_decl,
+        .gpu_map_reduce_typed_decl = gpu_map_reduce_typed_decl,
+        .gpu_map_reduce_wrappers = .{
+            program.libraryDeclIn("mem", "_gpu_map_reduce_typed") orelse .none,
+            program.libraryDeclIn("gpu", "reduce_map") orelse .none,
+        },
         .gpu_matmul_function = functionIfReached(instances, library.raw.gpu_matmul_function),
         .gpu_function_f64 = functionIfReached(instances, library.raw.gpu_function_f64),
         .gpu_reduce_function_f64 = functionIfReached(instances, library.raw.gpu_reduce_function_f64),

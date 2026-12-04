@@ -43,6 +43,11 @@ completed dot product, publishing only the mapped elements. Each dot
 product keeps the same ordered rounding and canonical result as eager
 matrix multiplication.
 
+An explicit mapped reduction admits two ordinary callables at the same
+reached call site. Each input is transformed where the ordered reduction
+loads it. The seed and internal tree values participate in reduction
+directly.
+
 ## Consequences
 
 A device computation can produce a different representation without changing

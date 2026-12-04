@@ -59,6 +59,11 @@ pub fn analyzeLocal(gpa: std.mem.Allocator, f: *const mir.Mir) !?[]const Observa
 /// analysis arena. A call shares its callee with every other use in the image,
 /// so each return and parameter conservatively joins the demands on it.
 pub fn analyze(arena: std.mem.Allocator, functions: []const Function, root: mir.FunctionId, external_calls: bool) !Results {
+    return analyzeRoots(arena, functions, &.{root}, external_calls);
+}
+
+/// Observe each function called by the generated entry.
+pub fn analyzeRoots(arena: std.mem.Allocator, functions: []const Function, roots: []const mir.FunctionId, external_calls: bool) !Results {
     var graph: Graph = .{ .arena = arena, .external_calls = external_calls };
     var result: Results = .empty;
     for (functions) |function| {
@@ -79,7 +84,10 @@ pub fn analyze(arena: std.mem.Allocator, functions: []const Function, root: mir.
         for (function.blocks) |block| for (function.body.instsOf(block)) |inst| {
             try graph.seed(state, inst);
         };
-        if (external_calls or function.id == root) try graph.observeReturn(state, .all);
+        if (external_calls) try graph.observeReturn(state, .all);
+    }
+    for (roots) |root| {
+        if (graph.states.getPtr(root)) |state| try graph.observeReturn(state, .all);
     }
     while (graph.pending.pop()) |use| try graph.visit(use);
     return result;

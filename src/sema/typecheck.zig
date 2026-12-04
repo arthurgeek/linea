@@ -24097,13 +24097,16 @@ const Checker = struct {
     }
 
     fn validStorageSignature(self: *Checker, d: DeclId) !bool {
-        if (self.raw_accesses.typedGpuArity(d)) |arity| {
-            if (self.ast.declVisibility(d) != .private or self.ast.declTypeParams(d).len != arity + 1) return false;
+        if (self.raw_accesses.typedGpuKind(d)) |kind| {
+            const arity = kind.arity().?;
+            const parameter_count = if (kind == .map_reduce_typed) 2 else arity + 1;
+            if (self.ast.declVisibility(d) != .private or self.ast.declTypeParams(d).len != parameter_count) return false;
             const signature = switch (self.builder.get(self.decl_signatures.get(d))) {
                 .callable => |signature| signature,
                 else => return false,
             };
-            return self.builder.view().validTypedGpuSelectorSignature(signature, arity, d);
+            const types = self.builder.view();
+            return if (kind == .map_reduce_typed) types.validMapReduceSelectorSignature(signature, d) else types.validTypedGpuSelectorSignature(signature, arity, d);
         }
         if (self.raw_accesses.gpuSelectorKind(d)) |kind| {
             if (self.ast.declVisibility(d) != .private or self.ast.declTypeParams(d).len != 0) return false;

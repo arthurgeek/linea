@@ -1,6 +1,7 @@
 //! Emit the specified 64-lane ordered fold and halving tree.
 const std = @import("std");
 const Word = @import("templates.zig").Word;
+const Bindings = @import("templates.zig").Bindings;
 
 pub const Form = enum { standalone, staged, staged_prefetch };
 
@@ -9,25 +10,52 @@ pub fn write(w: *std.Io.Writer, root: []const u8, form: Form) !void {
 }
 
 pub fn writeFor(w: *std.Io.Writer, root: []const u8, form: Form, word: Word) !void {
-    std.debug.assert(word == .narrow or form != .staged_prefetch);
+    return writeReduction(w, root, null, form, Bindings.homogeneous(word));
+}
+
+pub fn writeMapped(w: *std.Io.Writer, map: []const u8, combine: []const u8, form: Form, bindings: Bindings) !void {
+    return writeReduction(w, combine, map, form, bindings);
+}
+
+pub fn writeMappedGlobals(w: *std.Io.Writer, bindings: Bindings) !void {
+    try bindings.write(w,
+        \\  spirv.GlobalVariable @input bind(0, 0) : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[input_word]], stride=[[input_stride]]> [0])>, StorageBuffer>
+        \\  spirv.GlobalVariable @output bind(0, 1) : !spirv.ptr<!spirv.struct<(!spirv.rtarray<[[output_word]], stride=[[output_stride]]> [0])>, StorageBuffer>
+        \\  spirv.GlobalVariable @count : !spirv.ptr<!spirv.struct<([[result_push]])>, PushConstant>
+        \\  spirv.GlobalVariable @global built_in("LocalInvocationId") : !spirv.ptr<vector<3xi32>, Input>
+        \\  spirv.GlobalVariable @partial : !spirv.ptr<!spirv.array<64 x [[output_word]]>, Workgroup>
+        \\
+    );
+}
+
+fn writeReduction(w: *std.Io.Writer, root: []const u8, map: ?[]const u8, form: Form, bindings: Bindings) !void {
+    std.debug.assert(form != .staged_prefetch or (bindings.input == .narrow and bindings.output == .narrow));
     const call = if (form == .standalone) "spirv.FunctionCall" else "func.call";
-    const Field = enum { packet, prefetch, tail, tree, initial };
+    const word = bindings.output;
+    const Field = enum { packet, first, prefetch, tail, tree, initial };
     var parts = std.mem.splitScalar(u8, @embedFile("reduce.mlir"), '$');
-    try word.write(w, parts.first());
+    try bindings.write(w, parts.first());
     while (parts.next()) |field| {
         switch (std.meta.stringToEnum(Field, field).?) {
             .packet => if (form == .staged_prefetch)
                 try w.writeAll("    %packet = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>"),
-            .prefetch => if (form == .staged_prefetch) try writePrefetch(w, call, root),
-            .tail => try w.print("      %folded = {s} {s}(%old, %next) : ({2s}, {2s}) -> {2s}", .{ call, root, word.ty() }),
+            .first => {
+                if (map) |mapper| try w.print("      %mapped_first = {s} {s}(%first) : ({s}) -> {s}\n", .{ call, mapper, bindings.input.ty(), word.ty() });
+                try w.print("      spirv.Store \"Function\" %acc, %{s} : {s}", .{ if (map != null) "mapped_first" else "first", word.ty() });
+            },
+            .prefetch => if (form == .staged_prefetch) try writePrefetch(w, call, root, map),
+            .tail => {
+                if (map) |mapper| try w.print("      %mapped_next = {s} {s}(%next) : ({s}) -> {s}\n", .{ call, mapper, bindings.input.ty(), word.ty() });
+                try w.print("      %folded = {s} {s}(%old, %{s}) : ({3s}, {3s}) -> {3s}", .{ call, root, if (map != null) "mapped_next" else "next", word.ty() });
+            },
             .tree => try writeTree(w, call, root, word),
             .initial => try w.print("        %withinitial = {s} {s}(%initial, %tree) : ({2s}, {2s}) -> {2s}", .{ call, root, word.ty() }),
         }
-        try word.write(w, parts.next().?);
+        try bindings.write(w, parts.next().?);
     }
 }
 
-fn writePrefetch(w: *std.Io.Writer, call: []const u8, root: []const u8) !void {
+fn writePrefetch(w: *std.Io.Writer, call: []const u8, root: []const u8, map: ?[]const u8) !void {
     // Compare against a clipped limit so the range check does not add to
     // a potentially large index. The buffer contract bounds n by the
     // device's UInt32 byte range divided by the element size.
@@ -64,8 +92,10 @@ fn writePrefetch(w: *std.Io.Writer, call: []const u8, root: []const u8) !void {
     );
     for (0..4) |i|
         try w.print("      %element{d} = spirv.CompositeExtract %loaded[{d} : i32] : vector<4xi32>\n", .{ i, i });
-    for (0..4) |i|
-        try w.print("      %sum{d} = {s} {s}(%sum{d}, %element{d}) : (i32, i32) -> i32\n", .{ i + 1, call, root, i, i });
+    for (0..4) |i| {
+        if (map) |mapper| try w.print("      %mapped{d} = {s} {s}(%element{d}) : (i32) -> i32\n", .{ i, call, mapper, i });
+        try w.print("      %sum{d} = {s} {s}(%sum{d}, %{s}{d}) : (i32, i32) -> i32\n", .{ i + 1, call, root, i, if (map != null) "mapped" else "element", i });
+    }
     try w.writeAll(
         \\      spirv.Store "Function" %acc, %sum4 : i32
         \\      spirv.Branch ^continue

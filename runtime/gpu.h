@@ -98,7 +98,8 @@ struct linea_gpu_kernel {
 #define LINEA_GPU_KERNEL_BINDING_WIDTHS 256ul
 /* A native precision conversion requires strict modes for both widths. */
 #define LINEA_GPU_KERNEL_MIXED_CONVERSION 512ul
-/* Float64 bindings use floating-point storage and the image has no Int64. */
+/* Float64 bindings and seeds use native floating-point representations,
+ * and the image has no Int64. */
 #define LINEA_GPU_KERNEL_F64_DIRECT 2048ul
 /* Elementwise entry points additionally carry 32- and 128-lane variants. */
 #define LINEA_GPU_KERNEL_WORKGROUP_VARIANTS 1024ul
