@@ -1,6 +1,7 @@
 A callable can supply an eager map or a matrix epilogue in the same
 program. An epilogue image writes directly to one output binding after
-the dot product, and Float64 typed images select their own capabilities.
+the dot product. Both map forms request Float64 without Int64 for native
+addition and request Int64 for bit-preserving negation.
 
   $ linea build -O3 --keep "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_matrix_epilogue.lin" -o product
   $ for image in product.gpu-*_matmul_map*.spv; do
@@ -13,16 +14,23 @@ the dot product, and Float64 typed images select their own capabilities.
   $ test "$(grep -l 'OpCapability Float64' product.gpu-*_matmul_map.spv.dis | wc -l | tr -d ' ')" -eq 2
   $ test "$(grep -l 'OpCapability Int64' product.gpu-*_matmul_map.spv.dis | wc -l | tr -d ' ')" -eq 1
   $ set -- product.gpu-*_map.spv
-  $ found=0; for image do
+  $ additions=0; negations=0; for image do
   >   legacy="${image%_map.spv}.spv"
   >   if test -f "$legacy"; then
   >     spirv-dis "$legacy" > legacy.dis || exit
   >     spirv-dis "$image" > typed.dis || exit
-  >     if ! grep -q 'OpFAdd %double' typed.dis; then continue; fi
+  >     if ! grep -q 'OpCapability Float64' typed.dis; then continue; fi
   >     grep -q 'OpCapability Float64' legacy.dis || exit
-  >     grep -q 'OpCapability Int64' legacy.dis || exit
-  >     grep -q 'OpCapability Float64' typed.dis || exit
-  >     if grep -q 'OpCapability Int64' typed.dis; then exit 1; fi
-  >     found=1
+  >     if grep -q 'OpFAdd %double' typed.dis; then
+  >       grep -q 'OpFAdd %double' legacy.dis || exit
+  >       if grep -q 'OpCapability Int64' typed.dis legacy.dis; then exit 1; fi
+  >       additions=$((additions + 1))
+  >     else
+  >       for shader in typed.dis legacy.dis; do
+  >         grep -q 'OpCapability Int64' "$shader" || exit
+  >         grep -q 'OpBitcast %ulong' "$shader" || exit
+  >       done
+  >       negations=$((negations + 1))
+  >     fi
   >   fi
-  > done; test "$found" -eq 1
+  > done; test "$additions" -eq 1 && test "$negations" -eq 1
