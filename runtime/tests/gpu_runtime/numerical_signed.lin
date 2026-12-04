@@ -28,6 +28,14 @@ fn explicit_unsigned(value: UInt32) -> UInt32 {
     value % 2 + UInt32(4294967294)
 }
 
+fn signed_float(value: Int32) -> Float32 {
+    Float32(value)
+}
+
+fn signed_double(value: Int32) -> Float64 {
+    Float64(value)
+}
+
 fn may_overflow_wide(value: Int32) -> Int32 {
     Int32(Int64(value) + 4294967296)
 }
@@ -135,6 +143,35 @@ fn check_replayed_lookup(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     .Ok(true)
 }
 
+fn check_signed_float(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let inputs = [Int32.min, Int32.min + 1, -16777219, -16777217, -1, 0, 1, 16777217, 16777219, Int32.max]
+    defer let input = device.upload(inputs.as_slice(), [inputs.length()])?
+    defer let floats = gpu.map(input, signed_float)?
+    defer let host_floats = gpu.download(floats)?
+    if host_floats.length() != inputs.length() {
+        return .Ok(false)
+    }
+    for i in UInt64(0)..inputs.length() {
+        if host_floats[i].to_bits() != signed_float(inputs[i]).to_bits() {
+            return .Ok(false)
+        }
+    }
+    defer let doubles = match gpu.map(input, signed_double) {
+        Ok(value) => value,
+        Err(error) => return if error == .Unavailable { .Ok(true) } else { .Err(error) },
+    }
+    defer let host_doubles = gpu.download(doubles)?
+    if host_doubles.length() != inputs.length() {
+        return .Ok(false)
+    }
+    for i in UInt64(0)..inputs.length() {
+        if host_doubles[i].to_bits() != signed_double(inputs[i]).to_bits() {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     let signed = [Int32.min, Int32.min + 1, -99, -1, 0, 1, 102, Int32.max]
@@ -184,6 +221,9 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     }
     if !check_replayed_lookup(device)? {
         return .Ok(5)
+    }
+    if !check_signed_float(device)? {
+        return .Ok(7)
     }
     .Ok(0)
 }

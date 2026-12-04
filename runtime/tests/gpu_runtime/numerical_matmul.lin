@@ -1,6 +1,21 @@
 import std.gpu
 import std.mem
 
+fn negated_bits(value: Float32) -> UInt32 {
+    (-value).to_bits()
+}
+
+fn classified_expected(row: UInt64, column: UInt64, difference: UInt32) -> UInt32 {
+    if row < 2 {
+        return 2143289344
+    }
+    if row % 2 == column % 2 {
+        difference
+    } else {
+        difference + 2147483648
+    }
+}
+
 fn classified_matrix(device: gpu.Device, base: UInt32, difference: UInt32) -> Bool {
     let rows = UInt64(512)
     let inner = UInt64(512)
@@ -60,18 +75,23 @@ fn classified_matrix(device: gpu.Device, base: UInt32, difference: UInt32) -> Bo
         defer let result = left.matmul(right).unwrap()
         defer let host = gpu.download(result).unwrap()
         for i in UInt64(0)..rows * columns {
-            let row = i / columns
-            let sign = if (row % 2) == ((i % columns) % 2) {
-                UInt32(0)
-            } else {
-                2147483648
-            }
-            let expected = if row < 2 {
-                UInt32(2143289344)
-            } else {
-                difference + sign
-            }
+            let expected = classified_expected(i / columns, i % columns, difference)
             if host[i].to_bits() != expected {
+                return false
+            }
+        }
+    }
+    // The fused image has its own measured plan and must apply the epilogue
+    // on both the tiled path and the strict fallback below the classifier bound.
+    for _ in UInt64(0)..9 {
+        defer let result = gpu.matmul_map(left, right, negated_bits).unwrap()
+        defer let host = gpu.download(result).unwrap()
+        if host.length() != rows * columns {
+            return false
+        }
+        for i in UInt64(0)..rows * columns {
+            let expected = classified_expected(i / columns, i % columns, difference)
+            if host[i] != negated_bits(Float32.from_bits(expected)) {
                 return false
             }
         }

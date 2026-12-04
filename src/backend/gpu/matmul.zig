@@ -91,7 +91,7 @@ fn writeProduct(w: *std.Io.Writer, profile: arithmetic.Profile, bindings: Bindin
 /// matrix classifier. The runtime receives it as calibration metadata.
 pub const classification_minimum: u32 = 0x26800000;
 
-pub fn writeClassified(w: *std.Io.Writer) !void {
+pub fn writeClassified(w: *std.Io.Writer, epilogue: ?[]const u8) !void {
     const classify = @embedFile("matmul_classify.mlir");
     const marker = "$minimum_minus_one";
     const split = comptime std.mem.indexOf(u8, classify, marker) orelse @compileError("matrix classifier has no magnitude placeholder");
@@ -116,16 +116,20 @@ pub fn writeClassified(w: *std.Io.Writer) !void {
                     \\      spirv.Store "Function" %acc{d}, %sum{d} : f32
                     \\
                 , .{ i, i, i, row, col, i, i, i, i, i }),
-                .store => try w.print(
-                    \\    %index{d} = spirv.IAdd %out_row{d}, %col{d} : i32
-                    \\    %output{d} = spirv.AccessChain %out[%zero, %index{d}] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
-                    \\    %value{d} = spirv.Load "Function" %acc{d} : f32
-                    \\    %nan{d} = spirv.IsNan %value{d} : f32
-                    \\    %bits{d} = spirv.Bitcast %value{d} : f32 to i32
-                    \\    %word{d} = spirv.Select %nan{d}, %canonical, %bits{d} : i1, i32
-                    \\    spirv.Store "StorageBuffer" %output{d}, %word{d} : i32
-                    \\
-                , .{ i, row, col, i, i, i, i, i, i, i, i, i, i, i, i, i }),
+                .store => {
+                    try w.print(
+                        \\    %index{d} = spirv.IAdd %out_row{d}, %col{d} : i32
+                        \\    %output{d} = spirv.AccessChain %out[%zero, %index{d}] : !spirv.ptr<!spirv.struct<(!spirv.rtarray<i32, stride=4> [0])>, StorageBuffer>, i32, i32 -> !spirv.ptr<i32, StorageBuffer>
+                        \\    %value{d} = spirv.Load "Function" %acc{d} : f32
+                        \\    %nan{d} = spirv.IsNan %value{d} : f32
+                        \\    %bits{d} = spirv.Bitcast %value{d} : f32 to i32
+                        \\    %word{d} = spirv.Select %nan{d}, %canonical, %bits{d} : i1, i32
+                        \\
+                    , .{ i, row, col, i, i, i, i, i, i, i, i, i, i, i });
+                    if (epilogue) |entry|
+                        try w.print("    %mapped{d} = func.call {s}(%word{d}) : (i32) -> i32\n", .{ i, entry, i });
+                    try w.print("    spirv.Store \"StorageBuffer\" %output{d}, %{s}{d} : i32\n", .{ i, if (epilogue == null) "word" else "mapped", i });
+                },
             }
         }
         try w.writeAll(parts.next().?);

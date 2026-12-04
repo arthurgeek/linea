@@ -5168,7 +5168,7 @@ fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gp
         }
         try w.print("  llvm.mlir.global internal constant @linea_gpu_kernel{d}{s}() {{alignment = 8 : i64}} : {s} {{\n", .{ n, mode, descriptor });
         try w.print("    %empty = llvm.mlir.zero : {s}\n", .{descriptor});
-        const matrix_tag = if (image.kind == .matmul and image.guarded_fma != null)
+        const matrix_tag = if (image.classifiedMatrix())
             32 | (@as(u64, @import("gpu/matmul.zig").classification_minimum) << 32)
         else
             0;

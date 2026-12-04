@@ -1,14 +1,27 @@
 A callable can supply an eager map or a matrix epilogue in the same
-program. An epilogue image writes directly to one output binding after
-the dot product. Both map forms request Float64 without Int64 for native
-addition and request Int64 for bit-preserving negation.
+program. Both matrix traversals apply the epilogue at the output binding
+after the dot product. Both map forms request Float64 without Int64 for
+native addition and request Int64 for bit-preserving negation.
 
   $ linea build -O3 --keep "$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_matrix_epilogue.lin" -o product
   $ for image in product.gpu-*_matmul_map*.spv; do
   >   spirv-dis "$image" > "$image.dis" || exit
-  >   test "$(grep -c 'OpEntryPoint GLCompute' "$image.dis")" -eq 1 || exit
+  >   case "$image" in
+  >     *.guarded.spv|*.guarded-fma.spv)
+  >       entries=3; stores=5; epilogue="%linea_native_entry"
+  >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_classify"' "$image.dis" || exit
+  >       grep -q 'OpEntryPoint GLCompute .* "linea_matmul_tiled"' "$image.dis" || exit
+  >       ;;
+  >     *) entries=1; stores=1; epilogue="%(linea_f64_entry|linea_native_entry|linea_dev[0-9]+)" ;;
+  >   esac
+  >   test "$(grep -c 'OpEntryPoint GLCompute' "$image.dis")" -eq "$entries" || exit
   >   grep -q 'OpEntryPoint GLCompute .* "linea_matmul"' "$image.dis" || exit
-  >   awk '/OpAccessChain.* %output / { output = $1; pointers++ } /OpStore/ && $2 == output { writes++ } END { exit (pointers != 1 || writes != 1) }' "$image.dis" || exit
+  >   awk -v expected="$stores" -v epilogue="$epilogue" '
+  >     $3 == "OpAccessChain" && $5 == "%output" { output[$1] = 1 }
+  >     $3 == "OpFunctionCall" && $5 ~ ("^" epilogue "$") { mapped[$1] = 1 }
+  >     $1 == "OpStore" && $2 in output { writes++; if ($3 in mapped) mapped_writes++ }
+  >     END { exit (writes != expected || mapped_writes != expected) }
+  >   ' "$image.dis" || exit
   > done
   $ set -- product.gpu-*_matmul_map.spv.dis; test "$#" -ge 3
   $ test "$(grep -l 'OpCapability Float64' product.gpu-*_matmul_map.spv.dis | wc -l | tr -d ' ')" -eq 2

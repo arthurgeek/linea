@@ -29,6 +29,17 @@ result and every following operation still require the same exact proof.
   >   if grep -q 'OpCapability Int64' "$body.dis"; then exit 1; fi
   > done
 
+Int32 converts to Float32 with nearest-even rounding and to Float64 exactly.
+The portable Float32 path converts the unsigned magnitude and restores the sign.
+
+  $ linea dump-mlir --target=gpu --stage=image --function=signed_float "$fixture" > signed-float.dis
+  $ grep -q 'OpFunctionCall .*%linea_u32_to_f32' signed-float.dis
+  $ linea dump-mlir --target=gpu --stage=image --gpu-profile=guarded --function=signed_float "$fixture" > signed-native.dis
+  $ grep -q 'OpConvertSToF %float' signed-native.dis
+  $ linea dump-mlir --target=gpu --stage=image --function=signed_double "$fixture" > signed-double.dis
+  $ grep -q 'OpConvertSToF %double' signed-double.dis
+  $ if grep -q 'OpCapability Int64' signed-double.dis; then exit 1; fi
+
 Failed floating-point replay must still hand checked signed arithmetic a
 converted value inside its proof, before the table is indexed.
 

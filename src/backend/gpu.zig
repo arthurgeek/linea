@@ -73,6 +73,10 @@ pub const Image = struct {
     preserve: ?[]const u8 = null,
     guarded_fma: ?[]const u8 = null,
     preserve_fma: ?[]const u8 = null,
+
+    pub fn classifiedMatrix(self: Image) bool {
+        return self.kind.base() == .matmul and !self.strict_f64 and self.guarded_fma != null;
+    }
 };
 
 /// Inspection changes symbol presentation and which implementations are
@@ -344,6 +348,9 @@ const ElementwiseSignature = struct {
 pub fn bindingTag(module: *const Module, image: Image) u64 {
     const native_f64: u64 = if (image.strict_f64 and !image.int64_storage) 2048 else 0;
     if (!image.kind.isTyped()) return native_f64;
+    // Classified Float32 products use the four-byte default for every
+    // binding, leaving the descriptor payload for the classifier bound.
+    if (image.classifiedMatrix()) return 0;
     const bindings = ElementwiseSignature.ofFunction(module.functionOf(image.function)).bindings(image.int64_storage);
     return 256 | (@as(u64, bindings.input.bytes()) << 32) |
         (@as(u64, bindings.right.bytes()) << 40) | (@as(u64, bindings.output.bytes()) << 48) |
@@ -603,7 +610,7 @@ const Plan = struct {
     strict_f64: bool = false,
     mixed_conversion: bool = false,
     int64_storage: bool = false,
-    unsigned_to_f32: bool = false,
+    integer_to_f32: bool = false,
     functions: std.AutoHashMapUnmanaged(FunctionId, Body) = .empty,
     bodies: std.ArrayList(FunctionId) = .empty,
     checked_statics: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -762,8 +769,8 @@ const Plan = struct {
                         const from = f.typeOf(input);
                         const to = f.typeOf(inst);
                         if (!valueOfType(f, input, from) or !valueOfType(f, inst, to) or !to.isFloat() or
-                            (from != .u32 and (from != .u64 or indices.at(input, inst) == null))) return null;
-                        self.unsigned_to_f32 = self.unsigned_to_f32 or to == .f32;
+                            (from != .i32 and from != .u32 and (from != .u64 or indices.at(input, inst) == null))) return null;
+                        self.integer_to_f32 = self.integer_to_f32 or to == .f32;
                     },
                     .bit_cast => {
                         const input = f.unaryOf(inst);
@@ -1098,7 +1105,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         try writeGlobals(w, kind);
         try arithmetic.writeHelpers(w, profile);
     }
-    try writeUnsignedConversionSupport(w, plan, profile);
+    try writeIntegerConversionSupport(w, plan, profile);
     for (plan.bodies.items) |id| {
         if (projection) |view| {
             if (!view.definitions[id.index()]) continue;
@@ -1161,7 +1168,7 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
     }
     if (launch and kind == .matmul) {
         try matmul.write(w, profile);
-        if (profile == .guarded) try matmul.writeClassified(w);
+        if (profile == .guarded) try matmul.writeClassified(w, null);
     }
     if (launch and staged) {
         var name: std.Io.Writer.Allocating = .init(gpa);
@@ -1178,7 +1185,10 @@ fn emit(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projection
         switch (kind.base()) {
             .map => try writeBoundEntry(gpa, w, @embedFile("gpu/map.mlir"), map_entry, "linea_map", Bindings.homogeneous(.narrow)),
             .reduce, .zip_words => try writeBinaryEntries(gpa, w, map_entry, Bindings.homogeneous(.narrow)),
-            .matmul => try matmul.writeEpilogue(w, profile, Bindings.homogeneous(.narrow), entry),
+            .matmul => {
+                try matmul.writeEpilogue(w, profile, Bindings.homogeneous(.narrow), entry);
+                if (profile == .guarded) try matmul.writeClassified(w, entry);
+            },
             else => unreachable,
         }
     }
@@ -1266,8 +1276,8 @@ fn wideCapabilities(int64_storage: bool) []const u8 {
         "#spirv.vce<v1.3, [Shader, Float64, RoundingModeRTE, SignedZeroInfNanPreserve, DenormPreserve], [SPV_KHR_float_controls]>";
 }
 
-fn writeUnsignedConversionSupport(w: *std.Io.Writer, plan: *const Plan, profile: Profile) !void {
-    if (profile == .software and plan.unsigned_to_f32)
+fn writeIntegerConversionSupport(w: *std.Io.Writer, plan: *const Plan, profile: Profile) !void {
+    if (profile == .software and plan.integer_to_f32)
         try w.writeAll(@embedFile("gpu/uint32_to_float32.mlir"));
 }
 
@@ -1299,7 +1309,7 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
     const signature = ElementwiseSignature.ofFunction(module.functionOf(root));
     const bindings = signature.bindings(plan.int64_storage);
     if (launch) try writeBoundGlobals(w, kind, bindings);
-    try writeUnsignedConversionSupport(w, plan, .software);
+    try writeIntegerConversionSupport(w, plan, .software);
     var divides = false;
     for (plan.bodies.items) |id| {
         if (projection) |view| if (!view.definitions[id.index()]) continue;
@@ -1402,7 +1412,7 @@ fn emitMappedReduction(plan: *Plan, w: *std.Io.Writer, root: Candidate, projecti
     for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
     if (divides) try w.writeAll(@embedFile("gpu/float64_division.mlir"));
     if (usage.helpers.count() != 0) try arithmetic.writeHelpers(w, profile);
-    try writeUnsignedConversionSupport(w, plan, profile);
+    try writeIntegerConversionSupport(w, plan, profile);
     if (profile != .software) try writeUsedNumericSpecializations(w, profile, usage, false);
     if (projection) |view| {
         if (launch) {
@@ -1867,12 +1877,30 @@ fn writeFunction(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const Modul
                     try w.print("      %v{d} = arith.fptoui %{s}{d} : f32 to i32\n", .{ n, name, value });
                 },
                 .int_to_float => {
-                    const input = f.unaryOf(inst).index();
+                    const operand = f.unaryOf(inst);
+                    const input = operand.index();
+                    const from = f.typeOf(operand);
                     const to = f.typeOf(inst);
                     if (to == .f32 and profile == .software) {
-                        try w.print("      %v{d} = spirv.FunctionCall @linea_u32_to_f32(%v{d}) : (i32) -> i32\n", .{ n, input });
+                        if (from == .i32) {
+                            // Modular negation produces the unsigned magnitude even for Int32.min.
+                            try w.print(
+                                \\      %zero{0d} = arith.constant 0 : i32
+                                \\      %negative{0d} = arith.cmpi slt, %v{1d}, %zero{0d} : i32
+                                \\      %negated{0d} = arith.subi %zero{0d}, %v{1d} : i32
+                                \\      %magnitude{0d} = arith.select %negative{0d}, %negated{0d}, %v{1d} : i32
+                                \\      %rounded{0d} = spirv.FunctionCall @linea_u32_to_f32(%magnitude{0d}) : (i32) -> i32
+                                \\      %sign_mask{0d} = arith.constant -2147483648 : i32
+                                \\      %sign{0d} = arith.andi %v{1d}, %sign_mask{0d} : i32
+                                \\      %v{0d} = arith.ori %rounded{0d}, %sign{0d} : i32
+                                \\
+                            , .{ n, input });
+                        } else {
+                            try w.print("      %v{d} = spirv.FunctionCall @linea_u32_to_f32(%v{d}) : (i32) -> i32\n", .{ n, input });
+                        }
                     } else {
-                        try w.print("      %v{d} = arith.uitofp %v{d} : i32 to {s}\n", .{ n, input, gpuType(to, profile) });
+                        const operation = if (from == .i32) "sitofp" else "uitofp";
+                        try w.print("      %v{d} = arith.{s} %v{d} : i32 to {s}\n", .{ n, operation, input, gpuType(to, profile) });
                     }
                 },
                 .float_extend => try w.print(
@@ -2102,7 +2130,7 @@ fn emitSources(gpa: std.mem.Allocator, module: *const Module, sink: *Sink, proje
             });
             // Identity, integer-only and division-only bodies share one portable image.
             if (projection != null or plan.strict_f64) break;
-            if (!matrix and !plan.unsigned_to_f32 and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
+            if (!matrix and !plan.integer_to_f32 and usage.helpers.differenceWith(std.EnumSet(Helper).initOne(.div)).count() == 0) break;
         }
     }
     return try sources.toOwnedSlice(gpa);
