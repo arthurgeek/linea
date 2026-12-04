@@ -3058,3 +3058,122 @@ for trial in 0 1 2; do
     "$work/irregular" --profile > "$work/trial-$trial.csv"
 done
 ```
+
+## Post-review qualification, 2026-12-03
+
+The Apple M1 Pro renderer and numerical comparisons used compiler source
+`772631ec`. Commit `1e8d33a3` subsequently reused the production entry
+substitution in the standalone shader tests. It emits the same production
+entry text and fixes the standalone test module's names and workgroup widths.
+The standalone test then passed 11,448 checks, including 129 tree reductions,
+6 reductions with counted calls, 29 elementwise operations and 22 matrix
+products. Offline shader validation passed.
+
+The portable UInt32-to-Float32 image executed 1,048,579 conversions on
+the M1 Pro with zero bit differences against the CPU under round-to-nearest,
+ties-to-even. The samples included zero, the limits of exact integer
+representation, halfway cases and the upper end of the UInt32 range.
+The same device executed 420,418 binary64 divisions through the exact
+integer implementation with zero mismatches or output guard writes.
+The native Float64, mixed Float32/Float64 and Float32 denormal-preserving
+profiles still require a capable physical device for execution qualification.
+
+### Matched renderer generation
+
+The GPU comparison measures complete host-visible RGBA generation at
+1920 × 1536, including completion and readback. Each implementation used
+the same coordinate axes, iteration limit, color table and viewport shortcuts.
+Three alternating trials per implementation measured 65 frames per viewport
+after 16 warmups. The independent strict Metal control and Linea both
+matched the scalar renderer's RGBA in every viewport. The reported
+medians exclude SDL upload and presentation.
+
+| Viewport | Strict Metal (ms) | Linea (ms) | Linea overhead |
+| --- | ---: | ---: | ---: |
+| Reset | 0.932 | 0.895 | −4.0% |
+| Boundary 4× | 0.831 | 0.886 | +6.6% |
+| Boundary 16× | 0.967 | 1.012 | +4.7% |
+| Boundary 100× | 1.442 | 1.427 | −1.0% |
+| Boundary 2,400× | 2.116 | 2.009 | −5.1% |
+| Interior 2,400× | 0.651 | 0.687 | +5.5% |
+| Exterior 2,400× | 0.708 | 0.778 | +9.9% |
+
+At the exterior viewport, a separate Linea stage probe measured median
+dispatch and completion of 0.455–0.462 ms across three runs and readback
+of 0.265–0.267 ms. The separately instrumented medians describe that
+probe's stages. The matched table measures the full frame independently.
+
+For the SIMD comparison, both implementations used eight available workers,
+the same coordinate axes and palette, and the same per-point analytic tests.
+Whole-viewport shortcuts and cycle detection were disabled to compare
+equivalent work. The direct-write comparison used an ordinary checked
+borrowed writer for complete tiles. All three implementations matched every
+RGBA byte at all seven viewports in three alternating trials. This table
+reports complete generated frame medians from 65 samples per trial.
+
+| Viewport | SIMD control (ms) | Linea SIMD (ms) | Checked direct writes (ms) |
+| --- | ---: | ---: | ---: |
+| Reset | 1.530 | 2.427 | 2.137 |
+| Boundary 4× | 1.485 | 2.177 | 1.912 |
+| Boundary 16× | 2.635 | 2.903 | 2.604 |
+| Boundary 100× | 6.117 | 5.202 | 4.917 |
+| Boundary 2,400× | 11.299 | 8.508 | 8.352 |
+| Interior 2,400× | 0.337 | 1.402 | 1.217 |
+| Exterior 2,400× | 0.528 | 1.867 | 1.590 |
+
+The direct-write variant ran in a qualification copy. Production continues
+to use the same rendering code. The compiler can write proven complete SIMD
+results into fresh return storage. Automatically forwarding an existing,
+caller-owned framebuffer requires a proof of the destination extent and
+write effects through the call, including partial tiles.
+
+### Strict numerical workloads
+
+Matched Metal controls ran the same matrix classification and fallbacks,
+ordered reduction tree, and correctly rounded Float32 division. Timings run
+from submission through completion with resident inputs and reused pipelines.
+Host readback and the independent CPU comparisons are outside the timed
+interval. The matrix comparison used three alternating trials. Reduction
+and division used five. Every checked output matched the CPU. Times are in
+milliseconds. Overhead compares the completion medians.
+
+| Configuration | Linea median | Metal median | Linea p90 | Metal p90 | Median overhead |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Matrix 512, edge | 2.261 | 2.282 | 2.311 | 2.319 | −0.9% |
+| Matrix 512, normal | 1.192 | 1.079 | 1.231 | 1.290 | +10.5% |
+| Matrix 1,024, edge | 14.643 | 14.660 | 14.724 | 14.725 | −0.1% |
+| Matrix 1,024, normal | 7.083 | 6.950 | 7.159 | 7.014 | +1.9% |
+| Reduction 73, mixed | 0.253 | 0.225 | 0.279 | 0.240 | +12.4% |
+| Reduction 73, normal | 0.257 | 0.228 | 0.285 | 0.247 | +12.7% |
+| Reduction 65,539, mixed | 0.450 | 0.414 | 0.466 | 0.470 | +8.7% |
+| Reduction 65,539, normal | 0.451 | 0.407 | 0.465 | 0.430 | +10.8% |
+| Reduction 1,048,576, mixed | 3.058 | 3.001 | 3.117 | 3.050 | +1.9% |
+| Reduction 1,048,576, normal | 3.056 | 3.007 | 3.104 | 3.053 | +1.6% |
+| Division 65,539, mixed | 0.277 | 0.251 | 0.308 | 0.271 | +10.2% |
+| Division 65,539, normal | 0.277 | 0.254 | 0.304 | 0.275 | +8.7% |
+| Division 1,048,576, mixed | 0.388 | 0.347 | 0.410 | 0.366 | +11.8% |
+| Division 1,048,576, normal | 0.387 | 0.347 | 0.408 | 0.360 | +11.6% |
+
+### Completed presentations
+
+The window rendered 720 newly computed frames after 16 warmups for each
+viewport and synchronization setting, at the native 1920 × 1536 drawable
+size. SDL reported the requested synchronization setting and a 120 Hz
+display in every run. Cadence came from consecutive completed
+presentations. It includes GPU work, host readback, texture upload and
+presentation, with the application's normal overlap.
+
+| Viewport | Sync off FPS | Sync on FPS | Sync off p99 (ms) | Sync on p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 119.986 | 119.878 | 9.404 | 9.467 |
+| Boundary 4× | 119.896 | 119.999 | 9.452 | 9.367 |
+| Boundary 16× | 119.997 | 119.985 | 9.460 | 9.464 |
+| Boundary 100× | 119.990 | 119.998 | 9.374 | 9.403 |
+| Boundary 2,400× | 119.994 | 120.000 | 9.475 | 9.477 |
+| Interior 2,400× | 119.933 | 119.892 | 9.382 | 9.398 |
+| Exterior 2,400× | 119.875 | 119.769 | 9.427 | 9.432 |
+
+The longest interval was 11.652 ms, at the exterior viewport with
+synchronization enabled. The texture upload took 11.145 ms in that
+interval. Disabling SDL synchronization retained the same display
+cadence. Presentation at 200–300 FPS needs a setup that permits it.
