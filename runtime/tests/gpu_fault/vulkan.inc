@@ -30,6 +30,8 @@ static void VKAPI_CALL fake_GetPhysicalDeviceProperties2(VkPhysicalDevice physic
     VkPhysicalDeviceFloatControlsProperties *controls = properties->pNext;
     REQUIRE(controls && controls->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES);
     ++state.controls_queries;
+    controls->denormBehaviorIndependence = state.denorm_independence;
+    controls->roundingModeIndependence = state.rounding_independence;
     controls->shaderRoundingModeRTEFloat32 = state.rte;
     controls->shaderSignedZeroInfNanPreserveFloat32 = state.preserve_special;
     controls->shaderDenormPreserveFloat32 = state.preserve_denorm;
@@ -461,7 +463,7 @@ static VkResult VKAPI_CALL fake_WaitForFences(VkDevice device, uint32_t fenceCou
     REQUIRE(state.objects[fence].pending);
     state.wait_entered = 1; state.fence_entered[fence] = 1; changed();
     while (state.selective_completion ? !state.fence_allowed[fence] : !state.allow_completion) wait_changed(&end);
-    VkResult result = state.wait_result;
+    VkResult result = state.fence_results[fence] != VK_SUCCESS ? state.fence_results[fence] : state.wait_result;
     /* Timeout/allocation failure does not prove that queued work completed. */
     if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
         pending_resources(fence, -1); state.objects[fence].pending = 0; --state.gpu_pending;

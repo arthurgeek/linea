@@ -82,19 +82,36 @@ struct gpu_completion_worker {
 enum {
     matrix_plan_slots = 8,
     matrix_content_slots = 16,
-    matrix_plan_samples = 3,
-    matrix_plan_trials = 2 + 2 * matrix_plan_samples,
+    execution_samples = 3,
+    execution_variant_limit = 3,
+    matrix_plan_trials = 2 * (1 + execution_samples),
     matrix_probe_delay_limit = 8 * matrix_plan_trials,
 };
 
-enum { workgroup_plan_slots = 8, workgroup_variants = 3 };
+enum { workgroup_plan_slots = 8, workgroup_variants = execution_variant_limit };
 static const uint32_t workgroup_widths[workgroup_variants] = {gpu_workgroup_width, 32, 128};
+
+/* The variant order and calibration policy are shared by every kernel
+ * family. Keys and non-timing evidence belong to each family. */
+struct gpu_execution_plan {
+    uint64_t elapsed[execution_variant_limit][execution_samples];
+    uint64_t validation[execution_samples], recent_regular[execution_samples], regular_spent;
+    unsigned trials, winner, until_validation, validations, next_regular;
+};
+
+enum gpu_execution_measurement { execution_calibration, execution_budget, execution_validation };
+
+struct gpu_execution_sample {
+    struct gpu_execution_plan *plan;
+    uint64_t started;
+    unsigned count, choice;
+    enum gpu_execution_measurement mode;
+};
 
 struct gpu_workgroup_plan {
     unsigned long pipeline, columns;
     uint32_t rows;
-    uint64_t elapsed[workgroup_variants][matrix_plan_samples], spent;
-    unsigned trials, winner;
+    struct gpu_execution_plan policy;
 };
 
 struct gpu_matrix_key {
@@ -104,14 +121,11 @@ struct gpu_matrix_key {
 
 struct gpu_matrix_plan {
     struct gpu_matrix_key key;
-    uint64_t elapsed[2][matrix_plan_samples];
-    uint64_t validation[matrix_plan_samples], recent_regular[matrix_plan_samples], regular_spent;
-    unsigned trials, misses, delay, skip, until_validation, validations, next_regular;
-    int classified;
+    struct gpu_execution_plan policy;
+    unsigned misses, delay, skip;
 };
 
 enum gpu_matrix_evidence { matrix_unknown, matrix_admitted, matrix_rejected };
-enum gpu_matrix_measurement { matrix_calibration, matrix_budget, matrix_validation };
 
 struct gpu_matrix_contents {
     struct gpu_matrix_key key;
@@ -128,7 +142,7 @@ struct gpu_device {
     VkQueue queue;
     uint32_t family;
     enum { f32_software, f32_guarded, f32_native } float_mode;
-    int f32_fma, f64_native, shader_int64;
+    int f32_fma, f64_native, f32_f64_native, shader_int64;
     VkPhysicalDeviceProperties properties;
     VkPhysicalDeviceMemoryProperties memory;
     pthread_mutex_t references_lock;
@@ -143,13 +157,12 @@ struct gpu_device {
     struct gpu_completion_worker *idle_worker;
     struct gpu_buffer *idle_result;
     struct gpu_workgroup_plan workgroups[workgroup_plan_slots];
-    struct gpu_submission *workgroup_sample;
     unsigned next_workgroup;
     struct gpu_matrix_plan matrix_plans[matrix_plan_slots];
     struct gpu_matrix_contents matrix_contents[matrix_content_slots];
     unsigned next_matrix_plan, next_matrix_content;
     unsigned long next_content_identity, active_submissions;
-    struct gpu_submission *matrix_sample;
+    struct gpu_submission *execution_sample;
     struct linea_park storage_changed;
     atomic_int terminal;
 };
@@ -235,6 +248,20 @@ static void device_retain(struct gpu_device *d) {
     if (d->references == ULONG_MAX) abort();
     ++d->references;
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+}
+
+/* A strict mixed entry requests the same mode at both widths. Every
+ * independence level permits that pairing when both widths support it. */
+static int supports_common_float_mode(VkShaderFloatControlsIndependence independence,
+                                      VkBool32 narrow, VkBool32 wide) {
+    switch (independence) {
+    case VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE:
+    case VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY:
+    case VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL:
+        return narrow && wide;
+    default:
+        return 0;
+    }
 }
 
 int linea_gpu_supports_int64(unsigned long device) {
@@ -411,6 +438,11 @@ long linea_gpu_open(void) {
     d->f64_native = features.features.shaderFloat64 &&
         controls.shaderRoundingModeRTEFloat64 && controls.shaderSignedZeroInfNanPreserveFloat64 &&
         controls.shaderDenormPreserveFloat64;
+    d->f32_f64_native = d->f64_native && d->float_mode == f32_native &&
+        supports_common_float_mode(controls.denormBehaviorIndependence,
+            controls.shaderDenormPreserveFloat32, controls.shaderDenormPreserveFloat64) &&
+        supports_common_float_mode(controls.roundingModeIndependence,
+            controls.shaderRoundingModeRTEFloat32, controls.shaderRoundingModeRTEFloat64);
     if (!core_float_controls && (d->float_mode != f32_software || d->f64_native))
         enabled[enabled_count++] = float_controls;
     if (query_fma && controls2.shaderFloatControls2 && fma.shaderFmaFloat32) {
@@ -710,27 +742,23 @@ struct gpu_submission {
     struct gpu_buffer *output;
     struct gpu_buffer *right;
     struct gpu_submission *predecessor;
+    struct gpu_submission *successor; /* queued, with a completion reference */
     unsigned long result_identity;
     struct gpu_pipeline *kernel;
     struct gpu_pipeline *classifier;
     struct gpu_pipeline *tiled;
     struct gpu_buffer *dispatch_arguments;
     struct gpu_recording recording;
-    struct gpu_workgroup_plan *workgroup_plan;
-    uint64_t workgroup_started;
-    unsigned workgroup_count, workgroup_choice;
-    int workgroup_budget;
+    struct gpu_execution_sample timing;
     struct gpu_matrix_plan *matrix_plan;
     struct gpu_matrix_contents matrix_content;
-    uint64_t matrix_started;
-    enum gpu_matrix_measurement matrix_measurement;
     int matrix_inspect;
     unsigned references;
     int done;
     long status;
 };
 
-static uint64_t matrix_time(void) {
+static uint64_t execution_time(void) {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0) return 0;
     const uint64_t scale = UINT64_C(1000000000);
@@ -813,23 +841,105 @@ static enum gpu_matrix_evidence matrix_regular_evidence(struct gpu_submission *s
         ? matrix_admitted : matrix_rejected;
 }
 
-static int matrix_start_measurement(struct gpu_submission *s, enum gpu_matrix_measurement measurement) {
-    s->matrix_started = matrix_time();
-    if (!s->matrix_started) return 0;
-    s->matrix_measurement = measurement;
-    s->device->matrix_sample = s;
-    return 1;
-}
-
-static uint64_t matrix_saturated_add(uint64_t left, uint64_t right) {
+static uint64_t execution_saturated_add(uint64_t left, uint64_t right) {
     return left > UINT64_MAX - right ? UINT64_MAX : left + right;
 }
 
-static uint64_t matrix_median(const uint64_t samples[matrix_plan_samples]) {
+static uint64_t execution_median(const uint64_t samples[execution_samples]) {
     uint64_t left = samples[0], middle = samples[1], right = samples[2];
     if (left > middle) { uint64_t first = left; left = middle; middle = first; }
     if (middle > right) middle = right;
     return left > middle ? left : middle;
+}
+
+static unsigned execution_trials(unsigned count) {
+    return (1 + execution_samples) * count;
+}
+
+static int execution_start_measurement(struct gpu_submission *s, struct gpu_execution_plan *plan,
+                                       unsigned count, unsigned choice, enum gpu_execution_measurement mode) {
+    const uint64_t started = execution_time();
+    if (!started) return 0;
+    s->timing = (struct gpu_execution_sample){ .plan = plan, .started = started,
+        .count = count, .choice = choice, .mode = mode };
+    s->device->execution_sample = s;
+    return 1;
+}
+
+static void execution_measure_incumbent(struct gpu_submission *s, struct gpu_execution_plan *plan, unsigned count) {
+    if (++plan->until_validation == execution_trials(count)) {
+        plan->until_validation = 0;
+        (void)execution_start_measurement(s, plan, count, plan->winner, execution_validation);
+    }
+}
+
+/* The ordinary entry's observed setup estimates preparation of other
+ * entries on this device. Even free execution saves at most one ordinary
+ * interval per request. Start calibration only when that upper bound can
+ * pay back preparation of all candidates over one sampling window and
+ * ordinary work has funded it. */
+static int execution_measure_trial(struct gpu_submission *s, struct gpu_execution_plan *plan, unsigned count,
+                                   unsigned optional_entries) {
+    const unsigned choice = plan->trials % count;
+    const unsigned horizon = execution_trials(count);
+    const uint64_t entry_cost = s->kernel->creation_ns;
+    const uint64_t cost = entry_cost > UINT64_MAX / optional_entries ? UINT64_MAX : entry_cost * optional_entries;
+    const uint64_t minimum_saving = cost / horizon + (cost % horizon != 0);
+    const unsigned latest = (plan->next_regular + execution_samples - 1) % execution_samples;
+    const uint64_t observed = plan->recent_regular[execution_samples - 1] ?
+        execution_median(plan->recent_regular) : plan->recent_regular[latest];
+    const int budget = plan->trials == 1 &&
+        (observed < minimum_saving || plan->regular_spent < cost);
+    if (!execution_start_measurement(s, plan, count, budget ? 0 : choice,
+                                    budget ? execution_budget : execution_calibration)) return -1;
+    return budget ? 0 : (int)choice;
+}
+
+static void execution_validate_plan(struct gpu_execution_plan *plan, unsigned count, uint64_t elapsed) {
+    plan->validation[plan->validations++] = elapsed;
+    if (plan->validations < execution_samples) return;
+    plan->validations = 0;
+    const uint64_t recent = execution_median(plan->validation);
+    for (unsigned choice = 0; choice < count; ++choice) {
+        if (choice == plan->winner) continue;
+        const uint64_t rival = execution_median(plan->elapsed[choice]);
+        if (recent > rival || (recent == rival && choice < plan->winner)) {
+            /* The incumbent has lost its measured advantage. Keep the
+             * earned preparation budget and compare the paths again. */
+            plan->trials = 0;
+            plan->winner = 0;
+            return;
+        }
+    }
+}
+
+static void execution_finish_measurement(struct gpu_submission *s, uint64_t finished) {
+    struct gpu_device *d = s->device;
+    if (d->execution_sample != s) return;
+    d->execution_sample = NULL;
+    const struct gpu_execution_sample sample = s->timing;
+    if (finished <= sample.started || atomic_load(&d->terminal)) return;
+    struct gpu_execution_plan *plan = sample.plan;
+    const uint64_t elapsed = finished - sample.started;
+    if (sample.mode == execution_validation) {
+        execution_validate_plan(plan, sample.count, elapsed);
+        return;
+    }
+    if (sample.mode == execution_budget || !plan->trials) {
+        plan->regular_spent = execution_saturated_add(plan->regular_spent, elapsed);
+        plan->recent_regular[plan->next_regular] = elapsed;
+        plan->next_regular = (plan->next_regular + 1) % execution_samples;
+    }
+    if (sample.mode == execution_budget) return;
+    if (plan->trials >= sample.count)
+        plan->elapsed[sample.choice][plan->trials / sample.count - 1] = elapsed;
+    if (++plan->trials == execution_trials(sample.count)) {
+        uint64_t best = execution_median(plan->elapsed[0]);
+        for (unsigned choice = 1; choice < sample.count; ++choice) {
+            const uint64_t median = execution_median(plan->elapsed[choice]);
+            if (median < best) { best = median; plan->winner = choice; }
+        }
+    }
 }
 
 /* Warm each path once, then time three alternating samples on this device
@@ -855,7 +965,7 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
         /* An overlapping request can use a calibrated shape. Its own
          * classifier still checks inputs in queue order. Do not inspect or
          * cache generations whose relative write order may be unresolved. */
-        classified = plan && plan->trials == matrix_plan_trials && plan->classified;
+        classified = plan && plan->policy.trials == matrix_plan_trials && plan->policy.winner;
         goto done;
     }
     s->matrix_content = (struct gpu_matrix_contents){
@@ -873,24 +983,21 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
     const struct gpu_matrix_contents *known = matrix_find_contents(d, s->matrix_content);
     const enum gpu_matrix_evidence evidence = known ? known->evidence : matrix_unknown;
     if (evidence == matrix_rejected) goto done;
-    if (plan->trials == matrix_plan_trials) {
+    if (plan->policy.trials == matrix_plan_trials) {
         if (plan->skip && evidence == matrix_unknown) {
             --plan->skip;
             goto done;
         }
-        classified = plan->classified;
+        classified = plan->policy.winner != 0;
         s->matrix_inspect = classified && evidence == matrix_unknown;
-        if (++plan->until_validation == matrix_plan_trials) {
-            plan->until_validation = 0;
-            (void)matrix_start_measurement(s, matrix_validation);
-        }
+        execution_measure_incumbent(s, &plan->policy, 2);
         goto done;
     }
     if (plan->skip) {
         --plan->skip;
         goto done;
     }
-    const int trial_classified = plan->trials % 2 != 0;
+    const int trial_classified = plan->policy.trials % 2 != 0;
     if (!trial_classified && evidence == matrix_unknown) {
         const enum gpu_matrix_evidence qualified = matrix_regular_evidence(s);
         if (qualified == matrix_rejected) matrix_remember_contents(d, s->matrix_content, qualified);
@@ -899,24 +1006,12 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
             goto done;
         }
     }
-    /* Two extra pipelines need preparation. The ordinary entry's observed
-     * setup on this device estimates this cost. Even free execution could
-     * save at most one regular interval per request. Postpone exploration
-     * when the estimated setup cannot be recovered within one sampling
-     * window, or the regular requests have yet to fund that setup. */
-    const uint64_t preparation_ns = s->kernel->creation_ns;
-    const uint64_t budget = matrix_saturated_add(preparation_ns, preparation_ns);
-    const uint64_t minimum_saving = budget / matrix_plan_trials + (budget % matrix_plan_trials != 0);
-    const unsigned latest = (plan->next_regular + matrix_plan_samples - 1) % matrix_plan_samples;
-    const uint64_t observed = plan->recent_regular[matrix_plan_samples - 1] ?
-        matrix_median(plan->recent_regular) : plan->recent_regular[latest];
-    const int defer_classified = trial_classified && plan->trials == 1 &&
-        (observed < minimum_saving || plan->regular_spent < budget);
-    if (!matrix_start_measurement(s, defer_classified ? matrix_budget : matrix_calibration)) {
+    const int trial = execution_measure_trial(s, &plan->policy, 2, 2);
+    if (trial < 0) {
         matrix_missed_probe(plan);
         goto done;
     }
-    classified = trial_classified && !defer_classified;
+    classified = trial != 0;
     s->matrix_inspect = classified;
 done:
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
@@ -941,70 +1036,27 @@ static unsigned workgroup_plan_begin(struct gpu_submission *s, unsigned long col
             break;
         }
     }
-    const unsigned goal = (1 + matrix_plan_samples) * count;
-    if (plan && plan->trials == goal) {
-        choice = legal[plan->winner];
-    } else if (d->active_submissions == 1 && !atomic_load(&d->terminal)) {
+    const int isolated = d->active_submissions == 1 && !atomic_load(&d->terminal);
+    if (plan && plan->policy.trials == execution_trials(count)) {
+        choice = legal[plan->policy.winner];
+        if (isolated) execution_measure_incumbent(s, &plan->policy, count);
+    } else if (isolated) {
         if (!plan) {
             plan = &d->workgroups[d->next_workgroup];
             *plan = (struct gpu_workgroup_plan){ .pipeline = s->kernel->identity, .columns = columns, .rows = rows };
             d->next_workgroup = (d->next_workgroup + 1) % workgroup_plan_slots;
         }
-        unsigned trial = plan->trials % count;
-        const uint64_t cost = trial == 2 ? matrix_saturated_add(s->kernel->creation_ns, s->kernel->creation_ns) :
-            s->kernel->creation_ns;
-        const int budget = trial && plan->trials < count && plan->spent < cost;
-        s->workgroup_started = matrix_time();
-        if (s->workgroup_started) {
-            s->workgroup_plan = plan;
-            s->workgroup_count = count;
-            s->workgroup_choice = trial;
-            s->workgroup_budget = budget;
-            d->workgroup_sample = s;
-            if (!budget) choice = legal[trial];
-        }
+        const int trial = execution_measure_trial(s, &plan->policy, count, count - 1);
+        if (trial >= 0) choice = legal[(unsigned)trial];
     }
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     return choice;
 }
 
-static void workgroup_plan_finish(struct gpu_submission *s, uint64_t finished) {
+static uint64_t matrix_qualify_measurement(struct gpu_submission *s, uint64_t finished) {
     struct gpu_device *d = s->device;
-    if (d->workgroup_sample != s) return;
-    d->workgroup_sample = NULL;
-    if (finished <= s->workgroup_started || atomic_load(&d->terminal)) return;
-    struct gpu_workgroup_plan *plan = s->workgroup_plan;
-    const uint64_t interval = finished - s->workgroup_started;
-    if (s->workgroup_budget || !plan->trials) plan->spent = matrix_saturated_add(plan->spent, interval);
-    if (s->workgroup_budget) return;
-    const unsigned count = s->workgroup_count;
-    if (plan->trials >= count)
-        plan->elapsed[s->workgroup_choice][plan->trials / count - 1] = interval;
-    if (++plan->trials == (1 + matrix_plan_samples) * count) {
-        uint64_t best = matrix_median(plan->elapsed[0]);
-        for (unsigned i = 1; i < count; ++i) {
-            const uint64_t median = matrix_median(plan->elapsed[i]);
-            if (median < best) { best = median; plan->winner = i; }
-        }
-    }
-}
-
-static void matrix_validate_plan(struct gpu_matrix_plan *plan, uint64_t elapsed) {
-    plan->validation[plan->validations++] = elapsed;
-    if (plan->validations < matrix_plan_samples) return;
-    plan->validations = 0;
-    const uint64_t recent = matrix_median(plan->validation);
-    const uint64_t alternative = matrix_median(plan->elapsed[!plan->classified]);
-    if (recent >= alternative) {
-        /* The incumbent has lost its measured advantage. Keep the earned
-         * preparation budget and compare both paths again. */
-        plan->trials = 0;
-        plan->classified = 0;
-    }
-}
-
-static void matrix_plan_finish(struct gpu_submission *s, uint64_t finished) {
-    struct gpu_device *d = s->device;
+    struct gpu_matrix_plan *plan = s->matrix_plan;
+    if (!plan || atomic_load(&d->terminal)) return finished;
     /* A competing write clears the generation at reservation time.
      * Queue order can differ from reservation order, so publish evidence
      * only while both observed generations are still current. Read-only
@@ -1012,48 +1064,28 @@ static void matrix_plan_finish(struct gpu_submission *s, uint64_t finished) {
     const int current = s->input->content_identity == s->matrix_content.left &&
         s->right->content_identity == s->matrix_content.right;
     const enum gpu_matrix_evidence outcome = current ? s->matrix_content.evidence : matrix_unknown;
-    const int live = !atomic_load(&d->terminal);
-    if (live && s->matrix_inspect && outcome != matrix_unknown) {
+    if (s->matrix_inspect && outcome != matrix_unknown) {
         matrix_remember_contents(d, s->matrix_content, outcome);
-        struct gpu_matrix_plan *plan = s->matrix_plan;
-        if (plan->trials == matrix_plan_trials) {
+        if (plan->policy.trials == matrix_plan_trials) {
             if (outcome == matrix_rejected) matrix_missed_probe(plan);
             else plan->misses = plan->delay = 0;
         }
     }
-    if (d->matrix_sample != s) return;
-    d->matrix_sample = NULL;
-    if (!live) return;
-    struct gpu_matrix_plan *plan = s->matrix_plan;
-    if (finished <= s->matrix_started || (s->matrix_inspect && outcome != matrix_admitted)) {
-        if (s->matrix_measurement == matrix_calibration) matrix_missed_probe(plan);
-        return;
+    if (d->execution_sample != s) return finished;
+    if (finished <= s->timing.started || (s->matrix_inspect && outcome != matrix_admitted)) {
+        if (s->timing.mode == execution_calibration) matrix_missed_probe(plan);
+        return 0;
     }
-    const uint64_t elapsed = finished - s->matrix_started;
-    if (s->matrix_measurement == matrix_validation) {
-        matrix_validate_plan(plan, elapsed);
-        return;
-    }
-    if (s->matrix_measurement == matrix_budget || plan->trials == 0) {
-        plan->regular_spent = matrix_saturated_add(plan->regular_spent, elapsed);
-        plan->recent_regular[plan->next_regular] = elapsed;
-        plan->next_regular = (plan->next_regular + 1) % matrix_plan_samples;
-    }
-    if (s->matrix_measurement == matrix_budget) return;
-    plan->misses = plan->delay = 0;
-    if (plan->trials >= 2)
-        plan->elapsed[plan->trials % 2][(plan->trials - 2) / 2] = elapsed;
-    if (++plan->trials == matrix_plan_trials)
-        plan->classified = matrix_median(plan->elapsed[1]) < matrix_median(plan->elapsed[0]);
+    if (s->timing.mode == execution_calibration) plan->misses = plan->delay = 0;
+    return finished;
 }
 
-/* Optional setup can fail before queueing commands. Any regular retry
- * consumes the original request without contributing a classified timing. */
-static void matrix_plan_cancel(struct gpu_submission *s) {
+/* The ordinary retry must not contribute a timing from optional setup. */
+static void execution_cancel_measurement(struct gpu_submission *s) {
     struct gpu_device *d = s->device;
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-    matrix_plan_finish(s, 0);
-    s->matrix_started = 0;
+    execution_finish_measurement(s, matrix_qualify_measurement(s, 0));
+    s->timing.started = 0;
     s->matrix_inspect = 0;
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
 }
@@ -1106,8 +1138,7 @@ static void submission_detach(struct gpu_submission *s, int completed, uint64_t 
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     if (!d->active_submissions) abort();
     --d->active_submissions;
-    matrix_plan_finish(s, measured_end);
-    workgroup_plan_finish(s, measured_end);
+    execution_finish_measurement(s, matrix_qualify_measurement(s, measured_end));
     struct gpu_buffer *buffers[3] = {s->input, s->output, s->right};
     for (unsigned i = 0; i < 3; ++i) {
         if (!buffers[i]->in_flight) abort();
@@ -1128,18 +1159,20 @@ static void submission_retain(struct gpu_submission *s) {
 }
 
 static void submission_release(struct gpu_submission *s) {
-    linea_park_lock(&s->park);
-    int last = --s->references == 0;
-    linea_park_unlock(&s->park);
-    if (!last) return;
-    struct gpu_device *d = s->device;
-    struct gpu_submission *predecessor = s->predecessor;
-    linea_park_destroy(&s->park); free(s);
-    if (predecessor) submission_release(predecessor);
-    linea_gpu_close((unsigned long)(uintptr_t)d);
+    while (s) {
+        linea_park_lock(&s->park);
+        int last = --s->references == 0;
+        linea_park_unlock(&s->park);
+        if (!last) return;
+        struct gpu_device *d = s->device;
+        struct gpu_submission *predecessor = s->predecessor;
+        linea_park_destroy(&s->park); free(s);
+        linea_gpu_close((unsigned long)(uintptr_t)d);
+        s = predecessor;
+    }
 }
 
-static int complete_submission(struct gpu_completion_worker *worker, struct gpu_submission *s) {
+static struct gpu_submission *complete_submission(struct gpu_completion_worker *worker, struct gpu_submission *s, int *retained) {
     struct gpu_device *d = s->device;
     if (s->status == 0 && s->recording.fence) {
         VkResult r = d->api.WaitForFences(d->logical, 1, &s->recording.fence, VK_TRUE, UINT64_MAX);
@@ -1154,12 +1187,17 @@ static int complete_submission(struct gpu_completion_worker *worker, struct gpu_
     }
     /* Both recordings have the same timed boundary. Classifier readback
      * and dependency settlement qualify the result outside that interval. */
-    const uint64_t measured_end = s->status == 0 && (s->matrix_started || s->workgroup_started) ? matrix_time() : 0;
-    /* A successful fence can settle independently of device loss on
-     * another fence, but a dependent output needs its predecessor too. */
+    const uint64_t measured_end = s->status == 0 && s->timing.started ? execution_time() : 0;
+    /* The handoff runs only after publication of the predecessor. Still
+     * inspect this job's own fence before propagating dependency failure:
+     * device loss on another fence does not retire this recording. */
     if (s->predecessor) {
-        if (s->status == 0) s->status = linea_gpu_wait((unsigned long)(uintptr_t)s->predecessor);
-        submission_release(s->predecessor);
+        struct gpu_submission *prior = s->predecessor;
+        linea_park_lock(&prior->park);
+        if (!prior->done) abort();
+        if (s->status == 0) s->status = prior->status;
+        linea_park_unlock(&prior->park);
+        submission_release(prior);
         s->predecessor = NULL;
     }
     int completed = s->status == 0;
@@ -1173,19 +1211,24 @@ static int complete_submission(struct gpu_completion_worker *worker, struct gpu_
             s->matrix_content.evidence = tiled_groups ? matrix_admitted : matrix_rejected;
     }
     submission_detach(s, completed, completed ? measured_end : 0);
-    int retained = 0;
-    if (completed) {
+    linea_park_lock(&s->park);
+    struct gpu_submission *successor = s->successor;
+    s->successor = NULL;
+    *retained = 0;
+    /* A queued successor inherits this worker before the slot can become
+     * available to unrelated work. Publishing done and choosing that path
+     * share the same lock as the successor handoff. */
+    if (!successor && completed) {
         if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-        retained = !atomic_load(&d->terminal) && d->idle_worker == NULL;
-        if (retained) d->idle_worker = worker;
+        *retained = !atomic_load(&d->terminal) && d->idle_worker == NULL;
+        if (*retained) d->idle_worker = worker;
         if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     }
-    linea_park_lock(&s->park);
     s->done = 1;
     linea_unpark(&s->park);
     linea_park_unlock(&s->park);
     submission_release(s);
-    return retained;
+    return successor;
 }
 
 static void *submission_complete(void *argument) {
@@ -1196,15 +1239,17 @@ static void *submission_complete(void *argument) {
         struct gpu_submission *s = worker->job;
         worker->job = NULL;
         linea_park_unlock(&worker->park);
-        if (!s || !complete_submission(worker, s)) break;
+        int retained = 0;
+        while (s) s = complete_submission(worker, s, &retained);
+        if (!retained) break;
     }
     linea_park_destroy(&worker->park);
     free(worker);
     return NULL;
 }
 
-/* Reserve an idle worker or create one before queuing commands. Each pending
- * submission has its own waiter, including independent arena submissions. */
+/* Reserve an idle worker or create one before queuing independent commands.
+ * A dependent chain hands its worker from one queued submission to the next. */
 static int acquire_completion_worker(struct gpu_device *d, struct gpu_completion_worker **result) {
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     if (atomic_load(&d->terminal)) {
@@ -1316,10 +1361,10 @@ static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsign
         p = NULL;
     }
     if (!p) {
-        const uint64_t started = matrix_time();
+        const uint64_t started = execution_time();
         result = make_pipeline(d, image, image_bytes, entry, &p);
         if (result == VK_SUCCESS) {
-            const uint64_t finished = started ? matrix_time() : 0;
+            const uint64_t finished = started ? execution_time() : 0;
             if (finished > started) p->creation_ns = finished - started;
             if (d->next_pipeline_identity != ULONG_MAX) p->identity = ++d->next_pipeline_identity;
             evicted = d->pipelines[d->next_pipeline];
@@ -1575,8 +1620,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     /* Overlapping submissions invalidate the current timing observation.
      * Publishing a write also separates the new input contents, even if
      * the submission later fails or reuses the same allocation. */
-    d->matrix_sample = NULL;
-    d->workgroup_sample = NULL;
+    d->execution_sample = NULL;
     b->content_identity = 0;
     s->result_identity = buffer_content_identity(d, b);
     for (unsigned i = 0; i < 3; ++i) {
@@ -1595,25 +1639,18 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     struct gpu_completion_worker *worker;
 #define GPU_CHECK(expr) do { r = (expr); if (r != VK_SUCCESS) { if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d); error = gpu_error(r); goto fail; } } while (0)
     const int can_classify = classified;
+    const struct gpu_launch *ordinary_launch = launch;
+    struct gpu_pipeline *ordinary = NULL;
     classified = 0;
     if (!groups) goto enqueue_worker;
     GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, launch->entry, &s->kernel));
     if (legal_count > 1) {
         const unsigned choice = workgroup_plan_begin(s, logical_columns, grid_rows, legal, legal_count);
         if (choice != legal[0]) {
-            struct gpu_pipeline *alternative;
-            r = acquire_pipeline(d, kernel.image, kernel.bytes, launches[choice].entry, &alternative);
-            if (r == VK_ERROR_DEVICE_LOST) { device_mark_lost(d); goto fail; }
-            if (r == VK_SUCCESS) {
-                pipeline_release(d, s->kernel);
-                s->kernel = alternative;
-                launch = &launches[choice];
-            } else {
-                if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-                workgroup_plan_finish(s, 0);
-                s->workgroup_started = 0;
-                if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
-            }
+            ordinary = s->kernel;
+            s->kernel = NULL;
+            launch = &launches[choice];
+            GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, launch->entry, &s->kernel));
         }
     }
     classified = can_classify && matrix_plan_begin(s, push_words, kernel.matrix_minimum);
@@ -1669,9 +1706,23 @@ prepare:
         GPU_CHECK(d->api.CreateFence(d->logical, &fence_info, NULL, &fence));
         s->recording.fence = fence;
     }
-enqueue_worker:
-    status = acquire_completion_worker(d, &worker);
-    if (status != 0) { error = -status; goto fail; }
+enqueue_worker:;
+    int follows_pending = 0;
+    if (predecessor) {
+        linea_park_lock(&predecessor->park);
+        follows_pending = !predecessor->done;
+        if (!follows_pending) linea_park_unlock(&predecessor->park);
+        else if (predecessor->successor) {
+            linea_park_unlock(&predecessor->park);
+            error = -EBUSY;
+            goto fail;
+        }
+    }
+    if (!follows_pending) {
+        status = acquire_completion_worker(d, &worker);
+        if (status != 0) { error = -status; goto fail; }
+    }
+    if (ordinary) pipeline_release(d, ordinary);
     s->references = 2;
     r = VK_SUCCESS;
     if (groups) {
@@ -1682,6 +1733,17 @@ enqueue_worker:
             d->api.QueueSubmit(d->queue, 1, &submit, s->recording.fence);
         if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d);
         if (pthread_mutex_unlock(&d->queue_lock) != 0) abort();
+    }
+    if (follows_pending) {
+        /* No successor becomes visible until its fence has been accepted by
+         * the queue. On failure the predecessor remains owned by the caller. */
+        if (r == VK_SUCCESS) predecessor->successor = s;
+        linea_park_unlock(&predecessor->park);
+        if (r == VK_SUCCESS) return (long)(uintptr_t)s;
+        s->references = 1;
+        submission_detach(s, 0, 0);
+        submission_release(s);
+        return gpu_error(r);
     }
     if (r != VK_SUCCESS) s->status = gpu_error(r);
     linea_park_lock(&worker->park);
@@ -1695,14 +1757,21 @@ enqueue_worker:
 fail:
     /* No command was submitted on this path. The ordinary plan can still
      * use the existing input and output reservation if optional setup failed. */
-    if (classified && !atomic_load(&d->terminal)) {
+    if ((classified || ordinary) && !atomic_load(&d->terminal)) {
         classified = 0;
-        matrix_plan_cancel(s);
+        execution_cancel_measurement(s);
         recording_destroy(d, &s->recording);
         s->recording = (struct gpu_recording){0};
         discard_classified_resources(s);
+        if (ordinary) {
+            pipeline_release(d, s->kernel);
+            s->kernel = ordinary;
+            ordinary = NULL;
+            launch = ordinary_launch;
+        }
         goto prepare;
     }
+    if (ordinary) pipeline_release(d, ordinary);
     submission_detach(s, 0, 0);
     submission_release(s);
     return error;
@@ -1812,7 +1881,7 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
     if (kind > LINEA_GPU_KERNEL_ZIP_WORDS || !(allowed_kinds & (1u << kind))) return -EINVAL;
     if (wide && (wide == wide_profiles || (flags & profiles) || (!typed && kind == LINEA_GPU_KERNEL_ZIP_WORDS)))
         return -EINVAL;
-    if ((converts || direct_f64) && (!typed || wide != LINEA_GPU_KERNEL_F64)) return -EINVAL;
+    if ((converts && !typed) || ((converts || direct_f64) && wide != LINEA_GPU_KERNEL_F64)) return -EINVAL;
     unsigned long input_bytes = wide ? 8 : 4, right_bytes = input_bytes, output_bytes = input_bytes;
     if (typed) {
         if ((kind != 0 && kind != 1 && kind != 2 && kind != LINEA_GPU_KERNEL_ZIP_WORDS) || payload >> 24 || (flags & LINEA_GPU_KERNEL_CLASSIFIED_MATRIX))
@@ -1825,7 +1894,7 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
             (!wide && (input_bytes == 8 || right_bytes == 8 || output_bytes == 8))) return -EINVAL;
     }
     if ((wide == LINEA_GPU_KERNEL_F64 && (!d->f64_native || (!direct_f64 && !d->shader_int64))) ||
-        (converts && d->float_mode != f32_native) ||
+        (converts && !d->f32_f64_native) ||
         (wide == LINEA_GPU_KERNEL_I64 && !d->shader_int64)) return -ENODEV;
     struct linea_gpu_image image = { kernel->image, kernel->bytes };
     uint32_t matrix_minimum = 0;
@@ -1900,7 +1969,7 @@ static long submit_uniform(unsigned long input, unsigned long output, struct gpu
     if (count > UINT32_MAX || (image.right_bytes == 4 && uniform_bits > UINT32_MAX) ||
         count > a->bytes / image.input_bytes || count > b->bytes / image.output_bytes) return -EINVAL;
     uint32_t push[4] = {0};
-    const uint32_t push_bytes = push_scalar_bits(push, count, uniform_bits, image.right_bytes, 0);
+    const uint32_t push_bytes = push_scalar_bits(push, count, uniform_bits, image.right_bytes, image.direct_f64);
     return gpu_dispatch(input, input, output, image, "linea_uniform", push, push_bytes,
                         ceil_div(count, gpu_workgroup_width), 0, predecessor);
 }

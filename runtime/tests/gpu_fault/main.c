@@ -72,9 +72,10 @@ struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapp
     unsigned dispatch_count, dispatch_sets[3], dispatch_pipelines[3], indirect_buffer, local_width;
     VkBufferUsageFlags usage;
 };
+enum { fake_object_limit = 16384, fake_allocation_limit = 8192 };
 struct fake_state {
-    struct object objects[256];
-    void *allocations[64];
+    struct object objects[fake_object_limit];
+    void *allocations[fake_allocation_limit];
     pthread_mutex_t *mutexes[8];
     unsigned next, live, cpu_live, cpu_calls, mutex_live, mutex_calls, attr_live;
     unsigned fail_cpu, fail_mutex, dlsym_calls, fail_symbol, thread_calls;
@@ -89,6 +90,7 @@ struct fake_state {
     int controls2_extension, fma_extension, enabled_controls2, enabled_fma;
     VkBool32 rte, preserve_special, preserve_denorm, controls2, fma32;
     VkBool32 float64, int64, rte64, preserve_special64, preserve_denorm64;
+    VkShaderFloatControlsIndependence denorm_independence, rounding_independence;
     VkBool32 enabled_float64, enabled_int64;
     uint32_t push_words[4], push_bytes;
     unsigned features_queries;
@@ -105,7 +107,8 @@ struct fake_state {
     int standard_only, pinned_only;
     int library_live, fail_loader, no_devices, unsuitable_device, no_queues, no_host_memory;
     int allow_completion, wait_entered, gpu_pending, partial_pipeline;
-    int selective_completion, fence_entered[256], fence_allowed[256];
+    int selective_completion, fence_entered[fake_object_limit], fence_allowed[fake_object_limit];
+    VkResult fence_results[fake_object_limit];
     int about_wait, cpu_progress, gpu_done;
     void *paused_free;
     int entered_free, release_free;
@@ -151,7 +154,7 @@ static void clean(void) {
     REQUIRE(!state.gpu_pending); unlock_state();
 }
 static unsigned acquired(unsigned kind, unsigned owner) {
-    lock_state(); unsigned id = state.next++; REQUIRE(id < 256);
+    lock_state(); unsigned id = state.next++; REQUIRE(id < fake_object_limit);
     state.objects[id].alive = 1; state.objects[id].kind = kind; state.objects[id].owner = owner; ++state.live;
     unlock_state(); return id;
 }
@@ -202,13 +205,13 @@ static void *test_calloc(size_t count, size_t bytes) {
     lock_state(); unsigned call = ++state.cpu_calls;
     if (state.fail_cpu && call == state.fail_cpu) { unlock_state(); return NULL; }
     void *value = calloc(count, bytes); REQUIRE(value != NULL);
-    unsigned i; for (i = 0; i < 64 && state.allocations[i]; ++i) {}
-    REQUIRE(i < 64); state.allocations[i] = value; ++state.cpu_live; unlock_state(); return value;
+    unsigned i; for (i = 0; i < fake_allocation_limit && state.allocations[i]; ++i) {}
+    REQUIRE(i < fake_allocation_limit); state.allocations[i] = value; ++state.cpu_live; unlock_state(); return value;
 }
 static void test_free(void *value) {
     if (!value) return;
-    lock_state(); unsigned i; for (i = 0; i < 64 && state.allocations[i] != value; ++i) {}
-    REQUIRE(i < 64);
+    lock_state(); unsigned i; for (i = 0; i < fake_allocation_limit && state.allocations[i] != value; ++i) {}
+    REQUIRE(i < fake_allocation_limit);
     if (state.paused_free == value) {
         state.entered_free = 1;
         changed();
@@ -566,6 +569,46 @@ static void wide_dispatch(void) {
     clean();
 }
 
+static void joint_float_controls(void) {
+    const VkShaderFloatControlsIndependence independence[] = {
+        VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
+        VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY,
+        VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
+    };
+    for (size_t denorm = 0; denorm < 3; ++denorm) {
+        for (size_t rounding = 0; rounding < 3; ++rounding) {
+            for (unsigned preserving = 0; preserving < 2; ++preserving) {
+                reset();
+                state.device_version = state.loader_version = VK_API_VERSION_1_2;
+                state.float64 = state.rte64 = state.preserve_special64 = state.preserve_denorm64 = VK_TRUE;
+                state.rte = state.preserve_special = VK_TRUE;
+                state.preserve_denorm = preserving != 0;
+                state.denorm_independence = independence[denorm];
+                state.rounding_independence = independence[rounding];
+                const long d = device(), input = buffer(d), output = buffer(d);
+                const struct linea_gpu_kernel mixed = {
+                    image_words, sizeof(image_words), LINEA_GPU_KERNEL_F64 |
+                    LINEA_GPU_KERNEL_BINDING_WIDTHS | LINEA_GPU_KERNEL_F64_DIRECT |
+                    LINEA_GPU_KERNEL_MIXED_CONVERSION | UINT64_C(0x0008040400000000),
+                };
+                long job = linea_gpu_map((unsigned long)input, (unsigned long)output, (uintptr_t)&mixed, 1);
+                if (preserving) {
+                    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+                    linea_gpu_submission_drop((unsigned long)job);
+                } else REQUIRE(job == -ENODEV && state.queue_submits == 0);
+                const struct linea_gpu_kernel wide = {
+                    image_words, sizeof(image_words), LINEA_GPU_KERNEL_F64 | LINEA_GPU_KERNEL_F64_DIRECT | 1u,
+                };
+                job = linea_gpu_reduce((unsigned long)input, (unsigned long)output, (uintptr_t)&wide, 1, 0);
+                REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+                linea_gpu_submission_drop((unsigned long)job);
+                owners(d, input, output, 0);
+                clean();
+            }
+        }
+    }
+}
+
 static void empty_wide_arena(void) {
     reset();
     state.int64 = VK_TRUE;
@@ -816,26 +859,26 @@ static void matrix_ready_policy_expires_on_observed_change(void) {
     struct gpu_matrix_plan *plan = &device_state->matrix_plans[0];
     for (unsigned ready = 0; ready < matrix_plan_trials; ++ready)
         measured_matrix(input, input, output, 16, 16, 16, 2);
-    REQUIRE(plan->validations == 1 && plan->classified);
-    for (unsigned repeat = 1; repeat < matrix_plan_samples; ++repeat) {
-        plan->until_validation = matrix_plan_trials - 1;
+    REQUIRE(plan->policy.validations == 1 && plan->policy.winner);
+    for (unsigned repeat = 1; repeat < execution_samples; ++repeat) {
+        plan->policy.until_validation = matrix_plan_trials - 1;
         measured_matrix(input, input, output, 16, 16, 16, 2);
     }
-    REQUIRE(plan->validations == 0 && plan->classified);
+    REQUIRE(plan->policy.validations == 0 && plan->policy.winner);
     /* Ordinary timing variation can leave the narrow original range
      * while the selected recording still has a measured advantage. */
     state.classified_ns = 60;
-    for (unsigned repeat = 0; repeat < matrix_plan_samples; ++repeat) {
-        plan->until_validation = matrix_plan_trials - 1;
+    for (unsigned repeat = 0; repeat < execution_samples; ++repeat) {
+        plan->policy.until_validation = matrix_plan_trials - 1;
         measured_matrix(input, input, output, 16, 16, 16, 2);
     }
-    REQUIRE(plan->trials == matrix_plan_trials && plan->classified);
+    REQUIRE(plan->policy.trials == matrix_plan_trials && plan->policy.winner);
     state.classified_ns = 150;
-    for (unsigned repeat = 0; repeat < matrix_plan_samples; ++repeat) {
-        plan->until_validation = matrix_plan_trials - 1;
+    for (unsigned repeat = 0; repeat < execution_samples; ++repeat) {
+        plan->policy.until_validation = matrix_plan_trials - 1;
         measured_matrix(input, input, output, 16, 16, 16, 2);
     }
-    REQUIRE(plan->trials == 0);
+    REQUIRE(plan->policy.trials == 0);
     for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
         measured_matrix(input, input, output, 16, 16, 16, (trial % 2) * 2);
     measured_matrix(input, input, output, 16, 16, 16, 0);
@@ -891,7 +934,7 @@ static void matrix_training_recovers_after_rejections(void) {
         measured_matrix(input, input, output, 16, 16, 16, 0);
         linea_gpu_buffer_drop((unsigned long)input);
     }
-    REQUIRE(plan->trials == 0 && plan->skip > 0);
+    REQUIRE(plan->policy.trials == 0 && plan->skip > 0);
     const unsigned skipped = plan->skip;
     for (unsigned trial = 0; trial < skipped + matrix_plan_trials; ++trial) {
         long input = linea_gpu_buffer_new((unsigned long)d, bytes);
@@ -900,7 +943,7 @@ static void matrix_training_recovers_after_rejections(void) {
         measured_matrix(input, input, output, 16, 16, 16, indirect);
         linea_gpu_buffer_drop((unsigned long)input);
     }
-    REQUIRE(plan->trials == matrix_plan_trials && plan->classified);
+    REQUIRE(plan->policy.trials == matrix_plan_trials && plan->policy.winner);
     /* A calibrated shape also backs off after a sustained stream with
      * newly rejected inputs, then retries without forgetting its timing. */
     state.classifier_reject = 1;
@@ -911,7 +954,7 @@ static void matrix_training_recovers_after_rejections(void) {
         measured_matrix(input, input, output, 16, 16, 16, 2);
         linea_gpu_buffer_drop((unsigned long)input);
     }
-    REQUIRE(plan->trials == matrix_plan_trials && plan->classified && plan->skip > 0);
+    REQUIRE(plan->policy.trials == matrix_plan_trials && plan->policy.winner && plan->skip > 0);
     const unsigned cooling = plan->skip;
     state.classifier_reject = 0;
     for (unsigned trial = 0; trial <= cooling; ++trial) {
@@ -920,7 +963,7 @@ static void matrix_training_recovers_after_rejections(void) {
         measured_matrix(input, input, output, 16, 16, 16, trial == cooling ? 2 : 0);
         linea_gpu_buffer_drop((unsigned long)input);
     }
-    REQUIRE(plan->trials == matrix_plan_trials && plan->classified && plan->misses == 0);
+    REQUIRE(plan->policy.trials == matrix_plan_trials && plan->policy.winner && plan->misses == 0);
     owners(d, output, 0, 0);
     clean();
 }
@@ -954,7 +997,7 @@ static void matrix_evidence_across_submissions(void) {
         struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
         measured_matrix(work.left, work.right, work.output, 16, 16, 16, 0);
         struct gpu_matrix_plan *plan = &device_state->matrix_plans[0];
-        REQUIRE(plan->trials == 1);
+        REQUIRE(plan->policy.trials == 1);
         struct gpu_matrix_contents observed = {
             .key = plan->key,
             .left = ((struct gpu_buffer *)(uintptr_t)work.left)->content_identity,
@@ -990,7 +1033,7 @@ static void matrix_evidence_across_submissions(void) {
         REQUIRE(pthread_join(matrix_thread, NULL) == 0 && work.job > 0);
         REQUIRE(linea_gpu_wait((unsigned long)work.job) == 0);
         linea_gpu_submission_drop((unsigned long)work.job);
-        REQUIRE(plan->trials == 1);
+        REQUIRE(plan->policy.trials == 1);
         const struct gpu_matrix_contents *known = matrix_find_contents(device_state, observed);
         if (written) REQUIRE(!known);
         else REQUIRE(known && known->evidence == matrix_rejected);
@@ -1100,8 +1143,7 @@ static void classified_matrix(void) {
         device_state->matrix_plans[0] = (struct gpu_matrix_plan){
             .key = { .pipeline = 1, .rows = 512, .inner = 512, .columns = 512,
                      .minimum = matrix_fixture_minimum },
-            .trials = matrix_plan_trials,
-            .classified = 1,
+            .policy = { .trials = matrix_plan_trials, .winner = 1 },
         };
         unsigned cpu = state.cpu_live, handles = state.live;
         if (failures[i].fail) inject(failures[i].fail, failures[i].nth);
@@ -1118,7 +1160,7 @@ static void classified_matrix(void) {
             else {
                 unsigned cached = i == 2 ? 1 : (i == 3 ? 2 : 3);
                 dispatch_clean(cpu + cached + 1, handles + 3 * cached + 5);
-                REQUIRE(device_state->matrix_plans[0].classified);
+                REQUIRE(device_state->matrix_plans[0].policy.winner);
             }
         }
         owners(d, a, c, 0); clean();
@@ -1772,6 +1814,112 @@ static void calibrated_workgroup_width(void) {
     }
 }
 
+static unsigned run_workgroup_job(long input, long output) {
+    const struct linea_gpu_kernel kernel = {
+        image_words, sizeof(image_words), LINEA_GPU_KERNEL_WORKGROUP_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID
+    };
+    long job = linea_gpu_map((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel, 1);
+    REQUIRE(job > 0 && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    return state.launched_width;
+}
+
+static void workgroup_reconsiders_measured_changes(void) {
+    reset();
+    state.plan_clock = 1;
+    state.max_local_width = 128;
+    state.local_ns[0] = 90; state.local_ns[1] = 60; state.local_ns[2] = 15;
+    long d = device(), input = buffer(d), output = buffer(d);
+    const unsigned widths[] = {64, 32, 128};
+    for (unsigned i = 0; i < 12; ++i) REQUIRE(run_workgroup_job(input, output) == widths[i % 3]);
+    state.local_ns[2] = 70;
+    for (unsigned i = 0; i < 36; ++i) REQUIRE(run_workgroup_job(input, output) == 128);
+    for (unsigned i = 0; i < 12; ++i) REQUIRE(run_workgroup_job(input, output) == widths[i % 3]);
+    REQUIRE(run_workgroup_job(input, output) == 32);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void workgroup_screens_unrecoverable_preparation(void) {
+    reset();
+    state.plan_clock = 1;
+    state.max_local_width = 128;
+    state.local_ns[0] = 10; state.local_ns[1] = 5; state.local_ns[2] = 1;
+    state.matrix_pipeline_ns = 240;
+    long d = device(), input = buffer(d), output = buffer(d);
+    inject("CreateComputePipelines", UINT_MAX);
+    for (unsigned i = 0; i < 64; ++i) REQUIRE(run_workgroup_job(input, output) == 64);
+    REQUIRE(state.named_calls == 1);
+    state.local_ns[0] = 90;
+    for (unsigned i = 0; i < 3; ++i) (void)run_workgroup_job(input, output);
+    REQUIRE(state.named_calls > 1);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void workgroup_overlap_discards_timing(void) {
+    const struct linea_gpu_kernel kernel = {
+        image_words, sizeof(image_words), LINEA_GPU_KERNEL_WORKGROUP_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID
+    };
+    reset();
+    state.plan_clock = 1;
+    state.max_local_width = 128;
+    state.local_ns[0] = 90; state.local_ns[1] = 60; state.local_ns[2] = 15;
+    long d = device(), input = buffer(d), output = buffer(d), separate = buffer(d);
+    REQUIRE(run_workgroup_job(input, output) == 64);
+    lock_state();
+    state.allow_completion = 0;
+    unlock_state();
+    long measured = linea_gpu_map((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel, 1);
+    REQUIRE(measured > 0 && state.launched_width == 32);
+    long overlap = linea_gpu_submit((unsigned long)input, (unsigned long)separate,
+        image_words, sizeof(image_words), 1);
+    REQUIRE(overlap > 0);
+    lock_state();
+    state.allow_completion = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)measured) == 0);
+    REQUIRE(linea_gpu_wait((unsigned long)overlap) == 0);
+    linea_gpu_submission_drop((unsigned long)measured);
+    linea_gpu_submission_drop((unsigned long)overlap);
+    REQUIRE(run_workgroup_job(input, output) == 32);
+    owners(d, input, output, separate);
+    clean();
+}
+
+static void workgroup_optional_preparation(void) {
+    const struct linea_gpu_kernel kernel = {
+        image_words, sizeof(image_words), LINEA_GPU_KERNEL_WORKGROUP_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID
+    };
+    const char *stages[] = {"CreateComputePipelines", "AllocateDescriptorSets", "BeginCommandBuffer",
+                           "EndCommandBuffer", "CreateFence", "QueueSubmit", "EndCommandBuffer"};
+    for (unsigned i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
+        reset();
+        state.plan_clock = 1;
+        state.max_local_width = 128;
+        state.local_ns[0] = 90; state.local_ns[1] = 60; state.local_ns[2] = 15;
+        long d = device(), input = buffer(d), output = buffer(d);
+        REQUIRE(run_workgroup_job(input, output) == 64);
+        const unsigned submits = state.queue_submits;
+        inject(stages[i], 1);
+        if (i == 6) state.fail_result = VK_ERROR_DEVICE_LOST;
+        long job = linea_gpu_map((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel, 1);
+        if (i >= 5) {
+            REQUIRE(job == (i == 5 ? -ENOMEM : -EIO));
+            REQUIRE(state.named_calls == 1 && state.queue_submits == submits);
+        } else {
+            REQUIRE(job > 0 && state.launched_width == 64);
+            REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+            REQUIRE(state.queue_submits == submits + 1);
+            linea_gpu_submission_drop((unsigned long)job);
+            REQUIRE(run_workgroup_job(input, output) == 32);
+        }
+        owners(d, input, output, 0);
+        clean();
+    }
+}
+
 static void dependent_submission(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
     for (unsigned loss = 0; loss < 2; ++loss) {
@@ -1791,12 +1939,11 @@ static void dependent_submission(void) {
 
         struct timespec end = deadline();
         lock_state();
-        while (!state.fence_entered[before] || !state.fence_entered[after]) wait_changed(&end);
-        REQUIRE(state.queue_submits == 2);
+        while (!state.fence_entered[before]) wait_changed(&end);
+        REQUIRE(state.queue_submits == 2 && state.thread_calls == 1 && !state.fence_entered[after]);
+        REQUIRE(state.objects[after].pending);
         state.fence_allowed[after] = 1;
-        changed();
-        while (state.objects[after].pending) wait_changed(&end);
-        if (loss) state.wait_result = VK_ERROR_DEVICE_LOST;
+        if (loss) state.fence_results[before] = VK_ERROR_DEVICE_LOST;
         state.fence_allowed[before] = 1;
         changed();
         unlock_state();
@@ -1805,6 +1952,103 @@ static void dependent_submission(void) {
         linea_gpu_submission_drop((unsigned long)second);
         owners(d, input, output, 0);
         clean();
+    }
+}
+
+static uint64_t dependent_test_time(void) {
+    struct timespec now;
+    REQUIRE(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
+static void *drop_dependent_chain(void *argument) {
+    linea_gpu_submission_drop((unsigned long)(uintptr_t)argument);
+    return NULL;
+}
+
+static void long_dependent_chains(int report) {
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    const unsigned lengths[] = {2, 16, 128, 1024};
+    for (unsigned size = 0; size < sizeof(lengths) / sizeof(*lengths); ++size) {
+        const unsigned count = lengths[size];
+        for (unsigned scenario = 0; scenario < 5; ++scenario) {
+            reset();
+            state.selective_completion = 1;
+            long d = device();
+            long arena = linea_gpu_arena_new((unsigned long)d, 512 * 1024);
+            REQUIRE(arena > 0);
+            long input = linea_gpu_arena_buffer_new((unsigned long)arena, 4);
+            REQUIRE(input > 0);
+            long job = 0;
+            unsigned fences[1024];
+            const uint64_t started = dependent_test_time();
+            for (unsigned stage = 0; stage < count; ++stage) {
+                long output = linea_gpu_buffer_sized_like((unsigned long)input, 4);
+                REQUIRE(output > 0);
+                if (scenario == 4 && stage == count - 1) {
+                    inject("QueueSubmit", 1);
+                    REQUIRE(linea_gpu_map_after((unsigned long)job, (unsigned long)input, (unsigned long)output,
+                        (uintptr_t)&kernel, 1, 0, 0) == -ENOMEM);
+                    break;
+                }
+                job = stage == 0 ? linea_gpu_map((unsigned long)input, (unsigned long)output,
+                    (uintptr_t)&kernel, 1) : linea_gpu_map_after((unsigned long)job, (unsigned long)input,
+                    (unsigned long)output, (uintptr_t)&kernel, 1, 0, 0);
+                REQUIRE(job > 0);
+                fences[stage] = ID(((struct gpu_submission *)(uintptr_t)job)->recording.fence);
+                linea_gpu_buffer_drop((unsigned long)input);
+                input = output;
+            }
+            const uint64_t prepared = dependent_test_time();
+            unsigned submitted = scenario == 4 ? count - 1 : count;
+            lock_state();
+            REQUIRE(state.thread_calls == 1);
+            REQUIRE(state.queue_submits == submitted && state.gpu_pending == (int)submitted);
+            unsigned resources = state.live, allocations = state.cpu_live;
+            unlock_state();
+
+            /* An unrelated fence must remain waitable with the chain head held. */
+            long other_input = buffer(d), other_output = buffer(d);
+            long independent = linea_gpu_map((unsigned long)other_input, (unsigned long)other_output, (uintptr_t)&kernel, 1);
+            REQUIRE(independent > 0);
+            const unsigned other_fence = ID(((struct gpu_submission *)(uintptr_t)independent)->recording.fence);
+            lock_state();
+            REQUIRE(state.thread_calls == 2);
+            state.fence_allowed[other_fence] = 1;
+            changed();
+            unlock_state();
+            REQUIRE(linea_gpu_wait((unsigned long)independent) == 0);
+            linea_gpu_submission_drop((unsigned long)independent);
+            owners(d, other_input, other_output, 0);
+            uint32_t contents = 0;
+            REQUIRE(linea_gpu_buffer_read((unsigned long)input, &contents, sizeof(contents)) == -EBUSY);
+            linea_gpu_buffer_drop((unsigned long)input);
+
+            pthread_t abandon;
+            if (scenario == 3)
+                REQUIRE(pthread_create(&abandon, NULL, drop_dependent_chain, (void *)(uintptr_t)job) == 0);
+            lock_state();
+            if (scenario == 1 || scenario == 2)
+                state.fence_results[fences[scenario == 1 ? 0 : submitted - 1]] = VK_ERROR_DEVICE_LOST;
+            for (unsigned stage = 0; stage < submitted; ++stage) state.fence_allowed[fences[stage]] = 1;
+            changed();
+            unlock_state();
+            if (scenario == 3) {
+                linea_gpu_arena_drop((unsigned long)arena);
+                REQUIRE(pthread_join(abandon, NULL) == 0);
+            } else {
+                long expected = scenario == 1 || scenario == 2 ? -EIO : 0;
+                REQUIRE(linea_gpu_wait((unsigned long)job) == expected);
+                REQUIRE(linea_gpu_arena_reset((unsigned long)arena) == expected);
+                linea_gpu_arena_drop((unsigned long)arena);
+                linea_gpu_submission_drop((unsigned long)job);
+            }
+            clean();
+            if (report && scenario == 0)
+                printf("Dependent stages %u: 1 chain worker, %u Vulkan objects, %u host allocations, %.3f ms enqueue, %.3f ms settlement\n",
+                    count, resources, allocations, (double)(prepared - started) / 1e6,
+                    (double)(dependent_test_time() - prepared) / 1e6);
+        }
     }
 }
 
@@ -2177,6 +2421,8 @@ static void reuse_stress(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--joint-float-controls")) { joint_float_controls(); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "--dependent-chains")) { long_dependent_chains(1); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--arena-alias")) { arena_alias_pins(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--arena-orders")) { arena_independent_completion(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--arena-fatal")) { fatal_fence_policy(argv[0], 1); return 0; }
@@ -2214,12 +2460,17 @@ int main(int argc, char **argv) {
     matrix_training_recovers_after_rejections();
     matrix_planning();
     matrix_evidence_across_submissions();
+    calibrated_workgroup_width();
+    workgroup_screens_unrecoverable_preparation();
+    workgroup_reconsiders_measured_changes();
+    workgroup_optional_preparation();
+    workgroup_overlap_discards_timing();
     dependent_submission();
     dependent_submission_empty_and_refused();
-    calibrated_workgroup_width();
+    long_dependent_chains(0);
     reuse_stress();
     if (!stress_only) {
-        float_images(); fma_images(); wide_images(); wide_dispatch(); empty_wide_arena(); classified_matrix();
+        float_images(); fma_images(); wide_images(); wide_dispatch(); joint_float_controls(); empty_wide_arena(); classified_matrix();
         pipeline_reuse();
         result_buffer_reuse();
         pending_result_buffer();
