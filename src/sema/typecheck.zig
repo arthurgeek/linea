@@ -42659,9 +42659,11 @@ fn typingAsPrelude(gpa: std.mem.Allocator, text: []const u8, sink: *Sink) !struc
     return .{ .ast = ast, .res = res, .typing = typing };
 }
 
+// Resolution sees an ordinary module. typingAsPrelude supplies its tuple
+// identity to the checker after resolution for tests of positional literals.
 const own_tuple2 =
     \\@copyable
-    \\pub struct Tuple2[A, B] { 0: A, 1: B }
+    \\pub struct Tuple2[A, B] { first: A, second: B }
     \\
 ;
 
