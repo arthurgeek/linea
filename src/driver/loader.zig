@@ -7636,6 +7636,19 @@ test "a sanitized module instruments every function it defines and only then" {
     }
 }
 
+// These fixtures load custom standard-library sources as the owning root so
+// the embedded copies are not used. Give the retained prefix the identity it
+// has when the loader reads the standard library as a dependency.
+fn identifyStandardLibraryFixture(gpa: std.mem.Allocator, program: *Program) !void {
+    const modules = try gpa.dupe(Module, program.modules);
+    for (modules) |*module| {
+        try testing.expect(module.library);
+        module.root = standard_root;
+    }
+    program.modules = modules;
+    program.kind = .library;
+}
+
 test "checked unused library delegation resumes generic indexing and traversal" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -7671,8 +7684,7 @@ test "checked unused library delegation resumes generic indexing and traversal" 
         false,
         .borrow,
     );
-    prefix.sources.program.kind = .library;
-    for (prefix.sources.program.modules) |module| try testing.expect(module.library);
+    try identifyStandardLibraryFixture(sources_gpa, &prefix.sources.program);
     prefix.resolved = try @import("../sema/resolve.zig").resolveLibraryPrefix(gpa, &prefix.sources.program, &prefix.sources.interner, &library_sink);
     defer prefix.resolved.deinit();
     prefix.checked = try @import("../sema/typecheck.zig").typecheckLibraryPrefix(gpa, &prefix.resolved.result.expanded, &prefix.resolved.result.resolution, &library_sink);
@@ -8408,8 +8420,7 @@ test "slow: checked construction derives survive library reuse and fallback" {
         false,
         .borrow,
     );
-    prefix.sources.program.kind = .library;
-    for (prefix.sources.program.modules) |module| try testing.expect(module.library);
+    try identifyStandardLibraryFixture(sources_gpa, &prefix.sources.program);
     prefix.resolved = try @import("../sema/resolve.zig").resolveLibraryPrefix(gpa, &prefix.sources.program, &prefix.sources.interner, &library_sink);
     defer prefix.resolved.deinit();
     prefix.checked = try @import("../sema/typecheck.zig").typecheckLibraryPrefix(gpa, &prefix.resolved.result.expanded, &prefix.resolved.result.resolution, &library_sink);
