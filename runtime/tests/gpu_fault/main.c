@@ -2737,7 +2737,7 @@ static void pipeline_chooses_measured_materialization(void) {
     const unsigned long stages[][9] = {
         {2, (uintptr_t)&reduce, UINT32_C(0x3f800000), 0, 0, 0, 0, (uintptr_t)&map, (uintptr_t)&reduce},
     };
-    const unsigned long different_seed[][9] = {
+    unsigned long different_seed[][9] = {
         {2, (uintptr_t)&reduce, UINT32_C(0x40000000), 0, 0, 0, 0, (uintptr_t)&map, (uintptr_t)&reduce},
     };
     reset();
@@ -2756,9 +2756,14 @@ static void pipeline_chooses_measured_materialization(void) {
     pipeline_release(device_state, cached);
     const long input = linea_gpu_arena_buffer_new((unsigned long)arena, 65 * sizeof(uint32_t));
     REQUIRE(input > 0);
-    for (unsigned trial = 0; trial < 8; ++trial) REQUIRE(measured_pipeline(input, stages, 65) == 1 + trial % 2);
+    /* Train on a stream in which every invocation uses a different seed. */
+    for (unsigned trial = 0; trial < 8; ++trial) {
+        different_seed[0][2] = UINT32_C(0x40000000) + trial;
+        REQUIRE(measured_pipeline(input, different_seed, 65) == 1 + trial % 2);
+        REQUIRE(state.push_words[1] == different_seed[0][2]);
+    }
     REQUIRE(measured_pipeline(input, stages, 65) == 2);
-    REQUIRE(measured_pipeline(input, different_seed, 65) == 1);
+    REQUIRE(state.push_words[1] == stages[0][2]);
 
     /* Replace the matching materialized scratch with two other capacities
      * before making a new allocation attempt fail. */

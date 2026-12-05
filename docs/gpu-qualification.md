@@ -3834,6 +3834,30 @@ and 6.850 → 6.072 ms for 1,048,576. CPU qualification ran concurrently.
 The small-case trial ranges overlapped and the large-case absolute timings
 varied, so the timings are exploratory.
 
+Another paired M1 Pro probe gave the same deferred reduction a different
+seed on every call. The mapper added its Float32 input to a zero accumulator
+16 times and the reducer added the mapped results in source order. The
+resident input held 0.5 in every position. Invocation `i` used seed
+`Float32(i)` and checked the downloaded bits against
+`Float32(8 * elements + i)`. Both binaries used the compiler at `a90e2b38`
+with `-O3 --check-storage`. One linked that revision's runtime and the
+other linked the runtime that shares timing history across pushed scalar
+values. Three process pairs alternated order. Each process ran 48 warmups
+and 24 timed calls per length. Preparation, submission and completion were
+timed, and all 432 timed results matched the expected bits.
+
+| Elements | Timing keyed by seed (ms) | Shared timing history (ms) |
+| ---: | ---: | ---: |
+| 73 | 0.312 | 0.308 |
+| 65,539 | 2.944 | 0.453 |
+| 1,048,576 | 41.553 | 2.596 |
+
+These are medians of process medians. At 1,048,576 elements, the trial
+medians were 41.545–41.562 ms before the change and 2.505–2.600 ms afterward.
+The fault suite separately checks that the planner trains across distinct
+seeds, selects the faster materialized recording and pushes the actual seed
+on every invocation.
+
 On the M1 Pro with MoltenVK, `bench/gpu_deferred.lin` alternated
 eager-dependent and deferred map chains over the same resident Float32
 input. Each case used four warmups and 15 measured runs for each form.

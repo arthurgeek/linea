@@ -3279,6 +3279,12 @@ retry the ordinary recording and back off the failing candidate for a
 bounded number of eligible requests. Timing samples still require isolated
 execution.
 
+Deferred timing history follows the admitted stage sequence, shader identities
+and shapes. Right operands, uniform values and reduction seeds are bound for
+each request. A stream can develop a timing history while changing these
+values, and periodic candidate measurements account for changes in their
+execution cost.
+
 A separate cache keeps up to sixteen input-generation pairs. Classifier
 rejections dispatch regular execution for those generations, and host
 writes, device writes and storage reuse advance the generation. Repeated

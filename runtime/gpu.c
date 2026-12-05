@@ -2571,7 +2571,7 @@ static int pipeline_matches(const struct gpu_pipeline_policy *entry, const struc
     if (entry->length != length || entry->elements != count || entry->alternatives != alternatives) return 0;
     for (unsigned i = 0; i < length; ++i) {
         const struct gpu_pipeline_stage *a = &entry->stages[i], *b = &stages[i];
-        if (a->kind != b->kind || a->kernel != b->kernel || a->scalar_bits != b->scalar_bits ||
+        if (a->kind != b->kind || a->kernel != b->kernel ||
             a->map_kernel != b->map_kernel || a->combine_kernel != b->combine_kernel ||
             a->rows != b->rows || a->inner != b->inner || a->columns != b->columns) return 0;
     }
@@ -2639,7 +2639,10 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
 
         for (unsigned i = 0; i < length; ++i) {
             entry->stages[i] = stages[i];
+            /* Bindings and push values belong to the request. They do not
+             * change the recorded shader choices or their preparation cost. */
             entry->stages[i].right = 0;
+            entry->stages[i].scalar_bits = 0;
         }
     }
     if (entry) {
