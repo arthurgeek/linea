@@ -2,7 +2,7 @@
 // it continues the argument with a selection, as it would outside the list.
 // The selection's own arguments are read, so a mistake in them is reported,
 // and so is one in the argument after it.
-fn f(_a: UInt8, _b: UInt8) -> UInt8 {
+fn f(_: UInt8, _: UInt8) -> UInt8 {
     0
 }
 

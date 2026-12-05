@@ -1,6 +1,6 @@
 // `Nope` names nothing, so no literal typed by it says what its fields hold.
 // Each field's value is still checked on its own.
-fn take(_given: Nope) -> UInt8 {
+fn take(_: Nope) -> UInt8 {
     0
 }
 

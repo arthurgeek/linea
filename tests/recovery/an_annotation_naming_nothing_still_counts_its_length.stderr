@@ -1,8 +1,8 @@
 error[N-Undefined]: undefined name `Nope`
- --> tests/recovery/an_annotation_naming_nothing_still_counts_its_length.lin:3:18
+ --> tests/recovery/an_annotation_naming_nothing_still_counts_its_length.lin:3:13
   |
-3 | fn take(_given: [Nope; 2]) -> UInt8 {
-  |                  ^^^^ no type with this name is declared here
+3 | fn take(_: [Nope; 2]) -> UInt8 {
+  |             ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
  --> tests/recovery/an_annotation_naming_nothing_still_counts_its_length.lin:8:13
   |
