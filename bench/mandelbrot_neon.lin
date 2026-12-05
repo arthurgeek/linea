@@ -37,7 +37,16 @@ where requires(columns <= tile_width) {
     }
 }
 
-fn direct_rows(inout output: mem.View[UInt32], axes: FrameAxes, width: UInt64, first: UInt64, count: UInt64) -> TileTiming {
+fn direct_full_tile(real: RealTile, imaginary: Float32, inout destination: mem.View[UInt32], start: UInt64) {
+    for x in UInt64(0)..tile_width {
+        destination[start + x] = visible_color(real[x], imaginary)
+    }
+}
+
+@derive(Equatable)
+enum RowOutput { TileCopy, Dynamic, FixedFullTiles }
+
+fn direct_rows(inout output: mem.View[UInt32], axes: FrameAxes, width: UInt64, first: UInt64, count: UInt64, mode: RowOutput) -> TileTiming {
     for row in UInt64(0)..count {
         let imaginary = axes.imaginary[first + row]
         for tile in UInt64(0)..axes.real.length() {
@@ -48,26 +57,31 @@ fn direct_rows(inout output: mem.View[UInt32], axes: FrameAxes, width: UInt64, f
             } else {
                 tile_width
             }
-            direct_tile(axes.real[tile].real, imaginary, &output, row * width + column, columns)
+            let start = row * width + column
+            if mode == .FixedFullTiles && columns == tile_width {
+                direct_full_tile(axes.real[tile].real, imaginary, &output, start)
+            } else {
+                direct_tile(axes.real[tile].real, imaginary, &output, start, columns)
+            }
         }
     }
     TileTiming { shade_ns = 0, store_ns = 0 }
 }
 
-fn scoped_host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, batches: UInt64, direct: Bool, on: io.Io) {
+fn scoped_host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, batches: UInt64, mode: RowOutput, on: io.Io) {
     let kernel = FrameKernel { uniform_limit = false, periodic = false, profile = false }
     with_cpu_axes(
         axes,
         true,
-        inout [inout output, size, batches, kernel, on, direct] |coordinates| {
+        inout [inout output, size, batches, kernel, on, mode] |coordinates| {
             let length = output.length()
-            var draw = inout [read coordinates, size, batches, kernel, on, direct] |inout whole: mem.View[UInt32], inout _: mem.View[UInt32]| {
-                let work = [read coordinates, size, kernel, direct] |inout rows: mem.View[UInt32], first: UInt64| {
+            var draw = inout [read coordinates, size, batches, kernel, on, mode] |inout whole: mem.View[UInt32], inout _: mem.View[UInt32]| {
+                let work = [read coordinates, size, kernel, mode] |inout rows: mem.View[UInt32], first: UInt64| {
                     let count = rows.length() / size.width
-                    if direct {
-                        direct_rows(&rows, coordinates, size.width, first, count)
-                    } else {
+                    if mode == .TileCopy {
                         write_view_rows(&rows, coordinates, size.width, first, count, kernel)
+                    } else {
+                        direct_rows(&rows, coordinates, size.width, first, count, mode)
                     }
                 }
                 let combine = |sink left: TileTiming, sink right: TileTiming| {
@@ -92,9 +106,9 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_d
     defer var expected = mem.Vec.filled(size.width * size.height, UInt32(0))?
     defer var pixels = mem.Vec.filled(expected.length(), UInt32(0))?
     host_frame(&expected, axes, size, 1, false, on)
-    let labels = ["linea-8", "linea-96", "scoped-8", "scoped-96", "neon-8", "neon-96", "direct-8", "direct-96"]
+    let labels = ["linea-8", "linea-96", "scoped-8", "scoped-96", "neon-8", "neon-96", "direct-8", "direct-96", "fixed-direct-8", "fixed-direct-96"]
     let cases = if include_direct {
-        UInt64(8)
+        UInt64(10)
     } else {
         UInt64(6)
     }
@@ -111,11 +125,16 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_d
             if mode < 2 {
                 host_frame(&pixels, axes, size, batches, true, on)
             } else if mode < 4 {
-                scoped_host_frame(&pixels, axes, size, batches, false, on)
+                scoped_host_frame(&pixels, axes, size, batches, .TileCopy, on)
             } else if mode < 6 {
                 mandelbrot_neon_draw(batches)
             } else {
-                scoped_host_frame(&pixels, axes, size, batches, true, on)
+                let output_mode: RowOutput = if mode < 8 {
+                    .Dynamic
+                } else {
+                    .FixedFullTiles
+                }
+                scoped_host_frame(&pixels, axes, size, batches, output_mode, on)
             }
             let ns = start.elapsed().nanoseconds()
             let equal = if mode < 4 || mode >= 6 {
