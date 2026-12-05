@@ -1,5 +1,6 @@
 fn main() -> UInt8 {
     var value: ((UInt8, UInt8), UInt8) = ((4, 7), 9)
-    value.0.1 = 2
+    value. 0.1 = 2
+    let _ = "{value.0.1} {1.25}"
     value.0.0 + value.0.1 + value.1 - 15
 }

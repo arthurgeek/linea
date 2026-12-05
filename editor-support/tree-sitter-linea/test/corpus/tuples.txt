@@ -355,3 +355,36 @@ fn main() -> UInt8 {
           (identifier)))
       (expression_statement
         (integer_literal)))))
+
+==================
+Malformed ordinal spellings stay in their field positions
+==================
+
+fn main() {
+    let _ = pair.0x1
+    let _ = pair.0e1
+    let _ = pair.01
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameter_list)
+    (block
+      (let_statement
+        (identifier)
+        (field_expression
+          (identifier)
+          (invalid_numeric_selector)))
+      (let_statement
+        (identifier)
+        (field_expression
+          (identifier)
+          (invalid_numeric_selector)))
+      (let_statement
+        (identifier)
+        (field_expression
+          (identifier)
+          (invalid_numeric_selector))))))

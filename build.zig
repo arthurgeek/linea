@@ -3739,6 +3739,7 @@ const rejected_by_the_compiler = [_][]const u8{
     "tests/newtypes/a_proven_value_has_nothing_to_decline.lin",
     "tests/newtypes/a_clause_the_file_ends_inside_is_refused.lin",
     "tests/modules/a_dangling_dot_off_a_qualified_type_is_one_mistake/main.lin",
+    "tests/tuples/a_float_after_a_dangling_selector_keeps_its_point.lin",
     "tests/tuples/positional_components_are_not_named_initializers.lin",
     "tests/iter/a_for_names_what_it_walks.lin",
     "tests/arrays/inferred_length/missing_bracket_recovers.lin",

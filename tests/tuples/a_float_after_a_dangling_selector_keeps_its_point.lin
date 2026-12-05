@@ -1,0 +1,10 @@
+fn probe() -> Float64 {
+    let pair: (UInt8, UInt8) = (0, 1)
+    let _ = pair.
+    1.25
+}
+
+fn main() -> UInt8 {
+    let _ = probe()
+    0
+}

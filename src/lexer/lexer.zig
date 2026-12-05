@@ -79,7 +79,8 @@ pub fn tokenizeInto(
     defer lexer.deeper.deinit(gpa);
     var digits: [10]StringId = @splat(.none);
     while (true) {
-        const follows_dot = lexer.previous == .dot;
+        const previous = lexer.previous;
+        const before = lexer.index;
         var t = try lexer.next(sink);
         if (t.tag == .identifier) {
             t.name = try interner.intern(gpa, t.span.slice(source.text));
@@ -92,7 +93,7 @@ pub fn tokenizeInto(
                 const name = &digits[spelling[0] - '0'];
                 if (name.* == .none) name.* = try interner.intern(gpa, spelling);
                 t.name = name.*;
-            } else if (follows_dot) {
+            } else if (followsDot(previous, source.text[before..t.span.start])) {
                 t.name = try interner.intern(gpa, spelling);
             }
         }
@@ -116,6 +117,10 @@ pub fn tokenizeInto(
         try list.append(gpa, t);
         if (t.tag == .eof) break;
     }
+}
+
+fn followsDot(previous: Tag, gap: []const u8) bool {
+    return previous == .dot and std.mem.indexOfScalar(u8, gap, '\n') == null;
 }
 
 /// Whether the whole of this text is read as one identifier.
@@ -714,9 +719,9 @@ const Lexer = struct {
                     self.index += 1;
                 }
 
-                // In `pair.0.1` the dot has already started a selector,
-                // so another dot starts a new selector instead of a float.
-                if (self.previous == .dot) return self.make(.int_literal, start);
+                // In `pair.0.1` the dot has already started a selector on
+                // this line, so another dot starts a new selector.
+                if (followsDot(self.previous, self.text[before..start])) return self.make(.int_literal, start);
 
                 // A `.` joins the number only when a digit follows it. That
                 // one byte of lookahead is what keeps `0..9` three tokens and

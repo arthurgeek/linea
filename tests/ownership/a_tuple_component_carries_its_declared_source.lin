@@ -8,10 +8,15 @@ fn observed(x: borrow UInt8) -> (borrow UInt8, UInt8) where carries(.0: x) {
     (copy(x), 1)
 }
 
+fn pick_nested(source: ((borrow UInt8, borrow UInt8), UInt8)) -> ((UInt8, borrow UInt8), UInt8) where carries(.0.1: source.0.1) {
+    ((0, copy(source.0.1)), 1)
+}
+
 fn main() -> UInt8 {
     let v: UInt8 = 6
     let w: UInt8 = 2
     let (seen, n) = observed(borrow v)
     let (first, second) = pick(borrow v, borrow w)
-    *seen + n + *first + *second - 15
+    let nested = pick_nested(((borrow v, borrow w), 1))
+    *seen + n + *first + *second + *nested.0.1 - 17
 }

@@ -1,0 +1,5 @@
+error[S-Name]: expected a name after `.`
+ --> tests/tuples/a_float_after_a_dangling_selector_keeps_its_point.lin:4:5
+  |
+4 |     1.25
+  |     ^^^^ a `.` selects a part

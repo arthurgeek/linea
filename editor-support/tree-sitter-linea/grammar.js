@@ -973,9 +973,15 @@ module.exports = grammar({
       field('field', choice($.identifier, $._numeric_selector)),
     )),
     _numeric_selector: $ => seq(
-      optional(token.immediate(/[ \t]+/)),
-      alias(token.immediate(/[0-9]+/), $.integer_literal),
+      optional(token.immediate(/[ \t\r]+/)),
+      choice(
+        alias(token.immediate(/0|[1-9][0-9]*/), $.integer_literal),
+        $.invalid_numeric_selector,
+      ),
     ),
+    // Keep malformed number spellings together in the field's position.
+    // Otherwise a suffix can look like a separate statement to the editor.
+    invalid_numeric_selector: _ => token.immediate(/0[0-9]+|[0-9]+[xX][0-9a-fA-F]+|[0-9]+[eE][+-]?[0-9]+/),
     reflection_root: _ => 'reflect',
     borrow_expression: $ => prec.right(9, seq('borrow', $._expression)),
 
