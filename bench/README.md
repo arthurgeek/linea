@@ -288,3 +288,13 @@ the shared scoped traversal, respectively. Both use the same renderer
 row function and a loop with eight carriers. The NEON control uses
 seven persistent threads and the caller. Every frame is checked against
 the serial renderer after timing. Use the production runtime for timings.
+
+Pass `--direct` to include two more paths that write checked dynamic tiles
+into the borrowed row view. They use the same scoped traversal and numerical
+function as the other Linea paths. At width 1920 the last tile contains 128
+pixels, so this also exercises a partial tile. Compare the emitted packet
+widths and checks before interpreting the timing as a measure of the tile copy.
+
+```sh
+/tmp/linea-mandelbrot-neon --direct > /tmp/linea-mandelbrot-direct.csv
+```

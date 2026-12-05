@@ -29,17 +29,46 @@ fn host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, 
     )
 }
 
-fn scoped_host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, batches: UInt64, on: io.Io) {
+// Compare a checked dynamic store to the renderer’s fixed-array producer.
+fn direct_tile(real: RealTile, imaginary: Float32, inout destination: mem.View[UInt32], start: UInt64, columns: UInt64)
+where requires(columns <= tile_width) {
+    for x in UInt64(0)..columns {
+        destination[start + x] = visible_color(real[x], imaginary)
+    }
+}
+
+fn direct_rows(inout output: mem.View[UInt32], axes: FrameAxes, width: UInt64, first: UInt64, count: UInt64) -> TileTiming {
+    for row in UInt64(0)..count {
+        let imaginary = axes.imaginary[first + row]
+        for tile in UInt64(0)..axes.real.length() {
+            let column = tile * tile_width
+            let remaining = width - column
+            let columns = if remaining < tile_width {
+                remaining
+            } else {
+                tile_width
+            }
+            direct_tile(axes.real[tile].real, imaginary, &output, row * width + column, columns)
+        }
+    }
+    TileTiming { shade_ns = 0, store_ns = 0 }
+}
+
+fn scoped_host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, batches: UInt64, direct: Bool, on: io.Io) {
     let kernel = FrameKernel { uniform_limit = false, periodic = false, profile = false }
     with_cpu_axes(
         axes,
         true,
-        inout [inout output, size, batches, kernel, on] |coordinates| {
+        inout [inout output, size, batches, kernel, on, direct] |coordinates| {
             let length = output.length()
-            var draw = inout [read coordinates, size, batches, kernel, on] |inout whole: mem.View[UInt32], inout _: mem.View[UInt32]| {
-                let work = [read coordinates, size, kernel] |inout rows: mem.View[UInt32], first: UInt64| {
+            var draw = inout [read coordinates, size, batches, kernel, on, direct] |inout whole: mem.View[UInt32], inout _: mem.View[UInt32]| {
+                let work = [read coordinates, size, kernel, direct] |inout rows: mem.View[UInt32], first: UInt64| {
                     let count = rows.length() / size.width
-                    write_view_rows(&rows, coordinates, size.width, first, count, kernel)
+                    if direct {
+                        direct_rows(&rows, coordinates, size.width, first, count)
+                    } else {
+                        write_view_rows(&rows, coordinates, size.width, first, count, kernel)
+                    }
                 }
                 let combine = |sink left: TileTiming, sink right: TileTiming| {
                     TileTiming { shade_ns = left.shade_ns + right.shade_ns, store_ns = left.store_ns + right.store_ns }
@@ -51,7 +80,7 @@ fn scoped_host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimen
     )
 }
 
-fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, on: io.Io) -> Result[(), DemoError] {
+fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_direct: Bool, on: io.Io) -> Result[(), DemoError] {
     defer let axes = frame_coordinates(view, size.width, size.height)?
     defer let xs = mem.Vec.from_fn(size.width, [read axes] |x| axes.real[x / tile_width].real[x % tile_width].to_bits())?
     defer let ys = mem.Vec.from_fn(size.height, [read axes] |y| axes.imaginary[y].to_bits())?
@@ -63,8 +92,13 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, on: io.Io
     defer var expected = mem.Vec.filled(size.width * size.height, UInt32(0))?
     defer var pixels = mem.Vec.filled(expected.length(), UInt32(0))?
     host_frame(&expected, axes, size, 1, false, on)
-    let labels = ["linea-8", "linea-96", "scoped-8", "scoped-96", "neon-8", "neon-96"]
-    let schedule = bench.Schedule.new(warmups: 12, repetitions: 1, samples: 21, cases: 6).unwrap()
+    let labels = ["linea-8", "linea-96", "scoped-8", "scoped-96", "neon-8", "neon-96", "direct-8", "direct-96"]
+    let cases = if include_direct {
+        UInt64(8)
+    } else {
+        UInt64(6)
+    }
+    let schedule = bench.Schedule.new(warmups: 12, repetitions: 1, samples: 21, cases: cases).unwrap()
     for round in UInt64(0)..schedule.rounds() {
         for turn in UInt64(0)..schedule.cases() {
             let mode = schedule.case_at(round, turn).unwrap()
@@ -77,12 +111,14 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, on: io.Io
             if mode < 2 {
                 host_frame(&pixels, axes, size, batches, true, on)
             } else if mode < 4 {
-                scoped_host_frame(&pixels, axes, size, batches, on)
-            } else {
+                scoped_host_frame(&pixels, axes, size, batches, false, on)
+            } else if mode < 6 {
                 mandelbrot_neon_draw(batches)
+            } else {
+                scoped_host_frame(&pixels, axes, size, batches, true, on)
             }
             let ns = start.elapsed().nanoseconds()
-            let equal = if mode < 4 {
+            let equal = if mode < 4 || mode >= 6 {
                 pixels.as_slice() == expected.as_slice()
             } else {
                 mandelbrot_neon_matches(ffi.bytes_of(expected.as_slice()), expected.length()) == 1
@@ -103,11 +139,12 @@ fn main() -> Result[UInt8, DemoError] {
         return app_main()
     }
     let on = io.Loop.open(carriers: 8)?
+    let include_direct = env.args().at(1) == .Some("--direct")
     let size = Dimensions { width = 1920, height = 1536 }
     io.println("viewport,path,round,nanoseconds")?
-    compare_native(fractal.Viewport.initial(), size, "reset", on)?
-    compare_native(.{ center_real = 0.0, center_imaginary = 0.0, span = 0.001 }, size, "interior", on)?
-    compare_native(.{ center_real = 2.8, center_imaginary = 0.0, span = 0.001 }, size, "exterior", on)?
-    compare_native(.{ center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.024 }, size, "detail", on)?
+    compare_native(fractal.Viewport.initial(), size, "reset", include_direct, on)?
+    compare_native(.{ center_real = 0.0, center_imaginary = 0.0, span = 0.001 }, size, "interior", include_direct, on)?
+    compare_native(.{ center_real = 2.8, center_imaginary = 0.0, span = 0.001 }, size, "exterior", include_direct, on)?
+    compare_native(.{ center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.024 }, size, "detail", include_direct, on)?
     .Ok(0)
 }
