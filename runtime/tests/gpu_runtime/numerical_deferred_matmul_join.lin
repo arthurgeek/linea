@@ -1,0 +1,44 @@
+import std.gpu
+
+fn shift(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn encode(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn qualify(device: gpu.Device, inner: UInt64) -> Result[Bool, gpu.GpuError] {
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let left_values = [Float32(1.0), 2.0, 3.0, 4.0]
+    let right_values = [Float32(5.0), 6.0]
+    let left = left_arena.handle().upload(left_values.as_slice().subspan(0, 2 * inner).unwrap(), [UInt64(2), inner])?
+    let right = right_arena.handle().upload(right_values.as_slice().subspan(0, inner).unwrap(), [inner, UInt64(1)])?
+    defer let first = gpu.prepare_map(left, shift)?
+    let second = gpu.prepare_map(right, shift)?
+    let product = gpu.matmul_deferred(first, second, shift)?.then_map(encode)?
+    defer let pending = product.submit()?
+    &right_arena.reset()?
+    let result = pending.wait()?
+    let shape_ok = result.dimensions() == [UInt64(2), 1]
+    defer let values = gpu.download(result)?
+    &left_arena.reset()?
+    let expected = if inner == 0 {
+        [Float32(1.0).to_bits(), Float32(1.0).to_bits()]
+    } else {
+        [Float32(34.0).to_bits(), Float32(60.0).to_bits()]
+    }
+    .Ok(shape_ok && values.as_slice() == expected.as_slice())
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    .Ok(
+        if qualify(device, 2)? && qualify(device, 0)? {
+            0
+        } else {
+            1
+        },
+    )
+}

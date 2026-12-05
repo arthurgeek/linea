@@ -7680,11 +7680,12 @@ failure and submits no device work. Each stage can start a plan. A plan with
 no operations can be released or extended and has no `submit` operation.
 `gpu.zip_deferred(left, right, body)` consumes two nonempty descriptions
 of matching shapes and makes a deferred binary map of their results.
-Both descriptions remain deferred. The result can take further stages
-and be used as either branch of another deferred join. At submission,
-the left description is queued before the right, and the zip reads both
-pending results without requiring them to become host-visible. The
-result uses the left allocation domain.
+`gpu.matmul_deferred(left, right, body)` takes two nonempty descriptions
+of matrices with compatible dimensions and applies the callable to each
+rounded dot product. Both inputs remain deferred. The resulting description
+can take further stages or become either branch of another deferred join.
+At submission, the left description is queued before the right. The consumer
+reads both pending results on the device and uses the left allocation domain.
 `plan.submit()` consumes a nonempty description and returns a pending final tensor
 in the original input's allocation domain. It may queue several recordings
 for one plan. Each recording pins the right operands it uses through

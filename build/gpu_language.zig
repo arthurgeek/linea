@@ -15,6 +15,7 @@ const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_pending_join.lin",
     "runtime/tests/gpu_runtime/numerical_deferred_reduce.lin",
     "runtime/tests/gpu_runtime/numerical_deferred_products.lin",
+    "runtime/tests/gpu_runtime/numerical_deferred_matmul_join.lin",
     "runtime/tests/gpu_runtime/numerical_heterogeneous.lin",
     "runtime/tests/gpu_runtime/numerical_wide.lin",
     "runtime/tests/gpu_runtime/numerical_static_words.lin",

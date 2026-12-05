@@ -17,6 +17,18 @@ impl[B: mem.GpuResidentBuffer] DeferredRoot[B] for () {
     }
 }
 
+struct JoinedProduct {
+    rows: UInt64,
+    inner: UInt64,
+    columns: UInt64,
+    output_bytes: UInt64,
+}
+
+enum JoinedOperation {
+    Zip([UInt64; 3]),
+    Product(JoinedProduct),
+}
+
 // The left source stays outside the root so the queue contract names the
 // allocation domain independently of all observations in the description.
 struct JoinedBranches[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]] {
@@ -26,7 +38,7 @@ struct JoinedBranches[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left
     right_root: Right,
     right_stages: mem.Vec[mem.GpuStage[B], C],
     kernel: mem.GpuKernel,
-    widths: [UInt64; 3],
+    operation: JoinedOperation,
 }
 
 // Store the node indirectly so joining a tree moves a descriptor of fixed
@@ -37,7 +49,7 @@ struct JoinedRoot[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: De
 
 impl[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]] Release for JoinedBranches[B, A, C, Left, Right] {
     fn release(sink self: Self) {
-        let JoinedBranches { left_root, left_stages, right_source: _, right_root, right_stages, kernel: _, widths: _ } = self
+        let JoinedBranches { left_root, left_stages, right_source: _, right_root, right_stages, kernel: _, operation: _ } = self
         right_stages.release()
         right_root.release()
         left_stages.release()
@@ -56,13 +68,17 @@ impl[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B]
     fn queue(sink self: Self, input: B, stages: mem.Slice[mem.GpuStage[B]]) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: input) {
         let JoinedRoot { node } = self
         defer var description = node
-        let JoinedBranches { left_root, left_stages, right_source, right_root, right_stages, kernel, widths } = (&description.pop()).unwrap()
+        let JoinedBranches { left_root, left_stages, right_source, right_root, right_stages, kernel, operation } = (&description.pop()).unwrap()
         defer let first_stages = left_stages
         defer let second_stages = right_stages
         defer let second_root = right_root
         defer let first = left_root.queue(input, first_stages.as_slice())?
         let second = second_root.queue(*right_source, second_stages.as_slice())?
-        let joined = match first.zip_join(second, kernel, widths[0], widths[1], widths[2]) {
+        let submitted = match operation {
+            Zip(widths) => first.zip_join(second, kernel, widths[0], widths[1], widths[2]),
+            Product(matrix) => first.matmul_join(second, kernel, matrix.rows, matrix.inner, matrix.columns, matrix.output_bytes),
+        }
+        let joined = match submitted {
             Ok(value) => value,
             Err(code) => return .Err(runtime_error(code)),
         }
@@ -218,8 +234,38 @@ pub fn zip_deferred[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
-    let Deferred { source, shape, stages: left_stages, root: left_root } = first
-    let Deferred { source: right_source, shape: _, stages: right_stages, root: right_root } = second
+    let shape = copy(first.shape)
+    join_deferred[B, L, R, T, rank, A, C, Left, Right](first, second, shape, kernel, .Zip([mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()]))
+}
+
+/// Queue neither input until submission, then form the product and map each rounded result.
+pub fn matmul_deferred[B: mem.GpuResidentBuffer, T: Element, V: Element, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, T, 2, A, (), Left],
+    sink right: Deferred[B, T, 2, C, (), Right],
+    body: fn(value: T) -> V where carries(),
+) -> Result[Deferred[B, V, 2, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    defer let first = left
+    defer let second = right
+    let shape = product_shape[V](first.shape, second.shape) else {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_matmul_map_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let operation: JoinedOperation = .Product(.{ rows = shape[0], inner = first.shape[1], columns = shape[1], output_bytes = mem.gpu_size[V]() })
+    join_deferred[B, T, T, V, 2, A, C, Left, Right](first, second, shape, kernel, operation)
+}
+
+fn join_deferred[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, L, rank, A, (), Left],
+    sink right: Deferred[B, R, rank, C, (), Right],
+    sink shape: [UInt64; rank],
+    sink kernel: mem.GpuKernel,
+    sink operation: JoinedOperation,
+) -> Result[Deferred[B, T, rank, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    let Deferred { source, shape: _, stages: left_stages, root: left_root } = left
+    let Deferred { source: right_source, shape: _, stages: right_stages, root: right_root } = right
     let allocator = left_stages.allocator()
     let branches = JoinedBranches[B, A, C, Left, Right] {
         left_root,
@@ -228,7 +274,7 @@ pub fn zip_deferred[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element
         right_root,
         right_stages,
         kernel,
-        widths = [mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()],
+        operation,
     }
     let node: mem.Vec[JoinedBranches[B, A, C, Left, Right], A] = mem.Vec.new_in(allocator)
     let root: JoinedRoot[B, A, C, Left, Right] = .{ node = append_piece(node, branches)? }
