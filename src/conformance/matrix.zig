@@ -966,14 +966,14 @@ pub fn render(gpa: std.mem.Allocator, cell: Cell, liveness: Liveness) ![]const u
     // program, given straight to the `sink` parameter that releases it.
     const gives_directly = operation == .release and observation == .argument and cell.meeting == .one_call and live;
     if (cell.meeting == .one_call) try w.raw(if (gives_directly)
-        \\fn meet[T](_lent: T, sink taken: Vec[UInt64, mem.SystemAllocator]) -> UInt64 {
+        \\fn meet[T](_: T, sink taken: Vec[UInt64, mem.SystemAllocator]) -> UInt64 {
         \\    taken.release()
         \\    0
         \\}
         \\
         \\
     else
-        \\fn meet[T](_lent: T, done: UInt64) -> UInt64 {
+        \\fn meet[T](_: T, done: UInt64) -> UInt64 {
         \\    done
         \\}
         \\

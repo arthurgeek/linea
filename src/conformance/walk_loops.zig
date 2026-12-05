@@ -460,18 +460,18 @@ test "slow: expanded tail walks retain implicit test success" {
     const source =
         \\test "sequence tail" {
         \\    for value in UInt64(0)..3 {
-        \\        let _value = value
+        \\        let _ = value
         \\    }
         \\}
         \\test "lent tail" {
         \\    var pending = UInt64(0)..3
         \\    for value in &pending {
-        \\        let _value = value
+        \\        let _ = value
         \\    }
         \\}
         \\fn ordinary() {
         \\    for value in UInt64(0)..3 {
-        \\        let _value = value
+        \\        let _ = value
         \\    }
         \\}
         \\fn main() -> UInt8 {
@@ -513,9 +513,9 @@ test "iterator walk rewrites can finish within a defer" {
     const source =
         \\fn main() -> UInt8 {
         \\    defer {
-        \\        for value in UInt8(0)..3 { let _value = value }
+        \\        for value in UInt8(0)..3 { let _ = value }
         \\        var pending = UInt8(0)..3
-        \\        for value in &pending { let _value = value }
+        \\        for value in &pending { let _ = value }
         \\    }
         \\    0
         \\}
@@ -574,7 +574,7 @@ test "a lent walk whose body names its iterator is left alone" {
         \\    var total: UInt8 = 0
         \\    for x in &pending {
         \\        total += x
-        \\        let _seen = copy(pending)
+        \\        let _ = copy(pending)
         \\    }
         \\    total
         \\}
