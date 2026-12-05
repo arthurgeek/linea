@@ -319,6 +319,33 @@ struct ViewReduction {
     on: core.Io,
 }
 
+trait ViewCuts {
+    fn left_length(self: Self, first_unit: UInt64, units: UInt64, workers: UInt64, left_workers: UInt64) -> UInt64
+
+    fn suffix(self: Self, left_workers: UInt64) -> Self where carries(self)
+}
+
+@copyable
+struct EvenViewCuts {}
+
+impl ViewCuts for EvenViewCuts {
+    fn left_length(self: Self, first_unit: UInt64, units: UInt64, workers: UInt64, left_workers: UInt64) -> UInt64 {
+        let _ = (copy(self), first_unit)
+        let extra = units % workers
+        let left_extra = if extra < left_workers {
+            extra
+        } else {
+            left_workers
+        }
+        (units / workers) * left_workers + left_extra
+    }
+
+    fn suffix(self: Self, left_workers: UInt64) -> Self {
+        let _ = left_workers
+        copy(self)
+    }
+}
+
 // Run work once per contiguous range of a mutable view. A logical unit is
 // unit_width elements, such as a row; work receives the first unit's index
 // and a view whose length is a whole number of units. Ranges have equal
@@ -341,19 +368,21 @@ pub fn reduce_view[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view:
 // Reduce a view as reduce_view does, taking worker bodies from allocator.
 // A subtree can prepare its worker while another subtree prepares its own.
 pub fn reduce_view_in[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view: mem.View[T], first_unit: UInt64) -> R, J: Shareable + fn(sink left: R, sink right: R) -> R, A: Allocator + Shareable](allocator: A, inout view: mem.View[T], unit_width: UInt64, work: F, combine: J, minimum_units_per_worker: UInt64 = 1, policy: Policy = .Automatic, on: core.Io = core.inherited) -> Option[R] {
+    let (units, workers) = view_reduction_size(view.length(), unit_width, minimum_units_per_worker, policy)
+    let plan = ViewReduction { unit_width, stack = default_stack_bytes, on = copy(on) }
+    reduce_view_even(allocator, &view, work, combine, plan, units, workers)
+}
+
+fn view_reduction_size(length: UInt64, unit_width: UInt64, minimum: UInt64, policy: Policy) -> (UInt64, UInt64) {
     let max_workers = policy.worker_limit()
-    if unit_width == 0 || minimum_units_per_worker == 0 || max_workers == 0 {
+    if unit_width == 0 || minimum == 0 || max_workers == 0 {
         panic("task.reduce_view: width, minimum units and worker limit must be positive")
     }
-    let length = view.length()
     if length % unit_width != 0 {
         panic("task.reduce_view: the view has a partial logical unit")
     }
-    if length == 0 {
-        return .None
-    }
     let units = length / unit_width
-    let affordable = units / minimum_units_per_worker
+    let affordable = units / minimum
     let workers = if affordable == 0 {
         UInt64(1)
     } else if affordable < max_workers {
@@ -361,39 +390,40 @@ pub fn reduce_view_in[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout vi
     } else {
         max_workers
     }
-    let plan = ViewReduction { unit_width, stack = default_stack_bytes, on = copy(on) }
-    .Some(reduce_view_parts[T, R, F, J, A](allocator, &view, work, combine, plan, 0, units, workers, true))
+    (units, workers)
 }
 
-fn reduce_view_parts[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view: mem.View[T], first_unit: UInt64) -> R, J: Shareable + fn(sink left: R, sink right: R) -> R, A: Allocator + Shareable](allocator: A, inout view: mem.View[T], work: F, combine: J, plan: ViewReduction, first_unit: UInt64, units: UInt64, workers: UInt64, prepare_workers: Bool) -> R {
+fn reduce_view_even[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view: mem.View[T], first_unit: UInt64) -> R, J: Shareable + fn(sink left: R, sink right: R) -> R, A: Allocator + Shareable](allocator: A, inout view: mem.View[T], work: F, combine: J, plan: ViewReduction, units: UInt64, workers: UInt64) -> Option[R] {
+    if units == 0 {
+        return .None
+    }
+    .Some(reduce_view_parts(allocator, &view, work, combine, plan, EvenViewCuts {}, 0, units, workers, true))
+}
+
+fn reduce_view_parts[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view: mem.View[T], first_unit: UInt64) -> R, J: Shareable + fn(sink left: R, sink right: R) -> R, A: Allocator + Shareable, P: ViewCuts + Copyable + Shareable](allocator: A, inout view: mem.View[T], work: F, combine: J, plan: ViewReduction, cuts: P, first_unit: UInt64, units: UInt64, workers: UInt64, prepare_workers: Bool) -> R {
     if workers == 1 {
         return work(&view, first_unit)
     }
     let left_workers = workers / 2
     let right_workers = workers - left_workers
-    let extra = units % workers
-    let left_extra = if extra < left_workers {
-        extra
-    } else {
-        left_workers
-    }
-    let left_units = (units / workers) * left_workers + left_extra
+    let left_units = cuts.left_length(first_unit, units, workers, left_workers)
     let right_units = units - left_units
     let right_first = first_unit + left_units
     var answer: Option[R] = .None
-    var split = inout [inout answer, read allocator, read work, read combine, plan, first_unit, left_units, left_workers, right_first, right_units, right_workers, prepare_workers] |inout left: mem.View[T], inout right: mem.View[T]| {
+    var split = inout [inout answer, read allocator, read work, read combine, plan, sink cuts = copy(cuts), first_unit, left_units, left_workers, right_first, right_units, right_workers, prepare_workers] |inout left: mem.View[T], inout right: mem.View[T]| {
+        let right_cuts = cuts.suffix(left_workers)
         if prepare_workers {
             let worker = start_in(
                 allocator,
-                sink [inout left, read allocator, read work, read combine, plan, first_unit, left_units, left_workers] |sink me: Chan[Send[R, End]]| {
-                    me.send(reduce_view_parts[T, R, F, J, A](allocator, &left, work, combine, plan, first_unit, left_units, left_workers, true)).close()
+                sink [inout left, read allocator, read work, read combine, plan, sink cuts = copy(cuts), first_unit, left_units, left_workers] |sink me: Chan[Send[R, End]]| {
+                    me.send(reduce_view_parts[T, R, F, J, A, P](allocator, &left, work, combine, plan, cuts, first_unit, left_units, left_workers, true)).close()
                 },
                 stack: plan.stack,
                 on: plan.on,
             )
             match worker {
                 Ok(handle) => {
-                    let last = reduce_view_parts[T, R, F, J, A](allocator, &right, work, combine, plan, right_first, right_units, right_workers, true)
+                    let last = reduce_view_parts[T, R, F, J, A, P](allocator, &right, work, combine, plan, right_cuts, right_first, right_units, right_workers, true)
                     let (first, done) = handle.recv()
                     done.close()
                     put_back(&answer, combine(first, last))
@@ -402,8 +432,8 @@ fn reduce_view_parts[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout vie
                 Err(_) => {},
             }
         }
-        let first = reduce_view_parts[T, R, F, J, A](allocator, &left, work, combine, plan, first_unit, left_units, left_workers, false)
-        let last = reduce_view_parts[T, R, F, J, A](allocator, &right, work, combine, plan, right_first, right_units, right_workers, false)
+        let first = reduce_view_parts[T, R, F, J, A, P](allocator, &left, work, combine, plan, cuts, first_unit, left_units, left_workers, false)
+        let last = reduce_view_parts[T, R, F, J, A, P](allocator, &right, work, combine, plan, right_cuts, right_first, right_units, right_workers, false)
         put_back(&answer, combine(first, last))
     }
     &view.split(left_units * plan.unit_width, &split)
@@ -427,7 +457,7 @@ test "a refused view worker preserves every planned range and its reduction orde
         let combine = |sink left: (UInt64, UInt64), sink right: (UInt64, UInt64)| -> (UInt64, UInt64) {
             (left.0 * right.1 + right.0, left.1 * right.1)
         }
-        let (actual, _) = reduce_view_parts(mem.system(), &view, work, combine, plan, 0, 7, 3, true)
+        let (actual, _) = reduce_view_parts(mem.system(), &view, work, combine, plan, EvenViewCuts {}, 0, 7, 3, true)
         order = actual
     }
     &words.split(14, &run)

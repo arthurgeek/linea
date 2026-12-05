@@ -1574,6 +1574,17 @@ To get the same result across worker counts, use a combine operation that
 can combine the answers to adjacent ranges. The `reduce_view_in` form
 takes a shareable allocator for the workers.
 
+When units differ in cost, `task.reduce_view_costed` also takes a slice with
+one unsigned estimate per logical unit. It uses the estimates to balance
+the work across contiguous ranges while keeping the same worker cap and
+minimum range size. Estimates can use any consistent scale, such as the
+expected number of iterations per row. Each logical unit stays whole, so
+smaller units let the split distribute work concentrated in one area.
+With equal estimates, an overflowing total, or a refused allocation for
+the split points, it uses the ordinary equal-unit split. The
+`reduce_view_costed_in` form takes a shareable allocator for the split
+points and worker bodies.
+
 `independent_work.lin`:
 
 ```linea
