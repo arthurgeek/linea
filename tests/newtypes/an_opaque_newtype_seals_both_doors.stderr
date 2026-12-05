@@ -11,5 +11,5 @@ error[M-Opaque]: `Token` is opaque outside `vault`
 error[M-Opaque]: `Token` is opaque outside `vault`
   --> tests/newtypes/an_opaque_newtype_seals_both_doors/main.lin:12:9
    |
-12 |     let Token(_x) = t
-   |         ^^^^^^^^^ only its own module can take one apart
+12 |     let Token(_) = t
+   |         ^^^^^^^^ only its own module can take one apart

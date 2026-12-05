@@ -33,26 +33,26 @@ fn collect(inout rows: Rows, count: Int32, values: ffi.CTextList, names: ffi.CTe
         let value = values.get(column, count: columns).to_owned()
         match name {
             Ok(text) => {
-                let _appended = &rows.lines.append(text.view())
+                match &rows.lines.append(text.view()) { Ok(_) => {}, Err(_) => {} }
                 text.release()
             },
             Err(_) => rows.unreadable += 1,
         }
-        let _equals = &rows.lines.append("=")
+        match &rows.lines.append("=") { Ok(_) => {}, Err(_) => {} }
         match value {
             Ok(text) => {
-                let _appended = &rows.lines.append(text.view())
+                match &rows.lines.append(text.view()) { Ok(_) => {}, Err(_) => {} }
                 text.release()
             },
             Err(_) => rows.unreadable += 1,
         }
-        let _space = &rows.lines.append(
+        match &rows.lines.append(
             if column + 1 == columns {
                 "\n"
             } else {
                 " "
             },
-        )
+        ) { Ok(_) => {}, Err(_) => {} }
     }
     0
 }
@@ -91,7 +91,7 @@ impl Database {
         var rows = Rows { lines = String.new(), unreadable = 0 }
         let ran = sqlite3_exec(self.handle, statements.text(), collect, &rows, 0)
         statements.release()
-        let Rows { lines: lines, unreadable: _unreadable } = rows
+        let Rows { lines: lines, unreadable: _ } = rows
         if ran != ok {
             lines.release()
             return .Err(.Refused(ran))
@@ -101,6 +101,6 @@ impl Database {
 
     pub fn close(sink self: Self) {
         let Database { handle: handle } = self
-        let _closed = sqlite3_close_v2(handle)
+        let _ = sqlite3_close_v2(handle)
     }
 }

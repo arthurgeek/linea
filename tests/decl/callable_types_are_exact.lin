@@ -4,9 +4,13 @@ let fallback: UInt8 = 2
 
 pub fn accepts[
     F: fn(read lhs: UInt8, read rhs: UInt8 = fallback) -> UInt8,
-](_combine: F) {}
+](combine: F) {
+    let _ = borrow combine
+}
 
-pub fn keeps(_f: fn(read value: UInt8 = fallback) -> UInt8) {}
+pub fn keeps(body: fn(read value: UInt8 = fallback) -> UInt8) {
+    let _ = borrow body
+}
 
 fn main() -> UInt8 {
     0

@@ -9,6 +9,6 @@ fn main() -> UInt8 {
     let t = vault.mint()
     let _ = Token(1)
     let _ = Token?(1)
-    let Token(_x) = t
+    let Token(_) = t
     0
 }

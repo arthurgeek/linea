@@ -2,7 +2,7 @@
 struct Owner { enabled: Bool }
 
 fn close(sink owner: Owner) {
-    let Owner { enabled: _enabled } = owner
+    let Owner { enabled: _ } = owner
 }
 
 fn main() -> UInt8 {

@@ -2,7 +2,9 @@
 // follows it there. The arguments up to it are written whatever it took, so a
 // call that already has too many is reported for those; one that may have
 // had its other arguments taken is not reported for missing them.
-fn three(_a: Str, b: UInt8, _c: UInt8) -> UInt8 {
+fn three(a: Str, b: UInt8, c: UInt8) -> UInt8 {
+    let _ = borrow a
+    let _ = borrow c
     b
 }
 

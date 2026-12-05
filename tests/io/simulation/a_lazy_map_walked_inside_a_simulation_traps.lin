@@ -18,7 +18,7 @@ fn main() -> UInt8 {
     &doubled.stop()
     var sim = io.Simulation.open(seed: 1).unwrap()
     let total = &sim.run(
-        inout [inout doubled] |inout _world| -> UInt64 {
+        inout [inout doubled] |inout _| -> UInt64 {
             var sum = UInt64(0)
             for n in &doubled {
                 sum += n

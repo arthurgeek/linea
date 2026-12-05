@@ -99,7 +99,7 @@ impl Database {
         let code = sqlite3_prepare_v2(self.handle, ffi.bytes(sql), Int32(sql.length()), &address, 0)
         if code != ok {
             if address != 0 {
-                let _finalized = sqlite3_finalize(StatementHandle(address))
+                let _ = sqlite3_finalize(StatementHandle(address))
             }
             return .Err(.{ code = code })
         }
@@ -166,7 +166,7 @@ impl Statement {
 
     pub fn finish(sink self: Self) {
         let Statement { handle: handle } = self
-        let _finalized = sqlite3_finalize(handle)
+        let _ = sqlite3_finalize(handle)
     }
 }
 

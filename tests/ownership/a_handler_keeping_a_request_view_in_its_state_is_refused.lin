@@ -7,7 +7,8 @@ struct LastPath {
 }
 
 impl[P: Allocator] http.Handler[(), P] for LastPath {
-    fn serve_http(inout self: Self, inout state: (), request: http.Request[P], inout _body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where borrows(self, _body), retains(_body: _body), carries(request) {
+    fn serve_http(inout self: Self, inout state: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where borrows(self, body), retains(body: body), carries(request) {
+        let _ = borrow body
         let _ = borrow state
         self.path = request.path()
         http.text(request, "ok")

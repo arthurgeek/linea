@@ -7,7 +7,8 @@ struct Counter {
     count: UInt64,
 }
 
-fn count(inout counter: Counter, request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn count(inout counter: Counter, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     counter.count += 1
     http.text(request, "{counter.count}")
 }

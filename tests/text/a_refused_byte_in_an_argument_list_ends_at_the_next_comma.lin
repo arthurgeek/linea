@@ -1,7 +1,9 @@
 // A byte no token begins is reported where it is written. As an argument it
 // ends at the comma after it, so the arguments after it are read, counted
 // and checked: this call has four for three parameters.
-fn three(_a: Str, b: UInt8, _c: UInt8) -> UInt8 {
+fn three(a: Str, b: UInt8, c: UInt8) -> UInt8 {
+    let _ = borrow a
+    let _ = borrow c
     b
 }
 

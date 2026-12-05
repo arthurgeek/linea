@@ -2,7 +2,7 @@
 struct Owner { bytes: [UInt8; 2] }
 
 fn close(sink owner: Owner) {
-    let Owner { bytes: _bytes } = owner
+    let Owner { bytes: _ } = owner
 }
 
 fn main() -> UInt8 {

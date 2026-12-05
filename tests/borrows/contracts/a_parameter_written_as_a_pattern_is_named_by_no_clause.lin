@@ -1,6 +1,6 @@
 fn main() -> UInt8 {
     let pair = (String.new(), String.new())
-    let first = |(x, _y): (String, String)| -> Str {
+    let first = |(x, _): (String, String)| -> Str {
         x.view()
     }
     let n = first(pair).length()
