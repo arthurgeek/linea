@@ -3786,6 +3786,29 @@ on the loop, the 256-element trial medians were 174–179 µs before the
 change and 23–32 µs afterward. The probe does not measure framebuffer
 generation or SIMD arithmetic throughput.
 
+A follow-up isolated native fiber stack allocation in the same probe. One
+instrumented run performed 1,392 maps, protections and unmaps. The calls took
+0.89 ms, 1.02 ms and 5.35 ms in total, respectively. These are summed syscall
+times, which may overlap across carriers. The runtime now retains a small
+loop-local cache of idle default-size mappings with their guards intact.
+
+With the planner and checked-storage probe held constant, six runs of each
+runtime alternated in pairs. Each run checked all outputs and recorded 31
+samples per configuration following 32 warmups. For a caller on four
+carriers, the median of run medians moved from 107.5 to 90.0 µs for 256
+elements and from 142.5 to 119.0 µs for 65,536. For a caller outside four
+carriers, the same cases moved from 159.5 to 137.0 µs and from 174.5 to
+163.0 µs. The timings cover a warmed cache on the M1 Pro. Native task
+qualification was still in progress during the timing run.
+
+The offscreen sampler also ran four paired trials per runtime at 1920 × 1536
+with eight carriers and checked storage. All 2,240 frames including warmups
+matched the serial image. Median automatic-even generation time moved from
+0.694 to 0.657 ms in the analytic interior, 1.727 to 1.724 ms in the exterior,
+and 3.095 to 3.073 ms at reset. The corresponding explicit 12-batch traversal
+took 5.159 to 5.147 ms, 5.732 to 5.636 ms, and 6.062 to 5.956 ms. Most of the
+gap between the two traversal policies remained with warmed mappings.
+
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
 probe's even and weighted traversals selected `.Automatic`. Its production
