@@ -65,6 +65,13 @@ long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kern
 long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigned long output,
                          unsigned long kernel, unsigned long count, unsigned long use_uniform,
                          unsigned long uniform_bits);
+/* Each stage is a kernel handle, a uniform flag, and its raw uniform bits.
+ * The stage words are borrowed only during submission. A nonzero predecessor
+ * is consumed only on success. For multiple stages, -EAGAIN identifies a
+ * scratch budget refusal before queue submission. */
+#define LINEA_GPU_MAP_BATCH_LIMIT 16
+long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigned long output,
+                         unsigned long stages_at, unsigned long stage_count, unsigned long count);
 
 /* The compiler's immutable image descriptor, retained for the program's life. */
 struct linea_gpu_kernel {

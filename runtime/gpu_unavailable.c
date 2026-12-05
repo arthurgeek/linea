@@ -103,6 +103,17 @@ long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kern
     return -ENODEV;
 }
 
+long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigned long output,
+                         unsigned long stages_at, unsigned long stage_count, unsigned long count) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)stages_at;
+    (void)stage_count;
+    (void)count;
+    return -ENODEV;
+}
+
 long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigned long output,
                          unsigned long kernel, unsigned long count, unsigned long use_uniform,
                          unsigned long uniform_bits) {

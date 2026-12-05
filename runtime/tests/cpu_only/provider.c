@@ -21,6 +21,7 @@ int main(void) {
     assert(linea_gpu_download_owned(0, 0) == -ENODEV);
     assert(linea_gpu_download_into(0, 0, 0) == -ENODEV);
     assert(linea_gpu_map(0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_map_batch(0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_reduce(0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_matmul(0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_map_after(0, 0, 0, 0, 0, 0, 0) == -ENODEV);

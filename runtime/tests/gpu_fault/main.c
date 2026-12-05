@@ -73,7 +73,7 @@ static void test_abort(void) __attribute__((noreturn));
 #define HANDLE(type, id) ((type)(uintptr_t)(id))
 enum object_kind { INSTANCE=1, DEVICE, BUFFER, MEMORY, SHADER, SET_LAYOUT, PIPELINE_LAYOUT, PIPELINE, DESCRIPTOR_POOL, DESCRIPTOR_SET, COMMAND_POOL, COMMAND_BUFFER, FENCE };
 struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped, signaled; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending;
-    unsigned dispatch_count, dispatch_sets[3], dispatch_pipelines[3], indirect_buffer, local_width;
+    unsigned dispatch_count, dispatch_sets[LINEA_GPU_MAP_BATCH_LIMIT], dispatch_pipelines[LINEA_GPU_MAP_BATCH_LIMIT], indirect_buffer, local_width;
     VkBufferUsageFlags usage;
 };
 enum { fake_object_limit = 16384, fake_allocation_limit = 8192 };
@@ -102,6 +102,7 @@ struct fake_state {
     uint32_t shader_bound;
     uint32_t group_limit_x, group_limit_y, dispatched_x, dispatched_y, max_local_width, launched_width;
     unsigned classifier_reject, indirect_calls;
+    int map_batch;
     int hold_matrix_recording, matrix_recorded, resume_matrix_recording;
     unsigned queue_submits;
     uint32_t storage_limit;
@@ -2168,9 +2169,124 @@ static uint64_t dependent_test_time(void) {
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
 
+static void recorded_map_batch(void) {
+    reset();
+    const struct linea_gpu_kernel widen = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_I64 | LINEA_GPU_KERNEL_BINDING_WIDTHS | UINT64_C(0x0008040400000000)};
+    const struct linea_gpu_kernel narrow = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_I64 | LINEA_GPU_KERNEL_BINDING_WIDTHS | 1 | UINT64_C(0x0004080800000000)};
+    enum { length = 6 };
+    unsigned long stages[length][3];
+    for (unsigned i = 0; i < length; ++i) {
+        stages[i][0] = (uintptr_t)(i % 2 ? &narrow : &widen);
+        stages[i][1] = i % 2;
+        stages[i][2] = UINT64_C(0x100000002);
+    }
+    state.int64 = VK_TRUE;
+    state.map_batch = 1;
+    state.selective_completion = 1;
+    long d = device(), input = buffer(d), output = buffer(d);
+    long job = linea_gpu_map_batch(0, (unsigned long)input, (unsigned long)output, (uintptr_t)stages, length, 1);
+    REQUIRE(job > 0 && state.queue_submits == 1);
+    REQUIRE(state.push_bytes == 16 && state.push_words[2] == 2 && state.push_words[3] == 1);
+    const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
+    const struct object *command = &state.objects[ID(submission->recording.command)];
+    REQUIRE(command->dispatch_count == length && command->barriers == length + 1);
+    const VkBuffer first = ((struct gpu_buffer *)(uintptr_t)input)->buffer;
+    const VkBuffer last = ((struct gpu_buffer *)(uintptr_t)output)->buffer;
+    const VkBuffer scratch_a = state.objects[command->dispatch_sets[0]].bindings[1].buffer;
+    const VkBuffer scratch_b = state.objects[command->dispatch_sets[1]].bindings[1].buffer;
+    REQUIRE(scratch_a != scratch_b && scratch_a != first && scratch_a != last && scratch_b != first && scratch_b != last);
+    REQUIRE(state.objects[ID(scratch_a)].size == 8 && state.objects[ID(scratch_b)].size == 4);
+    VkBuffer previous = first;
+    for (unsigned i = 0; i < length; ++i) {
+        const struct object *set = &state.objects[command->dispatch_sets[i]];
+        REQUIRE(set->bindings[0].buffer == previous && set->bindings[2].buffer == previous);
+        REQUIRE(set->bindings[0].range == (i % 2 ? 8u : 4u));
+        previous = i == length - 1 ? last : (i % 2 ? scratch_b : scratch_a);
+        REQUIRE(set->bindings[1].buffer == previous);
+        REQUIRE(set->bindings[1].range == (i % 2 ? 4u : 8u));
+    }
+    long separate = buffer(d);
+    long independent = linea_gpu_map_batch(0, (unsigned long)input, (unsigned long)separate, (uintptr_t)stages, 1, 1);
+    REQUIRE(independent > 0 && state.queue_submits == 2 && state.thread_calls == 2);
+    const struct gpu_submission *single = (const struct gpu_submission *)(uintptr_t)independent;
+    REQUIRE(single->kernel && !single->batch);
+    lock_state();
+    state.fence_allowed[ID(single->recording.fence)] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)independent) == 0);
+    linea_gpu_submission_drop((unsigned long)independent);
+    uint32_t readback;
+    REQUIRE(linea_gpu_buffer_read((unsigned long)output, &readback, sizeof(readback)) == -EBUSY);
+    lock_state();
+    state.fence_allowed[ID(submission->recording.fence)] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    owners(d, input, output, separate);
+    clean();
+}
+
 static void *drop_dependent_chain(void *argument) {
     linea_gpu_submission_drop((unsigned long)(uintptr_t)argument);
     return NULL;
+}
+
+static void map_batch_rejection_preserves_predecessor(void) {
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    const unsigned long stages[][3] = { {(uintptr_t)&kernel, 0, 0}, {(uintptr_t)&kernel, 0, 0}, {(uintptr_t)&kernel, 0, 0} };
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        reset();
+        state.selective_completion = 1;
+        long d = device(), input = buffer(d), middle = buffer(d), output = buffer(d);
+        long first = linea_gpu_map((unsigned long)input, (unsigned long)middle, (uintptr_t)&kernel, 1);
+        REQUIRE(first > 0);
+        const unsigned first_fence = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
+        state.map_batch = 1;
+        state.requirement_extra = batch_scratch_limit;
+        REQUIRE(linea_gpu_map_batch((unsigned long)first, (unsigned long)middle, (unsigned long)output,
+            (uintptr_t)stages, 3, 1) == -EAGAIN);
+        REQUIRE(state.queue_submits == 1 && ((struct gpu_device *)(uintptr_t)d)->batch_scratch_bytes == 0);
+        state.requirement_extra = 0;
+        inject("AllocateMemory", 2);
+        REQUIRE(linea_gpu_map_batch((unsigned long)first, (unsigned long)middle, (unsigned long)output,
+            (uintptr_t)stages, 3, 1) == -ENOMEM);
+        REQUIRE(((struct gpu_device *)(uintptr_t)d)->batch_scratch_bytes == 0);
+        inject("QueueSubmit", 1);
+        REQUIRE(linea_gpu_map_batch((unsigned long)first, (unsigned long)middle, (unsigned long)output,
+            (uintptr_t)stages, 3, 1) == -ENOMEM);
+        REQUIRE(state.queue_submits == 1 && ((struct gpu_device *)(uintptr_t)d)->batch_scratch_bytes == 0);
+        state.fail_name = NULL;
+        long batch = linea_gpu_map_batch((unsigned long)first, (unsigned long)middle, (unsigned long)output,
+            (uintptr_t)stages, 3, 1);
+        REQUIRE(batch > 0 && state.queue_submits == 2 && state.thread_calls == 1);
+        const unsigned batch_fence = ID(((struct gpu_submission *)(uintptr_t)batch)->recording.fence);
+        long empty = buffer(d);
+        long tail = linea_gpu_map_batch((unsigned long)batch, (unsigned long)output, (unsigned long)empty,
+            (uintptr_t)stages, 3, 0);
+        REQUIRE(tail > 0 && state.queue_submits == 2 && state.thread_calls == 1);
+        owners(d, input, middle, output);
+        pthread_t abandon;
+        if (scenario == 3)
+            REQUIRE(pthread_create(&abandon, NULL, drop_dependent_chain, (void *)(uintptr_t)tail) == 0);
+        lock_state();
+        REQUIRE(state.gpu_pending == 2);
+        if (scenario == 1) state.fence_results[first_fence] = VK_ERROR_DEVICE_LOST;
+        if (scenario == 2) state.fence_results[batch_fence] = VK_ERROR_DEVICE_LOST;
+        state.fence_allowed[first_fence] = state.fence_allowed[batch_fence] = 1;
+        changed();
+        unlock_state();
+        if (scenario == 3) REQUIRE(pthread_join(abandon, NULL) == 0);
+        else {
+            REQUIRE(linea_gpu_wait((unsigned long)tail) == (scenario ? -EIO : 0));
+            linea_gpu_submission_drop((unsigned long)tail);
+        }
+        linea_gpu_buffer_drop((unsigned long)empty);
+        clean();
+    }
 }
 
 struct credit_append {
@@ -2982,6 +3098,8 @@ int main(int argc, char **argv) {
     dependent_zip();
     dependent_matrix_reduction();
     dependent_recording_backpressure();
+    recorded_map_batch();
+    map_batch_rejection_preserves_predecessor();
     device_recording_backpressure();
     long_dependent_chains(0);
     reuse_stress();

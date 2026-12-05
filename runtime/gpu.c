@@ -51,6 +51,7 @@ struct gpu_api {
 
 enum { pipeline_cache_slots = 8, recording_cache_slots = 2, gpu_workgroup_width = 64, result_cache_limit = 32 * 1024 * 1024 };
 enum { submission_credit_limit = 64, submission_chain_limit = 16, independent_credit_reserve = 8 };
+enum { batch_scratch_limit = 64 * 1024 * 1024 };
 
 struct gpu_pipeline {
     VkDescriptorSetLayout set_layout;
@@ -177,6 +178,7 @@ struct gpu_device {
     struct gpu_submission *execution_sample;
     struct linea_park storage_changed;
     struct linea_park credits_changed;
+    unsigned long batch_scratch_bytes; /* guarded by storage_changed */
     unsigned submission_credits;
     atomic_int terminal;
 };
@@ -235,7 +237,7 @@ static void recording_destroy(struct gpu_device *d, struct gpu_recording *r) {
 }
 
 static void device_destroy(struct gpu_device *d) {
-    if (d->submission_credits) abort();
+    if (d->submission_credits || d->batch_scratch_bytes) abort();
     struct gpu_completion_worker *worker = d->idle_worker;
     if (worker) {
         /* The worker owns its park and frees it after observing shutdown.
@@ -529,7 +531,8 @@ static unsigned long storage_extent(const struct gpu_device *d, unsigned long by
     return bytes ? bytes : (d->shader_int64 || d->f64_native ? 8 : 4);
 }
 
-static long buffer_new_with_usage(unsigned long device, unsigned long bytes, unsigned long budget, VkBufferUsageFlags usage) {
+static long buffer_new_with_usage(unsigned long device, unsigned long bytes, unsigned long budget,
+                                  VkBufferUsageFlags usage, long budget_error) {
     struct gpu_device *d = (struct gpu_device *)(uintptr_t)device;
     unsigned long extent = storage_extent(d, bytes);
     if (extent > d->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
@@ -560,7 +563,7 @@ static long buffer_new_with_usage(unsigned long device, unsigned long bytes, uns
     VkMemoryRequirements requirements;
     d->api.GetBufferMemoryRequirements(d->logical, b->buffer, &requirements);
     if (requirements.size > budget || requirements.size > ULONG_MAX) {
-        error = -ENOMEM; goto fail;
+        error = budget_error; goto fail;
     }
     b->allocated = (unsigned long)requirements.size;
     uint32_t memory_type = UINT32_MAX;
@@ -592,7 +595,7 @@ fail:
 }
 
 static long buffer_new(unsigned long device, unsigned long bytes, unsigned long budget) {
-    return buffer_new_with_usage(device, bytes, budget, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    return buffer_new_with_usage(device, bytes, budget, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, -ENOMEM);
 }
 
 long linea_gpu_buffer_new(unsigned long device, unsigned long bytes) {
@@ -763,6 +766,12 @@ long linea_gpu_buffer_read(unsigned long buffer, void *destination, unsigned lon
     return buffer_access_end(b, r);
 }
 
+struct gpu_map_batch {
+    struct gpu_buffer *scratch[2];
+    struct gpu_pipeline *pipelines[LINEA_GPU_MAP_BATCH_LIMIT];
+    unsigned count;
+};
+
 struct gpu_submission {
     struct linea_park park;
     struct gpu_device *device;
@@ -779,6 +788,7 @@ struct gpu_submission {
     struct gpu_pipeline *tiled;
     struct gpu_buffer *dispatch_arguments;
     struct gpu_recording recording;
+    struct gpu_map_batch *batch;
     struct gpu_execution_sample timing;
     struct gpu_execution_preparation *optional_preparation;
     struct gpu_matrix_plan *matrix_plan;
@@ -1232,6 +1242,24 @@ static void discard_classified_resources(struct gpu_submission *s) {
     }
 }
 
+static void discard_map_batch(struct gpu_submission *s) {
+    struct gpu_map_batch *batch = s->batch;
+    if (!batch) return;
+    struct gpu_device *d = s->device;
+    for (unsigned i = 0; i < batch->count; ++i) pipeline_release(d, batch->pipelines[i]);
+    linea_park_lock(&d->storage_changed);
+    for (unsigned i = 0; i < 2; ++i) {
+        struct gpu_buffer *buffer = batch->scratch[i];
+        if (!buffer) continue;
+        const unsigned long charged = buffer->allocated;
+        linea_gpu_buffer_drop((unsigned long)(uintptr_t)buffer);
+        d->batch_scratch_bytes -= charged;
+    }
+    linea_park_unlock(&d->storage_changed);
+    free(batch);
+    s->batch = NULL;
+}
+
 static void submission_detach(struct gpu_submission *s, int completed, uint64_t measured_end) {
     struct gpu_device *d = s->device;
     if (completed && s->kernel && !s->classifier) {
@@ -1256,6 +1284,7 @@ static void submission_detach(struct gpu_submission *s, int completed, uint64_t 
     pipeline_release(d, s->kernel);
     s->kernel = NULL;
     discard_classified_resources(s);
+    discard_map_batch(s);
     linea_park_lock(&d->storage_changed);
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     if (!d->active_submissions) abort();
@@ -1572,12 +1601,13 @@ static int dispatch_launch(struct gpu_device *d, const char *entry, unsigned lon
     return 1;
 }
 
-static void write_dispatch_descriptors(struct gpu_device *d, VkDescriptorSet set, struct gpu_buffer *const buffers[3]) {
+static void write_dispatch_descriptors(struct gpu_device *d, VkDescriptorSet set, struct gpu_buffer *const buffers[3],
+                                       const unsigned long *binding_bytes) {
     VkDescriptorBufferInfo buffer_info[3];
     VkWriteDescriptorSet writes[3];
     for (uint32_t i = 0; i < 3; ++i) {
         buffer_info[i] = (VkDescriptorBufferInfo){ .buffer = buffers[i]->buffer, .offset = buffers[i]->offset,
-            .range = storage_extent(d, buffers[i]->bytes) };
+            .range = storage_extent(d, binding_bytes ? binding_bytes[i] : buffers[i]->bytes) };
         writes[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = set, .dstBinding = i, .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_info[i] };
@@ -1625,6 +1655,30 @@ static void record_classified_matrix(struct gpu_submission *s, VkCommandBuffer c
     d->api.CmdDispatchIndirect(command, buffer, matrix_exact_offset);
 }
 
+static VkResult create_recording(struct gpu_device *d, struct gpu_recording *r, uint32_t set_count,
+                                 const VkDescriptorSetLayout *layouts, VkDescriptorSet *sets, int resettable) {
+    VkDescriptorPoolSize pool_size = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = set_count * 3 };
+    VkDescriptorPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = set_count, .poolSizeCount = 1, .pPoolSizes = &pool_size };
+    VkDescriptorPool descriptors;
+    VkResult status = d->api.CreateDescriptorPool(d->logical, &pool_info, NULL, &descriptors);
+    if (status != VK_SUCCESS) return status;
+    r->descriptors = descriptors;
+    VkDescriptorSetAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = r->descriptors, .descriptorSetCount = set_count, .pSetLayouts = layouts };
+    status = d->api.AllocateDescriptorSets(d->logical, &allocate, sets);
+    if (status != VK_SUCCESS) return status;
+    VkCommandPoolCreateInfo command_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = resettable ? VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT : 0, .queueFamilyIndex = d->family };
+    VkCommandPool commands;
+    status = d->api.CreateCommandPool(d->logical, &command_info, NULL, &commands);
+    if (status != VK_SUCCESS) return status;
+    r->commands = commands;
+    VkCommandBufferAllocateInfo command_allocate = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = r->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    return d->api.AllocateCommandBuffers(d->logical, &command_allocate, &r->command);
+}
+
 static VkResult acquire_recording(struct gpu_submission *s) {
     struct gpu_device *d = s->device;
     struct gpu_recording *r = &s->recording;
@@ -1648,79 +1702,24 @@ static VkResult acquire_recording(struct gpu_submission *s) {
             return d->api.ResetFences(d->logical, 1, &r->fence);
         }
     }
-    const uint32_t set_count = s->classifier ? 2u : 1u;
-    VkDescriptorPoolSize pool_size = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = set_count * 3 };
-    VkDescriptorPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = set_count, .poolSizeCount = 1, .pPoolSizes = &pool_size };
-    VkDescriptorPool descriptors;
-    VkResult status = d->api.CreateDescriptorPool(d->logical, &pool_info, NULL, &descriptors);
-    if (status != VK_SUCCESS) return status;
-    r->descriptors = descriptors;
     const VkDescriptorSetLayout layouts[2] = { s->kernel->set_layout,
         s->classifier ? s->classifier->set_layout : VK_NULL_HANDLE };
-    VkDescriptorSetAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = r->descriptors, .descriptorSetCount = set_count, .pSetLayouts = layouts };
-    status = d->api.AllocateDescriptorSets(d->logical, &allocate, r->sets);
-    if (status != VK_SUCCESS) return status;
-    VkCommandPoolCreateInfo command_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .flags = s->classifier ? 0 : VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = d->family };
-    VkCommandPool commands;
-    status = d->api.CreateCommandPool(d->logical, &command_info, NULL, &commands);
-    if (status != VK_SUCCESS) return status;
-    r->commands = commands;
-    VkCommandBufferAllocateInfo command_allocate = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = r->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
-    return d->api.AllocateCommandBuffers(d->logical, &command_allocate, &r->command);
+    return create_recording(d, r, s->classifier ? 2u : 1u, layouts, r->sets, !s->classifier);
 }
 
 /* One command path owns layouts, synchronization and completion for every
  * kernel kind. Repeated input handles deliberately acquire repeated references
  * and in-flight counts, so aliased matrix operands have symmetric settlement. */
-static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long output,
-                         struct gpu_kernel_selection kernel, const char *entry,
-                         const uint32_t push_words[4], uint32_t push_bytes, unsigned long groups,
-                         uint32_t grid_rows, struct gpu_submission *predecessor) {
-    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
-    struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)right;
+static long submission_reserve(struct gpu_buffer *a, struct gpu_buffer *b, struct gpu_buffer *c,
+                               struct gpu_submission *predecessor) {
     struct gpu_device *d = a->device;
-    if (predecessor && predecessor->device != d) return -EINVAL;
-    if (b->device != d || c->device != d || buffer_overlap(a, b) || buffer_overlap(c, b) ||
-        a->offset % kernel.input_bytes || b->offset % kernel.output_bytes || c->offset % kernel.right_bytes ||
-        !kernel.image || kernel.bytes < 20 || kernel.bytes % 4 || (uintptr_t)kernel.image % 4) return -EINVAL;
-    struct gpu_launch launches[workgroup_variants];
-    unsigned legal[workgroup_variants], legal_count = 0;
-    const char *const *entries = kernel.tune_workgroup ? workgroup_entries(entry) : NULL;
-    unsigned long logical_columns = push_words[0];
-    if (entries && strcmp(entry, "linea_outer_words_flat") == 0)
-        logical_columns *= push_words[1];
-    const unsigned available = entries ? workgroup_variants : 1;
-    for (unsigned i = 0; i < available; ++i) {
-        const uint32_t width = workgroup_widths[i];
-        const unsigned long work = entries ? ceil_div(logical_columns, width) : groups;
-        if (dispatch_launch(d, entries ? entries[i] : entry, work, grid_rows, kernel.linear_grid, width, &launches[i]))
-            legal[legal_count++] = i;
-    }
-    if (!legal_count) return -EOVERFLOW;
-    const struct gpu_launch *launch = &launches[legal[0]];
-    const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
-    const uint32_t max_y = d->properties.limits.maxComputeWorkGroupCount[1];
-    uint32_t scan_x, scan_y, fast_x, fast_y;
-    int classified = 0;
-    if (kernel.matrix_minimum) {
-        const unsigned long left_words = (unsigned long)push_words[1] * push_words[2];
-        const unsigned long right_words = (unsigned long)push_words[2] * push_words[3];
-        const unsigned long scan = left_words > right_words ? left_words : right_words;
-        classified = dispatch_grid(ceil_div(scan, gpu_workgroup_width), max_x, max_y, 1, gpu_workgroup_width, &scan_x, &scan_y) &&
-            dispatch_grid(push_words[0] / matrix_cells_per_tile, max_x, max_y, 1, gpu_workgroup_width, &fast_x, &fast_y);
-    }
     struct gpu_buffer *buffers[3] = { a, b, c };
     struct gpu_submission *head = predecessor ? predecessor->credit_head : NULL;
     if (!submission_acquire_credit(d, head)) return -EIO;
     struct gpu_submission *s = calloc(1, sizeof(*s));
     if (!s) { submission_return_credit(d, head); return -ENOMEM; }
     if ((uintptr_t)s > LONG_MAX) { free(s); submission_return_credit(d, head); return -EOVERFLOW; }
-    int status = linea_park_init(&s->park);
+    const int status = linea_park_init(&s->park);
     if (status != 0) { free(s); submission_return_credit(d, head); return -status; }
     s->input = a;
     s->output = b;
@@ -1768,10 +1767,105 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     }
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     linea_park_unlock(&d->storage_changed);
+    return (long)(uintptr_t)s;
+}
+
+/* A successful pending lookup keeps the predecessor locked until the
+ * queue answers, so completion cannot lose the successor handoff. */
+static int submission_follow_pending(struct gpu_submission *s) {
+    struct gpu_submission *predecessor = s->predecessor;
+    if (!predecessor) return 0;
+    linea_park_lock(&predecessor->park);
+    if (!predecessor->done && !predecessor->successor) return 1;
+    const int result = predecessor->done ? 0 : -EBUSY;
+    linea_park_unlock(&predecessor->park);
+    return result;
+}
+
+static long submission_enqueue(struct gpu_submission *s, struct gpu_completion_worker *worker,
+                               int follows_pending, int dispatch) {
+    struct gpu_device *d = s->device;
+    struct gpu_submission *predecessor = s->predecessor;
+    s->references = 2;
+    VkResult r = VK_SUCCESS;
+    if (dispatch) {
+        VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1, .pCommandBuffers = &s->recording.command };
+        if (pthread_mutex_lock(&d->queue_lock) != 0) abort();
+        r = atomic_load(&d->terminal) ? VK_ERROR_DEVICE_LOST :
+            d->api.QueueSubmit(d->queue, 1, &submit, s->recording.fence);
+        if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d);
+        if (pthread_mutex_unlock(&d->queue_lock) != 0) abort();
+    }
+    if (follows_pending) {
+        /* No successor becomes visible until its fence has been accepted by
+         * the queue. On failure the predecessor remains owned by the caller. */
+        if (r == VK_SUCCESS) predecessor->successor = s;
+        linea_park_unlock(&predecessor->park);
+        if (r == VK_SUCCESS) return (long)(uintptr_t)s;
+        s->references = 1;
+        submission_detach(s, 0, 0);
+        submission_release(s);
+        return gpu_error(r);
+    }
+    if (r != VK_SUCCESS) s->status = gpu_error(r);
+    linea_park_lock(&worker->park);
+    worker->job = s;
+    linea_unpark(&worker->park);
+    linea_park_unlock(&worker->park);
+    if (r == VK_SUCCESS) return (long)(uintptr_t)s;
+    const long error = gpu_error(r);
+    submission_release(s);
+    return error;
+}
+
+static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long output,
+                         struct gpu_kernel_selection kernel, const char *entry,
+                         const uint32_t push_words[4], uint32_t push_bytes, unsigned long groups,
+                         uint32_t grid_rows, struct gpu_submission *predecessor) {
+    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
+    struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)right;
+    struct gpu_device *d = a->device;
+    if (predecessor && predecessor->device != d) return -EINVAL;
+    if (b->device != d || c->device != d || buffer_overlap(a, b) || buffer_overlap(c, b) ||
+        a->offset % kernel.input_bytes || b->offset % kernel.output_bytes || c->offset % kernel.right_bytes ||
+        !kernel.image || kernel.bytes < 20 || kernel.bytes % 4 || (uintptr_t)kernel.image % 4) return -EINVAL;
+    struct gpu_launch launches[workgroup_variants];
+    unsigned legal[workgroup_variants], legal_count = 0;
+    const char *const *entries = kernel.tune_workgroup ? workgroup_entries(entry) : NULL;
+    unsigned long logical_columns = push_words[0];
+    if (entries && strcmp(entry, "linea_outer_words_flat") == 0)
+        logical_columns *= push_words[1];
+    const unsigned available = entries ? workgroup_variants : 1;
+    for (unsigned i = 0; i < available; ++i) {
+        const uint32_t width = workgroup_widths[i];
+        const unsigned long work = entries ? ceil_div(logical_columns, width) : groups;
+        if (dispatch_launch(d, entries ? entries[i] : entry, work, grid_rows, kernel.linear_grid, width, &launches[i]))
+            legal[legal_count++] = i;
+    }
+    if (!legal_count) return -EOVERFLOW;
+    const struct gpu_launch *launch = &launches[legal[0]];
+    const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t max_y = d->properties.limits.maxComputeWorkGroupCount[1];
+    uint32_t scan_x, scan_y, fast_x, fast_y;
+    int classified = 0;
+    if (kernel.matrix_minimum) {
+        const unsigned long left_words = (unsigned long)push_words[1] * push_words[2];
+        const unsigned long right_words = (unsigned long)push_words[2] * push_words[3];
+        const unsigned long scan = left_words > right_words ? left_words : right_words;
+        classified = dispatch_grid(ceil_div(scan, gpu_workgroup_width), max_x, max_y, 1, gpu_workgroup_width, &scan_x, &scan_y) &&
+            dispatch_grid(push_words[0] / matrix_cells_per_tile, max_x, max_y, 1, gpu_workgroup_width, &fast_x, &fast_y);
+    }
+    long reserved = submission_reserve(a, b, c, predecessor);
+    if (reserved < 0) return reserved;
+    struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
+    struct gpu_buffer *buffers[3] = { a, b, c };
+    int status;
     if (!groups && !predecessor) { submission_detach(s, 0, 0); s->done = 1; return (long)(uintptr_t)s; }
     long error = -EIO;
     VkResult r;
-    struct gpu_completion_worker *worker;
+    struct gpu_completion_worker *worker = NULL;
 #define GPU_CHECK(expr) do { r = (expr); if (r != VK_SUCCESS) { if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d); error = gpu_error(r); goto fail; } } while (0)
     const int can_classify = classified;
     const struct gpu_launch *ordinary_launch = launch;
@@ -1795,7 +1889,7 @@ prepare:
         GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, "linea_matmul_tiled", &s->tiled));
         linea_park_lock(&d->storage_changed);
         long scratch = atomic_load(&d->terminal) ? -EIO : buffer_new_with_usage((uintptr_t)d, matrix_indirect_words * sizeof(uint32_t),
-            ULONG_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+            ULONG_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, -ENOMEM);
         linea_park_unlock(&d->storage_changed);
         if (scratch < 0) { error = scratch; goto fail; }
         s->dispatch_arguments = (struct gpu_buffer *)(uintptr_t)scratch;
@@ -1806,10 +1900,10 @@ prepare:
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     GPU_CHECK(d->api.BeginCommandBuffer(command, &begin));
-    write_dispatch_descriptors(d, sets[0], buffers);
+    write_dispatch_descriptors(d, sets[0], buffers, NULL);
     if (classified) {
         struct gpu_buffer *classifier_buffers[3] = { a, s->dispatch_arguments, c };
-        write_dispatch_descriptors(d, sets[1], classifier_buffers);
+        write_dispatch_descriptors(d, sets[1], classifier_buffers, NULL);
     }
     VkMemoryBarrier before = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -1842,54 +1936,15 @@ prepare:
         s->recording.fence = fence;
     }
 enqueue_worker:;
-    int follows_pending = 0;
-    if (predecessor) {
-        linea_park_lock(&predecessor->park);
-        follows_pending = !predecessor->done;
-        if (!follows_pending) linea_park_unlock(&predecessor->park);
-        else if (predecessor->successor) {
-            linea_park_unlock(&predecessor->park);
-            error = -EBUSY;
-            goto reject;
-        }
-    }
+    int follows_pending = submission_follow_pending(s);
+    if (follows_pending < 0) { error = follows_pending; goto reject; }
     if (!follows_pending) {
         status = acquire_completion_worker(d, &worker);
         if (status != 0) { error = -status; goto fail; }
     }
     execution_finish_preparation(s, 1);
     if (ordinary) pipeline_release(d, ordinary);
-    s->references = 2;
-    r = VK_SUCCESS;
-    if (groups) {
-        VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1, .pCommandBuffers = &s->recording.command };
-        if (pthread_mutex_lock(&d->queue_lock) != 0) abort();
-        r = atomic_load(&d->terminal) ? VK_ERROR_DEVICE_LOST :
-            d->api.QueueSubmit(d->queue, 1, &submit, s->recording.fence);
-        if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d);
-        if (pthread_mutex_unlock(&d->queue_lock) != 0) abort();
-    }
-    if (follows_pending) {
-        /* No successor becomes visible until its fence has been accepted by
-         * the queue. On failure the predecessor remains owned by the caller. */
-        if (r == VK_SUCCESS) predecessor->successor = s;
-        linea_park_unlock(&predecessor->park);
-        if (r == VK_SUCCESS) return (long)(uintptr_t)s;
-        s->references = 1;
-        submission_detach(s, 0, 0);
-        submission_release(s);
-        return gpu_error(r);
-    }
-    if (r != VK_SUCCESS) s->status = gpu_error(r);
-    linea_park_lock(&worker->park);
-    worker->job = s;
-    linea_unpark(&worker->park);
-    linea_park_unlock(&worker->park);
-    if (r == VK_SUCCESS) return (long)(uintptr_t)s;
-    error = gpu_error(r);
-    submission_release(s);
-    return error;
+    return submission_enqueue(s, worker, follows_pending, groups != 0);
 fail:
     /* No command was submitted on this path. The ordinary plan can still
      * use the existing input and output reservation if optional setup failed. */
@@ -2146,6 +2201,168 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
     result = use_uniform ? submit_uniform(input, output, image, count, uniform_bits, prior) :
         submit_map(input, output, image, count, prior);
     if (result >= 0) submission_release(prior);
+    return result;
+}
+
+struct gpu_map_stage {
+    struct gpu_kernel_selection image;
+    struct gpu_launch launch;
+    uint32_t push[4], push_bytes;
+};
+
+static long select_map_stage(struct gpu_device *d, const unsigned long words[3], unsigned long count,
+                             struct gpu_map_stage *stage) {
+    const unsigned long uniform = words[1];
+    if (!words[0] || uniform > 1) return -EINVAL;
+    struct gpu_kernel_selection *image = &stage->image;
+    long status = kernel_image(d, words[0], 1u << uniform, image);
+    if (status < 0) return status;
+    if (!image->image || image->bytes < 20 || image->bytes % 4 || (uintptr_t)image->image % 4 ||
+        (uniform && image->right_bytes == 4 && words[2] > UINT32_MAX)) return -EINVAL;
+    stage->push[0] = (uint32_t)count;
+    stage->push_bytes = uniform ? push_scalar_bits(stage->push, count, words[2], image->right_bytes, image->direct_f64) : 4;
+    const char *entry = uniform ? "linea_uniform" : "linea_map";
+    const char *const *entries = image->tune_workgroup ? workgroup_entries(entry) : NULL;
+    const unsigned variants = entries ? workgroup_variants : 1;
+    for (unsigned i = 0; i < variants; ++i) {
+        const uint32_t width = workgroup_widths[i];
+        if (dispatch_launch(d, entries ? entries[i] : entry, ceil_div(count, width), 0,
+                            image->linear_grid, width, &stage->launch)) return 0;
+    }
+    return -EOVERFLOW;
+}
+
+static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long bytes[2]) {
+    struct gpu_device *d = s->device;
+    long error = 0;
+    linea_park_lock(&d->storage_changed);
+    for (unsigned i = 0; i < 2 && bytes[i]; ++i) {
+        const unsigned long remaining = batch_scratch_limit - d->batch_scratch_bytes;
+        if (atomic_load(&d->terminal)) { error = -EIO; break; }
+        if (bytes[i] > remaining) { error = -EAGAIN; break; }
+        long result = buffer_new_with_usage((uintptr_t)d, bytes[i], remaining, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, -EAGAIN);
+        if (result < 0) { error = result; break; }
+        struct gpu_buffer *buffer = (struct gpu_buffer *)(uintptr_t)result;
+        s->batch->scratch[i] = buffer;
+        d->batch_scratch_bytes += buffer->allocated;
+    }
+    linea_park_unlock(&d->storage_changed);
+    return error;
+}
+
+static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_map_stage *stages, unsigned long count) {
+    struct gpu_device *d = s->device;
+    struct gpu_map_batch *batch = s->batch;
+    VkDescriptorSetLayout layouts[LINEA_GPU_MAP_BATCH_LIMIT];
+    VkDescriptorSet sets[LINEA_GPU_MAP_BATCH_LIMIT];
+    for (unsigned i = 0; i < batch->count; ++i) {
+        const struct gpu_map_stage *stage = &stages[i];
+        VkResult r = acquire_pipeline(d, stage->image.image, stage->image.bytes, stage->launch.entry, &batch->pipelines[i]);
+        if (r != VK_SUCCESS) return r;
+        layouts[i] = batch->pipelines[i]->set_layout;
+    }
+    VkResult r = create_recording(d, &s->recording, batch->count, layouts, sets, 0);
+    if (r != VK_SUCCESS) return r;
+    VkCommandBuffer command = s->recording.command;
+    const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    r = d->api.BeginCommandBuffer(command, &begin);
+    if (r != VK_SUCCESS) return r;
+    const VkMemoryBarrier before = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+    d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
+    const VkMemoryBarrier between = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+    struct gpu_buffer *input = s->input;
+    for (unsigned i = 0; i < batch->count; ++i) {
+        const struct gpu_map_stage *stage = &stages[i];
+        if (i) d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &between, 0, NULL, 0, NULL);
+        struct gpu_buffer *output = i + 1 == batch->count ? s->output : batch->scratch[i % 2];
+        struct gpu_buffer *buffers[3] = {input, output, input};
+        const unsigned long bytes[3] = {count * stage->image.input_bytes, count * stage->image.output_bytes,
+            count * stage->image.input_bytes};
+        write_dispatch_descriptors(d, sets[i], buffers, bytes);
+        bind_dispatch(d, command, batch->pipelines[i], sets[i], stage->push, stage->push_bytes);
+        d->api.CmdDispatch(command, stage->launch.x, stage->launch.y, 1);
+        input = output;
+    }
+    const VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+    d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &after, 0, NULL, 0, NULL);
+    r = d->api.EndCommandBuffer(command);
+    if (r != VK_SUCCESS) return r;
+    const VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence;
+    r = d->api.CreateFence(d->logical, &fence_info, NULL, &fence);
+    if (r == VK_SUCCESS) s->recording.fence = fence;
+    return r;
+}
+
+long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigned long output,
+                         unsigned long stages_at, unsigned long stage_count, unsigned long count) {
+    if (!stages_at || stages_at % sizeof(unsigned long) || !stage_count || stage_count > LINEA_GPU_MAP_BATCH_LIMIT ||
+        count > UINT32_MAX || count > ULONG_MAX / 8) return -EINVAL;
+    const unsigned long (*words)[3] = (const unsigned long (*)[3])(uintptr_t)stages_at;
+    if (stage_count == 1) {
+        if (!words[0][0] || words[0][1] > 1) return -EINVAL;
+        if (predecessor) return linea_gpu_map_after(predecessor, input, output, words[0][0], count, words[0][1], words[0][2]);
+        return words[0][1] ? linea_gpu_map_uniform(input, output, words[0][0], count, words[0][2]) :
+            linea_gpu_map(input, output, words[0][0], count);
+    }
+    struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
+    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
+    struct gpu_device *d = a->device;
+    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
+    if ((prior && prior->device != d) || b->device != d || buffer_overlap(a, b)) return -EINVAL;
+    struct gpu_map_stage stages[LINEA_GPU_MAP_BATCH_LIMIT] = {0};
+    unsigned long scratch[2] = {0};
+    unsigned long previous_width = 0;
+    for (unsigned i = 0; i < stage_count; ++i) {
+        long result = select_map_stage(d, words[i], count, &stages[i]);
+        if (result < 0) return result;
+        const struct gpu_kernel_selection *image = &stages[i].image;
+        if (i ? previous_width != image->input_bytes :
+            (count > a->bytes / image->input_bytes || a->offset % image->input_bytes)) return -EINVAL;
+        previous_width = image->output_bytes;
+        const unsigned long bytes = count * previous_width;
+        if (i + 1 < stage_count && bytes > scratch[i % 2]) scratch[i % 2] = bytes;
+    }
+    if (count > b->bytes / previous_width || b->offset % previous_width) return -EINVAL;
+    long result = submission_reserve(a, b, a, prior);
+    if (result < 0) return result == -EAGAIN ? -ENOMEM : result;
+    struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)result;
+    if (!count && !prior) { submission_detach(s, 0, 0); s->done = 1; return result; }
+    if (count) {
+        s->batch = calloc(1, sizeof(*s->batch));
+        if (!s->batch) { result = -ENOMEM; goto fail; }
+        s->batch->count = (unsigned)stage_count;
+        result = acquire_batch_scratch(s, scratch);
+        if (result < 0) goto fail;
+        VkResult r = record_map_batch(s, stages, count);
+        if (r != VK_SUCCESS) {
+            if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d);
+            result = gpu_error(r);
+            goto fail;
+        }
+    }
+    struct gpu_completion_worker *worker = NULL;
+    int follows_pending = submission_follow_pending(s);
+    if (follows_pending < 0) { result = follows_pending; goto fail; }
+    if (!follows_pending) {
+        int status = acquire_completion_worker(d, &worker);
+        if (status) { result = status == EAGAIN ? -ENOMEM : -status; goto fail; }
+    }
+    result = submission_enqueue(s, worker, follows_pending, count != 0);
+    if (result >= 0 && prior) submission_release(prior);
+    return result;
+fail:
+    submission_detach(s, 0, 0);
+    submission_release(s);
     return result;
 }
 
