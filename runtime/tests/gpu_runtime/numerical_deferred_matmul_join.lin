@@ -1,4 +1,5 @@
 import std.gpu
+import std.mem
 
 fn shift(value: Float32) -> Float32 {
     value + 1.0
@@ -32,10 +33,71 @@ fn qualify(device: gpu.Device, inner: UInt64) -> Result[Bool, gpu.GpuError] {
     .Ok(shape_ok && values.as_slice() == expected.as_slice())
 }
 
+fn refused_description(device: gpu.Device, compatible: Bool) -> Result[Bool, gpu.GpuError] {
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    defer let left_host = mem.TestAllocator.open(mem.system()).unwrap()
+    defer let right_host = mem.TestAllocator.open(mem.system()).unwrap()
+    let data = [Float32(1.0), 2.0]
+    let left = left_arena.handle().upload(data.as_slice(), [UInt64(1), 2])?
+    let right_shape = if compatible {
+        [UInt64(2), 1]
+    } else {
+        [UInt64(1), 2]
+    }
+    let right = right_arena.handle().upload(data.as_slice(), right_shape)?
+    defer let first = gpu.prepare_map_in(left_host.handle(), left, shift)?
+    let second = gpu.prepare_map_in(right_host.handle(), right, shift)?
+    if compatible {
+        left_host.fail_at(.Some(left_host.attempts() + 1))
+    }
+    let expected: gpu.GpuError = if compatible {
+        .Allocation
+    } else {
+        .Shape
+    }
+    let refused = match gpu.matmul_deferred(first, second, shift) {
+        Err(error) => error == expected,
+        Ok(plan) => {
+            plan.release()
+            false
+        },
+    }
+    &left_arena.reset()?
+    &right_arena.reset()?
+    .Ok(refused && left_host.all_disposed() && right_host.all_disposed())
+}
+
+fn refused_right_submission(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let inner = UInt64(10000)
+    defer let data = mem.Vec.filled(inner, Float32(1.0)).unwrap()
+    defer var left_arena = gpu.Arena.open(device, 131072)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    defer let host = mem.TestAllocator.open(mem.system()).unwrap()
+    let left = left_arena.handle().upload(data.as_slice(), [UInt64(1), inner])?
+    let right = right_arena.handle().upload(data.as_slice(), [inner, UInt64(1)])?
+    defer let first = gpu.prepare_map_in(host.handle(), left, shift)?
+    let second = gpu.prepare_map_in(host.handle(), right, shift)?
+    let product = gpu.matmul_deferred(first, second, shift)?
+    let refused = match product.submit() {
+        Err(error) => error == .Allocation,
+        Ok(pending) => {
+            pending.release()
+            false
+        },
+    }
+    // The left branch was accepted before the right branch refused its
+    // output allocation. Both domains can reset and reuse their storage.
+    &left_arena.reset()?
+    &right_arena.reset()?
+    let fresh = right_arena.handle().upload(data.as_slice(), [inner, UInt64(1)])?
+    .Ok(refused && host.all_disposed() && fresh.dimensions() == [inner, UInt64(1)])
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     .Ok(
-        if qualify(device, 2)? && qualify(device, 0)? {
+        if qualify(device, 2)? && qualify(device, 0)? && refused_description(device, true)? && refused_description(device, false)? && refused_right_submission(device)? {
             0
         } else {
             1
