@@ -332,6 +332,7 @@ const ElementwiseSignature = struct {
     }
 
     fn word(ty: TypeId, int64_storage: bool) Word {
+        if (wideInteger(ty)) return .wide;
         return if (ty != .f64) .narrow else if (int64_storage) .wide else .float64;
     }
 
@@ -1282,22 +1283,25 @@ fn writeMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection,
 
 fn writeNamedMixedEntry(w: *std.Io.Writer, root: FunctionId, projection: ?Projection, signature: ElementwiseSignature, bindings: Bindings, name: []const u8) !void {
     const binary = signature.right != .unit;
+    const decode_left = signature.left == .f64 and bindings.input == .wide;
+    const decode_right = signature.right == .f64 and bindings.right == .wide;
+    const encode_result = signature.result == .f64 and bindings.output == .wide;
     try w.print("    func.func {s}(%a: {s}", .{ name, bindings.input.ty() });
     if (binary) try w.print(", %b: {s}", .{bindings.right.ty()});
     try w.print(") -> {s} {{\n", .{bindings.output.ty()});
-    if (bindings.input == .wide) try w.writeAll("      %x = arith.bitcast %a : i64 to f64\n");
-    if (binary and bindings.right == .wide) try w.writeAll("      %y = arith.bitcast %b : i64 to f64\n");
+    if (decode_left) try w.writeAll("      %x = arith.bitcast %a : i64 to f64\n");
+    if (decode_right) try w.writeAll("      %y = arith.bitcast %b : i64 to f64\n");
     try w.writeAll("      %value = func.call ");
     try writeDeviceName(w, root, projection);
     try w.print("(%{s}{s}) : ({s}", .{
-        if (bindings.input == .wide) "x" else "a",
-        if (!binary) "" else if (bindings.right == .wide) ", %y" else ", %b",
-        gpuType(signature.left, .software),
+        if (decode_left) "x" else "a",
+        if (!binary) "" else if (decode_right) ", %y" else ", %b",
+        if (decode_left) "f64" else bindings.input.ty(),
     });
-    if (binary) try w.print(", {s}", .{gpuType(signature.right, .software)});
-    try w.print(") -> {s}\n", .{gpuType(signature.result, .software)});
-    if (bindings.output == .wide) try w.writeAll("      %bits = arith.bitcast %value : f64 to i64\n");
-    try w.print("      return %{s} : {s}\n    }}\n", .{ if (bindings.output == .wide) "bits" else "value", bindings.output.ty() });
+    if (binary) try w.print(", {s}", .{if (decode_right) "f64" else bindings.right.ty()});
+    try w.print(") -> {s}\n", .{if (encode_result) "f64" else bindings.output.ty()});
+    if (encode_result) try w.writeAll("      %bits = arith.bitcast %value : f64 to i64\n");
+    try w.print("      return %{s} : {s}\n    }}\n", .{ if (encode_result) "bits" else "value", bindings.output.ty() });
 }
 
 fn wideCapabilities(strict_f64: bool, int64_storage: bool) []const u8 {

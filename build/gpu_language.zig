@@ -1,6 +1,9 @@
 const std = @import("std");
 
-const wide_intermediate = "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin";
+const checked_wide_programs = [_][]const u8{
+    "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin",
+    "runtime/tests/gpu_runtime/numerical_wide_words.lin",
+};
 
 const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_map.lin",
@@ -61,8 +64,9 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     const mixed_run = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_heterogeneous.lin");
     mixed_run.addArgs(&.{ "--", "--require-mixed" });
     mixed.dependOn(&mixed_run.step);
-    const checked_int64 = b.step("test-gpu-checked-int64", "Require checked Int64 and UInt64 GPU intermediates");
-    checked_int64.dependOn(&command(b, compiler, runtime, "run", wide_intermediate).step);
+    const checked_int64 = b.step("test-gpu-checked-int64", "Require checked Int64 and UInt64 GPU execution");
+    for (checked_wide_programs) |path|
+        checked_int64.dependOn(&command(b, compiler, runtime, "run", path).step);
     for (programs) |path| {
         const variants: usize = if (std.mem.endsWith(u8, path, "numerical_pipeline.lin")) 2 else 1;
         for (0..variants) |variant| {
@@ -115,7 +119,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
 /// this driver path in the ordinary suite as well.
 pub fn addCompile(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-compile", "Compile and embed Linea GPU programs without hardware");
-    for (programs ++ [_][]const u8{wide_intermediate}) |path| {
+    for (programs ++ checked_wide_programs) |path| {
         const run = command(b, compiler, runtime, "build", path);
         run.addArg("-o");
         _ = run.addOutputFileArg(std.fs.path.stem(path));

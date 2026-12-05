@@ -721,6 +721,44 @@ impl GpuElement for Int32 {
     }
 }
 
+impl GpuElement for UInt64 {
+    fn gpu_size(permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
+        8
+    }
+
+    fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
+        self
+    }
+
+    fn gpu_matrix(permit: GpuPermit) -> GpuKernel {
+        let _ = borrow permit
+        GpuKernel.none()
+    }
+}
+
+impl GpuElement for Int64 {
+    fn gpu_size(permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
+        8
+    }
+
+    fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
+        if self < 0 {
+            UInt64(self - Int64.min) + 9223372036854775808
+        } else {
+            UInt64(self)
+        }
+    }
+
+    fn gpu_matrix(permit: GpuPermit) -> GpuKernel {
+        let _ = borrow permit
+        GpuKernel.none()
+    }
+}
+
 impl GpuElement for Float64 {
     fn gpu_size(permit: GpuPermit) -> UInt64 {
         let _ = borrow permit

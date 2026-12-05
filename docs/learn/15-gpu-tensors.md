@@ -63,10 +63,11 @@ tensor. `gpu.zip_with` applies a binary function to corresponding elements of
 two device tensors of the same shape. `gpu.outer_map` visits every pair
 from two device vectors, with one result row per element of its second
 input. Each operation infers the output element type from the callable.
-Device inputs and results can be Float32, Int32, UInt32 or Float64. The
-compiler checks the callable's operations, including bounds for checked
-integer arithmetic. The typed GPU operations can change the result element
-type. The shared tensor methods preserve the input element type. Float64
+Device inputs and results can be Float32, Float64, Int32, UInt32, Int64 or
+UInt64. The compiler checks the callable's operations, including bounds for
+checked integer arithmetic. The typed GPU operations can change the result
+element type. The shared tensor methods preserve the input element type.
+Dispatch with Int64 or UInt64 elements requires shader Int64 support. Float64
 arithmetic requires a device that meets its numerical requirements.
 
 <!-- guide: check requires an available GPU device -->

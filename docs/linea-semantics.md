@@ -7477,7 +7477,10 @@ and `S: tensor.Storage[T]` determines storage and its error type. Sequential
 `gpu.Storage[T]` stores admitted elements on a device
 ([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
 Omitting the element type in `gpu.Storage` or `gpu.ArenaStorage` selects
-Float32. The device storage types admit Float32, Int32, UInt32 and Float64.
+Float32. The device storage types admit Float32, Float64, Int32, UInt32,
+Int64 and UInt64. A dispatch that reads or writes a 64-bit integer element
+requires shader Int64 support
+([ADR 0333](adr/0333-device-tensors-admit-64-bit-integers.md)).
 Tensor ownership and borrowed dependencies follow its storage: system and device
 allocations require settlement, while arena-backed storage keeps the arena's
 borrowing and affine rules. Rank fixes the length of `dimensions()`' runtime

@@ -301,6 +301,10 @@ impl Element for UInt32 {}
 
 impl Element for Int32 {}
 
+impl Element for UInt64 {}
+
+impl Element for Int64 {}
+
 impl Element for Float64 {}
 
 fn element_count[T: Element, let rank: UInt64](shape: [UInt64; rank]) -> Option[UInt64] {

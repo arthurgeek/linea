@@ -8103,7 +8103,10 @@ pub const Typing = struct {
     }
 
     pub fn gpuElementType(ty: TypeId) bool {
-        return ty == .f32 or ty == .i32 or ty == .u32 or ty == .f64;
+        return switch (ty) {
+            .f32, .f64, .i32, .u32, .i64, .u64 => true,
+            else => false,
+        };
     }
 
     fn gpuTypedParameter(self: *const Typing, ty: TypeId, ordinal: u32, declaration: ?DeclId) bool {
