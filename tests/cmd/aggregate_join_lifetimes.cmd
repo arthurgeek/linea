@@ -1,6 +1,8 @@
 An array join after an unrelated loop can share storage. A joined array in
 a loop can also share its initializer slot when all its observations are
 confined to a private closure that is lent and used in the same block.
+The execution checks compare both optimization levels with arithmetic
+oracles over empty, odd and even trips and every nested exit position.
 
   $ source="$LINEA_ROOT/tests/cmd/fixtures/lane_regions/aggregate_join_lifetimes.lin"
   $ alias_pattern='%s[0-9]+ = llvm.getelementptr %s[0-9]+\[%z[0-9]+\]'

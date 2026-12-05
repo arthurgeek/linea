@@ -129,9 +129,51 @@ fn nested(limit: UInt64, stop: UInt64) -> UInt64 {
 }
 
 fn main() -> UInt8 {
-    if joined_after_loop(true, 4) == 9 && joined_after_loop(false, 3) == 13 && repeated(0) == 0 && repeated(3) == 23 && repeated_closure(3) == 23 && branch_closure(3, true) == 23 && branch_closure(3, false) == 6 && scoped_retention(3) == 24 && nested(3, 9) == 23 && nested(4, 2) == 13 {
-        0
-    } else {
-        1
+    for count in UInt64(0)..32 {
+        let pairs = count / 2
+        let even = (count + 1) / 2
+        let sum = if count == 0 {
+            UInt64(0)
+        } else {
+            count * (count - 1) / 2
+        }
+        let sum_even = if even == 0 {
+            UInt64(0)
+        } else {
+            even * (even - 1)
+        }
+        let all = sum + 5 * even + 10 * pairs
+        if joined_after_loop(true, count) != count + 5 || joined_after_loop(false, count) != count + 10 {
+            return 1
+        }
+        if repeated(count) != all || repeated_closure(count) != all || branch_closure(count, true) != all {
+            return 2
+        }
+        if branch_closure(count, false) != sum_even + 4 * pairs || scoped_retention(count) != 2 * sum_even + 3 * even + 14 * pairs {
+            return 3
+        }
+        for stop in UInt64(0)..33 {
+            let prefix = if stop < count {
+                stop
+            } else {
+                count
+            }
+            let total = if prefix == 0 {
+                UInt64(0)
+            } else {
+                prefix * (prefix - 1) / 2 + 5 * prefix + 5 * ((prefix - 1) / 2)
+            }
+            let tail = if stop >= count {
+                UInt64(0)
+            } else if stop >= 2 && stop % 2 == 0 {
+                stop
+            } else {
+                UInt64(2)
+            }
+            if nested(count, stop) != total + tail {
+                return 4
+            }
+        }
     }
+    0
 }
