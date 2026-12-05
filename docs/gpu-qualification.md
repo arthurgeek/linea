@@ -3935,6 +3935,26 @@ eight-range paths produced identical checksums. These medians of four
 process medians show that estimate placement and the smallest splittable
 unit both affect balance. Guide checks were active.
 
+Six subsequent production-only process runs, after the guide walk
+stopped, found 0.483 ms for one batch versus 1.144 ms for twelve at the
+analytic interior. At reset and boundary detail, four batches took
+2.215 and 5.011 ms, versus 2.370 and 5.139 ms for twelve. Those are medians
+of process medians. Every output matched the scalar reference. The checksum
+probe likewise favored one batch on cheap work (0.128 ms) and more batches
+on skewed work (1.476 ms at eight versus 4.333 ms at one). This validates
+the workload dependence with the production allocator and without competing
+guide work.
+
+An exhaustive check of the production traversal used
+[`bench/view_cut_quality.lin`](../bench/view_cut_quality.lin). It verified
+legal contiguous coverage and a peak estimated cost at most that of even
+splitting for all 71,280 inputs. With a one-unit minimum, 2,193 of 29,403
+plans exceeded the exact optimum, by at most two estimate units. With
+larger minima, 930 of 41,877 plans exceeded it, by at most four estimate
+units. The oracle enumerates legal boundaries independently of the planner.
+It measures the quality of the cuts for known estimates. The runtime cost
+of stronger planning still needs comparison with any savings in execution.
+
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
 probe's even and weighted traversals selected `.Automatic`. Its production

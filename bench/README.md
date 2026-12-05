@@ -109,6 +109,19 @@ zig-out/bin/linea build -O3 bench/view_granularity.lin -o /tmp/linea-view-granul
 /tmp/linea-view-granularity > /tmp/linea-view-granularity.csv
 ```
 
+`bench/view_cut_quality.lin` compares the estimated peak range cost
+from the production planner with even splitting and exhaustive search.
+It covers all cost vectors over 0, 1 and 4 for four through eight units,
+two through four workers, and every feasible minimum range length. Each
+case verifies the number and extent of the ranges observed by the worker.
+The CSV reports suboptimal plans and the largest gap above the exact
+optimum in estimate units.
+
+```sh
+zig-out/bin/linea build -O3 bench/view_cut_quality.lin -o /tmp/linea-view-cut-quality
+/tmp/linea-view-cut-quality > /tmp/linea-view-cut-quality.csv
+```
+
 ## Deferred GPU maps
 
 Run `bench/gpu_deferred.lin` on a Vulkan device with the release compiler
