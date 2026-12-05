@@ -467,7 +467,7 @@ impl[P: Allocator] Response[P] {
         let bytes = match output {
             Recorded(bytes) => bytes,
             Borrowed(writer) => {
-                let _writer = writer.abort()
+                let _ = writer.abort()
                 panic("a recording wrote to a borrowed connection")
             },
             Standard(_) => panic("a recording wrote to standard output"),
@@ -539,7 +539,7 @@ fn put_output[P: Allocator](inout slot: Output[P], sink next: Output[P]) where r
     match mem.exchange(&slot, next) {
         Taken => {},
         Borrowed(writer) => {
-            let _writer = writer.abort()
+            let _ = writer.abort()
             panic("a body's output was put back twice")
         },
         Standard(_) => panic("a body's output was put back twice"),
@@ -636,13 +636,13 @@ impl[P: Allocator] BodyWriter[P] {
         let writer = borrowed_of(output)
         match failure {
             Some(error) => {
-                let _writer = writer.abort()
+                let _ = writer.abort()
                 .Err(error)
             },
             None => match writer.finish() {
                 Ok(_) => .Ok(()),
                 Err(FinishFailure { writer, failure }) => {
-                    let _writer = writer.abort()
+                    let _ = writer.abort()
                     .Err(failure.into())
                 },
             },
@@ -651,7 +651,7 @@ impl[P: Allocator] BodyWriter[P] {
 
     fn abandon_borrowed(sink self: Self) {
         let BodyWriter { output, answering: _, failure: _, in_body: _, body_bytes: _, framing: _ } = self
-        let _writer = borrowed_of(output).abort()
+        let _ = borrowed_of(output).abort()
     }
 
     fn keeps_alive(self: Self) -> Bool {
@@ -731,7 +731,7 @@ impl[P: Allocator] Writer for BodyWriter[P] {
     type Error = io.IoError
 
     fn write_str(inout self: Self, s: Str) -> Result[(), io.IoError] where carries() {
-        let _written = io.write_all(&self, s.as_bytes())?
+        let _ = io.write_all(&self, s.as_bytes())?
         .Ok(())
     }
 }
@@ -755,7 +755,7 @@ test "a failed write is reported by every later write" {
         Ok(_) => .None,
         Err(error) => .Some(error),
     }
-    let _closed = server.close()
+    match server.close() { _ => {} }
     client.close().unwrap()
     listener.close().unwrap()
     // EPIPE is 32 on Linux and macOS alike. The first write filled the
@@ -800,7 +800,7 @@ fn write_response[P: Allocator](inout body: BodyWriter[P], sink response { answe
         Cgi => .Cgi,
     }
     body.framing = copy(framing)
-    let _written = write_head(&body, answer, headers, framing) else |failure| {
+    let _ = write_head(&body, answer, headers, framing) else |failure| {
         return .Err(.Io(failure.into()))
     }
     body.in_body = true
@@ -927,7 +927,7 @@ fn write_error[P: Allocator](inout body: BodyWriter[P], error: Error[P], head_on
             write_head(&body, error.status(), empty, framing)
         },
     }
-    let _written = head else |failure| {
+    let _ = head else |failure| {
         return .Err(.Io(failure.into()))
     }
     body.in_body = true
@@ -936,7 +936,7 @@ fn write_error[P: Allocator](inout body: BodyWriter[P], error: Error[P], head_on
     }
     let message = error.message().unwrap_or(error.status().reason())
     // A failed write is recorded in `body`, which reports it below.
-    let _wrote = io.write_all(&body, message.as_bytes()).is_ok() && io.write_all(&body, "\n".as_bytes()).is_ok()
+    let _ = io.write_all(&body, message.as_bytes()).is_ok() && io.write_all(&body, "\n".as_bytes()).is_ok()
     match read body.failure {
         Some(failed) => .Err(.Io(copy(failed))),
         None => .Ok(()),
@@ -1185,10 +1185,11 @@ fn exchanged(method: Method, answer: Reply) -> String {
     let reserved = sent.request().allocator().acquire(response_buffer_bytes).unwrap()
     var body = BodyWriter.open_borrowed(reserved, connection.writer(), sent.request(), keep_alive: false)
     let head_only = method == Method.Head
-    let _wrote = match answered(sent.request(), answer) {
+    let written = match answered(sent.request(), answer) {
         Ok(response) => write_response(&body, response, head_only),
         Err(error) => write_error(&body, error, head_only),
     }
+    match written { _ => {} }
     body.finish_borrowed().unwrap()
     connection.close().unwrap()
     let received = read_to_end(client)
@@ -1210,7 +1211,7 @@ fn read_to_end(sink connection: net.Connection) -> String {
 fn read_or_reset(sink connection: net.Connection) -> String {
     var reader = connection
     let outcome = io.read_text(&reader, max_bytes: 4096)
-    let _closed = reader.close()
+    match reader.close() { _ => {} }
     match outcome {
         Ok(text) => text,
         Err(_) => "reset".to_owned().unwrap(),
@@ -1231,10 +1232,10 @@ test "a known length frames a persistent response" {
     match output {
         Recorded(_) => {},
         Borrowed(writer) => {
-            let _writer = writer.abort()
+            let _ = writer.abort()
         },
         Standard(writer) => {
-            let _writer = writer.abort()
+            let _ = writer.abort()
         },
         Taken => {},
     }

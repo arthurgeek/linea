@@ -413,7 +413,7 @@ test "each_allocation_failure reports a failed run that left an allocation live"
     let checked = each_allocation_failure(
         arena.handle(),
         |allocator| -> Result[(), Failure] {
-            let _kept = allocator.acquire(8)
+            match allocator.acquire(8) { _ => {} }
             assert(false, "the body failed")
         },
         |error| error.is_refusal(),
@@ -433,7 +433,7 @@ test "each_allocation_failure walks a body that keeps an arena buffer" -> Result
     let checked = each_allocation_failure(
         arena.handle(),
         |allocator| -> Result[(), Oom] {
-            let _kept = allocator.acquire(8)?
+            let _ = allocator.acquire(8)?
             .Ok(())
         },
         |error| error.is_refusal(),
@@ -547,7 +547,7 @@ test "each_allocation_failure accepts a run that completes despite the refusal" 
 test "each_allocation_failure reports a run with nothing refused that failed" -> Result[(), Failure] {
     let checked = each_allocation_failure(
         mem.system(),
-        |_allocator| -> Result[(), Oom] {
+        |_| -> Result[(), Oom] {
             return .Err(Oom.Exhausted)
         },
         Oom.is_refusal,
@@ -561,7 +561,7 @@ test "each_allocation_failure reports a run with nothing refused that failed" ->
 test "each_allocation_failure reports a body that allocates nothing" -> Result[(), Failure] {
     let checked = each_allocation_failure(
         mem.system(),
-        |_allocator| -> Result[(), Oom] {
+        |_| -> Result[(), Oom] {
             return .Ok(())
         },
         Oom.is_refusal,

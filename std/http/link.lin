@@ -97,7 +97,7 @@ impl Link {
                 let notified = &held.notify_close()
                 &held.update_transport(
                     |inout connection: net.Connection| {
-                        let _shut = &connection.shutdown_write()
+                        match &connection.shutdown_write() { _ => {} }
                     },
                 )
                 put_secure(&self.secure, held)
@@ -131,7 +131,7 @@ impl Link {
         }
         match closed_plain {
             Err(error) => {
-                let _other = closed_secure
+                match closed_secure { _ => {} }
                 .Err(error)
             },
             Ok(_) => closed_secure,
@@ -149,9 +149,9 @@ impl Link {
                 None => return .Ok(()),
             },
         }
-        let _secure = match secure {
-            Some(stream) => stream.abandon().reset(),
-            None => .Ok(()),
+        match secure {
+            Some(stream) => match stream.abandon().reset() { _ => {} },
+            None => {},
         }
         connection.reset()
     }
@@ -192,7 +192,7 @@ impl Link {
 fn put_plain(inout slot: Option[net.Connection], sink connection: net.Connection) where retains(slot: connection) {
     match mem.exchange(&slot, .Some(connection)) {
         Some(previous) => {
-            let _closed = previous.close()
+            match previous.close() { _ => {} }
             panic("a link's connection was put back twice")
         },
         None => {},
@@ -203,7 +203,7 @@ fn put_plain(inout slot: Option[net.Connection], sink connection: net.Connection
 fn put_secure(inout slot: Option[tls.Stream[net.Connection]], sink stream: tls.Stream[net.Connection]) where retains(slot: stream) {
     match mem.exchange(&slot, .Some(stream)) {
         Some(previous) => {
-            let _closed = previous.close()
+            match previous.close() { _ => {} }
             panic("a link's stream was put back twice")
         },
         None => {},
@@ -217,10 +217,10 @@ test "a plain link carries bytes both ways and closes" {
     var link = Link.plain(connection)
     &link.set_timeouts(read_ms: 2000, write_ms: 2000)
     var writer = link.writer()
-    let _sent = io.write_all(&writer, "hi".as_bytes()).unwrap()
+    let _ = io.write_all(&writer, "hi".as_bytes()).unwrap()
     defer var buffer = mem.system().acquire(8).unwrap()
     let got = &client.read_some(&buffer, offset: 0, count: 8).unwrap()
-    let _echoed = io.write_all(&client, "yo".as_bytes()).unwrap()
+    let _ = io.write_all(&client, "yo".as_bytes()).unwrap()
     let back = &link.read_some(&buffer, offset: 2, count: 6).unwrap()
     let closed = link.close().is_ok()
     client.close().unwrap()
@@ -257,7 +257,8 @@ impl io.Reader for Link {
 impl io.ByteWriter for Link {
     type Error = io.IoError
 
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -266,7 +267,8 @@ impl io.ByteWriter for Link {
         &writer.write_some(bytes)
     }
 
-    fn flush(inout _self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+    fn flush(inout self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+        let _ = borrow self
         .Ok(0)
     }
 }
@@ -293,7 +295,7 @@ impl io.Close for Link {
 
 impl Release for Link {
     fn release(sink self: Self) {
-        let _closed = self.close()
+        match self.close() { _ => {} }
     }
 }
 
@@ -309,7 +311,8 @@ struct LinkWriter {
 impl io.ByteWriter for LinkWriter {
     type Error = io.IoError
 
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -329,7 +332,8 @@ impl io.ByteWriter for LinkWriter {
         }
     }
 
-    fn flush(inout _self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+    fn flush(inout self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+        let _ = borrow self
         .Ok(0)
     }
 }

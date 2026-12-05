@@ -246,7 +246,8 @@ internal trait GpuResidentBuffer: Release {
 }
 
 impl GpuResidentBuffer for GpuBuffer {
-    fn resident_identity(self: Self, _permit: GpuPermit) -> GpuIdentity {
+    fn resident_identity(self: Self, permit: GpuPermit) -> GpuIdentity {
+        let _ = borrow permit
         .{ handle = self.handle }
     }
 
@@ -265,7 +266,8 @@ impl GpuResidentBuffer for GpuBuffer {
 }
 
 impl GpuResidentBuffer for GpuArenaView {
-    fn resident_identity(self: Self, _permit: GpuPermit) -> GpuIdentity {
+    fn resident_identity(self: Self, permit: GpuPermit) -> GpuIdentity {
+        let _ = borrow permit
         .{ handle = self.handle }
     }
 
@@ -616,57 +618,69 @@ internal trait GpuElement: Release + Copyable {
 }
 
 impl GpuElement for Float32 {
-    fn gpu_size(_permit: GpuPermit) -> UInt64 {
+    fn gpu_size(permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
         4
     }
 
-    fn gpu_bits(self: Self, _permit: GpuPermit) -> UInt64 {
+    fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
         UInt64(self.to_bits())
     }
 
-    fn gpu_matrix(_permit: GpuPermit) -> GpuKernel {
+    fn gpu_matrix(permit: GpuPermit) -> GpuKernel {
+        let _ = borrow permit
         .{ handle = linea_gpu_matmul_function() }
     }
 }
 
 impl GpuElement for UInt32 {
-    fn gpu_size(_permit: GpuPermit) -> UInt64 {
+    fn gpu_size(permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
         4
     }
 
-    fn gpu_bits(self: Self, _permit: GpuPermit) -> UInt64 {
+    fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
         UInt64(self)
     }
 
-    fn gpu_matrix(_permit: GpuPermit) -> GpuKernel {
+    fn gpu_matrix(permit: GpuPermit) -> GpuKernel {
+        let _ = borrow permit
         GpuKernel.none()
     }
 }
 
 impl GpuElement for Int32 {
-    fn gpu_size(_permit: GpuPermit) -> UInt64 {
+    fn gpu_size(permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
         4
     }
 
-    fn gpu_bits(self: Self, _permit: GpuPermit) -> UInt64 {
+    fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
         UInt64(Int64(self) + 4294967296) % 4294967296
     }
 
-    fn gpu_matrix(_permit: GpuPermit) -> GpuKernel {
+    fn gpu_matrix(permit: GpuPermit) -> GpuKernel {
+        let _ = borrow permit
         GpuKernel.none()
     }
 }
 
 impl GpuElement for Float64 {
-    fn gpu_size(_permit: GpuPermit) -> UInt64 {
+    fn gpu_size(permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
         8
     }
 
-    fn gpu_bits(self: Self, _permit: GpuPermit) -> UInt64 {
+    fn gpu_bits(self: Self, permit: GpuPermit) -> UInt64 {
+        let _ = borrow permit
         self.to_bits()
     }
 
-    fn gpu_matrix(_permit: GpuPermit) -> GpuKernel {
+    fn gpu_matrix(permit: GpuPermit) -> GpuKernel {
+        let _ = borrow permit
         .{ handle = linea_gpu_matmul_function_f64() }
     }
 }

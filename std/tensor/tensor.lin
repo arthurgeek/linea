@@ -101,25 +101,30 @@ internal trait DeviceMapBody {
 }
 
 default impl[B] DeviceMapBody for B {
-    fn admit_map(_self: Self, _permit: DeviceAdmission) -> DeviceMap {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow self
+        let _ = borrow permit
         .{ kernel = mem.GpuKernel.none(), uniform = 0.0, uses_uniform = false }
     }
 }
 
 impl DeviceMapBody for fn(value: Float32) -> Float32 {
-    fn admit_map(self: Self, _permit: DeviceAdmission) -> DeviceMap {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
         .{ kernel = mem.gpu_kernel(self), uniform = 0.0, uses_uniform = false }
     }
 }
 
 impl DeviceMapBody for fn(value: Float64) -> Float64 {
-    fn admit_map(self: Self, _permit: DeviceAdmission) -> DeviceMap {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
         .{ kernel = mem.gpu_kernel_f64(self), uniform = 0.0, uses_uniform = false }
     }
 }
 
 impl DeviceMapBody for Uniform {
-    fn admit_map(self: Self, _permit: DeviceAdmission) -> DeviceMap {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
         .{ kernel = mem.gpu_reducer(self.body), uniform = self.factor, uses_uniform = true }
     }
 }
@@ -129,19 +134,23 @@ internal trait DeviceBinaryBody {
 }
 
 default impl[B] DeviceBinaryBody for B {
-    fn admit_binary(_self: Self, _permit: DeviceAdmission) -> mem.GpuKernel {
+    fn admit_binary(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow self
+        let _ = borrow permit
         mem.GpuKernel.none()
     }
 }
 
 impl DeviceBinaryBody for fn(left: Float32, right: Float32) -> Float32 {
-    fn admit_binary(self: Self, _permit: DeviceAdmission) -> mem.GpuKernel {
+    fn admit_binary(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow permit
         mem.gpu_reducer(self)
     }
 }
 
 impl DeviceBinaryBody for fn(left: Float64, right: Float64) -> Float64 {
-    fn admit_binary(self: Self, _permit: DeviceAdmission) -> mem.GpuKernel {
+    fn admit_binary(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow permit
         mem.gpu_reducer_f64(self)
     }
 }

@@ -229,7 +229,7 @@ impl[A: Allocator] Command[A] {
     test "an argument holding a NUL byte is refused" {
         let refused = match Command.new("true").arg("a\0b").spawn() {
             Ok(child) => {
-                let _status = child.wait()
+                match child.wait() { _ => {} }
                 false
             },
             Err(reason) => match read reason { InvalidArgument => true, _ => false },
@@ -273,7 +273,7 @@ impl[A: Allocator] Command[A] {
     test "a variable name holding an equals sign is refused" {
         let refused = match Command.new("true").env("A=B", "c").spawn() {
             Ok(child) => {
-                let _status = child.wait()
+                match child.wait() { _ => {} }
                 false
             },
             Err(reason) => match read reason { InvalidArgument => true, _ => false },
@@ -463,7 +463,7 @@ impl[A: Allocator] Command[A] {
     test "a program that is not there is not found" {
         let missing = match Command.new("linea-no-such-program-anywhere").spawn() {
             Ok(child) => {
-                let _status = child.wait()
+                match child.wait() { _ => {} }
                 false
             },
             Err(reason) => match read reason { Io(error) => error.category == .NotFound && error.operation == .Spawn, _ => false },
@@ -477,7 +477,7 @@ impl[A: Allocator] Command[A] {
             mem.system(),
             |allocator| -> Result[(), ProcessError] {
                 let child = Command.new_in(allocator, "/bin/sh").arg("-c").arg("exit 0").env("LINEA_TEA", "genmaicha").spawn()?
-                let _status = child.wait()?
+                let _ = child.wait()?
                 return .Ok(())
             },
             ProcessError.is_refusal,
@@ -555,7 +555,7 @@ impl[A: Allocator] Command[A] {
 
 impl[A: Allocator] Release for Command[A] {
     fn release(sink self: Self) {
-        let Command { allocator: _allocator, arguments, argument_count: _arguments, changes, change_count: _changes, cleared: _cleared, directory, input: _input, output: _output, errors: _errors, refused: _refused } = self
+        let Command { allocator: _, arguments, argument_count: _, changes, change_count: _, cleared: _, directory, input: _, output: _, errors: _, refused: _ } = self
         arguments.release()
         changes.release()
         directory.release()

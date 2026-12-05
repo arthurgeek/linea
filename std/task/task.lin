@@ -76,7 +76,7 @@ test "a failed preparation settles to its reason" {
     // No address space maps a stack of four exbibytes.
     let reason = match prepare_in(mem.system(), body, stack: 4611686018427387904) {
         Ok(slot) => {
-            let _unrun = slot.cancel()
+            let _ = slot.cancel()
             PrepareError.Allocation
         },
         Err(failure) => release.Settle.settle(failure),
@@ -100,7 +100,7 @@ extern fn linea_task_start(task: UInt64, entry: fn(endpoint: UInt64, at: UInt64,
 
 // What a task runs: move the body out of the bytes at `at`, which
 // name its type, and call it with the task's end of the session.
-fn run_body[P: Protocol, F: sink fn(sink me: Chan[P])](endpoint: UInt64, at: Address[F], _len: UInt64) {
+fn run_body[P: Protocol, F: sink fn(sink me: Chan[P])](endpoint: UInt64, at: Address[F], _: UInt64) {
     let body: F = mem.take_kept_body(at)
     body(Chan.opened(endpoint))
 }
@@ -158,7 +158,7 @@ test "a refused allocation hands the body back" {
     // The body came back from a preparation through the log's allocator, so
     // it is dropped here, before the log; a body handed back runs again in
     // the test below.
-    let _returned = returned
+    let _ = returned
     log.release()
     testing.assert(refused, "a refused allocation was not reported as one")?
     testing.assert(settled, "a refused preparation kept an allocation")?
@@ -277,7 +277,7 @@ impl[P: Protocol, F: sink fn(sink me: Chan[P]), A: Allocator] Slot[P, F, A] {
         }
         let attempts = log.attempts()
         let settled = log.all_disposed()
-        let _returned = returned
+        let _ = returned
         log.release()
         testing.assert_eq(attempts, 1, "preparing did not acquire the body's bytes")?
         testing.assert(settled, "cancelling kept the body's bytes")?
@@ -996,7 +996,7 @@ where I.Item: Owned {
                             Err(_) => panic("the names of a lazy map's wait set slots could not grow"),
                         }
                     }
-                    let _free = mem.exchange(&me.waiting[watched], spot)
+                    let _ = mem.exchange(&me.waiting[watched], spot)
                 }
                 let entry: Busy[I, R, A] = .{ worker = waiting, chunk = number }
                 put_back(&me.busy[spot], entry)
@@ -1597,7 +1597,7 @@ fn count_reached(client: Client[UInt64], count: UInt64) -> Bool {
 fn with_errands[R: Owned, F: sink fn(sink errands: mem.Vec[Chan[Recv[UInt64, Send[(), End]]], mem.SystemAllocator]) -> R](waits: mem.Slice[UInt64], sink run: F) -> R {
     let counter = own(UInt64(0)).unwrap()
     let answer = relayed(counter.client(), waits, mem.Vec.new(), run)
-    let _ran = counter.close()
+    let _ = counter.close()
     answer
 }
 
@@ -1763,7 +1763,7 @@ test "a slow item fills the window and the places wrap" {
             }
             var left = UInt64(0)
             for errand in &rest {
-                let _number = run_errand(errand)
+                let _ = run_errand(errand)
                 left += 1
             }
             rest.finish().unwrap()

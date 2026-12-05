@@ -73,14 +73,14 @@ impl PipeWriter {
 impl Release for PipeReader {
     fn release(sink self: Self) {
         let PipeReader { fd: fd } = self
-        let _closed = mem.close_fd(fd)
+        let _ = mem.close_fd(fd)
     }
 }
 
 impl Release for PipeWriter {
     fn release(sink self: Self) {
         let PipeWriter { fd: fd } = self
-        let _closed = mem.close_fd(fd)
+        let _ = mem.close_fd(fd)
     }
 }
 
@@ -117,7 +117,8 @@ impl io.Reader for PipeReader {
 impl io.ByteWriter for PipeWriter {
     type Error = io.IoError
 
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -133,7 +134,8 @@ impl io.ByteWriter for PipeWriter {
         .Ok(UInt64(answer))
     }
 
-    fn flush(inout _self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+    fn flush(inout self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+        let _ = borrow self
         .Ok(0)
     }
 }
@@ -142,20 +144,22 @@ impl Writer for PipeWriter {
     type Error = io.IoError
 
     fn write_str(inout self: Self, s: Str) -> Result[(), io.IoError] where carries() {
-        let _written = io.write_all(&self, s.as_bytes())?
+        let _ = io.write_all(&self, s.as_bytes())?
         .Ok(())
     }
 }
 
 // A wait set (`task.WaitSet`) watches a pipe's own descriptor.
 impl io.Pollable for PipeReader {
-    fn readiness(self: Self, _interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+    fn readiness(self: Self, interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+        let _ = borrow interest
         .Wait(io.source(self, self.fd))
     }
 }
 
 impl io.Pollable for PipeWriter {
-    fn readiness(self: Self, _interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+    fn readiness(self: Self, interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+        let _ = borrow interest
         .Wait(io.source(self, self.fd))
     }
 }

@@ -495,10 +495,10 @@ test "configured limits accept the boundary and reject the next value" {
 
 test "parser accepts 128 containers and refuses the next opener" {
     defer var input = String.new()
-    for _index in UInt64(0)..hard_depth {
+    for _ in UInt64(0)..hard_depth {
         &input.append("[").unwrap()
     }
-    for _index in UInt64(0)..hard_depth {
+    for _ in UInt64(0)..hard_depth {
         &input.append("]").unwrap()
     }
     let document = parse(input.view()).unwrap()

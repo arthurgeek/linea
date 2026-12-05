@@ -86,7 +86,7 @@ test "extend returns the rejected item and resumes without recomputing" {
     testing.assert_eq(&values.remove(0).unwrap(), UInt64(1), "removal changed the second item")?
     testing.assert_eq(&values.remove(0).unwrap(), UInt64(2), "removal changed the third item")?
     testing.assert(extend(&values, &source).is_ok(), "resuming the unread suffix attempted growth")?
-    let (_remaining, callback) = source.into_parts()
+    let (_, callback) = source.into_parts()
     let { produced } = callback.into_captures()
     testing.assert_eq(produced, UInt64(7), "retry recomputed or skipped an item")?
     for index in UInt64(0)..4 {

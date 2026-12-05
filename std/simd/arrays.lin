@@ -10,7 +10,7 @@ test "SIMD arrays copy and index ordinary independent array storage" {
     testing.assert_eq(lanes[0], UInt32(2), "construction retained the source's storage")?
     testing.assert_eq(source[1], UInt32(3), "index assignment changed the source")?
     testing.assert_eq(lanes[1], UInt32(11), "index assignment missed its lane")?
-    let _empty: @simd [UInt8; 0] = []
+    let _: @simd [UInt8; 0] = []
 }
 
 test "SIMD arrays preserve scalar element types and floating bits" {

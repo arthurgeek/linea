@@ -51,7 +51,7 @@ test trap "fd reads reject an offset past the buffer" -> Result[(), testing.Fail
     // The invalid descriptor -1 must never reach the runtime.
     let allocator = system()
     var bytes = testing.allocated(allocator.acquire(1), "test buffer allocation failed")?
-    let _result = read_fd(&bytes, -1, 2, 0)
+    let _ = read_fd(&bytes, -1, 2, 0)
     bytes.release()
     .Ok(())
 }
@@ -61,7 +61,7 @@ test trap "fd reads reject a count past the remaining buffer" -> Result[(), test
     // The invalid descriptor -1 must never reach the runtime.
     let allocator = system()
     var bytes = testing.allocated(allocator.acquire(1), "test buffer allocation failed")?
-    let _result = read_fd(&bytes, -1, 1, UInt64.max)
+    let _ = read_fd(&bytes, -1, 1, UInt64.max)
     bytes.release()
     .Ok(())
 }
@@ -89,7 +89,7 @@ test trap "socket reads reject a range past the buffer" -> Result[(), testing.Fa
     // The invalid descriptor -1 must never reach the runtime.
     let allocator = system()
     var bytes = testing.allocated(allocator.acquire(1), "test buffer allocation failed")?
-    let _result = read_socket(&bytes, -1, 1, UInt64.max, 0)
+    let _ = read_socket(&bytes, -1, 1, UInt64.max, 0)
     bytes.release()
     .Ok(())
 }
@@ -420,7 +420,7 @@ impl DirStream {
 
 impl Release for DirStream {
     fn release(sink self: Self) {
-        let _closed = self.close()
+        let _ = self.close()
     }
 }
 
@@ -536,7 +536,7 @@ test trap "pipe reads reject a range past the buffer" -> Result[(), testing.Fail
     var bytes = allocator.acquire(1) else |_| {
         return testing.assert(false, "test buffer allocation failed")
     }
-    let _result = read_pipe(&bytes, -1, 1, UInt64.max)
+    let _ = read_pipe(&bytes, -1, 1, UInt64.max)
     bytes.release()
     .Ok(())
 }

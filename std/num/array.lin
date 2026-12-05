@@ -31,7 +31,7 @@ test "fixed array map preserves shape order and source values" {
     testing.assert_eq(source, [UInt8(1), 5, 9], "source remains unchanged")?
 }
 
-fn never_called(_value: UInt8) -> UInt8 {
+fn never_called(_: UInt8) -> UInt8 {
     panic("an empty map must not call its body")
 }
 

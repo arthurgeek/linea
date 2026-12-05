@@ -55,7 +55,7 @@ test "a connection to a closed port is refused" {
     let listener_closed = listener.close().is_ok()
     let refused = match connect(bound) {
         Ok(connection) => {
-            let _closed = connection.close()
+            match connection.close() { _ => {} }
             false
         },
         Err(Io(reason)) => match read reason.category { ConnectionRefused => true, _ => false },
@@ -72,7 +72,7 @@ test "a connect whose handshake ends at its deadline connects" {
     let network = io.Network { latency_ms = 15, ..io.Network.default() }
     var sim = io.Simulation.open(seed: 1, network: network).unwrap()
     let (early, on_time) = &sim.run(
-        |inout _world| {
+        |inout _| {
             let listener = listen(loopback(80)).unwrap()
             let early = match connect(loopback(80), deadline: time.Deadline.after(time.Duration.from_milliseconds(29))) {
                 Ok(connection) => {
@@ -134,7 +134,7 @@ test "a connect whose deadline has passed times out" {
 test "a simulated connection kept past its simulation closes" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let made = &sim.run(
-        |inout _world| {
+        |inout _| {
             let listener = listen(loopback(80)).unwrap()
             let client = connect(loopback(80)).unwrap()
             listener.close().unwrap()
@@ -174,7 +174,7 @@ impl Connection {
     test "a silent peer times out the read" {
         var sim = io.Simulation.open(seed: 1).unwrap()
         let (expired, waited) = &sim.run(
-            |inout _world| {
+            |inout _| {
                 var listener = listen(loopback(80)).unwrap()
                 let client = connect(loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
@@ -205,12 +205,12 @@ impl Connection {
         let network = io.Network { latency_ms = 200, ..io.Network.default() }
         var sim = io.Simulation.open(seed: 1, network: network).unwrap()
         let (early, received) = &sim.run(
-            |inout _world| {
+            |inout _| {
                 var listener = listen(loopback(80)).unwrap()
                 var client = connect(loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
                 var server = accepted
-                let _sent = io.write_all(&client, "x".as_bytes()).unwrap()
+                let _ = io.write_all(&client, "x".as_bytes()).unwrap()
                 defer var buffer = mem.system().acquire(8).unwrap()
                 &server.set_timeouts(read_ms: 199, write_ms: 0)
                 let early = match &server.read_some(&buffer, offset: 0, count: 8) {
@@ -266,7 +266,7 @@ impl Connection {
                 while round < 4 && !expired {
                     round += 1
                     &world.advance(time.Duration.from_milliseconds(80))
-                    let _sent = io.write_all(&client, "x".as_bytes()).unwrap()
+                    let _ = io.write_all(&client, "x".as_bytes()).unwrap()
                     match &server.read_some(&buffer, offset: 0, count: 8) {
                         Ok(count) => arrived += count,
                         Err(error) => expired = match read error.category { TimedOut => true, _ => false },
@@ -293,7 +293,7 @@ impl Connection {
                 var server = accepted
                 &server.set_deadline(time.never)
                 &world.advance(time.Duration.from_seconds(30))
-                let _sent = io.write_all(&client, "x".as_bytes()).unwrap()
+                let _ = io.write_all(&client, "x".as_bytes()).unwrap()
                 defer var buffer = mem.system().acquire(8).unwrap()
                 let received = match &server.read_some(&buffer, offset: 0, count: 8) {
                     Ok(count) => count,
@@ -315,7 +315,7 @@ impl Connection {
         let network = io.Network { buffer_bytes = 4096, ..io.Network.default() }
         var sim = io.Simulation.open(seed: 1, network: network).unwrap()
         let (expired, waited) = &sim.run(
-            |inout _world| {
+            |inout _| {
                 var listener = listen(loopback(80)).unwrap()
                 var client = connect(loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
@@ -323,7 +323,7 @@ impl Connection {
                 let started = time.Instant.now()
                 &server.set_deadline(time.Deadline.after(time.Duration.from_milliseconds(50)))
                 defer var bytes = mem.system().acquire(65536).unwrap()
-                let _first = &server.write_some(bytes.as_slice())
+                match &server.write_some(bytes.as_slice()) { _ => {} }
                 let expired = match &server.write_some(bytes.as_slice()) {
                     Ok(_) => false,
                     Err(WriteFailure { kind: _, reason: reason, written: _ }) => match reason {
@@ -354,7 +354,7 @@ impl Connection {
                 &server.set_deadline(time.Deadline.after(time.Duration.from_milliseconds(10)))
                 &server.set_timeouts(read_ms: 1000, write_ms: 1000)
                 &world.advance(time.Duration.from_milliseconds(20))
-                let _sent = io.write_all(&client, "x".as_bytes()).unwrap()
+                let _ = io.write_all(&client, "x".as_bytes()).unwrap()
                 defer var buffer = mem.system().acquire(8).unwrap()
                 let expired = match &server.read_some(&buffer, offset: 0, count: 8) {
                     Ok(_) => false,
@@ -380,7 +380,7 @@ impl Connection {
     test "a read deadline leaves writes unbounded" {
         var sim = io.Simulation.open(seed: 1).unwrap()
         let (read_expired, wrote) = &sim.run(
-            |inout _world| {
+            |inout _| {
                 var listener = listen(loopback(80)).unwrap()
                 var client = connect(loopback(80)).unwrap()
                 let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
@@ -507,7 +507,7 @@ impl Connection {
     test "a reset connection is reset at its peer" {
         var listener = listen(loopback(0)).unwrap()
         var client = connect(listener.local_address().unwrap()).unwrap()
-        let _sent = io.write_all(&client, "GET".as_bytes()).unwrap()
+        let _ = io.write_all(&client, "GET".as_bytes()).unwrap()
         let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
         var server = accepted
         let reset = client.reset()
@@ -589,7 +589,7 @@ impl Connection {
             let network = io.Network { buffer_bytes = 4096, ..io.Network.default() }
             var sim = io.Simulation.open(seed: 1, network: network).unwrap()
             let (first, expired, waited) = &sim.run(
-                [borrowed] |inout _world| {
+                [borrowed] |inout _| {
                     var listener = listen(loopback(80)).unwrap()
                     var client = connect(loopback(80)).unwrap()
                     let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
@@ -636,7 +636,8 @@ impl Connection {
 // A connection is ready to read once bytes, its end or an error can be read
 // without waiting, and ready to write once its send buffer has room.
 impl io.Pollable for Connection {
-    fn readiness(self: Self, _interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+    fn readiness(self: Self, interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+        let _ = borrow interest
         .Wait(io.source(self, self.fd))
     }
 }
@@ -654,7 +655,7 @@ impl io.Close for Connection {
 impl Release for Connection {
     fn release(sink self: Self) {
         let Connection { fd: fd, read_ms: _, write_ms: _, read_deadline: _, write_deadline: _ } = self
-        let _closed = close_descriptor(fd)
+        match close_descriptor(fd) { _ => {} }
     }
 }
 
@@ -686,7 +687,8 @@ impl io.ByteWriter for Connection {
     type Error = io.IoError
 
     // A connection buffers nothing, so no bytes are ever pending.
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -694,7 +696,8 @@ impl io.ByteWriter for Connection {
         self.write_bytes(bytes, time.never)
     }
 
-    fn flush(inout _self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+    fn flush(inout self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+        let _ = borrow self
         .Ok(0)
     }
 }
@@ -703,7 +706,7 @@ impl Writer for Connection {
     type Error = io.IoError
 
     fn write_str(inout self: Self, s: Str) -> Result[(), io.IoError] where carries() {
-        let _written = io.write_all(&self, s.as_bytes())?
+        let _ = io.write_all(&self, s.as_bytes())?
         .Ok(())
     }
 }
@@ -725,7 +728,8 @@ impl Connection {
 impl io.ByteWriter for ConnectionWriter {
     type Error = io.IoError
 
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -733,7 +737,8 @@ impl io.ByteWriter for ConnectionWriter {
         self.owner.write_bytes(bytes, time.never)
     }
 
-    fn flush(inout _self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+    fn flush(inout self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+        let _ = borrow self
         .Ok(0)
     }
 }

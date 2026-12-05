@@ -62,7 +62,7 @@ impl Hasher {
         &maximum.write_byte(255)
         let maximum_digest: UInt64 = 352988475
         testing.assert_eq(maximum.finish(), maximum_digest, "the high byte bit was lost")?
-        for _i in 0..7 {
+        for _ in 0..7 {
             &maximum.write_byte(255)
         }
         // This is the eight-byte polynomial reduced modulo 2^64 with every limb
@@ -80,7 +80,7 @@ impl Hasher {
     test "long streams keep checked arithmetic in range" {
         var first = Hasher.new()
         var second = Hasher.new()
-        for _i in 0..10000 {
+        for _ in 0..10000 {
             &first.write_byte(255)
             &second.write_byte(255)
         }
@@ -92,7 +92,7 @@ impl Hasher {
     // Feed all eight bytes in little-endian order, independent of host layout.
     pub fn write_u64(inout self: Self, value: UInt64) {
         var remaining = value
-        for _i in 0..8 {
+        for _ in 0..8 {
             &self.write_byte(UInt8(remaining % 256))
             remaining = remaining / 256
         }
@@ -126,7 +126,7 @@ impl Hasher {
         &state.write_byte(255)
         let first = state.finish()
         let again = state.finish()
-        for _i in 0..7 {
+        for _ in 0..7 {
             &state.write_byte(255)
         }
         let one_byte_digest: UInt64 = 352988475
@@ -154,7 +154,7 @@ impl[T: Integer + Equivalent] Hash for T {
     }
 }
 
-fn check_integer_hash[T: Integer + Hash](_sample: T) -> Result[(), testing.Failure] {
+fn check_integer_hash[T: Integer + Hash](_: T) -> Result[(), testing.Failure] {
     testing.assert_eq(T.min.hash(), T.min.hash(), "hashing the minimum is not deterministic")?
     testing.assert(T.min.hash() != T.max.hash(), "integer boundaries were conflated")?
     testing.assert(T(0).hash() != T(1).hash(), "adjacent integers were conflated")?
@@ -194,7 +194,8 @@ test "boolean hashes distinguish values" {
 }
 
 impl Hash for () {
-    fn hash(_self: ()) -> UInt64 {
+    fn hash(self: ()) -> UInt64 {
+        let _ = borrow self
         Hasher.new().finish()
     }
 }

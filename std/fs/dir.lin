@@ -88,7 +88,7 @@ test "removing a directory refuses one that holds a file and a missing one" {
     &inside.append("/kept").unwrap()
     defer let held = inside
     let file = Path.from_str(held.view()).unwrap()
-    let _written = write_file(file, "x".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(file, "x".as_bytes(), policy: .CreateNew).unwrap()
     let full = remove_dir(directory).is_err()
     remove_file(file).unwrap()
     testing.assert_ok_eq(remove_dir(directory), (), "an emptied directory was not removed")?
@@ -150,7 +150,7 @@ test "a symbolic link names its target and refuses an existing name" {
     defer let owned = scratch_path()
     let file = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(file)
-    let _written = write_file(file, "tea".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(file, "tea".as_bytes(), policy: .CreateNew).unwrap()
     var named = owned.view().to_owned().unwrap()
     &named.append("-link").unwrap()
     defer let held = named

@@ -28,7 +28,7 @@ test "with_state lends its state to every request" {
     // `serve` lends a `Stated` nothing, `()`, as this test does.
     var nothing = ()
     defer var first = exchange.request("GET", "/visit").unwrap()
-    let _first = &first.send_to(&server, &nothing).unwrap()
+    let _ = &first.send_to(&server, &nothing).unwrap()
     defer var second = exchange.request("GET", "/visit").unwrap()
     let answered = &second.send_to(&server, &nothing).unwrap()
     testing.assert_ok_eq(answered.text(), "visit 2", "the state was not kept between requests")?
@@ -50,7 +50,7 @@ impl[S, H] Stated[S, H] {
         defer let exchange = TestExchange.open()
         var nothing = ()
         defer var sent = exchange.request("GET", "/visit").unwrap()
-        let _answered = &sent.send_to(&server, &nothing).unwrap()
+        let _ = &sent.send_to(&server, &nothing).unwrap()
         testing.assert_eq(before, UInt64(0), "a new state changed")?
         testing.assert_eq(server.state().count, UInt64(1), "the state did not show the visit")?
         .Ok(())
@@ -72,7 +72,7 @@ impl[S, H: Release] Stated[S, H] {
         defer let exchange = TestExchange.open()
         var nothing = ()
         defer var sent = exchange.request("GET", "/nowhere").unwrap()
-        let _missing = &sent.send_to(&server, &nothing)
+        match &sent.send_to(&server, &nothing) { _ => {} }
         let visits = server.into_state()
         testing.assert_eq(visits.count, UInt64(3), "the state changed")?
         visits.release()
@@ -83,7 +83,8 @@ impl[S, H: Release] Stated[S, H] {
 // A `Stated` answers a request by lending its state to the handler it holds.
 // It takes `()` itself, which is what `serve` lends.
 impl[P: Allocator, S, H: Handler[S, P]] Handler[(), P] for Stated[S, H] {
-    fn serve_http(inout self: Self, inout _state: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn serve_http(inout self: Self, inout state: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
         &self.handler.serve_http(&self.state, request, &body)
     }
 }

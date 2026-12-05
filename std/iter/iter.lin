@@ -110,7 +110,7 @@ pub trait Iterator {
         var transaction = TransactionCursor { at = 1, stop = 5 }
         let captured = TransactionCursor { at = 7, stop = 9 }
         var predicate = inout [sink captured] |item: UInt8| {
-            let _position = captured.at + item
+            let _ = captured.at + item
             item == 2
         }
         let report = &transaction.find_counted(&predicate)
@@ -256,8 +256,8 @@ pub trait Sequence {
         let selected = (UInt8(0)..3).filter_map(odd_token)
         selected.for_each(consume_token)
         // No Token exists until next produces it, so an unused adapter is discardable.
-        let _unused_map = (UInt8(0)..3).map(number_token)
-        let _unused_selection = (UInt8(0)..3).filter_map(odd_token)
+        let _ = (UInt8(0)..3).map(number_token)
+        let _ = (UInt8(0)..3).filter_map(odd_token)
     }
 
     test "map filter and filter_map walk backwards over a double ended source" {
@@ -330,7 +330,7 @@ pub trait Sequence {
         let counter = Counter { at = 0, stop = 4 }
         var selected = counter.filter_map(
             |sink item| {
-                let _discarded = item
+                let _ = item
                 let missing: Option[UInt64] = .None
                 missing
             },
@@ -425,8 +425,8 @@ pub trait Sequence {
 
     test "zip disposes of the first item taken past the end" {
         var zipped = (AskedSource { at = 1, stop = 4, asked = 0 }).zip(AskedSource { at = 0, stop = 2, asked = 0 })
-        let _first = &zipped.next()
-        let _second = &zipped.next()
+        let _ = &zipped.next()
+        let _ = &zipped.next()
         let done = &zipped.next().is_none()
         testing.assert(done, "zip yielded past its shorter sequence")?
         testing.assert_eq(zipped.first.asked, UInt8(3), "zip did not draw the first sequence's third item")?
@@ -787,7 +787,7 @@ pub trait Sequence {
         )
         testing.assert_eq(longest, Option.Some("banana"), "reduce did not combine from the first item")?
         testing.assert((UInt8(0)..0).reduce(|sink a, sink b| a + b).is_none(), "an empty reduce produced a value")?
-        testing.assert_eq((UInt8(7)..8).reduce(|sink _a, sink _b| panic("reduce combined a single item")), Option.Some(UInt8(7)), "a single item did not reduce to itself")?
+        testing.assert_eq((UInt8(7)..8).reduce(|sink _, sink _| panic("reduce combined a single item")), Option.Some(UInt8(7)), "a single item did not reduce to itself")?
     }
 
     // Return the position of the first item `predicate` accepts, counting
@@ -854,7 +854,7 @@ pub trait Sequence {
         let last = parts.fold(
             "",
             |sink accumulator, sink item| {
-                let _previous = accumulator
+                let _ = accumulator
                 item
             },
         )
@@ -927,7 +927,7 @@ pub trait Sequence {
 
     test "count walks what an iterator has left" {
         var arrivals = AskedSource { at = 0, stop = 5, asked = 0 }
-        let _first = &arrivals.next()
+        let _ = &arrivals.next()
         testing.assert_eq(arrivals.count(), UInt64(4), "count did not start where the iterator stood")?
     }
 
@@ -1195,7 +1195,7 @@ pub trait Sequence {
         )
         let { values, iterator } = source.collect().unwrap()
         defer values.release()
-        let (_remaining, callback) = iterator.into_parts()
+        let (_, callback) = iterator.into_parts()
         let { calls } = callback.into_captures()
         testing.assert_eq(calls, UInt64(3), "collection stopped on an Err element")?
         let expected: [Result[UInt64, UInt8]; 3] = [.Ok(0), .Err(1), .Ok(2)]
@@ -1280,7 +1280,7 @@ pub trait Sequence {
                 Ok(completed) => completed,
                 Err(failed) => {
                     refused = true
-                    let { collected, failure: { reason: _reason, value: { number } } } = failed
+                    let { collected, failure: { reason: _, value: { number } } } = failed
                     total += number
                     collected
                 },
@@ -2079,7 +2079,7 @@ impl[I: Iterator] Enumerate[I] {
 
     test "enumerate into_inner returns the advanced iterator" {
         var numbered = (AskedSource { at = 0, stop = 4, asked = 0 }).enumerate()
-        let _first = &numbered.next()
+        let _ = &numbered.next()
         let source = numbered.into_inner()
         testing.assert_eq(source.asked, UInt8(1), "enumerate asked its source more than once per item")?
     }
@@ -2177,7 +2177,7 @@ impl[I: Iterator] Take[I] {
 
     test "take into_inner returns the advanced iterator" {
         var taken = (AskedSource { at = 0, stop = 9, asked = 0 }).take(3)
-        let _first = &taken.next()
+        let _ = &taken.next()
         let source = taken.into_inner()
         testing.assert_eq(source.asked, UInt8(1), "take recovered its source without the progress it made")?
     }
@@ -2228,7 +2228,7 @@ impl[I: Iterator] Skip[I] {
 
     test "skip into_inner returns the advanced iterator" {
         var skipped = (AskedSource { at = 0, stop = 9, asked = 0 }).skip(3)
-        let _first = &skipped.next()
+        let _ = &skipped.next()
         let source = skipped.into_inner()
         testing.assert_eq(source.asked, UInt8(4), "skip asked its source more than its count plus one")?
     }
@@ -2354,7 +2354,7 @@ impl[I] Copied[I] {
     test "copied into_inner returns the advanced iterator" {
         let values = [UInt8(4), 5, 6]
         var copies = values.as_slice().copied()
-        let _first = &copies.next()
+        let _ = &copies.next()
         var rest = copies.into_inner()
         testing.assert_eq(*&rest.next().unwrap(), UInt8(5), "copied recovered its source without its progress")?
     }
@@ -2410,7 +2410,7 @@ impl[I] Rev[I] {
 
     test "rev into_inner returns the source advanced from its end" {
         var reversed = (UInt8(1)..4).rev()
-        let _last = &reversed.next()
+        let _ = &reversed.next()
         var source = reversed.into_inner()
         testing.assert_eq(&source.next_back(), Option.Some(UInt8(2)), "rev recovered its source without its progress")?
     }
@@ -2686,8 +2686,8 @@ impl[I, S, U, F] Scan[I, S, U, F] {
                 total
             },
         )
-        let _first = &totals.next()
-        let _second = &totals.next()
+        let _ = &totals.next()
+        let _ = &totals.next()
         let (rest, total, _) = totals.into_parts()
         testing.assert_eq(total, UInt8(3), "scan recovered another running state")?
         testing.assert_eq(rest.count(), UInt64(6), "scan recovered its source without its progress")?
@@ -2721,7 +2721,10 @@ test "releasing a scan releases its iterator once" {
 // would lose it, so that traps.
 fn fill_empty[T](inout slot: Option[T], sink value: Option[T]) where retains(slot: value) {
     match mem.exchange(&slot, value) {
-        Some(_held) => panic("a held item would be lost"),
+        Some(held) => {
+            let _ = borrow held
+            panic("a held item would be lost")
+        },
         None => {},
     }
 }
@@ -2847,7 +2850,7 @@ test "mutable terminals borrow read callbacks and preserve protocol captures" {
     tokens.for_each(&consume)
     let transaction = TransactionCursor { at = 7, stop = 9 }
     var visit = [sink transaction] |sink item: UInt8| {
-        let _position = transaction.at + item
+        let _ = transaction.at + item
     }
     let empty = UInt8(0)..0
     empty.for_each(&visit)

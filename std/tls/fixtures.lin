@@ -36,7 +36,7 @@ let outsider_key: Str = embed("testdata/outsider_key.pem")
 // Write `text` to a new scratch file and answer the file's path.
 fn scratch_pem(text: Str) -> String {
     let owned = fs.scratch_path()
-    let _written = fs.write_file(fs.Path.from_str(owned.view()).unwrap(), text.as_bytes(), policy: .CreateNew).unwrap()
+    let _ = fs.write_file(fs.Path.from_str(owned.view()).unwrap(), text.as_bytes(), policy: .CreateNew).unwrap()
     owned
 }
 

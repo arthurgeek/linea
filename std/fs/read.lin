@@ -128,7 +128,7 @@ test "reading a file allocates its bytes from an arena" {
     defer let owned = scratch_path()
     let path = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(path)
-    let _written = write_file(path, "green tea".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(path, "green tea".as_bytes(), policy: .CreateNew).unwrap()
     // An arena's bytes are reclaimed with the arena, so the vector is dropped.
     let bytes = read_file_in(allocator, path, max_bytes: 16) else |_| {
         return testing.assert(false, "reading a file into an arena failed")
@@ -146,7 +146,7 @@ test "each allocation failure covers every growth step of a file read" -> Result
             defer remove_scratch(path)
             // Five thousand bytes outgrow the first 4096-byte read buffer.
             defer let input = Vec.filled(count: 5000, value: UInt8(7)).unwrap()
-            let _written = write_file(path, input.as_slice(), policy: .CreateNew).unwrap()
+            let _ = write_file(path, input.as_slice(), policy: .CreateNew).unwrap()
             let bytes = read_file_in(allocator, path, max_bytes: 5000).settled()?
             bytes.release()
             return .Ok(())
@@ -167,7 +167,7 @@ test "reading a file allocates from the system allocator" {
     defer let owned = scratch_path()
     let path = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(path)
-    let _written = write_file(path, "abc".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(path, "abc".as_bytes(), policy: .CreateNew).unwrap()
     defer let bytes = read_file(path, max_bytes: 8).unwrap()
     testing.assert_eq(bytes.length(), UInt64(3), "reading into the system allocator lost bytes")?
 }
@@ -177,7 +177,7 @@ test "reading a file retains the extra byte after a limit failure" {
     let path = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(path)
     let input = "abcde"
-    let _written = write_file(path, input.as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(path, input.as_bytes(), policy: .CreateNew).unwrap()
     match read_file(path, max_bytes: 3) {
         Ok(bytes) => {
             bytes.release()
@@ -199,7 +199,7 @@ test "reading a file accepts its exact byte limit" {
     let path = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(path)
     let input = "a\0á"
-    let _written = write_file(path, input.as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(path, input.as_bytes(), policy: .CreateNew).unwrap()
     defer let bytes = read_file(path, max_bytes: 4).unwrap()
     testing.assert_eq(bytes.length(), UInt64(4), "reading a file changed its exact-limit length")?
     for index in 0..bytes.length() {
@@ -274,7 +274,7 @@ test "reading text decodes the file as utf8" {
     defer let owned = scratch_path()
     let path = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(path)
-    let _written = write_file(path, "café\n".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(path, "café\n".as_bytes(), policy: .CreateNew).unwrap()
     defer let text = read_text(path, max_bytes: 16).unwrap()
     testing.assert_eq(text.view(), "café\n", "reading text changed the file's contents")?
 }
@@ -286,7 +286,7 @@ test "reading text names the offset of invalid utf8" {
     // The bytes are ASCII a followed by ED A0 80, which would encode the
     // forbidden surrogate U+D800.
     let invalid = [UInt8(97), 237, 160, 128]
-    let _written = write_file(path, invalid.as_slice(), policy: .CreateNew).unwrap()
+    let _ = write_file(path, invalid.as_slice(), policy: .CreateNew).unwrap()
     let outcome = read_text(path, max_bytes: 16)
     let offset = match outcome {
         Ok(text) => {
@@ -318,7 +318,7 @@ test "reading text releases the bytes of every failure and every refusal" -> Res
     let path = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(path)
     let invalid = [UInt8(97), 237, 160, 128]
-    let _written = write_file(path, invalid.as_slice(), policy: .CreateNew).unwrap()
+    let _ = write_file(path, invalid.as_slice(), policy: .CreateNew).unwrap()
     let checked = testing.each_allocation_failure(
         mem.system(),
         [path] |allocator| -> Result[(), ReadTextError] {

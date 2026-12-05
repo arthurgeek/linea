@@ -93,7 +93,8 @@ struct PromptTestWriter {
 impl ByteWriter for PromptTestWriter {
     type Error = UInt8
 
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -264,7 +265,7 @@ test "a prompt reads its response into an arena" {
         Ok(None) => false,
         Err(_) => false,
     }
-    let _source = reader.abandon()
+    let _ = reader.abandon()
     testing.assert(answered, "a prompt lost its response in an arena")?
     .Ok(())
 }
@@ -286,7 +287,7 @@ test "each allocation failure covers every growth step of a prompt" -> Result[()
                 },
                 Err(error) => .Err(error),
             }
-            let _source = reader.abandon()
+            let _ = reader.abandon()
             outcome
         },
         PromptError.is_refusal,
@@ -316,7 +317,7 @@ test "prompt writes to standard error and reads its reader" {
             false
         },
     }
-    let _source = reader.abandon()
+    let _ = reader.abandon()
     testing.assert(failed, "a failed read was not reported as the response")?
     .Ok(())
 }
@@ -328,15 +329,15 @@ test "prompt reads through a reader in an arena" {
     defer let arena = mem.Arena.open(mem.system(), size: 64)
     let input = open_empty_input()
     var reader = BufferedReader.open_in(arena.handle(), capacity: 8, reader: descriptor(input)) else |_| {
-        let _closed = mem.close_fd(input)
+        let _ = mem.close_fd(input)
         return testing.assert(false, "an arena reader was refused")
     }
     let ended = match prompt(&reader, "", max_bytes: 8) {
         Ok(line) => line.is_none(),
         Err(_) => false,
     }
-    let _source = reader.abandon()
-    let _closed = mem.close_fd(input)
+    let _ = reader.abandon()
+    let _ = mem.close_fd(input)
     testing.assert(ended, "a prompt over an empty input did not answer the end of input")?
     .Ok(())
 }
@@ -355,7 +356,7 @@ fn open_empty_input() -> Int32 {
     // Reading an existing file creates nothing, so the mode is unused.
     let opened = mem.open_at_fd(name, Int32(parent), .ReadExisting, mode: 0)
     name.release()
-    let _closed = mem.close_fd(Int32(parent))
+    let _ = mem.close_fd(Int32(parent))
     if opened < 0 {
         panic("/dev/null could not be opened")
     }

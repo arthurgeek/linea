@@ -463,7 +463,7 @@ fn finish_frame[A: Allocator](sink frame: Frame[A]) -> Option[io.IoError] {
 
 impl[A: Allocator] Release for Frame[A] {
     fn release(sink self: Self) {
-        let _closed = finish_frame(self)
+        let _ = finish_frame(self)
     }
 }
 
@@ -1030,7 +1030,7 @@ impl[A: Allocator] Walk[A] {
             },
             None => {},
         }
-        let _end = put_name(&names, at, name)
+        let _ = put_name(&names, at, name)
         let answer = match read self.parents[anchor].stream {
             Some(stream) => mem.reopen_dir(stream, names, identities, self.follow),
             None => panic("a walk reopened below a closed directory"),
@@ -1474,7 +1474,7 @@ impl Walk[mem.SystemAllocator] {
             create_dir(Path.from_str(path.view()).unwrap()).unwrap()
         }
         defer let secret = joined(outside.view(), "b/secret.txt")
-        let _written = write_file(Path.from_str(secret.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
+        let _ = write_file(Path.from_str(secret.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
         // With one open directory every directory below the root is read into
         // memory, and with sixteen each is held open; neither may be led out.
         for limit in [UInt64(1), 16] {
@@ -1485,7 +1485,7 @@ impl Walk[mem.SystemAllocator] {
                 create_dir(Path.from_str(path.view()).unwrap()).unwrap()
             }
             defer let file = joined(root.view(), "a/b/c/file.txt")
-            let _file = write_file(Path.from_str(file.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
+            let _ = write_file(Path.from_str(file.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
             var walk = Walk.open(Path.from_str(root.view()).unwrap(), max_open: limit).unwrap()
             var escaped = false
             var swapped = false
@@ -1605,7 +1605,7 @@ impl Walk[mem.SystemAllocator] {
                 create_dir(Path.from_str(path.view()).unwrap()).unwrap()
             }
             defer let file = joined(root.view(), "p/b/f.txt")
-            let _written = write_file(Path.from_str(file.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
+            let _ = write_file(Path.from_str(file.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
             var walk = walk_leaving_child(root.view(), wrong_birth)
             let recorded = match read walk.parents[1].birth {
                 Some(_) => true,
@@ -1735,7 +1735,7 @@ impl Walk[mem.SystemAllocator] {
         let place = root.view()
         var sim = io.Simulation.open(seed: 1).unwrap()
         let count = &sim.run(
-            [place] |inout _world| {
+            [place] |inout _| {
                 var walk = Walk.open(Path.from_str(place).unwrap()).unwrap()
                 var found_entries = UInt64(0)
                 for found in &walk {
@@ -1768,7 +1768,7 @@ impl[A: Allocator] Iterator for Walk[A] {
 impl[A: Allocator] Release for Walk[A] {
     // Close every directory the walk still holds, dropping a failed close.
     fn release(sink self: Self) {
-        let _closed = self.close()
+        match self.close() { _ => {} }
     }
 }
 
@@ -1805,7 +1805,7 @@ internal fn sample_tree() -> String {
     }
     for (name, contents) in [("a.txt", "tea"), ("docs/b.txt", "bread"), ("docs/deep/c.txt", "!")] {
         defer let path = joined(root.view(), name)
-        let _written = write_file(Path.from_str(path.view()).unwrap(), contents.as_bytes(), policy: .CreateNew).unwrap()
+        let _ = write_file(Path.from_str(path.view()).unwrap(), contents.as_bytes(), policy: .CreateNew).unwrap()
     }
     root
 }

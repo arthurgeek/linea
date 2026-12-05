@@ -193,7 +193,7 @@ impl[R: Reader] BufferedReader[R, mem.SystemAllocator] {
             Ok(None) => 0,
             Err(_) => 0,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert_eq(length, UInt64(4), "a line read through a system buffer changed length")
     }
 }
@@ -230,7 +230,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
         let first = &self.peek()? else {
             return .Ok(0)
         }
-        let _first = first
+        let _ = first
         let available = self.available - self.cursor
         let take = if count < available {
             count
@@ -267,7 +267,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
         let count = &reader.read_chunk(&target, offset: 2, count: 4).unwrap()
         let body = target.as_slice().subspan(start: 2, count: 4).unwrap() == "body".as_bytes()
         let tail = &reader.read_line_borrowed(max_bytes: 8).unwrap().unwrap() == "tail"
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(head && body && tail, "a chunk read lost bytes held for the next line")?
         testing.assert_eq(count, UInt64(4), "a chunk read crossed its boundary")?
         .Ok(())
@@ -305,7 +305,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
         let source = FragmentReader { bytes = input.as_bytes(), position = 0, step = 4, fail_at = UInt64.max }
         let returned = match BufferedReader.open(capacity: 0, reader: source) {
             Ok(reader) => {
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 return testing.assert(false, "a zero-capacity buffer was made")
             },
             Err(failure) => failure,
@@ -315,7 +315,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
         let arena = mem.Arena.open(mem.system(), size: 0)
         let refused = match BufferedReader.open_in(arena.handle(), capacity: 4, reader: resource) {
             Ok(reader) => {
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 false
             },
             Err(BufferOpenFailure { resource, reason }) => {
@@ -336,7 +336,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                 let reader = BufferedReader.open_in(allocator, capacity: 4, reader: source) else |_| {
                     return .Err(.Exhausted)
                 }
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 return .Ok(())
             },
             mem.Oom.is_refusal,
@@ -397,11 +397,11 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
         let source = FragmentReader { bytes = "one\ntwo\n".as_bytes(), position = 0, step = 32, fail_at = UInt64.max }
         var reader = BufferedReader.open_in(mem.system(), capacity: 32, reader: source).unwrap()
         let before = reader.buffered_bytes()
-        let _first = &reader.read_line_borrowed(max_bytes: 8).unwrap()
+        let _ = &reader.read_line_borrowed(max_bytes: 8).unwrap()
         let ahead = reader.buffered_bytes()
-        let _second = &reader.read_line_borrowed(max_bytes: 8).unwrap()
+        let _ = &reader.read_line_borrowed(max_bytes: 8).unwrap()
         let after = reader.buffered_bytes()
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert_eq(before, UInt64(0), "a reader that read nothing held bytes")?
         testing.assert_eq(ahead, UInt64(4), "the second line was not held ahead")?
         testing.assert_eq(after, UInt64(0), "a reader that returned everything still held bytes")?
@@ -432,7 +432,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Err(RecoveryRequired) => true,
             _ => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(refused && preserved && blocked, "line limit lost bytes or silently skipped recovery")?
         .Ok(())
     }
@@ -477,7 +477,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(line) => line.is_none(),
             _ => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(first && empty && final_line && ended, "line framing changed payload or EOF")?
         .Ok(())
     }
@@ -499,7 +499,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
         }
         let bytes = reader.pending()
         let retained = bytes.length() == 1 && bytes[0] == 195
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(first && failed && retained, "an incomplete scalar was rejected as encoding or lost on input failure")?
         .Ok(())
     }
@@ -524,7 +524,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Some(bytes) => bytes.length() <= 3,
             None => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(first && next && bounded, "a smaller payload limit retained storage beyond its framing bound")?
         .Ok(())
     }
@@ -541,7 +541,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     Ok(_) => .Ok(()),
                     Err(error) => .Err(error),
                 }
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 outcome
             },
             LineError.is_refusal,
@@ -571,11 +571,11 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             return testing.assert(false, "reader allocation failed")
         }
         let line = &reader.read_line(max_bytes: 16) else |_| {
-            let _source = reader.abandon()
+            let _ = reader.abandon()
             input.release()
             return testing.assert(false, "owned line failed")
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         input.release()
         match line {
             None => testing.assert(false, "a terminated line became EOF"),
@@ -626,7 +626,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(None) => false,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(invalid && extracted && settled && next, "owned text validation lost raw terminators or consumed the next record")?
         .Ok(())
     }
@@ -643,7 +643,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(Some(line)) => line.view() == "a line long enough to grow its record twice",
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(kept, "an owned line lost its text in an arena")?
         .Ok(())
     }
@@ -663,7 +663,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     },
                     Err(error) => .Err(error),
                 }
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 outcome
             },
             LineError.is_refusal,
@@ -705,7 +705,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(line) => line.is_none(),
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(kept, "a raw line changed its bytes or terminator")?
         testing.assert(ended, "a raw read past the input did not end")?
         .Ok(())
@@ -723,7 +723,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     Ok(_) => .Ok(()),
                     Err(error) => .Err(error),
                 }
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 outcome
             },
             LineError.is_refusal,
@@ -767,7 +767,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(Some(bytes)) => bytes.length() == 4 && bytes[0] == 108 && bytes[3] == 116,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(raw && last, "raw framing changed terminators or final bytes")?
         .Ok(())
     }
@@ -784,7 +784,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(Some(line)) => line.as_slice() == "a line long enough to grow its record twice\n".as_bytes(),
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(kept, "an owned raw line lost its bytes in an arena")?
         .Ok(())
     }
@@ -804,7 +804,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     },
                     Err(error) => .Err(error),
                 }
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 outcome
             },
             LineError.is_refusal,
@@ -897,7 +897,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             return testing.assert(false, "reader allocation failed")
         }
         let refused = match &reader.read_exact_in(allocator: scarce.handle(), count: 5, max_bytes: 10) {
-            Err(Allocation(_reason)) => true,
+            Err(Allocation(_)) => true,
             Err(_) => false,
             Ok(bytes) => {
                 bytes.release()
@@ -916,7 +916,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             },
             Err(_) => .None,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         scarce.release()
         ample.release()
         testing.assert(refused, "the body was not allocated from the allocator passed in")?
@@ -934,7 +934,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             return testing.assert(false, "an arena reader was refused")
         }
         let outcome = &reader.read_exact_in(mem.system(), count: 3, max_bytes: 4)
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         arena.release()
         let kept = match outcome {
             Ok(bytes) => {
@@ -966,7 +966,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             },
             Err(_) => 0,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert_eq(length, UInt64(2), "an exact read into the system allocator lost bytes")
     }
 
@@ -989,7 +989,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(None) => false,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(body && rest, "an exact read lost bytes or disturbed the following read")?
         .Ok(())
     }
@@ -1013,7 +1013,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(None) => false,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(refused && intact, "an oversized exact read consumed input before refusing")?
         .Ok(())
     }
@@ -1032,7 +1032,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                 false
             },
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(ended, "an exact read reported the wrong count at end of stream")?
         .Ok(())
     }
@@ -1055,7 +1055,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                 false
             },
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(limited && blocked, "an exact read ignored a reader still needing line recovery")?
         .Ok(())
     }
@@ -1076,7 +1076,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                 false
             },
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(invalid, "an exact read accepted a reader that overran its destination")?
         .Ok(())
     }
@@ -1133,7 +1133,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(None) => false,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(invalid && extracted && settled && next, "recovering a complete invalid line consumed the next record")?
         .Ok(())
     }
@@ -1170,7 +1170,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(line) => line.is_none(),
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         arena.release()
         testing.assert(refused && intact && extracted && recovered && ended, "allocation refusal lost bytes or consumed lookahead twice")?
         .Ok(())
@@ -1245,7 +1245,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(None) => false,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(limited && partial && cannot_resume && extracted && finished && next, "partial discard lost its recovery state or retained prefix")?
         .Ok(())
     }
@@ -1284,7 +1284,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(None) => false,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(limited && resumed && next, "resuming omitted its prefix or disturbed the next line")?
         .Ok(())
     }
@@ -1309,7 +1309,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Some(bytes) => bytes.length() <= 3,
             None => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(failed && resumed && bounded, "a resumed read retained storage beyond its smaller framing bound")?
         .Ok(())
     }
@@ -1346,7 +1346,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(progress) => progress.discarded == 1 && progress.boundary,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         arena.release()
         testing.assert(failed && refused && intact && extracted && recovered, "refused shrinking lost the prefix or consumed more input")?
         .Ok(())
@@ -1369,7 +1369,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(None) => false,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(failed, "the first read did not fail at its input")?
         testing.assert(kept, "a resumed borrowed line lost its text in an arena")?
         .Ok(())
@@ -1388,7 +1388,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     Err(error) => match read error {
                         Input(_) => {},
                         _ => {
-                            let _source = reader.abandon()
+                            let _ = reader.abandon()
                             return .Err(error)
                         },
                     },
@@ -1399,7 +1399,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     Ok(_) => .Ok(()),
                     Err(error) => .Err(error),
                 }
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 outcome
             },
             LineError.is_refusal,
@@ -1445,7 +1445,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                 intact
             },
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(failed && resumed, "resuming an input failure lost a split UTF-8 scalar")?
         .Ok(())
     }
@@ -1471,7 +1471,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(Some(line)) => line.view() == "a line long enough to grow its record twice",
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(failed, "the first read did not fail at its input")?
         testing.assert(kept, "a resumed owned line lost its text in an arena")?
         .Ok(())
@@ -1490,7 +1490,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     Err(error) => match read error {
                         Input(_) => {},
                         _ => {
-                            let _source = reader.abandon()
+                            let _ = reader.abandon()
                             return .Err(error)
                         },
                     },
@@ -1504,7 +1504,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     },
                     Err(error) => .Err(error),
                 }
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 outcome
             },
             LineError.is_refusal,
@@ -1556,7 +1556,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Err(ResumeUnavailable) => true,
             _ => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(failed, "the input failure was not reported at its stream byte")?
         testing.assert(as_text, "a raw line resumed as text")?
         testing.assert(resumed, "resuming lost the prefix or the terminator")?
@@ -1582,7 +1582,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(None) => false,
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(failed, "the first read did not fail at its input")?
         testing.assert(kept, "a resumed borrowed raw line lost its bytes in an arena")?
         .Ok(())
@@ -1601,7 +1601,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     Err(error) => match read error {
                         Input(_) => {},
                         _ => {
-                            let _source = reader.abandon()
+                            let _ = reader.abandon()
                             return .Err(error)
                         },
                     },
@@ -1612,7 +1612,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     Ok(_) => .Ok(()),
                     Err(error) => .Err(error),
                 }
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 outcome
             },
             LineError.is_refusal,
@@ -1660,7 +1660,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                 intact
             },
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(limited && resumed, "raw recovery validated or changed input bytes")?
         .Ok(())
     }
@@ -1686,7 +1686,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
             Ok(Some(line)) => line.as_slice() == "a line long enough to grow its record twice\n".as_bytes(),
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert(failed, "the first read did not fail at its input")?
         testing.assert(kept, "a resumed owned raw line lost its bytes in an arena")?
         .Ok(())
@@ -1705,7 +1705,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     Err(error) => match read error {
                         Input(_) => {},
                         _ => {
-                            let _source = reader.abandon()
+                            let _ = reader.abandon()
                             return .Err(error)
                         },
                     },
@@ -1719,7 +1719,7 @@ impl[R: Reader, A: Allocator] BufferedReader[R, A] {
                     },
                     Err(error) => .Err(error),
                 }
-                let _source = reader.abandon()
+                let _ = reader.abandon()
                 outcome
             },
             LineError.is_refusal,
@@ -1965,9 +1965,9 @@ fn record_storage_bound(max_bytes: UInt64, raw: Bool) -> UInt64 {
 fn exact_error_from_peek[E](sink error: LineError[E]) -> ExactError[E] {
     match error {
         Input(failure) => .Input(failure),
-        Allocation(_reason) => .RecoveryRequired,
+        Allocation(_) => .RecoveryRequired,
         Limit => .RecoveryRequired,
-        Encoding(_problem) => .RecoveryRequired,
+        Encoding(_) => .RecoveryRequired,
         RecoveryRequired => .RecoveryRequired,
         ResumeUnavailable => .RecoveryRequired,
         InvalidProgress => .InvalidProgress,

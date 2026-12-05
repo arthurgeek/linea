@@ -197,7 +197,8 @@ test "an error displays its status and message" {
 // A failed read or write of the connection is the server's own failure, so it
 // answers 500.
 impl[P: Allocator] From[io.IoError] for Error[P] {
-    fn from(sink _source: io.IoError) -> Error[P] {
+    fn from(sink source: io.IoError) -> Error[P] {
+        let _ = borrow source
         Error.new(.InternalServerError)
     }
 }
@@ -212,7 +213,8 @@ test "an io error answers 500" {
 // A flush of a streamed body that could not send what was buffered is a
 // failed write of the connection, so it answers 500 as one does.
 impl[P: Allocator] From[io.WriteFailure[io.IoError]] for Error[P] {
-    fn from(sink _source: io.WriteFailure[io.IoError]) -> Error[P] {
+    fn from(sink source: io.WriteFailure[io.IoError]) -> Error[P] {
+        let _ = borrow source
         Error.new(.InternalServerError)
     }
 }
@@ -226,7 +228,8 @@ test "a failed flush answers 500" {
 
 // Running out of memory, most often the request's arena, answers 500.
 impl[P: Allocator] From[mem.Oom] for Error[P] {
-    fn from(sink _source: mem.Oom) -> Error[P] {
+    fn from(sink source: mem.Oom) -> Error[P] {
+        let _ = borrow source
         Error.new(.InternalServerError)
     }
 }
@@ -264,7 +267,8 @@ test "an upsert reason answers with its cause" {
 // A document refusing a change is the handler's own mistake or a full arena,
 // so it answers 500.
 impl[P: Allocator] From[json_format.MutationReason] for Error[P] {
-    fn from(sink _source: json_format.MutationReason) -> Error[P] {
+    fn from(sink source: json_format.MutationReason) -> Error[P] {
+        let _ = borrow source
         Error.new(.InternalServerError)
     }
 }
@@ -289,7 +293,8 @@ test "a refused document change answers 500" {
 // A body that is not UTF-8, as `Request.text` reports it, is the client's
 // mistake, so it answers 400.
 impl[P: Allocator] From[strings.Utf8Error] for Error[P] {
-    fn from(sink _source: strings.Utf8Error) -> Error[P] {
+    fn from(sink source: strings.Utf8Error) -> Error[P] {
+        let _ = borrow source
         Error.new(.BadRequest)
     }
 }
@@ -369,7 +374,8 @@ test "a decode error answers by whose mistake it is" {
 // Encoding a response body into the arena fails only when the arena is full
 // or the value cannot be written as JSON, both the server's own failure.
 impl[P: Allocator] From[json_format.EncodeError[mem.Oom]] for Error[P] {
-    fn from(sink _source: json_format.EncodeError[mem.Oom]) -> Error[P] {
+    fn from(sink source: json_format.EncodeError[mem.Oom]) -> Error[P] {
+        let _ = borrow source
         Error.new(.InternalServerError)
     }
 }

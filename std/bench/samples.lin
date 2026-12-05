@@ -360,7 +360,7 @@ test "benchmark measured values retain the actual counts and full batch distribu
 test "benchmark callback failure during calibration stops before any further invocation" {
     var called: UInt64 = 0
     let result = try_iter(
-        inout [inout called] |_i: UInt64| -> Result[UInt64, UInt64] {
+        inout [inout called] |_: UInt64| -> Result[UInt64, UInt64] {
             called += 1
             .Err(71)
         },
@@ -371,7 +371,7 @@ test "benchmark callback failure during calibration stops before any further inv
     let owner = "sensor disconnected".to_owned().unwrap()
     let view = owner.view()
     let result_with_view = try_iter(
-        [view] |_i: UInt64| -> Result[UInt8, Str] {
+        [view] |_: UInt64| -> Result[UInt8, Str] {
             .Err(copy(view))
         },
     )
@@ -399,7 +399,7 @@ test "benchmark automatic sampling observes a full minimum quiet window" {
     var elapsed: UInt64 = 0
     while trial.completed.is_none() {
         elapsed += 2000000
-        let _action = &trial.measured(2000000, elapsed)
+        let _ = &trial.measured(2000000, elapsed)
     }
     testing.assert(elapsed >= 1004000000, "automatic sampling stopped before one second without a lower minimum")?
     testing.assert_eq(trial.completed, .Some(Completion.Stable), "the quiet window did not stabilize")?
@@ -409,20 +409,20 @@ test "benchmark automatic sampling observes a full minimum quiet window" {
 test "benchmark automatic strict minima restart quiet time but ties do not" {
     let options = Automatic.new(time.Duration.from_nanoseconds(100), time.Duration.from_seconds(1), 100).unwrap()
     var trial = Sampling.start(.None, .Some(options))
-    let _warmup = &trial.measured(3000000, 1)
-    let _first = &trial.measured(3000000, 10)
-    let _lower = &trial.measured(2000000, 100)
-    let _tie = &trial.measured(2000000, 150)
+    let _ = &trial.measured(3000000, 1)
+    let _ = &trial.measured(3000000, 10)
+    let _ = &trial.measured(2000000, 100)
+    let _ = &trial.measured(2000000, 150)
     testing.assert(trial.completed.is_none(), "a lower minimum did not restart the quiet window")?
-    let _end = &trial.measured(2000000, 200)
+    let _ = &trial.measured(2000000, 200)
     testing.assert_eq(trial.completed, .Some(Completion.Stable), "equal minima restarted the quiet window")?
 }
 
 test "benchmark automatic adaptation discards old repetitions without restarting limits" {
     let options = Automatic.new(time.Duration.from_seconds(1), time.Duration.from_seconds(30), 4).unwrap()
     var trial = Sampling.start(.None, .Some(options))
-    let _warmup = &trial.measured(1100000, 100)
-    let _cold = &trial.measured(1100000, 200)
+    let _ = &trial.measured(1100000, 100)
+    let _ = &trial.measured(1100000, 200)
     testing.assert_eq(trial.samples, UInt64(1), "the initial measured batch was lost")?
     testing.assert_eq(&trial.measured(400000, 300), SampleAction.Reset, "a later fast reading did not adapt")?
     testing.assert_eq(trial.samples, UInt64(0), "old batch sizes remained in the distribution")?
@@ -443,8 +443,8 @@ test "benchmark automatic first trial limits keep a valid partial measurement" {
     testing.assert_eq(&stopped.measured(0, 0), SampleAction.Keep, "a stopped clock lost its completed batch")?
     testing.assert_eq(stopped.completed, .Some(Completion.ClockLimit), "a stopped clock was called stabilized")?
     var backwards = Sampling.start(.None)
-    let _first = &backwards.measured(2000000, 2)
-    let _last = &backwards.measured(2000000, 1)
+    let _ = &backwards.measured(2000000, 2)
+    let _ = &backwards.measured(2000000, 1)
     testing.assert_eq(backwards.completed, .Some(Completion.ClockLimit), "a backwards clock was ignored")?
 }
 
@@ -516,7 +516,7 @@ test "benchmark automatic stalled clocks exhaust a finite trial budget" {
     let options = Automatic.new(time.Duration.from_seconds(1), time.Duration.from_seconds(30), 12).unwrap()
     var trial = Sampling.start(.None, .Some(options))
     while trial.completed.is_none() {
-        let _action = &trial.measured(0, 0)
+        let _ = &trial.measured(0, 0)
     }
     testing.assert_eq(trial.completed, .Some(Completion.ClockLimit), "a zero clock did not terminate as a clock limit")?
     testing.assert_eq(trial.trials, UInt64(12), "calibration restarted the finite trial budget")?

@@ -143,12 +143,12 @@ impl[T, A: Allocator] Vec[T, A] {
             // The answer depends on how often the comparison has been called, not
             // on the elements, so it is not an order at all.
             &probes.sort_by(
-                inout [inout calls] |_left, _right| {
+                inout [inout calls] |_, _| {
                     calls += 1
                     calls % 3 == 0
                 },
             )
-            &probes.sort_by(|_left, _right| true)
+            &probes.sort_by(|_, _| true)
             &probes.sort_by(|left, right| left.key <= right.key)
             // A correct sort afterwards proves every origin is still present once.
             &probes.sort_by(|left, right| left.origin < right.origin)

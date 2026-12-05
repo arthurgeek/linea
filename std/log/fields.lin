@@ -23,7 +23,9 @@ pub trait Visitor {
 
 // `()` carries no fields.
 impl Fields for () {
-    fn visit[V: Visitor](_self: (), inout _visitor: V) -> Result[(), V.Error] where carries(.Err: _visitor) {
+    fn visit[V: Visitor](self: (), inout visitor: V) -> Result[(), V.Error] where carries(.Err: visitor) {
+        let _ = borrow self
+        let _ = borrow visitor
         .Ok(())
     }
 }

@@ -12,11 +12,11 @@ pub enum Option[T] {
 
 // Accept any Equivalent or Ordered value, so a call proves its argument's type
 // is one.
-fn option_test_accepts_equivalent[T: Equivalent](_value: T) -> Bool {
+fn option_test_accepts_equivalent[T: Equivalent](_: T) -> Bool {
     true
 }
 
-fn option_test_accepts_ordered[T: Ordered](_value: T) -> Bool {
+fn option_test_accepts_ordered[T: Ordered](_: T) -> Bool {
     true
 }
 
@@ -157,7 +157,7 @@ impl[T] Option[T] {
             let present: Option[UInt8] = .Some(4)
             present.map(
                 [source] |sink value| {
-                    let _input = value
+                    let _ = value
                     borrow source
                 },
             )
@@ -285,7 +285,7 @@ impl[T] Option[T] {
 
     test trap "unwrap traps on none" -> Result[(), testing.Failure] {
         let absent: Option[UInt8] = .None
-        let _unwrapped = absent.unwrap()
+        let _ = absent.unwrap()
         .Ok(())
     }
 
@@ -306,7 +306,7 @@ impl[T] Option[T] {
 
     test trap "expect traps on none" -> Result[(), testing.Failure] {
         let absent: Option[UInt8] = .None
-        let _expected = absent.expect("a value that is absent")
+        let _ = absent.expect("a value that is absent")
         .Ok(())
     }
 

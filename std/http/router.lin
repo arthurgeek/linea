@@ -277,7 +277,7 @@ impl[S, P: Allocator] Router[S, P] {
     test "a route closure reads what it captured" {
         defer var router = Router.new()
         let greeting = "hello"
-        let registered = &router.route_raw("GET /greet", [greeting] |inout _, request, inout _body| text(request, greeting))
+        let registered = &router.route_raw("GET /greet", [greeting] |inout _, request, inout _| text(request, greeting))
         defer let received = served(&router, "GET", "/greet")
         testing.assert_ok_eq(registered, (), "registering failed")?
         testing.assert_eq(received.view(), "200 hello", "the captured text was not answered")?
@@ -306,7 +306,7 @@ impl[S, P: Allocator] Router[S, P] {
                 &router.route_raw("/static/", second_handler)?
                 // A closure that captures its text is kept in the router's allocator.
                 let greeting = "hello"
-                &router.route_raw("GET /greet", [greeting] |inout _, request, inout _body| text(request, greeting))?
+                &router.route_raw("GET /greet", [greeting] |inout _, request, inout _| text(request, greeting))?
                 return .Ok(())
             },
             RouteError.is_refusal,
@@ -407,7 +407,7 @@ impl[S, P: Allocator] Router[S, P] {
         match &self.handlers.push(handler).settled() {
             Ok(_) => .Ok(index),
             Err(reason) => {
-                let _span = &self.patterns.pop()
+                let _ = &self.patterns.pop()
                 return .Err(.Allocation(reason))
             },
         }
@@ -890,28 +890,33 @@ struct PathValue {
 // `served` describes a 404 this way.
 let not_found: Str = "404 not found"
 
-fn first_handler[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn first_handler[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     text(request, "first")
 }
 
-fn second_handler[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn second_handler[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     text(request, "second")
 }
 
 // Answer `name=` and the path value `name`.
-fn named_value[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn named_value[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let name = request.path_value("name").unwrap_or("(none)")
     text(request, "name={name}")
 }
 
 // Answer `id=` and the path value `id`.
-fn named_id[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn named_id[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let id = request.path_value("id").unwrap_or("(none)")
     text(request, "id={id}")
 }
 
 // Answer `rest=` and the path value `rest`.
-fn named_rest[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn named_rest[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let rest = request.path_value("rest").unwrap_or("(none)")
     text(request, "rest={rest}")
 }
@@ -957,7 +962,8 @@ struct Visits {
 }
 
 // Count a visit and answer with the count so far.
-fn visit[P: Allocator](inout visits: Visits, request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn visit[P: Allocator](inout visits: Visits, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     visits.count += 1
     text(request, "visit {visits.count}")
 }
