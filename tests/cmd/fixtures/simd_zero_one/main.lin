@@ -6,7 +6,7 @@ import std.simd
 
 fn discard_rows(sink rows: mem.Vec[@simd [Float32; 1]]) {
     var pending = rows.drain()
-    for _row in &pending {}
+    for _ in &pending {}
     pending.finish().unwrap()
 }
 
@@ -28,7 +28,7 @@ fn main() -> UInt8 {
     // second row ends directly at its protected page, with scalar alignment.
     let rows: mem.Vec[@simd [Float32; 1]] = mem.Vec.from_fn(
         count: 2,
-        initializer: [seed] |_index| {
+        initializer: [seed] |_| {
             let row: @simd [Float32; 1] = [seed]
             row
         },
