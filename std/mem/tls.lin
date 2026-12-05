@@ -99,7 +99,7 @@ internal fn tls_server_config(chain: Slice[UInt8], key: Slice[UInt8], clients: S
 }
 
 // What a negated rustls code means, as the runtime classifies it.
-internal fn _tls_reason(code: Int64) -> UInt8 {
+internal fn tls_reason(code: Int64) -> UInt8 {
     linea_tls_reason(code)
 }
 

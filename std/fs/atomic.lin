@@ -336,8 +336,8 @@ fn finish_atomic[A: Allocator](sink target: Target[A], sink temporary: mem.Buffe
 test "atomic cleanup retains primary close remove and parent errors" {
     let allocator = mem.system()
     let name = "missing"
-    let target = Target[mem.SystemAllocator] { parent = -1, name = mem._terminated(allocator, name.as_bytes()).unwrap() }
-    let temporary = mem._terminated(allocator, name.as_bytes()).unwrap()
+    let target = Target[mem.SystemAllocator] { parent = -1, name = mem.terminated(allocator, name.as_bytes()).unwrap() }
+    let temporary = mem.terminated(allocator, name.as_bytes()).unwrap()
     let primary = FsFailure.new(.Io(io.IoError.from_os(.Write, 9)), written: 3)
     match finish_atomic(target, temporary, .Some(-1), true, primary) {
         Ok(_) => return testing.assert(false, "cleanup erased a primary failure"),
@@ -356,8 +356,8 @@ test "atomic cleanup retains primary close remove and parent errors" {
 test "atomic parent close failure preserves publication and skips removal" {
     let allocator = mem.system()
     let name = "missing"
-    let target = Target[mem.SystemAllocator] { parent = -1, name = mem._terminated(allocator, name.as_bytes()).unwrap() }
-    let temporary = mem._terminated(allocator, name.as_bytes()).unwrap()
+    let target = Target[mem.SystemAllocator] { parent = -1, name = mem.terminated(allocator, name.as_bytes()).unwrap() }
+    let temporary = mem.terminated(allocator, name.as_bytes()).unwrap()
     let published = FsFailure { published = true, written = 7, ..FsFailure.empty() }
     match finish_atomic(target, temporary, .None, true, published) {
         Ok(_) => return testing.assert(false, "a failed parent close was hidden"),

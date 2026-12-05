@@ -90,7 +90,7 @@ impl FsFailure {
 
 // Close `fd`, returning the error of a failed close.
 fn close_descriptor(fd: Int32) -> Option[io.IoError] where carries() {
-    let answer = mem._close_fd(fd)
+    let answer = mem.close_fd(fd)
     if answer < 0 {
         return .Some(io.IoError.from_os(.Close, Int32(-answer)))
     }
@@ -110,10 +110,10 @@ fn prepare[A: Allocator](allocator: A, path: Path) -> Result[Target[A], FsFailur
     let parts = path.components() else |reason| {
         return .Err(FsFailure.new(.Path(reason)))
     }
-    let parent = mem._terminated(allocator, parts.parent) else |reason| {
+    let parent = mem.terminated(allocator, parts.parent) else |reason| {
         return .Err(FsFailure.new(.Allocation(reason)))
     }
-    let name = mem._terminated(allocator, parts.name) else |reason| {
+    let name = mem.terminated(allocator, parts.name) else |reason| {
         parent.release()
         return .Err(FsFailure.new(.Allocation(reason)))
     }

@@ -14,7 +14,7 @@ default impl[B: tensor.MapBody] PendingMapBody for B {
     type Output = B.Element
 
     fn select_pending_map(self: Self) -> tensor.DeviceMap {
-        tensor._device_map(self)
+        tensor.device_map(self)
     }
 }
 
@@ -23,7 +23,7 @@ impl[I: Element, O: Element] PendingMapBody for fn(value: I) -> O where carries(
     type Output = O
 
     fn select_pending_map(self: Self) -> tensor.DeviceMap {
-        .{ kernel = mem._gpu_unary_typed(self), uniform = 0.0, uses_uniform = false }
+        .{ kernel = mem.gpu_unary_typed(self), uniform = 0.0, uses_uniform = false }
     }
 }
 
@@ -45,7 +45,7 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
             job.release()
             return .Err(.UnsupportedFunction)
         }
-        match job._then_map(kernel, selected.uses_uniform, selected.uniform, mem._gpu_size[T](), mem._gpu_size[B.Output]()) {
+        match job.then_map(kernel, selected.uses_uniform, selected.uniform, mem.gpu_size[T](), mem.gpu_size[B.Output]()) {
             Ok(next) => .Ok(.{ job = next, shape, inputs }),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -62,12 +62,12 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
             job.release()
             return .Err(.Shape)
         }
-        let kernel = mem._gpu_binary_typed(body)
+        let kernel = mem.gpu_binary_typed(body)
         if !kernel.is_available() {
             job.release()
             return .Err(.UnsupportedFunction)
         }
-        match job._then_zip((*right.storage()).buffer, kernel, mem._gpu_size[T](), mem._gpu_size[U](), mem._gpu_size[V]()) {
+        match job.then_zip((*right.storage()).buffer, kernel, mem.gpu_size[T](), mem.gpu_size[U](), mem.gpu_size[V]()) {
             Ok(next) => .Ok(.{ job = next, shape, inputs }),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -100,9 +100,9 @@ pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: Pen
     }
     let storage = input.storage()
     let pending = if selected.uses_uniform {
-        mem.GpuJob._uniform((*storage).buffer, kernel, selected.uniform)
+        mem.GpuJob.uniform((*storage).buffer, kernel, selected.uniform)
     } else {
-        mem.GpuJob._start_typed((*storage).buffer, kernel, mem._gpu_size[T](), mem._gpu_size[B.Output]())
+        mem.GpuJob.start_typed((*storage).buffer, kernel, mem.gpu_size[T](), mem.gpu_size[B.Output]())
     }
     match pending {
         Ok(job) => .Ok(.{ job, shape = input.dimensions(), inputs = .{} }),

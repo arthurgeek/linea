@@ -344,7 +344,7 @@ internal fn reopen_dir[A: Allocator, B: Allocator](anchor: DirStream, names: Buf
 
 // Open the parent of the directory `stream` reads, which ".." names and no
 // link can stand in for, and answer the stream or the errno.
-internal fn _open_dir_up(stream: DirStream) -> Result[DirStream, Int32] {
+internal fn open_dir_up(stream: DirStream) -> Result[DirStream, Int32] {
     var handle: UInt64 = 0
     let answer = linea_dir_open_up(stream.handle, &handle)
     if answer < 0 {
@@ -389,7 +389,7 @@ impl DirStream {
     }
 
     test "a directory's lasting identity is the same through two streams" {
-        let path = _terminated(system(), "/".as_bytes()).unwrap()
+        let path = terminated(system(), "/".as_bytes()).unwrap()
         let first = open_dir(path, follow: true).unwrap()
         let second = open_dir(path, follow: true).unwrap()
         path.release()
@@ -425,7 +425,7 @@ impl Release for DirStream {
 }
 
 test "a directory stream lists what a directory holds" {
-    let root = _terminated(system(), "/".as_bytes()).unwrap()
+    let root = terminated(system(), "/".as_bytes()).unwrap()
     let opened = open_dir(root, follow: true)
     root.release()
     let stream = opened.unwrap()
@@ -444,12 +444,12 @@ test "a directory stream lists what a directory holds" {
 }
 
 test "a directory stream opens a directory inside the one it reads" {
-    let root = _terminated(system(), "/".as_bytes()).unwrap()
+    let root = terminated(system(), "/".as_bytes()).unwrap()
     let opened = open_dir(root, follow: true)
     root.release()
     let stream = opened.unwrap()
     // Both supported systems keep `/usr` as a directory of its own.
-    let name = _terminated(system(), "usr".as_bytes()).unwrap()
+    let name = terminated(system(), "usr".as_bytes()).unwrap()
     let inner = stream.open_at(name, follow: false)
     name.release()
     let closed = stream.close()
@@ -459,7 +459,7 @@ test "a directory stream opens a directory inside the one it reads" {
 }
 
 test "opening a missing directory answers its errno" {
-    let path = _terminated(system(), "/no/such/linea/directory".as_bytes()).unwrap()
+    let path = terminated(system(), "/no/such/linea/directory".as_bytes()).unwrap()
     let opened = open_dir(path, follow: false)
     path.release()
     match opened {
@@ -562,18 +562,18 @@ test "empty pipe requests do not access a descriptor" {
 extern fn linea_close(fd: Int32) -> Int64
 
 // Close `fd` and return zero or a negated errno.
-internal fn _close_fd(fd: Int32) -> Int64 {
+internal fn close_fd(fd: Int32) -> Int64 {
     linea_close(fd)
 }
 
 test "closing a descriptor the process lacks reports an error" {
     // -1 is never an open descriptor.
-    testing.assert(_close_fd(-1) < 0, "closing an invalid descriptor succeeded")?
+    testing.assert(close_fd(-1) < 0, "closing an invalid descriptor succeeded")?
 }
 
 // Copy `bytes` into a buffer from `allocator` followed by one zero byte, the
 // NUL-terminated form the runtime's path calls take.
-internal fn _terminated[A: Allocator](allocator: A, bytes: Slice[UInt8]) -> Result[Buffer[A], Oom] where carries(.Ok: allocator) {
+internal fn terminated[A: Allocator](allocator: A, bytes: Slice[UInt8]) -> Result[Buffer[A], Oom] where carries(.Ok: allocator) {
     if bytes.length() == UInt64.max {
         return .Err(.Exhausted)
     }
@@ -586,7 +586,7 @@ internal fn _terminated[A: Allocator](allocator: A, bytes: Slice[UInt8]) -> Resu
 }
 
 test "a terminated copy ends with one zero byte" {
-    defer let copied = _terminated(system(), "tea".as_bytes()).unwrap()
+    defer let copied = terminated(system(), "tea".as_bytes()).unwrap()
     testing.assert_eq(copied.length(), UInt64(4), "the copy did not add one byte")?
     testing.assert_eq(copied.load_byte(0), UInt8(116), "the copy changed the first byte, ASCII t")?
     testing.assert_eq(copied.load_byte(3), UInt8(0), "the copy did not end with a zero byte")?

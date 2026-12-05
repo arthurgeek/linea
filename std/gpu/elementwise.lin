@@ -8,7 +8,7 @@ struct Elementwise[phantom L: Element, phantom R: Element, phantom T: Element] {
 
 /// Select an admitted callable once and bind it to inputs on demand.
 pub fn elementwise[L: Element, R: Element, T: Element](body: fn(left: L, right: R) -> T where carries()) -> Result[Elementwise[L, R, T], GpuError] {
-    let kernel = mem._gpu_binary_typed(body)
+    let kernel = mem.gpu_binary_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }

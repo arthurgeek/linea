@@ -84,7 +84,7 @@ impl Device {
         if element_count[T, 2](shape) == .None {
             return .Err(.Shape)
         }
-        let buffer = match self.resource._upload_rows(values) {
+        let buffer = match self.resource.upload_rows(values) {
             Ok(buffer) => buffer,
             Err(code) => return .Err(runtime_error(code)),
         }
@@ -130,7 +130,7 @@ impl tensor.AllocationDomain for Device {
         if tensor.float_count([rows, columns]) == .None {
             return .Err(.Shape)
         }
-        match self.resource._upload_rows(values) {
+        match self.resource.upload_rows(values) {
             Ok(buffer) => .Ok(.{ buffer }),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -245,7 +245,7 @@ impl ArenaHandle {
         if element_count[T, rank](shape) != .Some(values.length()) {
             return .Err(.Shape)
         }
-        let buffer = match self.resource._upload(values) {
+        let buffer = match self.resource.upload(values) {
             Ok(buffer) => buffer,
             Err(code) => return .Err(runtime_error(code)),
         }
@@ -258,7 +258,7 @@ impl ArenaHandle {
         if element_count[T, 2](shape) == .None {
             return .Err(.Shape)
         }
-        let buffer = match self.resource._upload_rows(values) {
+        let buffer = match self.resource.upload_rows(values) {
             Ok(buffer) => buffer,
             Err(code) => return .Err(runtime_error(code)),
         }
@@ -274,7 +274,7 @@ impl tensor.AllocationDomain for ArenaHandle {
         if values.length() > UInt64.max / 4 {
             return .Err(.Shape)
         }
-        match self.resource._upload(values) {
+        match self.resource.upload(values) {
             Ok(buffer) => .Ok(.{ buffer }),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -284,7 +284,7 @@ impl tensor.AllocationDomain for ArenaHandle {
         if tensor.float_count([rows, columns]) == .None {
             return .Err(.Shape)
         }
-        match self.resource._upload_rows(values) {
+        match self.resource.upload_rows(values) {
             Ok(buffer) => .Ok(.{ buffer }),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -305,7 +305,7 @@ impl Element for Float64 {}
 
 fn element_count[T: Element, let rank: UInt64](shape: [UInt64; rank]) -> Option[UInt64] {
     match tensor.element_count(shape) {
-        Some(count) => if count <= UInt64.max / mem._gpu_size[T]() {
+        Some(count) => if count <= UInt64.max / mem.gpu_size[T]() {
             .Some(count)
         } else {
             .None
@@ -331,7 +331,7 @@ impl[B: mem.GpuResidentBuffer, T: Element] Release for Resident[B, T] {
 }
 
 fn completed[B: mem.GpuResidentBuffer, T: Element](sink job: mem.GpuJob[B]) -> Result[Resident[B, T], GpuError] where carries(.Ok: job) {
-    match job._wait() {
+    match job.wait() {
         Ok(buffer) => .Ok(.{ buffer }),
         Err(code) => .Err(runtime_error(code)),
     }
@@ -345,45 +345,45 @@ impl[R: mem.GpuResidentBuffer, T: Element] tensor.Storage[T] for Resident[R, T] 
     }
 
     fn length(self: Self) -> UInt64 {
-        self.buffer._bytes() / mem._gpu_size[T]()
+        self.buffer.resident_bytes() / mem.gpu_size[T]()
     }
 
     fn map[B: tensor.MapBody](self: Self, body: B) -> Result[Self, GpuError] where B.Element == T {
-        let selected = tensor._device_map(body)
+        let selected = tensor.device_map(body)
         let kernel = copy(selected.kernel)
         if !kernel.is_available() {
             return .Err(.UnsupportedFunction)
         }
         let pending = if selected.uses_uniform {
-            mem.GpuJob._uniform(self.buffer, kernel, selected.uniform)
+            mem.GpuJob.uniform(self.buffer, kernel, selected.uniform)
         } else {
-            mem.GpuJob._start(self.buffer, kernel, mem._gpu_size[T]())
+            mem.GpuJob.start(self.buffer, kernel, mem.gpu_size[T]())
         }
         match pending { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
     }
 
     fn zip_with[B: tensor.BinaryBody](self: Self, right: Self, body: B) -> Result[Self, GpuError] where B.Element == T {
-        let kernel = tensor._device_binary(body)
+        let kernel = tensor.device_binary(body)
         if !kernel.is_available() {
             return .Err(.UnsupportedFunction)
         }
-        match mem.GpuJob._zip(self.buffer, right.buffer, kernel, mem._gpu_size[T](), mem._gpu_size[T]()) { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
+        match mem.GpuJob.zip(self.buffer, right.buffer, kernel, mem.gpu_size[T](), mem.gpu_size[T]()) { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
     }
 
     fn reduce[B: tensor.BinaryBody](self: Self, initial: T, body: B) -> Result[Self, GpuError] where B.Element == T {
-        let kernel = tensor._device_binary(body)
+        let kernel = tensor.device_binary(body)
         if !kernel.is_available() {
             return .Err(.UnsupportedFunction)
         }
-        match mem.GpuJob._reduce(self.buffer, kernel, mem._gpu_bits(initial), mem._gpu_size[T]()) { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
+        match mem.GpuJob.reduce(self.buffer, kernel, mem.gpu_bits(initial), mem.gpu_size[T]()) { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
     }
 
     fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, GpuError] {
-        let kernel = mem._gpu_matrix[T]()
+        let kernel = mem.gpu_matrix[T]()
         if !kernel.is_available() {
             return .Err(.UnsupportedFunction)
         }
-        match mem.GpuJob._matmul(self.buffer, right.buffer, kernel, rows, inner, columns, mem._gpu_size[T]()) { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
+        match mem.GpuJob.matmul(self.buffer, right.buffer, kernel, rows, inner, columns, mem.gpu_size[T]()) { Ok(job) => completed(job), Err(code) => .Err(runtime_error(code)) }
     }
 }
 
@@ -423,12 +423,12 @@ fn run_elementwise[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element,
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
-    let left_bytes = mem._gpu_size[L]()
-    let right_bytes = mem._gpu_size[R]()
-    let result_bytes = mem._gpu_size[T]()
+    let left_bytes = mem.gpu_size[L]()
+    let right_bytes = mem.gpu_size[R]()
+    let result_bytes = mem.gpu_size[T]()
     let pending = match layout {
-        Zip => mem.GpuJob._zip_typed(left.buffer, right.buffer, kernel, left_bytes, right_bytes, result_bytes),
-        Outer => mem.GpuJob._outer(left.buffer, right.buffer, kernel, left_bytes, right_bytes, result_bytes),
+        Zip => mem.GpuJob.zip_typed(left.buffer, right.buffer, kernel, left_bytes, right_bytes, result_bytes),
+        Outer => mem.GpuJob.outer(left.buffer, right.buffer, kernel, left_bytes, right_bytes, result_bytes),
     }
     let job = match pending {
         Ok(job) => job,
@@ -482,7 +482,7 @@ pub fn zip_with[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, le
     if shape != right.dimensions() {
         return .Err(.Shape)
     }
-    run_elementwise(*left.storage(), *right.storage(), shape, .Zip, mem._gpu_binary_typed(body))
+    run_elementwise(*left.storage(), *right.storage(), shape, .Zip, mem.gpu_binary_typed(body))
 }
 
 /// Apply an ordinary binary function to each column and row pair.
@@ -493,7 +493,7 @@ pub fn outer_map[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element](
     body: fn(column: L, row: R) -> T where carries(),
 ) -> Result[tensor.Matrix[T, Resident[B, T]], GpuError] where carries(.Ok: columns) {
     let shape = [rows.dimensions()[0], columns.dimensions()[0]]
-    run_elementwise(*columns.storage(), *rows.storage(), shape, .Outer, mem._gpu_binary_typed(body))
+    run_elementwise(*columns.storage(), *rows.storage(), shape, .Outer, mem.gpu_binary_typed(body))
 }
 
 /// Apply an ordinary unary function to each device element.
@@ -501,11 +501,11 @@ pub fn map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UInt64](
     value: tensor.Tensor[I, rank, Resident[B, I]],
     body: fn(value: I) -> T where carries(),
 ) -> Result[tensor.Tensor[T, rank, Resident[B, T]], GpuError] where carries(.Ok: value) {
-    let kernel = mem._gpu_unary_typed(body)
+    let kernel = mem.gpu_unary_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
-    let pending = mem.GpuJob._start_typed((*value.storage()).buffer, kernel, mem._gpu_size[I](), mem._gpu_size[T]())
+    let pending = mem.GpuJob.start_typed((*value.storage()).buffer, kernel, mem.gpu_size[I](), mem.gpu_size[T]())
     let job = match pending {
         Ok(job) => job,
         Err(code) => return .Err(runtime_error(code)),
@@ -525,7 +525,7 @@ pub fn reduce_map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UI
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
-    let pending = mem.GpuJob._reduce_typed((*value.storage()).buffer, kernel, mem._gpu_bits(initial), mem._gpu_size[I](), mem._gpu_size[T]())
+    let pending = mem.GpuJob.reduce_typed((*value.storage()).buffer, kernel, mem.gpu_bits(initial), mem.gpu_size[I](), mem.gpu_size[T]())
     let job = match pending {
         Ok(job) => job,
         Err(code) => return .Err(runtime_error(code)),
@@ -549,11 +549,11 @@ pub fn matmul_map[B: mem.GpuResidentBuffer, I: Element, T: Element](
     if inner != right_shape[0] || element_count[T, 2](shape).is_none() {
         return .Err(.Shape)
     }
-    let kernel = mem._gpu_matmul_map_typed(body)
+    let kernel = mem.gpu_matmul_map_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
-    let pending = mem.GpuJob._matmul((*left.storage()).buffer, (*right.storage()).buffer, kernel, rows, inner, columns, mem._gpu_size[T]())
+    let pending = mem.GpuJob.matmul((*left.storage()).buffer, (*right.storage()).buffer, kernel, rows, inner, columns, mem.gpu_size[T]())
     let job = match pending {
         Ok(job) => job,
         Err(code) => return .Err(runtime_error(code)),
@@ -564,7 +564,7 @@ pub fn matmul_map[B: mem.GpuResidentBuffer, I: Element, T: Element](
 
 /// Copy tensor elements into an independently owned, typed host vector.
 pub fn download[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: tensor.Tensor[T, rank, Resident[B, T]]) -> Result[mem.Vec[T, mem.SystemAllocator], GpuError] {
-    let downloaded: Result[mem.Vec[T, mem.SystemAllocator], Int64] = mem.Vec._gpu_download((*value.storage()).buffer)
+    let downloaded: Result[mem.Vec[T, mem.SystemAllocator], Int64] = mem.Vec.gpu_download((*value.storage()).buffer)
     match downloaded {
         Ok(values) => .Ok(values),
         Err(code) => .Err(runtime_error(code)),
@@ -573,7 +573,7 @@ pub fn download[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: t
 
 /// Replace the destination with a typed snapshot, reusing its capacity.
 pub fn download_into[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: tensor.Tensor[T, rank, Resident[B, T]], inout destination: mem.Vec[T, mem.SystemAllocator]) -> Result[(), GpuError] {
-    match &destination._gpu_download_into((*value.storage()).buffer) {
+    match &destination.gpu_download_into((*value.storage()).buffer) {
         Ok(_) => .Ok(()),
         Err(code) => .Err(runtime_error(code)),
     }
@@ -581,7 +581,7 @@ pub fn download_into[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](val
 
 /// Copy the contiguous device representation in native byte order.
 pub fn download_bytes[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: tensor.Tensor[T, rank, Resident[B, T]]) -> Result[mem.Vec[UInt8, mem.SystemAllocator], GpuError] {
-    match mem._gpu_download_bytes((*value.storage()).buffer) {
+    match mem.gpu_download_bytes((*value.storage()).buffer) {
         Ok(bytes) => .Ok(bytes),
         Err(code) => .Err(runtime_error(code)),
     }
@@ -589,7 +589,7 @@ pub fn download_bytes[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](va
 
 /// Replace the destination with the native-order bytes of the tensor.
 pub fn download_bytes_into[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](value: tensor.Tensor[T, rank, Resident[B, T]], inout destination: mem.Vec[UInt8, mem.SystemAllocator]) -> Result[(), GpuError] {
-    match &destination._gpu_download_bytes_into((*value.storage()).buffer) {
+    match &destination.gpu_download_bytes_into((*value.storage()).buffer) {
         Ok(_) => .Ok(()),
         Err(code) => .Err(runtime_error(code)),
     }
@@ -623,11 +623,11 @@ test "completed map preserves GPU subnormals and refuses unsupported ordinary bo
     }
     let values = [Float32.from_bits(2), Float32(4.0)]
     defer let input = device.upload(values.as_slice(), [UInt64(2)]).unwrap()
-    defer let output = input.map(_half).unwrap()
+    defer let output = input.map(half).unwrap()
     defer let host = download(output).unwrap()
     testing.assert_eq(host[0].to_bits(), UInt32(1), "GPU map flushed a subnormal")?
     testing.assert_eq(host[1], Float32(2.0), "GPU map changed the result")?
-    let refused = match input.map(_host_only) {
+    let refused = match input.map(host_only) {
         Err(error) => error == .UnsupportedFunction,
         Ok(value) => {
             value.release()
@@ -638,17 +638,17 @@ test "completed map preserves GPU subnormals and refuses unsupported ordinary bo
     .Ok(())
 }
 
-fn _half(value: Float32) -> Float32 {
+fn half(value: Float32) -> Float32 {
     value * 0.5
 }
 
-fn _host_only(value: Float32) -> Float32 {
+fn host_only(value: Float32) -> Float32 {
     Float32(Float64(value) * 0.5)
 }
 
 // These are ordinary numerical functions, callable on the CPU as well as GPU.
 // Every SIMD operation retains the corresponding scalar rounding step.
-fn _simd_gpu_work[let lanes: UInt64](a: @simd [Float32; lanes], b: @simd [Float32; lanes]) -> @simd [Float32; lanes] {
+fn simd_gpu_work[let lanes: UInt64](a: @simd [Float32; lanes], b: @simd [Float32; lanes]) -> @simd [Float32; lanes] {
     let sum = a + b
     let difference = a - b
     let product = sum * difference
@@ -664,8 +664,8 @@ fn _simd_gpu_work[let lanes: UInt64](a: @simd [Float32; lanes], b: @simd [Float3
     return -div_right
 }
 
-fn _simd_gpu_three(value: Float32) -> Float32 {
-    let result = _simd_gpu_work([value, value * 2.0, value * 3.0], [Float32(2.0), 2.0, 2.0])
+fn simd_gpu_three(value: Float32) -> Float32 {
+    let result = simd_gpu_work([value, value * 2.0, value * 3.0], [Float32(2.0), 2.0, 2.0])
     if value < 1.0 {
         result[0]
     } else if value < 2.0 {
@@ -675,8 +675,8 @@ fn _simd_gpu_three(value: Float32) -> Float32 {
     }
 }
 
-fn _simd_gpu_four(value: Float32) -> Float32 {
-    let result = _simd_gpu_work([value, value * 2.0, value * 3.0, value * 4.0], [Float32(2.0), 2.0, 2.0, 2.0])
+fn simd_gpu_four(value: Float32) -> Float32 {
+    let result = simd_gpu_work([value, value * 2.0, value * 3.0, value * 4.0], [Float32(2.0), 2.0, 2.0, 2.0])
     if value < 1.0 {
         result[0]
     } else if value < 2.0 {
@@ -688,8 +688,8 @@ fn _simd_gpu_four(value: Float32) -> Float32 {
     }
 }
 
-fn _simd_gpu_nine(value: Float32) -> Float32 {
-    let result = _simd_gpu_work([value, value * 2.0, value * 3.0, value * 4.0, value * 5.0, value * 6.0, value * 7.0, value * 8.0, value * 9.0], [Float32(2.0), 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0])
+fn simd_gpu_nine(value: Float32) -> Float32 {
+    let result = simd_gpu_work([value, value * 2.0, value * 3.0, value * 4.0, value * 5.0, value * 6.0, value * 7.0, value * 8.0, value * 9.0], [Float32(2.0), 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0])
     if value < 1.0 {
         result[0]
     } else if value < 2.0 {
@@ -711,26 +711,26 @@ fn _simd_gpu_nine(value: Float32) -> Float32 {
     }
 }
 
-fn _simd_gpu_half(value: Float32) -> Float32 {
+fn simd_gpu_half(value: Float32) -> Float32 {
     let input: @simd [Float32; 9] = [value, value, value, value, value, value, value, value, value]
     let result = input * Float32(0.5)
     result[8]
 }
 
-fn _simd_gpu_round(value: Float32) -> Float32 {
+fn simd_gpu_round(value: Float32) -> Float32 {
     let input: @simd [Float32; 3] = [value, value, value]
     let almost_one: Float32 = 0.999999940395355224609375
     let result = input * almost_one + Float32(-1.0)
     result[2]
 }
 
-fn _simd_gpu_neg(value: Float32) -> Float32 {
+fn simd_gpu_neg(value: Float32) -> Float32 {
     let input: @simd [Float32; 9] = [value, value, value, value, value, value, value, value, value]
     let result = -input
     result[8]
 }
 
-fn _simd_gpu_int(value: Float32) -> Float32 {
+fn simd_gpu_int(value: Float32) -> Float32 {
     let input: @simd [Int32; 3] = [1, 2, 3]
     let result = input + input
     if result[0] == 2 {
@@ -740,7 +740,7 @@ fn _simd_gpu_int(value: Float32) -> Float32 {
     }
 }
 
-fn _simd_gpu_double(value: Float32) -> Float32 {
+fn simd_gpu_double(value: Float32) -> Float32 {
     let input: @simd [Float64; 3] = [1.0, 2.0, 3.0]
     let result = input + input
     if result[0] == 2.0 {
@@ -750,13 +750,13 @@ fn _simd_gpu_double(value: Float32) -> Float32 {
     }
 }
 
-fn _simd_gpu_filled(value: Float32) -> Float32 {
+fn simd_gpu_filled(value: Float32) -> Float32 {
     let lanes: @simd [Float32; 3] = mem.filled(value)
     let doubled = lanes + lanes
     doubled[0]
 }
 
-fn _simd_scalar_work(a: Float32) -> Float32 {
+fn simd_scalar_work(a: Float32) -> Float32 {
     let sum = a + 2.0
     let difference = a - 2.0
     let product = sum * difference
@@ -772,13 +772,13 @@ fn _simd_scalar_work(a: Float32) -> Float32 {
     return -div_right
 }
 
-fn _simd_gpu_samples() -> [Float32; 20] {
+fn simd_gpu_samples() -> [Float32; 20] {
     [Float32(0.0), 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, -0.0, Float32.from_bits(1), Float32.from_bits(2), Float32.from_bits(2147483649), Float32.from_bits(2143289345), Float32.from_bits(2139095041), Float32.from_bits(2139095040), Float32.from_bits(4286578688), Float32.from_bits(1065353217), 1.25, -3.5]
 }
 
 // Each selector input 0..N-1 observes a different component, never a checksum.
 // Other values exercise IEEE edge cases at the first or last selected component.
-fn _simd_expected(value: Float32, lanes: UInt64, mode: UInt8) -> UInt32 {
+fn simd_expected(value: Float32, lanes: UInt64, mode: UInt8) -> UInt32 {
     if mode == 1 {
         return (value * Float32(0.5)).to_bits()
     }
@@ -798,14 +798,14 @@ fn _simd_expected(value: Float32, lanes: UInt64, mode: UInt8) -> UInt32 {
     while component + 1 < lanes && !(value < Float32(component + 1)) {
         component += 1
     }
-    _simd_scalar_work(value * Float32(component + 1)).to_bits()
+    simd_scalar_work(value * Float32(component + 1)).to_bits()
 }
 
-fn _simd_check_gpu(device: Device, body: fn(value: Float32) -> Float32, lanes: UInt64, mode: UInt8) -> Result[(), testing.Failure] where carries() {
-    let values = _simd_gpu_samples()
+fn simd_check_gpu(device: Device, body: fn(value: Float32) -> Float32, lanes: UInt64, mode: UInt8) -> Result[(), testing.Failure] where carries() {
+    let values = simd_gpu_samples()
     var expected: [UInt32; 20] = mem.filled(UInt32(0))
     for index in UInt64(0)..20 {
-        expected[index] = _simd_expected(values[index], lanes, mode)
+        expected[index] = simd_expected(values[index], lanes, mode)
     }
     defer let input = device.upload(values.as_slice(), [UInt64(20)]).unwrap()
     defer let output = match input.map(body) {
@@ -824,21 +824,21 @@ fn _simd_check_gpu(device: Device, body: fn(value: Float32) -> Float32, lanes: U
 }
 
 test "SIMD CPU ordinary bodies and independent scalar component oracles agree" {
-    testing.assert_eq(_simd_gpu_filled(7.0).to_bits(), Float32(14.0).to_bits(), "filled remains an ordinary CPU operation")?
-    let samples = _simd_gpu_samples()
+    testing.assert_eq(simd_gpu_filled(7.0).to_bits(), Float32(14.0).to_bits(), "filled remains an ordinary CPU operation")?
+    let samples = simd_gpu_samples()
     for index in UInt64(0)..20 {
         let value = samples[index]
-        testing.assert_eq(_simd_gpu_three(value).to_bits(), _simd_expected(value, 3, 0), "CPU three-lane component changed")?
-        testing.assert_eq(_simd_gpu_four(value).to_bits(), _simd_expected(value, 4, 0), "CPU four-lane component changed")?
-        testing.assert_eq(_simd_gpu_nine(value).to_bits(), _simd_expected(value, 9, 0), "CPU nine-lane component changed")?
-        testing.assert_eq(_simd_gpu_half(value).to_bits(), _simd_expected(value, 9, 1), "CPU subnormal tail changed")?
-        testing.assert_eq(_simd_gpu_round(value).to_bits(), _simd_expected(value, 3, 2), "CPU separate rounding changed")?
-        testing.assert_eq(_simd_gpu_neg(value).to_bits(), _simd_expected(value, 9, 3), "CPU negation payload changed")?
+        testing.assert_eq(simd_gpu_three(value).to_bits(), simd_expected(value, 3, 0), "CPU three-lane component changed")?
+        testing.assert_eq(simd_gpu_four(value).to_bits(), simd_expected(value, 4, 0), "CPU four-lane component changed")?
+        testing.assert_eq(simd_gpu_nine(value).to_bits(), simd_expected(value, 9, 0), "CPU nine-lane component changed")?
+        testing.assert_eq(simd_gpu_half(value).to_bits(), simd_expected(value, 9, 1), "CPU subnormal tail changed")?
+        testing.assert_eq(simd_gpu_round(value).to_bits(), simd_expected(value, 3, 2), "CPU separate rounding changed")?
+        testing.assert_eq(simd_gpu_neg(value).to_bits(), simd_expected(value, 9, 3), "CPU negation payload changed")?
     }
-    testing.assert_eq(_simd_gpu_round(Float32.from_bits(1065353217)).to_bits(), UInt32(0), "multiply/add was contracted")?
-    testing.assert_eq(_simd_gpu_half(Float32.from_bits(2)).to_bits(), UInt32(1), "SIMD subnormal was flushed")?
-    testing.assert_eq(_simd_gpu_int(7.0), Float32(7.0), "integer SIMD body stopped being CPU-callable")?
-    testing.assert_eq(_simd_gpu_double(7.0), Float32(7.0), "Float64 SIMD body stopped being CPU-callable")?
+    testing.assert_eq(simd_gpu_round(Float32.from_bits(1065353217)).to_bits(), UInt32(0), "multiply/add was contracted")?
+    testing.assert_eq(simd_gpu_half(Float32.from_bits(2)).to_bits(), UInt32(1), "SIMD subnormal was flushed")?
+    testing.assert_eq(simd_gpu_int(7.0), Float32(7.0), "integer SIMD body stopped being CPU-callable")?
+    testing.assert_eq(simd_gpu_double(7.0), Float32(7.0), "Float64 SIMD body stopped being CPU-callable")?
 }
 
 test "SIMD GPU Float32 operations and helper calls preserve raw component bits" {
@@ -849,22 +849,22 @@ test "SIMD GPU Float32 operations and helper calls preserve raw component bits" 
             return .Err(testing.skip("GPU device unavailable"))
         },
     }
-    _simd_check_gpu(device, _simd_gpu_three, 3, 0)?
-    _simd_check_gpu(device, _simd_gpu_four, 4, 0)?
-    _simd_check_gpu(device, _simd_gpu_nine, 9, 0)?
-    _simd_check_gpu(device, _simd_gpu_half, 9, 1)?
-    _simd_check_gpu(device, _simd_gpu_round, 3, 2)?
-    _simd_check_gpu(device, _simd_gpu_neg, 9, 3)?
+    simd_check_gpu(device, simd_gpu_three, 3, 0)?
+    simd_check_gpu(device, simd_gpu_four, 4, 0)?
+    simd_check_gpu(device, simd_gpu_nine, 9, 0)?
+    simd_check_gpu(device, simd_gpu_half, 9, 1)?
+    simd_check_gpu(device, simd_gpu_round, 3, 2)?
+    simd_check_gpu(device, simd_gpu_neg, 9, 3)?
     let values = [Float32(7.0)]
     defer let input = device.upload(values.as_slice(), [UInt64(1)]).unwrap()
-    let int_refused = match input.map(_simd_gpu_int) {
+    let int_refused = match input.map(simd_gpu_int) {
         Err(error) => error == .UnsupportedFunction,
         Ok(value) => {
             value.release()
             false
         },
     }
-    let double_refused = match input.map(_simd_gpu_double) {
+    let double_refused = match input.map(simd_gpu_double) {
         Err(error) => error == .UnsupportedFunction,
         Ok(value) => {
             value.release()
@@ -872,7 +872,7 @@ test "SIMD GPU Float32 operations and helper calls preserve raw component bits" 
         },
     }
     testing.assert(int_refused && double_refused, "unsupported SIMD body did not fail closed")?
-    defer let filled = input.map(_simd_gpu_filled).unwrap()
+    defer let filled = input.map(simd_gpu_filled).unwrap()
     defer let actual = download(filled).unwrap()
     testing.assert_eq(actual.length(), UInt64(1), "filled array result length changed")?
     testing.assert_eq(actual[0].to_bits(), Float32(14.0).to_bits(), "filled array component changed")?

@@ -328,7 +328,7 @@ test "prompt reads through a reader in an arena" {
     defer let arena = mem.Arena.open(mem.system(), size: 64)
     let input = open_empty_input()
     var reader = BufferedReader.open_in(arena.handle(), capacity: 8, reader: descriptor(input)) else |_| {
-        let _closed = mem._close_fd(input)
+        let _closed = mem.close_fd(input)
         return testing.assert(false, "an arena reader was refused")
     }
     let ended = match prompt(&reader, "", max_bytes: 8) {
@@ -336,7 +336,7 @@ test "prompt reads through a reader in an arena" {
         Err(_) => false,
     }
     let _source = reader.abandon()
-    let _closed = mem._close_fd(input)
+    let _closed = mem.close_fd(input)
     testing.assert(ended, "a prompt over an empty input did not answer the end of input")?
     .Ok(())
 }
@@ -344,8 +344,8 @@ test "prompt reads through a reader in an arena" {
 // `open_empty_input` opens `/dev/null` for reading and returns its descriptor,
 // which the caller closes.
 fn open_empty_input() -> Int32 {
-    let directory = mem._terminated(mem.system(), "/dev".as_bytes()).unwrap()
-    let name = mem._terminated(mem.system(), "null".as_bytes()).unwrap()
+    let directory = mem.terminated(mem.system(), "/dev".as_bytes()).unwrap()
+    let name = mem.terminated(mem.system(), "null".as_bytes()).unwrap()
     let parent = mem.open_parent_fd(directory)
     directory.release()
     if parent < 0 {
@@ -355,7 +355,7 @@ fn open_empty_input() -> Int32 {
     // Reading an existing file creates nothing, so the mode is unused.
     let opened = mem.open_at_fd(name, Int32(parent), .ReadExisting, mode: 0)
     name.release()
-    let _closed = mem._close_fd(Int32(parent))
+    let _closed = mem.close_fd(Int32(parent))
     if opened < 0 {
         panic("/dev/null could not be opened")
     }

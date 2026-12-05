@@ -109,7 +109,7 @@ test "removing a directory refuses one that holds a file and a missing one" {
 // storage from `allocator`.
 pub fn create_symlink_in[A: Allocator](allocator: A, target: Path, link: Path) -> Result[(), FsFailure] where carries() {
     let place = prepare(allocator, link)?
-    let named = mem._terminated(allocator, target.as_bytes()) else |reason| {
+    let named = mem.terminated(allocator, target.as_bytes()) else |reason| {
         return complete(place, FsFailure.new(.Allocation(reason)))
     }
     let made = mem.symlink_at(place.name, named, place.parent)

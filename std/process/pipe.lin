@@ -26,7 +26,7 @@ struct PipeWriter {
 
 // Close `fd`, reporting a failed close.
 fn close_pipe(fd: Int32) -> Result[(), io.IoError] {
-    let answer = mem._close_fd(fd)
+    let answer = mem.close_fd(fd)
     if answer < 0 {
         return .Err(io.IoError.from_os(.Close, Int32(0 - answer)))
     }
@@ -73,14 +73,14 @@ impl PipeWriter {
 impl Release for PipeReader {
     fn release(sink self: Self) {
         let PipeReader { fd: fd } = self
-        let _closed = mem._close_fd(fd)
+        let _closed = mem.close_fd(fd)
     }
 }
 
 impl Release for PipeWriter {
     fn release(sink self: Self) {
         let PipeWriter { fd: fd } = self
-        let _closed = mem._close_fd(fd)
+        let _closed = mem.close_fd(fd)
     }
 }
 
