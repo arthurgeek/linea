@@ -7669,8 +7669,10 @@ in the original input's allocation domain. It may queue several recordings
 for one plan. Each recording pins the right operands it uses through
 settlement. Earlier accepted recordings settle if a later recording fails.
 An admitted fused or materialized reduction uses the same mapper result bits,
-ordered combine and empty input result. Releasing a plan before submission
-releases its description and its observation.
+ordered combine and empty input result. A classified tiled matrix stage
+produces the same rounded dot products and callable results as the ordered
+matrix stage. Releasing a plan before submission releases its description
+and its observation.
 
 `gpu.download` copies a resident tensor's elements to an independently owned
 host vector of their original type. `gpu.download_into` replaces an exclusively

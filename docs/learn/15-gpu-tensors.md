@@ -476,10 +476,13 @@ appends a binary map over matching shapes, and
 on each rounded output. The plan borrows those right tensors until submission
 or release. `plan.submit()` takes the
 final plan and returns a pending result. The runtime can record multiple
-stages together and reuse private storage for intermediate tensors. The
-input remains borrowed until the plan is submitted or released. The
-`prepare_map_in` form takes a host allocator for the descriptions. It can be
-reclaimed after `submit()` returns.
+stages together and reuse private storage for intermediate tensors across
+recordings. It can measure different complete recordings, including using a
+separate parallel map for an ordered reduction or classifying a matrix for
+tiled execution. The result bits and accumulation order stay the same.
+The input remains borrowed until the plan is submitted or released.
+The `prepare_map_in` form takes a host allocator for the descriptions.
+It can be reclaimed after `submit()` returns.
 
 ## Errors and verification
 

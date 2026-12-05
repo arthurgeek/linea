@@ -31,9 +31,10 @@ share so independent requests can still enter the queue.
 An AOT-certified fused image is a candidate when its stage rounding and
 ordered reductions or dot products match the separate kernels. The planner
 compares measured complete costs on the target, including preparation.
-It can choose a materialized stage to expose more parallel work. Candidate
-preparation can fall back before queue acceptance. Accepted work always
-settles through its own fence or terminal device state.
+It can choose a materialized map to expose more parallel work and can
+choose whether to classify a matrix for tiling in the same recording.
+Candidate preparation can fall back before queue acceptance. Accepted
+work settles through its own fence or terminal device state.
 
 ## Consequences
 
