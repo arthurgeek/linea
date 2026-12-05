@@ -94,8 +94,11 @@ dominate short task timings.
 
 `bench/view_granularity.lin` compares automatic traversal, cost-guided
 traversal and one, two, four, eight and twelve ranges per carrier on an
-eight-carrier loop. The two cost-guided cases use one estimate per element
-or one per 64-element block. Estimates are built before timing. Work
+eight-carrier loop. Cost-guided cases use exact estimates per element,
+per 64-element block, or per eighth of the view. A fourth case shifts the
+64-element estimates one eighth of the view backwards, moving the skewed
+workload's estimated heavy region to the end. Estimates are built
+before timing. Work
 0 uses one checksum update per element. Work 1 uses 24. Work 2 uses 128
 updates for the first eighth of the view and one for the rest. The CSV
 uses batch count zero when the planner chooses the range count. Each

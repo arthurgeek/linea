@@ -30,31 +30,32 @@ fn combine(sink left: UInt64, sink right: UInt64) -> UInt64 {
 fn samples(work: UInt64, on: io.Io) -> Bool {
     let size = UInt64(65536)
     let block_size = UInt64(64)
+    let coarse_size = size / 8
     defer var expected = mem.Vec.filled(size, UInt32(0)).unwrap()
     defer var actual = mem.Vec.filled(size, UInt32(0)).unwrap()
     defer var dense = mem.Vec.filled(size, UInt64(0)).unwrap()
     defer var blocks = mem.Vec.filled(size / block_size, UInt64(0)).unwrap()
+    defer var shifted = mem.Vec.filled(size / block_size, UInt64(0)).unwrap()
+    defer var coarse = mem.Vec.filled(size / coarse_size, UInt64(0)).unwrap()
     for i in UInt64(0)..size {
         let cost = rounds(i, work)
         expected[i] = checksum(i, cost)
         dense[i] = cost
         blocks[i / block_size] += cost
+        shifted[i / block_size] += rounds((i + coarse_size) % size, work)
+        coarse[i / coarse_size] += cost
     }
-    let batches = [UInt64(1), 2, 4, 8, 12, 0, 0, 0]
-    let names = ["batch", "batch", "batch", "batch", "batch", "automatic", "costed-element", "costed-block"]
+    let batches = [UInt64(1), 2, 4, 8, 12, 0, 0, 0, 0, 0]
+    let names = ["batch", "batch", "batch", "batch", "batch", "automatic", "costed-element", "costed-block", "costed-shifted", "costed-coarse"]
     for trial in UInt64(0)..36 {
-        for position in UInt64(0)..8 {
-            let mode = (position + trial) % 8
+        for position in UInt64(0)..10 {
+            let mode = (position + trial) % 10
             let batch = batches[mode]
-            let width = if mode == 7 {
-                block_size
-            } else {
-                UInt64(1)
-            }
-            let estimates = if mode == 7 {
-                blocks.as_slice()
-            } else {
-                dense.as_slice()
+            let (width, estimates) = match mode {
+                7 => (block_size, blocks.as_slice()),
+                8 => (block_size, shifted.as_slice()),
+                9 => (coarse_size, coarse.as_slice()),
+                _ => (UInt64(1), dense.as_slice()),
             }
             let policy: task.Policy = if batch == 0 {
                 .Automatic

@@ -3925,6 +3925,16 @@ and 0.211 ms, while automatic took 0.146 ms. Grouping reduced the number
 of estimates scanned from 65,536 to 1,024. Each of four runs verified all
 outputs against serial evaluation. Guide checks were active.
 
+A second control changed only the estimate resolution or placement on
+the same skewed checksum. Exact 64-element estimates took 1.232 ms and
+even splitting took 4.447 ms. Eight exact estimates could not split the
+heavy eighth, and took 4.452 ms. Rotating the 64-element estimates by an
+eighth put the estimated heavy region at the opposite end of the view
+and took 4.575 ms. Four explicit batches per carrier took 1.518 ms. All
+eight-range paths produced identical checksums. These medians of four
+process medians show that estimate placement and the smallest splittable
+unit both affect balance. Guide checks were active.
+
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
 probe's even and weighted traversals selected `.Automatic`. Its production
