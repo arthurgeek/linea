@@ -693,7 +693,8 @@ test "source token declarations retain every binding modifier" {
         \\trait Label { fn label(self: Self) -> UInt8 }
         \\fn seven(number: UInt8) -> UInt8 { number }
         \\template impl Label {
-        \\    fn label(_self: Self) -> UInt8 {
+        \\    fn label(self: Self) -> UInt8 {
+        \\        let _ = borrow self
         \\        let held: fn(read number: UInt8) -> UInt8 = seven
         \\        held(number: 7)
         \\    }

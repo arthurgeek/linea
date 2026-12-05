@@ -142,7 +142,7 @@ test "a name reaches the declaration the resolver gave it" {
 test "a length parameter in the editor reaches its binder from an array and a value" {
     const gpa = testing.allocator;
     const text =
-        \\fn count[let width: UInt64](_items: [Bool; width]) -> UInt64 {
+        \\fn count[let width: UInt64](_: [Bool; width]) -> UInt64 {
         \\    width
         \\}
         \\fn main() -> UInt8 { UInt8(count([true])) }
@@ -307,7 +307,7 @@ test "a type read through a subtrait bound reaches the supertrait's declaration"
         \\    fn count(self: Self) -> UInt64
         \\}
         \\
-        \\fn _take[I: Counted](sink source: I) -> I.Item { Source.take(source) }
+        \\pub fn take[I: Counted](sink source: I) -> I.Item { Source.take(source) }
         \\
         \\fn main() -> UInt8 { 0 }
         \\

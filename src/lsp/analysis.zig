@@ -354,7 +354,7 @@ test "analysis owns reached source and generated module metadata after input buf
         \\@derive(protocol.Mark)
         \\struct Item {}
         \\
-        \\pub fn value() -> UInt8 { let _item: Item = .{}; 0 }
+        \\pub fn value() -> UInt8 { let _: Item = .{}; 0 }
         },
         .{ .path = "app/protocol/item.lin", .text = "pub trait Mark {}\ntemplate impl Mark {}\n" },
         .{ .path = "app/unrelated/never.lin", .text = "not a parsed source" },
@@ -516,7 +516,7 @@ test "generated trait import aliases avoid every module name" {
         .{ .path = "app/protocol/protocol.lin", .text =
         \\pub trait Label { fn label(self: Self) -> UInt8 }
         \\pub fn seven() -> UInt8 { 7 }
-        \\template impl Label { fn label(_self: Self) -> UInt8 { seven() } }
+        \\template impl Label { fn label(self: Self) -> UInt8 { let _ = borrow self; seven() } }
         },
     }, "app");
     defer checked.deinit();
@@ -556,7 +556,8 @@ test "generated trait import aliases avoid copied local names" {
         \\pub trait Label { fn label(self: Self) -> UInt8 }
         \\pub fn seven() -> UInt8 { 7 }
         \\template impl Label {
-        \\    fn label(_self: Self) -> UInt8 {
+        \\    fn label(self: Self) -> UInt8 {
+        \\        let _ = borrow self
         \\        let _linea_trait_0: UInt8 = 0
         \\        _linea_trait_0 + seven()
         \\    }
@@ -592,7 +593,7 @@ test "generated trait import aliases skip one dense source prefix across modules
         \\@derive(protocol.First)
         \\struct A {}
         \\
-        \\pub fn value() -> UInt8 { let _a: A = .{}; 0 }
+        \\pub fn value() -> UInt8 { let _: A = .{}; 0 }
         },
         .{ .path = "app/b/b.lin", .text =
         \\import protocol
@@ -601,7 +602,7 @@ test "generated trait import aliases skip one dense source prefix across modules
         \\@derive(protocol.Second)
         \\struct B {}
         \\
-        \\pub fn value() -> UInt8 { let _b: B = .{}; 0 }
+        \\pub fn value() -> UInt8 { let _: B = .{}; 0 }
         },
         .{ .path = "app/protocol/protocol.lin", .text =
         \\pub trait First {}
@@ -635,7 +636,7 @@ test "grouped generated implementations rewrite every qualified bound independen
         \\struct Value {}
         \\impl first.Mark for Value {}
         \\impl second.Tag for Value {}
-        \\fn main() -> UInt8 { let _box: Box[Value] = .{ value = .{} }; 0 }
+        \\fn main() -> UInt8 { let _: Box[Value] = .{ value = .{} }; 0 }
         },
         .{ .path = "app/first/first.lin", .text = "pub trait Mark {}\n" },
         .{ .path = "app/second/second.lin", .text = "pub trait Tag {}\n" },
@@ -674,7 +675,8 @@ test "source uses exclude contextual callable values in generated bodies" {
         \\trait Label { fn label(self: Self) -> UInt8 }
         \\fn seven(number: UInt8) -> UInt8 { number }
         \\template impl Label {
-        \\    fn label(_self: Self) -> UInt8 {
+        \\    fn label(self: Self) -> UInt8 {
+        \\        let _ = borrow self
         \\        let held: fn(read number: UInt8) -> UInt8 = seven
         \\        held(number: 7)
         \\    }

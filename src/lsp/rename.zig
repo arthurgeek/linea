@@ -999,7 +999,7 @@ test "a type is renamed where a test inside a trait names it" {
         \\
         \\    test "a parcel has its weight for a size" {
         \\        let parcel = Parcel { weight = 2 }
-        \\        let _size = parcel.size()
+        \\        let _ = parcel.size()
         \\    }
         \\}
         \\
@@ -1125,7 +1125,7 @@ test "a qualified trait is renamed at every final component" {
         \\
         \\struct Item {}
         \\impl protocol.Marker for Item {}
-        \\fn accepts[T: protocol.Marker](_value: T) {}
+        \\fn accepts[T: protocol.Marker](_: T) {}
         \\
         \\fn main() -> UInt8 {
         \\    let item: Item = .{}
@@ -1187,7 +1187,7 @@ test "generated generic template calls do not enter source rename analysis" {
         \\}
         \\fn identity[T: Copyable](item: T) -> T { copy(item) }
         \\template impl Structural {
-        \\    fn value[U: Copyable](_self: Self, item: U) -> U where carries(item) { identity(item) }
+        \\    fn value[U: Copyable](self: Self, item: U) -> U where carries(item) { let _ = borrow self; identity(item) }
         \\}
         \\@derive(Structural)
         \\struct Box {}
@@ -1266,7 +1266,7 @@ test "a parameter passed through a library callable bound is renamed locally" {
         \\fn main() -> UInt8 {
         \\    let selected: fn(sink item: Int64) -> Int64 = increment
         \\    let incremented = (7..=7).map(selected)
-        \\    let _found: Option[Int64] = incremented.find_map(|sink item| .Some(item))
+        \\    let _: Option[Int64] = incremented.find_map(|sink item| .Some(item))
         \\    return 0
         \\}
         \\
@@ -1310,7 +1310,7 @@ test "a callable alias chain into a library generic preserves local parameter re
         \\    let selected: fn(sink item: Int64) -> Int64 = increment
         \\    let forwarded = selected
         \\    let incremented = (7..=7).map(forwarded)
-        \\    let _found: Option[Int64] = incremented.find_map(|sink item| .Some(item))
+        \\    let _: Option[Int64] = incremented.find_map(|sink item| .Some(item))
         \\    return 0
         \\}
         \\
@@ -1330,10 +1330,10 @@ test "an unrelated same-signature library callable leaves function parameter ren
         \\fn library_increment(sink item: Int64) -> Int64 { item + 2 }
         \\fn main() -> UInt8 {
         \\    let local: fn(sink item: Int64) -> Int64 = local_increment
-        \\    let _local_value = local(item: 1)
+        \\    let _ = local(item: 1)
         \\    let library: fn(sink item: Int64) -> Int64 = library_increment
         \\    let incremented = (7..=7).map(library)
-        \\    let _found: Option[Int64] = incremented.find_map(|sink item| .Some(item))
+        \\    let _: Option[Int64] = incremented.find_map(|sink item| .Some(item))
         \\    return 0
         \\}
         \\
@@ -1351,10 +1351,10 @@ test "an unrelated same-signature library callable leaves closure parameter rena
     const text =
         \\fn main() -> UInt8 {
         \\    let local: fn(sink item: Int64) -> Int64 = |sink item: Int64| item + 1
-        \\    let _local_value = local(item: 1)
+        \\    let _ = local(item: 1)
         \\    let library: fn(sink item: Int64) -> Int64 = |sink item: Int64| item + 2
         \\    let incremented = (7..=7).map(library)
-        \\    let _found: Option[Int64] = incremented.find_map(|sink item| .Some(item))
+        \\    let _: Option[Int64] = incremented.find_map(|sink item| .Some(item))
         \\    return 0
         \\}
         \\
@@ -1400,13 +1400,13 @@ test "a name declared in a sibling file is changed in both" {
 test "a new name another binding would answer for at a use is refused" {
     const gpa = testing.allocator;
 
-    // Each pair is a program and the name the first `_a` (or `helper`) is
+    // Each pair is a program and the name `first` (or `helper`) is
     // renamed to. Renamed, a use the rename rewrote would reach the other
     // binding spelled that way, and the program would still check while
     // computing something else.
     const cases = [_]struct { text: []const u8, old: []const u8, new: []const u8 }{
         // A later local of the new name stands between the declaration and the use.
-        .{ .text = "fn main() -> UInt8 {\n    let _a: UInt8 = 1\n    let _b: UInt8 = 2\n    _a + _b\n}\n", .old = "_a", .new = "_b" },
+        .{ .text = "fn main() -> UInt8 {\n    let first: UInt8 = 1\n    let second: UInt8 = 2\n    first + second\n}\n", .old = "first", .new = "second" },
         // A local of the new name stands between the function and its call.
         .{ .text = "fn helper() -> UInt8 {\n    1\n}\n\nfn main() -> UInt8 {\n    let size: UInt8 = 2\n    helper() + size\n}\n", .old = "helper", .new = "size" },
     };
@@ -1428,15 +1428,15 @@ test "a new name another binding would answer for is refused where the program a
     // name nothing declares, or a value of the wrong type.
     const errors = [_][]const u8{ "missing", "true" };
     for (errors) |wrong| {
-        const text = try std.fmt.allocPrint(gpa, "fn main() -> UInt8 {{\n    let _a: UInt8 = 1\n    let _b: UInt8 = 2\n    let _c: UInt8 = {s}\n    _a + _b\n}}\n", .{wrong});
+        const text = try std.fmt.allocPrint(gpa, "fn main() -> UInt8 {{\n    let first: UInt8 = 1\n    let second: UInt8 = 2\n    let _: UInt8 = {s}\n    first + second\n}}\n", .{wrong});
         defer gpa.free(text);
         var checked = try analysis_mod.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text = text }}, "main.lin");
         defer checked.deinit();
         try testing.expect(checked.sink.hasErrors());
-        const declared = std.mem.indexOf(u8, text, "_a").?;
+        const declared = std.mem.indexOf(u8, text, "first").?;
         try testing.expectError(
             Refused.ANewNameWouldBeCapturedByAnotherBinding,
-            forPosition(gpa, testing.io, &checked, checked.fileNamed("main.lin").?, at(text, declared + 1), .@"utf-16", "", "_b"),
+            forPosition(gpa, testing.io, &checked, checked.fileNamed("main.lin").?, at(text, declared + 1), .@"utf-16", "", "second"),
         );
 
         // A call the rename would hand from the trait's `score` to the
@@ -1462,7 +1462,7 @@ test "a new name another binding would answer for is refused where the program a
             \\
             \\fn main() -> UInt8 {{
             \\    let p = P {{ x = 3 }}
-            \\    let _c: UInt8 = {s}
+            \\    let _: UInt8 = {s}
             \\    p.score() + p.bonus() + p.x
             \\}}
             \\
@@ -1486,7 +1486,7 @@ test "a new name a use that reaches nothing would reach is refused" {
     // Renaming a declaration to that name would make the use reach it, and
     // the error would go away by changing what the program says.
     const cases = [_]struct { text: []const u8, old: []const u8, new: []const u8 }{
-        .{ .text = "fn main() -> UInt8 {\n    let _a: UInt8 = 1\n    let _c: UInt8 = later\n    _a + _c\n}\n", .old = "_a", .new = "later" },
+        .{ .text = "fn main() -> UInt8 {\n    let first: UInt8 = 1\n    let third: UInt8 = later\n    first + third\n}\n", .old = "first", .new = "later" },
         .{ .text = "struct P { x: UInt8 }\n\nimpl P {\n    fn bonus(self: Self) -> UInt8 {\n        self.x\n    }\n}\n\nfn main() -> UInt8 {\n    let p = P { x = 3 }\n    p.score() + p.bonus()\n}\n", .old = "bonus", .new = "score" },
     };
     for (cases) |case| {
@@ -1507,7 +1507,7 @@ test "a new name that would answer for another binding's use is refused" {
     // Renamed, the binding would stand between another binding of the new
     // name and a use of it, and that use would reach the renamed one.
     const cases = [_]struct { text: []const u8, old: []const u8, new: []const u8 }{
-        .{ .text = "fn main() -> UInt8 {\n    let _b: UInt8 = 2\n    let _a: UInt8 = 1\n    _a + _b\n}\n", .old = "_a", .new = "_b" },
+        .{ .text = "fn main() -> UInt8 {\n    let second: UInt8 = 2\n    let first: UInt8 = 1\n    first + second\n}\n", .old = "first", .new = "second" },
         .{ .text = "fn size() -> UInt8 {\n    1\n}\n\nfn main() -> UInt8 {\n    let n: UInt8 = 2\n    n + size()\n}\n", .old = "n", .new = "size" },
     };
     for (cases) |case| {
@@ -1526,12 +1526,12 @@ test "a new name that would change which type a written type names is refused" {
 
     // A type parameter is in scope across its function, signature included:
     // `T` renamed to `Unit` would stand for the parameter's type where
-    // `_u: Unit` names the struct, and the struct renamed to `T` would be
+    // `_: Unit` names the struct, and the struct renamed to `T` would be
     // reached as the type parameter there.
     const text =
         \\struct Unit { n: UInt8 }
         \\
-        \\fn pick[T](x: T, _u: Unit) -> T {
+        \\fn pick[T](x: T, _: Unit) -> T {
         \\    x
         \\}
         \\
@@ -2278,7 +2278,7 @@ test "a trait operation supplied by a generated derive is not renameable" {
         \\}
         \\
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 { 7 }
+        \\    fn value(self: Self) -> UInt8 { let _ = borrow self; 7 }
         \\}
         \\
         \\@derive(Structural)
@@ -2310,7 +2310,8 @@ const template_rename_program =
     \\}
     \\
     \\template impl Structural {
-    \\    fn value(_self: Self, amount: UInt8) -> UInt8 {
+    \\    fn value(self: Self, amount: UInt8) -> UInt8 {
+    \\        let _ = borrow self
     \\        let local = amount
     \\        local
     \\    }
@@ -2326,7 +2327,7 @@ test "an inactive source template member offers no rename edit" {
     defer checked.deinit();
     try testing.expect(!checked.sink.hasErrors());
 
-    const member = std.mem.indexOf(u8, template_rename_program, "fn value(_self").? + 3;
+    const member = std.mem.lastIndexOf(u8, template_rename_program, "fn value(self").? + 3;
     const edit = try forPosition(
         gpa,
         testing.io,
@@ -2347,7 +2348,7 @@ test "an inactive source template parameter declaration offers no rename edit" {
     defer checked.deinit();
     try testing.expect(!checked.sink.hasErrors());
 
-    const member = std.mem.indexOf(u8, template_rename_program, "fn value(_self").?;
+    const member = std.mem.lastIndexOf(u8, template_rename_program, "fn value(self").?;
     const parameter = member + std.mem.indexOf(u8, template_rename_program[member..], "amount: UInt8").?;
     const edit = try forPosition(
         gpa,
@@ -2577,7 +2578,7 @@ test "written type selection rename follows the checked declaration" {
         \\trait Source { type Item }
         \\struct Wrapper[T] { value: T }
         \\impl[T] Source for Wrapper[T] { type Item = T }
-        \\fn _identity[T](sink value: Wrapper[T].Item) -> T where carries(value) { value }
+        \\pub fn identity[T](sink value: Wrapper[T].Item) -> T where carries(value) { value }
         \\fn main() -> UInt8 {
         \\    let value: Wrapper[UInt8].Item = 7
         \\    value - 7
@@ -2959,7 +2960,7 @@ test "a name the standard library declared is refused" {
 
 test "intrinsic integer properties cannot be renamed but their parameter can" {
     const gpa = testing.allocator;
-    const text = "fn limit[T: Integer](_value: T) -> T { T.max }\nfn main() -> UInt8 { limit(UInt8.min) }\n";
+    const text = "fn limit[T: Integer](_: T) -> T { T.max }\nfn main() -> UInt8 { limit(UInt8.min) }\n";
     var checked = try analysis_mod.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text = text }}, "main.lin");
     defer checked.deinit();
     try testing.expect(!checked.sink.hasErrors());
@@ -2971,7 +2972,7 @@ test "intrinsic integer properties cannot be renamed but their parameter can" {
     defer free(gpa, edit);
     const applied = try applyTo(gpa, text, editsFor(edit, "main.lin"), .@"utf-16");
     defer gpa.free(applied);
-    try testing.expectEqualStrings("fn limit[Number: Integer](_value: Number) -> Number { Number.max }\nfn main() -> UInt8 { limit(UInt8.min) }\n", applied);
+    try testing.expectEqualStrings("fn limit[Number: Integer](_: Number) -> Number { Number.max }\nfn main() -> UInt8 { limit(UInt8.min) }\n", applied);
 }
 
 test "record shorthand renames locals and fields independently" {
@@ -3269,9 +3270,9 @@ const construction_closure_rename_program =
     \\            let alias = callback
     \\            let viewed = alias(value: number)
     \\            let capture = [viewed] || -> where carries(viewed) copy(viewed)
-    \\            let _seen = capture()
+    \\            let _ = capture()
     \\            let converted: fn(read external: UInt64) -> UInt64 = |local_value: UInt64| local_value
-    \\            let _converted = converted(external: number)
+    \\            let _ = converted(external: number)
     \\            let field: component.Type = Zero.zero()
     \\            field
     \\        }, {})
@@ -3348,10 +3349,10 @@ test "source template closure provenance follows a copied callable" {
         gpa,
         construction_closure_rename_program,
         "|value: UInt64| -> where borrows(value) borrow value",
-        "[sink held = UInt64(1)] |value: UInt64| -> where borrows(value) { let _held = held; borrow value }",
+        "[sink held = UInt64(1)] |value: UInt64| -> where borrows(value) { let _ = held; borrow value }",
     );
     defer gpa.free(capturing);
-    const text = try std.mem.replaceOwned(u8, gpa, capturing, "let alias = callback", "let alias = copy(callback)\n            let _original = callback(value: number)");
+    const text = try std.mem.replaceOwned(u8, gpa, capturing, "let alias = callback", "let alias = copy(callback)\n            let _ = callback(value: number)");
     defer gpa.free(text);
     try expectSafeSourceClosureRename(gpa, text, false);
 }
@@ -3468,12 +3469,12 @@ test "an exported declaration rename follows use bindings through attached deriv
         \\@derive(origin.Marker)
         \\struct Item {}
         \\
-        \\fn _accepts[T: Marker](_value: T) {}
+        \\pub fn accepts[T: Marker](_: T) {}
         \\fn main() -> UInt8 { Marker.score(Item {}) }
     ;
     const origin_text =
         \\pub trait Marker { fn score(self: Self) -> UInt8 }
-        \\template impl Marker { fn score(_self: Self) -> UInt8 { 7 } }
+        \\template impl Marker { fn score(self: Self) -> UInt8 { let _ = borrow self; 7 } }
     ;
     const facade_text = "import origin\npub use origin.Marker\n";
     var checked = try analysis_mod.of(gpa, gpa, test_library.get(), &.{
