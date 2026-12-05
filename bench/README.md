@@ -63,6 +63,19 @@ base; retain modified and untracked inputs or a complete source manifest for a
 dirty build. The executable and compiler hashes identify the measured artifacts.
 Keep the machine/OS description and timing conditions with the raw output.
 
+## Deferred GPU maps
+
+Run `bench/gpu_deferred.lin` on a Vulkan device with the release compiler
+and production runtime. The CSV records alternating eager-dependent and
+deferred runs with the same resident input. Timing includes describing and
+submitting the chain and waiting for completion. The probe checks the length
+and every result bit after timing.
+
+```sh
+zig-out/bin/linea build -O3 bench/gpu_deferred.lin -o /tmp/linea-gpu-deferred
+/tmp/linea-gpu-deferred > /tmp/linea-gpu-deferred.csv
+```
+
 For a new run, `bench/capture.zig` records this provenance automatically
 from an explicit JSON build manifest. It runs the existing executable with the
 arguments after `--`, without a shell or any workload changes. All paths in the

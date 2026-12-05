@@ -1,7 +1,19 @@
 import std.gpu
+import std.mem
+import std.tensor
+
+use mem.Lender
 
 fn increment(value: Float32) -> Float32 {
     value + 1.0
+}
+
+fn scale(value: Float32, factor: Float32) -> Float32 {
+    value * factor
+}
+
+fn bits(value: Float32) -> UInt32 {
+    value.to_bits()
 }
 
 fn mix(left: Float32, right: UInt32) -> UInt32 {
@@ -58,6 +70,50 @@ fn dependent_products(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     .Ok(words.length() == 1 && words[0] == -25)
 }
 
+fn deferred_maps(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let input = [Float32(-2.0), 1.0, 3.0]
+    defer let source = device.upload(input.as_slice(), [UInt64(3)])?
+    let encoded = gpu.prepare_map(source, score)?
+    let prepared = encoded.then_map(signed)?
+    defer let complete = prepared.submit()?.wait()?
+    defer let values = gpu.download(complete)?
+    .Ok(values.length() == 3 && values[0] == -32 && values[1] == -31 && values[2] == -31)
+}
+
+fn deferred_chunks(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    defer var arena = gpu.Arena.open(device, 65536)?
+    defer var stage_arena = mem.Arena.open(mem.system(), 8192)
+    let input = [Float32(1.0), -2.0, 3.0]
+    let source = arena.handle().upload(input.as_slice(), [UInt64(3)])?
+    gpu.prepare_map(source, increment)?.release()
+    let initial = gpu.prepare_map_in(stage_arena.handle(), source, tensor.uniform(scale, 2.0))?
+    // Seventeen later stages cross the native recording limit. The last map
+    // checks the exact value after every increment, including the uniform map.
+    let plan = initial.then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(increment)?
+        .then_map(bits)?
+    let pending = plan.submit()?
+    &stage_arena.rewind()
+    let complete = pending.wait()?
+    defer let values = gpu.download(complete)?
+    &arena.reset()?
+    .Ok(values.length() == 3 && values[0] == Float32(18.0).to_bits() && values[1] == Float32(12.0).to_bits() && values[2] == Float32(22.0).to_bits())
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     defer let other_device = gpu.Device.open()?
@@ -107,8 +163,10 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     let empty_pending = gpu.submit_map(left_empty, increment)?.then_zip(right_empty, mix)?.then_map(signed)?
     defer let empty_output = empty_pending.wait()?
     defer let empty = gpu.download(empty_output)?
+    defer let empty_batch = gpu.prepare_map(left_empty, score)?.then_map(signed)?.submit()?.wait()?
+    defer let batch_values = gpu.download(empty_batch)?
     .Ok(
-        if empty.length() == 0 && dependent_products(device)? {
+        if empty.length() == 0 && batch_values.length() == 0 && dependent_products(device)? && deferred_maps(device)? && deferred_chunks(device)? {
             0
         } else {
             4

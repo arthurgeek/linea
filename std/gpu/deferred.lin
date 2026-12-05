@@ -1,0 +1,127 @@
+import std.mem
+import std.tensor
+
+use mem.PushFailure
+
+/// An ordered sequence of admitted maps that has not submitted device work.
+@(opaque, linear)
+struct Deferred[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64, A: Allocator = mem.SystemAllocator] {
+    source: borrow B,
+    shape: [UInt64; rank],
+    stages: mem.Vec[mem.GpuMapStage, A],
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Deferred[B, T, rank, A] {
+    /// Append a map while preserving the shape and any input observation.
+    pub fn then_map[F: PendingMapBody](
+        sink self: Self,
+        body: F,
+    ) -> Result[Deferred[B, F.Output, rank, A], GpuError] where F.Input == T, F.Output: Element, carries(.Ok.source: self.source), carries(.Ok.stages: self.stages) {
+        let Deferred { source, shape, stages: earlier } = self
+        var stages = earlier
+        let stage = deferred_map(body) else |error| {
+            stages.release()
+            return .Err(error)
+        }
+        let _ = &stages.push(stage) else |failure| {
+            let PushFailure { reason: _, value: _ } = failure
+            stages.release()
+            return .Err(.Allocation)
+        }
+        .Ok(.{ source, shape, stages })
+    }
+
+    /// Submit the described computation and take its pending final result.
+    pub fn submit(sink self: Self) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: self.source) {
+        let Deferred { source, shape, stages: described } = self
+        defer let stages = described
+        let all = stages.as_slice()
+        let (first, length) = start_batch(*source, all, batch_length(all.length()))?
+        defer var job = first
+        var offset = length
+        while offset < all.length() {
+            var count = batch_length(all.length() - offset)
+            while !batch_result(&job.try_next_batch(all.subspan(start: offset, count: count).unwrap()))? {
+                if count == 1 {
+                    return .Err(runtime_error(mem.gpu_batch_scratch_busy))
+                }
+                count /= 2
+            }
+            offset += count
+        }
+        .Ok(.{ job, shape, inputs = .{} })
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Release for Deferred[B, T, rank, A] {
+    fn release(sink self: Self) {
+        let Deferred { source: _, shape: _, stages } = self
+        stages.release()
+    }
+}
+
+/// Describe a device map without allocating result storage or submitting it.
+pub fn prepare_map[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, F: PendingMapBody](
+    input: tensor.Tensor[T, rank, Resident[B, T]],
+    body: F,
+) -> Result[Deferred[B, F.Output, rank, mem.SystemAllocator], GpuError] where F.Input == T, F.Output: Element, borrows(.Ok.source: input) {
+    prepare_map_in(mem.system(), input, body)
+}
+
+/// Use an explicit host allocator for the deferred stage descriptions.
+pub fn prepare_map_in[A: Allocator, B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, F: PendingMapBody](
+    allocator: A,
+    input: tensor.Tensor[T, rank, Resident[B, T]],
+    body: F,
+) -> Result[Deferred[B, F.Output, rank, A], GpuError] where F.Input == T, F.Output: Element, borrows(.Ok.source: input), carries(.Ok.stages: allocator) {
+    let stage = deferred_map(body)?
+    var stages: mem.Vec[mem.GpuMapStage, A] = mem.Vec.new_in(allocator)
+    let _ = &stages.push(stage) else |failure| {
+        let PushFailure { reason: _, value: _ } = failure
+        stages.release()
+        return .Err(.Allocation)
+    }
+    .Ok(.{ source = borrow (*input.storage()).buffer, shape = input.dimensions(), stages })
+}
+
+fn deferred_map[F: PendingMapBody](body: F) -> Result[mem.GpuMapStage, GpuError] where F.Input: Element, F.Output: Element {
+    let selected = body.select_pending_map()
+    let kernel = copy(selected.kernel)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    .Ok(mem.GpuMapStage.new(kernel, selected.uses_uniform, selected.uniform, mem.gpu_size[F.Input](), mem.gpu_size[F.Output]()))
+}
+
+fn batch_length(remaining: UInt64) -> UInt64 {
+    if remaining < mem.gpu_map_batch_limit {
+        remaining
+    } else {
+        mem.gpu_map_batch_limit
+    }
+}
+
+fn start_batch[B: mem.GpuResidentBuffer](source: B, stages: mem.Slice[mem.GpuMapStage], count: UInt64) -> Result[(mem.GpuJob[B], UInt64), GpuError] where carries(.Ok: source) {
+    var length = count
+    while length > 1 {
+        let first = mem.GpuJob.start_batch(source, stages.subspan(start: 0, count: length).unwrap())
+        match first {
+            Ok(job) => return .Ok((job, length)),
+            Err(code) => if code != mem.gpu_batch_scratch_busy {
+                return .Err(runtime_error(code))
+            },
+        }
+        length /= 2
+    }
+    match mem.GpuJob.start_batch(source, stages.subspan(start: 0, count: 1).unwrap()) {
+        Ok(job) => .Ok((job, UInt64(1))),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+fn batch_result(sink result: Result[Bool, Int64]) -> Result[Bool, GpuError] {
+    match result {
+        Ok(accepted) => .Ok(accepted),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}

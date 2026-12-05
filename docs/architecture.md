@@ -3342,6 +3342,16 @@ A device can keep one idle waiter and wakes it when it has a job or when the
 device closes. Callers use the existing park and fiber machinery, so a
 pending GPU wait does not occupy a carrier. Failure paths release acquired
 resources exactly once and retain resources referenced by pending commands.
+Admission bounds the number of native submissions per device and dependency
+chain, reserving capacity for independent work. A deferred map plan builds an
+ordered list of admitted stage descriptions on the host. At submission the
+runtime can record several stages behind one fence. Each stage has a separate
+descriptor set, and compute barriers order reads and writes to two alternating
+private ranges. The last stage writes the returned result directly. The runtime
+accounts for private scratch using Vulkan allocation sizes and can refuse it
+before submission. The library then tries a shorter recording, down to the
+ordinary one-stage path. The recording retains its pipelines and scratch until
+settlement. The host stage descriptions are no longer needed once it is recorded.
 `std.tensor` owns rank, shapes and completed-value operations. Sequential
 CPU and GPU storage implement the same storage trait. The GPU adapter waits directly in the calling
 task. Ordinary task startup selects concurrency and execution context, without

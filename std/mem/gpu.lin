@@ -37,6 +37,10 @@ extern fn linea_gpu_binary_typed[L, R, T](body: fn(left: L, right: R) -> T where
 
 extern fn linea_gpu_map_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, use_uniform: UInt64, uniform_bits: UInt64) -> Int64
 
+// The call copies the stage bindings into its recording and retains only the
+// resulting Vulkan resources. It never retains the host stage array.
+extern fn linea_gpu_map_batch(predecessor: UInt64, input: UInt64, output: UInt64, stages_at: UInt64, stage_count: UInt64, count: UInt64) -> Int64
+
 extern fn linea_gpu_map_uniform(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, uniform_bits: UInt64) -> Int64
 
 extern fn linea_gpu_zip(left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
@@ -459,7 +463,86 @@ struct GpuJob[B: GpuResidentBuffer] {
     output: B,
 }
 
+internal let gpu_map_batch_limit: UInt64 = 16
+
+// Returned only before a batch enters the queue when its private scratch
+// cannot fit the runtime's budget. The same stages can use shorter batches.
+internal let gpu_batch_scratch_busy: Int64 = -11
+
+@(opaque, copyable)
+struct GpuMapStage {
+    kernel: GpuKernel,
+    uniform_bits: UInt64,
+    uniform_flag: UInt64,
+    input_bytes: UInt64,
+    output_bytes: UInt64,
+}
+
+impl GpuMapStage {
+    internal fn new(kernel: GpuKernel, uses_uniform: Bool, uniform: Float32, input_bytes: UInt64, output_bytes: UInt64) -> Self {
+        let uniform_flag = if uses_uniform {
+            UInt64(1)
+        } else {
+            0
+        }
+        .{ kernel = copy(kernel), uniform_bits = UInt64(uniform.to_bits()), uniform_flag, input_bytes, output_bytes }
+    }
+}
+
+impl Release for GpuMapStage {
+    fn release(sink self: Self) {
+        let GpuMapStage { kernel: _, uniform_bits: _, uniform_flag: _, input_bytes: _, output_bytes: _ } = self
+    }
+}
+
+fn submit_map_batch[B: GpuResidentBuffer](input: B, output: B, predecessor: UInt64, stages: Slice[GpuMapStage], count: UInt64) -> Int64 {
+    var words: [UInt64; gpu_map_batch_limit * 3] = filled(0)
+    for index in UInt64(0)..stages.length() {
+        let stage = borrow stages[index]
+        let offset = index * 3
+        words[offset] = stage.kernel.handle
+        words[offset + 1] = stage.uniform_flag
+        words[offset + 2] = stage.uniform_bits
+    }
+    linea_gpu_map_batch(predecessor, gpu_identity(input), gpu_identity(output), address.raw(slice_address(words.as_slice())), stages.length(), count)
+}
+
+fn map_batch_count[B: GpuResidentBuffer](input: B, stages: Slice[GpuMapStage]) -> Result[UInt64, Int64] {
+    if stages.length() == 0 || stages.length() > gpu_map_batch_limit {
+        return .Err(-22)
+    }
+    let count = input.resident_bytes() / stages[0].input_bytes
+    if count > UInt64.max / stages[stages.length() - 1].output_bytes {
+        return .Err(-75)
+    }
+    .Ok(count)
+}
+
 impl[B: GpuResidentBuffer] GpuJob[B] {
+    internal fn start_batch(input: B, stages: Slice[GpuMapStage]) -> Result[Self, Int64] where carries(.Ok: input) {
+        let count = map_batch_count(input, stages)?
+        let output = input.sized_like(count * stages[stages.length() - 1].output_bytes)?
+        let handle = submit_map_batch(input, output, 0, stages, count)
+        gpu_job(output, handle)
+    }
+
+    internal fn try_next_batch(inout self: Self, stages: Slice[GpuMapStage]) -> Result[Bool, Int64] {
+        let count = map_batch_count(self.output, stages)?
+        let next = self.output.sized_like(count * stages[stages.length() - 1].output_bytes)?
+        let submitted = submit_map_batch(self.output, next, self.handle, stages, count)
+        if submitted < 0 {
+            next.release()
+            if submitted == gpu_batch_scratch_busy {
+                return .Ok(false)
+            }
+            return .Err(submitted)
+        }
+        let GpuJob { handle: _, output: previous } = self
+        self = .{ handle = UInt64(submitted), output = next }
+        previous.release()
+        .Ok(true)
+    }
+
     internal fn start(input: B, kernel: GpuKernel, element_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: input) {
         GpuJob.start_typed(input, kernel, element_bytes, element_bytes)
     }
