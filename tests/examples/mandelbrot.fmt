@@ -277,7 +277,7 @@ struct FrameKernel {
     profile: Bool,
 }
 
-fn uniform_color(_real: Float32, _imaginary: Float32) -> UInt32 {
+fn uniform_color(_: Float32, _: Float32) -> UInt32 {
     palette_words[UInt64(fractal.round_limit())]
 }
 
@@ -380,7 +380,7 @@ fn fill_view_parts(inout destination: mem.View[UInt32], axes: FrameAxes, width: 
                 me.send(fill_view_parts(&left, axes, width, first, left_rows, left_batches, kernel, execution)).close()
             },
             on: execution,
-        ) else |_error| {
+        ) else |_| {
             combined = write_view_rows(&left, axes, width, first, left_rows, kernel)
             let rest = write_view_rows(&right, axes, width, first + left_rows, rows - left_rows, kernel)
             combined.shade_ns += rest.shade_ns
@@ -398,7 +398,7 @@ fn fill_view_parts(inout destination: mem.View[UInt32], axes: FrameAxes, width: 
 
 fn fill_frame_views(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, batches: UInt64, kernel: FrameKernel, execution: io.Io) -> TileTiming {
     var timing = TileTiming { shade_ns = 0, store_ns = 0 }
-    var draw = inout [inout timing, read axes, size, batches, kernel, execution] |inout whole: mem.View[UInt32], inout _empty: mem.View[UInt32]| {
+    var draw = inout [inout timing, read axes, size, batches, kernel, execution] |inout whole: mem.View[UInt32], inout _: mem.View[UInt32]| {
         timing = fill_view_parts(&whole, axes, size.width, 0, size.height, batches, kernel, execution)
     }
     let length = output.length()
@@ -418,7 +418,7 @@ fn fill_frame_while[H, Present: inout fn() -> H](inout target: mem.Vec[UInt32], 
             me.send((timing, time.Instant.now())).close()
         },
         on: execution,
-    ) else |_error| {
+    ) else |_| {
         let timing = fill_frame_views(&target, axes, size, batches, kernel, execution)
         let finished = time.Instant.now()
         return (&present(), timing, finished)
@@ -486,7 +486,7 @@ fn fill_gpu_frame_while[H, Present: inout fn() -> H](inout target: mem.Vec[UInt3
             me.send(fill_gpu_frame(&target, coordinates, kernel)).close()
         },
         on: execution,
-    ) else |_error| {
+    ) else |_| {
         let finished = fill_gpu_frame(&target, coordinates, kernel)
         return (&present(), finished)
     }

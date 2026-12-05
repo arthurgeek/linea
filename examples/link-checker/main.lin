@@ -145,7 +145,7 @@ test "every link is reported once as fine moved or broken" {
         },
     ).unwrap().start()
     let limits = http.Limits { connections = .Some(3), ..http.Limits.default() }
-    let _served = http.serve(listener, site, limits: limits, policy: .Threads(3))
+    match http.serve(listener, site, limits: limits, policy: .Threads(3)) { _ => () }
     let (lines, done) = checking.recv()
     done.close()
     defer let shown = lines

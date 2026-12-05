@@ -25,7 +25,7 @@ test "the route ends at its last stop" {
 
 test trap "a route without stops stops the program" {
     let nowhere: [Str; 0] = []
-    let _end = terminus(nowhere.as_slice())
+    let _ = terminus(nowhere.as_slice())
 }
 
 fn main() -> Result[UInt8, IoError] {

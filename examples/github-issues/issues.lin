@@ -379,10 +379,10 @@ fn fetched_from_recording(token: Option[Str], secure: Bool) -> Result[Report, Fe
     let limits = http.Limits { connections = .Some(1), idle_timeout_ms = 2000, ..http.Limits.default() }
     if secure {
         let config = tls.ServerConfig.open(localhost_certificate, localhost_key).unwrap()
-        let _served = http.serve(listener, recorded_api_over_tls, limits: limits, policy: .Sequential, tls: .Some(borrow config))
+        match http.serve(listener, recorded_api_over_tls, limits: limits, policy: .Sequential, tls: .Some(borrow config)) { _ => () }
         config.close()
     } else {
-        let _served = http.serve(listener, recorded_api, limits: limits, policy: .Sequential)
+        match http.serve(listener, recorded_api, limits: limits, policy: .Sequential) { _ => () }
     }
     let (fetched, done) = asking.recv()
     done.close()

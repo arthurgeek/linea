@@ -75,12 +75,12 @@ fn measure_all(harbour: Str, library: Str, weather: Str) -> Result[(Measure, Mea
     }
     let harbour_slot = task.prepare(measure_harbour, on: io.system()).settled()?
     let library_slot = task.prepare(measure_library, on: io.system()).settled() else |reason| {
-        let _unrun = harbour_slot.cancel()
+        let _ = harbour_slot.cancel()
         return .Err(reason)
     }
     let weather_slot = task.prepare(measure_weather, on: io.system()).settled() else |reason| {
-        let _unrun = harbour_slot.cancel()
-        let _also_unrun = library_slot.cancel()
+        let _ = harbour_slot.cancel()
+        let _ = library_slot.cancel()
         return .Err(reason)
     }
 

@@ -249,7 +249,7 @@ impl Database {
         &database.wait_when_busy(2000).unwrap()
         &database.execute("CREATE TABLE items (name TEXT NOT NULL); INSERT INTO items VALUES ('notebook');").unwrap()
         database.close()
-        let _removed = fs.remove_file(path)
+        match fs.remove_file(path) { _ => () }
         .Ok(())
     }
 
@@ -486,7 +486,7 @@ impl Database {
     // and with none open `sqlite3_close_v2` closes the connection at once.
     pub fn close(sink self: Self) {
         let Database { handle } = self
-        let _closed = sqlite3_close_v2(handle)
+        let _ = sqlite3_close_v2(handle)
     }
 
     test "close consumes the connection once its statements finish" {
@@ -864,7 +864,7 @@ impl Statement {
     // `run` have already reported as `Error`.
     pub fn finish(sink self: Self) {
         let Statement { handle, database: _ } = self
-        let _finalized = sqlite3_finalize(handle)
+        let _ = sqlite3_finalize(handle)
     }
 
     test "finish consumes the statement" {

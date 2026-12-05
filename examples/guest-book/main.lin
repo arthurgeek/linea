@@ -222,7 +222,7 @@ fn home(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody)
     http.html(request, Page { action = "/sign", name, entries = entries.as_slice() })
 }
 
-fn favicon(inout _ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+fn favicon(inout _: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
     let _ = borrow incoming
     .Ok(http.no_content(request))
 }

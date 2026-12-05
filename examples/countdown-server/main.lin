@@ -88,14 +88,14 @@ test "a countdown ends with liftoff" {
 // Write one line for each second left, then `liftoff`. The body collects what
 // is written in a buffer, and `flush` sends it to the client at once, so each
 // line arrives before the pause that follows it rather than with the last one.
-// `flush` returns how many bytes it sent, which `_sent` discards. `time.sleep`
+// `flush` returns how many bytes it sent. The loop discards the count. `time.sleep`
 // blocks for at least the duration it is given.
 fn count_down(seconds: UInt64, inout body: http.BodyWriter) -> Result[(), http.Error] {
     let tick = time.Duration.from_seconds(1)
     // `seconds..0` counts down to 1, and walks nothing when `seconds` is 0.
     for left in seconds..0 {
         "T-{left}\n".fmt(&body)?
-        let _sent = &body.flush()?
+        let _ = &body.flush()?
         time.sleep(tick)
     }
     &body.write_str("liftoff\n")?

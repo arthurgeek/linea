@@ -502,7 +502,7 @@ fn open_store(name: Str, memory: Bool) -> Result[Store, OpenError] {
             let connected = if memory {
                 Book.open_in_memory(owned_name.view())
             } else {
-                Book.initialize(owned_name.view()).and_then([owned_name] |sink _initialized| Book.connect(owned_name.view()))
+                Book.initialize(owned_name.view()).and_then([owned_name] |sink _| Book.connect(owned_name.view()))
             }
             match connected {
                 Ok(book) => {

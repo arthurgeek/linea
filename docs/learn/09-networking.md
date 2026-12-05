@@ -2235,7 +2235,7 @@ fn count_down(seconds: UInt64, inout body: http.BodyWriter) -> Result[(), http.E
     // `seconds..0` counts down to 1, and walks nothing when `seconds` is 0.
     for left in seconds..0 {
         "T-{left}\n".fmt(&body)?
-        let _sent = &body.flush()?
+        let _ = &body.flush()?
         time.sleep(tick)
     }
     &body.write_str("liftoff\n")?
