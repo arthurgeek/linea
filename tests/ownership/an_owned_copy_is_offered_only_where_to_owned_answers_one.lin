@@ -54,15 +54,18 @@ fn note(value: String) -> Note where borrows(value) {
     Note { text = value.view() }
 }
 
-fn pick_ticket(_kept: String, other: String) -> Ticket where borrows(_kept) {
+fn pick_ticket(kept: String, other: String) -> Ticket where borrows(kept) {
+    let _ = borrow kept
     ticket(other)
 }
 
-fn pick_label(_kept: String, other: String) -> Label where borrows(_kept) {
+fn pick_label(kept: String, other: String) -> Label where borrows(kept) {
+    let _ = borrow kept
     label(other)
 }
 
-fn pick_note(_kept: String, other: String) -> Note where borrows(_kept) {
+fn pick_note(kept: String, other: String) -> Note where borrows(kept) {
+    let _ = borrow kept
     note(other)
 }
 

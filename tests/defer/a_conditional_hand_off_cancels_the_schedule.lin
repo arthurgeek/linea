@@ -17,12 +17,12 @@ struct Key {
 }
 
 fn take(sink k: Key, inout freed: UInt8) {
-    let Key { n: _n } = k
+    let Key { n: _ } = k
     freed = freed + 1
 }
 
 fn give(sink k: Key, inout moved: UInt8) {
-    let Key { n: _n } = k
+    let Key { n: _ } = k
     moved = moved + 1
 }
 

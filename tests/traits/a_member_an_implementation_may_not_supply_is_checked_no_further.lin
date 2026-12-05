@@ -20,7 +20,8 @@ impl Named for Station {
     }
 
     // `Station` would label itself with the other text.
-    fn label(_self: Self, other: String) -> Str where borrows(_self) {
+    fn label(self: Self, other: String) -> Str where borrows(self) {
+        let _ = borrow self
         other.view()
     }
 }

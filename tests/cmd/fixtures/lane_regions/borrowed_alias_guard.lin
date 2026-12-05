@@ -11,7 +11,7 @@ fn main() -> UInt8 {
     let input: @simd [Float32; 18] = mem.filled(1.0)
     let source = input.as_slice()
     defer var storage: mem.Vec[Float32] = mem.Vec.filled(17, Float32(0.0)).unwrap()
-    var write = inout [source] |inout _left: mem.View[Float32], inout right: mem.View[Float32]| {
+    var write = inout [source] |inout _: mem.View[Float32], inout right: mem.View[Float32]| {
         update(&right, source, 17, 0)
     }
     &storage.split(0, &write)

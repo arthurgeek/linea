@@ -30,7 +30,7 @@ fn fail_with_text() -> Result[UInt8, Str] {
 }
 
 fn another_parameter_fixed_to_text() -> UInt8 {
-    let _keyed = Keyed.make(1, 2)
+    let _ = Keyed.make(1, 2)
     0
 }
 
@@ -45,7 +45,7 @@ fn written_position_disagrees() -> Pair[UInt8, UInt8] {
 fn main() -> UInt8 {
     let _opened = open_with_a_number()
     let _failed = fail_with_text()
-    let _keyed = another_parameter_fixed_to_text()
+    let _ = another_parameter_fixed_to_text()
     let _twice = one_parameter_two_types()
     let _wrapped = written_position_disagrees()
     0

@@ -21,7 +21,7 @@ fn main() -> Result[UInt8, mem.Oom] {
     let fee: UInt64 = 499
     let rule = spelled_out(Closure.open([sink fee] |cents| cents + fee)?)
     let total = (rule.apply)(1000)
-    let _printed = io.println("{rule.name}: {total}")
+    match io.println("{rule.name}: {total}") { _ => {} }
     let Rule { name: _, apply } = rule
     apply.release()
     .Ok(0)

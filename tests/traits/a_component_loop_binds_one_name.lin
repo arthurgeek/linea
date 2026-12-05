@@ -3,8 +3,8 @@ trait Count {
 }
 
 template impl Count {
-    fn count(_self: Self) -> UInt8 {
-        match read _self {
+    fn count(self: Self) -> UInt8 {
+        match read self {
             reflect.case => {
                 var total: UInt8 = 0
                 for (_first, _second) in reflect.components {

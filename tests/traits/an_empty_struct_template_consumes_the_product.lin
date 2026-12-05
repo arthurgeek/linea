@@ -3,8 +3,8 @@ trait Consume {
 }
 
 template impl Consume {
-    fn consume(sink _self: Self) -> UInt8 {
-        match _self { reflect.case => 7 }
+    fn consume(sink self: Self) -> UInt8 {
+        match self { reflect.case => 7 }
     }
 }
 

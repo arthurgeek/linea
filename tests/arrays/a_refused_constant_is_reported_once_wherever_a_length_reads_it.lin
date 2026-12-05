@@ -35,12 +35,12 @@ struct Bin {
 
 fn take(
     _: borrow Shelf,
-    _crate: borrow Crate,
-    _row: borrow Row,
-    _rack: borrow Rack[UInt8],
-    _bin: borrow Bin,
-    _below: borrow [UInt8; below],
-    _twice: borrow [UInt8; twice + 1],
+    _: borrow Crate,
+    _: borrow Row,
+    _: borrow Rack[UInt8],
+    _: borrow Bin,
+    _: borrow [UInt8; below],
+    _: borrow [UInt8; twice + 1],
 ) -> UInt8 {
     0
 }

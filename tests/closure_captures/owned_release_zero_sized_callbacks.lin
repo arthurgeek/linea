@@ -6,7 +6,10 @@ fn main() -> UInt8 {
     let empty = || {
         panic("release invoked an empty callback")
     }
-    let callback = [sink _empty = empty, sink _unit = {}] || {}
+    let callback = [sink captured_empty = empty, sink captured_unit = {}] || {
+        let _ = borrow captured_empty
+        let _ = borrow captured_unit
+    }
     settle(callback)
     0
 }

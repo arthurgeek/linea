@@ -12,7 +12,8 @@ struct Lock {
     held: UInt8,
 }
 
-fn open[T: Copyable](_value: T) -> Lock {
+fn open[T: Copyable](value: T) -> Lock {
+    let _ = borrow value
     .{ held = 1 }
 }
 

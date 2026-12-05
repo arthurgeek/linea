@@ -11,7 +11,9 @@ impl Release for Token {
 }
 
 fn settle[F: Release](sink callback: F) {
-    let wrapped = [sink _callback = callback] || {}
+    let wrapped = [sink captured_callback = callback] || {
+        let _ = borrow captured_callback
+    }
     Release.release(wrapped)
 }
 

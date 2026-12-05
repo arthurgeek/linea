@@ -33,7 +33,7 @@ fn main() -> UInt8 {
     defer var output = mem.Vec.filled(UInt64(35), UInt8(255)).unwrap()
     &output.split(
         1,
-        inout [read requested] |inout _head: mem.View[UInt8], inout row: mem.View[UInt8]| {
+        inout [read requested] |inout _: mem.View[UInt8], inout row: mem.View[UInt8]| {
             write(requested, &row)
         },
     )

@@ -12,7 +12,7 @@ where requires(active <= 2147483653) {
 fn main() -> UInt8 {
     defer var destination: mem.Vec[UInt8] = mem.Vec.filled(10, UInt8(0)).unwrap()
     let active = bench.black_box(UInt64(9))
-    var write = inout [active] |inout _left: mem.View[UInt8], inout right: mem.View[UInt8]| {
+    var write = inout [active] |inout _: mem.View[UInt8], inout right: mem.View[UInt8]| {
         let values: @simd [UInt8; 2147483653] = mem.filled(1)
         copy_prefix(values, &right, active)
     }

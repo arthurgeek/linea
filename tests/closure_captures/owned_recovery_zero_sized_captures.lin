@@ -14,8 +14,11 @@ fn main() -> UInt8 {
     let _ = second
 
     let holder: Holder = .{ marker = Marker {}, count = 3 }
-    let held = [sink _holder = holder, sink _marker = Marker {}] || {}
-    let { _holder: kept, _marker: _ } = held.into_captures()
+    let held = [sink captured_holder = holder, sink captured_marker = Marker {}] || {
+        let _ = borrow captured_holder
+        let _ = borrow captured_marker
+    }
+    let { captured_holder: kept, captured_marker: _ } = held.into_captures()
     let Holder { marker: _, count } = kept
     count
 }

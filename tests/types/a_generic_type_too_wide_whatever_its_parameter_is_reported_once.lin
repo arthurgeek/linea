@@ -14,7 +14,9 @@ pub struct Vast[T] {
     items: [T; 2147483648],
 }
 
-fn weigh(_small: borrow Big[UInt8], _large: borrow Big[UInt64]) -> UInt8 {
+fn weigh(small: borrow Big[UInt8], large: borrow Big[UInt64]) -> UInt8 {
+    let _ = borrow small
+    let _ = borrow large
     0
 }
 

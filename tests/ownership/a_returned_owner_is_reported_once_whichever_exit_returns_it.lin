@@ -1,7 +1,8 @@
 // `named` may return a view of `other`, which its signature does not let it
 // carry. Both exits return that one view, so the mistake is reported once;
 // `either` returns views of two different owners, and each is reported.
-fn named(_first: Str, other: Str, early: Bool) -> Str where carries(_first) {
+fn named(first: Str, other: Str, early: Bool) -> Str where carries(first) {
+    let _ = borrow first
     let kept = copy(other)
     if early {
         return kept
@@ -9,7 +10,8 @@ fn named(_first: Str, other: Str, early: Bool) -> Str where carries(_first) {
     kept
 }
 
-fn either(_first: Str, second: Str, third: Str, early: Bool) -> Str where carries(_first) {
+fn either(first: Str, second: Str, third: Str, early: Bool) -> Str where carries(first) {
+    let _ = borrow first
     if early {
         return copy(third)
     }

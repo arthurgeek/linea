@@ -1,7 +1,7 @@
 error[N-Duplicate]: `Give` is already implemented for `Holder[W]` with the same arguments
-  --> tests/traits/one_implementation_per_path_however_the_head_parameter_is_spelled.lin:37:15
+  --> tests/traits/one_implementation_per_path_however_the_head_parameter_is_spelled.lin:39:15
    |
 31 | impl[T: Pair] Give[T.A] for Holder[T] {
    |               ---- already implemented here
-37 | impl[W: Pair] Give[W.A] for Holder[W] {
+39 | impl[W: Pair] Give[W.A] for Holder[W] {
    |               ^^^^ a trait is implemented once per arguments and type

@@ -34,7 +34,7 @@ fn copy_far(real: [Float32; 64], inout destination: mem.View[Float32]) {
 
 fn copy_observed(real: [Float32; 64], inout destination: mem.View[Float32]) {
     let finished = produce(real, 0.25)
-    let _seen = bench.black_box(finished[63])
+    let _ = bench.black_box(finished[63])
     for ordinal in UInt64(0)..64 {
         destination[ordinal] = finished[ordinal]
     }
@@ -65,11 +65,11 @@ fn copy_checked(real: [Float32; 64], inout destination: mem.View[Float32]) {
 
 fn seed(failure: Float32, before: Bool) -> [Float32; 64] {
     if before {
-        let _checked = UInt32(failure)
+        let _ = UInt32(failure)
     }
     let values: [Float32; 64] = mem.filled(0.0)
     if !before {
-        let _checked = UInt32(failure)
+        let _ = UInt32(failure)
     }
     values
 }
@@ -87,7 +87,7 @@ fn checked_after(real: [Float32; 64], failure: Float32) -> [Float32; 64] {
     for ordinal in UInt64(0)..64 {
         results[ordinal] = real[ordinal] + 1.0
     }
-    let _checked = UInt32(failure)
+    let _ = UInt32(failure)
     results
 }
 
@@ -100,7 +100,7 @@ fn copy_after(real: [Float32; 64], inout destination: mem.View[Float32], failure
 
 fn copy_intervening(real: [Float32; 64], inout destination: mem.View[Float32], failure: Float32) {
     let finished = produce(real, 0.25)
-    let _checked = UInt32(failure)
+    let _ = UInt32(failure)
     for ordinal in UInt64(0)..64 {
         destination[ordinal] = finished[ordinal]
     }
@@ -151,7 +151,7 @@ fn main() -> UInt8 {
     if bad_tail {
         &values.split(
             64,
-            inout [read axis] |inout failure: mem.View[Float32], inout _unused: mem.View[Float32]| {
+            inout [read axis] |inout failure: mem.View[Float32], inout _: mem.View[Float32]| {
                 copy_checked(axis, &failure)
             },
         )
@@ -160,7 +160,7 @@ fn main() -> UInt8 {
     if bad_after || bad_intervening {
         &values.split(
             0,
-            inout [read axis, read bad_after] |inout _empty: mem.View[Float32], inout short: mem.View[Float32]| {
+            inout [read axis, read bad_after] |inout _: mem.View[Float32], inout short: mem.View[Float32]| {
                 if bad_after {
                     copy_after(axis, &short, -1.0)
                 } else {
@@ -173,7 +173,7 @@ fn main() -> UInt8 {
     if short || short_full || far {
         &values.split(
             0,
-            inout [read axis, read short_full, read far] |inout _empty: mem.View[Float32], inout short: mem.View[Float32]| {
+            inout [read axis, read short_full, read far] |inout _: mem.View[Float32], inout short: mem.View[Float32]| {
                 if far {
                     copy_far(axis, &short)
                 } else if short_full {

@@ -54,7 +54,7 @@ fn main() -> UInt8 {
     defer var destination = mem.Vec.filled(67, UInt32.max).unwrap()
     &destination.split(
         1,
-        inout [read requested] |inout _prefix: mem.View[UInt32], inout tail: mem.View[UInt32]| {
+        inout [read requested] |inout _: mem.View[UInt32], inout tail: mem.View[UInt32]| {
             paint_into(requested, &tail, 1)
         },
     )

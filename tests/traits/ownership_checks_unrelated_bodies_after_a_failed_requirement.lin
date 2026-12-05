@@ -5,11 +5,11 @@ trait Inspect {
 trait Measured {}
 
 template impl Inspect where reflect.components: Measured {
-    fn inspect(_self: Self) -> UInt8 {
-        match read _self {
+    fn inspect(self: Self) -> UInt8 {
+        match read self {
             reflect.case => {
                 for component in reflect.components {
-                    copy(component.of(_self))
+                    copy(component.of(self))
                 }
             },
         }

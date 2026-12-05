@@ -4,7 +4,8 @@
 import std.io
 import std.mem
 
-fn greeting_in[A: Allocator](_allocator: A, name: Str) -> Result[String[A], mem.Oom] where carries(.Ok: _allocator) {
+fn greeting_in[A: Allocator](allocator: A, name: Str) -> Result[String[A], mem.Oom] where carries(.Ok: allocator) {
+    let _ = borrow allocator
     var line = String.new()
     defer line.release()
     &line.append("hello, ")?

@@ -42,7 +42,7 @@ fn main() -> UInt8 {
     defer var output = mem.Vec.filled(UInt64(19), Int16(-777)).unwrap()
     &output.split(
         1,
-        inout [read input, read table] |inout _left: mem.View[Int16], inout tail: mem.View[Int16]| {
+        inout [read input, read table] |inout _: mem.View[Int16], inout tail: mem.View[Int16]| {
             let indices: @simd [UInt8; 17] = copy(input)
             lookup(indices, table, &tail)
         },

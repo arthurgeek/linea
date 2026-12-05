@@ -2,11 +2,13 @@ fn identity[T: Copyable](value: T) -> T {
     copy(value)
 }
 
-fn choose[A, B: Copyable](_ignored: A, value: B) -> B where carries(value) {
+fn choose[A, B: Copyable](ignored: A, value: B) -> B where carries(value) {
+    let _ = borrow ignored
     copy(value)
 }
 
-fn defaulted[T: Copyable](value: T, _by: UInt8 = 1) -> T {
+fn defaulted[T: Copyable](value: T, by: UInt8 = 1) -> T {
+    let _ = borrow by
     copy(value)
 }
 
