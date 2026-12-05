@@ -3383,10 +3383,13 @@ split the batch at the last stage with a nonempty output. After successful
 settlement and recording teardown, the device can retain two
 private scratch buffers for reuse. Idle buffers hold no device reference.
 Active and idle scratch share one budget charged at their actual Vulkan
-allocation sizes. The runtime evicts idle scratch before refusing a request
-for capacity. If scratch for the longest dispatch-fitting prefix is refused,
-the runtime retries before the last logical stage that grew either scratch
-range. All longer prefixes require the same rejected capacities. This
+allocation sizes. The runtime evicts idle scratch before comparing the
+requested Vulkan allocation with the batch's own charge. An ordinary plan
+that can fit once another batch retires drops its partial reservation and
+parks until retirement or device loss. Optional plans can use the ordinary
+recording instead of waiting. If the requested allocations exceed the batch
+budget, the runtime retries before the last logical stage that grew either
+scratch range. All longer prefixes require the same rejected capacities. This
 search happens before allocating the arena result or queuing commands. The
 returned length and byte extent describe the longest accepted prefix of
 complete logical stages. A stage that expands into multiple dispatches

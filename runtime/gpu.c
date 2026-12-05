@@ -572,7 +572,7 @@ static unsigned long storage_extent(const struct gpu_device *d, unsigned long by
 }
 
 static long buffer_new_with_usage(unsigned long device, unsigned long bytes, unsigned long budget,
-                                  VkBufferUsageFlags usage, long budget_error) {
+                                  VkBufferUsageFlags usage, long budget_error, VkDeviceSize *required) {
     struct gpu_device *d = (struct gpu_device *)(uintptr_t)device;
     unsigned long extent = storage_extent(d, bytes);
     if (extent > d->properties.limits.maxStorageBufferRange) return -EOVERFLOW;
@@ -603,6 +603,7 @@ static long buffer_new_with_usage(unsigned long device, unsigned long bytes, uns
     VkMemoryRequirements requirements;
     d->api.GetBufferMemoryRequirements(d->logical, b->buffer, &requirements);
     if (requirements.size > budget || requirements.size > ULONG_MAX) {
+        if (required) *required = requirements.size;
         error = budget_error; goto fail;
     }
     b->allocated = (unsigned long)requirements.size;
@@ -635,7 +636,7 @@ fail:
 }
 
 static long buffer_new(unsigned long device, unsigned long bytes, unsigned long budget) {
-    return buffer_new_with_usage(device, bytes, budget, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, -ENOMEM);
+    return buffer_new_with_usage(device, bytes, budget, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, -ENOMEM, NULL);
 }
 
 long linea_gpu_buffer_new(unsigned long device, unsigned long bytes) {
@@ -1344,15 +1345,21 @@ static void release_batch_pipelines(struct gpu_submission *s) {
     batch->classified.tiled = NULL;
 }
 
-static void discard_batch_arguments(struct gpu_submission *s) {
-    struct gpu_buffer *buffer = s->batch->classified.arguments;
+/* Caller holds storage_changed. */
+static void drop_batch_region(struct gpu_device *d, struct gpu_buffer **region) {
+    struct gpu_buffer *buffer = *region;
     if (!buffer) return;
-    struct gpu_device *d = s->device;
-    linea_park_lock(&d->storage_changed);
+    *region = NULL;
     const unsigned long charged = buffer->allocated;
     linea_gpu_buffer_drop((unsigned long)(uintptr_t)buffer);
     d->batch_scratch_bytes -= charged;
-    s->batch->classified.arguments = NULL;
+}
+
+static void discard_batch_arguments(struct gpu_submission *s) {
+    if (!s->batch->classified.arguments) return;
+    struct gpu_device *d = s->device;
+    linea_park_lock(&d->storage_changed);
+    drop_batch_region(d, &s->batch->classified.arguments);
     linea_park_unlock(&d->storage_changed);
 }
 
@@ -1388,11 +1395,10 @@ static void release_batch_resources(struct gpu_submission *s, int completed) {
     for (unsigned i = 0; i < 2; ++i) {
         struct gpu_buffer *buffer = batch->scratch[i];
         if (!buffer) continue;
-        batch->scratch[i] = NULL;
-        if (completed && cache_batch_scratch(d, buffer)) continue;
-        const unsigned long charged = buffer->allocated;
-        linea_gpu_buffer_drop((unsigned long)(uintptr_t)buffer);
-        d->batch_scratch_bytes -= charged;
+        if (completed && cache_batch_scratch(d, buffer))
+            batch->scratch[i] = NULL;
+        else
+            drop_batch_region(d, &batch->scratch[i]);
     }
     linea_park_unlock(&d->storage_changed);
 }
@@ -2136,7 +2142,7 @@ prepare:
         GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, "linea_matmul_tiled", &s->tiled));
         linea_park_lock(&d->storage_changed);
         long scratch = atomic_load(&d->terminal) ? -EIO : buffer_new_with_usage((uintptr_t)d, matrix_indirect_words * sizeof(uint32_t),
-            ULONG_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, -ENOMEM);
+            ULONG_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, -ENOMEM, NULL);
         linea_park_unlock(&d->storage_changed);
         if (scratch < 0) { error = scratch; goto fail; }
         s->dispatch_arguments = (struct gpu_buffer *)(uintptr_t)scratch;
@@ -2813,46 +2819,72 @@ static struct gpu_buffer *checkout_batch_scratch(struct gpu_device *d, unsigned 
     return buffer;
 }
 
-static long allocate_batch_region(struct gpu_device *d, unsigned long bytes, VkBufferUsageFlags usage) {
+static long allocate_batch_region(struct gpu_device *d, unsigned long bytes, VkBufferUsageFlags usage,
+                                  VkDeviceSize *required) {
     if (atomic_load(&d->terminal)) return -EIO;
     const unsigned long remaining = batch_scratch_limit - d->batch_scratch_bytes;
-    if (bytes > remaining) return -EAGAIN;
-    return buffer_new_with_usage((unsigned long)(uintptr_t)d, bytes, remaining, usage, -EAGAIN);
+    return buffer_new_with_usage((unsigned long)(uintptr_t)d, bytes, remaining, usage, -EAGAIN, required);
 }
 
 static long acquire_batch_region(struct gpu_device *d, unsigned long bytes, VkBufferUsageFlags usage,
-                                 struct gpu_buffer **buffer) {
-    long result = allocate_batch_region(d, bytes, usage);
+                                 struct gpu_buffer **buffer, unsigned long owned) {
+    VkDeviceSize required = 0;
+    long result = allocate_batch_region(d, bytes, usage, &required);
     if (result == -EAGAIN && d->idle_batch_scratch[0]) {
         evict_idle_scratch(d);
-        result = allocate_batch_region(d, bytes, usage);
+        result = allocate_batch_region(d, bytes, usage, &required);
     }
+    if (result == -EAGAIN && required <= batch_scratch_limit - owned) return -EBUSY;
     if (result < 0) return result;
     *buffer = (struct gpu_buffer *)(uintptr_t)result;
     d->batch_scratch_bytes += (*buffer)->allocated;
     return 0;
 }
 
-static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long bytes[2], int classified) {
+static long try_batch_scratch(struct gpu_submission *s, const unsigned long bytes[2], int classified) {
     struct gpu_device *d = s->device;
-    long error = 0;
-    linea_park_lock(&d->storage_changed);
+    if (atomic_load(&d->terminal)) return -EIO;
+    unsigned long owned = 0;
     /* Take all matching capacities before evicting unmatched idle space.
      * An exact-capacity hit does not pin an oversized allocation. */
-    for (unsigned i = 0; i < 2 && bytes[i]; ++i)
-        s->batch->scratch[i] = checkout_batch_scratch(d, bytes[i]);
     for (unsigned i = 0; i < 2 && bytes[i]; ++i) {
-        if (atomic_load(&d->terminal)) { error = -EIO; break; }
-        if (s->batch->scratch[i]) continue;
-        error = acquire_batch_region(d, bytes[i], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &s->batch->scratch[i]);
-        if (error < 0) break;
+        s->batch->scratch[i] = checkout_batch_scratch(d, bytes[i]);
+        if (s->batch->scratch[i]) owned += s->batch->scratch[i]->allocated;
     }
-    if (!error && classified)
-        error = acquire_batch_region(d, matrix_indirect_words * sizeof(uint32_t),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-            &s->batch->classified.arguments);
-    linea_park_unlock(&d->storage_changed);
-    return error;
+    for (unsigned i = 0; i < 2 && bytes[i]; ++i) {
+        struct gpu_buffer **buffer = &s->batch->scratch[i];
+        if (*buffer) continue;
+        long error = acquire_batch_region(d, bytes[i], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, buffer, owned);
+        if (error < 0) return error;
+        owned += (*buffer)->allocated;
+    }
+    if (!classified) return 0;
+    return acquire_batch_region(d, matrix_indirect_words * sizeof(uint32_t),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+        &s->batch->classified.arguments, owned);
+}
+
+static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long bytes[2], int classified,
+                                  int optional) {
+    struct gpu_device *d = s->device;
+    for (;;) {
+        linea_park_lock(&d->storage_changed);
+        const long error = try_batch_scratch(s, bytes, classified);
+        /* Leave no partial reservation for another waiter to depend on. */
+        if (error < 0)
+            for (unsigned i = 0; i < 2; ++i)
+                drop_batch_region(d, &s->batch->scratch[i]);
+        if (error != -EBUSY || optional) {
+            linea_park_unlock(&d->storage_changed);
+            return error;
+        }
+        /* Credits are returned after scratch retirement. Take that park's
+         * lock before releasing storage to observe retirement or loss. */
+        linea_park_lock(&d->credits_changed);
+        linea_park_unlock(&d->storage_changed);
+        if (!atomic_load(&d->terminal)) (void)linea_park(&d->credits_changed, 0);
+        linea_park_unlock(&d->credits_changed);
+    }
 }
 
 static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_batch_choice *choice) {
@@ -2933,7 +2965,7 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_batc
 }
 
 static long prepare_pipeline_scratch(struct gpu_submission *s, const struct gpu_pipeline_recording *plan,
-                                     const struct gpu_pipeline_recording *fallback, int classified) {
+                                     const struct gpu_pipeline_recording *fallback, int classified, int optional) {
     if (!plan->count) return 0;
     s->batch = calloc(1, sizeof(*s->batch));
     if (!s->batch) return -ENOMEM;
@@ -2945,7 +2977,7 @@ static long prepare_pipeline_scratch(struct gpu_submission *s, const struct gpu_
      * fails after an arena output is reserved. */
     for (unsigned i = 0; i < 2; ++i)
         if (bytes[i] < fallback->scratch[i]) bytes[i] = fallback->scratch[i];
-    return acquire_batch_scratch(s, bytes, classified);
+    return acquire_batch_scratch(s, bytes, classified, optional);
 }
 
 static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_batch_choice *choice,
@@ -3051,12 +3083,12 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
             policy = pipeline_policy_begin(s, stages, stage_count, count, choices, variants, alternatives, &choice);
             selected = &choices[choice];
         }
-        result = prepare_pipeline_scratch(s, selected->recording, &ordinary, selected->classified != NULL);
+        result = prepare_pipeline_scratch(s, selected->recording, &ordinary, selected->classified != NULL, selected != choices);
         if (result < 0 && selected != choices && !atomic_load(&d->terminal)) {
             execution_finish_preparation(s, 0);
             discard_map_batch(s);
             selected = choices;
-            result = prepare_pipeline_scratch(s, &ordinary, &ordinary, 0);
+            result = prepare_pipeline_scratch(s, &ordinary, &ordinary, 0, 0);
         }
         if (result < 0) {
             /* Stop before the last logical stage that increased scratch.
