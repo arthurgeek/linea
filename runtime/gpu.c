@@ -51,6 +51,7 @@ struct gpu_api {
 
 enum { pipeline_cache_slots = 8, recording_cache_slots = 2, gpu_workgroup_width = 64, result_cache_limit = 32 * 1024 * 1024 };
 enum { submission_credit_limit = 64, submission_chain_limit = 16, independent_credit_reserve = 8 };
+enum gpu_credit { no_credit, shared_credit, reserved_credit };
 enum { batch_scratch_limit = 64 * 1024 * 1024, idle_batch_scratch_slots = 2 };
 
 struct gpu_pipeline {
@@ -165,6 +166,11 @@ struct gpu_matrix_contents {
     enum gpu_matrix_evidence evidence;
 };
 
+struct gpu_credit_waiter {
+    struct gpu_credit_waiter *previous, *next;
+    struct gpu_submission *head;
+};
+
 struct gpu_device {
     void *library;
     struct gpu_api api;
@@ -202,7 +208,9 @@ struct gpu_device {
     /* Guarded by storage_changed. Idle scratch owns no device reference. */
     struct gpu_buffer *idle_batch_scratch[idle_batch_scratch_slots];
     unsigned long batch_scratch_bytes; /* active and idle Vulkan allocations */
-    unsigned submission_credits;
+    /* Guarded by credits_changed. Callers keep their waiter and chain alive. */
+    struct gpu_credit_waiter *first_credit_waiter, *last_credit_waiter;
+    unsigned submission_credits, shared_submission_credits;
     atomic_int terminal;
 };
 
@@ -275,7 +283,7 @@ static void recording_destroy(struct gpu_device *d, struct gpu_recording *r) {
 }
 
 static void device_destroy(struct gpu_device *d) {
-    if (d->submission_credits) abort();
+    if (d->submission_credits || d->shared_submission_credits || d->first_credit_waiter) abort();
     struct gpu_completion_worker *worker = d->idle_worker;
     if (worker) {
         /* The worker owns its park and frees it after observing shutdown.
@@ -831,6 +839,7 @@ struct gpu_submission {
     struct gpu_submission *successor; /* queued, with a completion reference */
     struct gpu_submission *credit_head; /* retained by every descendant */
     unsigned chain_credits; /* stored on the head, guarded by credits_changed */
+    enum gpu_credit credit;
     unsigned long result_identity;
     struct gpu_pipeline *kernel;
     struct gpu_pipeline *classifier;
@@ -850,28 +859,58 @@ struct gpu_submission {
 };
 
 /* Dependent callers may use the shared capacity and each chain has a
- * smaller limit. Head submissions can also use the independent reserve.
+ * smaller limit. Head submissions can also use the independent reserve. */
+static enum gpu_credit submission_credit_available(const struct gpu_device *d, const struct gpu_submission *head) {
+    if (d->submission_credits == submission_credit_limit) return no_credit;
+    if (head && head->chain_credits == submission_chain_limit) return no_credit;
+    if (d->shared_submission_credits < submission_credit_limit - independent_credit_reserve)
+        return shared_credit;
+    return head ? no_credit : reserved_credit;
+}
+
+static const struct gpu_credit_waiter *first_eligible_credit_waiter(const struct gpu_device *d) {
+    for (const struct gpu_credit_waiter *waiter = d->first_credit_waiter; waiter; waiter = waiter->next)
+        if (submission_credit_available(d, waiter->head)) return waiter;
+    return NULL;
+}
+
+/* An eligible waiter has priority over later arrivals. An ineligible chain
+ * does not delay independent work or other chains that can use free credit.
  * The credit lock never nests any other lock, including submission parks. */
-static int submission_acquire_credit(struct gpu_device *d, struct gpu_submission *head) {
-    const unsigned limit = submission_credit_limit - (head ? independent_credit_reserve : 0);
+static enum gpu_credit submission_acquire_credit(struct gpu_device *d, struct gpu_submission *head) {
+    struct gpu_credit_waiter waiter = {.head = head};
     linea_park_lock(&d->credits_changed);
-    while (!atomic_load(&d->terminal) &&
-           (d->submission_credits >= limit || (head && head->chain_credits >= submission_chain_limit))) {
-        (void)linea_park(&d->credits_changed, 0);
+    if (d->first_credit_waiter || !submission_credit_available(d, head)) {
+        waiter.previous = d->last_credit_waiter;
+        if (waiter.previous) waiter.previous->next = &waiter;
+        else d->first_credit_waiter = &waiter;
+        d->last_credit_waiter = &waiter;
+        while (!atomic_load(&d->terminal) && first_eligible_credit_waiter(d) != &waiter)
+            (void)linea_park(&d->credits_changed, 0);
+        if (waiter.previous) waiter.previous->next = waiter.next;
+        else d->first_credit_waiter = waiter.next;
+        if (waiter.next) waiter.next->previous = waiter.previous;
+        else d->last_credit_waiter = waiter.previous;
     }
-    const int acquired = !atomic_load(&d->terminal);
+    const enum gpu_credit acquired = atomic_load(&d->terminal) ? no_credit : submission_credit_available(d, head);
     if (acquired) {
         ++d->submission_credits;
+        if (acquired == shared_credit) ++d->shared_submission_credits;
         if (head) ++head->chain_credits;
+        if (first_eligible_credit_waiter(d)) linea_unpark(&d->credits_changed);
     }
     linea_park_unlock(&d->credits_changed);
     return acquired;
 }
 
-static void submission_return_credit(struct gpu_device *d, struct gpu_submission *head) {
+static void submission_return_credit(struct gpu_device *d, struct gpu_submission *head, enum gpu_credit credit) {
     linea_park_lock(&d->credits_changed);
     if (!d->submission_credits || (head && !head->chain_credits)) abort();
     --d->submission_credits;
+    if (credit == shared_credit) {
+        if (!d->shared_submission_credits) abort();
+        --d->shared_submission_credits;
+    }
     if (head) --head->chain_credits;
     linea_unpark(&d->credits_changed);
     linea_park_unlock(&d->credits_changed);
@@ -1468,7 +1507,7 @@ static void submission_detach(struct gpu_submission *s, int completed, uint64_t 
     s->batch = NULL;
     linea_unpark(&d->storage_changed);
     linea_park_unlock(&d->storage_changed);
-    submission_return_credit(d, s->credit_head);
+    submission_return_credit(d, s->credit_head, s->credit);
 }
 static void submission_retain(struct gpu_submission *s) {
     linea_park_lock(&s->park);
@@ -1928,12 +1967,13 @@ static VkResult acquire_recording(struct gpu_submission *s) {
 
 static long submission_begin(struct gpu_device *d, struct gpu_submission *predecessor) {
     struct gpu_submission *head = predecessor ? predecessor->credit_head : NULL;
-    if (!submission_acquire_credit(d, head)) return -EIO;
+    const enum gpu_credit credit = submission_acquire_credit(d, head);
+    if (!credit) return -EIO;
     struct gpu_submission *s = calloc(1, sizeof(*s));
-    if (!s) { submission_return_credit(d, head); return -ENOMEM; }
-    if ((uintptr_t)s > LONG_MAX) { free(s); submission_return_credit(d, head); return -EOVERFLOW; }
+    if (!s) { submission_return_credit(d, head, credit); return -ENOMEM; }
+    if ((uintptr_t)s > LONG_MAX) { free(s); submission_return_credit(d, head, credit); return -EOVERFLOW; }
     const int status = linea_park_init(&s->park);
-    if (status != 0) { free(s); submission_return_credit(d, head); return -status; }
+    if (status != 0) { free(s); submission_return_credit(d, head, credit); return -status; }
     s->references = 1;
     if (predecessor) {
         submission_retain(predecessor);
@@ -1942,6 +1982,7 @@ static long submission_begin(struct gpu_device *d, struct gpu_submission *predec
     if (head) submission_retain(head);
     else s->chain_credits = 1;
     s->credit_head = head ? head : s;
+    s->credit = credit;
     s->device = d; device_retain(d);
 
     /* Exclude concurrent preparation as well as queued work from an
@@ -1962,7 +2003,7 @@ static void submission_discard_unattached(struct gpu_submission *s) {
     --d->active_submissions;
     execution_finish_measurement(s, 0);
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
-    submission_return_credit(d, s->credit_head);
+    submission_return_credit(d, s->credit_head, s->credit);
     submission_release(s);
 }
 

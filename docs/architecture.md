@@ -3369,7 +3369,11 @@ device closes. Callers use the existing park and fiber machinery, so a
 pending GPU wait does not occupy a carrier. Failure paths release acquired
 resources exactly once and retain resources referenced by pending commands.
 Admission bounds the number of native submissions per device and dependency
-chain, reserving capacity for independent work. A deferred plan builds an
+chain. It admits the oldest eligible waiter first. A chain at its limit
+leaves other callers eligible, and independent work can use reserved slots.
+The runtime tracks shared and reserved credits separately so independent
+work in reserved slots cannot delay admission when shared capacity returns.
+A deferred plan builds an
 ordered list of admitted stage descriptions on the host. It can begin with
 an input observation alone. A phantom type distinguishes that empty
 description from a submittable plan, and each appended stage yields the

@@ -129,6 +129,11 @@ struct fake_state {
     pthread_t gpu_carrier, cpu_carrier;
     pthread_t credit_caller;
     int watch_credit, credit_parked, credit_returned;
+    struct linea_park *admission_park;
+    pthread_t older_credit_caller;
+    unsigned admission_parks, admission_count;
+    int delay_older_credit, older_credit_delayed;
+    unsigned admitted[2];
 };
 static struct fake_state state;
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -156,8 +161,27 @@ static int test_gpu_park(struct linea_park *park, unsigned long timeout) {
         state.credit_parked = 1;
         changed();
     }
+    const int admission = park == state.admission_park;
+    if (admission) {
+        ++state.admission_parks;
+        changed();
+    }
     unlock_state();
-    return linea_park(park, timeout);
+    const int result = linea_park(park, timeout);
+    if (!admission) return result;
+    lock_state();
+    if (state.delay_older_credit && pthread_equal(pthread_self(), state.older_credit_caller)) {
+        linea_park_unlock(park);
+        state.older_credit_delayed = 1;
+        changed();
+        const struct timespec end = deadline();
+        while (state.delay_older_credit) wait_changed(&end);
+        unlock_state();
+        linea_park_lock(park);
+    } else {
+        unlock_state();
+    }
+    return result;
 }
 static void reset(void) {
     lock_state();
@@ -3582,6 +3606,69 @@ static pthread_t wait_for_blocked_append(struct credit_append *append, unsigned 
     return caller;
 }
 
+struct credit_request {
+    struct gpu_device *device;
+    struct gpu_submission *head;
+    unsigned order;
+};
+
+static void *acquire_ordered_credit(void *context) {
+    struct credit_request *request = context;
+    if (!request->order) {
+        lock_state();
+        state.older_credit_caller = pthread_self();
+        unlock_state();
+    }
+    const enum gpu_credit credit = submission_acquire_credit(request->device, request->head);
+    REQUIRE(credit == shared_credit);
+    lock_state();
+    REQUIRE(state.admission_count < 2);
+    state.admitted[state.admission_count++] = request->order;
+    changed();
+    unlock_state();
+    submission_return_credit(request->device, request->head, credit);
+    return NULL;
+}
+
+static void submission_credits_prevent_overtaking(void) {
+    reset();
+    const long handle = device();
+    struct gpu_device *d = (struct gpu_device *)(uintptr_t)handle;
+    struct gpu_submission heads[2] = {0};
+    struct credit_request requests[2] = {{d, &heads[0], 0}, {d, &heads[1], 1}};
+    d->submission_credits = d->shared_submission_credits = submission_credit_limit - independent_credit_reserve;
+    state.admission_park = &d->credits_changed;
+    state.delay_older_credit = 1;
+
+    pthread_t callers[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        REQUIRE(pthread_create(&callers[i], NULL, acquire_ordered_credit, &requests[i]) == 0);
+        const struct timespec end = deadline();
+        lock_state();
+        while (state.admission_parks <= i) wait_changed(&end);
+        unlock_state();
+    }
+
+    const enum gpu_credit reserve = submission_acquire_credit(d, NULL);
+    REQUIRE(reserve == reserved_credit);
+    submission_return_credit(d, NULL, shared_credit);
+    const struct timespec end = deadline();
+    lock_state();
+    while (!state.older_credit_delayed || (state.admission_parks < 3 && state.admission_count == 0))
+        wait_changed(&end);
+    REQUIRE(state.admission_count == 0);
+    state.delay_older_credit = 0;
+    changed();
+    unlock_state();
+    for (unsigned i = 0; i < 2; ++i) REQUIRE(pthread_join(callers[i], NULL) == 0);
+    REQUIRE(state.admission_count == 2 && state.admitted[0] == 0 && state.admitted[1] == 1);
+    REQUIRE(!heads[0].chain_credits && !heads[1].chain_credits);
+    submission_return_credit(d, NULL, reserve);
+    d->submission_credits = d->shared_submission_credits = 0;
+    linea_gpu_close((unsigned long)handle);
+    clean();
+}
+
 static void dependent_recording_backpressure(void) {
     enum { held = 16 };
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
@@ -4425,6 +4512,7 @@ int main(int argc, char **argv) {
     dependent_binary_join(dependent_matmul_join);
     dependent_binary_join(dependent_outer_join);
     dependent_matrix_reduction();
+    submission_credits_prevent_overtaking();
     dependent_recording_backpressure();
     recorded_map_batch();
     pipeline_records_shape_changes();
