@@ -3897,6 +3897,23 @@ exterior. Use the production results to assess work granularity. These
 trials compare Linea traversal policies with the same inputs and do not
 include a fresh native SIMD control.
 
+The next production-only sweep rotated five explicit batch counts and
+the automatic and retained-cost traversals at the same extent. The
+analytic interior favored one batch per carrier (0.538 ms versus
+1.183 ms for twelve). Boundary detail favored eight (6.954 ms versus
+7.683 ms for one). Reset favored four (2.993 ms versus 3.145 ms for
+twelve). These are medians of four process medians. Guide checks ran
+concurrently. Every frame matched the serial reference.
+
+The same policy contrast appeared in the unrelated checksum probe
+`bench/view_granularity.lin`. On eight carriers, the single-update
+workload took 0.140 ms with one range per carrier and 0.500 ms with
+four. With work concentrated in the first eighth of the view, the same
+choices took 4.449 and 1.537 ms. Automatic used eight ranges and took
+0.145 and 4.447 ms, respectively. All four runs verified every element.
+An execution-lane count alone cannot pick the useful granularity for
+both kinds of work.
+
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
 probe's even and weighted traversals selected `.Automatic`. Its production

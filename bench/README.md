@@ -92,6 +92,18 @@ separate binary with `--check-storage` when comparing allocator costs.
 The checking allocator protects pages around temporary buffers, which can
 dominate short task timings.
 
+`bench/view_granularity.lin` compares automatic traversal with one, two,
+four, eight and twelve ranges per carrier on an eight-carrier loop. Work
+0 uses one checksum update per element. Work 1 uses 24. Work 2 uses 128
+updates for the first eighth of the view and one for the rest. The CSV
+uses batch count zero for automatic traversal. Each sample verifies the
+entire output against serial evaluation.
+
+```sh
+zig-out/bin/linea build -O3 bench/view_granularity.lin -o /tmp/linea-view-granularity
+/tmp/linea-view-granularity > /tmp/linea-view-granularity.csv
+```
+
 ## Deferred GPU maps
 
 Run `bench/gpu_deferred.lin` on a Vulkan device with the release compiler
