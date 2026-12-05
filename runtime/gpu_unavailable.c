@@ -162,6 +162,15 @@ long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsig
     return linea_gpu_matmul(left, right, output, kernel, rows, inner, columns);
 }
 
+long linea_gpu_matmul_join(unsigned long left_pending, unsigned long right_pending,
+                           unsigned long left, unsigned long right, unsigned long output,
+                           unsigned long kernel, unsigned long rows, unsigned long inner,
+                           unsigned long columns) {
+    (void)left_pending;
+    (void)right_pending;
+    return linea_gpu_matmul(left, right, output, kernel, rows, inner, columns);
+}
+
 long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count, unsigned long uniform_bits) {
     (void)input;
     (void)output;

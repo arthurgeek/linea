@@ -163,5 +163,10 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
 long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
                             unsigned long output, unsigned long kernel, unsigned long rows,
                             unsigned long inner, unsigned long columns);
+/* Successful admission consumes two independently owned pending handles. */
+long linea_gpu_matmul_join(unsigned long left_pending, unsigned long right_pending,
+                           unsigned long left, unsigned long right, unsigned long output,
+                           unsigned long kernel, unsigned long rows, unsigned long inner,
+                           unsigned long columns);
 
 #endif

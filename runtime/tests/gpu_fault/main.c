@@ -3738,9 +3738,16 @@ static void long_dependent_chains(int report) {
     }
 }
 
-static void dependent_zip_join(void) {
+static long submit_binary_join(int matrix, unsigned long a, unsigned long b,
+                               unsigned long left, unsigned long right, unsigned long output,
+                               unsigned long kernel) {
+    if (matrix) return linea_gpu_matmul_join(a, b, left, right, output, kernel, 1, 1, 1);
+    return linea_gpu_zip_join(a, b, left, right, output, kernel, 1);
+}
+
+static void dependent_binary_join(int matrix) {
     const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
-    const struct linea_gpu_kernel zip = {image_words, sizeof(image_words), 1};
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), matrix ? 2u : 1u};
     for (unsigned scenario = 0; scenario < 3; ++scenario) {
         reset();
         state.selective_completion = 1;
@@ -3754,13 +3761,13 @@ static void dependent_zip_join(void) {
         REQUIRE(a > 0 && b > 0);
         const unsigned left_fence = ID(((struct gpu_submission *)(uintptr_t)a)->recording.fence);
         const unsigned right_fence = ID(((struct gpu_submission *)(uintptr_t)b)->recording.fence);
-        REQUIRE(linea_gpu_zip_join((unsigned long)a, (unsigned long)b, left, input, output,
-            (uintptr_t)&zip, 1) == -EINVAL);
-        REQUIRE(linea_gpu_zip_join((unsigned long)a, (unsigned long)a, left, left, output,
-            (uintptr_t)&zip, 1) == -EINVAL);
+        REQUIRE(submit_binary_join(matrix, (unsigned long)a, (unsigned long)b, left, input, output,
+            (uintptr_t)&kernel) == -EINVAL);
+        REQUIRE(submit_binary_join(matrix, (unsigned long)a, (unsigned long)a, left, left, output,
+            (uintptr_t)&kernel) == -EINVAL);
         if (scenario == 2) inject("QueueSubmit", 1);
-        const long joined = linea_gpu_zip_join((unsigned long)a, (unsigned long)b, left, right, output,
-            (uintptr_t)&zip, 1);
+        const long joined = submit_binary_join(matrix, (unsigned long)a, (unsigned long)b, left, right, output,
+            (uintptr_t)&kernel);
         REQUIRE(scenario == 2 ? joined == -ENOMEM : joined > 0);
         const unsigned fence = joined > 0 ? ID(((struct gpu_submission *)(uintptr_t)joined)->recording.fence) : 0;
         lock_state();
@@ -4330,7 +4337,8 @@ int main(int argc, char **argv) {
     dependent_submission();
     dependent_submission_empty_and_refused();
     dependent_zip();
-    dependent_zip_join();
+    dependent_binary_join(0);
+    dependent_binary_join(1);
     dependent_matrix_reduction();
     dependent_recording_backpressure();
     recorded_map_batch();

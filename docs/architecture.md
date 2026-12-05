@@ -3354,6 +3354,8 @@ including repeated references when matrix operands alias. Queue submission is
 externally synchronized. An independent submission acquires a detached
 native fence waiter. A successfully queued dependent submission can take
 over its predecessor's waiter and continue the chain with that same worker.
+A pending zip or matrix product can consume two independent predecessors.
+It settles its own fence and both predecessors before publishing a result.
 A device can keep one idle waiter and wakes it when it has a job or when the
 device closes. Callers use the existing park and fiber machinery, so a
 pending GPU wait does not occupy a carrier. Failure paths release acquired

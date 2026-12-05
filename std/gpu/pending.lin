@@ -108,12 +108,7 @@ impl[R: mem.GpuResidentBuffer, T: Element] Pending[R, T, 2] {
         body: fn(value: T) -> V where carries(),
     ) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
         let Pending { job, shape: left_shape, inputs } = self
-        let right_shape = right.dimensions()
-        let rows = left_shape[0]
-        let inner = left_shape[1]
-        let columns = right_shape[1]
-        let shape = [rows, columns]
-        if inner != right_shape[0] || element_count[V, 2](shape).is_none() {
+        let shape = product_shape[V](left_shape, right.dimensions()) else {
             job.release()
             return .Err(.Shape)
         }
@@ -122,7 +117,7 @@ impl[R: mem.GpuResidentBuffer, T: Element] Pending[R, T, 2] {
             job.release()
             return .Err(.UnsupportedFunction)
         }
-        match job.then_matmul((*right.storage()).buffer, kernel, rows, inner, columns, mem.gpu_size[V]()) {
+        match job.then_matmul((*right.storage()).buffer, kernel, shape[0], left_shape[1], shape[1], mem.gpu_size[V]()) {
             Ok(next) => .Ok(.{ job = next, shape, inputs }),
             Err(code) => .Err(runtime_error(code)),
         }
@@ -154,6 +149,29 @@ pub fn zip_pending[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element,
     let Pending { job, shape, inputs } = first
     let Pending { job: right_job, shape: _, inputs: _ } = second
     match job.zip_join(right_job, kernel, mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()) {
+        Ok(next) => .Ok(.{ job = next, shape, inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+/// Queue a matrix product after both pending matrices, applying the callable to each rounded result.
+pub fn matmul_pending[B: mem.GpuResidentBuffer, T: Element, V: Element](
+    sink left: Pending[B, T, 2],
+    sink right: Pending[B, T, 2],
+    body: fn(value: T) -> V where carries(),
+) -> Result[Pending[B, V, 2], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    defer let first = left
+    defer let second = right
+    let shape = product_shape[V](first.shape, second.shape) else {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_matmul_map_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let Pending { job, shape: left_shape, inputs } = first
+    let Pending { job: right_job, shape: _, inputs: _ } = second
+    match job.matmul_join(right_job, kernel, shape[0], left_shape[1], shape[1], mem.gpu_size[V]()) {
         Ok(next) => .Ok(.{ job = next, shape, inputs }),
         Err(code) => .Err(runtime_error(code)),
     }

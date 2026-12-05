@@ -49,6 +49,8 @@ extern fn linea_gpu_reduce_after(predecessor: UInt64, input: UInt64, output: UIn
 
 extern fn linea_gpu_matmul_after(predecessor: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
 
+extern fn linea_gpu_matmul_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
+
 extern fn linea_gpu_reduce(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, initial_bits: UInt64) -> Int64
 
 extern fn linea_gpu_matmul(left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
@@ -594,11 +596,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let GpuJob { handle, output: previous } = left_job
         let GpuJob { handle: right_handle, output: other } = right_job
         let submitted = linea_gpu_zip_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, count)
-        if submitted < 0 {
-            linea_gpu_submission_drop(right_handle)
-        }
-        other.release()
-        finish_after(previous, next, handle, submitted)
+        finish_join(previous, other, next, handle, right_handle, submitted)
     }
 
     internal fn then_reduce(sink self: Self, kernel: GpuKernel, initial_bits: UInt64, input_bytes: UInt64, output_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
@@ -637,6 +635,17 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         finish_after(previous, next, handle, submitted)
     }
 
+    internal fn matmul_join(sink self: Self, sink right: Self, kernel: GpuKernel, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let left_job = self
+        defer let right_job = right
+        let bytes = gpu_row_bytes(rows, columns, output_bytes)?
+        let next = left_job.output.sized_like(bytes)?
+        let GpuJob { handle, output: previous } = left_job
+        let GpuJob { handle: right_handle, output: other } = right_job
+        let submitted = linea_gpu_matmul_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, rows, inner, columns)
+        finish_join(previous, other, next, handle, right_handle, submitted)
+    }
+
     internal fn wait(sink self: Self) -> Result[B, Int64] where carries(.Ok: self) {
         let GpuJob { handle, output } = self
         let answer = linea_gpu_wait(handle)
@@ -669,6 +678,14 @@ fn gpu_job[B: GpuResidentBuffer](sink output: B, handle: Int64) -> Result[GpuJob
     } else {
         .Ok(.{ handle = UInt64(handle), output })
     }
+}
+
+fn finish_join[B: GpuResidentBuffer](sink previous: B, sink other: B, sink next: B, handle: UInt64, right_handle: UInt64, submitted: Int64) -> Result[GpuJob[B], Int64] where carries(.Ok: next) {
+    if submitted < 0 {
+        linea_gpu_submission_drop(right_handle)
+    }
+    other.release()
+    finish_after(previous, next, handle, submitted)
 }
 
 fn finish_after[B: GpuResidentBuffer](sink previous: B, sink output: B, predecessor: UInt64, submitted: Int64) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {

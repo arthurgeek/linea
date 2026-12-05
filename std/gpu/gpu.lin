@@ -538,6 +538,15 @@ pub fn reduce_map[B: mem.GpuResidentBuffer, I: Element, T: Element, let rank: UI
     tensor.Tensor.from_storage(result, [])
 }
 
+fn product_shape[V: Element](left: [UInt64; 2], right: [UInt64; 2]) -> Option[[UInt64; 2]] {
+    let shape = [left[0], right[1]]
+    if left[1] != right[0] || element_count[V, 2](shape).is_none() {
+        .None
+    } else {
+        .Some(shape)
+    }
+}
+
 /// Multiply two floating-point matrices and map each rounded result in the same dispatch.
 pub fn matmul_map[B: mem.GpuResidentBuffer, I: Element, T: Element](
     left: tensor.Matrix[I, Resident[B, I]],
@@ -545,19 +554,14 @@ pub fn matmul_map[B: mem.GpuResidentBuffer, I: Element, T: Element](
     body: fn(value: I) -> T where carries(),
 ) -> Result[tensor.Matrix[T, Resident[B, T]], GpuError] where carries(.Ok: left) {
     let left_shape = left.dimensions()
-    let right_shape = right.dimensions()
-    let rows = left_shape[0]
-    let inner = left_shape[1]
-    let columns = right_shape[1]
-    let shape = [rows, columns]
-    if inner != right_shape[0] || element_count[T, 2](shape).is_none() {
+    let shape = product_shape[T](left_shape, right.dimensions()) else {
         return .Err(.Shape)
     }
     let kernel = mem.gpu_matmul_map_typed(body)
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
-    let pending = mem.GpuJob.matmul((*left.storage()).buffer, (*right.storage()).buffer, kernel, rows, inner, columns, mem.gpu_size[T]())
+    let pending = mem.GpuJob.matmul((*left.storage()).buffer, (*right.storage()).buffer, kernel, shape[0], left_shape[1], shape[1], mem.gpu_size[T]())
     let job = match pending {
         Ok(job) => job,
         Err(code) => return .Err(runtime_error(code)),

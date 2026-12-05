@@ -463,8 +463,11 @@ shape and device. It queues the binary operation on both results and
 retains their observations until completion. Its result uses the left
 allocation domain.
 For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
-product and maps each rounded result. `pending.then_reduce_map(initial, map,
-combine)` uses the same ordered reduction as `gpu.reduce_map` and returns a
+product with a resident right operand and maps each rounded result.
+If both matrices are pending, use `gpu.matmul_pending(left, right, body)`
+to queue the product without waiting for either input on the calling fiber.
+`pending.then_reduce_map(initial, map, combine)` uses the same ordered
+reduction as `gpu.reduce_map` and returns a
 pending scalar tensor. Each call still submits its operation and can report
 a submission error before returning its pending result.
 Call `wait()` on the final pending value to take the finished tensor in the
