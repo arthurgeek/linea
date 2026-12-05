@@ -76,6 +76,17 @@ zig-out/bin/linea build -O3 --check-storage bench/view_traversal.lin -o /tmp/lin
 /tmp/linea-view-traversal > /tmp/linea-view-traversal.csv
 ```
 
+The one-shot task probe separates preparation, start and completion. Variant
+0 receives a `UInt64` over the session and joins. Variant 1 lends a result
+slot to the worker and reads it after the join. Both check the same result.
+The CSV gives cumulative nanoseconds at each boundary. Subtract consecutive
+columns per sample to obtain the time spent in each phase.
+
+```sh
+zig-out/bin/linea build -O3 --check-storage bench/task_fork_phases.lin -o /tmp/linea-task-fork-phases
+/tmp/linea-task-fork-phases > /tmp/linea-task-fork-phases.csv
+```
+
 ## Deferred GPU maps
 
 Run `bench/gpu_deferred.lin` on a Vulkan device with the release compiler

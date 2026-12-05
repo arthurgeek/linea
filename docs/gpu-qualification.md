@@ -3809,6 +3809,21 @@ and 3.095 to 3.073 ms at reset. The corresponding explicit 12-batch traversal
 took 5.159 to 5.147 ms, 5.732 to 5.636 ms, and 6.062 to 5.956 ms. Most of the
 gap between the two traversal policies remained with warmed mappings.
 
+The `bench/task_fork_phases.lin` probe isolated a one-shot worker's result
+handoff on the same M1 Pro. Inside a four-carrier loop, the median of six
+process medians was 29 µs with a queued `UInt64` result and 16 µs with an
+exclusive result slot lent to the worker. Preparation and start took about
+1 and 8 µs in either case. Completion took 19 and 7 µs, respectively.
+Outside that loop, total time was 34.25 versus 21 µs. The probe alternated
+paths after 64 warmups and checked the result of each of 18,432 timed
+invocations. Release-compiler qualification was active during the run.
+
+The lent slot works for the probe's `UInt64`, which is `Shareable`.
+A reduction only requires `R: Owned`, so its result may cross by move
+through a session even when it cannot be written into a lent
+`Option[R]` under [O-Cross]. The experiment isolates the completion cost
+and leaves the existing reduction contract intact.
+
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
 probe's even and weighted traversals selected `.Automatic`. Its production
