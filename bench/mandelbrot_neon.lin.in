@@ -1,4 +1,4 @@
-// This benchmark is built in a temporary copy of the Mandelbrot module.
+// bench/build_mandelbrot_neon.sh stages this file in the Mandelbrot module.
 import fractal
 import std.bench
 import std.env
@@ -94,7 +94,7 @@ fn scoped_host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimen
     )
 }
 
-fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_direct: Bool, on: io.Io) -> Result[(), DemoError] {
+fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_direct: Bool, on: io.Io, warmups: UInt64 = 12, samples: UInt64 = 21) -> Result[(), DemoError] {
     defer let axes = frame_coordinates(view, size.width, size.height)?
     defer let xs = mem.Vec.from_fn(size.width, [read axes] |x| axes.real[x / tile_width].real[x % tile_width].to_bits())?
     defer let ys = mem.Vec.from_fn(size.height, [read axes] |y| axes.imaginary[y].to_bits())?
@@ -129,7 +129,7 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_d
     } else {
         first_direct
     }
-    let schedule = bench.Schedule.new(warmups: 12, repetitions: 1, samples: 21, cases: cases).unwrap()
+    let schedule = bench.Schedule.new(warmups: warmups, repetitions: 1, samples: samples, cases: cases).unwrap()
     for round in UInt64(0)..schedule.rounds() {
         for turn in UInt64(0)..schedule.cases() {
             let mode = schedule.case_at(round, turn).unwrap()
@@ -180,12 +180,18 @@ fn main() -> Result[UInt8, DemoError] {
     if env.args().at(1) == .Some("--app") {
         return app_main()
     }
-    let on = io.Loop.open(carriers: 8)?
+    // The caller also renders a range, as it does in the native control.
+    let on = io.Loop.open(carriers: 7)?
+    io.println("viewport,path,round,nanoseconds")?
+    if env.args().at(1) == .Some("--tail-check") {
+        let tail = Dimensions { width = 1932, height = 128 }
+        compare_native(fractal.Viewport.initial(), tail, "tail", true, on, warmups: 0, samples: 1)?
+        return .Ok(0)
+    }
     let include_direct = env.args().at(1) == .Some("--direct")
     let size = Dimensions { width = 1920, height = 1536 }
     let boundary_real = -0.743643887037151
     let boundary_imaginary = 0.13182590420533
-    io.println("viewport,path,round,nanoseconds")?
     compare_native(fractal.Viewport.initial(), size, "reset", include_direct, on)?
     compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.6 }, size, "boundary-4x", include_direct, on)?
     compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.15 }, size, "boundary-16x", include_direct, on)?

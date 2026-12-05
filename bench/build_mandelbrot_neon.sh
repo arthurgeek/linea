@@ -12,7 +12,7 @@ trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 cp -R "$root/examples/mandelbrot/." "$stage/"
 sed 's/^fn main(/fn app_main(/' "$root/examples/mandelbrot/main.lin" > "$stage/main.lin"
-cp "$root/bench/mandelbrot_neon.lin" "$stage/native_benchmark.lin"
+cp "$root/bench/mandelbrot_neon.lin.in" "$stage/native_benchmark.lin"
 cp "$root/bench/mandelbrot_neon.c" "$stage/"
 cat > "$stage/linea.json" <<'JSON'
 {

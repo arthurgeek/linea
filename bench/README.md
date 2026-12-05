@@ -298,9 +298,9 @@ LINEA_RUNTIME="$PWD/zig-out/lib/liblinea_rt.a" bench/build_mandelbrot_neon.sh /t
 The ten paths rotate through each trial at all seven original viewports,
 from reset through the 2,400× boundary, interior and exterior. Each path
 uses 8 or 96 row ranges. The Linea paths use the renderer's task traversal
-and the shared scoped traversal, respectively, with the same row function
-and eight carriers. The native control uses seven persistent threads and
-the caller, advancing one, two or four independent four-lane NEON packets
+and the shared scoped traversal, respectively, with the same row function.
+Each uses seven carriers and the caller. The native control also uses
+seven persistent threads and the caller, advancing one, two or four independent four-lane NEON packets
 per recurrence round. Every frame is checked against the serial renderer
 after timing.
 
@@ -315,3 +315,7 @@ timing as a measure of the tile copy.
 ```sh
 /tmp/linea-mandelbrot-neon --direct > /tmp/linea-mandelbrot-direct.csv
 ```
+
+Run `/tmp/linea-mandelbrot-neon --tail-check` to verify all paths on a
+1932-pixel row. That width exercises the eight- and four-pixel remainder
+paths in the four-packet control.

@@ -4278,7 +4278,7 @@ stage 15 and the fixture checked every final value.
 
 Four M1 Pro process pairs alternated compilers before and after
 runtime-bound pairing, using the same offscreen
-[SIMD benchmark](../bench/mandelbrot_neon.lin). The script built each
+[SIMD benchmark](../bench/mandelbrot_neon.lin.in). The script built each
 renderer at `-O3` with the production runtime. The timing covered framebuffer
 generation at 1920 × 1536 on eight carriers, excluding coordinate preparation
 and presentation. Each process compared its output against the serial renderer.
@@ -4319,17 +4319,22 @@ results, and the final encoding reads the joined matrix.
 
 ### Review retest with the original C++ and Metal controls
 
-The M1 Pro retest used the production code at `cafd452f`, eight CPU
-workers, 1920 × 1536 pixels, 64 iterations, the same palette and the same
+The M1 Pro retest used the production code at `cafd452f`, 1920 × 1536 pixels, 64 iterations, the same palette and the same
 per-point analytic shortcut. The runs omitted whole-viewport and periodic
 shortcuts from the offscreen comparison. The original C++ reference was
 rebuilt against SDL 3.4.12 with Metal safe math and separate rounding.
 Four paired process runs alternated which implementation went first.
+The Linea SIMD benchmark used eight carriers and let the caller render
+one range. The NEON benchmark used seven native threads and the caller.
+The original C++ renderer used eight persistent workers. These runs
+compare the production traversal and worker-pool designs.
 Each SIMD path checked all 21 measured frames per viewport against the
 scalar renderer. All 8,232 measured SIMD frames matched. The Linea Vulkan,
 native Metal and original C++ SIMD frame hashes agreed in every
 viewport and process pair. The table gives medians of process medians in
 milliseconds. Offscreen timing excludes texture upload and presentation.
+Metal returns a CPU-accessible shared RGBA buffer. The Linea path includes
+a download into its reusable owned framebuffer.
 
 | Viewport | Linea GPU | Metal shared RGBA | Linea SIMD, 96 ranges | Original C++ SIMD | NEON 1 packet, 96 ranges | NEON 2 packets, 96 ranges | NEON 4 packets, 96 ranges | Linea direct writes, 96 ranges |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -4341,7 +4346,7 @@ milliseconds. Offscreen timing excludes texture upload and presentation.
 | Interior 2,400× | 0.849 | 0.450 | 1.567 | 0.419 | 0.384 | 0.382 | 0.365 | 1.348 |
 | Exterior 2,400× | 0.893 | 0.677 | 2.175 | 0.624 | 0.831 | 0.788 | 0.800 | 1.714 |
 
-The [SIMD probe](../bench/mandelbrot_neon.lin) also measured the eight-range
+The [SIMD probe](../bench/mandelbrot_neon.lin.in) also measured the eight-range
 variants. Dynamic direct writes at eight ranges took 0.845 ms for the
 interior and 1.576 ms for the exterior. The optimized LLVM contains
 a bounded dynamic loop and a separate scalar remainder for the checked
@@ -4357,16 +4362,19 @@ output into a reused host allocation. The Linea probe separately timed
 dispatch through completion and download into a reused host allocation.
 All frame hashes matched again. This uses the same host result boundary
 for both paths and keeps the Metal copy outside its dispatch timer.
+All times in the table are milliseconds. Metal copy is the median
+difference between the host-ready and dispatch medians per process.
+The paired totals show Linea/Metal in run order.
 
-| Viewport | Linea dispatch and wait | Linea download | Metal dispatch and wait | Median paired Linea overhead including copies | Range across pairs |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Reset | 0.886 ms | 0.256 ms | 0.545 ms | +16.3% | +13.5% to +33.6% |
-| Boundary 4× | 0.736 ms | 0.263 ms | 0.906 ms | −15.0% | −23.4% to +7.6% |
-| Boundary 16× | 0.809 ms | 0.263 ms | 0.675 ms | +10.7% | +10.4% to +12.2% |
-| Boundary 100× | 1.200 ms | 0.263 ms | 1.131 ms | +2.1% | +1.0% to +3.4% |
-| Boundary 2,400× | 1.763 ms | 0.264 ms | 1.788 ms | −2.6% | −2.9% to −1.6% |
-| Interior 2,400× | 0.592 ms | 0.272 ms | 0.457 ms | +8.9% | +8.3% to +40.6% |
-| Exterior 2,400× | 0.637 ms | 0.266 ms | 0.477 ms | +23.4% | +11.4% to +33.7% |
+| Viewport | Linea dispatch and wait | Linea download | Metal dispatch and wait | Metal copy | Paired host-ready totals | Median paired Linea overhead |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| Reset | 0.886 | 0.256 | 0.545 | 0.318 | 1.738/1.494, 1.142/0.855, 0.980/0.863 | +16.3% |
+| Boundary 4× | 0.736 | 0.263 | 0.906 | 0.264 | 1.020/1.201, 0.931/1.215, 0.996/0.926 | −15.0% |
+| Boundary 16× | 0.809 | 0.263 | 0.675 | 0.282 | 1.035/0.935, 1.107/1.002, 1.074/0.957 | +10.7% |
+| Boundary 100× | 1.200 | 0.263 | 1.131 | 0.284 | 1.445/1.415, 1.477/1.462, 1.462/1.414 | +2.1% |
+| Boundary 2,400× | 1.763 | 0.264 | 1.788 | 0.285 | 2.028/2.089, 2.040/2.073, 2.024/2.077 | −2.6% |
+| Interior 2,400× | 0.592 | 0.272 | 0.457 | 0.314 | 0.839/0.771, 0.866/0.616, 0.855/0.790 | +8.9% |
+| Exterior 2,400× | 0.637 | 0.266 | 0.477 | 0.244 | 0.911/0.681, 0.889/0.721, 0.901/0.808 | +23.4% |
 
 The exterior keeps a dispatch-and-completion gap even with matching
 copies. The deepest boundary's paired generation samples favor Linea.
