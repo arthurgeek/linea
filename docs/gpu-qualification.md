@@ -4273,3 +4273,46 @@ failure left all three caller output fields untouched. A separate
 instrumented M1 Pro run forced a 15-dispatch limit and offered all 16
 stages from the long deferred-chain fixture. The library resumed at
 stage 15 and the fixture checked every final value.
+
+### Runtime-bounded SIMD writes
+
+Four M1 Pro process pairs alternated compilers before and after
+runtime-bound pairing, using the same offscreen
+[SIMD benchmark](../bench/mandelbrot_neon.lin). The script built each
+renderer at `-O3` with the production runtime. The timing covered framebuffer
+generation at 1920 × 1536 on eight carriers, excluding coordinate preparation
+and presentation. Each process compared its output against the serial renderer.
+All 6,720 measured frames matched. The table reports medians of process medians
+for the eight-range paths.
+
+| Viewport | Dynamic writes before | Dynamic writes with pairing | Native NEON |
+| --- | ---: | ---: | ---: |
+| Reset | 7.442 ms | 2.115 ms | 2.521 ms |
+| Detail | 28.275 ms | 5.889 ms | 13.104 ms |
+| Interior | 1.395 ms | 0.710 ms | 0.422 ms |
+| Exterior | 2.530 ms | 1.031 ms | 0.710 ms |
+
+The earlier runtime-bounded tile emitted two-lane packets. The paired
+compiler emitted two eight-lane packets with one 16-pixel store. Production
+Mandelbrot still uses its existing renderer path. The NEON control uses a
+persistent native worker pool, so the table compares complete traversals and
+includes their respective scheduling and storage costs.
+
+### Deferred Cartesian joins
+
+Four M1 Pro processes ran the
+[Cartesian benchmark](../bench/gpu_deferred_cartesian.lin) at `-O3`.
+Both paths started with resident axes. Timing ended at GPU result completion.
+Shape and every output element were checked against an independent integer
+oracle after timing. All 504 measured results matched. The table reports
+medians of process medians.
+
+| Columns × rows | Eager | Deferred |
+| --- | ---: | ---: |
+| 7 × 16 | 2.183 ms | 0.481 ms |
+| 65 × 129 | 2.207 ms | 0.483 ms |
+| 528 × 512 | 2.445 ms | 0.514 ms |
+
+The deferred description keeps the two axis pipelines until submission.
+Each branch can batch its maps. The Cartesian join depends on both branch
+results, and the final encoding reads the joined matrix.
