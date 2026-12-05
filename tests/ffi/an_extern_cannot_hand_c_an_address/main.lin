@@ -16,19 +16,19 @@ extern fn fill(inout at: address.Address[UInt8])
 
 extern fn locate() -> ffi.Errno[address.Address[UInt8]]
 
-fn _hand(at: address.Address[UInt8]) {
+pub fn hand(at: address.Address[UInt8]) {
     keep(at)
 }
 
-fn _found() -> Wrapped {
+pub fn found() -> Wrapped {
     find()
 }
 
-fn _filled(inout at: address.Address[UInt8]) {
+pub fn filled(inout at: address.Address[UInt8]) {
     fill(&at)
 }
 
-fn _located() -> address.Address[UInt8] {
+pub fn located() -> address.Address[UInt8] {
     locate().value()
 }
 

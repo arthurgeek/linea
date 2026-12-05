@@ -17,7 +17,7 @@ fn remember(inout keep: Keep, h: Handle) -> Int32 {
 
 pub fn go() -> Int64 {
     var keep = Keep { held = .None }
-    let _r = counter_each(remember, &keep)
+    let _ = counter_each(remember, &keep)
     match read keep.held {
         Some(h) => counter_total(h),
         None => 0,

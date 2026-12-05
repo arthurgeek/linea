@@ -5,7 +5,7 @@ import pct
 
 fn declined(sink k: UInt8) -> UInt8 {
     match pct.Score?(k) {
-        Some(_p) => 1,
+        Some(_) => 1,
         None => 2,
     }
 }

@@ -23,7 +23,7 @@ fn consume(sink h: Holder) -> UInt8 {
 fn main() -> UInt8 {
     let h: Holder = .{ k = mint(7), n = 1 }
     let x = match read h {
-        Holder { k: inner, n: _count } => eat(inner),
+        Holder { k: inner, n: _ } => eat(inner),
     }
     let y = consume(h)
     x + y

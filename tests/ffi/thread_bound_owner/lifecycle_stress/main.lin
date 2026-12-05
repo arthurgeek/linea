@@ -58,7 +58,7 @@ fn cycle(execution: io.Io, round: UInt64) {
         Ok(_) => panic("first native close must fail"),
         Err(closing) => closing,
     }
-    match closing.retry() { Ok(_) => (), Err(_closing) => panic("cleanup retry failed") }
+    match closing.retry() { Ok(_) => (), Err(_) => panic("cleanup retry failed") }
     if total != 78 {
         panic("client results were lost or repeated")
     }

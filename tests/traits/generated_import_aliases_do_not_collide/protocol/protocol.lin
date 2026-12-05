@@ -7,7 +7,8 @@ pub fn seven() -> UInt8 {
 }
 
 template impl Label {
-    fn label(_self: Self) -> UInt8 {
+    fn label(self: Self) -> UInt8 {
+        let _ = borrow self
         seven()
     }
 }
