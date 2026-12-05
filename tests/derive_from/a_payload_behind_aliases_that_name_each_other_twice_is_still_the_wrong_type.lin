@@ -51,7 +51,7 @@ enum Wide {
     Wrong(Step40),
 }
 
-fn _hold(_: Wide) {}
+pub fn hold(_: Wide) {}
 
 fn main() -> UInt8 {
     0

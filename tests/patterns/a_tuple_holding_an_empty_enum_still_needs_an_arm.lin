@@ -2,7 +2,7 @@
 // a `match` over it needs an arm, as one over a number does.
 enum Nothing {}
 
-fn _pair(sink p: (Nothing, UInt8)) -> UInt8 {
+pub fn pair(sink p: (Nothing, UInt8)) -> UInt8 {
     match p {}
 }
 

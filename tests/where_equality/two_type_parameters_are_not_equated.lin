@@ -1,6 +1,6 @@
 // An equality between two type parameters says the declaration has one
 // parameter too many: write the one type for both.
-fn _same[T, U](_: T, _: U) where T == U {}
+pub fn same[T, U](_: T, _: U) where T == U {}
 
 fn main() -> UInt8 {
     0

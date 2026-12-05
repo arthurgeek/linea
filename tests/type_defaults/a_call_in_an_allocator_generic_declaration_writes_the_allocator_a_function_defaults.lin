@@ -9,7 +9,7 @@ fn with[A: Allocator = mem.SystemAllocator](size: UInt64, allocator: A = .System
     held
 }
 
-fn _inside[B: Allocator](_: B) -> UInt64 {
+pub fn inside[B: Allocator](_: B) -> UInt64 {
     with(8)
 }
 

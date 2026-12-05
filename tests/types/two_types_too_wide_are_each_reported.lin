@@ -69,7 +69,7 @@ alias Thrice20[T] = Trio[Thrice19[T], Thrice19[T], Thrice19[T]]
 alias Thrice21[T] = Trio[Thrice20[T], Thrice20[T], Thrice20[T]]
 alias Thrice22[T] = Trio[Thrice21[T], Thrice21[T], Thrice21[T]]
 
-fn _take(_: Twice33[UInt8], _: Thrice22[UInt8]) -> UInt8 {
+pub fn take(_: Twice33[UInt8], _: Thrice22[UInt8]) -> UInt8 {
     0
 }
 

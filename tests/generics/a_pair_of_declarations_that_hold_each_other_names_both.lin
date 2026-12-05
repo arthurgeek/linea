@@ -14,7 +14,7 @@ struct B[T] {
     y: Wrap[A[T]],
 }
 
-fn _keep[T](_: A[T], _: B[T]) -> UInt8 {
+pub fn keep[T](_: A[T], _: B[T]) -> UInt8 {
     1
 }
 

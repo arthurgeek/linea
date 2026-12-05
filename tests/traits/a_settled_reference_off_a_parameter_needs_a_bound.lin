@@ -20,7 +20,7 @@ impl Measure for Counter {
     }
 }
 
-fn _unbounded[W](sink v: W.Item) -> W.Item {
+pub fn unbounded[W](sink v: W.Item) -> W.Item {
     v
 }
 

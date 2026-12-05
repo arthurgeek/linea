@@ -5,7 +5,7 @@ trait Source {
     type Item
 }
 
-fn _peek[T: Source](_: T) -> Option[T.Missing] {
+pub fn peek[T: Source](_: T) -> Option[T.Missing] {
     .None
 }
 

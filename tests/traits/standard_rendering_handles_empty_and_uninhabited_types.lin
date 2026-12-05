@@ -11,7 +11,7 @@ struct Empty {}
 @derive(Display, Debug)
 enum Uninhabited {}
 
-fn _render_uninhabited(value: Uninhabited) {
+pub fn render_uninhabited(value: Uninhabited) {
     let _ = "{value}"
     let _ = "{value:?}"
 }

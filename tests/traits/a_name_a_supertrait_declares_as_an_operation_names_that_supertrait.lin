@@ -4,7 +4,7 @@ trait Countdown: Iterator {
     fn remaining(self: Self) -> UInt64
 }
 
-fn _step_of[I: Countdown](it: I) -> I.next {
+pub fn step_of[I: Countdown](it: I) -> I.next {
     it.remaining()
 }
 

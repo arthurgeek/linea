@@ -7,7 +7,7 @@ struct Rec[T] {
     b: Rec[T],
 }
 
-fn _keep[T](_: Rec[T]) -> UInt8 {
+pub fn keep[T](_: Rec[T]) -> UInt8 {
     1
 }
 

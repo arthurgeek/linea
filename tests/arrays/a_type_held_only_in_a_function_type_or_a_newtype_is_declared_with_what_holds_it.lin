@@ -42,7 +42,7 @@ struct Holder {
     marker: Marker[Tag],
 }
 
-fn weigh(_handler: Handler, _lent: Lent, _envelope: Envelope, _holder: Holder) -> UInt8 {
+fn weigh(_: Handler, _: Lent, _: Envelope, _: Holder) -> UInt8 {
     2
 }
 

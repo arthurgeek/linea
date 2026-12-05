@@ -14,7 +14,7 @@ indices.
   > }
   > fn main() -> UInt8 {
   >     defer let source: mem.Vec[Float32] = mem.Vec.from_fn(64, |i| Float32(i % 4) - 0.5).unwrap()
-  >     defer var target: mem.Vec[UInt32] = mem.Vec.from_fn(64, |_i| UInt32(0)).unwrap()
+  >     defer var target: mem.Vec[UInt32] = mem.Vec.from_fn(64, |_| UInt32(0)).unwrap()
   >     fill(&target, source, [1, 2, 4, 8], 63)
   >     if target[0] == 1 && target[61] == 1 && target[62] == 2 && target[63] == 0 { 0 } else { 1 }
   > }

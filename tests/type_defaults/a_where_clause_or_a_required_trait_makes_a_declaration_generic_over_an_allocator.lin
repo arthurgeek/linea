@@ -4,11 +4,11 @@ use mem.Allocator
 
 trait Pool: Allocator {}
 
-fn _from_where[A](_: Vec[Str], _: A) -> UInt8 where A: Allocator {
+pub fn from_where[A](_: Vec[Str], _: A) -> UInt8 where A: Allocator {
     0
 }
 
-fn _from_supertrait[A: Pool](_: Vec[Str], _: A) -> UInt8 {
+pub fn from_supertrait[A: Pool](_: Vec[Str], _: A) -> UInt8 {
     0
 }
 

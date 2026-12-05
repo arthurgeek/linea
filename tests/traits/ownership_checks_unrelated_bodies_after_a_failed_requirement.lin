@@ -27,7 +27,7 @@ enum Key {
     Forged(UInt8),
 }
 
-fn _leak() -> UInt8 {
+pub fn leak() -> UInt8 {
     let _key = Key.Forged(7)
     0
 }

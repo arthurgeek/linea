@@ -16,7 +16,7 @@ impl[I: Iterator] Measure[UInt16] for Wrap[I] where I.Item == UInt16 {
     }
 }
 
-fn _count[I: Iterator](wrap: Wrap[I]) -> UInt8 {
+pub fn count[I: Iterator](wrap: Wrap[I]) -> UInt8 {
     wrap.count_as(UInt16(1))
 }
 

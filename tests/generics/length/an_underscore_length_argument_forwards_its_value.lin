@@ -1,4 +1,4 @@
-fn size[let _1width: UInt64](_row: [Bool; _1width]) -> UInt64 {
+fn size[let _1width: UInt64](_: [Bool; _1width]) -> UInt64 {
     _1width
 }
 

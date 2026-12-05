@@ -1,6 +1,6 @@
 let too_large: UInt8 = 300
 
-struct _Holder {
+pub struct Holder {
     callback: fn(read value: UInt8 = too_large) -> UInt8,
 }
 

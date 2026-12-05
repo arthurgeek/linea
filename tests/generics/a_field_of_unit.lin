@@ -14,7 +14,7 @@ fn main() -> UInt8 {
     let guard: UInt64 = 18364758544493064720
     let n: UInt8 = 7
     let p = both(n, {})
-    let _nothing = copy(p.b)
+    let _ = copy(p.b)
 
     if guard != 18364758544493064720 {
         1

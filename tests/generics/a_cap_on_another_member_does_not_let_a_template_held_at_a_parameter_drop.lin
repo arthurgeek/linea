@@ -29,7 +29,7 @@ where K.Note: Discardable {
     2
 }
 
-fn _count[J: Ledger](sink _desk: Desk[J]) -> UInt8
+pub fn count[J: Ledger](sink _desk: Desk[J]) -> UInt8
 where J.Entry: Discardable {
     3
 }

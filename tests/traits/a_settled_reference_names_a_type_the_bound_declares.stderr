@@ -1,10 +1,10 @@
 error[T-Impl]: `Measure` declares no `Weight`
-  --> tests/traits/a_settled_reference_names_a_type_the_bound_declares.lin:23:30
+  --> tests/traits/a_settled_reference_names_a_type_the_bound_declares.lin:23:33
    |
-23 | fn _weighed[W: Measure](_: W.Weight) -> UInt8 {
-   |                              ^^^^^^ declare it on the trait, or name one it declares
+23 | pub fn weighed[W: Measure](_: W.Weight) -> UInt8 {
+   |                                 ^^^^^^ declare it on the trait, or name one it declares
 error[T-Impl]: `Measure` declares `of` as an operation, and a settled reference names a type
-  --> tests/traits/a_settled_reference_names_a_type_the_bound_declares.lin:27:29
+  --> tests/traits/a_settled_reference_names_a_type_the_bound_declares.lin:27:32
    |
-27 | fn _called[W: Measure](_: W.of) -> UInt8 {
-   |                             ^^ name a type the trait declares
+27 | pub fn called[W: Measure](_: W.of) -> UInt8 {
+   |                                ^^ name a type the trait declares

@@ -3,7 +3,7 @@ import std.num
 @linear
 struct Ticket { number: UInt8 }
 
-fn _construct(rows: [[Ticket; 1]; 1]) {
+pub fn construct(rows: [[Ticket; 1]; 1]) {
     let _ = num.matrix(rows)
 }
 

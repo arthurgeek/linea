@@ -16,7 +16,7 @@ signed boundary without changing the unsigned iteration order.
 
 A helper with a different round count in each lane requires divergent control.
 
-  $ sed -e 's/\[Float32; 5\], rounds: UInt64)/[Float32; 5], _rounds: UInt64)/' -e 's/compute(values\[index\], rounds)/compute(values[index], index)/' "$LINEA_ROOT/tests/codegen/simd_runtime_rounds.lin" > varying.lin
+  $ sed -e 's/\[Float32; 5\], rounds: UInt64)/[Float32; 5], _: UInt64)/' -e 's/compute(values\[index\], rounds)/compute(values[index], index)/' "$LINEA_ROOT/tests/codegen/simd_runtime_rounds.lin" > varying.lin
   $ linea dump-mlir --scope=all varying.lin > varying.mlir 2> varying.err
   [1]
   $ grep -Fq "this inner loop's bound can differ by lane" varying.err

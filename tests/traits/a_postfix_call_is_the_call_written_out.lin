@@ -17,11 +17,11 @@ struct Account {
 }
 
 trait Measure {
-    fn of[U](x: Self, _u: U) -> UInt8
+    fn of[U](x: Self, _: U) -> UInt8
 }
 
 impl Measure for Account {
-    fn of[U](x: Self, _u: U) -> UInt8 {
+    fn of[U](x: Self, _: U) -> UInt8 {
         x.balance
     }
 }

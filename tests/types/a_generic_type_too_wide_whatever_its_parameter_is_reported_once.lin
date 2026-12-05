@@ -8,7 +8,7 @@ struct Big[T] {
     last: T,
 }
 
-struct _Vast[T] {
+pub struct Vast[T] {
     first: [UInt8; 4294967290],
     second: [UInt8; 4294967290],
     items: [T; 2147483648],

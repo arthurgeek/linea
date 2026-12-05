@@ -25,7 +25,7 @@ impl Measure for K {
     }
 }
 
-fn _keep(h: Holder[K]) -> UInt8 {
+pub fn keep(h: Holder[K]) -> UInt8 {
     let _ = borrow h
     1
 }

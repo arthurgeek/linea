@@ -17,6 +17,6 @@ impl Shape for Square {
 
 fn main() -> UInt8 {
     let square = Square { side = 3 }
-    let _scaled = square.scale(by: 2)
+    let _ = square.scale(by: 2)
     0
 }

@@ -1,6 +1,6 @@
 // Together the two equalities make `I.Item` a `Vec` of itself, which no
 // settling meets, though neither says so alone.
-fn _wrap[I: Iterator, J: Iterator](_: I, _: J) -> UInt8 where I.Item == Vec[J.Item], J.Item == I.Item {
+pub fn wrap[I: Iterator, J: Iterator](_: I, _: J) -> UInt8 where I.Item == Vec[J.Item], J.Item == I.Item {
     0
 }
 

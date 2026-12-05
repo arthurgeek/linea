@@ -36,7 +36,7 @@ struct Holder[W: Measure] {
     v: W.Item,
 }
 
-fn _moved(sink a: Holder[Counter]) -> Holder[Flag] {
+pub fn moved(sink a: Holder[Counter]) -> Holder[Flag] {
     let out: Holder[Flag] = .{ v = a.v }
     out
 }

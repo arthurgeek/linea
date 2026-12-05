@@ -8,6 +8,6 @@ fn ;main() -> UInt8 {
 }
 
 fn ;id[UInt8](sink v: UInt8) -> UInt8 {
-    let _letter = Letter.T
+    let _ = Letter.T
     v
 }

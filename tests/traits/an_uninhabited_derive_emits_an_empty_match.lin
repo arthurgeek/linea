@@ -11,7 +11,7 @@ template impl Consume {
 @derive(Consume)
 enum Empty {}
 
-fn _holds(_: Empty) {}
+pub fn holds(_: Empty) {}
 
 fn main() -> UInt8 {
     0

@@ -19,7 +19,7 @@ struct Holds {
     c: [Cell; 1],
 }
 
-fn _look(_: Holds) -> UInt8 {
+pub fn look(_: Holds) -> UInt8 {
     2
 }
 

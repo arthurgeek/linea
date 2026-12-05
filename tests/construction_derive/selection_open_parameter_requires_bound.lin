@@ -1,4 +1,4 @@
-fn _consume[T](sink value: T.Item) -> T where carries(value) {
+pub fn consume[T](sink value: T.Item) -> T where carries(value) {
     value
 }
 

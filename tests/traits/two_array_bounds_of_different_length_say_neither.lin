@@ -30,7 +30,7 @@ impl Lookup[[UInt8; 8]] for Board {
     }
 }
 
-fn _either[C: Lookup[[UInt8; 4]] + Lookup[[UInt8; 8]]](sink v: C.Elem) -> C.Elem {
+pub fn either[C: Lookup[[UInt8; 4]] + Lookup[[UInt8; 8]]](sink v: C.Elem) -> C.Elem {
     v
 }
 

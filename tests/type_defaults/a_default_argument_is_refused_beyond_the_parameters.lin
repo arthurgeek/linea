@@ -7,7 +7,7 @@ struct Shelf[T, A: Allocator = SystemAllocator] {
     items: Vec[T, A],
 }
 
-fn _crowded(_: Shelf[UInt8, SystemAllocator, UInt8]) -> UInt8 {
+pub fn crowded(_: Shelf[UInt8, SystemAllocator, UInt8]) -> UInt8 {
     0
 }
 

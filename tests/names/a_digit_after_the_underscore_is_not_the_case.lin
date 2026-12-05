@@ -10,7 +10,7 @@ struct Box {
 }
 
 fn main() -> UInt8 {
-    let _shade = Shade.Dark
+    let _ = Shade.Dark
     let held = Box { _2Big = 1 }
     held._2Big - 1
 }

@@ -1,4 +1,4 @@
-fn _stop() -> Never {}
+pub fn stop() -> Never {}
 
 fn main() -> UInt8 {
     0
