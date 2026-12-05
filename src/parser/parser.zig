@@ -4133,7 +4133,10 @@ const Parser = struct {
     }
 
     fn eatFieldName(self: *Parser) ?TokenId {
-        return if (isFieldName(self.cursor.peek())) self.cursor.advance() else null;
+        const tag = self.cursor.peek();
+        // A number on the next line can begin an expression of its own.
+        if (tag == .int_literal and self.cursor.precededByNewline()) return null;
+        return if (isFieldName(tag)) self.cursor.advance() else null;
     }
 
     fn atContract(self: *const Parser) bool {

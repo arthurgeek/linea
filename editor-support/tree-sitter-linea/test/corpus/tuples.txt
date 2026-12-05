@@ -12,7 +12,7 @@ fn swap(pair: (UInt8, Str)) -> (Str, UInt8) {
 fn main() -> UInt8 {
     let pair: (UInt8, UInt8, Bool) = (1, 2, true)
     let read (first, _) = pair
-    let n = pair.0
+    let n = pair. 0
     0
 }
 

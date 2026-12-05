@@ -4808,11 +4808,12 @@ tuple types are one type exactly when their components are, in order. A
 literal's components take the expected tuple's component types where one is
 expected, and otherwise their own. A tuple's copyability, discardability and
 settlement are those of its components under [O-Universe]: copyable where every
-component is, linear where any is. Select a component with its decimal position after a dot, such as `t.0`
-or `t.1`. Indices start at zero. A component follows the same place and
+component is, linear where any is. Select a component with its decimal
+position after a dot, such as `t.0` or `t.1`. Indices start at zero and stay
+on the same line as their dot. A component follows the same place and
 ownership rules as a field, and a contract can name it with the same
-selector. A tuple pattern binds each
-component by position to a name or `_`, must name exactly as many as the tuple
+selector. A tuple pattern binds each component by position to a name or `_`,
+must name exactly as many as the tuple
 has ([T-Arity]), and consumes or lends the whole value as a struct pattern does;
 a component bound to `_` is not settled by the pattern, so a linear one is
 [O-Leak], reported by its position or field name; in a `match` the pattern is one
