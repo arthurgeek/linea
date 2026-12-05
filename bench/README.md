@@ -155,6 +155,17 @@ zig-out/bin/linea build -O3 bench/gpu_deferred_join.lin -o /tmp/linea-gpu-deferr
 /tmp/linea-gpu-deferred-join > /tmp/linea-gpu-deferred-join.csv
 ```
 
+`bench/gpu_deferred_cartesian.lin` maps two resident axes and feeds them to a
+Cartesian join and an encoding map. Path 0 runs the operations eagerly.
+Path 1 submits one deferred plan. The timings end at completion. Shape and
+bitwise agreement with an independent integer calculation are checked after
+each timed frame.
+
+```sh
+zig-out/bin/linea build -O3 bench/gpu_deferred_cartesian.lin -o /tmp/linea-gpu-deferred-cartesian
+/tmp/linea-gpu-deferred-cartesian > /tmp/linea-gpu-deferred-cartesian.csv
+```
+
 For a new run, `bench/capture.zig` records this provenance automatically
 from an explicit JSON build manifest. It runs the existing executable with the
 arguments after `--`, without a shell or any workload changes. All paths in the
