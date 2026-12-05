@@ -74,20 +74,20 @@ fn main() -> UInt8 {
     }
     let address = listener.local_address() else |error| {
         io.eprintln("no address: {error}")
-        let _closed = listener.close()
+        match listener.close() { _ => () }
         return 1
     }
     // The operating system queues a connection until the listener accepts it,
     // so one program can play both sides.
     var client = net.connect(address) else |error| {
         io.eprintln("cannot connect to {address}: {error}")
-        let _closed = listener.close()
+        match listener.close() { _ => () }
         return 1
     }
     let Accepted { connection, address: _ } = &listener.accept() else |error| {
         io.eprintln("cannot accept: {error}")
-        let _client = client.close()
-        let _closed = listener.close()
+        match client.close() { _ => () }
+        match listener.close() { _ => () }
         return 1
     }
     var server = connection
@@ -266,11 +266,11 @@ fn print_greeting(label: Str, sink client: net.Connection) {
     defer arena.release()
     match io.read_text_in(arena.handle(), &visitor, max_bytes: 64) {
         Ok(text) => {
-            let _printed = io.print("{label}: {text.view()}")
+            match io.print("{label}: {text.view()}") { _ => () }
         },
         Err(error) => io.eprintln("{label}: the read failed: {error}"),
     }
-    let _closed = visitor.close()
+    match visitor.close() { _ => () }
 }
 
 // The handler owns the connection: it greets the visitor and closes it.
@@ -279,7 +279,7 @@ fn welcome(sink connection: net.Connection, peer: net.Address) {
     if &visitor.write_str("welcome\n").is_err() {
         io.eprintln("cannot greet {peer}")
     }
-    let _closed = visitor.close()
+    match visitor.close() { _ => () }
 }
 
 fn main() -> UInt8 {
@@ -289,20 +289,20 @@ fn main() -> UInt8 {
     }
     let address = listener.local_address() else |error| {
         io.eprintln("no address: {error}")
-        let _closed = listener.close()
+        match listener.close() { _ => () }
         return 1
     }
     // The kernel queues a connection until the listener accepts it, so both
     // clients can connect before `serve` runs.
     let first = net.connect(address) else |error| {
         io.eprintln("cannot connect: {error}")
-        let _closed = listener.close()
+        match listener.close() { _ => () }
         return 1
     }
     let second = net.connect(address) else |error| {
         io.eprintln("cannot connect: {error}")
-        let _closed = first.close()
-        let _closed_too = listener.close()
+        match first.close() { _ => () }
+        match listener.close() { _ => () }
         return 1
     }
     // `serve` takes the listener, hands each connection to `welcome`, and
@@ -372,8 +372,8 @@ import std.net
 import std.testing
 
 // Closes whatever connection it is handed.
-fn hang_up(sink connection: net.Connection, _peer: net.Address) {
-    let _closed = connection.close()
+fn hang_up(sink connection: net.Connection, _: net.Address) {
+    match connection.close() { _ => () }
 }
 
 test "serve stops after the connections it was given" {
@@ -384,8 +384,8 @@ test "serve stops after the connections it was given" {
     let second = net.connect(address).unwrap()
     var handler = hang_up
     let ended = net.serve(listener, &handler, connections: .Some(2))
-    let _first_closed = first.close()
-    let _second_closed = second.close()
+    match first.close() { _ => () }
+    match second.close() { _ => () }
     testing.assert(ended.is_ok(), "serve did not stop cleanly after two connections")?
 }
 ```
@@ -410,7 +410,7 @@ shows the same closure on its own). Only the handler in `main` changes:
     }
     let ended = net.serve(listener, &handler, connections: .Some(2))
     let { greeted } = handler.into_captures()
-    let _printed = io.println("greeted {greeted} visitors")
+    match io.println("greeted {greeted} visitors") { _ => () }
 ```
 
 ```
@@ -518,7 +518,7 @@ fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     }
     let address = listener.local_address() else |error| {
         io.eprintln("cannot read the listening address: {error}")
-        let _closed = listener.close()
+        match listener.close() { _ => () }
         return 1
     }
     io.eprintln("listening on {address}")
@@ -550,7 +550,7 @@ fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
         var open = connection
         echo(&open, address)
         // The connection is closed here, once, whether or not the echo worked.
-        let _closed = open.close()
+        match open.close() { _ => () }
         served += 1
     }
     true
@@ -566,7 +566,7 @@ fn echo(inout connection: net.Connection, client: net.Address) {
         failure.release()
         return
     }
-    let _written = io.write_all(&connection, received.as_slice()) else |error| {
+    let _ = io.write_all(&connection, received.as_slice()) else |error| {
         io.eprintln("cannot echo to {client}: {error}")
         return
     }
@@ -597,17 +597,17 @@ fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
 fn exchange(inout connection: net.Connection, messages: Vec[Str]) -> Bool {
     defer var text = String.new()
     for read message in messages {
-        let _line = io.line(message, &text) else |_| {
+        let _ = io.line(message, &text) else |_| {
             io.eprintln("a message is too long to send")
             return false
         }
     }
-    let _written = io.write_all(&connection, text.view().as_bytes()) else |error| {
+    let _ = io.write_all(&connection, text.view().as_bytes()) else |error| {
         io.eprintln("cannot send: {error}")
         return false
     }
     // Shutting down writes tells the server nothing more is coming.
-    let _shut = &connection.shutdown_write() else |error| {
+    let _ = &connection.shutdown_write() else |error| {
         io.eprintln("cannot finish sending: {error}")
         return false
     }
@@ -780,7 +780,7 @@ fn main() -> Result[UInt8, io.IoError] {
     defer var client = net.connect(address, deadline: deadline).unwrap()
     &client.set_deadline(deadline)
     let Accepted { connection, address: _ } = &listener.accept_by(deadline).unwrap()
-    defer let _server = connection
+    defer connection.release()
 
     // The server says nothing, so the read waits until the deadline passes.
     defer var buffer = mem.system().acquire(16).unwrap()
@@ -902,7 +902,7 @@ fn first_byte_arrives(inout connection: net.Connection, ms: UInt64) -> Bool {
 test "a silent client is given up on after thirty seconds" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let (arrived, waited) = &sim.run(
-        |inout _world| {
+        |inout _| {
             var listener = net.listen(net.loopback(80)).unwrap()
             let client = net.connect(net.loopback(80)).unwrap()
             let Accepted { connection, address: _ } = &listener.accept().unwrap()
@@ -998,7 +998,8 @@ struct Reply {
 // A handler is a function from a request to an answer. `http.Request` and
 // `http.Response` take their memory from the system allocator, so a handler
 // needs no type parameter for it.
-fn health(request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     // The handler takes the request because every answer is built in the
     // memory the request came with: `http.text` puts the body there.
     http.text(request, "ok")
@@ -1134,7 +1135,8 @@ fn forecast(city: http.Path[Str], request: http.Request) -> Result[http.Response
 }
 
 // A literal segment wins over `{city}`, so this answers `/forecast/today`.
-fn today(request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn today(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     http.text(request, "Today is sunny everywhere.\n")
 }
 
@@ -1272,7 +1274,8 @@ A handler without extractors takes the request followed by
 `inout incoming: http.RequestBody`. A raw route takes
 `inout state`, the request, and that exclusive body argument too. Request
 metadata stays copyable; body reads change one stream position and therefore
-need `inout`. Use `_incoming` when a handler does not read the body. The server
+need `inout`. A handler that leaves the body untouched can write
+`let _ = borrow incoming` and still name `incoming` in its contract. The server
 drains unread bytes before serving the next request on that connection.
 
 The handler returns either a response or an error. The extractors are read in
@@ -1325,7 +1328,8 @@ import std.http
 import std.io
 
 // A posted form is answered with 303, so the browser fetches `/` next with a GET.
-fn signed(request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn signed(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     http.redirect(request, .SeeOther, "/")
 }
 
@@ -1640,7 +1644,8 @@ fn write_outlook(days: UInt64, inout body: http.BodyWriter) -> Result[(), http.E
 }
 
 // GET /stats reads the count `record` keeps in the state.
-fn stats(inout ctx: Ctx, request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn stats(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     let readings = ctx.app.call(|inout app: App| app.readings)
     http.text(request, "{readings} readings\n")
 }
@@ -1652,7 +1657,7 @@ fn routes(inout router: http.Router[Ctx], greeting: Str) -> Result[(), http.Rout
     &router.route("GET /stats", stats)?
     // A route can be a closure, registered with `route_raw`. This one captures
     // a copy of `greeting`.
-    &router.route_raw("GET /", [sink greeting = copy(greeting)] |inout _, request, inout _incoming| http.text(request, greeting))
+    &router.route_raw("GET /", [sink greeting = copy(greeting)] |inout _, request, inout _| http.text(request, greeting))
 }
 
 // A router holding the routes, or the reason one was refused. The annotation
@@ -1932,7 +1937,7 @@ fn main() -> Result[UInt8, io.IoError] {
     io.println(header)?
 
     // The browser sends back the pair before the first `;` on the next visit.
-    let (pair, _attributes) = header.split_once("; ").unwrap()
+    let (pair, _) = header.split_once("; ").unwrap()
     defer var visit = exchange.request("GET", "/").unwrap()
     &visit.add_header("Cookie", pair).unwrap()
     let name = visit.request().cookie("name").unwrap().unwrap()
@@ -2041,7 +2046,8 @@ impl http.Extract[mem.SystemAllocator] for Note {
     }
 }
 
-fn health(request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     http.text(request, "ok")
 }
 
@@ -2077,7 +2083,7 @@ hello
 
 `health` and `echo` have no type parameter, and `Note` reads itself, so the router
 reads the body into one before it calls `echo`. The same handler written for any parent is
-`fn health[P: Allocator](inout _: (), request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming)`:
+`fn health[P: Allocator](inout _: (), request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming)`:
 inside a declaration with its own allocator parameter, a type that leaves the
 allocator to its default is refused with `[T-DefaultedAllocator]`, so a generic
 handler writes `P` in each of them
@@ -2128,7 +2134,7 @@ any owning tasks that are started.
 
 A route can be a closure instead of a named function, registered with
 `route_raw`, which takes a function of the state, request metadata and an exclusive body: `GET /` is
-`[sink greeting = copy(greeting)] |inout _, request, inout _incoming| http.text(request, greeting)`.
+`[sink greeting = copy(greeting)] |inout _, request, inout _| http.text(request, greeting)`.
 The router keeps the closure for as long as it lives and calls it for reading,
 so its captures are fixed configuration, such as this greeting; they may hold
 nothing that must be released. A count that changes belongs in the state.
@@ -2368,7 +2374,7 @@ limits. Pass `limits:` to change them. `http.Limits.default()` gives the
 standard ones, so struct update changes only what you write. In
 `stations.lin`, this serves one connection and returns:
 
-<!-- guide: edit stations.lin 161 let finished =… -->
+<!-- guide: edit stations.lin 162 let finished =… -->
 ```linea
     let limits = http.Limits { connections = .Some(1), ..http.Limits.default() }
     let finished = http.listen_and_serve_with(net.loopback(8080), serving, App { readings = 0 }, limits: limits) else |error| {
@@ -2411,12 +2417,13 @@ import std.time
 
 // Check that the inventory service on port 7000 accepts connections, giving
 // it half a second at most, and never longer than the request has left.
-fn stock(request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn stock(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     let half_second = time.Deadline.after(time.Duration.from_milliseconds(500))
     let deadline = request.deadline().earlier(half_second)
     match net.connect(net.loopback(7000), deadline: deadline) {
         Ok(connection) => {
-            let _closed = connection.close()
+            match connection.close() { _ => () }
             http.text(request, "the inventory service is up\n")
         },
         Err(_) => .Err(http.error(request, .ServiceUnavailable, "the inventory service did not answer in time")),
@@ -2557,7 +2564,7 @@ fn fetch(address: net.Address) -> String {
     let opened = tls.Stream.connect(client, net.connect(address).unwrap(), server_name: "localhost")
     client.close()
     var stream = opened.unwrap()
-    let _sent = io.write_all(&stream, "GET /hello/ada HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes()).unwrap()
+    let _ = io.write_all(&stream, "GET /hello/ada HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes()).unwrap()
     let answer = io.read_text(&stream, max_bytes: 4096).unwrap()
     // `close` sends close_notify, so the server knows nothing was cut short.
     stream.close().unwrap()
@@ -2664,12 +2671,12 @@ fn main() -> UInt8 {
     client.close()
     let status: UInt8 = match opened {
         Ok(stream) => {
-            let _closed = stream.close()
+            match stream.close() { _ => () }
             io.println("the handshake finished").unwrap()
             1
         },
         Err(OpenFailure { transport, error }) => {
-            let _closed = transport.close()
+            match transport.close() { _ => () }
             // A transport failure carries the `io.IoError` that ended it.
             let timed_out = match read error {
                 Transport(reason) => reason.category == .TimedOut,
@@ -2966,11 +2973,13 @@ fn routes() -> http.Router[()] {
     router
 }
 
-fn hello[P: Allocator](inout _: (), request: http.Request[P], inout _body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn hello[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     http.text(request, "hello from the server")
 }
 
-fn hi[P: Allocator](inout _: (), request: http.Request[P], inout _body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn hi[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     http.redirect(request, .Found, "/hello")
 }
 
@@ -3194,7 +3203,8 @@ let test_root: Str =
     \\NSBuwOQ5B7jtGQuVfweQHDoZ6GttBacU8oo=
     \\-----END CERTIFICATE-----
 
-fn hello[P: Allocator](inout _: (), request: http.Request[P], inout _body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn hello[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     http.text(request, "hello over TLS")
 }
 

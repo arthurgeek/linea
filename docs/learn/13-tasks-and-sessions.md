@@ -384,12 +384,12 @@ fn sum_in_three() -> Result[UInt64, task.PrepareError] {
     // before it, so no task is left running when the reason is handed on.
     let first_slot = task.prepare(low).settled()?
     let second_slot = task.prepare(middle).settled() else |reason| {
-        let _unrun = first_slot.cancel()
+        let _ = first_slot.cancel()
         return .Err(reason)
     }
     let third_slot = task.prepare(high).settled() else |reason| {
-        let _unrun = first_slot.cancel()
-        let _also_unrun = second_slot.cancel()
+        let _ = first_slot.cancel()
+        let _ = second_slot.cancel()
         return .Err(reason)
     }
     // Starting cannot fail, and all three start before any is waited for, so
@@ -1275,11 +1275,11 @@ enum Asked {
 fn ask_within(sink peer: Reply, limit: time.Duration) -> Asked {
     var waiting: task.WaitSet[Waited] = task.WaitSet.open()
     let answer = &waiting.received(peer, |sink ready| Waited.Answer(ready))
-    let timer = &waiting.after(limit, (), |sink _expired| Waited.Late)
+    let timer = &waiting.after(limit, (), |sink _| Waited.Late)
     let asked = match &waiting.next() {
         Some(Answer(peer)) => {
             // The reply won. The timer is taken back unfired.
-            let _unfired = &waiting.take(timer)
+            let _ = &waiting.take(timer)
             let (number, done) = peer.recv()
             done.close()
             Asked.Answered(number)
@@ -1455,7 +1455,7 @@ error[T-Mismatch]: expected `Chan[Recv[T, N], H]`, found `Chan[Send[UInt64, End]
 21  |     let _key = &waiting.received(sending, |sink ready| Waited.Ready(ready))
     |                                  ^^^^^^^ expected `Chan[Recv[T, N], H]`, found `Chan[Send[UInt64, End], ()]`
    ::: std/task/wait_set.lin
-295 | ... nk ready: Chan[Recv[T, N], H]) -> M](inout self: Self, sink chan: Chan[Recv[T, N], H], sink wrap: W) -> Registered[Chan[ ...
+297 | ... nk ready: Chan[Recv[T, N], H]) -> M](inout self: Self, sink chan: Chan[Recv[T, N], H], sink wrap: W) -> Registered[Chan[ ...
     |                                                                 ---- expected because of this parameter
 ```
 
@@ -1500,7 +1500,7 @@ fn main() -> Result[UInt8, io.IoError] {
         |inout world| {
             let started = time.Instant.now()
             var waiting: task.WaitSet[Woke] = task.WaitSet.open()
-            let _stop = &waiting.signal(.Terminate, |sink share| Woke.Stop(share)).unwrap()
+            let _ = &waiting.signal(.Terminate, |sink share| Woke.Stop(share)).unwrap()
             var timer = &waiting.after(time.Duration.from_seconds(1), UInt64(1), |sink n| Woke.Tick(n))
             var ticks = UInt64(0)
             loop {
@@ -1519,7 +1519,7 @@ fn main() -> Result[UInt8, io.IoError] {
                 }
             }
             // The next tick was registered and never fired.
-            let _unfired = &waiting.take(timer)
+            let _ = &waiting.take(timer)
             waiting.close().finish().unwrap()
             (ticks, started.elapsed().nanoseconds() / 1000000000)
         },
@@ -1846,7 +1846,7 @@ and the test at the end of the file:
 test "pages come back fastest first" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     defer let report = &sim.run(
-        |inout _world| -> String {
+        |inout _| -> String {
             defer var arrived = fetch_fastest_first(listed())
             var report = String.new()
             for arrival in arrived.as_slice() {

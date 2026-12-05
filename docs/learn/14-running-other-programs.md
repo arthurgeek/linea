@@ -299,7 +299,7 @@ import std.io
 import std.process
 
 fn main() -> UInt8 {
-    let _shown = match process.Command.new("no-such-tool").arg("--version").status() {
+    let _ = match process.Command.new("no-such-tool").arg("--version").status() {
         Ok(status) => io.println("no-such-tool {status}").is_ok(),
         Err(Io(error)) => io.println("cannot run no-such-tool: {error.category}").is_ok(),
         Err(error) => io.println("cannot run no-such-tool: {error}").is_ok(),

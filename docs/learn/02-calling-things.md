@@ -1532,7 +1532,7 @@ import std.io
 struct Wrap[phantom T] {}
 
 // One function for every type. Each type it is used at gets a copy of its own.
-fn layers[T](_value: T) -> UInt8 {
+fn layers[T](_: T) -> UInt8 {
     1
 }
 
@@ -1570,7 +1570,7 @@ fn grow[T](value: T, again: Bool) -> UInt8 {
     }
 }
 
-fn layers[T](_value: T) -> UInt8 {
+fn layers[T](_: T) -> UInt8 {
     1
 }
 ```
@@ -2053,8 +2053,8 @@ fn main() -> Result[UInt8, io.IoError] {
         issued += 1
         issued
     }
-    let _first = &next_ticket()
-    let _second = &next_ticket()
+    let _ = &next_ticket()
+    let _ = &next_ticket()
     // `{ issued }` takes the record apart; `issued` is the closure's counter.
     let { issued } = next_ticket.into_captures()
     io.println("{issued} tickets issued")?
