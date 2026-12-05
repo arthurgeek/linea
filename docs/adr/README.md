@@ -58,7 +58,7 @@ true of a different implementation.
 | --- | --- | --- |
 | [0013](0013-no-undefined-behaviour.md) | No operation has undefined behaviour | Accepted; extended by 0091, 0228 and 0249 |
 | [0014](0014-unused-declarations-are-errors.md) | An unused declaration is an error | Accepted; extended by 0331 |
-| [0331](0331-library-internal-exports-may-have-unloaded-callers.md) | Library internal exports may have unloaded callers | Accepted; extends 0014 |
+| [0331](0331-library-internal-exports-may-have-unloaded-callers.md) | Check internal declarations in their owning root | Accepted; extends 0014 |
 | [0189](0189-a-names-case-is-part-of-its-kind.md) | A name's case is part of its kind | Accepted; extended by 0190 and 0307 |
 | [0194](0194-an-alias-names-a-type-that-exists.md) | An alias names a type that exists | Accepted; extended by 0206 and 0215; path clause for a generic alias superseded by 0211 |
 | [0211](0211-a-generic-alias-heads-a-path-and-the-call-settles-its-parameters.md) | A generic alias heads a path, and the call settles its parameters | Accepted; supersedes the path clause of 0194; extends 0206 |

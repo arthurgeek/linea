@@ -7751,11 +7751,11 @@ const Resolver = struct {
         }
     }
 
-    /// A consumer need not load every sibling module of a library it uses.
-    /// Root-visible exports there may be reached from an unloaded sibling.
-    /// The primary root still checks its own internal names for disuse.
+    /// An internal declaration can be used by any module of its root. Only
+    /// a complete load of the owning root can establish that it is unused.
     fn mayHaveUnloadedCaller(self: *const Resolver, module: ModuleId, reach: Reach) bool {
-        return reach == .public or (reach == .root and self.program.get(module).root != .primary);
+        return reach == .public or
+            (reach == .root and (self.program.get(module).root != .primary or !self.program.primary_scope_complete));
     }
 
     /// Enters a declaration written inside a type or a trait into its

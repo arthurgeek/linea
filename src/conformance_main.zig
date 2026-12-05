@@ -8457,7 +8457,7 @@ fn checkPublished(
     defer gpa.free(from_library);
     @memset(from_library, false);
     for (program.modules) |m| {
-        if (!m.library) continue;
+        if (m.root != .standard) continue;
         for (m.files) |f| from_library[f.index()] = true;
     }
 
@@ -15553,7 +15553,7 @@ test "slow: an editor replay releases its analyses before the case ends" {
     var table: FileTable = .empty;
     var sink = Sink.init(a);
     var interner: Interner = .empty;
-    const program = try checked_library.loadModuleFromMemory(a, &table, &sink, &interner, case.entry, null, case.files, .program, .borrow);
+    const program = try checked_library.loadFromMemory(a, &table, &sink, &interner, case.entry, case.files, .program, .borrow);
     try table.buildMaps(a);
 
     var result = std.heap.ArenaAllocator.init(testing.allocator);
@@ -23781,12 +23781,26 @@ fn checkCase(
         {
             var editor = std.heap.ArenaAllocator.init(scratch_parent);
             defer editor.deinit();
-            var lsp_checked = try lsp_analysis.of(editor.allocator(), scratch_parent, env.library, try inputsOf(gpa, case), case.entry);
+            const inputs = try inputsOf(gpa, case);
+            var lsp_checked = try lsp_analysis.of(editor.allocator(), scratch_parent, env.library, inputs, case.entry);
             defer lsp_checked.deinit();
 
             tally(&w.properties, &w.passed_over, .published_diagnostics, carriable);
             if (carriable) {
-                try checkPublished(gpa, &w.failures, display_path, &lsp_checked, &program, &table, &sink);
+                if (program.kind == .library and !program.primary_scope_complete and !std.mem.endsWith(u8, case.entry, ".lin")) {
+                    // The ordinary case loads what its entry reaches. The
+                    // editor sees what checking the library's directory sees.
+                    const a = editor.allocator();
+                    var owner_table: FileTable = .empty;
+                    var owner_sink = Sink.init(a);
+                    var owner_names: Interner = .empty;
+                    const owner = try env.library.loadModuleFromMemory(a, &owner_table, &owner_sink, &owner_names, case.entry, null, inputs, .program, .borrow, .check_library);
+                    var owner_semantics = try env.library.checkWhole(a, scratch_parent, &owner, &owner_names, &owner_sink, .program);
+                    defer owner_semantics.deinit(a);
+                    try checkPublished(gpa, &w.failures, display_path, &lsp_checked, &owner, &owner_table, &owner_sink);
+                } else {
+                    try checkPublished(gpa, &w.failures, display_path, &lsp_checked, &program, &table, &sink);
+                }
             }
 
             // Property: a rename the server answers, applied to the case's own

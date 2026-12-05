@@ -35,7 +35,7 @@ pub const Analysis = struct {
     /// Which expressions reach each binding, and which binding each token
     /// declares.
     uses: uses_mod.Uses,
-    /// Which files the compilation loaded as the standard library, by file.
+    /// Which files came from the bundled standard library, by file.
     ///
     /// Read from what the loader recorded on each module, which is the only
     /// thing that decided it: a table worked out from the shape of a path
@@ -53,8 +53,9 @@ pub const Analysis = struct {
 
     /// The checked library the analysis resumed from, the entry and the
     /// module checked as the entry, the disk an embedded file is read from,
-    /// and the inputs that are no module's source: a manifest, an embedded
-    /// file. Copied into `source_arena`.
+    /// and the remaining inputs for a recheck: manifests, embedded files and
+    /// the paths of unread sources in a partial load. Copied into
+    /// `source_arena`.
     pub const MadeFrom = struct {
         library: *const loader.CheckedLibrary,
         entry: []const u8,
@@ -194,7 +195,7 @@ fn analyze(
         .{ .copy_reading_disk = .{ .allocator = source_arena.allocator(), .io = io } }
     else
         .{ .copy = source_arena.allocator() };
-    source_program.* = try library.loadModuleFromMemory(a, &table, &sink, &interner, entry, module, files, .program, ownership);
+    source_program.* = try library.loadModuleFromMemory(a, &table, &sink, &interner, entry, module, files, .program, ownership, .check_library);
     const program = source_program.*;
     z_load.end();
     const z_check = tracy.beginZone(@src(), "check");
@@ -227,14 +228,27 @@ fn analyze(
     const library_files = try a.alloc(bool, table.count());
     @memset(library_files, false);
     for (program.modules) |m| {
-        for (m.files) |f| library_files[f.index()] = m.library;
+        for (m.files) |f| library_files[f.index()] = m.root == .standard;
+    }
+
+    // A recheck must still know the root has sources it did not read. Keep
+    // their paths without copying their contents.
+    var reached: std.StringHashMapUnmanaged(void) = .empty;
+    defer reached.deinit(gpa);
+    if (!program.primary_scope_complete) {
+        var source_files = publish.files(&program);
+        while (source_files.next()) |file| try reached.put(gpa, table.get(file).path, {});
     }
 
     const kept = source_arena.allocator();
     var extras: std.ArrayList(loader.InMemoryFile) = .empty;
     for (files) |f| {
-        if (std.mem.endsWith(u8, f.path, ".lin")) continue;
-        try extras.append(kept, .{ .path = try kept.dupe(u8, f.path), .text = try kept.dupe(u8, f.text), .identity = try kept.dupe(u8, f.identity), .deferred = f.deferred });
+        if (std.mem.endsWith(u8, f.path, ".lin")) {
+            if (program.primary_scope_complete or reached.contains(f.path)) continue;
+            try extras.append(kept, .{ .path = try kept.dupe(u8, f.path), .text = "", .deferred = true });
+        } else {
+            try extras.append(kept, .{ .path = try kept.dupe(u8, f.path), .text = try kept.dupe(u8, f.text), .identity = try kept.dupe(u8, f.identity), .deferred = f.deferred });
+        }
     }
     // Allocate through `kept` before the result copies `source_arena`: an
     // allocation after the copy would grow only the local arena, which
@@ -270,19 +284,35 @@ pub fn rechecked(gpa: std.mem.Allocator, checked: *const Analysis, sources: []co
     var inputs: std.ArrayList(loader.InMemoryFile) = .empty;
     defer inputs.deinit(gpa);
     try inputs.appendSlice(gpa, sources);
-    for (checked.program.modules) |m| {
-        if (m.library) continue;
-        for (m.files) |f| {
-            const held = checked.table.get(f);
-            const given = for (sources) |s| {
-                if (std.mem.eql(u8, s.path, held.path)) break true;
-            } else false;
-            if (!given) try inputs.append(gpa, .{ .path = held.path, .text = held.text });
-        }
+    var supplied: std.StringHashMapUnmanaged(void) = .empty;
+    defer supplied.deinit(gpa);
+    for (sources) |source| try supplied.put(gpa, source.path, {});
+
+    var source_files = publish.files(&checked.program);
+    while (source_files.next()) |file| {
+        const held = checked.table.get(file);
+        if (!supplied.contains(held.path)) try inputs.append(gpa, .{ .path = held.path, .text = held.text });
     }
-    try inputs.appendSlice(gpa, checked.made_from.extras);
+    for (checked.made_from.extras) |extra| {
+        if (!supplied.contains(extra.path)) try inputs.append(gpa, extra);
+    }
     const from = checked.made_from;
     return analyze(gpa, gpa, from.library, inputs.items, from.entry, from.module, from.embeds_from);
+}
+
+test "rechecking a partial root does not diagnose an internal name with an unloaded caller" {
+    const gpa = testing.allocator;
+    var checked = try of(gpa, gpa, test_library.get(), &.{
+        .{ .path = "app/main.lin", .text = "import common\nfn main() -> UInt8 { common.answer() }\n" },
+        .{ .path = "app/common/common.lin", .text = "pub fn answer() -> UInt8 { 0 }\ninternal fn status() -> UInt8 { 0 }\n" },
+        .{ .path = "app/diagnostics/diagnostics.lin", .text = "import common\npub fn report() -> UInt8 { common.status() }\n" },
+    }, "app");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+
+    var after = try rechecked(gpa, &checked, &.{});
+    defer after.deinit();
+    try testing.expect(!after.sink.hasErrors());
 }
 
 test "unrelated source payloads do not increase analysis allocation" {

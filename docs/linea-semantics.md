@@ -1235,10 +1235,10 @@ declarations. A name beginning with `_` declares the value deliberately unused;
 the prefix marks intent only, so such a name may still be referred to
 ([ADR 0014](adr/0014-unused-declarations-are-errors.md)). `main` is exempt,
 because the runtime calls it. Public declarations and members are exempt.
-An internal declaration or member in the standard library or a dependency
-is also exempt when checked as part of the consumer's compilation. A
-sibling module that uses it may be absent from the import graph. The primary
-root still checks its own internal declarations and members for disuse
+An internal declaration or member must be referred to when its owning root
+is the primary root and all of that root's sources were loaded. Checking a
+library by its root directory loads all of its own modules. Checking an
+individual module or a consumer can leave sibling callers unloaded
 ([ADR 0331](adr/0331-library-internal-exports-may-have-unloaded-callers.md)).
 
 A declaration determines whether a name refers to a local, a parameter, a
@@ -2229,8 +2229,9 @@ A module name is visible only as a qualifier, never as a value. Using a bare
 module name as a value violates [N-NotAValue].
 
 A `pub` or `opaque` declaration satisfies [N-Unused] because an unloaded root
-may access it. Private and internal declarations must satisfy [N-Unused]
-through use in the loaded modules, which include all their possible callers.
+may access it. Private declarations must satisfy [N-Unused] in their own
+module. Internal declarations must satisfy it when their owning root is
+checked with all of its sources.
 
 ### §3.9 Opaque types
 

@@ -27,12 +27,12 @@ const runner = @import("runner.zig");
 /// existing loader to discover all owned case modules, including unimported
 /// ones for a directory. A named file retains the loader's file-only contract.
 fn loadInspection(gpa: std.mem.Allocator, io: std.Io, table: *FileTable, sink: *Sink, interner: *Interner, path: []const u8) !@import("../syntax/program.zig").Program {
-    var program = try loader.loadFromDisk(gpa, io, table, sink, interner, path, .program, true);
+    var program = try loader.loadFromDisk(gpa, io, table, sink, interner, path, .program, true, .entry);
     if (sink.hasErrors() or inspection.hasEntryPoint(&program)) return program;
     program.deinit(gpa);
     table.deinit(gpa);
     table.* = .empty;
-    return loader.loadFromDisk(gpa, io, table, sink, interner, path, .benchmarks, true);
+    return loader.loadFromDisk(gpa, io, table, sink, interner, path, .benchmarks, true, .entry);
 }
 
 /// Where a test binary, or the program `run` executes, is built.
@@ -1163,12 +1163,13 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     // resume is read from its own files before the entry, so a program that
     // cannot reads no entry and hashes no executable; with the cache off,
     // nothing is asked.
+    const load_scope: loader.Scope = if (is_check) .check_library else .entry;
     const cache_dir = if (is_check or is_run or is_build or is_test)
         try library_cache.directory(gpa, process.minimal.environ)
     else
         null;
     const checked_library: ?*loader.CheckedLibrary = if (cache_dir) |dir|
-        if (try loader.resumableLibraryOf(gpa, io, file_path, purpose)) |modules| try library_cache.open(process.gpa, io, dir, modules) else null
+        if (try loader.resumableLibraryOf(gpa, io, file_path, purpose, load_scope)) |modules| try library_cache.open(process.gpa, io, dir, modules) else null
     else
         null;
     defer if (checked_library) |checked| checked.deinit();
@@ -1179,9 +1180,9 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     const loaded = if (inspection_roots)
         loadInspection(gpa, io, &table, &sink, &interner, file_path)
     else if (checked_library) |checked|
-        checked.loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose)
+        checked.loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose, load_scope)
     else
-        loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose, true);
+        loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose, true, load_scope);
     var program = loaded catch |e| {
         // A manifest that was read and says what its root cannot be is not a
         // read failure, so it is said on its own.

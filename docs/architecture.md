@@ -940,8 +940,10 @@ locals nest inside it, so editor queries see the same names resolution uses.
 
 A re-export binds the original declaration, so following a chain of re-exports
 costs no more than following one alias, and visibility is checked at each `use`.
-Unused bindings are reported by the resolver ([N-Unused], [M-Unused]) with two
-deferrals. A `use` that binds a trait is never reported, because methods reach
+The loader records whether the primary root includes all of its sources.
+The resolver uses that fact to check internal declarations for disuse, since a
+partial load may omit a sibling caller. It reports unused bindings
+([N-Unused], [M-Unused]) with two deferrals. A `use` that binds a trait is never reported, because methods reach
 the trait without naming it and which calls did is the checker's answer, made
 after this pass. A function or import named only by postfix calls is left to the
 checker (`reportDeferredUnused`), which knows whether each call reached an
