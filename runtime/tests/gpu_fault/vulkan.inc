@@ -361,8 +361,9 @@ static void VKAPI_CALL fake_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t 
     const int classify = command->indirect_buffer && command->dispatch_count == command->classifier_pass;
     REQUIRE(command->barriers == command->dispatch_count + (classify ? 2u : 1u));
     if (state.inspect_pipeline) {
-        REQUIRE(groupCountY == 1 && groupCountZ == 1 && command->dispatch_count < LINEA_GPU_PIPELINE_BATCH_LIMIT);
+        REQUIRE(groupCountY > 0 && groupCountZ == 1 && command->dispatch_count < LINEA_GPU_PIPELINE_BATCH_LIMIT);
         command->dispatch_groups[command->dispatch_count] = groupCountX;
+        command->dispatch_rows[command->dispatch_count] = groupCountY;
     }
     else REQUIRE(groupCountX == state.dispatched_x && groupCountY == state.dispatched_y && groupCountZ == 1);
     lock_state(); state.launched_width = state.objects[command->pipeline].local_width; unlock_state();

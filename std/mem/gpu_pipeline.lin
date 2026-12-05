@@ -9,6 +9,7 @@ enum GpuStageKind {
     Reduce,
     Zip,
     Matrix,
+    Outer,
 }
 
 // This record holds admitted images and scalar parameters. The native
@@ -64,6 +65,10 @@ impl[B: GpuResidentBuffer] GpuStage[B] {
     internal fn matrix(kernel: GpuKernel, right: borrow B, dimensions: [UInt64; 3], input_bytes: UInt64) -> Self where carries(.right: right) {
         .{ kind = .Matrix, kernel = copy(kernel), scalar_bits = 0, input_bytes, mapper = GpuKernel.none(), reducer = GpuKernel.none(), right = .Some(copy(right)), dimensions = copy(dimensions) }
     }
+
+    internal fn outer(kernel: GpuKernel, right: borrow B, width: UInt64, height: UInt64, input_bytes: UInt64) -> Self where carries(.right: right) {
+        .{ kind = .Outer, kernel = copy(kernel), scalar_bits = 0, input_bytes, mapper = GpuKernel.none(), reducer = GpuKernel.none(), right = .Some(copy(right)), dimensions = [height, 0, width] }
+    }
 }
 
 impl[B: GpuResidentBuffer] Release for GpuStage[B] {
@@ -94,6 +99,7 @@ fn submit_gpu_pipeline[B: GpuResidentBuffer](input: B, predecessor: UInt64, stag
             Reduce => 2,
             Zip => 3,
             Matrix => 4,
+            Outer => 5,
         }
         words[offset] = kind
         words[offset + 1] = stage.kernel.handle

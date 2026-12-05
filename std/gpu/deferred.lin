@@ -121,6 +121,31 @@ impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator, StageState] Deferred[B,
     }
 }
 
+impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator, StageState] Deferred[B, T, 1, A, StageState] {
+    /// Form a row-major matrix from this vector of columns and a resident vector of rows.
+    pub fn then_outer_map[U: Element, V: Element](
+        sink self: Self,
+        rows: tensor.Vector[U, Resident[B, U]],
+        body: fn(column: T, row: U) -> V where carries(),
+    ) -> Result[Deferred[B, V, 2, A], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), borrows(.Ok.stages: rows) {
+        let Deferred { source, shape: columns, stages } = self
+        let width = columns[0]
+        let height = rows.dimensions()[0]
+        let shape = [height, width]
+        if element_count[V, 2](shape).is_none() {
+            stages.release()
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_binary_typed(body)
+        if !kernel.is_available() {
+            stages.release()
+            return .Err(.UnsupportedFunction)
+        }
+        let stage: mem.GpuStage[B] = mem.GpuStage.outer(kernel, borrow (*rows.storage()).buffer, width, height, mem.gpu_size[T]())
+        .Ok(.{ source, shape, stages = append_stage(stages, stage)? })
+    }
+}
+
 impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, StageState] Release for Deferred[B, T, rank, A, StageState] {
     fn release(sink self: Self) {
         let Deferred { source: _, shape: _, stages } = self

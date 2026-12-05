@@ -75,6 +75,7 @@ enum object_kind { INSTANCE=1, DEVICE, BUFFER, MEMORY, SHADER, SET_LAYOUT, PIPEL
 struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped, signaled; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending;
     unsigned dispatch_count, dispatch_sets[LINEA_GPU_PIPELINE_BATCH_LIMIT], dispatch_pipelines[LINEA_GPU_PIPELINE_BATCH_LIMIT], indirect_buffer, local_width;
     unsigned dispatch_elements[LINEA_GPU_PIPELINE_BATCH_LIMIT], dispatch_groups[LINEA_GPU_PIPELINE_BATCH_LIMIT];
+    unsigned dispatch_rows[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     unsigned classifier_pass, classifier_barrier;
     VkBufferUsageFlags usage;
 };
@@ -2443,6 +2444,54 @@ static void pipeline_matrix_rhs_shape(void) {
     }
 }
 
+static void pipeline_outer_records_rectangular_and_flat_grids(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel outer = {image_words, sizeof(image_words), 1};
+    for (unsigned flat = 0; flat < 2; ++flat) {
+        reset();
+        state.map_batch = state.inspect_pipeline = 1;
+        state.allow_completion = 0;
+        if (flat) state.group_limit_y = 1;
+        const long d = device();
+        const long columns = linea_gpu_buffer_new((unsigned long)d, 65 * sizeof(uint32_t));
+        const long rows = linea_gpu_buffer_new((unsigned long)d, 3 * sizeof(uint32_t));
+        REQUIRE(columns > 0 && rows > 0);
+        unsigned long stages[][9] = {
+            {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+            {5, (uintptr_t)&outer, 0, (unsigned long)rows, 3, 0, 64, 0, 0},
+            {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+        };
+        unsigned long output = ULONG_MAX;
+        REQUIRE(submit_test_pipeline(0, (unsigned long)columns, &output, (uintptr_t)stages, 3, 65) == -EINVAL);
+        stages[1][6] = 65;
+        stages[1][4] = 4;
+        REQUIRE(submit_test_pipeline(0, (unsigned long)columns, &output, (uintptr_t)stages, 3, 65) == -EINVAL);
+        REQUIRE(output == ULONG_MAX && state.queue_submits == 0);
+        stages[1][4] = 3;
+        const long job = submit_test_pipeline(0, (unsigned long)columns, &output, (uintptr_t)stages, 3, 65);
+        REQUIRE(job > 0 && output != ULONG_MAX && state.queue_submits == 1);
+        REQUIRE(((struct gpu_buffer *)(uintptr_t)output)->bytes == 195 * sizeof(uint32_t));
+        const struct gpu_submission *s = (const struct gpu_submission *)(uintptr_t)job;
+        const struct object *command = &state.objects[ID(s->recording.command)];
+        REQUIRE(command->dispatch_count == 3 && command->dispatch_elements[2] == 195);
+        REQUIRE(command->dispatch_groups[1] == (flat ? 4u : 2u) && command->dispatch_rows[1] == (flat ? 1u : 3u));
+        const struct object *sets = state.objects;
+        const struct object *first = &sets[command->dispatch_sets[0]];
+        const struct object *middle = &sets[command->dispatch_sets[1]];
+        const struct object *last = &sets[command->dispatch_sets[2]];
+        REQUIRE(first->bindings[1].buffer == middle->bindings[0].buffer);
+        REQUIRE(middle->bindings[2].buffer == ((struct gpu_buffer *)(uintptr_t)rows)->buffer);
+        REQUIRE(middle->bindings[2].range == 3 * sizeof(uint32_t));
+        REQUIRE(middle->bindings[1].buffer == last->bindings[0].buffer);
+        owners(d, columns, rows, 0);
+        release_completion();
+        REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+        linea_gpu_buffer_drop(output);
+        clean();
+    }
+}
+
 static void pipeline_rhs_rejection_preserves_prefix(void) {
     const struct linea_gpu_kernel zip = {image_words, sizeof(image_words), 1};
     reset();
@@ -3987,6 +4036,7 @@ int main(int argc, char **argv) {
     pipeline_records_shape_changes();
     pipeline_zip_retains_rhs();
     pipeline_matrix_rhs_shape();
+    pipeline_outer_records_rectangular_and_flat_grids();
     pipeline_rhs_rejection_preserves_prefix();
     pipeline_standalone_matrix_reuses_classifier();
     pipeline_classifies_only_after_mixed_measurements();

@@ -121,7 +121,7 @@ struct gpu_execution_sample {
     enum gpu_execution_measurement mode;
 };
 
-enum gpu_pipeline_kind { pipeline_map, pipeline_uniform, pipeline_reduce, pipeline_zip, pipeline_matrix };
+enum gpu_pipeline_kind { pipeline_map, pipeline_uniform, pipeline_reduce, pipeline_zip, pipeline_matrix, pipeline_outer };
 
 struct gpu_pipeline_stage {
     enum gpu_pipeline_kind kind;
@@ -2396,6 +2396,17 @@ static int matrix_geometry(unsigned long rows, unsigned long inner, unsigned lon
     return 1;
 }
 
+static int outer_result_count(unsigned long width, unsigned long height, unsigned long *count) {
+    if (width > UINT32_MAX || height > UINT32_MAX || (width && height > UINT32_MAX / width)) return 0;
+    *count = width * height;
+    return 1;
+}
+
+static uint32_t outer_grid_rows(const struct gpu_device *d, unsigned long width, unsigned long height) {
+    return width && height && ceil_div(width, gpu_workgroup_width) <= d->properties.limits.maxComputeWorkGroupCount[0] &&
+        height <= d->properties.limits.maxComputeWorkGroupCount[1] ? (uint32_t)height : 0;
+}
+
 struct gpu_pipeline_step {
     struct gpu_kernel_selection image;
     struct gpu_launch launch, workgroups[workgroup_variants - 1];
@@ -2450,7 +2461,7 @@ static struct gpu_batch_classification qualified_batch_classification(struct gpu
     return candidate;
 }
 
-static long select_elementwise_launch(struct gpu_device *d, const char *entry, unsigned long count,
+static long select_elementwise_launch(struct gpu_device *d, const char *entry, unsigned long columns, uint32_t rows,
                                       struct gpu_pipeline_step *step) {
     const struct gpu_kernel_selection *image = &step->image;
     const char *const *entries = image->tune_workgroup ? workgroup_entries(entry) : NULL;
@@ -2458,7 +2469,7 @@ static long select_elementwise_launch(struct gpu_device *d, const char *entry, u
     for (unsigned i = 0; i < variants; ++i) {
         struct gpu_launch launch;
         const uint32_t width = workgroup_widths[i];
-        if (!dispatch_launch(d, entries ? entries[i] : entry, ceil_div(count, width), 0,
+        if (!dispatch_launch(d, entries ? entries[i] : entry, ceil_div(columns, width), rows,
                              image->linear_grid, width, &launch)) continue;
         if (!step->launch.entry) step->launch = launch;
         else step->workgroups[i - 1] = launch;
@@ -2486,12 +2497,13 @@ static long select_pipeline_step(struct gpu_device *d, enum gpu_pipeline_kind ki
     if (kind == pipeline_reduce)
         return dispatch_launch(d, "linea_reduce", 1, 0, 0, gpu_workgroup_width, &step->launch) ? 0 : -EOVERFLOW;
     const char *entry = kind == pipeline_uniform ? "linea_uniform" : "linea_map";
-    return select_elementwise_launch(d, entry, count, step);
+    return select_elementwise_launch(d, entry, count, 0, step);
 }
 
 static long select_pipeline_binary_step(struct gpu_device *d, const struct gpu_pipeline_stage *stage,
                                         unsigned long count, struct gpu_pipeline_step *step) {
     const int matrix = stage->kind == pipeline_matrix;
+    const int outer = stage->kind == pipeline_outer;
     struct gpu_kernel_selection *image = &step->image;
     const unsigned kinds = matrix ? 1u << 2 : (1u << 1) | (1u << LINEA_GPU_KERNEL_ZIP_WORDS);
     long status = kernel_image(d, stage->kernel, kinds, image);
@@ -2503,9 +2515,12 @@ static long select_pipeline_binary_step(struct gpu_device *d, const struct gpu_p
     struct gpu_matrix_geometry geometry = { count, count, count };
     if (matrix) {
         if (!matrix_geometry(stage->rows, stage->inner, stage->columns, &geometry)) return -EOVERFLOW;
-        if (geometry.left != count) return -EINVAL;
+    } else if (outer) {
+        geometry.left = stage->columns;
+        geometry.right = stage->rows;
+        if (!outer_result_count(geometry.left, geometry.right, &geometry.result)) return -EOVERFLOW;
     }
-    if (geometry.right > right->bytes / image->right_bytes) return -EINVAL;
+    if (geometry.left != count || geometry.right > right->bytes / image->right_bytes) return -EINVAL;
     step->right = right;
     step->input_bytes = count * image->input_bytes;
     step->right_bytes = geometry.right * image->right_bytes;
@@ -2513,7 +2528,15 @@ static long select_pipeline_binary_step(struct gpu_device *d, const struct gpu_p
     step->output_bytes = geometry.result * image->output_bytes;
     step->push[0] = (uint32_t)geometry.result;
     step->push_bytes = 4;
-    if (!matrix) return select_elementwise_launch(d, "linea_zip", count, step);
+    if (outer) {
+        const uint32_t rows = outer_grid_rows(d, geometry.left, geometry.right);
+        step->push[0] = (uint32_t)geometry.left;
+        step->push[1] = (uint32_t)geometry.right;
+        step->push_bytes = 8;
+        return select_elementwise_launch(d, rows ? "linea_outer_words" : "linea_outer_words_flat",
+            rows ? geometry.left : geometry.result, rows, step);
+    }
+    if (!matrix) return select_elementwise_launch(d, "linea_zip", count, 0, step);
     step->push[1] = (uint32_t)stage->rows;
     step->push[2] = (uint32_t)stage->inner;
     step->push[3] = (uint32_t)stage->columns;
@@ -2882,6 +2905,9 @@ static long submit_zip(unsigned long left, unsigned long right, unsigned long ou
 static long submit_matmul(unsigned long left, unsigned long right, unsigned long output,
                           unsigned long kernel, unsigned long rows, unsigned long inner,
                           unsigned long columns, struct gpu_submission *prior);
+static long submit_outer(unsigned long columns, unsigned long rows, unsigned long output,
+                         unsigned long kernel, unsigned long width, unsigned long height,
+                         struct gpu_submission *prior);
 
 static long submit_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
                                   unsigned long *output_bytes, const struct gpu_pipeline_stage *stages,
@@ -2967,6 +2993,8 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
             case pipeline_zip: result = submit_zip(input, first->right, buffer, first->kernel, count, prior); break;
             case pipeline_matrix: result = submit_matmul(input, first->right, buffer, first->kernel,
                 first->rows, first->inner, first->columns, prior); break;
+            case pipeline_outer: result = submit_outer(input, first->right, buffer, first->kernel,
+                first->columns, first->rows, prior); break;
             case pipeline_reduce: abort();
         }
     }
@@ -2999,9 +3027,10 @@ long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, un
     struct gpu_pipeline_stage stages[LINEA_GPU_PIPELINE_BATCH_LIMIT] = {0};
     for (unsigned i = 0; i < stage_count; ++i) {
         const unsigned long *stage = words[i];
-        const int binary = stage[0] == pipeline_zip || stage[0] == pipeline_matrix;
-        if (stage[0] > pipeline_matrix || binary != !!stage[3] || (binary && (!stage[1] || stage[2])) ||
-            (stage[0] != pipeline_matrix && (stage[4] || stage[5] || stage[6])) ||
+        const int outer = stage[0] == pipeline_outer;
+        const int binary = stage[0] == pipeline_zip || stage[0] == pipeline_matrix || outer;
+        if (stage[0] > pipeline_outer || binary != !!stage[3] || (binary && (!stage[1] || stage[2])) ||
+            (stage[0] != pipeline_matrix && (stage[5] || (!outer && (stage[4] || stage[6])))) ||
             (!!stage[7] != !!stage[8]) || (stage[0] != pipeline_reduce && stage[7])) return -EINVAL;
         stages[i] = (struct gpu_pipeline_stage){ .kind = (enum gpu_pipeline_kind)stage[0],
             .kernel = stage[1], .scalar_bits = stage[2], .map_kernel = stage[7], .combine_kernel = stage[8],
@@ -3039,25 +3068,28 @@ long linea_gpu_zip_after(unsigned long predecessor, unsigned long left, unsigned
     return result;
 }
 
-long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
-                           unsigned long kernel, unsigned long width, unsigned long height) {
+static long submit_outer(unsigned long columns, unsigned long rows, unsigned long output,
+                         unsigned long kernel, unsigned long width, unsigned long height,
+                         struct gpu_submission *prior) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)columns;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)rows;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
-    if (width > UINT32_MAX || height > UINT32_MAX || (width && height > UINT32_MAX / width)) return -EOVERFLOW;
-    const unsigned long count = width * height;
+    unsigned long count;
+    if (!outer_result_count(width, height, &count)) return -EOVERFLOW;
     struct gpu_kernel_selection image;
     long status = kernel_image(a->device, kernel, (1u << 1) | (1u << LINEA_GPU_KERNEL_ZIP_WORDS), &image);
     if (status < 0) return status;
     if (width > a->bytes / image.input_bytes || height > b->bytes / image.right_bytes ||
         count > c->bytes / image.output_bytes) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)width, (uint32_t)height, 0, 0 };
-    const unsigned long column_groups = ceil_div(width, gpu_workgroup_width);
-    if (count && column_groups <= a->device->properties.limits.maxComputeWorkGroupCount[0] &&
-        height <= a->device->properties.limits.maxComputeWorkGroupCount[1])
-        return gpu_dispatch(columns, rows, output, image, "linea_outer_words", push, 8, column_groups, (uint32_t)height, NULL);
-    return gpu_dispatch(columns, rows, output, image, "linea_outer_words_flat", push, 8,
-                        ceil_div(count, gpu_workgroup_width), 0, NULL);
+    const uint32_t grid_rows = outer_grid_rows(a->device, width, height);
+    return gpu_dispatch(columns, rows, output, image, grid_rows ? "linea_outer_words" : "linea_outer_words_flat",
+        push, 8, ceil_div(grid_rows ? width : count, gpu_workgroup_width), grid_rows, prior);
+}
+
+long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
+                           unsigned long kernel, unsigned long width, unsigned long height) {
+    return submit_outer(columns, rows, output, kernel, width, height, NULL);
 }
 
 static long submit_matmul(unsigned long left, unsigned long right, unsigned long output,

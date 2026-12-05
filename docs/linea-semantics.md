@@ -7661,7 +7661,11 @@ for the description. `plan.then_map(body)` and
 and append an operation. `plan.then_zip(right, body)` appends a binary map
 over matching shapes. `plan.then_matmul_map(right, body)` appends a matrix
 product and applies the callable to each rounded dot product. Both retain
-an observation of the right tensor through submission. Maps retain the
+an observation of the right tensor through submission.
+`plan.then_outer_map(rows, body)` takes a rank-one column result, observes
+the resident row vector through submission, and produces a rank-two result
+with one row per element of the row vector and one column per element of
+the column result. The body takes the column element first. Maps retain the
 current shape. A mapped reduction produces a scalar, and a later map reads
 that single result. Preparation can report a shape, allocation or admission
 failure and submits no device work. Each stage can start a plan. A plan with

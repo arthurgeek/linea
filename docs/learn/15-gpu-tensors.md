@@ -475,6 +475,9 @@ It yields a scalar that another map can read. `plan.then_zip(right, body)`
 appends a binary map over matching shapes, and
 `plan.then_matmul_map(right, body)` appends a matrix product with a callable
 on each rounded output. Any of these operations can be the first stage.
+For a vector of columns, `plan.then_outer_map(rows, body)` pairs it with
+a resident row vector and yields a row-major matrix. Later stages can map,
+multiply or reduce that matrix in the same deferred plan.
 The plan borrows right tensors until submission or release.
 After at least one stage has been appended, `plan.submit()` takes the
 final plan and returns a pending result. The runtime can record multiple

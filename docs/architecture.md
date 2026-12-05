@@ -3371,6 +3371,11 @@ returns the accepted length and byte extent together. A stage that expands
 into multiple dispatches stays within one recording. The recording retains
 its pipelines and scratch until settlement and copies the host stage
 descriptions before returning.
+An outer-map stage uses the previous vector as its column input and pins a
+separate resident row vector. The stage changes the logical extent to the
+checked Cartesian product. It uses the eager operation's rectangular or
+flattened grid choice and participates in the same scratch reuse and
+workgroup selection as other elementwise stages.
 A reduction stage changes the logical extent to one. When both forms are
 admitted, the device planner compares complete recordings with the mapper
 inside the ordered reduction and with a separate parallel map. The compiler
