@@ -4052,6 +4052,37 @@ These are medians of process medians. At 1,048,576 elements the eager
 trial medians ranged from 2.611 to 3.855 ms and deferred medians ranged
 from 0.888 to 0.966 ms.
 
+The deferred matrix join was measured using
+[`bench/gpu_deferred_join.lin`](../bench/gpu_deferred_join.lin) at
+`b6a0643a`. Both branches begin with resident Float32 matrices and apply
+two maps. The product applies an epilogue, then a separate map encodes
+each result as UInt32. All paths use the same inputs, arithmetic, output
+shape and timing boundary. The deferred path batches each branch. The
+pending path queues its operations individually. The eager path waits
+after each operation. Timing includes plan construction, submission and
+completion. Upload, readback and bit checks sit outside the timed interval.
+
+Six M1 Pro processes ran after the GPU and guide jobs exited. Each process
+rotated the three paths, with 32 warmups and 21 measured invocations per
+path and shape. Every result matched the integer oracle in all 1,134
+timed invocations. The table gives the median of process medians.
+
+| Rows × inner × columns | Eager (ms) | Pending (ms) | Deferred (ms) |
+| ---: | ---: | ---: | ---: |
+| 16 × 7 × 32 | 1.771 | 0.532 | 0.464 |
+| 128 × 128 × 128 | 2.031 | 0.537 | 0.490 |
+| 512 × 512 × 528 | 4.803 | 2.689 | 2.407 |
+
+The 512 × 512 × 528 process medians ranged from 4.644 to 5.927 ms for
+eager execution, 2.549 to 2.717 ms for pending execution and 2.403 to
+2.469 ms for deferred execution.
+
+The GPU language and checked Int64 gates passed 178 build steps at
+`4bd57ab0`, including the deferred matrix failure fixtures. Direct
+Float64 and mixed precision reported explicit skips on the M1 Pro.
+The earlier full GPU and guide run passed 532 build steps at
+`48bc0346`, with zero guide failures.
+
 A scratch-pressure regression offers eight stages with two four-byte
 intermediate ranges. The final stage would make an eight-byte intermediate
 occupy scratch and exceed the budget after Vulkan's allocation charge.
