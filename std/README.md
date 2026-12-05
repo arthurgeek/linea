@@ -558,14 +558,13 @@ prints a receipt this way, and the
 
 ```linea
 import std.collections
-import std.mem
 import std.io
 
 fn main() -> Result[UInt8, io.IoError] {
     var counts: collections.Map[Str, UInt64] = collections.Map.new()
     defer counts.release()
     &counts.insert("tea", value: 1).unwrap().release()
-    let _updated = &counts.update("tea", |sink count| count + 1)
+    let _ = &counts.update("tea", |sink count| count + 1)
     let total = *counts.get("tea").unwrap()
     io.println("tea: {total}")?
     .Ok(0)
@@ -1070,10 +1069,10 @@ the request is followed by `inout incoming: http.RequestBody[P]`. The router rea
 each extractor in parameter order, answers the first refusal with its status,
 and releases what it read, last first. `route_raw` registers a closure or a
 function taking `inout state`, request metadata and an `inout` body, such as
-`[limit] |inout app, request, inout _incoming| search(app, request, limit)`. A closure is called for
-reading, so its captures are fixed configuration for that one route, and they
-may hold nothing that must be released. A count that changes between requests
-belongs in the state.
+`[limit] |inout app, request, inout _| search(app, request, limit)`. A closure
+is called for reading, so its captures are fixed configuration for that one
+route, and they may hold nothing that must be released. A count that changes
+between requests belongs in the state.
 
 A handler names each input it needs as a parameter, like axum's extractors.
 The router answers the request with the refusal when an input cannot be read.
