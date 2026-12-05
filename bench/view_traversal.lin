@@ -1,0 +1,62 @@
+import std.io
+import std.mem
+import std.session
+import std.task
+import std.time
+
+fn work(inout view: mem.View[UInt32], first: UInt64) -> UInt64 {
+    for i in UInt64(0)..view.length() {
+        view[i] = UInt32(first + i + 1)
+    }
+    1
+}
+
+fn sum(sink left: UInt64, sink right: UInt64) -> UInt64 {
+    left + right
+}
+
+fn samples(carriers: UInt64, on: io.Io, inside: Bool, elements: UInt64) -> Bool {
+    defer var words = mem.Vec.filled(elements, UInt32(0)).unwrap()
+    for trial in UInt64(0)..63 {
+        var ranges = UInt64(0)
+        var fill = inout [on, inout ranges] |inout view: mem.View[UInt32], inout _: mem.View[UInt32]| {
+            ranges = task.reduce_view(&view, 1, work, sum, on: on).unwrap()
+        }
+        let start = time.Instant.now()
+        &words.split(elements, &fill)
+        let elapsed = start.elapsed().nanoseconds()
+        for i in UInt64(0)..elements {
+            if words[i] != UInt32(i + 1) {
+                return false
+            }
+        }
+        if trial >= 32 {
+            io.println("{carriers},{inside},{elements},{ranges},{trial},{elapsed}").unwrap()
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    io.println("carriers,inside,elements,ranges,trial,nanoseconds").unwrap()
+    for carriers in [UInt64(1), 2, 4] {
+        let on = io.Loop.open(carriers: carriers).unwrap()
+        for elements in [UInt64(256), 65536] {
+            if !samples(carriers, on, false, elements) {
+                return 1
+            }
+            let started = task.start(
+                sink [carriers, elements] |sink me: session.Chan[session.Send[Bool, session.End]]| {
+                    me.send(samples(carriers, io.inherited, true, elements)).close()
+                },
+                on: on,
+            ).unwrap()
+            let (correct, done) = started.recv()
+            done.close()
+            if !correct {
+                return 2
+            }
+        }
+    }
+    0
+}

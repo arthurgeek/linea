@@ -67,5 +67,11 @@ fn main() -> UInt8 {
     if refused_plan.attempts() != 4 || !refused_plan.all_disposed() {
         return 10
     }
+    // Nearest-prefix cuts would leave the last worker four estimated
+    // units of work. The equally sized ranges leave at most three.
+    let late_cost = [UInt64(1), 1, 1, 1, 1, 2, 1, 1]
+    if evaluate(mem.system(), late_cost.as_slice(), on) != 1357 {
+        return 11
+    }
     0
 }

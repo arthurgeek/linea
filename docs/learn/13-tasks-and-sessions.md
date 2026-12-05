@@ -1572,7 +1572,11 @@ and each other range needs at most one worker. A refused task preparation
 runs its portion on the caller with the same split and reduction order.
 To get the same result across worker counts, use a combine operation that
 can combine the answers to adjacent ranges. The `reduce_view_in` form
-takes a shareable allocator for the workers.
+takes a shareable allocator for the workers. With `.Automatic`, these
+traversals also use the selected Io's available execution lanes. A fiber
+loop supplies its carrier count, and a caller outside that loop runs one
+additional range if another processor is available. A simulation uses one
+range. An explicit `.Threads(max)` continues to choose the worker bound.
 
 When units differ in cost, `task.reduce_view_costed` also takes a slice with
 one unsigned estimate per logical unit. It uses the estimates to balance
@@ -1580,8 +1584,10 @@ the work across contiguous ranges while keeping the same worker cap and
 minimum range size. Estimates can use any consistent scale, such as the
 expected number of iterations per row. Each logical unit stays whole, so
 smaller units let the split distribute work concentrated in one area.
-With equal estimates, an overflowing total, or a refused allocation for
-the split points, it uses the ordinary equal-unit split. The
+It keeps the ordinary equal-unit split if a weighted split would give a
+worker more estimated work than the busiest ordinary range. Equal
+estimates, an overflowing total, and a refused planning allocation also
+use the ordinary split. The
 `reduce_view_costed_in` form takes a shareable allocator for the split
 points and worker bodies.
 

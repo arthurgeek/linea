@@ -2247,6 +2247,22 @@ cleanup:
     return -(long)error;
 }
 
+unsigned long linea_io_traversal_lanes(unsigned long identity) {
+    switch (linea_loop_kind(identity)) {
+        case LINEA_LOOP_SYSTEM: return 0;
+        case LINEA_LOOP_SIMULATION: return 1;
+        case LINEA_LOOP_FIBERS: {
+            const struct fiber_loop *loop = linea_loop_find(identity);
+            /* Successful fiber loops live for the process. Their carrier
+             * count is immutable. A caller on another Io runs one range. */
+            return loop->count + (linea_io_current() != identity);
+        }
+        default:
+            fail("linea: unknown loop kind\n");
+            return 0;
+    }
+}
+
 struct linea_fiber *linea_fiber_create(unsigned long identity, unsigned long stack_bytes,
                                       linea_fiber_entry entry, linea_fiber_entry ended, void *argument, int *error) {
     const uint8_t kind = linea_loop_kind(identity);

@@ -681,6 +681,7 @@ pub const runtime_functions = [_]Signature{
     // nested simulated callbacks need not have a current real fiber.
     .{ .symbol = "linea_io_switch", .parameters = &.{p(.u64)}, .result = .u64, .declared_by = io_loop, .migration_contract = .bound_by_context },
     .{ .symbol = "linea_io_is_simulated", .parameters = &.{p(.u64)}, .result = .u8, .declared_by = io_execution, .migration_contract = .neutral },
+    .{ .symbol = "linea_io_traversal_lanes", .parameters = &.{p(.u64)}, .result = .u64, .declared_by = io_execution, .migration_contract = .neutral },
     // Creating, inspecting and closing an inactive simulation uses owned
     // records and the registry locks without installing caller-thread TLS.
     .{ .symbol = "linea_sim_open", .parameters = &.{ p(.u64), p(.u64), p(.u64), p(.u64), p(.u64), p(.u8), p(.u64) }, .result = .u64, .declared_by = io_simulation, .migration_contract = .neutral },

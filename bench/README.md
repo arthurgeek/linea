@@ -63,6 +63,19 @@ base; retain modified and untracked inputs or a complete source manifest for a
 dirty build. The executable and compiler hashes identify the measured artifacts.
 Keep the machine/OS description and timing conditions with the raw output.
 
+## Automatic CPU view traversal
+
+The view traversal probe measures a disjoint fill under automatic
+partitioning. It starts each run both inside and outside a fiber loop, with
+one, two, or four carriers. It allocates the view's storage before timing and
+checks every element after each sample. The CSV includes the actual number of
+ranges.
+
+```sh
+zig-out/bin/linea build -O3 --check-storage bench/view_traversal.lin -o /tmp/linea-view-traversal
+/tmp/linea-view-traversal > /tmp/linea-view-traversal.csv
+```
+
 ## Deferred GPU maps
 
 Run `bench/gpu_deferred.lin` on a Vulkan device with the release compiler

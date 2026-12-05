@@ -3762,6 +3762,30 @@ fresh estimates took a median 3.132 ms. Denser sampling improved the
 recurrence-work balance in these probes. Elapsed time still favored the
 production partitioner, which remains the renderer default.
 
+### Automatic CPU traversal on fiber loops
+
+The `bench/view_traversal.lin` probe timed a disjoint fill of 256 or
+65,536 UInt32 elements on the M1 Pro. Each process preallocated its
+destination for each case and checked every element after every sample.
+Six processes alternated the old and new implementations in
+old/new/new/old/old/new order. Each case used 32 warmups and 31 timed
+calls. The numbers are medians of three process medians and cover
+partitioning, worker preparation, writes, reduction and join.
+
+| Carriers | Caller | Ranges before → after | 256 elements (µs) | 65,536 elements (µs) |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | On the loop | 8 → 1 | 158 → 2 | 220 → 62 |
+| 1 | Outside | 8 → 2 | 184 → 30 | 240 → 85 |
+| 2 | On the loop | 8 → 2 | 178 → 24 | 215 → 85 |
+| 2 | Outside | 8 → 3 | 190 → 57 | 211 → 98 |
+| 4 | On the loop | 8 → 4 | 265 → 110 | 276 → 128 |
+| 4 | Outside | 8 → 5 | 282 → 157 | 291 → 170 |
+
+The small fills isolate scheduling cost. At two carriers with the caller
+on the loop, the 256-element trial medians were 174–179 µs before the
+change and 23–32 µs afterward. The probe does not measure framebuffer
+generation or SIMD arithmetic throughput.
+
 ### Deferred map batching
 
 On the M1 Pro with MoltenVK, `bench/gpu_deferred.lin` alternated

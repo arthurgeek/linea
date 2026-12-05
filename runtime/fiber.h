@@ -47,6 +47,10 @@ long linea_fiber_sleep(unsigned long nanoseconds);
 /* Process-lifetime loops. Failure leaves no carrier or mapping behind. */
 long linea_loop_open(unsigned long carriers);
 
+/* CPU traversal lanes, including an outside caller. Zero leaves the
+ * system's bound to its available processors. */
+unsigned long linea_io_traversal_lanes(unsigned long identity);
+
 void *linea_fiber_sim_create(unsigned long identity);
 void linea_fiber_sim_switch(unsigned long previous, unsigned long identity);
 void linea_fiber_sim_destroy(void *carrier);
