@@ -22,13 +22,15 @@ struct Pair[A: Ledger, B: Ledger] {
     flip: Flip[B, A],
 }
 
-fn _settle[L: Ledger, M: Ledger](sink _pair: Pair[L, M]) -> UInt8
+pub fn settle[L: Ledger, M: Ledger](sink pair: Pair[L, M]) -> UInt8
 where L.Entry: Discardable {
+    let _ = borrow pair
     1
 }
 
-fn _close[K: Ledger, J: Ledger](sink _pair: Pair[K, J]) -> UInt8
+pub fn close[K: Ledger, J: Ledger](sink pair: Pair[K, J]) -> UInt8
 where J.Entry: Discardable {
+    let _ = borrow pair
     2
 }
 

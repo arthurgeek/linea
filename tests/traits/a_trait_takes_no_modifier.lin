@@ -1,6 +1,6 @@
 // A trait declares signatures, not a representation or ownership policy.
 @opaque
-trait _Sealed {
+pub trait Sealed {
     fn of(x: Self) -> UInt8
 }
 

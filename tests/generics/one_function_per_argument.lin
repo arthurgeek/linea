@@ -11,7 +11,7 @@ fn ident[T: Copyable](a: T) -> T {
     copy(a)
 }
 
-fn _never_called[T: Copyable](a: T) -> T {
+pub fn never_called[T: Copyable](a: T) -> T {
     copy(a)
 }
 

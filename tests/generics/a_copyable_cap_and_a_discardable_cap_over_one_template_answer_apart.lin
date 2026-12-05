@@ -22,19 +22,19 @@ struct Desk[L: Ledger] {
     drawer: Drawer[L],
 }
 
-fn _count_twice[L: Ledger](desk: Desk[L]) -> UInt8
+pub fn count_twice[L: Ledger](desk: Desk[L]) -> UInt8
 where L.Entry: Copyable {
     let _ = copy(desk)
     1
 }
 
-fn _drop_one[M: Ledger](desk: Desk[M]) -> UInt8
+pub fn drop_one[M: Ledger](desk: Desk[M]) -> UInt8
 where M.Entry: Discardable {
     let _ = copy(desk)
     2
 }
 
-fn _file_twice[K: Ledger](desk: Desk[K]) -> UInt8
+pub fn file_twice[K: Ledger](desk: Desk[K]) -> UInt8
 where K.Entry: Copyable {
     let _ = copy(desk)
     3
