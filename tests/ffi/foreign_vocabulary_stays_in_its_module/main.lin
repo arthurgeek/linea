@@ -1,6 +1,6 @@
 import labels
 
 fn main() -> UInt8 {
-    let _found: labels.Found = .Missing
+    let _: labels.Found = .Missing
     0
 }

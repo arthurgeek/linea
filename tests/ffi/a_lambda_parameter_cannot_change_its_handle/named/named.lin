@@ -24,7 +24,7 @@ impl Named {
     // The lambda's parameter is only lent to read, so resetting through it
     // is refused, though the method around it takes `inout self`.
     pub fn resetter(inout self: Self) -> fn(held: Named) {
-        let _length = named_name(self.handle).length()
+        let _ = named_name(self.handle).length()
         |held: Named| {
             named_reset(held.handle)
         }
