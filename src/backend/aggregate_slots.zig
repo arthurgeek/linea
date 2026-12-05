@@ -2,6 +2,7 @@
 const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const control_flow = @import("../mir/control_flow.zig");
+const address_bounds = @import("address_bounds.zig");
 
 const Site = struct {
     block: mir.BlockId,
@@ -44,15 +45,8 @@ pub const Plan = struct {
     }
 };
 
-fn localAddress(f: *const mir.Mir, id: mir.InstId) ?mir.LocalId {
-    if (f.tagOf(id) != .addr_of) return null;
-    const local = f.localOf(id);
-    if (local.index() < f.param_count or f.slotRoleOf(local) != .value) return null;
-    return local;
-}
-
 fn arraySlot(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId) ?mir.LocalId {
-    const local = localAddress(f, id) orelse return null;
+    const local = address_bounds.privateValueSlot(f, id) orelse return null;
     const element = switch (module.types.get(f.locals[local.index()])) {
         .array => |array| array.element,
         else => return null,
@@ -66,7 +60,7 @@ fn operandSlot(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId) ?mi
         _ = f.callInitializationSlot(id) orelse return null;
         return arraySlot(module, f, f.binaryOf(f.callOf(id).initializes).lhs);
     }
-    return localAddress(f, id);
+    return address_bounds.privateValueSlot(f, id);
 }
 
 fn candidateAt(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, site: Site, address_prefix: bool) ?Candidate {
@@ -194,7 +188,7 @@ fn scopedCapture(f: *const mir.Mir, use: Use, operands_used: []const OperandUse,
     if (!store.fixed or store.ordinal != 1 or f.tagOf(store.instruction) != .store_indirect) return false;
     const field = f.binaryOf(store.instruction).lhs;
     if (f.tagOf(field) != .field_addr) return false;
-    const environment = localAddress(f, f.binaryOf(field).lhs) orelse return false;
+    const environment = address_bounds.privateValueSlot(f, f.binaryOf(field).lhs) orelse return false;
     const call = environments[environment.index()] orelse return false;
     return use.site.block == call.block and store.site.block == call.block and
         use.site.position < store.site.position and store.site.position < call.position;
