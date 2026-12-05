@@ -3425,6 +3425,11 @@ its own ordinary execution earns the preparation budget. The planner
 measures complete recordings with these choices separately and together
 when both fit within the dispatch limit. The classifier reads the actual
 queue-ordered operands and selects the tiled or ordered matrix dispatch.
+A matrix at the start of a batch can reuse classification evidence from the
+same resident operand generations. A timed classified recording reads only
+its indirect dispatch metadata after the measured interval. Rejected probes
+leave tiled timings untouched and delay the next attempt on unknown operands.
+New generations can be tried again, and intermediates stay on the device.
 Its argument storage shares the batch scratch budget, and both indirect
 passes count toward the recording limit. Optional preparation failures use the
 ordinary recording and its original arena output.

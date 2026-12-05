@@ -2739,11 +2739,9 @@ static void pipeline_classifies_only_after_mixed_measurements(void) {
         state.map_batch = state.inspect_pipeline = state.mixed_classification = 1;
         /* This device has never submitted a standalone matrix. Only mixed
          * recordings establish whether the candidate is profitable. */
-        inject("InvalidateMappedMemoryRanges", 0);
+        state.matrix_observation_ns = 500;
         for (unsigned trial = 0; trial < 8; ++trial)
             REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == 3 + 2 * (trial % 2));
-        REQUIRE(state.named_calls == 0);
-        state.fail_name = NULL;
         REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == (faster ? 5u : 3u));
         if (faster) {
             const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
@@ -2841,7 +2839,7 @@ static void execution_calibrates_affordable_alternatives(void) {
 
     for (unsigned trial = 0; trial < 1 + execution_samples; ++trial) {
         struct gpu_submission s = { .device = &device, .batch_creation_ns = 80 };
-        REQUIRE(execution_select(&s, &plan, 3, (const unsigned[]){0, 2, 0}, 1) == 2);
+        REQUIRE(execution_select(&s, &plan, 3, (const unsigned[]){0, 2, 0}, 1, 0) == 2);
         REQUIRE(s.timing.choice == 2 && s.timing.mode == execution_calibration);
         execution_finish_measurement(&s, s.timing.started + 5);
     }
@@ -2849,7 +2847,7 @@ static void execution_calibrates_affordable_alternatives(void) {
     unsigned ordinary_checks = 0;
     for (unsigned i = 0; i < 4 * execution_trials(3); ++i) {
         struct gpu_submission s = { .device = &device, .batch_creation_ns = 80 };
-        const unsigned choice = execution_select(&s, &plan, 3, (const unsigned[]){0, 2, 0}, 1);
+        const unsigned choice = execution_select(&s, &plan, 3, (const unsigned[]){0, 2, 0}, 1, 0);
         if (choice == 1) {
             REQUIRE(ordinary_checks == 2 && plan.regular_budget == 1000 + 200 - 160);
             REQUIRE(s.timing.mode == execution_calibration);
@@ -2880,7 +2878,7 @@ static void execution_revisits_a_faster_ordinary_recording(void) {
     }
     for (unsigned i = 0; i < 3 * execution_trials(3); ++i) {
         struct gpu_submission s = { .device = &device, .batch_creation_ns = 80 };
-        const unsigned choice = execution_select(&s, &plan, 3, (const unsigned[]){0, 2, 0}, 1);
+        const unsigned choice = execution_select(&s, &plan, 3, (const unsigned[]){0, 2, 0}, 1, 0);
         if (s.timing.started) execution_finish_measurement(&s, s.timing.started + (choice ? 5 : 1));
     }
     REQUIRE(plan.winner == 0 && plan.trials == 0);
@@ -2899,19 +2897,85 @@ static void execution_funds_an_evicted_incumbent(void) {
     }
     const unsigned warm[] = {0, 0}, evicted[] = {0, 1};
     struct gpu_submission s = { .device = &device, .batch_creation_ns = 80 };
-    REQUIRE(execution_select(&s, &plan, 2, warm, 0) == 1);
-    REQUIRE(execution_select(&s, &plan, 2, evicted, 0) == 0);
+    REQUIRE(execution_select(&s, &plan, 2, warm, 0, 0) == 1);
+    REQUIRE(execution_select(&s, &plan, 2, evicted, 0, 0) == 0);
     REQUIRE(!s.timing.started && plan.regular_budget == 0);
     for (unsigned i = 0; i < 4; ++i) {
         s = (struct gpu_submission){ .device = &device, .batch_creation_ns = 80 };
-        REQUIRE(execution_select(&s, &plan, 2, evicted, 1) == 0);
+        REQUIRE(execution_select(&s, &plan, 2, evicted, 1, 0) == 0);
         REQUIRE(s.timing.mode == execution_budget && s.timing.started);
         execution_finish_measurement(&s, s.timing.started + 20);
     }
     s = (struct gpu_submission){ .device = &device, .batch_creation_ns = 80 };
-    REQUIRE(execution_select(&s, &plan, 2, evicted, 1) == 1);
+    REQUIRE(execution_select(&s, &plan, 2, evicted, 1, 0) == 1);
     REQUIRE(plan.regular_budget == 0 && plan.winner == 1);
-    REQUIRE(execution_select(&s, &plan, 2, warm, 0) == 1);
+    REQUIRE(execution_select(&s, &plan, 2, warm, 0, 0) == 1);
+    clean();
+}
+
+static void deferred_classifier_rejection_is_not_a_tiled_timing(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    reset();
+    enable_classified_image();
+    state.map_batch = state.inspect_pipeline = state.mixed_classification = 1;
+    state.plan_clock = 1;
+    state.regular_ns = 100;
+    state.classified_ns = 20;
+    state.classifier_reject = 1;
+    long d = device(), input = linea_gpu_buffer_new((unsigned long)d, 16 * 16 * sizeof(uint32_t));
+    REQUIRE(input > 0);
+    const unsigned long stages[][9] = {
+        {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+        {4, (uintptr_t)&matrix_images, 0, (unsigned long)input, 16, 16, 16, 0, 0},
+    };
+    unsigned attempted = 0;
+    for (unsigned i = 0; i < 16; ++i)
+        attempted += measure_classified_batch(input, &stages[0][0], 2) == 4;
+    REQUIRE(attempted > 0);
+    const struct gpu_device *device_state = (const struct gpu_device *)(uintptr_t)d;
+    const struct gpu_execution_plan *plan = &device_state->pipeline_policies[0].policy;
+    REQUIRE(plan->trained[1] == 0 && plan->winner == 0);
+    state.classifier_reject = 0;
+    for (unsigned i = 0; i < 128 && plan->winner == 0; ++i)
+        measure_classified_batch(input, &stages[0][0], 2);
+    REQUIRE(plan->winner == 1);
+    owners(d, input, 0, 0);
+    clean();
+}
+
+static void deferred_classifier_reuses_resident_generation_evidence(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100;
+    state.classified_ns = 25;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    const long d = device(), good = linea_gpu_buffer_new((unsigned long)d, bytes);
+    const long rejected = linea_gpu_buffer_new((unsigned long)d, bytes);
+    const long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(good > 0 && rejected > 0 && output > 0);
+    const uint32_t subnormal = 1;
+    REQUIRE(linea_gpu_buffer_write((unsigned long)rejected, &subnormal, sizeof(subnormal)) == 0);
+    measured_matrix(good, good, output, 16, 16, 16, 0);
+    state.classifier_reject = 1;
+    measured_matrix(rejected, good, output, 16, 16, 16, 2);
+    state.classifier_reject = 0;
+    const unsigned long stages[][9] = {
+        {4, (uintptr_t)&matrix_images, 0, (unsigned long)good, 16, 16, 16, 0, 0},
+        {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+    };
+    state.map_batch = state.inspect_pipeline = state.mixed_classification = 1;
+    for (unsigned i = 0; i < 8; ++i)
+        REQUIRE(measure_classified_batch(good, &stages[0][0], 2) == 2 + 2 * (i % 2));
+    REQUIRE(measure_classified_batch(good, &stages[0][0], 2) == 4);
+    state.classifier_reject = 1;
+    REQUIRE(measure_classified_batch(rejected, &stages[0][0], 2) == 2);
+    state.classifier_reject = 0;
+    const uint32_t normal = UINT32_C(0x3f800000);
+    REQUIRE(linea_gpu_buffer_write((unsigned long)rejected, &normal, sizeof(normal)) == 0);
+    REQUIRE(measure_classified_batch(rejected, &stages[0][0], 2) == 4);
+    owners(d, good, rejected, output);
     clean();
 }
 
@@ -4525,6 +4589,8 @@ int main(int argc, char **argv) {
     pipeline_rhs_rejection_preserves_prefix();
     pipeline_standalone_matrix_reuses_classifier();
     pipeline_classifies_only_after_mixed_measurements();
+    deferred_classifier_rejection_is_not_a_tiled_timing();
+    deferred_classifier_reuses_resident_generation_evidence();
     cold_classification_earns_pipeline_preparation();
     execution_calibrates_affordable_alternatives();
     execution_revisits_a_faster_ordinary_recording();

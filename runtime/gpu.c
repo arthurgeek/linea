@@ -139,6 +139,7 @@ struct gpu_pipeline_policy {
     unsigned alternatives;
     uint64_t creation_ns;
     struct gpu_execution_plan policy;
+    struct gpu_execution_preparation classifier_recovery[execution_variant_limit];
 };
 
 struct gpu_workgroup_plan {
@@ -822,6 +823,9 @@ struct gpu_classified_resources {
 
 struct gpu_map_batch {
     struct gpu_classified_resources classified;
+    struct gpu_matrix_contents matrix_contents;
+    struct gpu_buffer *matrix_right;
+    struct gpu_execution_preparation *classifier_recovery;
     struct gpu_buffer *scratch[2];
     struct gpu_pipeline *pipelines[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     struct gpu_buffer *rights[LINEA_GPU_PIPELINE_BATCH_LIMIT];
@@ -1082,7 +1086,7 @@ static unsigned execution_measure_ready(struct gpu_submission *s, struct gpu_exe
 }
 
 static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_plan *plan, unsigned count,
-                                 const unsigned *cold_entries, int isolated) {
+                                 const unsigned *cold_entries, int isolated, unsigned unavailable) {
     unsigned available = 0;
     uint64_t setup[execution_variant_limit] = {0};
     /* Retry spacing counts every request eligible for this plan. Starting
@@ -1096,7 +1100,7 @@ static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_
         /* Training survives eviction, but its previous payment covered
          * the earlier pipeline. Charge again whenever setup is cold. */
         setup[choice] = choice ? execution_preparation_cost(s, cold_entries[choice]) : 0;
-        if (setup[choice] <= plan->regular_budget) available |= 1u << choice;
+        if (!(unavailable & (1u << choice)) && setup[choice] <= plan->regular_budget) available |= 1u << choice;
     }
     unsigned selected = available & (1u << plan->winner) ? plan->winner : 0;
     if (isolated && plan->trials == execution_trials(count)) {
@@ -1232,7 +1236,7 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
         /* An overlapping request can use a calibrated shape. Its own
          * classifier still checks inputs in queue order. Do not inspect or
          * cache generations whose relative write order may be unresolved. */
-        classified = plan && execution_select(s, &plan->policy, 2, cold_entries, 0);
+        classified = plan && execution_select(s, &plan->policy, 2, cold_entries, 0, 0);
         goto done;
     }
     s->matrix_content = (struct gpu_matrix_contents){
@@ -1254,7 +1258,7 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
         --plan->skip;
         goto done;
     }
-    classified = execution_select(s, &plan->policy, 2, cold_entries, 1) != 0;
+    classified = execution_select(s, &plan->policy, 2, cold_entries, 1, 0) != 0;
     s->matrix_inspect = classified && (evidence == matrix_unknown || s->timing.started);
     if (!classified && s->timing.started && evidence == matrix_unknown) {
         const enum gpu_matrix_evidence qualified = matrix_regular_evidence(s);
@@ -1299,7 +1303,7 @@ static unsigned workgroup_plan_begin(struct gpu_submission *s, unsigned long col
         *plan = (struct gpu_workgroup_plan){ .pipeline = s->kernel->identity, .columns = columns, .rows = rows };
         d->next_workgroup = (d->next_workgroup + 1) % workgroup_plan_slots;
     }
-    if (plan) choice = execution_select(s, &plan->policy, count, cold_entries, isolated);
+    if (plan) choice = execution_select(s, &plan->policy, count, cold_entries, isolated, 0);
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     return legal[choice];
 }
@@ -1332,6 +1336,34 @@ static uint64_t matrix_qualify_measurement(struct gpu_submission *s, uint64_t fi
     return finished;
 }
 
+static void execution_delay_retry(struct gpu_execution_preparation *path) {
+    if (!path->delay) path->delay = 1;
+    else if (path->delay < execution_preparation_delay_limit) path->delay *= 2;
+    path->skip = path->delay;
+}
+
+/* A timed rejected recording includes the same ordinary matrix plus a scan.
+ * Keep it out of the tiled timings and postpone the next unknown probe.
+ * The observation itself is outside the measured interval. */
+static uint64_t batch_qualify_measurement(struct gpu_submission *s, uint64_t finished) {
+    struct gpu_map_batch *batch = s->batch;
+    if (!batch || !batch->classifier_recovery) return finished;
+    struct gpu_device *d = s->device;
+    const enum gpu_matrix_evidence outcome = batch->matrix_contents.evidence;
+    if (!atomic_load(&d->terminal) && outcome != matrix_unknown && batch->matrix_right &&
+        s->input->content_identity == batch->matrix_contents.left &&
+        batch->matrix_right->content_identity == batch->matrix_contents.right)
+        matrix_remember_contents(d, batch->matrix_contents, outcome);
+
+    if (d->execution_sample != s || finished <= s->timing.started) return finished;
+    if (outcome == matrix_admitted) {
+        *batch->classifier_recovery = (struct gpu_execution_preparation){0};
+        return finished;
+    }
+    if (outcome == matrix_rejected) execution_delay_retry(batch->classifier_recovery);
+    return 0;
+}
+
 /* Preparation settles before submission and independently of timing. An
  * ordinary retry contributes neither an optional sample nor matrix evidence. */
 static void execution_finish_preparation(struct gpu_submission *s, int prepared) {
@@ -1341,9 +1373,7 @@ static void execution_finish_preparation(struct gpu_submission *s, int prepared)
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     if (prepared) *path = (struct gpu_execution_preparation){0};
     else {
-        if (!path->delay) path->delay = 1;
-        else if (path->delay < execution_preparation_delay_limit) path->delay *= 2;
-        path->skip = path->delay;
+        execution_delay_retry(path);
         execution_finish_measurement(s, 0);
         s->timing.started = 0;
         s->matrix_inspect = 0;
@@ -1494,7 +1524,8 @@ static void submission_detach(struct gpu_submission *s, int completed, uint64_t 
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     if (!d->active_submissions) abort();
     --d->active_submissions;
-    execution_finish_measurement(s, matrix_qualify_measurement(s, measured_end));
+    measured_end = matrix_qualify_measurement(s, measured_end);
+    execution_finish_measurement(s, batch_qualify_measurement(s, measured_end));
     for (unsigned i = 0; i < count; ++i) {
         if (!buffers[i]->in_flight) abort();
         --buffers[i]->in_flight;
@@ -1575,14 +1606,21 @@ static struct gpu_submission *complete_submission(struct gpu_completion_worker *
         s->right_predecessor = NULL;
     }
     int completed = s->status == 0;
-    if (completed && s->matrix_inspect && !atomic_load(&d->terminal)) {
-        /* A rejected classifier ran the regular kernel plus a scan. For
-         * unchanged inputs that recording cannot eliminate any regular work. */
+    struct gpu_buffer *arguments = NULL;
+    enum gpu_matrix_evidence *evidence = NULL;
+    if (s->matrix_inspect) {
+        arguments = s->dispatch_arguments;
+        evidence = &s->matrix_content.evidence;
+    } else if (s->batch && s->batch->classifier_recovery &&
+               (measured_end || s->batch->matrix_right)) {
+        arguments = s->batch->classified.arguments;
+        evidence = &s->batch->matrix_contents.evidence;
+    }
+    if (completed && arguments && !atomic_load(&d->terminal)) {
         uint32_t tiled_groups;
-        long inspected = linea_gpu_buffer_read((unsigned long)(uintptr_t)s->dispatch_arguments,
+        long inspected = linea_gpu_buffer_read((unsigned long)(uintptr_t)arguments,
             &tiled_groups, sizeof(tiled_groups));
-        if (inspected == 0)
-            s->matrix_content.evidence = tiled_groups ? matrix_admitted : matrix_rejected;
+        if (inspected == 0) *evidence = tiled_groups ? matrix_admitted : matrix_rejected;
     }
     submission_detach(s, completed, completed ? measured_end : 0);
     linea_park_lock(&s->park);
@@ -2768,7 +2806,20 @@ static unsigned pipeline_cold_entries(struct gpu_device *d, const struct gpu_bat
     return missing;
 }
 
-static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *s, const struct gpu_pipeline_stage *stages,
+static struct gpu_matrix_contents batch_matrix_contents(struct gpu_device *d, struct gpu_buffer *left,
+                                                         const struct gpu_pipeline_step *step,
+                                                         unsigned long pipeline) {
+    if (!pipeline) return (struct gpu_matrix_contents){0};
+    return (struct gpu_matrix_contents){
+        .key = { .pipeline = pipeline, .rows = step->push[1], .inner = step->push[2],
+            .columns = step->push[3], .minimum = step->image.matrix_minimum },
+        .left = buffer_content_identity(d, left),
+        .right = buffer_content_identity(d, step->right),
+    };
+}
+
+static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *s, struct gpu_buffer *input,
+                                                        const struct gpu_pipeline_stage *stages,
                                                         unsigned long length, unsigned long count,
                                                         const struct gpu_batch_choice *choices, unsigned variants,
                                                         unsigned alternatives, unsigned *selected) {
@@ -2795,6 +2846,14 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
             cold_entries[i] += classifier_costs[recording];
         }
     }
+    unsigned long resident_matrix = 0;
+    const struct gpu_pipeline_step *first = &choices[0].recording->steps[0];
+    if (first->image.matrix_minimum) {
+        if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
+        const struct gpu_pipeline *pipeline = find_pipeline(d, first->image.image, first->image.bytes, first->launch.entry);
+        if (pipeline) resident_matrix = pipeline->identity;
+        if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
+    }
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     const int isolated = d->active_submissions == 1;
     struct gpu_pipeline_policy *entry = NULL;
@@ -2819,7 +2878,27 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
     }
     if (entry) {
         s->batch_creation_ns = entry->creation_ns;
-        *selected = execution_select(s, &entry->policy, variants, cold_entries, isolated);
+        enum gpu_matrix_evidence evidence = matrix_unknown;
+        if (isolated && resident_matrix && !input->in_flight && !first->right->in_flight) {
+            const struct gpu_matrix_contents key = batch_matrix_contents(d, input, first, resident_matrix);
+            if (key.left && key.right) {
+                const struct gpu_matrix_contents *known = matrix_find_contents(d, key);
+                if (known) evidence = known->evidence;
+            }
+        }
+        unsigned unavailable = 0;
+        for (unsigned i = 1; i < variants; ++i) {
+            const struct gpu_batch_classification *classifier = choices[i].classified;
+            if (!classifier) continue;
+            struct gpu_execution_preparation *recovery = &entry->classifier_recovery[i];
+            const enum gpu_matrix_evidence candidate = classifier->step ? matrix_unknown : evidence;
+            if (candidate == matrix_rejected) unavailable |= 1u << i;
+            else if (candidate == matrix_unknown && recovery->skip) {
+                --recovery->skip;
+                unavailable |= 1u << i;
+            }
+        }
+        *selected = execution_select(s, &entry->policy, variants, cold_entries, isolated, unavailable);
     }
 done:
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
@@ -3040,12 +3119,29 @@ static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_batch_c
             release_batch_pipelines(s);
             discard_batch_arguments(s);
             s->batch->count = fallback->recording->count;
-            r = record_map_batch(s, fallback);
+            choice = fallback;
+            r = record_map_batch(s, choice);
         }
         if (r != VK_SUCCESS) {
             if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(s->device);
             result = gpu_error(r);
             goto fail;
+        }
+        if (choice->classified) {
+            const unsigned variant = (unsigned)(choice - fallback);
+            struct gpu_map_batch *batch = s->batch;
+            batch->classifier_recovery = &policy->classifier_recovery[variant];
+            if (!choice->classified->step && s->timing.started) {
+                struct gpu_device *d = s->device;
+                if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+                const struct gpu_pipeline_step *step = &choice->recording->steps[0];
+                if (d->execution_sample == s) {
+                    batch->matrix_contents = batch_matrix_contents(d, s->input, step, batch->pipelines[0]->identity);
+                    if (batch->matrix_contents.left && batch->matrix_contents.right)
+                        batch->matrix_right = step->right;
+                }
+                if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+            }
         }
         pipeline_note_creation(s, policy);
     }
@@ -3121,7 +3217,7 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
         }
         if (variants > 1) {
             unsigned choice = 0;
-            policy = pipeline_policy_begin(s, stages, stage_count, count, choices, variants, alternatives, &choice);
+            policy = pipeline_policy_begin(s, a, stages, stage_count, count, choices, variants, alternatives, &choice);
             selected = &choices[choice];
         }
         result = prepare_pipeline_scratch(s, selected->recording, &ordinary, selected->classified != NULL, selected != choices);
