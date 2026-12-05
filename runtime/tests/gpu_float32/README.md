@@ -28,6 +28,10 @@ This fails when any dispatched arithmetic or comparison with a preserving
 image executes a different profile. Division continues to use the portable
 correctly rounded implementation. Set the variable to `guarded` to require
 the guarded profile, or to `software` to require the portable profile.
+Use `guarded-fma` or `preserve-fma` to also require the explicit-FMA image
+in the three FMA-eligible arithmetic runs. The ordinary arithmetic and
+comparison runs require the corresponding denormal handling. Each
+explicit-FMA image has a distinct witness.
 
 Each kernel reads packed operand pairs at `2*i` and `2*i+1` from binding0 and
 writes one result at `i` in binding1. A count push constant bounds the partial

@@ -7,20 +7,33 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The selected shader reports its arithmetic profile just after its results.
- * This distinguishes executing a preserving image from validating or offering it. */
-static const char *check_test_profile(uint32_t witness, int selecting, unsigned *failures) {
-    static const char *const names[] = {"software", "guarded", "preserve"};
+/* The selected shader reports the exact image family just after its results,
+ * including whether the production selector chose the explicit FMA image. */
+static const char *check_test_profile(uint32_t witness, int selecting, int fma_eligible, unsigned *failures) {
+    static const char *const names[] = {"software", "guarded", "preserve", "guarded-fma", "preserve-fma"};
+    enum { first_fma = 3, fma_offset = 2, profile_count = sizeof(names) / sizeof(*names) };
     const char *required = getenv("LINEA_GPU_REQUIRE_FLOAT32_PROFILE");
-    if (witness >= sizeof(names) / sizeof(*names) || (!selecting && witness != 0)) {
+    if (witness >= profile_count || (!selecting && witness != 0) || (!fma_eligible && witness >= first_fma)) {
         fprintf(stderr, "unexpected Float32 profile witness: %u\n", witness);
         ++*failures;
         return "invalid";
     }
     const char *profile = names[witness];
-    if (selecting && required && strcmp(required, profile) != 0) {
-        fprintf(stderr, "required Float32 profile %s, executed %s\n", required, profile);
-        ++*failures;
+    if (selecting && required) {
+        unsigned expected = 0;
+        while (expected < profile_count && strcmp(required, names[expected]) != 0) ++expected;
+        if (expected == profile_count) {
+            fprintf(stderr, "unknown required Float32 profile: %s\n", required);
+            ++*failures;
+        } else {
+            const int exact_fma = fma_eligible && expected >= first_fma;
+            if (!fma_eligible && expected >= first_fma) expected -= fma_offset;
+            const unsigned executed = !exact_fma && witness >= first_fma ? witness - fma_offset : witness;
+            if (expected != executed) {
+                fprintf(stderr, "required Float32 profile %s, executed %s\n", names[expected], profile);
+                ++*failures;
+            }
+        }
     }
     return profile;
 }

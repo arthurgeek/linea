@@ -18,7 +18,7 @@ const Word = templates.Word;
 const helpers = @embedFile("../src/backend/gpu/float32.mlir");
 const pair_template = @embedFile("../runtime/tests/gpu_float32/pair.mlir");
 
-fn pairSource(b: *std.Build, operation: []const u8, comparison: bool, profile: fp.Profile) []const u8 {
+fn pairSource(b: *std.Build, operation: []const u8, comparison: bool, profile: fp.Profile, witness: u64) []const u8 {
     const call = if (comparison)
         b.fmt(
             \\      %predicate = spirv.FunctionCall @linea_f32_{s}(%left, %right) : (i32, i32) -> i1
@@ -26,10 +26,10 @@ fn pairSource(b: *std.Build, operation: []const u8, comparison: bool, profile: f
         , .{operation})
     else
         b.fmt("      %result = spirv.FunctionCall @linea_f32_{s}(%left, %right) : (i32, i32) -> i32", .{operation});
-    return pairKernel(b, call, profile);
+    return pairKernel(b, call, profile, witness);
 }
 
-fn pairKernel(b: *std.Build, call: []const u8, profile: fp.Profile) []const u8 {
+fn pairKernel(b: *std.Build, call: []const u8, profile: fp.Profile, witness: u64) []const u8 {
     var library = std.Io.Writer.Allocating.init(b.allocator);
     fp.writeHelpers(&library.writer, profile) catch @panic("OOM");
     var modes = std.Io.Writer.Allocating.init(b.allocator);
@@ -37,7 +37,7 @@ fn pairKernel(b: *std.Build, call: []const u8, profile: fp.Profile) []const u8 {
     const with_vce = std.mem.replaceOwned(u8, b.allocator, pair_template, "@VCE@", fp.capabilities(profile)) catch @panic("OOM");
     const with_modes = std.mem.replaceOwned(u8, b.allocator, with_vce, "@MODES@", modes.written()) catch @panic("OOM");
     const with_helpers = std.mem.replaceOwned(u8, b.allocator, with_modes, "@HELPERS@", library.written()) catch @panic("OOM");
-    const with_profile = std.mem.replaceOwned(u8, b.allocator, with_helpers, "@PROFILE@", b.fmt("{d}", .{@intFromEnum(profile)})) catch @panic("OOM");
+    const with_profile = std.mem.replaceOwned(u8, b.allocator, with_helpers, "@PROFILE@", b.fmt("{d}", .{witness})) catch @panic("OOM");
     return std.mem.replaceOwned(u8, b.allocator, with_profile, "@OPERATION@", call) catch @panic("OOM");
 }
 
@@ -104,15 +104,22 @@ fn addPairProfiles(
     for (std.enums.values(fp.Profile)) |tier| {
         const profile = if (std.mem.eql(u8, operation, "div")) .software else tier;
         const name = b.fmt("float32-{s}-{s}", .{ operation, @tagName(profile) });
-        const source = b.addWriteFiles().add(b.fmt("{s}.mlir", .{name}), pairSource(b, operation, comparison, profile));
+        const witness = @intFromEnum(profile);
+        const source = b.addWriteFiles().add(b.fmt("{s}.mlir", .{name}), pairSource(b, operation, comparison, profile, witness));
         const image = shaderFile(b, checker, name, source, 0, if (profile == .software) .portable else .native);
         run.addFileArg(image.bytes);
         run.step.dependOn(image.validation);
         shaders.dependOn(image.validation);
         if (fma_probe) |probe| {
             if (profile == .software) continue;
+            // Apart from the witness, the encoder receives the same native
+            // shader as the ordinary control above.
+            const input_name = b.fmt("{s}-fma-input", .{name});
+            const input_source = b.addWriteFiles().add(b.fmt("{s}.mlir", .{input_name}), pairSource(b, operation, comparison, profile, witness + 2));
+            const input = shaderFile(b, checker, input_name, input_source, 0, .native);
             const encode = b.addRunArtifact(probe);
-            encode.addFileArg(image.bytes);
+            encode.addFileArg(input.bytes);
+            encode.step.dependOn(input.validation);
             const bytes = encode.addOutputFileArg(b.fmt("{s}-fma.spv", .{name}));
             const validate = b.addSystemCommand(&.{ "spirv-val", "--target-env", "vulkan1.1" });
             validate.addFileArg(bytes);
@@ -195,12 +202,12 @@ pub fn add(
     shaders.dependOn(divider.validation);
     // A transfer-only kernel needs none of the arithmetic library. Half uses
     // multiply and its transitive strict helpers, but no add/divide/comparisons.
-    const identity = shader(b, checker, "identity", pairKernel(b, "      %result = spirv.BitwiseOr %left, %zero : i32", .software), 0);
+    const identity = shader(b, checker, "identity", pairKernel(b, "      %result = spirv.BitwiseOr %left, %zero : i32", .software, 0), 0);
     shaders.dependOn(identity.validation);
     const half = shader(b, checker, "half", pairKernel(b,
         \\      %half = spirv.Constant 1056964608 : i32
         \\      %result = spirv.FunctionCall @linea_f32_mul(%left, %half) : (i32, i32) -> i32
-    , .software), 0);
+    , .software, 0), 0);
     shaders.dependOn(half.validation);
     const headers: []const []const u8 = &.{ "runtime/gpu.h", "runtime/tests/gpu_float32/float_cases.h", "runtime/tests/gpu_float32/images.h" };
     const arithmetic = harness(b, archive, target, sanitize, "gpu-float32-arithmetic", "runtime/tests/gpu_float32/main.c", headers);

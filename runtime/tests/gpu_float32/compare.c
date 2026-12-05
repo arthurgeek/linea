@@ -95,7 +95,7 @@ int main(int argc, char **argv) {
         }
         for (uint32_t i = count + 1; i < count + GUARDS; ++i)
             if (actual[i] != 0xa5a5a5a5) ++mismatches;
-        const char *profile = check_test_profile(actual[count], select_profile, &failures);
+        const char *profile = check_test_profile(actual[count], select_profile, 0, &failures);
         printf("%s Float32 comparison %s (%s): %u pairs, %u mismatches\n", select_profile ? "Selected" : "Software", names[op], profile, count, mismatches);
         failures += mismatches != 0;
     }

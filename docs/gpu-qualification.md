@@ -2935,6 +2935,14 @@ at signed tip `fcbcc152` gave the same refusals. The Float32 arithmetic
 and comparison harnesses reported zero mismatches for the profiles they
 executed.
 
+The arithmetic fixtures now distinguish `guarded-fma` and `preserve-fma`
+from the corresponding ordinary images. With
+`LINEA_GPU_REQUIRE_FLOAT32_PROFILE=guarded-fma`, the M1 Pro reported
+`guarded-fma` for add, subtract and multiply. All 3,146,811 results matched
+the CPU oracle. Requiring `preserve-fma` failed with the same
+`guarded-fma` witnesses. The preserving path still requires a different
+physical device.
+
 At signed commit `541b7cee`, the kernel, language, offline SPIR-V and GPU
 runtime gates passed 430 build steps and three checker tests. The language
 run exercised the available profiles, the GPU comparison and overlap

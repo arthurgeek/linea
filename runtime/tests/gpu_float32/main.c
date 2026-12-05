@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
         }
         for (uint32_t i = count + 1; i < count + GUARDS; ++i)
             if (result[i] != 0xa5a5a5a5) ++mismatches;
-        const char *profile = check_test_profile(result[count], select_profile && op != 3, &failures);
+        const char *profile = check_test_profile(result[count], select_profile && op != 3, select_fma, &failures);
         printf("%s Float32 %s (%s): %u pairs, %u mismatches\n", select_fma ? "FMA eligible" : select_profile ? "Selected" : "Software", names[op], profile, count, mismatches);
         failures += mismatches != 0;
     }
