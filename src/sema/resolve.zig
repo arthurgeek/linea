@@ -17829,12 +17829,12 @@ test "structural reflection plans template operations" {
         \\    fn value(self: Self) -> UInt8
         \\}
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self {
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self {
         \\            reflect.case => {
         \\                var total: UInt8 = 0
         \\                for component in reflect.components.reversed {
-        \\                    total = total + component.of(_self)
+        \\                    total = total + component.of(self)
         \\                }
         \\                total
         \\            }
@@ -17878,11 +17878,11 @@ test "structural reflection renders ordinary members" {
     const struct_result = try resolveSource(gpa,
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => {
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => {
         \\            var total: UInt8 = 0
         \\            for component in reflect.components.reversed {
-        \\                total = total * 10 + component.of(_self)
+        \\                total = total * 10 + component.of(self)
         \\            }
         \\            total
         \\        } }
@@ -17907,9 +17907,9 @@ test "structural reflection renders ordinary members" {
     const newtype_result = try resolveSource(gpa,
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => for component in reflect.components {
-        \\            component.of(_self)
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => for component in reflect.components {
+        \\            component.of(self)
         \\        } }
         \\    }
         \\}
@@ -17925,7 +17925,7 @@ test "structural reflection renders ordinary members" {
     const empty_result = try resolveSource(gpa,
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 { match _self { reflect.case => 7 } }
+        \\    fn value(self: Self) -> UInt8 { match self { reflect.case => 7 } }
         \\}
         \\@derive(Structural)
         \\struct Empty {}
@@ -17934,7 +17934,7 @@ test "structural reflection renders ordinary members" {
     try testing.expectEqual(@as(u32, 0), empty_result.errors);
     const empty_text = empty_result.tree.expanded.generated_sources.get(0);
     try testing.expect(std.mem.indexOf(u8, empty_text, "reflect") == null);
-    try testing.expect(std.mem.indexOf(u8, empty_text, "match _self {\nEmpty { } => 7,") != null);
+    try testing.expect(std.mem.indexOf(u8, empty_text, "match self {\nEmpty { } => 7,") != null);
 }
 
 test "structural reflection renames erased parameters in source contracts" {
@@ -18056,9 +18056,9 @@ test "structural reflection renders a component loop as one expression" {
     const result = try resolveSource(arena.allocator(),
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => for component in reflect.components {
-        \\            let _value = component.of(_self)
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => for component in reflect.components {
+        \\            let _ = component.of(self)
         \\        } }
         \\        0
         \\    }
@@ -18074,9 +18074,9 @@ test "structural reflection renders a component loop as one expression" {
     const empty = try resolveSource(arena.allocator(),
         \\trait Structural { fn visit(sink self: Self) }
         \\template impl Structural {
-        \\    fn visit(sink _self: Self) {
-        \\        match _self { reflect.case => for component in reflect.components {
-        \\            let _ = component.of(_self)
+        \\    fn visit(sink self: Self) {
+        \\        match self { reflect.case => for component in reflect.components {
+        \\            let _ = component.of(self)
         \\        } }
         \\    }
         \\}
@@ -18130,8 +18130,8 @@ test "structural reflection plans T-Reflection rejects reflected loop transfers"
     try expectReflectionError(
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => for _component in reflect.components { break } }
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => for _component in reflect.components { break } }
         \\    }
         \\}
         \\fn main() -> UInt8 { 0 }
@@ -18140,8 +18140,8 @@ test "structural reflection plans T-Reflection rejects reflected loop transfers"
     try expectReflectionError(
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => for _component in reflect.components { continue } }
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => for _component in reflect.components { continue } }
         \\    }
         \\}
         \\fn main() -> UInt8 { 0 }

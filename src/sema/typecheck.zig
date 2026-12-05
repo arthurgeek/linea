@@ -48877,7 +48877,7 @@ test "a where subject can depend on a length" {
         \\
         \\impl[T, let n: UInt64] Mark for [T; n] {}
         \\
-        \\fn count[let n: UInt64](_values: [UInt8; n]) -> UInt8
+        \\fn count[let n: UInt64](_: [UInt8; n]) -> UInt8
         \\where [UInt8; n]: Mark {
         \\    0
         \\}
@@ -48898,7 +48898,7 @@ test "a where subject with a constant length remains closed" {
         \\
         \\impl[T, let n: UInt64] Mark for [T; n] {}
         \\
-        \\fn count(_values: [UInt8; 1]) -> UInt8
+        \\fn count(_: [UInt8; 1]) -> UInt8
         \\where [UInt8; 1]: Mark {
         \\    0
         \\}
@@ -48918,7 +48918,7 @@ test "a where subject can depend on a callable parameter length" {
     _ = try checkSourceInto(arena.allocator(),
         \\trait Mark {}
         \\
-        \\fn _count[let n: UInt64](_values: [UInt8; n]) -> UInt8
+        \\pub fn count[let n: UInt64](_: [UInt8; n]) -> UInt8
         \\where fn(values: [UInt8; n]) -> UInt8: Mark {
         \\    0
         \\}
@@ -48935,7 +48935,7 @@ test "a where subject can depend on a callable result length" {
     _ = try checkSourceInto(arena.allocator(),
         \\trait Mark {}
         \\
-        \\fn _count[let n: UInt64](_values: [UInt8; n]) -> UInt8
+        \\pub fn count[let n: UInt64](_: [UInt8; n]) -> UInt8
         \\where fn() -> [UInt8; n]: Mark {
         \\    0
         \\}
@@ -49144,12 +49144,12 @@ test "parameter heads require every parameter in the implementation key" {
 test "parameter heads do not discharge cyclic prerequisites" {
     const cases = [_][]const u8{
         \\trait Route { fn route(self: Self) -> UInt8 }
-        \\impl[T: Route] Route for T { fn route(_self: T) -> UInt8 { 1 } }
+        \\impl[T: Route] Route for T { fn route(self: T) -> UInt8 { let _ = borrow self; 1 } }
         \\fn main() -> UInt8 { Route.route(UInt8(0)) }
         ,
         \\trait Route { fn route(self: Self) -> UInt8 }
         \\trait Allowed {}
-        \\impl[T: Allowed] Route for T { fn route(_self: T) -> UInt8 { 1 } }
+        \\impl[T: Allowed] Route for T { fn route(self: T) -> UInt8 { let _ = borrow self; 1 } }
         \\impl[T: Route] Allowed for T {}
         \\fn main() -> UInt8 { Route.route(UInt8(0)) }
         ,
@@ -49168,7 +49168,7 @@ test "parameter heads preserve closed Integer domains before default selection" 
     const sink = try diagnose(arena.allocator(),
         \\trait Measure { fn measure(self: Self) -> UInt8 }
         \\impl[T: Integer] Measure for T { fn measure(self: T) -> UInt8 { UInt8(self) } }
-        \\default impl[T] Measure for T { fn measure(_self: T) -> UInt8 { 9 } }
+        \\default impl[T] Measure for T { fn measure(self: T) -> UInt8 { let _ = borrow self; 9 } }
         \\fn main() -> UInt8 { let value = false; value.measure() }
     );
     if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}: {s}\n", .{ @tagName(diagnostic.code.?), diagnostic.message });
@@ -49182,7 +49182,7 @@ test "default implementations select concrete and nominal generic query types" {
         \\trait Queryable { type Query; fn accepts(value: Self, query: Self.Query) -> Bool }
         \\default impl[T] Queryable for T {
         \\    type Query = T
-        \\    fn accepts(_value: T, _query: T) -> Bool { true }
+        \\    fn accepts(value: T, query: T) -> Bool { let _ = borrow value; let _ = borrow query; true }
         \\}
         \\struct Box[T] { value: T }
         \\impl Queryable for Bool {
@@ -49205,10 +49205,10 @@ test "default implementations cannot bypass an ordinary bound" {
     defer arena.deinit();
     const sink = try diagnose(arena.allocator(),
         \\trait Selected { fn selected(value: Self) -> UInt8 }
-        \\default impl[T] Selected for T { fn selected(_value: T) -> UInt8 { 1 } }
+        \\default impl[T] Selected for T { fn selected(value: T) -> UInt8 { let _ = borrow value; 1 } }
         \\trait Permitted {}
         \\struct Box[T] { value: T }
-        \\impl[T: Permitted] Selected for Box[T] { fn selected(_value: Box[T]) -> UInt8 { 2 } }
+        \\impl[T: Permitted] Selected for Box[T] { fn selected(value: Box[T]) -> UInt8 { let _ = borrow value; 2 } }
         \\fn main() -> UInt8 {
         \\    let value: Box[Bool] = .{ value = false }
         \\    Selected.selected(value)
@@ -49224,7 +49224,7 @@ test "default implementations do not equate an open associated query with its re
         \\trait Queryable { type Query; fn accepts(value: Self, query: Self.Query) -> Bool }
         \\default impl[T] Queryable for T {
         \\    type Query = T
-        \\    fn accepts(_value: T, _query: T) -> Bool { true }
+        \\    fn accepts(value: T, query: T) -> Bool { let _ = borrow value; let _ = borrow query; true }
         \\}
         \\fn same[T: Queryable](value: T) -> Bool { Queryable.accepts(value, value) }
         \\fn main() -> UInt8 { if same(false) { 0 } else { 1 } }
@@ -49236,9 +49236,9 @@ test "default implementations cannot discharge cyclic ordinary requirements" {
     const cases = [_][]const u8{
         \\trait Selected { fn selected(self: Self) -> UInt8 }
         \\struct Box[T] { value: T }
-        \\default impl[T] Selected for T { fn selected(_self: T) -> UInt8 { 1 } }
+        \\default impl[T] Selected for T { fn selected(self: T) -> UInt8 { let _ = borrow self; 1 } }
         \\impl[T] Selected for Box[T] where Box[T]: Selected {
-        \\    fn selected(_self: Box[T]) -> UInt8 { 2 }
+        \\    fn selected(self: Box[T]) -> UInt8 { let _ = borrow self; 2 }
         \\}
         \\fn main() -> UInt8 {
         \\    let value: Box[Bool] = .{ value = false }
@@ -49248,9 +49248,9 @@ test "default implementations cannot discharge cyclic ordinary requirements" {
         \\trait Selected { fn selected(self: Self) -> UInt8 }
         \\trait Required {}
         \\struct Box[T] { value: T }
-        \\default impl[T] Selected for T { fn selected(_self: T) -> UInt8 { 1 } }
+        \\default impl[T] Selected for T { fn selected(self: T) -> UInt8 { let _ = borrow self; 1 } }
         \\impl[T] Selected for Box[T] where Box[T]: Required {
-        \\    fn selected(_self: Box[T]) -> UInt8 { 2 }
+        \\    fn selected(self: Box[T]) -> UInt8 { let _ = borrow self; 2 }
         \\}
         \\impl[T] Required for Box[T] where Box[T]: Selected {}
         \\fn main() -> UInt8 {
