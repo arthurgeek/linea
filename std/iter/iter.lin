@@ -1715,7 +1715,7 @@ impl[I, U, F] Map[I, U, F] {
     // with any state it gathered, as a pair. Neither is discarded or settled.
     // State a callback updates belongs outside the adapter, lent to it with
     // an `inout` capture.
-    pub fn into_parts(sink self: Self) -> (I, F) where carries(._0: self.iterator), carries(._1: self.transform) {
+    pub fn into_parts(sink self: Self) -> (I, F) where carries(.0: self.iterator), carries(.1: self.transform) {
         let Map { iterator, transform } = self
         (iterator, transform)
     }
@@ -1874,7 +1874,7 @@ impl[I, U, F] FilterMap[I, U, F] {
     // with any state it gathered, as a pair. Neither is discarded or settled.
     // State a callback updates belongs outside the adapter, lent to it with
     // an `inout` capture.
-    pub fn into_parts(sink self: Self) -> (I, F) where carries(._0: self.iterator), carries(._1: self.transform) {
+    pub fn into_parts(sink self: Self) -> (I, F) where carries(.0: self.iterator), carries(.1: self.transform) {
         let FilterMap { iterator, transform } = self
         (iterator, transform)
     }
@@ -2013,7 +2013,7 @@ impl[
 impl[I, F] Filter[I, F] {
     // Recover the source iterator, as far as it advanced, and the predicate
     // with any state it gathered, as a pair. Neither is discarded or settled.
-    pub fn into_parts(sink self: Self) -> (I, F) where carries(._0: self.iterator), carries(._1: self.predicate) {
+    pub fn into_parts(sink self: Self) -> (I, F) where carries(.0: self.iterator), carries(.1: self.predicate) {
         let Filter { iterator, predicate } = self
         (iterator, predicate)
     }
@@ -2121,7 +2121,7 @@ where A.Item: Discardable {
 impl[A, B] Zip[A, B] {
     // Recover both sources, as far as each advanced, as a pair. Neither is
     // discarded or settled.
-    pub fn into_parts(sink self: Self) -> (A, B) where carries(._0: self.first), carries(._1: self.second) {
+    pub fn into_parts(sink self: Self) -> (A, B) where carries(.0: self.first), carries(.1: self.second) {
         let Zip { first, second } = self
         (first, second)
     }
@@ -2472,7 +2472,7 @@ test "chain asks an ended first sequence nothing more" {
 impl[A, B] Chain[A, B] {
     // Recover both sources, as far as each advanced, as a pair. Neither is
     // discarded or settled.
-    pub fn into_parts(sink self: Self) -> (A, B) where carries(._0: self.first), carries(._1: self.second) {
+    pub fn into_parts(sink self: Self) -> (A, B) where carries(.0: self.first), carries(.1: self.second) {
         let Chain { first, second, first_done: _ } = self
         (first, second)
     }
@@ -2619,7 +2619,7 @@ impl[I: Iterator] Peekable[I] {
     // Recover the source iterator, as far as it advanced, and the item a
     // `peek` took from it but nothing has taken yet. Neither is discarded or
     // settled, so this is how a peekable over linear items ends.
-    pub fn into_parts(sink self: Self) -> (I, Option[I.Item]) where carries(._0: self.iterator), carries(._1: self.held) {
+    pub fn into_parts(sink self: Self) -> (I, Option[I.Item]) where carries(.0: self.iterator), carries(.1: self.held) {
         let Peekable { iterator, held, ended: _ } = self
         (iterator, held)
     }
@@ -2673,7 +2673,7 @@ impl[
 impl[I, S, U, F] Scan[I, S, U, F] {
     // Recover the source iterator, as far as it advanced, the running state
     // and the step, as a triple. None is discarded or settled.
-    pub fn into_parts(sink self: Self) -> (I, S, F) where carries(._0: self.iterator), carries(._1: self.state), carries(._2: self.step) {
+    pub fn into_parts(sink self: Self) -> (I, S, F) where carries(.0: self.iterator), carries(.1: self.state), carries(.2: self.step) {
         let Scan { iterator, state, step } = self
         (iterator, state, step)
     }

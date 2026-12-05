@@ -9132,10 +9132,10 @@ test "simd returned components preserve independent generic argument positions" 
         \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
         \\    let forward = independent(requested, plain)
         \\    let reverse = independent(plain, requested)
-        \\    let forward_first = forward._0 + forward._0
-        \\    let forward_second = forward._1 + forward._1
-        \\    let reverse_first = reverse._0 + reverse._0
-        \\    let reverse_second = reverse._1 + reverse._1
+        \\    let forward_first = forward.0 + forward.0
+        \\    let forward_second = forward.1 + forward.1
+        \\    let reverse_first = reverse.0 + reverse.0
+        \\    let reverse_second = reverse.1 + reverse.1
         \\    UInt8(forward_first[0] + forward_second[0] + reverse_first[0] + reverse_second[0])
         \\}
     );
@@ -9184,8 +9184,8 @@ test "simd component inputs specialize unchanged ordinary tuple parameters indep
     var sink = Sink.init(gpa);
     var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
         \\fn components(pair: ([Float32; 4], [Float32; 4])) -> Float32 {
-        \\    let first = pair._0 + pair._0
-        \\    let second = pair._1 + pair._1
+        \\    let first = pair.0 + pair.0
+        \\    let second = pair.1 + pair.1
         \\    first[0] + second[0]
         \\}
         \\fn main() -> UInt8 {

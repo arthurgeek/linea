@@ -28926,7 +28926,8 @@ const Checker = struct {
         // A `.` with nothing after it. The parser said so where the name
         // belongs, and naming the token that stands there as a field nobody
         // declared would describe one mistake twice.
-        if (self.ast.tokenTag(self.ast.exprMain(id)) != .identifier) {
+        const selector = self.ast.tokenTag(self.ast.exprMain(id));
+        if (selector != .identifier and selector != .int_literal) {
             return try self.record(id, .poison);
         }
 
@@ -42660,7 +42661,7 @@ fn typingAsPrelude(gpa: std.mem.Allocator, text: []const u8, sink: *Sink) !struc
 
 const own_tuple2 =
     \\@copyable
-    \\pub struct Tuple2[A, B] { _0: A, _1: B }
+    \\pub struct Tuple2[A, B] { 0: A, 1: B }
     \\
 ;
 

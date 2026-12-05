@@ -2135,7 +2135,7 @@ Some operations hand a closure a pair: `enumerate` pairs each item with its
 position, and `zip` pairs the items of two sequences
 ([Iterating](05-iterating.md#pairs-from-enumerate-and-zip)). A lambda's
 parameter may be a tuple pattern, `(i, x)`, which names both halves where the
-closure begins, instead of a name followed by `._0` and `._1` in the body:
+closure begins, instead of a name followed by `.0` and `.1` in the body:
 
 ```linea
 import std.io

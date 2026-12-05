@@ -1,10 +1,10 @@
 // A `carries` contract names a tuple component by its position, so each
 // component may hold the borrow of the parameter its path names.
-fn pick(a: borrow UInt8, b: borrow UInt8) -> (borrow UInt8, borrow UInt8) where carries(._0: a), carries(._1: b) {
+fn pick(a: borrow UInt8, b: borrow UInt8) -> (borrow UInt8, borrow UInt8) where carries(.0: a), carries(.1: b) {
     (copy(a), copy(b))
 }
 
-fn observed(x: borrow UInt8) -> (borrow UInt8, UInt8) where carries(._0: x) {
+fn observed(x: borrow UInt8) -> (borrow UInt8, UInt8) where carries(.0: x) {
     (copy(x), 1)
 }
 

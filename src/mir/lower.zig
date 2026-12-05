@@ -7180,7 +7180,7 @@ test "a tuple literal writes each component through its field address" {
 
     var module = try lowerSourceAsPrelude(gpa,
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
+        \\pub struct Tuple2[A, B] { 0: A, 1: B }
         \\fn main() -> UInt8 {
         \\    let pair: (UInt8, UInt8) = (1, 2)
         \\    let (a, b) = pair
@@ -7188,7 +7188,7 @@ test "a tuple literal writes each component through its field address" {
         \\}
     );
     defer module.deinit(gpa);
-    // The literal writes `_0` and `_1` through one field address each, the
+    // The literal writes `0` and `1` through one field address each, the
     // pattern reads them back through two more, and nothing is poisoned.
     var field_addresses: usize = 0;
     for (module.functions) |function| {
@@ -7207,8 +7207,8 @@ test "a tuple pattern binds each component by position" {
 
     var module = try lowerSourceAsPrelude(gpa,
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
-        \\fn pair() -> (UInt8, UInt8) { Tuple2[UInt8, UInt8] { _0 = 1, _1 = 2 } }
+        \\pub struct Tuple2[A, B] { 0: A, 1: B }
+        \\fn pair() -> (UInt8, UInt8) { (1, 2) }
         \\fn main() -> UInt8 {
         \\    let (a, b) = pair()
         \\    a + b
@@ -7235,7 +7235,7 @@ test "a lambda parameter's tuple pattern is taken apart where the closure begins
 
     var module = try lowerSourceAsPrelude(gpa,
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
+        \\pub struct Tuple2[A, B] { 0: A, 1: B }
         \\fn apply[F: fn(read pair: (UInt8, UInt8)) -> UInt8](pair: (UInt8, UInt8), take: F) -> UInt8 {
         \\    take(pair)
         \\}
@@ -9220,7 +9220,7 @@ test "precondition scalar pattern binders retain their existing entry slots" {
     const gpa = arena.allocator();
     var module = try lowerSourceAsPrelude(gpa,
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
+        \\pub struct Tuple2[A, B] { 0: A, 1: B }
         \\fn bounded(pair (active, lanes): (UInt64, UInt64)) -> Bool
         \\where requires(active <= lanes) { active <= lanes }
         \\fn main() -> UInt8 { if bounded(pair: (2, 3)) { 0 } else { 1 } }

@@ -1,6 +1,6 @@
 # 199. Tuple syntax denotes a positional aggregate whose identity is a prelude declaration
 
-Status: Accepted — 2026-10-04
+Status: Accepted — 2026-10-04. Field spelling superseded by [0330](0330-tuple-components-use-numeric-selectors.md).
 
 Builds on [0060](0060-a-library-declaration-is-named-through-the-prelude.md),
 [0129](0129-struct-destructuring-may-infer-its-type.md),

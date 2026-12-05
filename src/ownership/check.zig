@@ -1143,7 +1143,7 @@ const Checker = struct {
     }
 
     /// Where a part a nested pattern stands at sits, from the outermost
-    /// pattern inwards: "component `_1`, then what `Some` carries". A
+    /// pattern inwards: "component at index 1, then what `Some` carries". A
     /// variant's step reads as it does alone, so `Some(_)` and `(n, Some(_))`
     /// describe the payload in the same words. Bounded by the pattern's
     /// depth.
@@ -1161,7 +1161,7 @@ const Checker = struct {
                 if (p.node == at) break p;
             } else unreachable;
             try steps.append(arena, switch (self.ast.patternForm(parent)) {
-                .tuple => try std.fmt.allocPrint(arena, "component `_{d}`", .{found.index}),
+                .tuple => try std.fmt.allocPrint(arena, "component at index {d}", .{found.index}),
                 .struct_ => try std.fmt.allocPrint(arena, "field `{s}`", .{self.ast.tokenText(self.ast.exprMain(found.label))}),
                 .call => blk: {
                     const name = self.ast.tokenText(self.ast.exprMain(self.ast.call(parent).callee));

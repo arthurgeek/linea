@@ -3311,7 +3311,7 @@ test "a walk's tuple pattern binds each component, owned or lent" {
     // declared here.
     const source: Source = .{ .path = "case.lin", .text =
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
+        \\pub struct Tuple2[A, B] { 0: A, 1: B }
         \\
         \\fn main() -> UInt8 {
         \\    let pairs = [(UInt8(1), UInt8(2))]
@@ -3335,8 +3335,8 @@ test "a walk's tuple pattern binds each component, owned or lent" {
     defer cfg.deinit(testing.allocator);
 
     const expected = [_]struct { name: []const u8, tag: cfg_mod.Op.Tag, field: ?[]const u8 }{
-        .{ .name = "taken", .tag = .init, .field = "_0" },
-        .{ .name = "other", .tag = .init, .field = "_1" },
+        .{ .name = "taken", .tag = .init, .field = "0" },
+        .{ .name = "other", .tag = .init, .field = "1" },
         .{ .name = "seen", .tag = .lent, .field = null },
         .{ .name = "also", .tag = .lent, .field = null },
     };
@@ -3374,7 +3374,7 @@ test "a lambda parameter's tuple pattern binds each component under the paramete
     var interner: Interner = .empty;
     const source: Source = .{ .path = "case.lin", .text =
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
+        \\pub struct Tuple2[A, B] { 0: A, 1: B }
         \\
         \\fn owned[F: fn(sink pair: (UInt8, UInt8)) -> UInt8](sink pair: (UInt8, UInt8), take: F) -> UInt8 {
         \\    take(pair)
@@ -3398,10 +3398,10 @@ test "a lambda parameter's tuple pattern binds each component under the paramete
     defer cfg.deinit(testing.allocator);
 
     const expected = [_]struct { name: []const u8, tag: cfg_mod.Op.Tag, field: []const u8 }{
-        .{ .name = "taken", .tag = .init, .field = "_0" },
-        .{ .name = "other", .tag = .init, .field = "_1" },
-        .{ .name = "seen", .tag = .lent, .field = "_0" },
-        .{ .name = "also", .tag = .lent, .field = "_1" },
+        .{ .name = "taken", .tag = .init, .field = "0" },
+        .{ .name = "other", .tag = .init, .field = "1" },
+        .{ .name = "seen", .tag = .lent, .field = "0" },
+        .{ .name = "also", .tag = .lent, .field = "1" },
     };
     for (expected) |want| {
         var found = BindingId.none;

@@ -599,7 +599,7 @@ jam costs 40 cents
 ```
 
 `(i, item)` names the position and the item where the loop begins, with no
-`.0` or `._1` in the body. The items here come from slices, so each one is a
+`.0` or `.1` in the body. The items here come from slices, so each one is a
 view of a `Str` in the array, and `*item` reads the text it points at, just as
 `*cents` read a number in the chains above.
 

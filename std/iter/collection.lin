@@ -299,8 +299,8 @@ test "unzip hands back the refused pair and the pairs before it" {
     }
     testing.assert(report.is_some(), "an arena too small for every half accepted them all")?
     let (held, refused, reason) = report.unwrap()
-    testing.assert_eq(held._0, held._1, "the vectors hold different numbers of halves after a refusal")?
-    testing.assert_eq(refused, (held._0 + 1, held._0 + 11), "the failure holds a pair other than the refused one")?
+    testing.assert_eq(held.0, held.1, "the vectors hold different numbers of halves after a refusal")?
+    testing.assert_eq(refused, (held.0 + 1, held.0 + 11), "the failure holds a pair other than the refused one")?
     testing.assert_eq(reason, mem.Oom.Exhausted, "the failure lost the allocator's reason")?
 }
 

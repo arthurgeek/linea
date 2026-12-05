@@ -5,6 +5,6 @@ struct T { n: UInt8 }
 fn main() -> UInt8 {
     var place: (T, T) = (.{ n = 1 }, .{ n = 2 })
     let read (a, _b) = place
-    place._1 = .{ n = 5 }
+    place.1 = .{ n = 5 }
     a.n - 1
 }

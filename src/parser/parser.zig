@@ -3262,7 +3262,10 @@ const Parser = struct {
                 if (try self.stepOverTypeIntruders(.s_struct, "a struct holds its fields, and `impl Name { .. }` holds what it can do")) continue;
                 if (self.cursor.at(.r_brace)) break;
 
-                const fname = try self.expectName(.s_field, "expected a field name", "a field is a name and a type");
+                const fname = if (self.cursor.at(.int_literal) and self.cursor.textOf(before).len == 1)
+                    self.cursor.advance()
+                else
+                    try self.expectName(.s_field, "expected a field name", "a field is a name and a type");
                 if (fname == .none) {} else if (self.cursor.eat(.colon) == null) {
                     try self.reportAt(.s_field, self.cursor.current(), "expected `:`", "a field is always annotated");
                 } else {
@@ -3271,7 +3274,7 @@ const Parser = struct {
                         const written = try self.parseWrittenType();
                         // A keyword taken in the field's name declares no
                         // field, so no literal is asked to give it a value.
-                        if (self.cursor.tags[fname.index()] == .identifier) try self.builder.addField(.{
+                        if (isFieldName(self.cursor.tags[fname.index()])) try self.builder.addField(.{
                             .name = fname,
                             .written = written,
                             .type_end = self.justPassed(),
@@ -4068,10 +4071,10 @@ const Parser = struct {
         return .{ .start = self.cursor.spanAt(first).start, .end = self.cursor.spanAt(self.cursor.previousToken()).end };
     }
 
-    fn parseContractPath(self: *Parser) !node.ContractPath {
+    fn parseContractPath(self: *Parser, is_result: bool) !node.ContractPath {
         const start = self.cursor.current();
         const first: u32 = @intCast(self.builder.contract_steps.items.len);
-        const parsed = try self.parseContractProjection();
+        const parsed = try self.parseContractProjection(is_result);
         return .{
             .written = .{ .start = start, .end = parsed.end },
             .root = parsed.root,
@@ -4083,7 +4086,7 @@ const Parser = struct {
 
     /// Prefix dereferences follow their operand's postfix fields in the settled
     /// path. Parentheses retain their spelling without creating value expressions.
-    fn parseContractProjection(self: *Parser) std.mem.Allocator.Error!ContractProjection {
+    fn parseContractProjection(self: *Parser, is_result: bool) std.mem.Allocator.Error!ContractProjection {
         const start = self.cursor.current();
         if (self.atNestingLimit()) {
             try self.refuseToDescend(start, "this contract path nests too deeply");
@@ -4094,12 +4097,12 @@ const Parser = struct {
         defer self.depth -= 1;
 
         if (self.cursor.eat(.star)) |at| {
-            const operand = try self.parseContractProjection();
+            const operand = try self.parseContractProjection(is_result);
             try self.builder.contract_steps.append(self.gpa, .{ .dereference = at });
             return operand;
         }
         var parsed: ContractProjection = if (self.cursor.eat(.l_paren) != null) grouped: {
-            var inner = try self.parseContractProjection();
+            var inner = try self.parseContractProjection(is_result);
             if (self.cursor.eat(.r_paren)) |close| {
                 inner.end = TokenId.at(close.index() + 1);
             } else {
@@ -4107,7 +4110,7 @@ const Parser = struct {
             }
             break :grouped inner;
         } else named: {
-            const head = self.cursor.eat(.identifier) orelse {
+            const head = (if (is_result) self.eatFieldName() else self.cursor.eat(.identifier)) orelse {
                 try self.reportAt(.s_name, start, "expected a parameter name", "a contract names a parameter or its projections");
                 return .{ .root = .none, .end = start };
             };
@@ -4115,7 +4118,7 @@ const Parser = struct {
         };
         while (self.cursor.eat(.dot) != null) {
             const at = self.cursor.current();
-            const field = self.cursor.eat(.identifier) orelse {
+            const field = self.eatFieldName() orelse {
                 try self.reportAt(.s_name, at, "expected a field name", "a contract path names a field after the dot");
                 break;
             };
@@ -4123,6 +4126,14 @@ const Parser = struct {
             parsed.end = TokenId.at(field.index() + 1);
         }
         return parsed;
+    }
+
+    fn isFieldName(tag: Tag) bool {
+        return tag == .identifier or tag == .int_literal;
+    }
+
+    fn eatFieldName(self: *Parser) ?TokenId {
+        return if (isFieldName(self.cursor.peek())) self.cursor.advance() else null;
     }
 
     fn atContract(self: *const Parser) bool {
@@ -4150,14 +4161,14 @@ const Parser = struct {
         }
         var target: node.ContractPath = .empty;
         if (kind != .retains and self.cursor.eat(.dot) != null) {
-            target = try self.parseContractPath();
+            target = try self.parseContractPath(true);
             if (self.cursor.eat(.colon) == null) {
                 try self.reportAt(.s_type, self.cursor.current(), "expected `:`", "a result target precedes its sources");
             }
         }
         var destination: node.ContractPath = .empty;
         if (kind == .retains) {
-            destination = try self.parseContractPath();
+            destination = try self.parseContractPath(false);
             if (self.cursor.eat(.colon) == null) {
                 try self.reportAt(.s_type, self.cursor.current(), "expected `:`", "retention names a destination before its sources");
             }
@@ -4165,7 +4176,7 @@ const Parser = struct {
         const source_start = contracts.items.len;
         while (!self.cursor.atEnd() and !self.cursor.at(.r_paren)) {
             const borrows_source = kind == .retains and self.cursor.eat(.keyword_borrow) != null;
-            const source = try self.parseContractPath();
+            const source = try self.parseContractPath(false);
             try contracts.append(self.gpa, .{ .kind = kind, .at = at, .source = source, .target = target, .destination = destination, .borrows_source = borrows_source });
             if (self.cursor.eat(.comma) == null) break;
         }
@@ -7405,8 +7416,9 @@ const Parser = struct {
                 const dot = self.cursor.current();
                 _ = self.cursor.advance();
                 const name = self.cursor.current();
-                const named = self.cursor.eat(.identifier) != null;
-                path = path and named;
+                const is_identifier = self.cursor.at(.identifier);
+                const named = self.eatFieldName() != null;
+                path = path and is_identifier;
                 if (!named) {
                     try self.reportAt(.s_name, name, "expected a name after `.`", "a `.` selects a part");
                 }

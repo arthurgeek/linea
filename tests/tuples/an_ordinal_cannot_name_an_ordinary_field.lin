@@ -1,0 +1,5 @@
+struct Point { 0: UInt8, y: UInt8 }
+
+fn main() -> UInt8 {
+    0
+}

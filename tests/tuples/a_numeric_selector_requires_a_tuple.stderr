@@ -1,0 +1,5 @@
+error[T-UnknownField]: `Point` has no field `0`
+ --> tests/tuples/a_numeric_selector_requires_a_tuple.lin:5:5
+  |
+5 |     point.0
+  |     ^^^^^^^ not a field of this value

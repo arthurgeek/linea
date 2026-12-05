@@ -1424,9 +1424,9 @@ fn main() -> Result[UInt8, io.IoError] {
     // `let (lo, hi)` takes the pair apart into two bindings.
     let (lo, hi) = bounds(prices)
     io.println("Prices run from {lo} to {hi} cents.")?
-    // A pair is also one value; `._0` and `._1` name its components.
+    // A pair is also one value; `.0` and `.1` name its components.
     let range = bounds(prices)
-    io.println("The dearest price is {range._1} cents.")?
+    io.println("The dearest price is {range.1} cents.")?
     .Ok(0)
 }
 ```
@@ -1437,8 +1437,8 @@ The dearest price is 1200 cents.
 ```
 
 `let (lo, hi) = bounds(prices)` takes the pair apart into two bindings, one for
-each component. A tuple that stays whole is one value, and `range._0`,
-`range._1` name its components by position, counting from zero.
+each component. A tuple that stays whole is one value, and `range.0`,
+`range.1` name its components by position, counting from zero.
 [Iterating](05-iterating.md#pairs-from-enumerate-and-zip) takes pairs apart in
 a `for`, [Calling things](02-calling-things.md#a-parameter-that-takes-a-pair-apart)
 in a function's or a lambda's parameters, and [Patterns inside patterns](#patterns-inside-patterns)

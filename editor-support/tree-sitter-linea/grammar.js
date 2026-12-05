@@ -295,7 +295,7 @@ module.exports = grammar({
 
     field: $ => seq(
       optional($.visibility),
-      field('name', $.identifier),
+      field('name', choice($.identifier, $.integer_literal)),
       ':',
       field('type', $._type),
     ),
@@ -671,12 +671,12 @@ module.exports = grammar({
       seq('retains', '(', $.source_path, ':', commaSep1(seq(optional('borrow'), $.source_path)), ')'),
     ),
 
-    result_path: $ => seq('.', $.source_path),
+    result_path: $ => seq('.', choice($.source_path, seq($.integer_literal, repeat(seq('.', choice($.identifier, $.integer_literal)))))),
 
     source_path: $ => seq(
       repeat('*'),
       choice($.identifier, seq('(', $.source_path, ')')),
-      repeat(seq('.', $.identifier)),
+      repeat(seq('.', choice($.identifier, $.integer_literal))),
     ),
 
     callable_type: $ => prec.dynamic(1, seq(
@@ -964,13 +964,13 @@ module.exports = grammar({
 
     named_argument: $ => seq(field('name', $.identifier), ':', field('value', $._expression)),
 
-    // A line opening with `.` and a lowercase name continues the expression
+    // A line opening with `.` and a lowercase name or ordinal continues the expression
     // above, as the compiler reads it, so a chain may put each selection on
     // a line of its own. Whitespace is ignored here, which already reads it.
     field_expression: $ => prec(11, seq(
       $._expression,
       '.',
-      field('field', $.identifier),
+      field('field', choice($.identifier, $.integer_literal)),
     )),
     reflection_root: _ => 'reflect',
     borrow_expression: $ => prec.right(9, seq('borrow', $._expression)),

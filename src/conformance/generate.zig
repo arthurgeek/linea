@@ -170,7 +170,7 @@ comptime {
 
 const typed_bindings = [_]TypedBinding{
     .{ .written = "[UInt8; 2]", .one = "[1, 2]", .other = "[3, 4]", .reads_after = "[0]", .other_reads = 3 },
-    .{ .written = "(UInt8, Bool)", .one = "(UInt8(1), true)", .other = "(UInt8(2), false)", .reads_after = "._0" },
+    .{ .written = "(UInt8, Bool)", .one = "(UInt8(1), true)", .other = "(UInt8(2), false)", .reads_after = ".0" },
     .{
         .written = "Option[UInt8]",
         .one = ".Some(1)",

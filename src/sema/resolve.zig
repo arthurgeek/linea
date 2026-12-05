@@ -8738,7 +8738,7 @@ const Resolver = struct {
         const gpa = arena.allocator();
         for ([_][]const u8{ "(UInt8)", "(UInt8,)", "(UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8)" }) |head| {
             const text = try std.fmt.allocPrint(gpa, "trait Show {{}}\nimpl Show for {s} {{}}\nfn main() -> UInt8 {{ 0 }}\n", .{head});
-            const result = try resolveWithPrelude(gpa, text, "pub struct Tuple2[A, B] { _0: A, _1: B }\n");
+            const result = try resolveWithPrelude(gpa, text, "pub struct Tuple2[A, B] { 0: A, 1: B }\n");
             try testing.expectEqual(@as(u32, 1), result.errors);
             try testing.expectEqual(@as(u32, 0), result.undefined);
         }
@@ -8749,7 +8749,7 @@ const Resolver = struct {
             \\impl Show for (UInt8, Bool, UInt16) {}
             \\fn main() -> UInt8 { 0 }
             \\
-        , "pub struct Tuple2[A, B] { _0: A, _1: B }\n");
+        , "pub struct Tuple2[A, B] { 0: A, 1: B }\n");
         try testing.expectEqual(@as(u32, 1), unpublished.undefined);
     }
 
@@ -9409,7 +9409,7 @@ const Resolver = struct {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
-        const prelude = "pub struct Tuple2[A, B] { _0: A, _1: B }\n";
+        const prelude = "pub struct Tuple2[A, B] { 0: A, 1: B }\n";
 
         // The two spellings of one trait argument.
         const argument = try resolveWithPrelude(gpa,
@@ -12908,7 +12908,16 @@ const Resolver = struct {
                     var elements = source.pathElements(d);
                     while (elements.next()) |element| try checks.name(element, .module, .none);
                 },
-                .struct_ => for (source.declFields(d)) |f| try checks.name(f.name, .field, .{ .list = .{ .decl = d, .of = .fields } }),
+                .struct_ => for (source.declFields(d), 0..) |f, i_field| {
+                    if (source.tokenTag(f.name) == .int_literal) {
+                        const spelling = source.tokenText(f.name);
+                        const ordinal = spelling.len == 1 and spelling[0] - '0' == i_field;
+                        if (!ordinal or std.mem.indexOfScalar(DeclId, &self.tuple_decls, d) == null)
+                            try self.sink.addError(.s_field, source.fileOf(f.name), source.tokenSpan(f.name), "only a tuple can declare a numeric component", "an ordinary field needs a name");
+                    } else {
+                        try checks.name(f.name, .field, .{ .list = .{ .decl = d, .of = .fields } });
+                    }
+                },
                 .enum_ => for (source.declVariants(d)) |v| try checks.name(v.name, .variant, .{ .list = .{ .decl = d, .of = .variants } }),
                 else => {},
             }

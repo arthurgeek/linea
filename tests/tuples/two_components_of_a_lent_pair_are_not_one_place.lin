@@ -13,5 +13,5 @@ fn main() -> UInt8 {
     for inout (first, _second) in pairs {
         add_into(&first, &first)
     }
-    pairs[0]._0
+    pairs[0].0
 }

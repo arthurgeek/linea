@@ -4801,18 +4801,21 @@ supplies a value, the loop has type `Option[E]`: exhaustion produces `None`, and
 loop rule. The body is evaluated for its effect under [T-Discard].
 
 **[T-Tuple]** `(A, B)` is a positional aggregate whose identity is the
-prelude's `Tuple2[A, B]`, a `@copyable` struct whose fields are `_0: A` and
-`_1: B`, and likewise through `Tuple8`; `(A, B)` is the canonical spelling. Two
+prelude's `Tuple2[A, B]`, likewise through `Tuple8`. The canonical type
+spelling is `(A, B)` and its values are built with positional literals
+such as `(a, b)`. Two
 tuple types are one type exactly when their components are, in order. A
 literal's components take the expected tuple's component types where one is
 expected, and otherwise their own. A tuple's copyability, discardability and
 settlement are those of its components under [O-Universe]: copyable where every
-component is, linear where any is. A component is selected by its field name,
-`t._0`, and follows every rule a field follows. A tuple pattern binds each
+component is, linear where any is. Select a component with its decimal position after a dot, such as `t.0`
+or `t.1`. Indices start at zero. A component follows the same place and
+ownership rules as a field, and a contract can name it with the same
+selector. A tuple pattern binds each
 component by position to a name or `_`, must name exactly as many as the tuple
 has ([T-Arity]), and consumes or lends the whole value as a struct pattern does;
 a component bound to `_` is not settled by the pattern, so a linear one is
-[O-Leak], reported by its component name; in a `match` the pattern is one
+[O-Leak], reported by its position or field name; in a `match` the pattern is one
 irrefutable arm. A tuple implements `Equatable`, `Equivalent`, `Comparable`,
 `Ordered`, `Hash`, `Default` and `Release` wherever every component does,
 through the standard library's derives, comparing, hashing and defaulting
@@ -6539,7 +6542,7 @@ is allowed.
 The overlap relation is the same as [N-Aliased]. That rule compares places passed
 to one call; [O-Lent] compares an operation's place with places lent by enclosing
 constructs. A `match read` binder names the part selected by its pattern,
-allowing writes to disjoint parts: `pair._1 = 7` beside a binder of
+allowing writes to disjoint parts: `pair.1 = 7` beside a binder of
 `(Some(first), _)` writes a part the binder does not name. A walk's element is a
 position not known statically, so the check conservatively treats it as every
 position in the container, and any write to those positions overlaps it; a
