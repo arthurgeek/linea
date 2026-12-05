@@ -6,7 +6,7 @@ pub fn pair(sink p: (Nothing, UInt8)) -> UInt8 {
     match p {}
 }
 
-fn _number(n: UInt8) -> UInt8 {
+pub fn number(n: UInt8) -> UInt8 {
     match n {}
 }
 

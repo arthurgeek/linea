@@ -1,4 +1,4 @@
-fn _negative[T: Integer]() -> T {
+pub fn negative[T: Integer]() -> T {
     let value: T = -1
     value
 }

@@ -7,6 +7,6 @@ impl tensor.DeviceMapBody for Custom {}
 impl tensor.DeviceBinaryBody for Custom {}
 
 fn main() -> UInt8 {
-    let _custom = Custom {}
+    let _ = Custom {}
     0
 }

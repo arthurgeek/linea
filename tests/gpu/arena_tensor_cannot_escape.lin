@@ -8,6 +8,6 @@ fn escape(device: gpu.Device) -> tensor.Matrix[Float32, gpu.ArenaStorage] {
 
 fn main() -> UInt8 {
     defer let device = gpu.Device.open().unwrap()
-    let _value = escape(device)
+    let _ = escape(device)
     0
 }

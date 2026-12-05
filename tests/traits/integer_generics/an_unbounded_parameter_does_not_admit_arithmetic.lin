@@ -1,4 +1,4 @@
-fn _sum[T](left: T, right: T) -> T where carries() {
+pub fn sum[T](left: T, right: T) -> T where carries() {
     left + right
 }
 

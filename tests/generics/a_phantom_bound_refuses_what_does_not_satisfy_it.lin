@@ -32,7 +32,7 @@ struct Held[phantom A: Source] {
 
 // Written in a signature, which is where a reader meets a type they cannot
 // have. Nothing is constructed: what is refused is the type itself.
-fn _refused(h: Held[UInt8]) -> UInt64 {
+pub fn refused(h: Held[UInt8]) -> UInt64 {
     let _ = borrow h
     0
 }

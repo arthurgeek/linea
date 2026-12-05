@@ -1,10 +1,10 @@
 error[M-Opaque]: `DeviceAdmission` is opaque outside `tensor`
- --> tests/tensor/admission_witness_is_opaque.lin:8:37
+ --> tests/tensor/admission_witness_is_opaque.lin:8:28
   |
-8 |     let _admission = body.admit_map(.{})
-  |                                     ^^^ only its own module can build one
+8 |     let _ = body.admit_map(.{})
+  |                            ^^^ only its own module can build one
 error[M-Opaque]: `DeviceAdmission` is opaque outside `tensor`
-  --> tests/tensor/admission_witness_is_opaque.lin:16:40
+  --> tests/tensor/admission_witness_is_opaque.lin:16:31
    |
-16 |     let _admission = body.admit_binary(.{})
-   |                                        ^^^ only its own module can build one
+16 |     let _ = body.admit_binary(.{})
+   |                               ^^^ only its own module can build one

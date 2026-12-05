@@ -31,7 +31,7 @@ impl Handler for Echo {
 }
 
 fn main() -> UInt8 {
-    let _fixed = io.println(Fixed {}.handle(Request { name = "world" }))
-    let _echoed = io.println(Echo {}.handle(Request { name = "world" }))
+    match io.println(Fixed {}.handle(Request { name = "world" })) { _ => {} }
+    match io.println(Echo {}.handle(Request { name = "world" })) { _ => {} }
     0
 }

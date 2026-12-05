@@ -11,7 +11,7 @@ fn main() -> UInt8 {
     defer let arena = gpu.Arena.open(device, 65536).unwrap()
     let handle = arena.handle()
     let body = sink [sink handle] |sink me: Chan[End]| {
-        let _value = tensor.matrix_in(handle, [[Float32(1.0)]]).unwrap()
+        let _ = tensor.matrix_in(handle, [[Float32(1.0)]]).unwrap()
         me.close()
     }
     let slot = task.prepare(body).unwrap()

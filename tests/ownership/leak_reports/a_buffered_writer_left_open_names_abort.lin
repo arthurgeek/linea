@@ -6,7 +6,8 @@ import std.io
 fn main() -> UInt8 {
     match io.BufferedWriter.open(capacity: 64, writer: io.stdout()) {
         Ok(output) => {
-            let _kept = output
+            let kept = output
+            let _ = borrow kept
             0
         },
         Err(_) => 1,

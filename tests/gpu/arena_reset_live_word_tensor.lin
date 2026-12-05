@@ -11,6 +11,6 @@ fn main() -> UInt8 {
     let value = tensor.matrix_in(arena.handle(), [[Float32(1.0)]]).unwrap()
     let words = gpu.zip_with(value, value, pair).unwrap()
     &arena.reset().unwrap()
-    let _dimensions = words.dimensions()
+    let _ = words.dimensions()
     0
 }

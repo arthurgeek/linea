@@ -3,7 +3,7 @@ program decls=5
     in HasCallable
     requires fn(read value: UInt8) -> UInt8
   decl trait_ "HasCallable" tokens 0..16
-  decl function "_needs_callable" tokens 16..43
+  decl function "needs_callable" tokens 16..43
     type param "F" : fn(read value: UInt8) -> UInt8
     param read "value" : F
     expr %2 block tokens 36..43
@@ -20,7 +20,7 @@ program decls=5
         expr %4 borrow tokens 81..83
           expr %3 name_ref tokens 82..83 "callback"
       expr %7 call tokens 83..87
-        expr %5 name_ref tokens 83..84 "_needs_callable"
+        expr %5 name_ref tokens 83..84 "needs_callable"
         expr %6 name_ref tokens 85..86 "value"
   decl function "main" tokens 88..97
     returns UInt8

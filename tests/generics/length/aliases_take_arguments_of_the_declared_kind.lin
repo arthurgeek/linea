@@ -2,7 +2,7 @@
 alias Block[let n: UInt64] = [UInt8; n]
 alias Element[T] = T
 
-fn _wrong_length(_: Block[Bool]) {}
+pub fn wrong_length(_: Block[Bool]) {}
 
 fn _wrong_type(_: Element[2]) {}
 

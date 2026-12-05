@@ -5,7 +5,7 @@ trait Scale[T = UInt8] {
     fn scale(self: Self, by: T) -> UInt8
 }
 
-fn _go[S: Scale + Scale[UInt16]](s: S) -> UInt8 {
+pub fn go[S: Scale + Scale[UInt16]](s: S) -> UInt8 {
     s.scale(UInt8(1))
 }
 

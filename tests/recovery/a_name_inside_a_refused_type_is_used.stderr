@@ -1,5 +1,5 @@
 error[S-Nesting]: this type nests too deeply
-  --> tests/recovery/a_name_inside_a_refused_type_is_used.lin:30:7023
+  --> tests/recovery/a_name_inside_a_refused_type_is_used.lin:30:7026
    |
 30 | ... Option[Option[Option[Option[Option[Option[Option[Option[Leaf[UInt8]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]] ...
    |                                                                 ^ the limit is 1000 levels

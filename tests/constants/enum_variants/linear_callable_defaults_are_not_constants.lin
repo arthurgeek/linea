@@ -1,7 +1,7 @@
 @linear
 enum Permit { Preserve }
 
-fn _invoke[F: fn(read permit: Permit = .Preserve) -> UInt8](callback: F) -> UInt8 {
+pub fn invoke[F: fn(read permit: Permit = .Preserve) -> UInt8](callback: F) -> UInt8 {
     callback()
 }
 

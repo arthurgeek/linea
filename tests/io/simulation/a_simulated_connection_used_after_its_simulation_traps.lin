@@ -16,7 +16,7 @@ fn main() -> UInt8 {
     )
     sim.close()
     var client = made
-    let _sent = io.write_all(&client, "hello".as_bytes())
+    match io.write_all(&client, "hello".as_bytes()) { _ => {} }
     client.close().unwrap()
     0
 }

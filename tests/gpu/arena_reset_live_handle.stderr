@@ -3,5 +3,5 @@ error[O-Borrow]: this operation invalidates a place that a later observation sti
   |
 8 |     &arena.reset().unwrap()
   |     ^^^^^^^^^^^^^^ keep this place available until the last use of its observation
-9 |     let _value = tensor.matrix_in(handle, [[Float32(1.0)]]).unwrap()
-  |                                   ------ the observation is still used here
+9 |     let _ = tensor.matrix_in(handle, [[Float32(1.0)]]).unwrap()
+  |                              ------ the observation is still used here

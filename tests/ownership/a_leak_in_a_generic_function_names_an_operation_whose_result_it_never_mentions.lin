@@ -20,7 +20,8 @@ impl Ticket {
 }
 
 fn issue[T: Copyable](count: T) -> T {
-    let _ticket = Ticket { code = 1 }
+    let ticket = Ticket { code = 1 }
+    let _ = borrow ticket
     copy(count)
 }
 

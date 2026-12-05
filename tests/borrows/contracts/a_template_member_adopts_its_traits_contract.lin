@@ -19,6 +19,6 @@ struct Point {
 }
 
 fn main() -> UInt8 {
-    let _printed = io.println(Point { x = 1 }.prefixed("point"))
+    match io.println(Point { x = 1 }.prefixed("point")) { _ => {} }
     0
 }

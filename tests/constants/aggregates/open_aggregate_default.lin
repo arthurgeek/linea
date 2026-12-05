@@ -1,7 +1,7 @@
 @copyable
 struct Box[T] { value: T }
 
-fn _take[T: Copyable](_: Box[T] = .{ value = 1 }) {}
+pub fn take[T: Copyable](_: Box[T] = .{ value = 1 }) {}
 
 fn main() -> UInt8 {
     0

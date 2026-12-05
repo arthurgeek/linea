@@ -1,6 +1,6 @@
 trait Integer {}
 
-fn _convert[T: Integer](value: T) -> UInt8 {
+pub fn convert[T: Integer](value: T) -> UInt8 {
     UInt8(value)
 }
 

@@ -3,5 +3,5 @@ error[O-Borrow]: this operation invalidates a place that a later observation sti
   |
 8 |     let moved = arena
   |                 ^^^^^ keep this place available until the last use of its observation
-9 |     let _dimensions = value.dimensions()
-  |                       ----- the observation is still used here
+9 |     let _ = value.dimensions()
+  |             ----- the observation is still used here

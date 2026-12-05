@@ -1,21 +1,21 @@
 program decls=4
   decl trait_ "Invokable" tokens 0..14
     requires fn(read value: UInt8) -> UInt8
-  decl function "_needs_callable" tokens 14..41
+  decl function "needs_callable" tokens 14..41
     type param "F" : fn(read value: UInt8) -> UInt8
     param read "value" : F
     expr %2 block tokens 34..41
       stmt %0 let_decl tokens 35..40 "_"
         expr %1 borrow tokens 38..40
           expr %0 name_ref tokens 39..40 "value"
-  decl function "_forwards" tokens 41..59
+  decl pub function "forwards" tokens 41..60
     type param "F" : Invokable
     param read "value" : F
-    expr %6 block tokens 53..59
-      expr %5 call tokens 54..58
-        expr %3 name_ref tokens 54..55 "_needs_callable"
-        expr %4 name_ref tokens 56..57 "value"
-  decl function "main" tokens 59..68
+    expr %6 block tokens 54..60
+      expr %5 call tokens 55..59
+        expr %3 name_ref tokens 55..56 "needs_callable"
+        expr %4 name_ref tokens 57..58 "value"
+  decl function "main" tokens 60..69
     returns UInt8
-    expr %8 block tokens 65..68
-      expr %7 int_literal tokens 66..67 "0"
+    expr %8 block tokens 66..69
+      expr %7 int_literal tokens 67..68 "0"

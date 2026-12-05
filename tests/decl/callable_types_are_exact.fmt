@@ -2,11 +2,11 @@
 // parameter names, conventions, defaults, and result.
 let fallback: UInt8 = 2
 
-fn _accepts[
+pub fn accepts[
     F: fn(read lhs: UInt8, read rhs: UInt8 = fallback) -> UInt8,
 ](_combine: F) {}
 
-fn _keeps(_f: fn(read value: UInt8 = fallback) -> UInt8) {}
+pub fn keeps(_f: fn(read value: UInt8 = fallback) -> UInt8) {}
 
 fn main() -> UInt8 {
     0

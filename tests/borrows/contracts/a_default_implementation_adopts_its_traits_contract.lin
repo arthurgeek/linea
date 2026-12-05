@@ -26,6 +26,6 @@ fn main() -> UInt8 {
     let holder = "ada".to_owned().unwrap()
     let label = describe(Ticket { holder = holder.view() }, "ticket")
     holder.release()
-    let _printed = io.println(label)
+    match io.println(label) { _ => {} }
     0
 }

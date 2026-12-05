@@ -1,4 +1,4 @@
-enum _Mapped { Wrapped(UInt16) }
+pub enum Mapped { Wrapped(UInt16) }
 
 fn main() -> UInt8 {
     let failure: Result[UInt8, UInt8] = .Err(9)

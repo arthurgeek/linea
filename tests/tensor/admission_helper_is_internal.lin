@@ -9,7 +9,7 @@ fn add(left: Float32, right: Float32) -> Float32 {
 }
 
 fn main() -> UInt8 {
-    let _admission = tensor.device_map(half)
-    let _binary = tensor.device_binary(add)
+    let _ = tensor.device_map(half)
+    let _ = tensor.device_binary(add)
     0
 }

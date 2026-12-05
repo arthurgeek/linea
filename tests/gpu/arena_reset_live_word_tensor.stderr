@@ -3,5 +3,5 @@ error[O-Borrow]: this operation invalidates a place that a later observation sti
    |
 13 |     &arena.reset().unwrap()
    |     ^^^^^^^^^^^^^^ keep this place available until the last use of its observation
-14 |     let _dimensions = words.dimensions()
-   |                       ----- the observation is still used here
+14 |     let _ = words.dimensions()
+   |             ----- the observation is still used here

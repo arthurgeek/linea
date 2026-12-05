@@ -1,6 +1,6 @@
 let number = 1
 
-let _text = "value {number}"
+let _ = "value {number}"
 
 fn main() -> UInt8 {
     0

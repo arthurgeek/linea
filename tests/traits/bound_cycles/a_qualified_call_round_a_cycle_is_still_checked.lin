@@ -10,11 +10,11 @@ trait G[T]: H[T] {
     fn g(self: Self, by: T) -> UInt8
 }
 
-fn _through_g[S: G[UInt8]](s: S) -> UInt8 {
+pub fn through_g[S: G[UInt8]](s: S) -> UInt8 {
     G.g(s, true) + H.h(s, true) + s.g(true)
 }
 
-fn _through_h[S: H[UInt8]](s: S) -> UInt8 {
+pub fn through_h[S: H[UInt8]](s: S) -> UInt8 {
     G.g(s, true) + H.h(s, true) + s.h(true)
 }
 

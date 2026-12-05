@@ -7,19 +7,19 @@ struct Pair[A, B] {
 }
 
 impl[T] Pair[T, T] {
-    fn _same() -> UInt8 {
+    pub fn same() -> UInt8 {
         1
     }
 }
 
 impl[T] Pair[Option[T], T] {
-    fn _wrapped() -> UInt8 {
+    pub fn wrapped() -> UInt8 {
         2
     }
 }
 
 impl[T] Pair[(T, UInt8), Option[T]] {
-    fn _nested() -> UInt8 {
+    pub fn nested() -> UInt8 {
         3
     }
 }

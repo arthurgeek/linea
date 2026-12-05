@@ -2,7 +2,7 @@ trait Apply {
     fn apply(callback: fn(read value: Self) -> UInt8) -> UInt8
 }
 
-fn _invoke[F: fn(read value: UInt8) -> UInt8](callback: F) -> UInt8 {
+pub fn invoke[F: fn(read value: UInt8) -> UInt8](callback: F) -> UInt8 {
     Apply.apply(callback)
 }
 

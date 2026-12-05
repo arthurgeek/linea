@@ -9,7 +9,7 @@ trait G[T]: H[Option[T]] {
     fn g(self: Self, by: T) -> UInt8
 }
 
-fn _grow[S: G[UInt8]](s: S) -> UInt8 {
+pub fn grow[S: G[UInt8]](s: S) -> UInt8 {
     s.g(1) + s.h(.None)
 }
 
