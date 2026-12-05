@@ -14,9 +14,10 @@ tensor. A choice between those forms belongs to the planner.
 ## Decision
 
 A deferred pipeline holds typed stage edges, shapes, admitted callables,
-and observations of the external inputs. Building it validates those edges
-and leaves device execution for submit. Submit hands back a pending final
-result in the first input's allocation domain. Earlier accepted work keeps
+and observations of the external inputs. It can start with only an input
+observation and gains submission once an operation is appended. Building it
+validates its edges and leaves device execution for submit. Submit hands
+back a pending final result in the first input's allocation domain. Earlier accepted work keeps
 its own resource pins until settlement if a later batch fails. The final
 result becomes visible only after the complete pipeline succeeds.
 

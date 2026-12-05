@@ -467,21 +467,24 @@ Call `wait()` on the final pending value to take the finished tensor in the
 original input's allocation domain. A failure in an earlier submission reaches
 the final result even when a later fence completes.
 
-Use `gpu.prepare_map(input, body)` to start describing a computation before
-submitting device work. `plan.then_map(body)` appends a map.
+Use `gpu.prepare_pipeline(input)` to describe a computation before submitting
+device work. It borrows the input and starts with an empty description.
+`plan.then_map(body)` appends a map.
 `plan.then_reduce_map(initial, map, combine)` appends an ordered reduction.
 It yields a scalar that another map can read. `plan.then_zip(right, body)`
 appends a binary map over matching shapes, and
 `plan.then_matmul_map(right, body)` appends a matrix product with a callable
-on each rounded output. The plan borrows those right tensors until submission
-or release. `plan.submit()` takes the
+on each rounded output. Any of these operations can be the first stage.
+The plan borrows right tensors until submission or release.
+After at least one stage has been appended, `plan.submit()` takes the
 final plan and returns a pending result. The runtime can record multiple
 stages together and reuse private storage for intermediate tensors across
 recordings. It can measure different complete recordings, including using a
 separate parallel map for an ordered reduction or classifying a matrix for
 tiled execution. The result bits and accumulation order stay the same.
 The input remains borrowed until the plan is submitted or released.
-The `prepare_map_in` form takes a host allocator for the descriptions.
+`gpu.prepare_map(input, body)` starts with one map. The `prepare_pipeline_in`
+and `prepare_map_in` forms take a host allocator for the descriptions.
 It can be reclaimed after `submit()` returns.
 
 ## Errors and verification

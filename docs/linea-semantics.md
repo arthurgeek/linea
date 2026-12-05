@@ -7653,8 +7653,9 @@ original input, so an independent right arena can reset after the wait.
 Releasing a pending chain settles its queued operations and releases its
 result.
 
-`gpu.prepare_map(input, body)` creates a deferred plan with one map and
-retains the input observation. `prepare_map_in` takes the host allocator
+`gpu.prepare_pipeline(input)` creates a deferred plan with an input
+observation and no operations. `gpu.prepare_map(input, body)` starts with
+one map. `prepare_pipeline_in` and `prepare_map_in` take the host allocator
 for the description. `plan.then_map(body)` and
 `plan.then_reduce_map(initial, map, combine)` consume the old description
 and append an operation. `plan.then_zip(right, body)` appends a binary map
@@ -7663,8 +7664,9 @@ product and applies the callable to each rounded dot product. Both retain
 an observation of the right tensor through submission. Maps retain the
 current shape. A mapped reduction produces a scalar, and a later map reads
 that single result. Preparation can report a shape, allocation or admission
-failure and submits no device work.
-`plan.submit()` consumes the description and returns a pending final tensor
+failure and submits no device work. Each stage can start a plan. A plan with
+no operations can be released or extended and has no `submit` operation.
+`plan.submit()` consumes a nonempty description and returns a pending final tensor
 in the original input's allocation domain. It may queue several recordings
 for one plan. Each recording pins the right operands it uses through
 settlement. Earlier accepted recordings settle if a later recording fails.

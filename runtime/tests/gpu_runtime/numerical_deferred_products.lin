@@ -22,7 +22,7 @@ fn products(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     let left = left_arena.handle().upload(left_values.as_slice(), [UInt64(1), 2])?
     let right = right_arena.handle().upload(offsets.as_slice(), [UInt64(1), 2])?
     let matrix = right_arena.handle().upload(weights.as_slice(), [UInt64(2), 1])?
-    let plan = gpu.prepare_map(left, shift)?.then_zip(right, add_word)?.then_matmul_map(matrix, bits)?
+    let plan = gpu.prepare_pipeline(left).then_zip(right, add_word)?.then_map(shift)?.then_matmul_map(matrix, bits)?
     defer let pending = plan.submit()?
     &right_arena.reset()?
     let product = pending.wait()?
@@ -47,10 +47,6 @@ fn empty_inner(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
         }
     }
     .Ok(true)
-}
-
-fn unchanged(value: Float32) -> Float32 {
-    value
 }
 
 fn half_word(word: UInt32) -> UInt32 {
@@ -80,7 +76,7 @@ fn reduced_product(device: gpu.Device, first: Float32, expected: Float32) -> Res
     defer let weights = mem.Vec.filled(width * width, Float32(1.0)).unwrap()
     defer let left = device.upload(values.as_slice(), [width, width])?
     defer let right = device.upload(weights.as_slice(), [width, width])?
-    let plan = gpu.prepare_map(left, unchanged)?.then_matmul_map(right, bits)?.then_reduce_map(UInt32.max, half_word, smaller)?
+    let plan = gpu.prepare_pipeline(left).then_matmul_map(right, bits)?.then_reduce_map(UInt32.max, half_word, smaller)?
     defer let output = plan.submit()?.wait()?
     defer let words = gpu.download(output)?
     .Ok(words.length() == 1 && words[0] == expected.to_bits() / 2)

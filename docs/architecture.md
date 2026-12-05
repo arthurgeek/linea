@@ -3346,8 +3346,11 @@ device closes. Callers use the existing park and fiber machinery, so a
 pending GPU wait does not occupy a carrier. Failure paths release acquired
 resources exactly once and retain resources referenced by pending commands.
 Admission bounds the number of native submissions per device and dependency
-chain, reserving capacity for independent work. A deferred map plan builds an
-ordered list of admitted stage descriptions on the host. At submission the
+chain, reserving capacity for independent work. A deferred plan builds an
+ordered list of admitted stage descriptions on the host. It can begin with
+an input observation alone. A phantom type distinguishes that empty
+description from a submittable plan, and each appended stage yields the
+submittable type. At submission the
 runtime can record several stages behind one fence. Each stage has a separate
 descriptor set, and compute barriers order reads and writes to two alternating
 private ranges. The last stage writes the returned result directly. After

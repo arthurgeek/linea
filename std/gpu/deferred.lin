@@ -3,15 +3,17 @@ import std.tensor
 
 use mem.PushFailure
 
+struct NoStages {}
+
 /// An ordered sequence of admitted stages that has not submitted device work.
 @(opaque, linear)
-struct Deferred[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64, A: Allocator = mem.SystemAllocator] {
+struct Deferred[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64, A: Allocator = mem.SystemAllocator, phantom StageState = ()] {
     source: borrow B,
     shape: [UInt64; rank],
     stages: mem.Vec[mem.GpuStage[B], A],
 }
 
-impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Deferred[B, T, rank, A] {
+impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, StageState] Deferred[B, T, rank, A, StageState] {
     /// Append a map while preserving the shape and any input observation.
     pub fn then_map[F: PendingMapBody](
         sink self: Self,
@@ -63,7 +65,9 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Defer
         let stage: mem.GpuStage[B] = mem.GpuStage.reduce(kernel, mapper, reducer, mem.gpu_bits(initial), mem.gpu_size[T]())
         .Ok(.{ source, shape = [], stages = append_stage(stages, stage)? })
     }
+}
 
+impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Deferred[B, T, rank, A] {
     /// Submit the described computation and take its pending final result.
     pub fn submit(sink self: Self) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: self.source) {
         let Deferred { source, shape, stages: described } = self
@@ -90,7 +94,7 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Defer
     }
 }
 
-impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator] Deferred[B, T, 2, A] {
+impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator, StageState] Deferred[B, T, 2, A, StageState] {
     /// Append a matrix product, applying a callable to each rounded result.
     pub fn then_matmul_map[V: Element](
         sink self: Self,
@@ -117,11 +121,26 @@ impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator] Deferred[B, T, 2, A] {
     }
 }
 
-impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Release for Deferred[B, T, rank, A] {
+impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, StageState] Release for Deferred[B, T, rank, A, StageState] {
     fn release(sink self: Self) {
         let Deferred { source: _, shape: _, stages } = self
         stages.release()
     }
+}
+
+/// Observe the input to a deferred pipeline. Append an operation before submitting it.
+pub fn prepare_pipeline[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
+    input: tensor.Tensor[T, rank, Resident[B, T]],
+) -> Deferred[B, T, rank, mem.SystemAllocator, NoStages] where borrows(.source: input) {
+    prepare_pipeline_in(mem.system(), input)
+}
+
+/// Take descriptions for a deferred pipeline from an explicit host allocator.
+pub fn prepare_pipeline_in[A: Allocator, B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
+    allocator: A,
+    input: tensor.Tensor[T, rank, Resident[B, T]],
+) -> Deferred[B, T, rank, A, NoStages] where borrows(.source: input), carries(.stages: allocator) {
+    .{ source = borrow (*input.storage()).buffer, shape = input.dimensions(), stages = mem.Vec.new_in(allocator) }
 }
 
 /// Describe a device map without allocating result storage or submitting it.
@@ -138,9 +157,7 @@ pub fn prepare_map_in[A: Allocator, B: mem.GpuResidentBuffer, T: Element, let ra
     input: tensor.Tensor[T, rank, Resident[B, T]],
     body: F,
 ) -> Result[Deferred[B, F.Output, rank, A], GpuError] where F.Input == T, F.Output: Element, borrows(.Ok.source: input), carries(.Ok.stages: allocator) {
-    let stage = deferred_map[B, F](body)?
-    let stages: mem.Vec[mem.GpuStage[B], A] = mem.Vec.new_in(allocator)
-    .Ok(.{ source = borrow (*input.storage()).buffer, shape = input.dimensions(), stages = append_stage(stages, stage)? })
+    prepare_pipeline_in(allocator, input).then_map(body)
 }
 
 fn append_stage[B: mem.GpuResidentBuffer, A: Allocator](sink stages: mem.Vec[mem.GpuStage[B], A], sink stage: mem.GpuStage[B]) -> Result[mem.Vec[mem.GpuStage[B], A], GpuError] where carries(.Ok: stages, stage) {

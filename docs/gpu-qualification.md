@@ -3819,6 +3819,21 @@ measurements.
 
 ### Deferred map batching
 
+Starting a deferred pipeline from an input observation lets a zip, matrix
+product or ordered reduction be its first dispatch. Checked M1 Pro fixtures
+covered those three entry points, an empty reduction with a raw NaN seed,
+discarding an empty plan and rewinding the host description arena after
+submitting a multi-recording plan.
+
+An offscreen reduction probe alternated the same mapped ordered sum with
+and without a leading identity map. Each of three processes used 40 warmups
+and 21 timed samples per variant and compared every timed result bit.
+Preparation, submission and completion were timed. The median of process
+medians was 0.448 → 0.445 ms for 73 elements, 0.993 → 0.911 ms for 65,539
+and 6.850 → 6.072 ms for 1,048,576. CPU qualification ran concurrently.
+The small-case trial ranges overlapped and the large-case absolute timings
+varied, so the timings are exploratory.
+
 On the M1 Pro with MoltenVK, `bench/gpu_deferred.lin` alternated
 eager-dependent and deferred map chains over the same resident Float32
 input. Each case used four warmups and 15 measured runs for each form.

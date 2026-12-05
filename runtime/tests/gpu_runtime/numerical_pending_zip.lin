@@ -85,8 +85,9 @@ fn deferred_chunks(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     defer var stage_arena = mem.Arena.open(mem.system(), 8192)
     let input = [Float32(1.0), -2.0, 3.0]
     let source = arena.handle().upload(input.as_slice(), [UInt64(3)])?
-    gpu.prepare_map(source, increment)?.release()
-    let initial = gpu.prepare_map_in(stage_arena.handle(), source, tensor.uniform(scale, 2.0))?
+    gpu.prepare_pipeline_in(stage_arena.handle(), source).release()
+    &stage_arena.rewind()
+    let initial = gpu.prepare_pipeline_in(stage_arena.handle(), source).then_map(tensor.uniform(scale, 2.0))?
     // Seventeen later stages cross the native recording limit. The last map
     // checks the exact value after every increment, including the uniform map.
     let plan = initial.then_map(increment)?
