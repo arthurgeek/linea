@@ -16,7 +16,7 @@ fn main() -> UInt8 {
     var values = bench.black_box(mem.filled[Int32, 33](3))
     let end = bench.black_box(UInt64(32))
     defer var destination: mem.Vec[Int32] = mem.Vec.filled(34, Int32(-1)).unwrap()
-    var write = inout [values, end] |inout _left: mem.View[Int32], inout right: mem.View[Int32]| {
+    var write = inout [values, end] |inout _: mem.View[Int32], inout right: mem.View[Int32]| {
         let requested: @simd [Int32; 33] = copy(values)
         update(&right, requested, end)
     }

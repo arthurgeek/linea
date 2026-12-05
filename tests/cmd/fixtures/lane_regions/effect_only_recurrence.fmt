@@ -4,7 +4,7 @@ fn replace(values: [Int32; 5]) -> [Int32; 5] {
     var result = copy(values)
     for i in UInt64(1)..5 {
         let previous = result[i - 1]
-        let _checked = 20 / previous
+        let _ = 20 / previous
         result[i] = 1
     }
     result
