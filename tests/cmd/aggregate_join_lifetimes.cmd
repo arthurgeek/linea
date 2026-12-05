@@ -12,5 +12,7 @@ confined to a private closure that is lent and used in the same block.
   $ grep -Eq "$alias_pattern" scoped.mlir
   $ linea dump-mlir --function=branch_closure "$source" > split.mlir
   $ if grep -Eq "$alias_pattern" split.mlir; then exit 1; fi
+  $ linea dump-mlir --function=scoped_retention "$source" > retained.mlir
+  $ grep -Eq "$alias_pattern" retained.mlir
   $ linea run --check-storage -O0 "$source"
   $ linea run --check-storage -O3 "$source"

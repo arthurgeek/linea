@@ -2432,8 +2432,15 @@ that dominates every destination observation. These ranks show which
 initializers can run after the transfer. A recurring initializer must lead
 straight to the transfer without intervening effects. In that case each
 destination borrow must go into a private closure environment with one use
-by an inout call in the same block. The call returns Unit and has no
-retention contract.
+by a non-foreign inout call in the same block. The call returns Unit and
+has no retention contract. This proof relies on ownership checking the
+callee and the calls it makes. A store into an object that can outlive
+the call requires the corresponding retention contract, including a store
+through another inout argument or through a call that retains its input.
+Ownership rejects a capture that escapes through a task or another object.
+MIR verification checks the lowered call signature and storage roles.
+The coalescer can therefore end the borrow at the call's return even when
+the callee mutates its private environment or has several paths.
 The use index visits each operand once. Control-flow storage is sized by the
 function's blocks and edges.
 

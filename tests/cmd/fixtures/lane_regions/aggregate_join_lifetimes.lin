@@ -80,6 +80,32 @@ fn branch_closure(limit: UInt64, use_all: Bool) -> UInt64 {
     answer
 }
 
+fn hold(inout saved: borrow UInt64, value: borrow UInt64) where retains(saved: value) {
+    saved = copy(value)
+}
+
+fn scoped_retention(limit: UInt64) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 {
+            low(step)
+        } else {
+            high(step)
+        }
+        var visit = inout [inout answer, array] |index: UInt64| {
+            var saved = borrow array[index]
+            if index == 1 {
+                hold(&saved, borrow array[0])
+            }
+            answer += *saved
+        }
+        run_column(&visit)
+        step += 1
+    }
+    answer
+}
+
 fn nested(limit: UInt64, stop: UInt64) -> UInt64 {
     var step = UInt64(0)
     var answer = UInt64(0)
@@ -103,7 +129,7 @@ fn nested(limit: UInt64, stop: UInt64) -> UInt64 {
 }
 
 fn main() -> UInt8 {
-    if joined_after_loop(true, 4) == 9 && joined_after_loop(false, 3) == 13 && repeated(0) == 0 && repeated(3) == 23 && repeated_closure(3) == 23 && branch_closure(3, true) == 23 && branch_closure(3, false) == 6 && nested(3, 9) == 23 && nested(4, 2) == 13 {
+    if joined_after_loop(true, 4) == 9 && joined_after_loop(false, 3) == 13 && repeated(0) == 0 && repeated(3) == 23 && repeated_closure(3) == 23 && branch_closure(3, true) == 23 && branch_closure(3, false) == 6 && scoped_retention(3) == 24 && nested(3, 9) == 23 && nested(4, 2) == 13 {
         0
     } else {
         1
