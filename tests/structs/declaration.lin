@@ -13,7 +13,7 @@ enum Wrapper {
 
 fn main() -> UInt8 {
     match Wrapper.None {
-        Has(_p) => 0,
+        Has(_) => 0,
         None => 7,
     }
 }

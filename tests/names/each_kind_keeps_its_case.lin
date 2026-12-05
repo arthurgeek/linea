@@ -83,6 +83,7 @@ fn main() -> UInt8 {
     }
     let Counter { count: held } = Counter { count = 1 }
     let Meters(length) = Meters(1)
-    let _whole = strings.parse_float64("1.5")
+    let parsed = strings.parse_float64("1.5")
+    let _ = borrow parsed
     first(add(apply(clamp, found))) + shift() + halved + held + length + Shade.Dark.size() - 13
 }

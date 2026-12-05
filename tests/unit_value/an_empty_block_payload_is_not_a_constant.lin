@@ -10,7 +10,7 @@ fn settle(value: Option[()] = .Some({})) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _done = done
-    let _kept = kept
+    let _ = borrow done
+    let _ = kept
     settle()
 }

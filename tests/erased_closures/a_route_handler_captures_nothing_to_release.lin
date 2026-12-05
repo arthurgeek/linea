@@ -7,10 +7,11 @@ import std.mem
 fn main() -> UInt8 {
     var router = http.Router.new()
     let seen: Vec[UInt64, mem.SystemAllocator] = Vec.new()
-    let _registered = &router.route_raw(
+    let registered = &router.route_raw(
         "GET /seen",
         [sink seen] |inout _, request, inout _| http.text(request, "{seen.length()} seen"),
     )
+    let _ = borrow registered
     router.release()
     0
 }
