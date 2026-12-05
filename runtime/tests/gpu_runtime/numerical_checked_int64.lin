@@ -30,6 +30,14 @@ fn signed_rem_negative(left: Int64, right: Int64) -> Int64 {
     left % (right % 31 - 32)
 }
 
+fn signed_div_wide(left: Int64, right: Int64) -> Int64 {
+    left / (right / 4 + 4611686018427387904)
+}
+
+fn signed_rem_wide(left: Int64, right: Int64) -> Int64 {
+    left % (right / 4 - 4611686018427387904)
+}
+
 fn signed_order(left: Int64, right: Int64) -> Int64 {
     if left < right {
         left
@@ -78,6 +86,11 @@ let lookup: [UInt32; 5] = [11, 23, 47, 71, 97]
 
 fn bounded_index(value: UInt32) -> UInt32 {
     lookup[UInt64(value) % 5]
+}
+
+fn bounded_wide_index(value: UInt64) -> UInt32 {
+    // Extract the high word before restricting it to the table's extent.
+    lookup[UInt64(unsigned_narrow(value)) % 5]
 }
 
 fn unchecked_signed_add(left: Int64, right: Int64) -> Int64 {
@@ -294,6 +307,31 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     }
     if !compare_map(index_input, indices.as_slice(), bounded_index)? {
         return .Ok(17)
+    }
+
+    if !compare_grid(signed_input, signed.as_slice(), signed_div_wide)? {
+        return .Ok(18)
+    }
+    if !compare_grid(signed_input, signed.as_slice(), signed_rem_wide)? {
+        return .Ok(18)
+    }
+    if !compare_map(unsigned_input, unsigned.as_slice(), bounded_wide_index)? {
+        return .Ok(18)
+    }
+
+    // Anchor the scalar differential with independently chosen exact answers.
+    // Both 64-bit divisors keep high bits set. The reduction of 2^32 before
+    // indexing must keep its high word too, or it would select lookup[0].
+    defer let quotient = gpu.outer_map(signed_input, signed_input, signed_div_wide)?
+    defer let remainder = gpu.outer_map(signed_input, signed_input, signed_rem_wide)?
+    defer let index = gpu.map(unsigned_input, bounded_wide_index)?
+    defer let host_quotient = gpu.download(quotient)?
+    defer let host_remainder = gpu.download(remainder)?
+    defer let host_index = gpu.download(index)?
+    let signed_ok = host_quotient[0] == -4 && host_quotient[420] == -1 && host_remainder[0] == -2305843009213693952
+    let indexing_ok = host_index[6] == 23 && host_index[15] == 11
+    if !signed_ok || !indexing_ok {
+        return .Ok(19)
     }
 
     if !refused(gpu.outer_map(signed_input, signed_input, unchecked_signed_add))? {

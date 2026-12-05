@@ -5,7 +5,7 @@ requiring a GPU.
   $ fixture="$LINEA_ROOT/runtime/tests/gpu_runtime/numerical_checked_int64.lin"
   $ linea dump-mlir --target=gpu --stage=lowered "$fixture" > checked.mlir
   $ admitted() { grep -Fq "func.func @\"source.$1\"(" checked.mlir; }
-  $ for body in signed_add signed_sub signed_mul signed_div_positive signed_div_negative signed_rem_positive signed_rem_negative signed_order unsigned_add unsigned_sub unsigned_mul unsigned_div unsigned_rem unsigned_order signed_narrow unsigned_narrow bounded_index; do
+  $ for body in signed_add signed_sub signed_mul signed_div_positive signed_div_negative signed_rem_positive signed_rem_negative signed_div_wide signed_rem_wide signed_order unsigned_add unsigned_sub unsigned_mul unsigned_div unsigned_rem unsigned_order signed_narrow unsigned_narrow bounded_index bounded_wide_index; do
   >   admitted "$body" || { echo "missing admitted body $body"; exit 1; }
   > done
 

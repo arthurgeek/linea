@@ -1355,9 +1355,13 @@ fn emitWide(plan: *Plan, w: *std.Io.Writer, root: FunctionId, kind: Kind, projec
             if (f.tagOf(inst) == .static_addr) try usage.statics.put(gpa, f.staticOf(inst), {});
             if (f.tagOf(inst) == .div and f.typeOf(inst) == .f64) divides = true;
         };
-        try writeFunction(gpa, w, module, id, body, projection, usage, .software, .ordinary, &.{}, &.{});
     }
+    // SPIR-V serialization needs a global's result ID before any address of it.
     for (usage.statics.keys()) |index| try writeStaticTable(w, module, index);
+    for (plan.bodies.items) |id| {
+        if (projection) |view| if (!view.definitions[id.index()]) continue;
+        try writeFunction(gpa, w, module, id, plan.functions.get(id).?, projection, usage, .software, .ordinary, &.{}, &.{});
+    }
     if (divides) try w.writeAll(@embedFile("gpu/float64_division.mlir"));
     const epilogue = kind == .matmul_map_typed;
     if (usage.helpers.count() != 0 or (epilogue and bindings.input == .narrow))
