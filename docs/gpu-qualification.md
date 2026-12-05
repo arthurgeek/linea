@@ -2930,14 +2930,17 @@ its output guards. Those runs do not qualify native Float64 arithmetic.
 Requiring `preserve` failed with the shader witness reporting `guarded`.
 The required native Float64, direct Float64 and mixed-precision fixtures
 all exited with `Unavailable`. Each missing capability therefore
-prevents a passing result in its required gate.
+prevents a passing result in its required gate. Repeating all four gates
+at signed tip `fcbcc152` gave the same refusals. The Float32 arithmetic
+and comparison harnesses reported zero mismatches for the profiles they
+executed.
 
-The combined kernel, language and offline SPIR-V gates passed 427 build
-steps and three checker tests on the candidate. The language run reported
-the direct Float64 and mixed-precision skips. It exercised the local
-profiles, the GPU comparison and overlap tests in Mandelbrot, and
-dependent map chains of 2, 16, 128 and 1,024 stages. The separate
-`test-cpu-only -Dgpu=false` gate passed 154 steps.
+At signed commit `541b7cee`, the kernel, language, offline SPIR-V and GPU
+runtime gates passed 430 build steps and three checker tests. The language
+run exercised the available profiles, the GPU comparison and overlap
+tests in Mandelbrot, and dependent map chains of 2, 16, 128 and 1,024
+stages. It reported the direct Float64 and mixed-precision skips. The
+separate `test-cpu-only -Dgpu=false` gate passed 154 steps.
 
 Run these independent gates on a physical device that exposes the
 corresponding capabilities:
