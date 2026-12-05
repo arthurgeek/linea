@@ -13,9 +13,10 @@ fn make(row: UInt8) -> Ticket {
 fn main() -> UInt8 {
     let _ = make("one")
     let choice: UInt8 = 2
-    let _kept: Ticket = match choice {
+    let kept: Ticket = match choice {
         0 => Ticket.Seat(1),
         _ => nope,
     }
+    let _ = borrow kept
     0
 }

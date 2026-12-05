@@ -1,6 +1,6 @@
 // `abort` takes a buffered writer and hands back the descriptor it wrapped.
 // A descriptor owes nothing, so `abort` settles the writer, and the report
-// names `_kept.abort()`.
+// names `kept.abort()`.
 import std.io
 
 fn main() -> UInt8 {

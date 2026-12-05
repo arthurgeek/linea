@@ -54,7 +54,7 @@ pub fn wild_inside(sink pair: (Closed, Mode)) -> UInt8 {
 
 pub fn binder_inside(sink pair: (Closed, Mode)) -> UInt8 {
     match pair {
-        (Closed(_level), A) => 1,
+        (Closed(_), A) => 1,
     }
 }
 

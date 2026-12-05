@@ -22,7 +22,9 @@ impl Counter for borrow State {
         9
     }
 
-    fn advance(inout _self: Self) {}
+    fn advance(inout self: Self) {
+        let _ = borrow self
+    }
 }
 
 fn main() -> UInt8 {

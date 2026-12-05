@@ -25,7 +25,7 @@ program decls=6
   decl function "main" tokens 84..104
     returns UInt8
     expr %13 block tokens 90..104
-      stmt %2 let_decl tokens 91..102 "_tag" : Tag
+      stmt %2 let_decl tokens 91..102 "_" : Tag
         expr %11 struct_literal tokens 96..102
           expr %9 name_ref tokens 98..99 "value"
           expr %10 int_literal tokens 100..101 "0"

@@ -32,7 +32,7 @@ impl Log {
 
 impl Tag {
     fn close(sink self: Self) -> UInt64 {
-        let Tag { log: _log, code } = self
+        let Tag { log: _, code } = self
         code
     }
 }

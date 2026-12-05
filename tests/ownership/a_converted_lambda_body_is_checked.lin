@@ -4,6 +4,8 @@ enum Key {
 }
 
 fn main() -> UInt8 {
-    let _: fn(sink _value: Key) = |sink _value| {}
+    let _: fn(sink value: Key) = |sink value| {
+        let _ = borrow value
+    }
     0
 }

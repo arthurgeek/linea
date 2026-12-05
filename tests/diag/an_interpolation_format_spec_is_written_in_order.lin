@@ -4,18 +4,18 @@
 // padding beside an alignment, an alignment or zero padding without a width,
 // a width or precision above 65535, and a `{` or `\` as the fill are each
 // refused.
-pub fn empty(x: UInt8) { let _message = "{x:}" }
-pub fn named(x: UInt8) { let _message = "{x:name}" }
-pub fn zero_and_align(x: UInt8) { let _message = "{x:<05}" }
-pub fn zero_alone(x: UInt8) { let _message = "{x:0}" }
-pub fn align_alone(x: UInt8) { let _message = "{x:>}" }
-pub fn point_alone(x: Float64) { let _message = "{x:.}" }
-pub fn too_wide(x: UInt8) { let _message = "{x:65536}" }
-pub fn too_precise(x: Float64) { let _message = "{x:.70000}" }
-pub fn debug_first(x: UInt8) { let _message = "{x:?4}" }
-pub fn sign_after_zero(x: UInt8) { let _message = "{x:0+4}" }
-pub fn brace_fill(x: UInt8) { let _message = "{x:{>4}" }
-pub fn hex_and_debug(x: UInt8) { let _message = "{x:x?}" }
-pub fn hex_twice(x: UInt8) { let _message = "{x:xX}" }
-pub fn hex_first(x: UInt8) { let _message = "{x:x4}" }
+pub fn empty(x: UInt8) { let _ = "{x:}" }
+pub fn named(x: UInt8) { let _ = "{x:name}" }
+pub fn zero_and_align(x: UInt8) { let _ = "{x:<05}" }
+pub fn zero_alone(x: UInt8) { let _ = "{x:0}" }
+pub fn align_alone(x: UInt8) { let _ = "{x:>}" }
+pub fn point_alone(x: Float64) { let _ = "{x:.}" }
+pub fn too_wide(x: UInt8) { let _ = "{x:65536}" }
+pub fn too_precise(x: Float64) { let _ = "{x:.70000}" }
+pub fn debug_first(x: UInt8) { let _ = "{x:?4}" }
+pub fn sign_after_zero(x: UInt8) { let _ = "{x:0+4}" }
+pub fn brace_fill(x: UInt8) { let _ = "{x:{>4}" }
+pub fn hex_and_debug(x: UInt8) { let _ = "{x:x?}" }
+pub fn hex_twice(x: UInt8) { let _ = "{x:xX}" }
+pub fn hex_first(x: UInt8) { let _ = "{x:x4}" }
 fn main() -> UInt8 { 0 }

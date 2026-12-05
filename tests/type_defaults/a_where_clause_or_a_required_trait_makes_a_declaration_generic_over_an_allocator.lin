@@ -17,7 +17,7 @@ struct Holder[A] where A: Allocator {
 }
 
 impl[A] Holder[A] where A: Allocator {
-    fn _count(_: Self, _: Vec[Str]) -> UInt8 {
+    pub fn count(_: Self, _: Vec[Str]) -> UInt8 {
         0
     }
 }

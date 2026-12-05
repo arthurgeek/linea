@@ -18,6 +18,7 @@ fn elsewhere() -> UInt8 {
 
 fn main() -> UInt8 {
     let opened: NeedsEq[Session] = .{ value = Session { id = 1 } }
-    let _held: NeedsEq[Session] = opened
+    let held: NeedsEq[Session] = opened
+    let _ = borrow held
     elsewhere()
 }

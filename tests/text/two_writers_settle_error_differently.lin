@@ -22,7 +22,8 @@ struct Refuses {
 impl Writer for Refuses {
     type Error = Closed
 
-    fn write_str(inout self: Refuses, _s: Str) -> Result[(), Closed] {
+    fn write_str(inout self: Refuses, s: Str) -> Result[(), Closed] {
+        let _ = borrow s
         self.seen += 1
         return .Err(.{ at = self.seen })
     }

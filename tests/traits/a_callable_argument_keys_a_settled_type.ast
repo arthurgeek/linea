@@ -25,7 +25,7 @@ program decls=7
   decl function "main" tokens 88..108
     returns UInt8
     expr %13 block tokens 94..108
-      stmt %2 let_decl tokens 95..106 "_holder" : Holder
+      stmt %2 let_decl tokens 95..106 "_" : Holder
         expr %11 struct_literal tokens 100..106
           expr %9 name_ref tokens 102..103 "value"
           expr %10 int_literal tokens 104..105 "0"

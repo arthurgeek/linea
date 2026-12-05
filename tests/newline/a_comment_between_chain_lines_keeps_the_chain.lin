@@ -7,6 +7,6 @@ fn main() -> UInt8 {
         .as_slice()
         // Only the odd scores are counted.
         .filter(|score| *score % 2 == 1)
-        .fold(0, |sink count, sink _score| count + 1)
+        .fold(0, |sink count, sink _| count + 1)
     UInt8(count)
 }

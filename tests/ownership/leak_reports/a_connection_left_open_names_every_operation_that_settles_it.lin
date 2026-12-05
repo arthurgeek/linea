@@ -1,9 +1,10 @@
-// `_visitor` is never settled, so the help line lists every operation that
+// `visitor` is never settled, so the help line lists every operation that
 // settles a `net.Connection`, in the order they are declared.
 import std.net
 
 pub fn welcome(sink connection: net.Connection) {
-    var _visitor = connection
+    let visitor = connection
+    let _ = borrow visitor
 }
 
 fn main() -> UInt8 {

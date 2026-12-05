@@ -1,7 +1,7 @@
 error[O-Escapes]: this boundary carries an observation from an owner its signature does not permit
   --> tests/ownership/an_array_map_cannot_escape_a_local_capture.lin:11:5
    |
-11 |     items.map([sink selected] |_value| copy(selected))
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ escape observations only from the signature's declared sources
+11 |     items.map([sink selected] |_| copy(selected))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ escape observations only from the signature's declared sources
    |
    = help: `owner` belongs to `escape` and ends when it returns, so nothing returned may observe it
