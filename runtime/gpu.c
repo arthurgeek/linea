@@ -2025,8 +2025,8 @@ static uint32_t push_scalar_bits(uint32_t push[4], unsigned long count, unsigned
     return 16;
 }
 
-long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long kernel,
-                      unsigned long count, unsigned long initial_bits) {
+static long submit_reduce(unsigned long input, unsigned long output, unsigned long kernel,
+                          unsigned long count, unsigned long initial_bits, struct gpu_submission *prior) {
     struct gpu_kernel_selection image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
@@ -2036,7 +2036,21 @@ long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long k
         count > a->bytes / image.input_bytes || b->bytes < image.output_bytes) return -EINVAL;
     uint32_t push[4] = {0};
     const uint32_t push_bytes = push_scalar_bits(push, count, initial_bits, image.output_bytes, image.direct_f64);
-    return gpu_dispatch(input, input, output, image, "linea_reduce", push, push_bytes, 1, 0, NULL);
+    return gpu_dispatch(input, input, output, image, "linea_reduce", push, push_bytes, 1, 0, prior);
+}
+
+long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long kernel,
+                      unsigned long count, unsigned long initial_bits) {
+    return submit_reduce(input, output, kernel, count, initial_bits, NULL);
+}
+
+long linea_gpu_reduce_after(unsigned long predecessor, unsigned long input, unsigned long output,
+                            unsigned long kernel, unsigned long count, unsigned long initial_bits) {
+    if (!predecessor) return -EINVAL;
+    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
+    long result = submit_reduce(input, output, kernel, count, initial_bits, prior);
+    if (result >= 0) submission_release(prior);
+    return result;
 }
 
 static long submit_uniform(unsigned long input, unsigned long output, struct gpu_kernel_selection image,
@@ -2125,9 +2139,9 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
                         ceil_div(count, gpu_workgroup_width), 0, NULL);
 }
 
-long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,
-                      unsigned long kernel, unsigned long rows, unsigned long inner,
-                      unsigned long columns) {
+static long submit_matmul(unsigned long left, unsigned long right, unsigned long output,
+                          unsigned long kernel, unsigned long rows, unsigned long inner,
+                          unsigned long columns, struct gpu_submission *prior) {
     struct gpu_kernel_selection image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
@@ -2147,5 +2161,21 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
         image.matrix_minimum = 0;
     const uint32_t push[4] = { (uint32_t)cc, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
     return gpu_dispatch(left, right, output, image, "linea_matmul", push, 16,
-                        ceil_div(cc, gpu_workgroup_width), 0, NULL);
+                        ceil_div(cc, gpu_workgroup_width), 0, prior);
+}
+
+long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,
+                      unsigned long kernel, unsigned long rows, unsigned long inner,
+                      unsigned long columns) {
+    return submit_matmul(left, right, output, kernel, rows, inner, columns, NULL);
+}
+
+long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
+                            unsigned long output, unsigned long kernel, unsigned long rows,
+                            unsigned long inner, unsigned long columns) {
+    if (!predecessor) return -EINVAL;
+    struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
+    long result = submit_matmul(left, right, output, kernel, rows, inner, columns, prior);
+    if (result >= 0) submission_release(prior);
+    return result;
 }

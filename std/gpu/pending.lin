@@ -73,11 +73,59 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Pending[R, T, rank]
         }
     }
 
+    /// Queue an ordered mapped reduction, yielding a pending scalar tensor.
+    pub fn then_reduce_map[V: Element](
+        sink self: Self,
+        initial: V,
+        map: fn(value: T) -> V where carries(),
+        combine: fn(left: V, right: V) -> V where carries(),
+    ) -> Result[Pending[R, V, 0], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs) {
+        let Pending { job, shape: _, inputs } = self
+        let kernel = mem.gpu_map_reduce_typed(map, combine)
+        if !kernel.is_available() {
+            job.release()
+            return .Err(.UnsupportedFunction)
+        }
+        match job.then_reduce(kernel, mem.gpu_bits(initial), mem.gpu_size[T](), mem.gpu_size[V]()) {
+            Ok(next) => .Ok(.{ job = next, shape = [], inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
+    }
+
     /// Settle the queued operations and take ownership of the result.
     pub fn wait(sink self: Self) -> Result[tensor.Tensor[T, rank, Resident[R, T]], GpuError] where carries(.Ok: self.job) {
         let Pending { job, shape, inputs: _ } = self
         let data: Resident[R, T] = completed(job)?
         tensor.Tensor.from_storage(data, shape)
+    }
+}
+
+impl[R: mem.GpuResidentBuffer, T: Element] Pending[R, T, 2] {
+    /// Queue a matrix product with a callable applied to each rounded result.
+    pub fn then_matmul_map[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[R, T]],
+        body: fn(value: T) -> V where carries(),
+    ) -> Result[Pending[R, V, 2], GpuError] where carries(.Ok.job: self.job), carries(.Ok.inputs: self.inputs, right) {
+        let Pending { job, shape: left_shape, inputs } = self
+        let right_shape = right.dimensions()
+        let rows = left_shape[0]
+        let inner = left_shape[1]
+        let columns = right_shape[1]
+        let shape = [rows, columns]
+        if inner != right_shape[0] || element_count[V, 2](shape).is_none() {
+            job.release()
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_matmul_map_typed(body)
+        if !kernel.is_available() {
+            job.release()
+            return .Err(.UnsupportedFunction)
+        }
+        match job.then_matmul((*right.storage()).buffer, kernel, rows, inner, columns, mem.gpu_size[V]()) {
+            Ok(next) => .Ok(.{ job = next, shape, inputs }),
+            Err(code) => .Err(runtime_error(code)),
+        }
     }
 }
 

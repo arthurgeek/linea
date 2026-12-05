@@ -16,6 +16,48 @@ fn signed(value: UInt32) -> Int32 {
     Int32(value % 64) - 32
 }
 
+fn combine(left: Float32, right: Float32) -> Float32 {
+    left + right
+}
+
+fn score(value: Float32) -> UInt32 {
+    if value > 0.0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn increment_word(value: UInt32) -> UInt32 {
+    value % 64 + 1
+}
+
+fn combine_words(left: UInt32, right: UInt32) -> UInt32 {
+    left % 64 + right % 64
+}
+
+fn dependent_products(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let left_values = [Float32(1.0), 2.0]
+    let right_values = [Float32(3.0), 4.0]
+    defer let left = device.upload(left_values.as_slice(), [UInt64(1), 2])?
+    defer let right = device.upload(right_values.as_slice(), [UInt64(2), 1])?
+    let mapped = gpu.submit_map(left, increment)?
+    let product = mapped.then_matmul_map(right, increment)?
+    let sum = product.then_reduce_map(Float32(5.0), increment, combine)?
+    let final = sum.then_map(increment)?
+    defer let result = final.wait()?
+    defer let values = gpu.download(result)?
+    if values.length() != 1 || values[0].to_bits() != Float32(26.0).to_bits() {
+        return .Ok(false)
+    }
+
+    let counted = gpu.submit_map(left, increment)?.then_matmul_map(right, score)?
+    let total = counted.then_reduce_map(UInt32(5), increment_word, combine_words)?
+    defer let signed_total = total.then_map(signed)?.wait()?
+    defer let words = gpu.download(signed_total)?
+    .Ok(words.length() == 1 && words[0] == -25)
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     defer let other_device = gpu.Device.open()?
@@ -66,7 +108,7 @@ fn main() -> Result[UInt8, gpu.GpuError] {
     defer let empty_output = empty_pending.wait()?
     defer let empty = gpu.download(empty_output)?
     .Ok(
-        if empty.length() == 0 {
+        if empty.length() == 0 && dependent_products(device)? {
             0
         } else {
             4

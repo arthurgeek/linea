@@ -124,6 +124,8 @@ struct linea_gpu_kernel_fma_variants {
  * M,K,N. Both operations retain every input through completion. */
 long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long kernel,
                       unsigned long count, unsigned long initial_bits);
+long linea_gpu_reduce_after(unsigned long predecessor, unsigned long input, unsigned long output,
+                            unsigned long kernel, unsigned long count, unsigned long initial_bits);
 /* Binary images also expose elementwise entry points. The uniform's raw
  * bits use the same push layout as a reduction seed. */
 long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned long kernel,
@@ -138,5 +140,8 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
 long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,
                       unsigned long kernel, unsigned long rows, unsigned long inner,
                       unsigned long columns);
+long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
+                            unsigned long output, unsigned long kernel, unsigned long rows,
+                            unsigned long inner, unsigned long columns);
 
 #endif

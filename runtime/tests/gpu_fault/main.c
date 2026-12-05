@@ -2300,6 +2300,61 @@ static void dependent_zip(void) {
     }
 }
 
+static void dependent_matrix_reduction(void) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel reduction = {image_words, sizeof(image_words), 1};
+    const struct linea_gpu_kernel matrix = {image_words, sizeof(image_words), 2};
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        reset();
+        state.selective_completion = 1;
+        long d = device(), input = buffer(d), middle = buffer(d), right = buffer(d);
+        long product = buffer(d), scalar = buffer(d);
+        long map = linea_gpu_map((unsigned long)input, (unsigned long)middle, (uintptr_t)&unary, 1);
+        REQUIRE(map > 0);
+        unsigned map_fence = ID(((struct gpu_submission *)(uintptr_t)map)->recording.fence);
+        REQUIRE(linea_gpu_matmul_after((unsigned long)map, (unsigned long)input, (unsigned long)right,
+            (unsigned long)product, (uintptr_t)&matrix, 1, 1, 1) == -EINVAL);
+        if (scenario == 2) inject("QueueSubmit", 1);
+        long multiplied = linea_gpu_matmul_after((unsigned long)map, (unsigned long)middle,
+            (unsigned long)right, (unsigned long)product, (uintptr_t)&matrix, 1, 1, 1);
+        long last = map;
+        unsigned product_fence = 0, scalar_fence = 0;
+        if (scenario == 2) REQUIRE(multiplied == -ENOMEM);
+        else {
+            REQUIRE(multiplied > 0);
+            last = multiplied;
+            product_fence = ID(((struct gpu_submission *)(uintptr_t)multiplied)->recording.fence);
+            REQUIRE(linea_gpu_reduce_after((unsigned long)multiplied, (unsigned long)middle,
+                (unsigned long)scalar, (uintptr_t)&reduction, 1, 0) == -EINVAL);
+            if (scenario == 3) inject("QueueSubmit", 1);
+            long reduced = linea_gpu_reduce_after((unsigned long)multiplied, (unsigned long)product,
+                (unsigned long)scalar, (uintptr_t)&reduction, 1, 0);
+            if (scenario == 3) REQUIRE(reduced == -ENOMEM);
+            else {
+                REQUIRE(reduced > 0);
+                last = reduced;
+                scalar_fence = ID(((struct gpu_submission *)(uintptr_t)reduced)->recording.fence);
+            }
+        }
+        lock_state();
+        REQUIRE(state.thread_calls == 1);
+        REQUIRE(state.queue_submits == 1u + (product_fence ? 1u : 0u) + (scalar_fence ? 1u : 0u));
+        if (scalar_fence) state.fence_allowed[scalar_fence] = 1;
+        if (product_fence) state.fence_allowed[product_fence] = 1;
+        if (scenario == 1) state.fence_results[map_fence] = VK_ERROR_DEVICE_LOST;
+        state.fence_allowed[map_fence] = 1;
+        changed();
+        unlock_state();
+
+        REQUIRE(linea_gpu_wait((unsigned long)last) == (scenario == 1 ? -EIO : 0));
+        linea_gpu_submission_drop((unsigned long)last);
+        linea_gpu_buffer_drop((unsigned long)right);
+        linea_gpu_buffer_drop((unsigned long)scalar);
+        owners(d, input, middle, product);
+        clean();
+    }
+}
+
 static void dependent_submission_empty_and_refused(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
     for (unsigned kind = 0; kind < 3; ++kind) {
@@ -2722,6 +2777,7 @@ int main(int argc, char **argv) {
     dependent_submission();
     dependent_submission_empty_and_refused();
     dependent_zip();
+    dependent_matrix_reduction();
     long_dependent_chains(0);
     reuse_stress();
     if (!stress_only) {

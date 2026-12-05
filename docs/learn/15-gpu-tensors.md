@@ -457,6 +457,11 @@ keep consecutive results in different representations.
 `pending.then_zip(right, body)` queues a binary operation with a second resident
 tensor of the same shape and carries any arena observation of that tensor
 through subsequent stages.
+For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
+product and maps each rounded result. `pending.then_reduce_map(initial, map,
+combine)` uses the same ordered reduction as `gpu.reduce_map` and returns a
+pending scalar tensor. Each call still submits its operation and can report
+a submission error before returning its pending result.
 Call `wait()` on the final pending value to take the finished tensor in the
 original input's allocation domain. A failure in an earlier submission reaches
 the final result even when a later fence completes.

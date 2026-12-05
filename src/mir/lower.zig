@@ -483,6 +483,7 @@ pub fn lower(
         .gpu_map_reduce_wrappers = .{
             program.libraryDeclIn("mem", "gpu_map_reduce_typed") orelse .none,
             program.libraryDeclIn("gpu", "reduce_map") orelse .none,
+            program.libraryDeclIn("gpu", "then_reduce_map") orelse .none,
         },
         .gpu_matmul_function = functionIfReached(instances, library.raw.gpu_matmul_function),
         .gpu_function_f64 = functionIfReached(instances, library.raw.gpu_function_f64),

@@ -43,6 +43,10 @@ extern fn linea_gpu_zip(left: UInt64, right: UInt64, output: UInt64, kernel: UIn
 
 extern fn linea_gpu_zip_after(predecessor: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
 
+extern fn linea_gpu_reduce_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, initial_bits: UInt64) -> Int64
+
+extern fn linea_gpu_matmul_after(predecessor: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
+
 extern fn linea_gpu_reduce(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, initial_bits: UInt64) -> Int64
 
 extern fn linea_gpu_matmul(left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
@@ -537,11 +541,7 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
             0
         }
         let submitted = linea_gpu_map_after(handle, gpu_identity(previous), gpu_identity(next), kernel.handle, count, uniform_flag, UInt64(uniform.to_bits()))
-        if submitted < 0 {
-            linea_gpu_submission_drop(handle)
-        }
-        previous.release()
-        gpu_job(next, submitted)
+        finish_after(previous, next, handle, submitted)
     }
 
     internal fn then_zip(sink self: Self, right: B, kernel: GpuKernel, left_bytes: UInt64, right_bytes: UInt64, result_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
@@ -562,11 +562,43 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
             },
         }
         let submitted = linea_gpu_zip_after(handle, gpu_identity(previous), gpu_identity(right), gpu_identity(next), kernel.handle, count)
-        if submitted < 0 {
-            linea_gpu_submission_drop(handle)
+        finish_after(previous, next, handle, submitted)
+    }
+
+    internal fn then_reduce(sink self: Self, kernel: GpuKernel, initial_bits: UInt64, input_bytes: UInt64, output_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+        let GpuJob { handle, output: previous } = self
+        let next = match previous.sized_like(output_bytes) {
+            Ok(buffer) => buffer,
+            Err(code) => {
+                linea_gpu_submission_drop(handle)
+                previous.release()
+                return .Err(code)
+            },
         }
-        previous.release()
-        gpu_job(next, submitted)
+        let count = previous.resident_bytes() / input_bytes
+        let submitted = linea_gpu_reduce_after(handle, gpu_identity(previous), gpu_identity(next), kernel.handle, count, initial_bits)
+        finish_after(previous, next, handle, submitted)
+    }
+
+    internal fn then_matmul(sink self: Self, right: B, kernel: GpuKernel, rows: UInt64, inner: UInt64, columns: UInt64, output_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+        let bytes = match gpu_row_bytes(rows, columns, output_bytes) {
+            Ok(value) => value,
+            Err(code) => {
+                self.release()
+                return .Err(code)
+            },
+        }
+        let GpuJob { handle, output: previous } = self
+        let next = match previous.sized_like(bytes) {
+            Ok(buffer) => buffer,
+            Err(code) => {
+                linea_gpu_submission_drop(handle)
+                previous.release()
+                return .Err(code)
+            },
+        }
+        let submitted = linea_gpu_matmul_after(handle, gpu_identity(previous), gpu_identity(right), gpu_identity(next), kernel.handle, rows, inner, columns)
+        finish_after(previous, next, handle, submitted)
     }
 
     internal fn wait(sink self: Self) -> Result[B, Int64] where carries(.Ok: self) {
@@ -601,6 +633,14 @@ fn gpu_job[B: GpuResidentBuffer](sink output: B, handle: Int64) -> Result[GpuJob
     } else {
         .Ok(.{ handle = UInt64(handle), output })
     }
+}
+
+fn finish_after[B: GpuResidentBuffer](sink previous: B, sink output: B, predecessor: UInt64, submitted: Int64) -> Result[GpuJob[B], Int64] where carries(.Ok: output) {
+    if submitted < 0 {
+        linea_gpu_submission_drop(predecessor)
+    }
+    previous.release()
+    gpu_job(output, submitted)
 }
 
 internal fn gpu_reducer(body: fn(left: Float32, right: Float32) -> Float32) -> GpuKernel {
