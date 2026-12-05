@@ -23,7 +23,7 @@ fn multiply(left: Float64, right: Float64) -> Float64 {
     left * right
 }
 
-fn negation(left: Float64, _right: Float64) -> Float64 {
+fn negation(left: Float64, _: Float64) -> Float64 {
     -left
 }
 

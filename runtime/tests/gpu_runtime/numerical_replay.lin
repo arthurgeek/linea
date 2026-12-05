@@ -56,7 +56,7 @@ fn double_value(value: Float32) -> Float32 {
     double_until_nonzero(value, 0.0)
 }
 
-fn double_until_nonzero(value: Float32, _unused: Float32) -> Float32 {
+fn double_until_nonzero(value: Float32, _: Float32) -> Float32 {
     var product = Float32(0.0)
     while product == 0.0 {
         product = value * 2.0

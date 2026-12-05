@@ -25,7 +25,7 @@ fn select_map(value: Float32) -> fn(value: Float32) -> Float32 {
     }
 }
 
-fn units(_value: Float32) -> UInt32 {
+fn units(_: Float32) -> UInt32 {
     3
 }
 

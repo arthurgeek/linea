@@ -106,7 +106,7 @@ fn rearrange(value: Float32) -> Float32 {
 fn empty_math(value: Float32) -> Float32 {
     let empty: [Float32; 0] = []
     let scaled = empty * value
-    let _negated = -scaled
+    let _ = -scaled
     value
 }
 
@@ -308,7 +308,7 @@ fn main() -> UInt8 {
     }
     match input.map(dot_product) {
         Err(UnsupportedFunction) => {},
-        Err(_error) => return 98,
+        Err(_) => return 98,
         Ok(tensor) => {
             tensor.release()
             return 97

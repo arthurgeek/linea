@@ -82,7 +82,7 @@ fn order_dependent(sample: Float32, maximum: Float32) -> UInt32 {
     0
 }
 
-fn branch_nonzero(sample: Float32, _maximum: Float32) -> UInt32 {
+fn branch_nonzero(sample: Float32, _: Float32) -> UInt32 {
     if sample <= 1.0 {
         return weights[4 / (UInt64(small_count(sample, 1.0)) - 1)]
     }

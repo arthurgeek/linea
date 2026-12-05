@@ -60,7 +60,7 @@ fn main() -> UInt8 {
     if !ready {
         panic("the read never relinquished its borrowed buffer")
     }
-    let _sent = io.write_all(&peer, "x".as_bytes()).unwrap()
+    let _ = io.write_all(&peer, "x".as_bytes()).unwrap()
     done.send(UInt8(1)).close()
     peer.release()
     if passed {

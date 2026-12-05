@@ -17,7 +17,7 @@ fn main() -> UInt8 {
         let first = task.current_carrier().unwrap()
         let (number, done) = match me.recv_until(time.Duration.from_milliseconds(3600000)) {
             Received(value, finished) => (value, finished),
-            TimedOut(_waiting) => panic("the one-hour receive deadline expired before the sender ran"),
+            TimedOut(_) => panic("the one-hour receive deadline expired before the sender ran"),
         }
         let second = task.current_carrier().unwrap()
         if first == second {

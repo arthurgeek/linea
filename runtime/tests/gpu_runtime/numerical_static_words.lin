@@ -22,7 +22,7 @@ fn mutated_copy(left: Float32, right: Float32) -> UInt32 {
     table[1][UInt64(left.to_bits()) % 4]
 }
 
-fn cross_row_index(left: Float32, _right: Float32) -> UInt32 {
+fn cross_row_index(left: Float32, _: Float32) -> UInt32 {
     // An index of four remains inside the outer allocation but exceeds
     // this row. Admission must still require the source row's check.
     table[0][UInt64(left.to_bits()) % 5]

@@ -7,7 +7,10 @@ fn difference(left: Float32, right: Float32) -> Float32 { left - right }
 struct CpuBody {}
 impl tensor.MapBody for CpuBody {
     type Element = Float32
-    fn call(_self: Self, value: Float32) -> Float32 { value * 2.0 }
+    fn call(self: Self, value: Float32) -> Float32 {
+        let _ = borrow self
+        value * 2.0
+    }
 }
 
 fn main() -> UInt8 {

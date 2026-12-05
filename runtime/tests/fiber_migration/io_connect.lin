@@ -30,7 +30,7 @@ fn main() -> UInt8 {
         if first != task.current_carrier().unwrap() {
             panic("the connect continuation did not return to its first carrier")
         }
-        let _sent = io.write_all(&stream, "x".as_bytes()).unwrap()
+        let _ = io.write_all(&stream, "x".as_bytes()).unwrap()
         stream.release()
         passed = true
         me.close()
