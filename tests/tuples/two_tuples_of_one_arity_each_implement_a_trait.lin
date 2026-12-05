@@ -5,19 +5,22 @@ trait Show {
 }
 
 impl Show for (UInt8, Bool) {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl Show for (UInt8, UInt16) {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
+        let _ = borrow self
         20
     }
 }
 
 impl Show for (UInt8, Bool, Bool) {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
+        let _ = borrow self
         100
     }
 }

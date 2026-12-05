@@ -19,9 +19,9 @@ trait Outer {
 
 struct Leaf { n: UInt8 }
 
-struct Middle { _n: UInt8 }
+struct Middle { n: UInt8 }
 
-struct Top { _n: UInt8 }
+struct Top { n: UInt8 }
 
 impl Inner for Middle {
     type Item = Leaf
@@ -37,7 +37,7 @@ impl Outer for Top {
 
     fn mid(self: Top) -> Self.Mid {
         let _ = borrow self
-        .{ _n = 2 }
+        .{ n = 2 }
     }
 
     fn deep(self: Top) -> Self.Mid.Item {
@@ -46,7 +46,7 @@ impl Outer for Top {
 }
 
 fn main() -> UInt8 {
-    let t: Top = .{ _n = 1 }
+    let t: Top = .{ n = 1 }
     let l: Leaf = Outer.deep(t)
     l.n
 }

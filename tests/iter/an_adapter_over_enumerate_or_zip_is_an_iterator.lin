@@ -19,7 +19,7 @@ fn main() -> UInt8 {
     // Positions 0..3 paired with ys: (0, 1), (1, 2), (2, 3): 0+1 + 1+2 + 2+3 = 9.
     var zipped: UInt64 = 0
     for (numbered, y) in xs.as_slice().enumerate().take(3).zip(ys.as_slice()) {
-        let (i, _x) = numbered
+        let (i, _) = numbered
         zipped += i + UInt64(*y)
     }
 
