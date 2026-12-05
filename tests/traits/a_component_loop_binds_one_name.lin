@@ -7,7 +7,7 @@ template impl Count {
         match read self {
             reflect.case => {
                 var total: UInt8 = 0
-                for (_first, _second) in reflect.components {
+                for (_, _) in reflect.components {
                     total += 1
                 }
                 total

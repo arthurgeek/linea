@@ -10,7 +10,7 @@ fn main() -> UInt8 {
     var total: UInt64 = 0
     for reading in &pending {
         total += reading
-        let _skipped = &pending.next()
+        let _ = &pending.next()
     }
     UInt8(total)
 }

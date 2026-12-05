@@ -1,4 +1,4 @@
-fn zero[T: Integer](_value: T) -> T {
+fn zero[T: Integer](_: T) -> T {
     T(0)
 }
 

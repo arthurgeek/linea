@@ -15,7 +15,8 @@ impl[T, U: Build[T]] Deliver[U] for T {
 struct Output {}
 
 impl Build[UInt8] for Output {
-    fn build(_source: UInt8) -> Output {
+    fn build(source: UInt8) -> Output {
+        let _ = borrow source
         .{}
     }
 }

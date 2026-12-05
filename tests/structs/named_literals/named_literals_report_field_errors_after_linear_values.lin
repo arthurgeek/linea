@@ -5,6 +5,6 @@ struct Parcel { token: Token, code: UInt8 }
 
 fn main() -> UInt8 {
     let token = Token { value = 7 }
-    let _parcel = Parcel { token, unknown = 1 }
+    let _ = Parcel { token, unknown = 1 }
     0
 }

@@ -1,5 +1,5 @@
 error[T-Bound]: `T` requires `Parse`, and `Bool` does not implement it
- --> tests/type_arguments/a_type_argument_meets_its_bound.lin:3:30
+ --> tests/type_arguments/a_type_argument_meets_its_bound.lin:3:29
   |
-3 |     let _flag = "true".parse[Bool]()
-  |                              ^^^^ the library declares both `Bool` and `Parse`; wrap it in a type this program declares that implements `Parse`
+3 |     let flag = "true".parse[Bool]()
+  |                             ^^^^ the library declares both `Bool` and `Parse`; wrap it in a type this program declares that implements `Parse`

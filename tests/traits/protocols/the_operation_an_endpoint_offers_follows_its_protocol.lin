@@ -30,7 +30,7 @@ impl[P: Protocol, H] Chan[P, H] {
 
 // `T` and `N` are read from inside the protocol argument.
 impl[T: Discardable, N: Protocol, H] Chan[Send[T, N], H] {
-    fn send(sink self: Self, sink _value: T) -> Chan[N, H] {
+    fn send(sink self: Self, sink _: T) -> Chan[N, H] {
         let Chan { id } = self
         .{ id = id + 1 }
     }

@@ -20,8 +20,8 @@ fn hand(sink k: Key) -> Key {
 }
 
 fn take2(sink a: Key, sink b: Key, inout freed: UInt8) {
-    let Key { n: _x } = a
-    let Key { n: _y } = b
+    let Key { n: _ } = a
+    let Key { n: _ } = b
     freed = freed + 2
 }
 

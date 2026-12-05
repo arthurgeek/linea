@@ -7,7 +7,7 @@ fn main() -> UInt8 {
         for inout list in row {
             var grow = inout [inout list] || {
                 for _ in 0..100 {
-                    let _q = &list.push(7)
+                    match &list.push(7) { _ => {} }
                 }
             }
             &grow()

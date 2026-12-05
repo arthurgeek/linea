@@ -8,7 +8,8 @@ trait Labelled {
 }
 
 default impl[T] Labelled for T {
-    fn label(_self: Self, fallback: Str) -> Str {
+    fn label(self: Self, fallback: Str) -> Str {
+        let _ = borrow self
         copy(fallback)
     }
 }

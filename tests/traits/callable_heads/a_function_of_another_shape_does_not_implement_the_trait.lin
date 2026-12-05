@@ -6,7 +6,8 @@ trait Handle[S] {
 }
 
 impl[S] Handle[S] for fn(input: UInt64) -> UInt64 {
-    fn handle(self: Self, inout _state: S, input: UInt64) -> UInt64 {
+    fn handle(self: Self, inout state: S, input: UInt64) -> UInt64 {
+        let _ = borrow state
         self(input)
     }
 }

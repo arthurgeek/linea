@@ -5,6 +5,6 @@ fn take(_given: [Nope; 2]) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _held: [Nope; 2] = [1, 2, 3]
+    let _: [Nope; 2] = [1, 2, 3]
     take([1, 2, 3])
 }

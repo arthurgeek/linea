@@ -14,7 +14,8 @@ struct Greeter {
 }
 
 impl Handler for Greeter {
-    fn handle(self: Self, _request: Request) -> Str {
+    fn handle(self: Self, request: Request) -> Str {
+        let _ = borrow request
         copy(self.motd)
     }
 }

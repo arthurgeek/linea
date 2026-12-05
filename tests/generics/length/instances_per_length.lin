@@ -2,7 +2,7 @@
 // same body answers 1, 2 and 3.
 import std.io
 
-fn count[let n: UInt64](_flags: [Bool; n]) -> UInt64 {
+fn count[let n: UInt64](_: [Bool; n]) -> UInt64 {
     n
 }
 

@@ -24,7 +24,7 @@ struct Desk[L: Ledger] {
     claim: Claim[L],
 }
 
-fn tally[L: Ledger](sink _desk: Desk[L], count: UInt8) -> UInt8
+fn tally[L: Ledger](sink _: Desk[L], count: UInt8) -> UInt8
 where L.Entry: Discardable {
     count + 1
 }

@@ -3,7 +3,7 @@ enum Mode { Preserve, Replace }
 trait Chooser {
     type Choice
 
-    fn choose(_picker: Self, pick: Self.Choice) -> UInt8
+    fn choose(_: Self, pick: Self.Choice) -> UInt8
 }
 
 struct Picker {}
@@ -11,7 +11,7 @@ struct Picker {}
 impl Chooser for Picker {
     type Choice = fn(read mode: Mode = .Preserve) -> UInt8
 
-    fn choose(_picker: Self, pick: Self.Choice) -> UInt8 {
+    fn choose(_: Self, pick: Self.Choice) -> UInt8 {
         pick()
     }
 }

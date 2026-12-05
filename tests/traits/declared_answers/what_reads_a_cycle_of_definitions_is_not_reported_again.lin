@@ -25,7 +25,7 @@ impl Sensor for Bee {
 alias Al = Bee.Reading
 
 fn main() -> UInt8 {
-    let _s: Al = 3
-    let _t = Sample { reading = 1, other = .None }
+    let _: Al = 3
+    let _ = Sample { reading = 1, other = .None }
     0
 }

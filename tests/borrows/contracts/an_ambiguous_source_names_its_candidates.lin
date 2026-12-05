@@ -16,6 +16,6 @@ impl Directory {
 
 fn main() -> UInt8 {
     let directory = Directory { entries = "a" }
-    let _found = directory.lookup("b")
+    let _ = directory.lookup("b")
     0
 }

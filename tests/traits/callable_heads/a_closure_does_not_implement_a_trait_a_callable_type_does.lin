@@ -16,6 +16,6 @@ fn run[H: Handle](handler: H, input: UInt64) -> UInt64 {
 }
 
 fn main() -> UInt8 {
-    let _answer = run(|input: UInt64| input + 1, 1)
+    let _ = run(|input: UInt64| input + 1, 1)
     0
 }

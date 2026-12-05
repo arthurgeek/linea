@@ -28,7 +28,8 @@ enum Key {
 }
 
 pub fn leak() -> UInt8 {
-    let _key = Key.Forged(7)
+    let key = Key.Forged(7)
+    let _ = borrow key
     0
 }
 

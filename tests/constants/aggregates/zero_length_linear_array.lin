@@ -3,7 +3,7 @@ struct Ticket { serial: UInt64 }
 
 let empty: [Ticket; 0] = []
 
-fn accepted(_tickets: [Ticket; 0] = empty) -> UInt8 {
+fn accepted(_: [Ticket; 0] = empty) -> UInt8 {
     0
 }
 

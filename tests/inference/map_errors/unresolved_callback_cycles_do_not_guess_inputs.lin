@@ -1,4 +1,4 @@
-fn pair[T, U, F: fn(sink first: T) -> U, G: fn(sink second: U) -> T](_first: F, _second: G) -> UInt8 {
+fn pair[T, U, F: fn(sink first: T) -> U, G: fn(sink second: U) -> T](_: F, _: G) -> UInt8 {
     0
 }
 

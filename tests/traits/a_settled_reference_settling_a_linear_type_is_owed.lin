@@ -33,7 +33,8 @@ impl Holds[UInt8] for Coins {
 }
 
 fn wrap[A](c: Coins, a: A) -> UInt8 {
-    let _held = Holds.of(c, a)
+    let held = Holds.of(c, a)
+    let _ = borrow held
     0
 }
 

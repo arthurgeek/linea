@@ -33,13 +33,13 @@ struct Desk[L: Ledger] {
 
 fn count_twice[L: Ledger](desk: Desk[L], count: UInt8) -> UInt8
 where L.Entry: Copyable {
-    let _kept = copy(desk)
+    let _ = copy(desk)
     count + 1
 }
 
 fn file_twice[K: Ledger](desk: Desk[K], count: UInt8) -> UInt8
 where K.Entry: Copyable {
-    let _kept = copy(desk)
+    let _ = copy(desk)
     count + 2
 }
 

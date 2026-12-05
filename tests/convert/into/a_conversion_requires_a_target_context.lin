@@ -18,6 +18,6 @@ impl From[Source] for Wide {
 
 fn main() -> UInt8 {
     let source: Source = .{ code = 7 }
-    let _converted = source.into()
+    let _ = source.into()
     0
 }

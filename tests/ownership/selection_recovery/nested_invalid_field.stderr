@@ -1,12 +1,12 @@
 error[T-UnknownField]: `Pair` has no field `missing`
- --> tests/ownership/selection_recovery/nested_invalid_field.lin:6:18
+ --> tests/ownership/selection_recovery/nested_invalid_field.lin:6:13
   |
-6 |     let _wrong = pair.missing.value
-  |                  ^^^^^^^^^^^^ not a field of this value
+6 |     let _ = pair.missing.value
+  |             ^^^^^^^^^^^^ not a field of this value
 error[O-Move]: `pair` has already been moved
- --> tests/ownership/selection_recovery/nested_invalid_field.lin:6:18
+ --> tests/ownership/selection_recovery/nested_invalid_field.lin:6:13
   |
 5 |     let moved = pair
   |                 ---- it was taken here
-6 |     let _wrong = pair.missing.value
-  |                  ^^^^ it was already taken, and a value is taken once
+6 |     let _ = pair.missing.value
+  |             ^^^^ it was already taken, and a value is taken once

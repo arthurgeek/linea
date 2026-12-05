@@ -9,6 +9,6 @@ fn pick(left: Str, right: Str) -> Str {
 }
 
 fn main() -> UInt8 {
-    let _picked = pick("a", "b")
+    let _ = pick("a", "b")
     0
 }

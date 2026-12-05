@@ -4,11 +4,11 @@ fn blank[let n: UInt64]() -> [UInt8; n] {
     mem.filled(0)
 }
 
-fn width[let n: UInt64, let m: UInt64, let depth: UInt64](_grid: [[[UInt8; n]; m]; depth]) -> UInt64 {
+fn width[let n: UInt64, let m: UInt64, let depth: UInt64](_: [[[UInt8; n]; m]; depth]) -> UInt64 {
     n
 }
 
-fn width_of[T, let n: UInt64, let m: UInt64, let depth: UInt64](_grid: [[[T; n]; m]; depth]) -> UInt64 {
+fn width_of[T, let n: UInt64, let m: UInt64, let depth: UInt64](_: [[[T; n]; m]; depth]) -> UInt64 {
     n
 }
 

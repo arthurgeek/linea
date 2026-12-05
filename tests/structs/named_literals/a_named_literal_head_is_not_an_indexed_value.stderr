@@ -1,5 +1,5 @@
 error[N-NotAType]: `points` is not a type
- --> tests/structs/named_literals/a_named_literal_head_is_not_an_indexed_value.lin:5:18
+ --> tests/structs/named_literals/a_named_literal_head_is_not_an_indexed_value.lin:5:13
   |
-5 |     let _moved = points[0] { x = 2 }
-  |                  ^^^^^^ a named literal's head is a type
+5 |     let _ = points[0] { x = 2 }
+  |             ^^^^^^ a named literal's head is a type

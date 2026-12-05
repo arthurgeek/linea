@@ -1,13 +1,13 @@
 error[S-Params]: expected `:`
-  --> tests/recovery/an_annotation_naming_nothing_still_checks_its_elements.lin:11:28
+  --> tests/recovery/an_annotation_naming_nothing_still_checks_its_elements.lin:11:22
    |
-11 |     let _unread: [fn(UInt64) -> UInt64; 1] = [
-   |                            ^ a parameter is always annotated
+11 |     let _: [fn(UInt64) -> UInt64; 1] = [
+   |                      ^ a parameter is always annotated
 error[N-Undefined]: undefined name `Nope`
- --> tests/recovery/an_annotation_naming_nothing_still_checks_its_elements.lin:4:18
+ --> tests/recovery/an_annotation_naming_nothing_still_checks_its_elements.lin:4:13
   |
-4 |     let _named: [Nope; 2] = [
-  |                  ^^^^ no type with this name is declared here
+4 |     let _: [Nope; 2] = [
+  |             ^^^^ no type with this name is declared here
 error[T-Mismatch]: expected `UInt8`, found `Str`
  --> tests/recovery/an_annotation_naming_nothing_still_checks_its_elements.lin:6:28
   |

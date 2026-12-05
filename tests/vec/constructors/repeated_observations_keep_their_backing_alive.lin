@@ -3,8 +3,8 @@ fn main() -> UInt8 {
     var repeated = Vec.filled(count: 3, value: borrow number).unwrap()
     number = 9
     let answer = *repeated[1]
-    for _index in UInt64(0)..3 {
-        let _observation = Vec.remove(&repeated, 0).unwrap()
+    for _ in UInt64(0)..3 {
+        let _ = Vec.remove(&repeated, 0).unwrap()
     }
     match repeated.finish() {
         Ok(_) => {},

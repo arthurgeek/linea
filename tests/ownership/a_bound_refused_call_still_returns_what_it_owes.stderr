@@ -4,27 +4,27 @@ error[T-Bound]: `T` requires `Copyable`, and `Pair` does not have that capabilit
 22 |     let lock = open(pair)
    |                ^^^^ mark `Pair` `@copyable`, or drop the bound
 error[O-Move]: `lock` has already been moved
-  --> tests/ownership/a_bound_refused_call_still_returns_what_it_owes.lin:24:18
+  --> tests/ownership/a_bound_refused_call_still_returns_what_it_owes.lin:25:17
    |
-23 |     let _kept = lock
-   |                 ---- it was taken here
-24 |     let _again = lock
-   |                  ^^^^ it was already taken, and a value is taken once
-error[O-Leak]: `_kept` (a linear `Lock`) is still owned when this path leaves
+23 |     let kept = lock
+   |                ---- it was taken here
+25 |     let again = lock
+   |                 ^^^^ it was already taken, and a value is taken once
+error[O-Leak]: `kept` (a linear `Lock`) is still owned when this path leaves
   --> tests/ownership/a_bound_refused_call_still_returns_what_it_owes.lin:23:9
    |
-23 |     let _kept = lock
+23 |     let kept = lock
+   |         ^^^^ never settled on the path that reaches the end of this block
+28 | }
+   | - the block ends here
+   |
+   = help: take it apart with `let Lock { held: _ } = kept`, or give it to something that takes it
+error[O-Leak]: `again` (a linear `Lock`) is still owned when this path leaves
+  --> tests/ownership/a_bound_refused_call_still_returns_what_it_owes.lin:25:9
+   |
+25 |     let again = lock
    |         ^^^^^ never settled on the path that reaches the end of this block
-26 | }
+28 | }
    | - the block ends here
    |
-   = help: take it apart with `let Lock { held: _ } = _kept`, or give it to something that takes it
-error[O-Leak]: `_again` (a linear `Lock`) is still owned when this path leaves
-  --> tests/ownership/a_bound_refused_call_still_returns_what_it_owes.lin:24:9
-   |
-24 |     let _again = lock
-   |         ^^^^^^ never settled on the path that reaches the end of this block
-26 | }
-   | - the block ends here
-   |
-   = help: take it apart with `let Lock { held: _ } = _again`, or give it to something that takes it
+   = help: take it apart with `let Lock { held: _ } = again`, or give it to something that takes it

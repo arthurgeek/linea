@@ -10,7 +10,8 @@ fn remember(inout seen: Vec[Str]) -> Result[(), mem.Oom] {
 
 fn main() -> UInt8 {
     var seen: Vec[Str] = Vec.new()
-    let _r = remember(&seen)
+    let r = remember(&seen)
+    let _ = borrow r
     seen.release()
     0
 }

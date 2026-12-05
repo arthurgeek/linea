@@ -13,8 +13,8 @@ fn main() -> UInt8 {
     let found: Option[UInt8] = .Some(3)
     let Some(n) = found
     let pair: (Str, Option[UInt8]) = ("width", .Some(4))
-    let (_key, Some(width)) = pair
-    let (_name, Some(port)) = lookup(true) else {
+    let (_, Some(width)) = pair
+    let (_, Some(port)) = lookup(true) else {
         return 1
     }
     n + width + port

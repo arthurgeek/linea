@@ -8,6 +8,6 @@ fn narrow(value: UInt8) -> UInt8 {
 
 fn main() -> UInt8 {
     let k = 5
-    let _kept = keep("{k}")
+    let _ = keep("{k}")
     narrow(k)
 }

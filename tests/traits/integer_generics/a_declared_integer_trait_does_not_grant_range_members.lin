@@ -1,6 +1,6 @@
 trait Integer {}
 
-fn _minimum[T: Integer](_witness: T) -> Int64 {
+fn _minimum[T: Integer](_: T) -> Int64 {
     Int64(T.min)
 }
 

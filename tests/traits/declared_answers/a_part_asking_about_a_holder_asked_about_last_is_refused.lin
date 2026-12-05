@@ -60,6 +60,6 @@ struct Zed {
 }
 
 fn main() -> UInt8 {
-    let _z = Zed { z = 1 }
+    let _ = Zed { z = 1 }
     0
 }

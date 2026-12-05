@@ -16,14 +16,16 @@ enum Io {
 }
 
 impl convert.From[Parse] for Io {
-    fn from(sink _source: Parse) -> Io {
+    fn from(sink source: Parse) -> Io {
+        let _ = borrow source
         return .Refused
     }
 }
 
 // The program's own `From`, which `?` never uses.
 impl From[Io] for Parse {
-    fn from(sink _source: Io) -> Parse {
+    fn from(sink source: Io) -> Parse {
+        let _ = borrow source
         return .Malformed
     }
 }

@@ -11,7 +11,8 @@ struct RefusingWriter {
 }
 
 impl Writer for RefusingWriter {
-    fn write(inout self: RefusingWriter, _byte: UInt8) -> Bool {
+    fn write(inout self: RefusingWriter, byte: UInt8) -> Bool {
+        let _ = borrow byte
         self.attempts += 1
         false
     }

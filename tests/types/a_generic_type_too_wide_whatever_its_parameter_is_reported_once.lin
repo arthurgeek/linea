@@ -21,6 +21,7 @@ fn weigh(small: borrow Big[UInt8], large: borrow Big[UInt64]) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _weigher = weigh
+    let weigher = weigh
+    let _ = borrow weigher
     0
 }

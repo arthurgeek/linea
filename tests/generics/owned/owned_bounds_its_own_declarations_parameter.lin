@@ -20,7 +20,7 @@ trait Store {
     type Item: Owned
 }
 
-fn _first[K: Key, S: Store](keys: mem.Slice[K], _store: S) -> UInt64 {
+fn _first[K: Key, S: Store](keys: mem.Slice[K], _: S) -> UInt64 {
     match keys.get(0) {
         Some(key) => key.key(),
         None => 0,

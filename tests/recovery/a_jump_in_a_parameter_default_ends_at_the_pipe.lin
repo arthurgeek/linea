@@ -6,7 +6,7 @@ fn returned() -> UInt8 {
 fn broken() -> UInt8 {
     loop {
         let f = |x: UInt8 = break| x
-        let _g = f
+        let _ = f
         break
     }
     0

@@ -15,8 +15,8 @@ error[T-Literal]: `Float64` cannot hold -1e-400
   |
 3 |     let tiny = -1e-400
   |                ^^^^^^^ a nonzero literal that rounds to zero in this type
-5 |     let _unused = Float64(huge + grouped) + tiny
-  |                                             ---- settled to `Float64` here
+5 |     let _ = Float64(huge + grouped) + tiny
+  |                                       ---- settled to `Float64` here
 error[T-Literal]: `Float32` cannot hold 1e39
   --> tests/diag/a_negated_float_literal_keeps_its_sign.lin:10:29
    |

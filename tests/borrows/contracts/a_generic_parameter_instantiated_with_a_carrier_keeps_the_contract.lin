@@ -5,7 +5,7 @@ struct Session {
     user: Str,
 }
 
-fn name_of[T](_item: T, session: Session) -> Str {
+fn name_of[T](_: T, session: Session) -> Str {
     if session.user.length() > 0 {
         copy(session.user)
     } else {

@@ -16,7 +16,8 @@ struct Greeter {
 }
 
 impl[T] Handler[T] for Greeter {
-    fn handle(_self: Self, request: Request[T]) -> Option[Str] {
+    fn handle(self: Self, request: Request[T]) -> Option[Str] {
+        let _ = borrow self
         .Some(copy(request.name))
     }
 }

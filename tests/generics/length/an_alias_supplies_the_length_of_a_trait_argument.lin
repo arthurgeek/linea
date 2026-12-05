@@ -9,13 +9,15 @@ trait Last[T] {
 struct Reader {}
 
 impl Last[Bytes[2]] for Reader {
-    fn last(_self: Self, items: Bytes[2]) -> UInt8 {
+    fn last(self: Self, items: Bytes[2]) -> UInt8 {
+        let _ = borrow self
         items[1]
     }
 }
 
 impl Last[[UInt8; 3]] for Reader {
-    fn last(_self: Self, items: [UInt8; 3]) -> UInt8 {
+    fn last(self: Self, items: [UInt8; 3]) -> UInt8 {
+        let _ = borrow self
         items[2]
     }
 }

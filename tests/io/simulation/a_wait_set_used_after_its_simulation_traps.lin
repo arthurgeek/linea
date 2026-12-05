@@ -10,7 +10,7 @@ fn main() -> UInt8 {
     let opened = &sim.run(
         |inout _world| {
             var waiting: task.WaitSet[UInt64] = task.WaitSet.open()
-            let _tick = &waiting.after(time.Duration.from_seconds(1), UInt64(1), |sink n| n)
+            let _ = &waiting.after(time.Duration.from_seconds(1), UInt64(1), |sink n| n)
             waiting
         },
     )

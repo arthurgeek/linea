@@ -21,7 +21,7 @@ fn exchange(seed: UInt64) -> (UInt64, UInt64) {
             var client = net.connect(net.loopback(80)).unwrap()
             let Accepted { connection, address: _ } = &listener.accept().unwrap()
             var server = connection
-            let _sent = io.write_all(&client, "a dozen bytes".as_bytes()).unwrap()
+            let _ = io.write_all(&client, "a dozen bytes".as_bytes()).unwrap()
             var buffer = mem.system().acquire(16).unwrap()
             var received: UInt64 = 0
             while received < 13 {

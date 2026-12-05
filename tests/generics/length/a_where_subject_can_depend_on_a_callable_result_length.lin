@@ -1,6 +1,6 @@
 trait Mark {}
 
-fn _count[let n: UInt64](_values: [UInt8; n]) -> UInt8
+fn _count[let n: UInt64](_: [UInt8; n]) -> UInt8
 where fn() -> [UInt8; n]: Mark {
     0
 }

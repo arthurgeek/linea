@@ -3,6 +3,6 @@
 // no expression and is answered by the rule every token that begins none is
 // answered by.
 fn main() -> UInt8 {
-    let _k: UInt64 = ^1
+    let _: UInt64 = ^1
     3
 }

@@ -14,7 +14,7 @@ fn slowly_doubled(sink n: UInt64) -> UInt64 {
 // session does, and traps.
 fn main() -> UInt8 {
     var doubled = task.lazy_map(UInt64(1)..=10, slowly_doubled, policy: .Threads(2))
-    let _first = &doubled.next()
+    let _ = &doubled.next()
     &doubled.stop()
     var sim = io.Simulation.open(seed: 1).unwrap()
     let total = &sim.run(

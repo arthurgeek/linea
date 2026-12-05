@@ -6,6 +6,6 @@ use mem.system
 
 fn main() -> UInt8 {
     let arena = Arena.open(system(), 128)
-    let _handle = arena.handle()
+    let _ = arena.handle()
     0
 }

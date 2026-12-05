@@ -21,6 +21,6 @@ fn first(session: Session, visit: Visit) -> Str {
 fn main() -> UInt8 {
     let session = Session { user = "ada" }
     let visit = Visit { page = "/" }
-    let _first = first(session, visit)
+    let _ = first(session, visit)
     0
 }

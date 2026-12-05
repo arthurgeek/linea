@@ -18,7 +18,7 @@ fn through[T: Copyable](value: T) -> T {
 }
 
 fn main() -> UInt8 {
-    let picked: fn(read _ignored: UInt8, read value: UInt16) -> UInt16 = choose
-    let with_default: fn(read value: UInt8, read _by: UInt8 = 1) -> UInt8 = defaulted
+    let picked: fn(read ignored: UInt8, read value: UInt16) -> UInt16 = choose
+    let with_default: fn(read value: UInt8, read by: UInt8 = 1) -> UInt8 = defaulted
     through(UInt8(6)) + UInt8(picked(1, 2)) + with_default(3)
 }

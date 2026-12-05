@@ -11,7 +11,8 @@ enum LoadError {
 }
 
 impl From[ParseError] for LoadError {
-    fn from(sink _source: ParseError) -> LoadError {
+    fn from(sink source: ParseError) -> LoadError {
+        let _ = borrow source
         io.print("converting the error\n").unwrap()
         return .Parse
     }

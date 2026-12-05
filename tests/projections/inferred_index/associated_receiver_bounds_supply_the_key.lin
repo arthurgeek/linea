@@ -12,7 +12,7 @@ impl Holder for Witness {
     type Row = Board
 }
 
-fn first[H: Holder](row: H.Row, _holder: H) -> borrow H.Row.Elem where borrows(row) {
+fn first[H: Holder](row: H.Row, _: H) -> borrow H.Row.Elem where borrows(row) {
     borrow row[0]
 }
 

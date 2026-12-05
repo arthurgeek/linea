@@ -4,6 +4,6 @@ fn widen(error: UInt8) -> UInt16 where carries(error) {
 
 fn main() -> UInt8 {
     let failure: Result[UInt8, UInt8] = .Err(9)
-    let _mapped = failure.map_err(widen)
+    let _ = failure.map_err(widen)
     0
 }

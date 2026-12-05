@@ -37,7 +37,7 @@ fn main() -> UInt8 {
     route.release()
     match greeted {
         Ok(name) => {
-            let _printed = io.println("hello, {name}")
+            match io.println("hello, {name}") { _ => {} }
             0
         },
         Err(_) => 1,

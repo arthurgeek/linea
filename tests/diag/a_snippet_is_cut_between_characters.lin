@@ -2,6 +2,6 @@
 // part shown begins and ends between characters, whatever each takes to
 // store, and the marker sits under the name it reports.
 fn main() -> UInt8 {
-    let _text = "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé" == missing
+    let _ = "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé" == missing
     0
 }

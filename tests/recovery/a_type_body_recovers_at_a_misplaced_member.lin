@@ -16,6 +16,6 @@ enum Tier {
 
 fn main() -> UInt8 {
     let account = Account { owner = 1, balance = 2, limit = 3 }
-    let _tier = Tier.Gold
+    let _ = Tier.Gold
     account.owner + account.balance + account.limit
 }

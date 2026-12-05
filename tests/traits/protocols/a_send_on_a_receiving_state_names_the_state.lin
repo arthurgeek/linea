@@ -12,7 +12,7 @@ struct Chan[phantom P: Protocol] {
 
 // `send` belongs to an endpoint whose next step is a send.
 impl[T: Discardable, N: Protocol] Chan[Send[T, N]] {
-    fn send(sink self: Self, sink _value: T) -> Chan[N] {
+    fn send(sink self: Self, sink _: T) -> Chan[N] {
         let Chan { id } = self
         .{ id = id }
     }

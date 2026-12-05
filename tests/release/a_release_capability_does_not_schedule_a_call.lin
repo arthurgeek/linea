@@ -8,7 +8,7 @@ struct Ticket {
 
 impl Release for Ticket {
     fn release(sink self: Self) {
-        let Ticket { code: _code } = self
+        let Ticket { code: _ } = self
     }
 }
 

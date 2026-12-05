@@ -23,8 +23,8 @@ fn f[T: Copyable](sink x: T) -> UInt8 {
     let c: Bad[T] = copy(b)
     let Bad { p: p1 } = b
     let Bad { p: p2 } = c
-    let Pair { a: k1, b: _z1 } = p1
-    let Pair { a: k2, b: _z2 } = p2
+    let Pair { a: k1, b: _ } = p1
+    let Pair { a: k2, b: _ } = p2
     burn(k1) + burn(k2)
 }
 

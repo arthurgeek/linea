@@ -6,15 +6,15 @@ fn absurd(impossible: Never) -> UInt8 {
     match read impossible {}
 }
 
-fn stop(_code: UInt8) -> Never {
+fn stop(_: UInt8) -> Never {
     panic("stopped")
 }
 
-fn takes[T](_f: fn(value: T) -> UInt8) -> UInt8 {
+fn takes[T](_: fn(value: T) -> UInt8) -> UInt8 {
     1
 }
 
-fn gives[T](_f: fn(code: UInt8) -> T) -> UInt8 {
+fn gives[T](_: fn(code: UInt8) -> T) -> UInt8 {
     2
 }
 

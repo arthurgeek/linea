@@ -10,7 +10,8 @@ struct Note {
 }
 
 impl Maker for Note {
-    fn make(self: Self, _text: Str) -> Str {
+    fn make(self: Self, text: Str) -> Str {
+        let _ = borrow text
         copy(self.body)
     }
 }

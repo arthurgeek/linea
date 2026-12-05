@@ -3,7 +3,9 @@ trait Score[T] {
 }
 
 template impl[T] Score[T] {
-    fn score(_self: Self, _value: T) -> UInt8 {
+    fn score(self: Self, value: T) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow value
         0
     }
 }

@@ -1,6 +1,6 @@
 // [T-Bound]. Arguments match parameters by position, and `n` is a length, so
 // `UInt8` cannot stand in its place.
-fn count[let n: UInt64](_flags: [Bool; n]) -> UInt64 {
+fn count[let n: UInt64](_: [Bool; n]) -> UInt64 {
     n
 }
 

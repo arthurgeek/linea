@@ -6,7 +6,7 @@ use mem.system
 
 fn work() -> Option[UInt8] {
     let selected = (for index in UInt8(0)..1 {
-        let _index = index
+        let _ = index
         break Arena.open(system(), 64)
     })?
     let bytes = selected.handle().acquire(8).unwrap()

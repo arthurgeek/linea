@@ -15,6 +15,6 @@ struct Point {
 struct Box[phantom F = fn(point: Point = Point { x = 0 }) -> UInt8] {}
 
 fn main() -> UInt8 {
-    let _box: Box = .{}
+    let _: Box = .{}
     0
 }

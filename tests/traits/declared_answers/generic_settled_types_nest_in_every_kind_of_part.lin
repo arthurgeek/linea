@@ -31,7 +31,7 @@ type Kept = Wrap[UInt8].E
 fn main() -> UInt8 {
     let record = Record { d = .Some(.Some(5)), h = Holder[Option[UInt16]] { t = .None } }
     let choice = Choice.Two(.Some(1))
-    let _kept = Kept(.Some(2))
+    let _ = Kept(.Some(2))
     let first = match read record.d {
         Some(inner) => match read inner {
             Some(value) => value,

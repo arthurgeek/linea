@@ -4,11 +4,11 @@ struct Row[T, let n: UInt64] {
     items: [T; n],
 }
 
-fn _bytes(_row: borrow Row[UInt8, 4294967295]) -> UInt8 {
+fn _bytes(_: borrow Row[UInt8, 4294967295]) -> UInt8 {
     0
 }
 
-fn _words(_row: borrow Row[UInt16, 2147483648]) -> UInt8 {
+fn _words(_: borrow Row[UInt16, 2147483648]) -> UInt8 {
     0
 }
 

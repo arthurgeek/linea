@@ -3,7 +3,7 @@ fn main() -> UInt8 {
     var source = owner.view().split(",").unwrap()
     let report = &source.find_counted(|item| item == "one")
     let { found, inspected: _inspected } = report
-    let _remaining = source
+    let _ = source
     owner.release()
     if found.unwrap() == "one" {
         0

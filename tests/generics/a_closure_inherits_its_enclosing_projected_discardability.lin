@@ -2,9 +2,9 @@ trait Source {
     type Item
 }
 
-pub fn release[I: Source]() -> fn(sink _item: I.Item)
+pub fn release[I: Source]() -> fn(sink item: I.Item)
 where I.Item: Discardable {
-    |sink _item| {}
+    |sink _| {}
 }
 
 fn main() -> UInt8 {

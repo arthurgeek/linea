@@ -4,7 +4,7 @@ struct Contact {
     name: Str,
 }
 
-fn make(_a: Str) -> Contact {
+fn make(_: Str) -> Contact {
     let local = String.new()
     defer local.release()
     Contact { name = local.view() }

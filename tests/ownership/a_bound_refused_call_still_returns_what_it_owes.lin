@@ -20,7 +20,9 @@ fn open[T: Copyable](value: T) -> Lock {
 fn main() -> UInt8 {
     let pair: Pair = .{ left = 1, right = 2 }
     let lock = open(pair)
-    let _kept = lock
-    let _again = lock
+    let kept = lock
+    let _ = borrow kept
+    let again = lock
+    let _ = borrow again
     0
 }

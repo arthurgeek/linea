@@ -1,4 +1,4 @@
-fn first(sink value: UInt8, _later: UInt8) -> UInt8 {
+fn first(sink value: UInt8, _: UInt8) -> UInt8 {
     value
 }
 

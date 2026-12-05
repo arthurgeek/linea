@@ -7,7 +7,8 @@ trait Prefixed {
 }
 
 template impl Prefixed {
-    fn prefixed(_self: Self, prefix: Str) -> Str {
+    fn prefixed(self: Self, prefix: Str) -> Str {
+        let _ = borrow self
         copy(prefix)
     }
 }
