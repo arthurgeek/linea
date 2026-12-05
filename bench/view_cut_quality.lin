@@ -111,6 +111,10 @@ fn legal_ranges(cells: mem.Slice[UInt64], workers: UInt64, minimum: UInt64) -> B
 fn qualify(units: UInt64, on: io.Io) -> Bool {
     defer var costs = mem.Vec.filled(units, UInt64(0)).unwrap()
     defer var cells = mem.Vec.filled(units, UInt64(0)).unwrap()
+    defer var scaled_costs = mem.Vec.filled(units, UInt64(0)).unwrap()
+    defer var scaled_cells = mem.Vec.filled(units, UInt64(0)).unwrap()
+    // Even the largest possible total (32) remains representable.
+    let scale = UInt64.max / 32
     let values = [UInt64(0), 1, 4]
     var inputs = UInt64(1)
     for _ in UInt64(0)..units {
@@ -127,6 +131,8 @@ fn qualify(units: UInt64, on: io.Io) -> Bool {
                     costs[index] = values[pending % 3]
                     pending /= 3
                     cells[index] = 0
+                    scaled_costs[index] = costs[index] * scale
+                    scaled_cells[index] = 0
                 }
                 let estimates = costs.as_slice()
                 let optimal = exact_peak(estimates, workers, minimum)
@@ -135,6 +141,11 @@ fn qualify(units: UInt64, on: io.Io) -> Bool {
                     return false
                 }
                 if !legal_ranges(cells.as_slice(), workers, minimum) {
+                    return false
+                }
+                let scaled = observed_peak(&scaled_cells, scaled_costs.as_slice(), trial)
+                if scaled != actual * scale || scaled_cells.as_slice() != cells.as_slice() {
+                    io.println("scaling changed the split for units={units},workers={workers},minimum={minimum},input={input}").unwrap()
                     return false
                 }
                 if actual > optimal {

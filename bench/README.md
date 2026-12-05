@@ -114,6 +114,8 @@ from the production planner with even splitting and exhaustive search.
 It covers all cost vectors over 0, 1 and 4 for four through eight units,
 two through four workers, and every feasible minimum range length. Each
 case verifies the number and extent of the ranges observed by the worker.
+It repeats each traversal with every estimate multiplied by `UInt64.max / 32`
+and checks that the worker ranges match and the estimated peak scales exactly.
 The CSV reports suboptimal plans and the largest gap above the exact
 optimum in estimate units.
 

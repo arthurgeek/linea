@@ -73,5 +73,12 @@ fn main() -> UInt8 {
     if evaluate(mem.system(), late_cost.as_slice(), on) != 1357 {
         return 11
     }
+    // The third target is 10.5: a prefix of 12 is closer than a prefix of 8.
+    let fractional = [UInt64(4), 4, 0, 4, 1, 1, 0, 0]
+    let scale = UInt64.max / 14
+    let scaled = [4 * scale, 4 * scale, 0, 4 * scale, scale, scale, 0, 0]
+    if evaluate(mem.system(), fractional.as_slice(), on) != 1235 || evaluate(mem.system(), scaled.as_slice(), on) != 1235 {
+        return 12
+    }
     0
 }

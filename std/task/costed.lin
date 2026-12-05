@@ -2,7 +2,8 @@ import std.io.core
 import std.mem
 
 // One nonnegative estimate per logical unit of unit_width elements. A
-// caller chooses both the unit size and the scale. Uniform estimates,
+// caller chooses the unit size. Multiplying all estimates by the same positive
+// integer preserves the cuts while the total fits in UInt64. Uniform estimates,
 // an unrepresentable total, worse estimated balance or a refused planning
 // allocation use the ordinary split. A task refusal keeps the chosen ranges.
 pub fn reduce_view_costed[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view: mem.View[T], first_unit: UInt64) -> R, J: Shareable + fn(sink left: R, sink right: R) -> R](inout view: mem.View[T], unit_width: UInt64, costs: mem.Slice[UInt64], work: F, combine: J, minimum_units_per_worker: UInt64 = 1, policy: Policy = .Automatic, on: core.Io = core.inherited) -> Option[R] {
@@ -46,7 +47,7 @@ impl ViewCuts for CostedViewCuts {
 
 // Sum the estimates and score the ordinary split in one pass. Then scan
 // forward for the cuts, leaving the minimum for all remaining ranges.
-// Advance the targets by quotient and remainder so multiplying a large
+// Advance the exact targets by quotient and remainder so multiplying a large
 // total by a worker index cannot overflow. Storage is one number per cut.
 fn cost_cuts[A: Allocator](inout cuts: mem.Vec[UInt64, A], costs: mem.Slice[UInt64], workers: UInt64, minimum: UInt64) -> Bool {
     let first = costs[0]
@@ -99,12 +100,18 @@ fn cost_cuts[A: Allocator](inout cuts: mem.Vec[UInt64, A], costs: mem.Slice[UInt
             prefix += costs[at]
             at += 1
         }
-        while at < latest && prefix < target {
-            let next = prefix + costs[at]
-            if next >= target && next - target >= target - prefix {
+        while at < latest && (prefix < target || (prefix == target && remainder != 0)) {
+            let cost = costs[at]
+            let half = cost / 2
+            let distance = target - prefix
+            // Keep the earlier cut when the target is at or before the
+            // midpoint. The midpoint's fraction is one half for odd costs
+            // and zero for even costs. Compare the fractions only when the
+            // integer parts match, without doubling any UInt64 values.
+            if half > distance || (half == distance && (remainder == 0 || (cost % 2 != 0 && remainder <= workers / 2))) {
                 break
             }
-            prefix = next
+            prefix += cost
             at += 1
         }
         if prefix - before > even_peak {
