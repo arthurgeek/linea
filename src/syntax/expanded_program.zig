@@ -1966,7 +1966,15 @@ test "expanded module roots" {
     try testing.expectEqual(@as(usize, 7), expanded.module_decls.len);
     try testing.expectEqual(@as(usize, 9), expanded.origins.len());
     try testing.expectEqual(@as(usize, 0), expanded.template_members.len);
-    try testing.expectEqual(source_name_count + 5, expanded.interner.count());
+    const generated_names = [_][]const u8{
+        "rootGeneratedA",  "x",               "2",
+        "childGeneratedA", "3",               "rootGeneratedB",
+        "4",               "childGeneratedB", "5",
+    };
+    try testing.expectEqual(source_name_count + generated_names.len, expanded.interner.count());
+    for (generated_names, source_name_count..) |name, i| {
+        try testing.expectEqualStrings(name, expanded.interner.textOf(StringId.at(@intCast(i))).?);
+    }
     for (0..source_name_count) |i| {
         const id = StringId.at(@intCast(i));
         try testing.expectEqualStrings(source_interner.textOf(id).?, expanded.interner.textOf(id).?);
