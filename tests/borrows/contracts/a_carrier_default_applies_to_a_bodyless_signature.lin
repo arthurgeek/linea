@@ -14,7 +14,8 @@ trait Greet {
 struct Plain {}
 
 impl Greet for Plain {
-    fn greet(_self: Self, session: Session, tag: Str) -> Str {
+    fn greet(self: Self, session: Session, tag: Str) -> Str {
+        let _ = borrow self
         if tag.length() > 0 {
             copy(session.user)
         } else {

@@ -5,7 +5,7 @@ program decls=5
   decl function "measured" tokens 9..36
     in _Use
     type param "F" : fn(read value: UInt8) -> UInt8 + Measure
-    param read "_value" : F
+    param read "value" : F
     returns F.Item
   decl trait_ "_Use" tokens 6..37
   decl function "main" tokens 37..46

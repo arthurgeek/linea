@@ -14,7 +14,7 @@ trait Step {
     fn onward(sink self: Self) -> Self.Next
 }
 
-struct Cycle { _n: UInt8 }
+struct Cycle { n: UInt8 }
 
 impl Step for Cycle {
     type Next = Cycle
@@ -29,6 +29,6 @@ fn walk[S: Step](sink s: S) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let c: Cycle = .{ _n = 0 }
+    let c: Cycle = .{ n = 0 }
     walk(c)
 }

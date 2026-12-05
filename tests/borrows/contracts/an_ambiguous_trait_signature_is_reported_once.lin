@@ -7,7 +7,9 @@ trait Chooser {
 struct First {}
 
 impl Chooser for First {
-    fn choose(_self: Self, left: Str, _right: Str) -> Str {
+    fn choose(self: Self, left: Str, right: Str) -> Str {
+        let _ = borrow self
+        let _ = borrow right
         copy(left)
     }
 }

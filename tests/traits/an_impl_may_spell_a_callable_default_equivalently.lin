@@ -1,5 +1,5 @@
 trait Apply {
-    fn run[F: fn(read value: UInt8 = 1 + 1) -> UInt8](_self: Self, _f: F)
+    fn run[F: fn(read value: UInt8 = 1 + 1) -> UInt8](self: Self, f: F)
 }
 
 struct Tag {
@@ -7,7 +7,10 @@ struct Tag {
 }
 
 impl Apply for Tag {
-    fn run[F: fn(read value: UInt8 = 2) -> UInt8](_self: Tag, _f: F) {}
+    fn run[F: fn(read value: UInt8 = 2) -> UInt8](self: Tag, f: F) {
+        let _ = borrow self
+        let _ = borrow f
+    }
 }
 
 fn main() -> UInt8 {

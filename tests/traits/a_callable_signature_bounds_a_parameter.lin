@@ -1,8 +1,10 @@
 // A structural callable bound is retained as the exact signature a generic
 // body may rely on.
-fn _accepts[
+pub fn accepts[
     F: fn(read lhs: UInt8, read rhs: UInt8 = 2) -> UInt8,
-](_combine: F) {}
+](combine: F) {
+    let _ = borrow combine
+}
 
 fn main() -> UInt8 {
     0

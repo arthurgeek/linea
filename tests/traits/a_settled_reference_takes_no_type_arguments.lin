@@ -8,7 +8,7 @@ trait Measure {
 }
 
 struct Scale {
-    _n: UInt8,
+    n: UInt8,
 }
 
 impl Measure for Scale {
@@ -25,6 +25,6 @@ fn take[W: Measure](w: W) -> W.Item[UInt8] {
 }
 
 fn main() -> UInt8 {
-    let s: Scale = .{ _n = 1 }
+    let s: Scale = .{ n = 1 }
     take(s)
 }

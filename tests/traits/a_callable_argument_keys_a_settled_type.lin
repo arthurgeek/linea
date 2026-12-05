@@ -10,9 +10,12 @@ impl Holds[fn(read value: UInt8 = 1 + 1) -> UInt8] for Holder {
     type Item = UInt8
 }
 
-fn _reads[
+pub fn reads[
     H: Holds[fn(read value: UInt8 = 2) -> UInt8],
-](_holder: H, _item: H.Item) {}
+](holder: H, item: H.Item) {
+    let _ = borrow holder
+    let _ = borrow item
+}
 
 fn main() -> UInt8 {
     let _holder: Holder = .{ value = 0 }

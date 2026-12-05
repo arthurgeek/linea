@@ -1,4 +1,6 @@
-fn _needs_wide[F: fn(read value: UInt16) -> UInt16](_f: F) {}
+fn _needs_wide[F: fn(read value: UInt16) -> UInt16](f: F) {
+    let _ = borrow f
+}
 
 fn _forwards[
     F: fn(read value: UInt8) -> UInt8 + fn(read value: UInt16) -> UInt16,

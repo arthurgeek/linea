@@ -9,7 +9,7 @@ struct Holder[T] {
 }
 
 struct Plain {
-    _n: UInt8,
+    n: UInt8,
 }
 
 impl Show for UInt8 {}
@@ -21,6 +21,6 @@ fn shown[S: Show](_: S) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let h: Holder[Plain] = .{ v = .{ _n = 1 } }
+    let h: Holder[Plain] = .{ v = .{ n = 1 } }
     shown(h)
 }

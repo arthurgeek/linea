@@ -7,7 +7,9 @@ trait Handler {
 struct Echo {}
 
 impl Handler for Echo {
-    fn handle(_self: Self, _count: [Int64; 3]) -> Str {
+    fn handle(self: Self, count: [Int64; 3]) -> Str {
+        let _ = borrow self
+        let _ = borrow count
         "echo"
     }
 }

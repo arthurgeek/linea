@@ -14,7 +14,7 @@ struct Middle {
 }
 
 struct Top {
-    _n: UInt8,
+    n_field: UInt8,
 }
 
 impl Outer for Top {
@@ -38,6 +38,6 @@ fn both[O: Outer](o: O) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let t: Top = .{ _n = 1 }
+    let t: Top = .{ n_field = 1 }
     both(t)
 }

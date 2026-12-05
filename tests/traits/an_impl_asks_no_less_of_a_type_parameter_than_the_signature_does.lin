@@ -15,7 +15,8 @@ trait Emit {
 }
 
 impl Emit for Note {
-    fn put[W](self: Note, inout _w: W) -> UInt8 {
+    fn put[W](self: Note, inout w: W) -> UInt8 {
+        let _ = borrow w
         self.at
     }
 }

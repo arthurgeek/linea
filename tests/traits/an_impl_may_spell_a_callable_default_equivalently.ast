@@ -2,25 +2,31 @@ program decls=6
   decl function "run" tokens 3..31
     in Apply
     type param "F" : fn(read value: UInt8 = 1 + 1) -> UInt8
-    param read "_self" : Self
-    param read "_f" : F
+    param read "self" : Self
+    param read "f" : F
   decl trait_ "Apply" tokens 0..32
   decl struct_ "Tag" tokens 32..40
     field "value" : UInt8
-  decl function "run" tokens 45..73
+  decl function "run" tokens 45..83
     in Tag
     of trait Apply
     type param "F" : fn(read value: UInt8 = 2) -> UInt8
-    param read "_self" : Tag
-    param read "_f" : F
-    expr %4 block tokens 71..73
-  decl impl_ "Tag" tokens 40..74
+    param read "self" : Tag
+    param read "f" : F
+    expr %8 block tokens 71..83
+      stmt %0 let_decl tokens 72..77 "_"
+        expr %5 borrow tokens 75..77
+          expr %4 name_ref tokens 76..77 "self"
+      stmt %1 let_decl tokens 77..82 "_"
+        expr %7 borrow tokens 80..82
+          expr %6 name_ref tokens 81..82 "f"
+  decl impl_ "Tag" tokens 40..84
     of trait Apply
-  decl function "main" tokens 74..94
+  decl function "main" tokens 84..104
     returns UInt8
-    expr %9 block tokens 80..94
-      stmt %0 let_decl tokens 81..92 "_tag" : Tag
-        expr %7 struct_literal tokens 86..92
-          expr %5 name_ref tokens 88..89 "value"
-          expr %6 int_literal tokens 90..91 "0"
-      expr %8 int_literal tokens 92..93 "0"
+    expr %13 block tokens 90..104
+      stmt %2 let_decl tokens 91..102 "_tag" : Tag
+        expr %11 struct_literal tokens 96..102
+          expr %9 name_ref tokens 98..99 "value"
+          expr %10 int_literal tokens 100..101 "0"
+      expr %12 int_literal tokens 102..103 "0"
