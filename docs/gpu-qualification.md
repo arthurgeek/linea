@@ -3824,6 +3824,16 @@ through a session even when it cannot be written into a lent
 `Option[R]` under [O-Cross]. The experiment isolates the completion cost
 and leaves the existing reduction contract intact.
 
+The checked traversal then used a combined final receive and join. The
+result remains an owned session payload. The caller waits for both the
+payload and worker completion, so an early send does not wake the joiner.
+In six interleaved process pairs with the same checked runtime, a
+256-element fill from outside a two-carrier loop moved from 64.5 to 45.0 µs
+and from outside a four-carrier loop from 146.0 to 134.5 µs. Inside the
+four-carrier loop the same fill took 88.0 and 87.5 µs. Native qualification
+was active and process medians varied widely. These runs verify every
+result and do not establish a general speedup.
+
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
 probe's even and weighted traversals selected `.Automatic`. Its production

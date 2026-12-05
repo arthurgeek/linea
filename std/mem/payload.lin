@@ -15,6 +15,8 @@ extern fn linea_chan_send(endpoint: UInt64, at: UInt64, len: UInt64)
 // one's `len` bytes to `at`.
 extern fn linea_chan_recv(endpoint: UInt64, at: UInt64, len: UInt64)
 
+extern fn linea_task_join_result(endpoint: UInt64, at: UInt64, len: UInt64)
+
 extern fn linea_chan_recv_until(endpoint: UInt64, at: UInt64, len: UInt64, timeout_ns: UInt64) -> UInt8
 
 // Move `value` to the peer of `endpoint`. Running out of memory for the bytes
@@ -31,11 +33,15 @@ internal fn send_payload[T](endpoint: UInt64, sink value: T) {
 // Wait for the peer of `endpoint` to send a `T`, and answer it. Running out
 // of memory for the bytes it moves through is a trap, since a receive cannot
 // fail.
-internal fn receive_payload[T](endpoint: UInt64) -> T {
+internal fn receive_payload[T](endpoint: UInt64, join: Bool = false) -> T {
     let shape: SlotType[T] = .Type
     var storage: Storage[T, SystemAllocator] = Storage.from_buffer(system().acquire(slot_stride(shape)).unwrap())
     let len = storage.capacity()
-    linea_chan_recv(endpoint, address.raw(storage.address()), len)
+    if join {
+        linea_task_join_result(endpoint, address.raw(storage.address()), len)
+    } else {
+        linea_chan_recv(endpoint, address.raw(storage.address()), len)
+    }
     let value: T = slot_take(&storage, 0)
     storage.dispose()
     value

@@ -435,8 +435,7 @@ fn reduce_view_parts[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout vie
             match worker {
                 Ok(handle) => {
                     let last = reduce_view_parts[T, R, F, J, A, P](allocator, &right, work, combine, plan, right_cuts, right_first, right_units, right_workers, true)
-                    let (first, done) = handle.recv()
-                    done.close()
+                    let first = handle.join_result()
                     put_back(&answer, combine(first, last))
                     return
                 },
@@ -475,6 +474,33 @@ test "a refused view worker preserves every planned range and its reduction orde
     testing.assert_eq(order, 146, "a preparation refusal changed the range order")?
     let expected = [UInt32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     testing.assert(words.as_slice() == expected.as_slice(), "a refused worker lost or repeated work")?
+}
+
+@(linear, unshareable)
+struct ViewWorkerResult {
+    order: UInt64,
+}
+
+test "a view worker moves an unshareable result when it joins" {
+    defer var words = mem.Vec.filled(2, UInt32(0)).unwrap()
+    let on = core.Loop.open(carriers: 1).unwrap()
+    var order = UInt64(0)
+    var run = inout [inout order, on] |inout view: mem.View[UInt32], inout _: mem.View[UInt32]| {
+        let work = |inout lane: mem.View[UInt32], first: UInt64| -> ViewWorkerResult {
+            lane[0] = UInt32(first + 1)
+            .{ order = first + 1 }
+        }
+        let combine = |sink left: ViewWorkerResult, sink right: ViewWorkerResult| -> ViewWorkerResult {
+            let ViewWorkerResult { order: first } = left
+            let ViewWorkerResult { order: last } = right
+            .{ order = 10 * first + last }
+        }
+        let ViewWorkerResult { order: actual } = reduce_view(&view, 1, work, combine, policy: .Threads(2), on: on).unwrap()
+        order = actual
+    }
+    &words.split(2, &run)
+    testing.assert_eq(order, 12, "joining a worker changed the reduction order")?
+    testing.assert(words.as_slice() == [UInt32(1), 2].as_slice(), "joining a worker did not restore the split view")?
 }
 
 // Order says when a lazy map yields each result. `.Input` yields them in the

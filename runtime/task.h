@@ -45,6 +45,10 @@ unsigned long linea_task_start_migratable(unsigned long task, linea_task_entry e
  * free what `linea_task_prepare_on` made. */
 void linea_task_cancel(unsigned long task);
 
+/* Consume the creator's final receive and close in one wait. The peer
+ * sends one result of exactly len bytes and then closes its end. */
+void linea_task_join_result(unsigned long endpoint, unsigned long at, unsigned long len);
+
 /* Queue a copy of the `len` bytes at `at` for the peer of `endpoint`, and
  * return; wait first while two values are queued. The bytes at `at` may be
  * reused as soon as the call returns. */
