@@ -3228,10 +3228,21 @@ policy for matrix and elementwise candidates. A cold plan warms each
 eligible candidate once and takes three measurements per candidate.
 Optional preparation requires a measured regular cost that could recover
 the preparation within the sampling window and enough completed regular
-work to pay that cost. An overlapping reservation invalidates the sample.
+work to pay that cost. Cache residency is checked again for each decision.
+An evicted optional pipeline must be funded again even for a calibrated
+winner. If the budget is short, the regular path keeps running and an
+isolated regular request contributes to the budget. Cache residency is a
+snapshot because a concurrent preparation can change the cache before
+acquisition. An overlapping reservation invalidates the sample.
 The runtime reopens calibration when the sampled incumbent loses its
 previously measured advantage. Matrix numerical evidence remains specific
 to input generations and is verified independently of timing.
+
+The cache-eviction regression trains a workgroup choice, evicts its
+pipeline, and checks that four ordinary requests replenish the budget
+before exactly one rebuild. The mock failure and reuse suites passed
+490 and 261 cases under UBSan. The local M1 Pro numerical gate passed
+11,448 checks including reductions, elementwise kernels and matrix products.
 
 A recoverable optional recording or fence-preparation failure reuses the
 buffer reservation and prepares one ordinary dispatch. Queue submission

@@ -99,7 +99,6 @@ static const uint32_t workgroup_widths[workgroup_variants] = {gpu_workgroup_widt
 
 struct gpu_execution_preparation {
     unsigned delay, skip;
-    int prepared;
 };
 
 /* The variant order and calibration policy are shared by every kernel
@@ -996,16 +995,14 @@ static uint64_t execution_cost_per_request(uint64_t cost, unsigned requests) {
 }
 
 /* An ordinary interval is an upper bound on a candidate's possible saving.
- * A new candidate must be able to repay its own cold setup in one window
- * and have enough ordinary samples to fund the attempt. */
-static uint64_t execution_trial_budget(const struct gpu_submission *s, const struct gpu_execution_plan *plan,
-                                       unsigned count, unsigned cold_entries) {
-    const uint64_t cost = execution_preparation_cost(s, cold_entries);
+ * A training candidate must be able to repay its cold setup in one
+ * window, in addition to the budget checked by execution_select. */
+static int execution_trial_affordable(const struct gpu_execution_plan *plan, unsigned count, uint64_t cost) {
+    if (!cost) return 1;
     const unsigned latest = (plan->next_regular + execution_samples - 1) % execution_samples;
     const uint64_t observed = plan->recent_regular[execution_samples - 1] ?
         execution_median(plan->recent_regular) : plan->recent_regular[latest];
-    return observed < execution_cost_per_request(cost, execution_trials(count)) || plan->regular_budget < cost
-        ? UINT64_MAX : cost;
+    return observed >= execution_cost_per_request(cost, execution_trials(count));
 }
 
 static void execution_recalibrate(struct gpu_execution_plan *plan) {
@@ -1047,12 +1044,19 @@ static unsigned execution_measure_ready(struct gpu_submission *s, struct gpu_exe
 static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_plan *plan, unsigned count,
                                  const unsigned *cold_entries, int isolated) {
     unsigned available = 0;
+    uint64_t setup[execution_variant_limit] = {0};
     /* Retry spacing counts every request eligible for this plan. Starting
      * a timing observation still requires an isolated submission. */
     for (unsigned choice = 0; choice < count; ++choice) {
         struct gpu_execution_preparation *preparation = &plan->preparation[choice];
-        if (!preparation->skip) available |= 1u << choice;
-        else --preparation->skip;
+        if (preparation->skip) {
+            --preparation->skip;
+            continue;
+        }
+        /* Training survives eviction, but its previous payment covered
+         * the earlier pipeline. Charge again whenever setup is cold. */
+        setup[choice] = choice ? execution_preparation_cost(s, cold_entries[choice]) : 0;
+        if (setup[choice] <= plan->regular_budget) available |= 1u << choice;
     }
     unsigned selected = available & (1u << plan->winner) ? plan->winner : 0;
     if (isolated && plan->trials == execution_trials(count)) {
@@ -1061,11 +1065,8 @@ static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_
         for (unsigned i = 0; i < count; ++i) {
             const unsigned choice = (plan->next_trial + i) % count;
             if (!(available & (1u << choice)) || plan->trained[choice] == 1 + execution_samples) continue;
-            const uint64_t setup = plan->preparation[choice].prepared ? 0 :
-                execution_trial_budget(s, plan, count, cold_entries[choice]);
-            if (setup == UINT64_MAX) continue;
+            if (!execution_trial_affordable(plan, count, setup[choice])) continue;
             if (execution_start_measurement(s, plan, count, choice, execution_calibration)) {
-                plan->regular_budget -= setup;
                 if (!choice) plan->until_budget = 0;
                 selected = choice;
             }
@@ -1083,10 +1084,14 @@ static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_
                 selected = 0;
             }
         }
-        if (!s->timing.started && !selected)
-            (void)execution_start_measurement(s, plan, count, 0, execution_budget);
     }
-    if (selected) s->optional_preparation = &plan->preparation[selected];
+    if (isolated && !s->timing.started && !selected &&
+        (plan->winner || plan->trials != execution_trials(count)))
+        (void)execution_start_measurement(s, plan, count, 0, execution_budget);
+    if (selected) {
+        plan->regular_budget -= setup[selected];
+        s->optional_preparation = &plan->preparation[selected];
+    }
     return selected;
 }
 
@@ -1118,6 +1123,11 @@ static void execution_finish_measurement(struct gpu_submission *s, uint64_t fini
     if (finished <= sample.started || atomic_load(&d->terminal)) return;
     struct gpu_execution_plan *plan = sample.plan;
     const uint64_t elapsed = finished - sample.started;
+    if (!sample.choice) {
+        plan->regular_budget = execution_saturated_add(plan->regular_budget, elapsed);
+        plan->recent_regular[plan->next_regular] = elapsed;
+        plan->next_regular = (plan->next_regular + 1) % execution_samples;
+    }
     if (sample.mode == execution_validation) {
         execution_validate_plan(plan, sample.count, elapsed);
         return;
@@ -1131,11 +1141,6 @@ static void execution_finish_measurement(struct gpu_submission *s, uint64_t fini
             if (execution_preferred(plan, choice, plan->winner)) execution_recalibrate(plan);
         }
         return;
-    }
-    if (!sample.choice) {
-        plan->regular_budget = execution_saturated_add(plan->regular_budget, elapsed);
-        plan->recent_regular[plan->next_regular] = elapsed;
-        plan->next_regular = (plan->next_regular + 1) % execution_samples;
     }
     if (sample.mode == execution_budget) {
         if (plan->winner && plan->recent_regular[execution_samples - 1] &&
@@ -1157,8 +1162,18 @@ static void execution_finish_measurement(struct gpu_submission *s, uint64_t fini
 /* Warm each path once, then time three alternating samples on this device
  * and shape. Content identities only record whether an input was accepted
  * by the classifier. They never partition the shape's profitability samples. */
-static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions[4], uint32_t minimum) {
+static unsigned pipeline_cache_misses(struct gpu_device *d, const void *image, unsigned long image_bytes,
+                                       const char *const *entries, unsigned count);
+
+static unsigned matrix_cold_classifiers(struct gpu_device *d, const void *image, unsigned long image_bytes) {
+    const char *const entries[] = {"linea_matmul_classify", "linea_matmul_tiled"};
+    return (unsigned)__builtin_popcount(pipeline_cache_misses(d, image, image_bytes, entries, 2));
+}
+
+static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions[4], uint32_t minimum,
+                             const void *image, unsigned long image_bytes) {
     struct gpu_device *d = s->device;
+    const unsigned cold_entries[] = {0, matrix_cold_classifiers(d, image, image_bytes)};
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     int classified = 0;
     if (atomic_load(&d->terminal) || !s->kernel->identity) goto done;
@@ -1177,7 +1192,7 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
         /* An overlapping request can use a calibrated shape. Its own
          * classifier still checks inputs in queue order. Do not inspect or
          * cache generations whose relative write order may be unresolved. */
-        classified = plan && execution_select(s, &plan->policy, 2, (const unsigned[]){0, 2}, 0);
+        classified = plan && execution_select(s, &plan->policy, 2, cold_entries, 0);
         goto done;
     }
     s->matrix_content = (struct gpu_matrix_contents){
@@ -1199,7 +1214,7 @@ static int matrix_plan_begin(struct gpu_submission *s, const uint32_t dimensions
         --plan->skip;
         goto done;
     }
-    classified = execution_select(s, &plan->policy, 2, (const unsigned[]){0, 2}, 1) != 0;
+    classified = execution_select(s, &plan->policy, 2, cold_entries, 1) != 0;
     s->matrix_inspect = classified && (evidence == matrix_unknown || s->timing.started);
     if (!classified && s->timing.started && evidence == matrix_unknown) {
         const enum gpu_matrix_evidence qualified = matrix_regular_evidence(s);
@@ -1221,9 +1236,13 @@ done:
  * logical device. Each legal width warms once and times three requests.
  * Overlap drops the measurement without invalidating an existing choice. */
 static unsigned workgroup_plan_begin(struct gpu_submission *s, unsigned long columns, uint32_t rows,
-                                     const unsigned legal[workgroup_variants], unsigned count) {
+                                     const unsigned legal[workgroup_variants], unsigned count,
+                                     const void *image, unsigned long image_bytes, const char *const *entries) {
     struct gpu_device *d = s->device;
     if (count == 1 || !s->kernel->identity) return legal[0];
+    const unsigned missing = pipeline_cache_misses(d, image, image_bytes, entries, workgroup_variants);
+    unsigned cold_entries[workgroup_variants] = {0};
+    for (unsigned i = 1; i < count; ++i) cold_entries[i] = (missing >> legal[i]) & 1u;
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     unsigned choice = 0;
     struct gpu_workgroup_plan *plan = NULL;
@@ -1240,7 +1259,7 @@ static unsigned workgroup_plan_begin(struct gpu_submission *s, unsigned long col
         *plan = (struct gpu_workgroup_plan){ .pipeline = s->kernel->identity, .columns = columns, .rows = rows };
         d->next_workgroup = (d->next_workgroup + 1) % workgroup_plan_slots;
     }
-    if (plan) choice = execution_select(s, &plan->policy, count, (const unsigned[]){0, 1, 1}, isolated);
+    if (plan) choice = execution_select(s, &plan->policy, count, cold_entries, isolated);
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     return legal[choice];
 }
@@ -1280,7 +1299,7 @@ static void execution_finish_preparation(struct gpu_submission *s, int prepared)
     if (!path) return;
     struct gpu_device *d = s->device;
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-    if (prepared) *path = (struct gpu_execution_preparation){ .prepared = 1 };
+    if (prepared) *path = (struct gpu_execution_preparation){0};
     else {
         if (!path->delay) path->delay = 1;
         else if (path->delay < execution_preparation_delay_limit) path->delay *= 2;
@@ -1669,6 +1688,18 @@ static struct gpu_pipeline *find_pipeline(struct gpu_device *d, const void *imag
             memcmp(image, p->image, image_bytes) == 0) return p;
     }
     return NULL;
+}
+
+/* Residency is a snapshot. Concurrent recording can change the cache after
+ * the planner lets go of pipeline_lock. */
+static unsigned pipeline_cache_misses(struct gpu_device *d, const void *image, unsigned long image_bytes,
+                                       const char *const *entries, unsigned count) {
+    unsigned missing = 0;
+    if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
+    for (unsigned i = 0; i < count; ++i)
+        if (!find_pipeline(d, image, image_bytes, entries[i])) missing |= 1u << i;
+    if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
+    return missing;
 }
 
 static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsigned long image_bytes,
@@ -2081,7 +2112,8 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     if (!groups) goto enqueue_worker;
     GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, launch->entry, &s->kernel));
     if (legal_count > 1) {
-        const unsigned choice = workgroup_plan_begin(s, logical_columns, grid_rows, legal, legal_count);
+        const unsigned choice = workgroup_plan_begin(s, logical_columns, grid_rows, legal, legal_count,
+            kernel.image, kernel.bytes, entries);
         if (choice != legal[0]) {
             ordinary = s->kernel;
             s->kernel = NULL;
@@ -2089,7 +2121,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
             GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, launch->entry, &s->kernel));
         }
     }
-    classified = can_classify && matrix_plan_begin(s, push_words, kernel.matrix_minimum);
+    classified = can_classify && matrix_plan_begin(s, push_words, kernel.matrix_minimum, kernel.image, kernel.bytes);
 prepare:
     if (classified) {
         GPU_CHECK(acquire_pipeline(d, kernel.image, kernel.bytes, "linea_matmul_classify", &s->classifier));
@@ -2672,15 +2704,6 @@ static unsigned pipeline_cold_entries(struct gpu_device *d, const struct gpu_bat
     return missing;
 }
 
-static unsigned pipeline_cold_classifiers(struct gpu_device *d, const struct gpu_pipeline_step *step) {
-    if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
-    const unsigned missing =
-        (find_pipeline(d, step->image.image, step->image.bytes, "linea_matmul_classify") == NULL ? 1u : 0u) +
-        (find_pipeline(d, step->image.image, step->image.bytes, "linea_matmul_tiled") == NULL ? 1u : 0u);
-    if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
-    return missing;
-}
-
 static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *s, const struct gpu_pipeline_stage *stages,
                                                         unsigned long length, unsigned long count,
                                                         const struct gpu_batch_choice *choices, unsigned variants,
@@ -2701,7 +2724,8 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
         cold_entries[i] = width_costs[recording][width];
         if (choice->classified) {
             if (!(checked_classifiers & (1u << recording))) {
-                classifier_costs[recording] = pipeline_cold_classifiers(d, &choice->recording->steps[choice->classified->step]);
+                const struct gpu_pipeline_step *step = &choice->recording->steps[choice->classified->step];
+                classifier_costs[recording] = matrix_cold_classifiers(d, step->image.image, step->image.bytes);
                 checked_classifiers |= 1u << recording;
             }
             cold_entries[i] += classifier_costs[recording];

@@ -1286,7 +1286,7 @@ static void classified_matrix(void) {
         device_state->matrix_plans[0] = (struct gpu_matrix_plan){
             .key = { .pipeline = 1, .rows = 512, .inner = 512, .columns = 512,
                      .minimum = matrix_fixture_minimum },
-            .policy = { .trials = matrix_plan_trials, .winner = 1 },
+            .policy = { .trials = matrix_plan_trials, .winner = 1, .regular_budget = UINT64_MAX },
         };
         unsigned cpu = state.cpu_live, handles = state.live;
         if (failures[i].fail) inject(failures[i].fail, failures[i].nth);
@@ -2077,6 +2077,37 @@ static void workgroup_screens_a_late_first_preparation(void) {
     clean();
 }
 
+static void workgroup_funds_a_rebuilt_pipeline(void) {
+    reset();
+    state.plan_clock = 1;
+    state.max_local_width = 64;
+    state.local_ns[0] = 30; state.local_ns[1] = 5;
+    state.matrix_pipeline_ns = 100;
+    long d = device(), input = buffer(d), output = buffer(d);
+    struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+    struct gpu_execution_plan *plan = &device_state->workgroups[0].policy;
+    for (unsigned i = 0; i < 32 && plan->trials < execution_trials(2); ++i)
+        (void)run_workgroup_job(input, output);
+    REQUIRE(plan->trials == execution_trials(2) && plan->winner == 1);
+
+    REQUIRE(pthread_mutex_lock(&device_state->pipeline_lock) == 0);
+    struct gpu_pipeline *evicted = find_pipeline(device_state, image_words, sizeof(image_words), "linea_map_32");
+    REQUIRE(evicted != NULL);
+    for (unsigned i = 0; i < pipeline_cache_slots; ++i)
+        if (device_state->pipelines[i] == evicted) device_state->pipelines[i] = NULL;
+    REQUIRE(pthread_mutex_unlock(&device_state->pipeline_lock) == 0);
+    pipeline_release(device_state, evicted);
+    plan->regular_budget = 0;
+    inject("CreateComputePipelines", UINT_MAX);
+    for (unsigned i = 0; i < 4; ++i) REQUIRE(run_workgroup_job(input, output) == 64);
+    REQUIRE(state.named_calls == 0 && plan->regular_budget == 120);
+    REQUIRE(run_workgroup_job(input, output) == 32);
+    REQUIRE(state.named_calls == 1 && plan->regular_budget == 20);
+    REQUIRE(run_workgroup_job(input, output) == 32 && state.named_calls == 1);
+    owners(d, input, output, 0);
+    clean();
+}
+
 static void workgroup_overlap_discards_timing(void) {
     const struct linea_gpu_kernel kernel = {
         image_words, sizeof(image_words), LINEA_GPU_KERNEL_WORKGROUP_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID
@@ -2741,6 +2772,34 @@ static void execution_revisits_a_faster_ordinary_recording(void) {
         if (s.timing.started) execution_finish_measurement(&s, s.timing.started + (choice ? 5 : 1));
     }
     REQUIRE(plan.winner == 0 && plan.trials == 0);
+    clean();
+}
+
+static void execution_funds_an_evicted_incumbent(void) {
+    reset();
+    state.plan_clock = 1;
+    struct gpu_device device = {0};
+    struct gpu_execution_plan plan = { .winner = 1, .trials = matrix_plan_trials };
+    plan.trained[0] = plan.trained[1] = 1 + execution_samples;
+    for (unsigned i = 0; i < execution_samples; ++i) {
+        plan.elapsed[0][i] = plan.recent_regular[i] = 20;
+        plan.elapsed[1][i] = 5;
+    }
+    const unsigned warm[] = {0, 0}, evicted[] = {0, 1};
+    struct gpu_submission s = { .device = &device, .batch_creation_ns = 80 };
+    REQUIRE(execution_select(&s, &plan, 2, warm, 0) == 1);
+    REQUIRE(execution_select(&s, &plan, 2, evicted, 0) == 0);
+    REQUIRE(!s.timing.started && plan.regular_budget == 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        s = (struct gpu_submission){ .device = &device, .batch_creation_ns = 80 };
+        REQUIRE(execution_select(&s, &plan, 2, evicted, 1) == 0);
+        REQUIRE(s.timing.mode == execution_budget && s.timing.started);
+        execution_finish_measurement(&s, s.timing.started + 20);
+    }
+    s = (struct gpu_submission){ .device = &device, .batch_creation_ns = 80 };
+    REQUIRE(execution_select(&s, &plan, 2, evicted, 1) == 1);
+    REQUIRE(plan.regular_budget == 0 && plan.winner == 1);
+    REQUIRE(execution_select(&s, &plan, 2, warm, 0) == 1);
     clean();
 }
 
@@ -4174,6 +4233,7 @@ int main(int argc, char **argv) {
     calibrated_workgroup_width();
     workgroup_screens_unrecoverable_preparation();
     workgroup_screens_a_late_first_preparation();
+    workgroup_funds_a_rebuilt_pipeline();
     workgroup_reconsiders_measured_changes();
     workgroup_revisits_a_faster_rival();
     workgroup_backs_off_one_failed_width();
@@ -4196,6 +4256,7 @@ int main(int argc, char **argv) {
     cold_classification_earns_pipeline_preparation();
     execution_calibrates_affordable_alternatives();
     execution_revisits_a_faster_ordinary_recording();
+    execution_funds_an_evicted_incumbent();
     pipeline_chooses_measured_materialization();
     pipeline_calibrates_workgroup_width();
     pipeline_calibrates_materialized_workgroup_width();
