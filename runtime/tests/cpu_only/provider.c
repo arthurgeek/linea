@@ -37,6 +37,7 @@ int main(void) {
     assert(linea_gpu_matmul_after(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_matmul_join(0, 0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     assert(linea_gpu_outer_words(0, 0, 0, 0, 0, 0) == -ENODEV);
+    assert(linea_gpu_outer_join(0, 0, 0, 0, 0, 0, 0, 0) == -ENODEV);
     linea_gpu_close(0);
     linea_gpu_buffer_drop(0);
     linea_gpu_submission_drop(0);

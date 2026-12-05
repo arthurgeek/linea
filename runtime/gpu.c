@@ -2999,7 +2999,7 @@ static long submit_matmul(unsigned long left, unsigned long right, unsigned long
                           unsigned long columns, struct gpu_submission *prior, struct gpu_submission *right_prior);
 static long submit_outer(unsigned long columns, unsigned long rows, unsigned long output,
                          unsigned long kernel, unsigned long width, unsigned long height,
-                         struct gpu_submission *prior);
+                         struct gpu_submission *prior, struct gpu_submission *right_prior);
 
 static long submit_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
                                   unsigned long *output_bytes, const struct gpu_pipeline_stage *stages,
@@ -3082,7 +3082,7 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
             case pipeline_matrix: result = submit_matmul(input, first->right, buffer, first->kernel,
                 first->rows, first->inner, first->columns, prior, NULL); break;
             case pipeline_outer: result = submit_outer(input, first->right, buffer, first->kernel,
-                first->columns, first->rows, prior); break;
+                first->columns, first->rows, prior, NULL); break;
             case pipeline_reduce: abort();
         }
     }
@@ -3183,7 +3183,7 @@ long linea_gpu_zip_join(unsigned long left_pending, unsigned long right_pending,
 
 static long submit_outer(unsigned long columns, unsigned long rows, unsigned long output,
                          unsigned long kernel, unsigned long width, unsigned long height,
-                         struct gpu_submission *prior) {
+                         struct gpu_submission *prior, struct gpu_submission *right_prior) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)columns;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)rows;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
@@ -3197,12 +3197,26 @@ static long submit_outer(unsigned long columns, unsigned long rows, unsigned lon
     const uint32_t push[4] = { (uint32_t)width, (uint32_t)height, 0, 0 };
     const uint32_t grid_rows = outer_grid_rows(a->device, width, height);
     return gpu_dispatch(columns, rows, output, image, grid_rows ? "linea_outer_words" : "linea_outer_words_flat",
-        push, 8, ceil_div(grid_rows ? width : count, gpu_workgroup_width), grid_rows, prior, NULL);
+        push, 8, ceil_div(grid_rows ? width : count, gpu_workgroup_width), grid_rows, prior, right_prior);
 }
 
 long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
                            unsigned long kernel, unsigned long width, unsigned long height) {
-    return submit_outer(columns, rows, output, kernel, width, height, NULL);
+    return submit_outer(columns, rows, output, kernel, width, height, NULL, NULL);
+}
+
+long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
+                          unsigned long columns, unsigned long rows, unsigned long output,
+                          unsigned long kernel, unsigned long width, unsigned long height) {
+    if (!column_pending || !row_pending) return -EINVAL;
+    struct gpu_submission *column_prior = (struct gpu_submission *)(uintptr_t)column_pending;
+    struct gpu_submission *row_prior = (struct gpu_submission *)(uintptr_t)row_pending;
+    long result = submit_outer(columns, rows, output, kernel, width, height, column_prior, row_prior);
+    if (result >= 0) {
+        submission_release(column_prior);
+        submission_release(row_prior);
+    }
+    return result;
 }
 
 static long submit_matmul(unsigned long left, unsigned long right, unsigned long output,

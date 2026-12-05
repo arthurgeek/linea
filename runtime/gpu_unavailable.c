@@ -214,6 +214,14 @@ long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned l
     return -ENODEV;
 }
 
+long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
+                          unsigned long columns, unsigned long rows, unsigned long output,
+                          unsigned long kernel, unsigned long width, unsigned long height) {
+    (void)column_pending;
+    (void)row_pending;
+    return linea_gpu_outer_words(columns, rows, output, kernel, width, height);
+}
+
 long linea_gpu_arena_new(unsigned long device, unsigned long limit) {
     (void)device; (void)limit; return -ENODEV;
 }

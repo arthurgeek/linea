@@ -13,15 +13,24 @@ fn bits(value: Float32) -> UInt32 {
     value.to_bits()
 }
 
-fn cartesian(device: gpu.Device, width: UInt64, height: UInt64) -> Result[Bool, gpu.GpuError] {
+fn cartesian(device: gpu.Device, width: UInt64, height: UInt64, deferred_rows: Bool) -> Result[Bool, gpu.GpuError] {
     defer var column_arena = gpu.Arena.open(device, 65536)?
     defer var row_arena = gpu.Arena.open(device, 65536)?
     let column_values = [Float32(1.0), 2.0]
-    let row_values = [UInt32(10), 20, 30]
+    let row_values = if deferred_rows {
+        [UInt32(20), 40, 60]
+    } else {
+        [UInt32(10), 20, 30]
+    }
     let columns = column_arena.handle().upload(column_values.as_slice().subspan(0, width).unwrap(), [width])?
     let rows = row_arena.handle().upload(row_values.as_slice().subspan(0, height).unwrap(), [height])?
-    let plan = gpu.prepare_map(columns, shift)?.then_outer_map(rows, add_word)?.then_map(bits)?
-    defer let result = plan.submit()?
+    defer let first = gpu.prepare_map(columns, shift)?
+    defer let result = if deferred_rows {
+        let second = gpu.prepare_map(rows, half_word)?
+        gpu.outer_deferred(first, second, add_word)?.then_map(bits)?.submit()?
+    } else {
+        first.then_outer_map(rows, add_word)?.then_map(bits)?.submit()?
+    }
     &row_arena.reset()?
     let completed = result.wait()?
     let right_shape = completed.dimensions() == [height, width]
@@ -133,7 +142,12 @@ fn reduced_product(device: gpu.Device, first: Float32, expected: Float32) -> Res
 
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
-    if !cartesian(device, 2, 3)? || !cartesian(device, 0, 3)? || !cartesian(device, 2, 0)? || !empty_system_outer(device)? {
+    for deferred_rows in [false, true] {
+        if !cartesian(device, 2, 3, deferred_rows)? || !cartesian(device, 0, 3, deferred_rows)? || !cartesian(device, 2, 0, deferred_rows)? {
+            return .Ok(2)
+        }
+    }
+    if !empty_system_outer(device)? {
         return .Ok(2)
     }
     .Ok(

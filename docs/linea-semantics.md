@@ -7682,8 +7682,11 @@ no operations can be released or extended and has no `submit` operation.
 of matching shapes and makes a deferred binary map of their results.
 `gpu.matmul_deferred(left, right, body)` takes two nonempty descriptions
 of matrices with compatible dimensions and applies the callable to each
-rounded dot product. Both inputs remain deferred. The resulting description
-can take further stages or become either branch of another deferred join.
+rounded dot product. `gpu.outer_deferred(columns, rows, body)` joins two
+nonempty vector descriptions into a rank-two Cartesian map. The body takes
+the column element first. Each join keeps its operands deferred. The
+resulting description can take further stages or become either branch of
+another deferred join.
 At submission, the left description is queued before the right. The consumer
 reads both pending results on the device and uses the left allocation domain.
 `plan.submit()` consumes a nonempty description and returns a pending final tensor

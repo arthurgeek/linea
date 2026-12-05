@@ -45,6 +45,8 @@ extern fn linea_gpu_zip_after(predecessor: UInt64, left: UInt64, right: UInt64, 
 
 extern fn linea_gpu_zip_join(left_pending: UInt64, right_pending: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, count: UInt64) -> Int64
 
+extern fn linea_gpu_outer_join(column_pending: UInt64, row_pending: UInt64, columns: UInt64, rows: UInt64, output: UInt64, kernel: UInt64, width: UInt64, height: UInt64) -> Int64
+
 extern fn linea_gpu_reduce_after(predecessor: UInt64, input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, initial_bits: UInt64) -> Int64
 
 extern fn linea_gpu_matmul_after(predecessor: UInt64, left: UInt64, right: UInt64, output: UInt64, kernel: UInt64, rows: UInt64, inner: UInt64, columns: UInt64) -> Int64
@@ -597,6 +599,17 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let GpuJob { handle: right_handle, output: other } = right_job
         let submitted = linea_gpu_zip_join(handle, right_handle, gpu_identity(previous), gpu_identity(other), gpu_identity(next), kernel.handle, count)
         finish_join(previous, other, next, handle, right_handle, submitted)
+    }
+
+    internal fn outer_join(sink self: Self, sink rows: Self, kernel: GpuKernel, width: UInt64, height: UInt64, output_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
+        defer let column_job = self
+        defer let row_job = rows
+        let bytes = gpu_row_bytes(height, width, output_bytes)?
+        let next = column_job.output.sized_like(bytes)?
+        let GpuJob { handle, output: columns } = column_job
+        let GpuJob { handle: row_handle, output: rows_buffer } = row_job
+        let submitted = linea_gpu_outer_join(handle, row_handle, gpu_identity(columns), gpu_identity(rows_buffer), gpu_identity(next), kernel.handle, width, height)
+        finish_join(columns, rows_buffer, next, handle, row_handle, submitted)
     }
 
     internal fn then_reduce(sink self: Self, kernel: GpuKernel, initial_bits: UInt64, input_bytes: UInt64, output_bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {

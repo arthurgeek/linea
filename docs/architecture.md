@@ -3398,8 +3398,10 @@ later stages to the joined result. The queue contract receives the left
 allocation domain separately from those descriptions. Each child uses
 the same prefix batching as a linear plan. The join queues two pending
 branches and their consumer in order, with branch outputs retained on the
-device until their consumers settle. A binary map and a matrix product use
-the same branch description and two-dependency settlement.
+device until their consumers settle. Binary maps, matrix products and
+Cartesian maps use the same branch description and two-dependency settlement.
+A Cartesian join consumes two rank-one descriptions and changes the result
+to rank two.
 An outer-map stage uses the previous vector as its column input and pins a
 separate resident row vector. The stage changes the logical extent to the
 checked Cartesian product. It uses the eager operation's rectangular or

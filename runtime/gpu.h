@@ -157,6 +157,10 @@ long linea_gpu_zip_join(unsigned long left_pending, unsigned long right_pending,
                         unsigned long kernel, unsigned long count);
 long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
                            unsigned long kernel, unsigned long width, unsigned long height);
+/* Successful admission consumes both independently owned pending handles. */
+long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
+                          unsigned long columns, unsigned long rows, unsigned long output,
+                          unsigned long kernel, unsigned long width, unsigned long height);
 long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,
                       unsigned long kernel, unsigned long rows, unsigned long inner,
                       unsigned long columns);
