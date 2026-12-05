@@ -3390,8 +3390,10 @@ Active and idle scratch share one budget charged at their actual Vulkan
 allocation sizes. The runtime evicts idle scratch before comparing the
 requested Vulkan allocation with the batch's own charge. An ordinary plan
 that can fit once another batch retires drops its partial reservation and
-parks until retirement or device loss. Optional plans can use the ordinary
-recording instead of waiting. If the requested allocations exceed the batch
+parks until retirement or device loss. Older ordinary waiters get the
+first attempt at returned scratch so a stream of smaller batches cannot
+overtake a blocked reservation. Work requiring no scratch continues, and
+optional plans can use their ordinary recording instead of waiting. If the requested allocations exceed the batch
 budget, the runtime retries before the last logical stage that grew either
 scratch range. All longer prefixes require the same rejected capacities. This
 search happens before allocating the arena result or queuing commands. The
@@ -3427,9 +3429,12 @@ when both fit within the dispatch limit. The classifier reads the actual
 queue-ordered operands and selects the tiled or ordered matrix dispatch.
 A matrix at the start of a batch can reuse classification evidence from the
 same resident operand generations. A timed classified recording reads only
-its indirect dispatch metadata after the measured interval. Rejected probes
-leave tiled timings untouched and delay the next attempt on unknown operands.
-New generations can be tried again, and intermediates stay on the device.
+its indirect dispatch metadata after the measured interval. The barrier
+makes both the classifier's writes and the initial transfer visible to
+the host. Rejected probes leave tiled timings untouched and delay the next
+attempt on unknown operands. Ordinary fallbacks forced by known rejection
+do not invalidate a tiled timing plan. New generations can be tried again,
+and intermediates stay on the device.
 Its argument storage shares the batch scratch budget, and both indirect
 passes count toward the recording limit. Optional preparation failures use the
 ordinary recording and its original arena output.

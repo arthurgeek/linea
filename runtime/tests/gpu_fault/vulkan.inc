@@ -315,6 +315,7 @@ static void VKAPI_CALL fake_CmdPipelineBarrier(VkCommandBuffer commandBuffer, Vk
         if (command->indirect_buffer && (srcStageMask & VK_PIPELINE_STAGE_TRANSFER_BIT)) {
             expected_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
             expected_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+            ++state.classifier_host_barriers;
         }
         REQUIRE(srcStageMask == expected_stages && dstStageMask == VK_PIPELINE_STAGE_HOST_BIT);
         REQUIRE(pMemoryBarriers[0].srcAccessMask == expected_access && pMemoryBarriers[0].dstAccessMask == VK_ACCESS_HOST_READ_BIT);

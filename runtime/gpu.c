@@ -167,10 +167,28 @@ struct gpu_matrix_contents {
     enum gpu_matrix_evidence evidence;
 };
 
-struct gpu_credit_waiter {
-    struct gpu_credit_waiter *previous, *next;
+struct gpu_admission_waiter {
+    struct gpu_admission_waiter *previous, *next;
     struct gpu_submission *head;
 };
+
+struct gpu_admission_queue {
+    struct gpu_admission_waiter *first, *last;
+};
+
+static void admission_append(struct gpu_admission_queue *queue, struct gpu_admission_waiter *waiter) {
+    waiter->previous = queue->last;
+    if (waiter->previous) waiter->previous->next = waiter;
+    else queue->first = waiter;
+    queue->last = waiter;
+}
+
+static void admission_remove(struct gpu_admission_queue *queue, struct gpu_admission_waiter *waiter) {
+    if (waiter->previous) waiter->previous->next = waiter->next;
+    else queue->first = waiter->next;
+    if (waiter->next) waiter->next->previous = waiter->previous;
+    else queue->last = waiter->previous;
+}
 
 struct gpu_device {
     void *library;
@@ -209,8 +227,9 @@ struct gpu_device {
     /* Guarded by storage_changed. Idle scratch owns no device reference. */
     struct gpu_buffer *idle_batch_scratch[idle_batch_scratch_slots];
     unsigned long batch_scratch_bytes; /* active and idle Vulkan allocations */
+    struct gpu_admission_queue scratch_waiters;
     /* Guarded by credits_changed. Callers keep their waiter and chain alive. */
-    struct gpu_credit_waiter *first_credit_waiter, *last_credit_waiter;
+    struct gpu_admission_queue credit_waiters;
     unsigned submission_credits, shared_submission_credits;
     atomic_int terminal;
 };
@@ -284,7 +303,7 @@ static void recording_destroy(struct gpu_device *d, struct gpu_recording *r) {
 }
 
 static void device_destroy(struct gpu_device *d) {
-    if (d->submission_credits || d->shared_submission_credits || d->first_credit_waiter) abort();
+    if (d->submission_credits || d->shared_submission_credits || d->credit_waiters.first || d->scratch_waiters.first) abort();
     struct gpu_completion_worker *worker = d->idle_worker;
     if (worker) {
         /* The worker owns its park and frees it after observing shutdown.
@@ -872,8 +891,8 @@ static enum gpu_credit submission_credit_available(const struct gpu_device *d, c
     return head ? no_credit : reserved_credit;
 }
 
-static const struct gpu_credit_waiter *first_eligible_credit_waiter(const struct gpu_device *d) {
-    for (const struct gpu_credit_waiter *waiter = d->first_credit_waiter; waiter; waiter = waiter->next)
+static const struct gpu_admission_waiter *first_eligible_credit_waiter(const struct gpu_device *d) {
+    for (const struct gpu_admission_waiter *waiter = d->credit_waiters.first; waiter; waiter = waiter->next)
         if (submission_credit_available(d, waiter->head)) return waiter;
     return NULL;
 }
@@ -882,19 +901,13 @@ static const struct gpu_credit_waiter *first_eligible_credit_waiter(const struct
  * does not delay independent work or other chains that can use free credit.
  * The credit lock never nests any other lock, including submission parks. */
 static enum gpu_credit submission_acquire_credit(struct gpu_device *d, struct gpu_submission *head) {
-    struct gpu_credit_waiter waiter = {.head = head};
+    struct gpu_admission_waiter waiter = {.head = head};
     linea_park_lock(&d->credits_changed);
-    if (d->first_credit_waiter || !submission_credit_available(d, head)) {
-        waiter.previous = d->last_credit_waiter;
-        if (waiter.previous) waiter.previous->next = &waiter;
-        else d->first_credit_waiter = &waiter;
-        d->last_credit_waiter = &waiter;
+    if (d->credit_waiters.first || !submission_credit_available(d, head)) {
+        admission_append(&d->credit_waiters, &waiter);
         while (!atomic_load(&d->terminal) && first_eligible_credit_waiter(d) != &waiter)
             (void)linea_park(&d->credits_changed, 0);
-        if (waiter.previous) waiter.previous->next = waiter.next;
-        else d->first_credit_waiter = waiter.next;
-        if (waiter.next) waiter.next->previous = waiter.previous;
-        else d->last_credit_waiter = waiter.previous;
+        admission_remove(&d->credit_waiters, &waiter);
     }
     const enum gpu_credit acquired = atomic_load(&d->terminal) ? no_credit : submission_credit_available(d, head);
     if (acquired) {
@@ -1133,8 +1146,10 @@ static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_
             }
         }
     }
+    /* A regular fallback forced by classifier evidence cannot time a
+     * comparison with the unavailable incumbent. */
     if (isolated && !s->timing.started && !selected &&
-        (plan->winner || plan->trials != window))
+        !(unavailable & (1u << plan->winner)) && (plan->winner || plan->trials != window))
         (void)execution_start_measurement(s, plan, count, 0, execution_budget);
     if (selected) {
         plan->regular_budget -= setup[selected];
@@ -2160,6 +2175,20 @@ static long submission_enqueue(struct gpu_submission *s, struct gpu_completion_w
     return error;
 }
 
+static void record_host_reads(struct gpu_device *d, VkCommandBuffer command, int inspect_classifier) {
+    VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+    VkPipelineStageFlags after_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (inspect_classifier) {
+        /* An accepted classifier leaves the transfer's initial tiled
+         * count intact, so the host observation also needs that write. */
+        after.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+        after_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    }
+    d->api.CmdPipelineBarrier(command, after_stages, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &after, 0, NULL, 0, NULL);
+}
+
 static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long output,
                          struct gpu_kernel_selection kernel, const char *entry,
                          const uint32_t push_words[4], uint32_t push_bytes, unsigned long groups,
@@ -2253,17 +2282,7 @@ prepare:
         bind_dispatch(d, command, s->kernel, sets[0], push_words, push_bytes);
         d->api.CmdDispatch(command, launch->x, launch->y, 1);
     }
-    VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
-    VkPipelineStageFlags after_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    if (s->matrix_inspect) {
-        /* The completion worker reads indirect arguments. An accepted
-         * classifier leaves the transfer's initial tiled count intact. */
-        after.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
-        after_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-    }
-    d->api.CmdPipelineBarrier(command, after_stages, VK_PIPELINE_STAGE_HOST_BIT,
-        0, 1, &after, 0, NULL, 0, NULL);
+    record_host_reads(d, command, s->matrix_inspect);
     GPU_CHECK(d->api.EndCommandBuffer(command));
     if (!s->recording.fence) {
         VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
@@ -3024,23 +3043,46 @@ static long try_batch_scratch(struct gpu_submission *s, const unsigned long byte
 static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long bytes[2], int classified,
                                   int optional) {
     struct gpu_device *d = s->device;
+    if (!bytes[0] && !classified) return atomic_load(&d->terminal) ? -EIO : 0;
+    struct gpu_admission_queue *queue = &d->scratch_waiters;
+    struct gpu_admission_waiter waiter = {0};
+    int queued = 0;
+    linea_park_lock(&d->storage_changed);
     for (;;) {
-        linea_park_lock(&d->storage_changed);
-        const long error = try_batch_scratch(s, bytes, classified);
+        long error = -EBUSY;
+        if (atomic_load(&d->terminal)) error = -EIO;
+        else if (!queue->first || queue->first == &waiter)
+            error = try_batch_scratch(s, bytes, classified);
+
         /* Leave no partial reservation for another waiter to depend on. */
         if (error < 0)
             for (unsigned i = 0; i < 2; ++i)
                 drop_batch_region(d, &s->batch->scratch[i]);
         if (error != -EBUSY || optional) {
+            if (queued) {
+                admission_remove(queue, &waiter);
+                if (queue->first) {
+                    linea_park_lock(&d->credits_changed);
+                    linea_unpark(&d->credits_changed);
+                    linea_park_unlock(&d->credits_changed);
+                }
+            }
             linea_park_unlock(&d->storage_changed);
             return error;
         }
-        /* Credits are returned after scratch retirement. Take that park's
-         * lock before releasing storage to observe retirement or loss. */
+        /* Let the oldest reservation collect capacity as other batches
+         * retire. Jobs without scratch can still submit. Credits are
+         * returned after scratch retirement. Take their park's lock before
+         * releasing storage to observe retirement or loss. */
+        if (!queued) {
+            admission_append(queue, &waiter);
+            queued = 1;
+        }
         linea_park_lock(&d->credits_changed);
         linea_park_unlock(&d->storage_changed);
         if (!atomic_load(&d->terminal)) (void)linea_park(&d->credits_changed, 0);
         linea_park_unlock(&d->credits_changed);
+        linea_park_lock(&d->storage_changed);
     }
 }
 
@@ -3108,10 +3150,7 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_batc
         }
         input = output;
     }
-    const VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
-    d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-        0, 1, &after, 0, NULL, 0, NULL);
+    record_host_reads(d, command, classified && s->timing.started);
     r = d->api.EndCommandBuffer(command);
     if (r != VK_SUCCESS) return r;
     const VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };

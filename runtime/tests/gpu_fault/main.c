@@ -106,6 +106,7 @@ struct fake_state {
     uint32_t group_limit_x, group_limit_y, dispatched_x, dispatched_y, max_local_width, launched_width;
     unsigned classifier_reject, indirect_calls;
     int map_batch, inspect_pipeline, mixed_classification;
+    unsigned classifier_host_barriers;
     unsigned pipeline_dispatches;
     int hold_matrix_recording, matrix_recorded, resume_matrix_recording;
     unsigned queue_submits;
@@ -2742,6 +2743,7 @@ static void pipeline_classifies_only_after_mixed_measurements(void) {
         state.matrix_observation_ns = 500;
         for (unsigned trial = 0; trial < 8; ++trial)
             REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == 3 + 2 * (trial % 2));
+        REQUIRE(state.classifier_host_barriers == 4);
         REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == (faster ? 5u : 3u));
         if (faster) {
             const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
@@ -2970,8 +2972,12 @@ static void deferred_classifier_reuses_resident_generation_evidence(void) {
         REQUIRE(measure_classified_batch(good, &stages[0][0], 2) == 2 + 2 * (i % 2));
     REQUIRE(measure_classified_batch(good, &stages[0][0], 2) == 4);
     state.classifier_reject = 1;
-    REQUIRE(measure_classified_batch(rejected, &stages[0][0], 2) == 2);
+    state.regular_ns = 10;
+    for (unsigned i = 0; i < 3; ++i)
+        REQUIRE(measure_classified_batch(rejected, &stages[0][0], 2) == 2);
     state.classifier_reject = 0;
+    state.regular_ns = 100;
+    REQUIRE(measure_classified_batch(good, &stages[0][0], 2) == 4);
     const uint32_t normal = UINT32_C(0x3f800000);
     REQUIRE(linea_gpu_buffer_write((unsigned long)rejected, &normal, sizeof(normal)) == 0);
     REQUIRE(measure_classified_batch(rejected, &stages[0][0], 2) == 4);
@@ -3436,6 +3442,54 @@ static void scratch_contention_retries_after_retirement(void) {
         linea_gpu_close((unsigned long)d);
         clean();
     }
+}
+
+static void scratch_admission_prevents_overtaking(void) {
+    reset();
+    state.map_batch = state.selective_completion = 1;
+    const long d = device(), arena = linea_gpu_arena_new((unsigned long)d, 1024);
+    REQUIRE(arena > 0);
+    const long input = linea_gpu_arena_buffer_new((unsigned long)arena, 4);
+    REQUIRE(input > 0);
+    state.requirement_extra = batch_scratch_limit / 4;
+    unsigned long output = 0;
+    const long first = submit_scratch_batch(input, &output, 3, 1);
+    REQUIRE(first > 0 && output);
+    const struct gpu_submission *prior = (const struct gpu_submission *)(uintptr_t)first;
+    const unsigned fence = ID(prior->recording.fence);
+    struct scratch_request requests[2] = {{.input = input, .two_regions = 1}, {.input = input}};
+    pthread_t callers[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        lock_state();
+        state.credit_parked = state.credit_returned = 0;
+        unlock_state();
+        REQUIRE(pthread_create(&callers[i], NULL, submit_contended_scratch, &requests[i]) == 0);
+        const struct timespec end = deadline();
+        lock_state();
+        while (!state.credit_parked && !state.credit_returned) wait_changed(&end);
+        REQUIRE(state.credit_parked && !state.credit_returned && state.queue_submits == 1);
+        unlock_state();
+    }
+
+    lock_state();
+    state.fence_allowed[fence] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)first) == 0);
+    linea_gpu_submission_drop((unsigned long)first);
+    for (unsigned i = 0; i < 2; ++i) {
+        REQUIRE(pthread_join(callers[i], NULL) == 0 && requests[i].result > 0);
+        const struct gpu_submission *next = (const struct gpu_submission *)(uintptr_t)requests[i].result;
+        lock_state();
+        state.fence_allowed[ID(next->recording.fence)] = 1;
+        changed();
+        unlock_state();
+        REQUIRE(linea_gpu_wait((unsigned long)requests[i].result) == 0);
+        linea_gpu_submission_drop((unsigned long)requests[i].result);
+    }
+    linea_gpu_arena_drop((unsigned long)arena);
+    linea_gpu_close((unsigned long)d);
+    clean();
 }
 
 static void scratch_pool_evicts_before_rounded_refusal(void) {
@@ -4655,6 +4709,7 @@ int main(int argc, char **argv) {
     pipeline_keeps_longest_scratch_prefix();
     scratch_pool_does_not_reuse_pending_buffers();
     scratch_contention_retries_after_retirement();
+    scratch_admission_prevents_overtaking();
     scratch_pool_evicts_before_rounded_refusal();
     scratch_pool_stops_recycling_on_device_loss();
     scratch_pool_does_not_keep_device_alive();
