@@ -358,18 +358,14 @@ const InitializerEffect = union(enum) {
             }
             for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
                 .constant, .load, .store, .addr_of, .field_addr, .add, .sub, .mul, .neg, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .bit_cast => {},
-                .store_indirect => if (privateAddressRoot(f, f.binaryOf(id).lhs) == null) return null,
+                .load_indirect => if (address_bounds.privateProjectedValueSlot(f, f.unaryOf(id)) == null) return null,
+                .store_indirect => if (address_bounds.privateProjectedValueSlot(f, f.binaryOf(id).lhs) == null) return null,
                 else => return null,
             };
         }
         return proof;
     }
 };
-
-fn privateAddressRoot(f: *const mir.Mir, start: mir.InstId) ?mir.LocalId {
-    const address = if (f.tagOf(start) == .field_addr) f.fieldAddrOf(start).base else start;
-    return address_bounds.privateValueSlot(f, address);
-}
 
 pub const BorrowedCopy = struct {
     source: regions.Access,
@@ -504,7 +500,7 @@ fn privateSetup(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId, re
     return switch (f.tagOf(id)) {
         .constant, .addr_of, .field_addr => true,
         .store_indirect, .move_value, .copy_value => blk: {
-            const destination = privateAddressRoot(f, f.binaryOf(id).lhs) orelse break :blk false;
+            const destination = address_bounds.privateProjectedValueSlot(f, f.binaryOf(id).lhs) orelse break :blk false;
             break :blk destination != result;
         },
         .check => @import("state_intervals.zig").safeConstantCheck(f, id),

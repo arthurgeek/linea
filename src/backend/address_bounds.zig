@@ -24,6 +24,14 @@ pub fn privateValueSlot(f: *const mir.Mir, address: mir.InstId) ?mir.LocalId {
     return if (slot.index() >= f.param_count and f.slotRoleOf(slot) == .value) slot else null;
 }
 
+/// Resolve inline fields of a private slot. A loaded address can point outside
+/// its frame even when the field containing the address belongs to the frame.
+pub fn privateProjectedValueSlot(f: *const mir.Mir, address: mir.InstId) ?mir.LocalId {
+    var root = address;
+    while (f.tagOf(root) == .field_addr) root = f.fieldAddrOf(root).base;
+    return privateValueSlot(f, root);
+}
+
 /// The upper endpoint of a nonempty set of offsets covers every access
 /// of the given width. For an empty access, a one-past-end address fits.
 pub fn fitsByteInterval(maximum_offset: u64, access_size: u64, storage_size: u64) bool {

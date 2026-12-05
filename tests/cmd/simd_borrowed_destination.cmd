@@ -40,6 +40,45 @@ extent after the complete producer, including any failures in its tail.
   > done
 
 
+A nested inline field stays inside its private frame slot. An initializer
+which only reads and writes that slot can be omitted before a full write.
+
+  $ cat > nested-initializer.lin <<'LIN'
+  > struct Inner { value: Float32 }
+  > struct Scratch { inner: Inner }
+  > fn initialize(value: Float32) -> [Float32; 16] {
+  >     var scratch = Scratch { inner = Inner { value = 0.0 } }
+  >     scratch.inner.value = value
+  >     [scratch.inner.value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  >      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  > }
+  > fn overwrite(real: [Float32; 16], bias: Float32) -> [Float32; 16] {
+  >     var results = initialize(bias)
+  >     for ordinal in UInt64(0)..16 {
+  >         results[ordinal] = real[ordinal] * real[ordinal] + bias
+  >     }
+  >     results
+  > }
+  > fn main() -> UInt8 {
+  >     let axis: @simd [Float32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  >                                      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  >     let result = overwrite(axis, 0.25)
+  >     for ordinal in UInt64(0)..16 {
+  >         if result[ordinal] != 0.25 { return 1 }
+  >     }
+  >     0
+  > }
+  > LIN
+  $ linea dump-mlir --function=overwrite nested-initializer.lin > nested-initializer.mlir
+  $ grep -q 'vector.broadcast' nested-initializer.mlir
+  $ ! grep -q 'func.call @source.initialize' nested-initializer.mlir
+  $ sed 's/@simd //g' nested-initializer.lin > nested-scalar.lin
+  $ for mode in nested-initializer nested-scalar; do
+  >   for opt in 0 3; do
+  >     linea run "-O$opt" --check-storage "$mode.lin" || exit 1
+  >   done
+  > done
+
 Native callers sweep byte offsets across both overlap boundaries, including
 identical, adjacent, disjoint and unaligned ranges. Each call checks the
 selected path and the whole backing allocation against a separately rounded

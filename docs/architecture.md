@@ -310,7 +310,9 @@ result slot is unobserved until the selected loop overwrites its full
 extent. Initializer removal requires a reusable callee proof that every
 reachable operation is non-failing and uses only scalar values and private
 storage. Its sole backward edge, if any, must advance the counter of a
-MIR-verified constant-bound index loop. Conditional result slots share
+MIR-verified constant-bound index loop. Reads and writes through inline field
+projections use the same private frame-slot proof as SIMD observation analysis.
+The proof stops at an address loaded from a field. Conditional result slots share
 storage through the aggregate lifetime proof described in the MIR verifier
 section.
 

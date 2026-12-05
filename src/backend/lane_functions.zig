@@ -494,11 +494,7 @@ fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId)
 const Prepared = union(enum) { plan: FunctionPlan, refused: Refusal };
 
 fn privateAddress(module: *const mir.Module, f: *const mir.Mir, start: mir.InstId) bool {
-    var id = start;
-    // Follow inline field projections. Loading an address from a private
-    // field gives no provenance for the storage reached through that address.
-    while (f.tagOf(id) == .field_addr) id = f.fieldAddrOf(id).base;
-    const slot = address_bounds.privateValueSlot(f, id) orelse return false;
+    const slot = address_bounds.privateProjectedValueSlot(f, start) orelse return false;
     return module.layoutOf(f.locals[slot.index()]).isAggregate();
 }
 
