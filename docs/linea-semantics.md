@@ -7684,8 +7684,11 @@ a range proof that every operand fits the destination. Conversion from Int32
 to Float32 rounds to nearest with ties to even, and conversion from Int32 to
 Float64 is exact on a device that supports strict Float64. A literal used in an
 explicit checked integer conversion may use a single word when the literal
-fits both the destination and its device representation. Dynamic Int64
-arithmetic is outside device admission.
+fits both the destination and its device representation. On a device with
+Int64 shader support, typed callables may use Int64 and UInt64 scalar
+intermediates in checked integer arithmetic and integer-to-integer conversions
+when each operation is proved in its declared type. Each address still
+requires an independent device index proof.
 Internal helpers may accept fixed Float32, Int32 or UInt32 arrays and fixed Float32
 matrices by read or sink and return them by value. Each argument is an
 independent copy. Results use caller-owned storage. Parameters that require

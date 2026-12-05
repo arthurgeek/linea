@@ -8,6 +8,7 @@ const integers = @import("integer_intervals.zig");
 const InstId = mir_mod.InstId;
 const Mir = mir_mod.Mir;
 const TypeId = @import("../sema/types.zig").TypeId;
+const IntegerInterval = integers.Bounds(i128);
 
 pub const Interval = struct {
     min: u32,
@@ -76,6 +77,7 @@ pub fn literalWord(mir: *const Mir, id: InstId) ?i128 {
 pub const Ranges = struct {
     items: []?Interval,
     signed: []?SignedInterval,
+    native: []?IntegerInterval = &.{},
     loops: loops_mod.Facts,
     mir: *const Mir,
 
@@ -122,8 +124,72 @@ pub const Ranges = struct {
     pub fn deinit(self: *Ranges, gpa: std.mem.Allocator) void {
         gpa.free(self.items);
         gpa.free(self.signed);
+        gpa.free(self.native);
         self.loops.deinit(gpa);
         self.* = undefined;
+    }
+
+    /// Full source-width scalar facts do not make a pointer offset fit i32.
+    /// Keep the independently checked address and induction facts unchanged.
+    pub fn enableNative(self: *Ranges, gpa: std.mem.Allocator) !void {
+        const slots = try signedSlots(gpa, self.mir);
+        defer gpa.free(slots);
+        self.native = try gpa.alloc(?IntegerInterval, self.mir.insts.len);
+        @memset(self.native, null);
+        for (self.native, 0..) |*fact, i| {
+            fact.* = self.deriveNative(InstId.at(@intCast(i)), slots);
+        }
+    }
+
+    pub fn nativeAt(self: *const Ranges, id: InstId, use: InstId) ?IntegerInterval {
+        if (self.native[id.index()]) |range| return range;
+        const range = self.at(id, use) orelse return null;
+        return if (range.empty) null else .{ .min = range.min, .max = range.max };
+    }
+
+    fn deriveNative(self: *const Ranges, id: InstId, slots: []const SignedSlot) ?IntegerInterval {
+        const mir = self.mir;
+        const ty = mir.typeOf(id);
+        if (mir.resultRoleOf(id) != .value or !(ty == .i32 or ty == .u32 or ty == .i64 or ty == .u64)) return null;
+        const bounds = ty.bounds().?;
+        const full: IntegerInterval = .{ .min = bounds.min, .max = bounds.max };
+        const result = switch (mir.tagOf(id)) {
+            .constant => IntegerInterval{ .min = mir.constantOf(id), .max = mir.constantOf(id) },
+            .load => blk: {
+                if (self.at(id, id)) |known| {
+                    if (!known.empty and (ty == .u64 or ty == .u32) and
+                        mir.slotRoleOf(mir.localOf(id)) == .value and self.loops.counterBound(id, id) != null)
+                        break :blk IntegerInterval{ .min = known.min, .max = known.max };
+                }
+                break :blk switch (slots[mir.localOf(id).index()]) {
+                    .definition => |value| self.nativeAt(value, id) orelse full,
+                    else => full,
+                };
+            },
+            .call, .load_indirect, .bit_cast => full,
+            .neg => integers.operation(i128, .sub, .{ .min = 0, .max = 0 }, self.nativeAt(mir.unaryOf(id), id) orelse return null) orelse return null,
+            .add, .sub, .mul, .div, .rem => blk: {
+                const pair = mir.binaryOf(id);
+                const left = self.nativeAt(pair.lhs, id) orelse return null;
+                const right = self.nativeAt(pair.rhs, id) orelse return null;
+                break :blk (if (mir.tagOf(id) == .div or mir.tagOf(id) == .rem)
+                    quotientBounds(mir.tagOf(id), left, right, if (full.min < 0) full.min else null)
+                else
+                    integers.operation(i128, mir.tagOf(id), left, right)) orelse return null;
+            },
+            .check => blk: {
+                const check = mir.checkOf(id);
+                if (mir.resultRoleOf(check.value) != .value) return null;
+                const value = self.nativeAt(check.value, id) orelse return null;
+                break :blk switch (check.kind) {
+                    .conversion_out_of_range, .overflow => value,
+                    .division_by_zero => if (contains(value, 0)) return null else value,
+                    else => return null,
+                };
+            },
+            else => return null,
+        };
+        return if (result.min >= full.min and result.max <= full.max) result else null;
     }
 
     pub fn at(self: *const Ranges, value: InstId, use: InstId) ?Interval {
@@ -311,6 +377,43 @@ fn compareBounds(tag: mir_mod.Inst.Tag, a: i64, b: i64, c: i64, d: i64) Interval
     return .{ .min = 0, .max = 1 };
 }
 
+fn contains(interval: IntegerInterval, value: i128) bool {
+    return interval.min <= value and value <= interval.max;
+}
+
+fn quotientBounds(tag: mir_mod.Inst.Tag, left: IntegerInterval, right: IntegerInterval, signed_min: ?i128) ?IntegerInterval {
+    const a, const b = .{ left.min, left.max };
+    const c, const d = .{ right.min, right.max };
+    if (contains(right, 0)) return null;
+    if (signed_min) |min| {
+        // Both signed operations trap on MIN/-1 in the source width.
+        if (contains(left, min) and contains(right, -1)) return null;
+    }
+    if (tag == .div) {
+        const ac = @divTrunc(a, c);
+        const ad = @divTrunc(a, d);
+        const bc = @divTrunc(b, c);
+        const bd = @divTrunc(b, d);
+        return .{ .min = @min(ac, ad, bc, bd), .max = @max(ac, ad, bc, bd) };
+    }
+    if (a == b and c == d) {
+        const exact = a - @divTrunc(a, c) * c;
+        return .{ .min = exact, .max = exact };
+    }
+    const magnitude: i128 = @intCast(@max(@abs(c), @abs(d)) - 1);
+    return .{ .min = @min(0, @max(a, -magnitude)), .max = @max(0, @min(b, magnitude)) };
+}
+
+test "device wide integer quotient proofs use the source minimum" {
+    const testing = std.testing;
+    const one_below_zero: IntegerInterval = .{ .min = -1, .max = -1 };
+    const narrow: IntegerInterval = .{ .min = std.math.minInt(i32), .max = std.math.maxInt(i32) };
+    try testing.expectEqual(IntegerInterval{ .min = 0, .max = 0 }, quotientBounds(.rem, narrow, one_below_zero, std.math.minInt(i64)).?);
+    try testing.expect(quotientBounds(.rem, narrow, one_below_zero, std.math.minInt(i32)) == null);
+    try testing.expect(quotientBounds(.div, .{ .min = std.math.minInt(i64), .max = std.math.maxInt(i64) }, one_below_zero, std.math.minInt(i64)) == null);
+    try testing.expectEqual(IntegerInterval{ .min = 0, .max = 16 }, quotientBounds(.rem, .{ .min = 0, .max = std.math.maxInt(u64) }, .{ .min = 17, .max = 17 }, null).?);
+}
+
 /// Evaluate endpoints in a host type that contains products of two Int32
 /// values. The result is valid for independently chosen operands, including
 /// values reached only during speculative device execution.
@@ -325,21 +428,8 @@ fn signedOperation(tag: mir_mod.Inst.Tag, left: SignedInterval, right: SignedInt
             break :blk .{ bounds.min, bounds.max };
         },
         .div, .rem => blk: {
-            // The host contract traps on MIN/-1 for both operations.
-            if (right.contains(0) or (left.contains(std.math.minInt(i32)) and right.contains(-1))) return null;
-            if (tag == .div) {
-                const ac = @divTrunc(a, c);
-                const ad = @divTrunc(a, d);
-                const bc = @divTrunc(b, c);
-                const bd = @divTrunc(b, d);
-                break :blk .{ @min(ac, ad, bc, bd), @max(ac, ad, bc, bd) };
-            }
-            if (a == b and c == d) {
-                const exact = a - @divTrunc(a, c) * c;
-                break :blk .{ exact, exact };
-            }
-            const magnitude: i64 = @intCast(@max(@abs(c), @abs(d)) - 1);
-            break :blk .{ @min(0, @max(a, -magnitude)), @max(0, @min(b, magnitude)) };
+            const range = quotientBounds(tag, .{ .min = a, .max = b }, .{ .min = c, .max = d }, std.math.minInt(i32)) orelse return null;
+            break :blk .{ @as(i64, @intCast(range.min)), @as(i64, @intCast(range.max)) };
         },
         else => unreachable,
     };

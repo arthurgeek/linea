@@ -490,6 +490,9 @@ other tasks on its carrier can progress; it does not create a private I/O loop.
 The implemented hardware path is Vulkan, verified locally on an Apple GPU
 through MoltenVK. CUDA and NVIDIA execution have not been verified. To run the
 hardware checks, use `nix develop --command zig build test-gpu`. The
+`test-gpu-checked-int64` target requires a device with Int64 shader support
+and compares checked Int64 and UInt64 intermediate arithmetic against the
+host. The
 `test-gpu-compile` builds the same Linea programs and embeds their device images
 without executing them. The `test-gpu-shaders` and `test-gpu-runtime` targets
 also need no device;
