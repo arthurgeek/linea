@@ -3811,3 +3811,15 @@ Warmup dispatches from the explicit paths populated the pipeline cache.
 The first device run exposed a setup charge for already cached candidates.
 The planner now charges the estimated creation cost only for additional
 entries outside the cache, and still measures recording and execution costs.
+
+### Classified matrix in a deferred batch
+
+An instrumented M1 Pro run submitted a map, a 512 × 512 by 512 × 528
+matrix product with an epilogue, and a second map in one recording.
+The test started with a cold device and submitted no standalone matrix
+operations. After calibration, the device reported 36 classified
+recordings with 1,056 tiled groups and zero ordered groups. A later input
+containing a subnormal selected zero tiled groups and 4,224 ordered
+groups. All downloaded output words matched the scalar reference.
+The instrumentation read indirect arguments after the fence and was
+used only to establish which path executed.

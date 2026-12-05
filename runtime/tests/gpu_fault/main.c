@@ -75,6 +75,7 @@ enum object_kind { INSTANCE=1, DEVICE, BUFFER, MEMORY, SHADER, SET_LAYOUT, PIPEL
 struct object { unsigned kind, owner, bound, barriers, pipeline; int alive, mapped, signaled; VkDeviceSize size, requirements; unsigned char *bytes; VkDescriptorBufferInfo bindings[3]; int pending;
     unsigned dispatch_count, dispatch_sets[LINEA_GPU_PIPELINE_BATCH_LIMIT], dispatch_pipelines[LINEA_GPU_PIPELINE_BATCH_LIMIT], indirect_buffer, local_width;
     unsigned dispatch_elements[LINEA_GPU_PIPELINE_BATCH_LIMIT], dispatch_groups[LINEA_GPU_PIPELINE_BATCH_LIMIT];
+    unsigned classifier_pass, classifier_barrier;
     VkBufferUsageFlags usage;
 };
 enum { fake_object_limit = 16384, fake_allocation_limit = 8192 };
@@ -103,7 +104,7 @@ struct fake_state {
     uint32_t shader_bound;
     uint32_t group_limit_x, group_limit_y, dispatched_x, dispatched_y, max_local_width, launched_width;
     unsigned classifier_reject, indirect_calls;
-    int map_batch, inspect_pipeline;
+    int map_batch, inspect_pipeline, mixed_classification;
     unsigned pipeline_dispatches;
     int hold_matrix_recording, matrix_recorded, resume_matrix_recording;
     unsigned queue_submits;
@@ -2502,6 +2503,149 @@ static unsigned measured_pipeline(long input, const unsigned long stages[][9], u
     return state.pipeline_dispatches;
 }
 
+static unsigned measure_classified_batch(long input, const unsigned long *stages, unsigned stage_count) {
+    unsigned long output = 0;
+    long job = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, stage_count, 16 * 16);
+    REQUIRE(job > 0 && output && linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    linea_gpu_buffer_drop(output);
+    return state.pipeline_dispatches;
+}
+
+static void pipeline_classifies_only_after_mixed_measurements(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    for (unsigned faster = 0; faster < 2; ++faster) {
+        reset();
+        enable_classified_image();
+        state.plan_clock = 1;
+        state.regular_ns = 100;
+        state.classified_ns = faster ? 45 : 160;
+        long d = device(), left_arena = linea_gpu_arena_new((unsigned long)d, 128 * 1024);
+        long right_arena = linea_gpu_arena_new((unsigned long)d, 4096);
+        REQUIRE(left_arena > 0 && right_arena > 0);
+        const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+        long lhs = linea_gpu_arena_buffer_new((unsigned long)left_arena, bytes);
+        long rhs = linea_gpu_arena_buffer_new((unsigned long)right_arena, bytes);
+        REQUIRE(lhs > 0 && rhs > 0);
+        const unsigned long stages[][9] = {
+            {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+            {4, (uintptr_t)&matrix_images, 0, (unsigned long)rhs, 16, 16, 16, 0, 0},
+            {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+        };
+        state.map_batch = state.inspect_pipeline = state.mixed_classification = 1;
+        /* This device has never submitted a standalone matrix. Only mixed
+         * recordings establish whether the candidate is profitable. */
+        inject("InvalidateMappedMemoryRanges", 0);
+        for (unsigned trial = 0; trial < 8; ++trial)
+            REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == 3 + 2 * (trial % 2));
+        REQUIRE(state.named_calls == 0);
+        state.fail_name = NULL;
+        REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == (faster ? 5u : 3u));
+        if (faster) {
+            const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
+            const unsigned long mixed[][9] = {
+                {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+                {4, (uintptr_t)&matrix_images, 0, (unsigned long)rhs, 16, 16, 16, 0, 0},
+                {2, (uintptr_t)&reduce, 0, 0, 0, 0, 0, (uintptr_t)&map, (uintptr_t)&reduce},
+            };
+            for (unsigned trial = 0; trial < 12; ++trial)
+                REQUIRE(measure_classified_batch(lhs, &mixed[0][0], 3) == 3 + trial % 3);
+            REQUIRE(measure_classified_batch(lhs, &mixed[0][0], 3) == 5);
+
+            enum { capped_length = LINEA_GPU_PIPELINE_BATCH_LIMIT - 1 };
+            unsigned long capped[capped_length][9];
+            for (unsigned i = 0; i < capped_length; ++i) memcpy(capped[i], stages[i == 1 ? 1 : 0], sizeof(capped[i]));
+            for (unsigned trial = 0; trial < 2; ++trial)
+                REQUIRE(measure_classified_batch(lhs, &capped[0][0], capped_length) == capped_length);
+
+            lock_state();
+            state.allow_completion = 0;
+            state.classifier_reject = 1;
+            unlock_state();
+            unsigned long output = 0;
+            const unsigned submits = state.queue_submits;
+            long job = linea_gpu_pipeline_batch(0, (unsigned long)lhs, &output, (uintptr_t)stages, 3, 16 * 16);
+            REQUIRE(job > 0 && output && state.queue_submits == submits + 1 && state.pipeline_dispatches == 5);
+            const struct gpu_submission *s = (const struct gpu_submission *)(uintptr_t)job;
+            const struct object *command = &state.objects[ID(s->recording.command)];
+            REQUIRE(command->classifier_pass == 1 && command->indirect_buffer && command->barriers == 6);
+            const struct object *map_set = &state.objects[command->dispatch_sets[0]];
+            const struct object *classifier = &state.objects[command->dispatch_sets[1]];
+            const struct object *matrix = &state.objects[command->dispatch_sets[2]];
+            const struct object *next = &state.objects[command->dispatch_sets[4]];
+            const struct gpu_buffer *right = (const struct gpu_buffer *)(uintptr_t)rhs;
+            REQUIRE(right->in_flight == 1 && right->arena->pending == 1);
+            REQUIRE(classifier->bindings[0].buffer == map_set->bindings[1].buffer);
+            REQUIRE(classifier->bindings[2].buffer == right->buffer && classifier->bindings[2].offset == right->offset);
+            REQUIRE(matrix->bindings[0].buffer == classifier->bindings[0].buffer &&
+                    matrix->bindings[2].buffer == classifier->bindings[2].buffer);
+            REQUIRE(command->dispatch_sets[2] == command->dispatch_sets[3]);
+            REQUIRE(matrix->bindings[1].buffer == next->bindings[0].buffer);
+            const struct object *arguments = &state.objects[command->indirect_buffer];
+            const uint32_t *grid = (const uint32_t *)state.objects[arguments->bound].bytes;
+            REQUIRE(grid[0] == 0 && grid[3] == 4);
+            release_completion();
+            REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+            linea_gpu_submission_drop((unsigned long)job);
+            state.classifier_reject = 0;
+
+            struct gpu_arena *arena = (struct gpu_arena *)(uintptr_t)left_arena;
+            unsigned long cursor = arena->current->cursor;
+            unsigned queued = state.queue_submits;
+            inject("CreateBuffer", 1);
+            REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == 3);
+            REQUIRE(state.queue_submits == queued + 1 && arena->current->cursor == cursor + bytes);
+            state.fail_name = NULL;
+            REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == 3);
+            REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == 5);
+            cursor = arena->current->cursor;
+            queued = state.queue_submits;
+            inject("EndCommandBuffer", 1);
+            REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == 3);
+            REQUIRE(state.queue_submits == queued + 1 && arena->current->cursor == cursor + bytes);
+            state.fail_name = NULL;
+        }
+        linea_gpu_arena_drop((unsigned long)right_arena);
+        linea_gpu_arena_drop((unsigned long)left_arena);
+        linea_gpu_close((unsigned long)d);
+        clean();
+    }
+}
+
+static void cold_classification_earns_pipeline_preparation(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    reset();
+    enable_classified_image();
+    state.map_batch = state.inspect_pipeline = state.mixed_classification = 1;
+    state.plan_clock = 1;
+    state.regular_ns = 10;
+    state.classified_ns = 5;
+    state.matrix_pipeline_ns = 160;
+    long d = device(), lhs = linea_gpu_buffer_new((unsigned long)d, 16 * 16 * sizeof(uint32_t));
+    REQUIRE(lhs > 0);
+    const unsigned long stages[][9] = {
+        {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+        {4, (uintptr_t)&matrix_images, 0, (unsigned long)lhs, 16, 16, 16, 0, 0},
+        {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+    };
+    enum { capped_length = LINEA_GPU_PIPELINE_BATCH_LIMIT - 1 };
+    unsigned long capped[capped_length][9];
+    for (unsigned i = 0; i < capped_length; ++i) memcpy(capped[i], stages[i == 1 ? 1 : 0], sizeof(capped[i]));
+    /* Warm the ordinary pipelines in a batch whose physical cap rules out
+     * classification. Their measured creation cost is still available. */
+    REQUIRE(measure_classified_batch(lhs, &capped[0][0], capped_length) == capped_length);
+    for (unsigned trial = 0; trial < 48; ++trial)
+        REQUIRE(measure_classified_batch(lhs, &stages[0][0], 3) == 3);
+    REQUIRE(!state.indirect_calls);
+    state.regular_ns = 100;
+    unsigned classified = 0;
+    for (unsigned trial = 0; trial < 8; ++trial)
+        classified += measure_classified_batch(lhs, &stages[0][0], 3) == 5;
+    REQUIRE(classified > 0);
+    owners(d, lhs, 0, 0);
+    clean();
+}
+
 static long submit_scratch_batch(long input, unsigned long *output, unsigned length, unsigned long count);
 
 static void pipeline_chooses_measured_materialization(void) {
@@ -3686,6 +3830,8 @@ int main(int argc, char **argv) {
     pipeline_matrix_rhs_shape();
     pipeline_rhs_rejection_preserves_prefix();
     pipeline_standalone_matrix_reuses_classifier();
+    pipeline_classifies_only_after_mixed_measurements();
+    cold_classification_earns_pipeline_preparation();
     pipeline_chooses_measured_materialization();
     pipeline_caps_physical_dispatches();
     pipeline_output_refusal_releases_measurement();

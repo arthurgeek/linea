@@ -134,6 +134,7 @@ enum { pipeline_policy_slots = 4 };
 struct gpu_pipeline_policy {
     struct gpu_pipeline_stage stages[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     unsigned long elements, length;
+    unsigned alternatives, classified_step;
     uint64_t creation_ns;
     struct gpu_execution_plan policy;
 };
@@ -804,7 +805,13 @@ long linea_gpu_buffer_read(unsigned long buffer, void *destination, unsigned lon
     return buffer_access_end(b, r);
 }
 
+struct gpu_classified_resources {
+    struct gpu_pipeline *classifier, *tiled;
+    struct gpu_buffer *arguments;
+};
+
 struct gpu_map_batch {
+    struct gpu_classified_resources classified;
     struct gpu_buffer *scratch[2];
     struct gpu_pipeline *pipelines[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     struct gpu_buffer *rights[LINEA_GPU_PIPELINE_BATCH_LIMIT];
@@ -1289,6 +1296,22 @@ static void release_batch_pipelines(struct gpu_submission *s) {
         pipeline_release(s->device, batch->pipelines[i]);
         batch->pipelines[i] = NULL;
     }
+    pipeline_release(s->device, batch->classified.classifier);
+    pipeline_release(s->device, batch->classified.tiled);
+    batch->classified.classifier = NULL;
+    batch->classified.tiled = NULL;
+}
+
+static void discard_batch_arguments(struct gpu_submission *s) {
+    struct gpu_buffer *buffer = s->batch->classified.arguments;
+    if (!buffer) return;
+    struct gpu_device *d = s->device;
+    linea_park_lock(&d->storage_changed);
+    const unsigned long charged = buffer->allocated;
+    linea_gpu_buffer_drop((unsigned long)(uintptr_t)buffer);
+    d->batch_scratch_bytes -= charged;
+    s->batch->classified.arguments = NULL;
+    linea_park_unlock(&d->storage_changed);
 }
 
 /* The submission keeps the device alive during the transfer. A parked
@@ -1318,6 +1341,7 @@ static void release_batch_resources(struct gpu_submission *s, int completed) {
     if (!batch) return;
     struct gpu_device *d = s->device;
     release_batch_pipelines(s);
+    discard_batch_arguments(s);
     linea_park_lock(&d->storage_changed);
     for (unsigned i = 0; i < 2; ++i) {
         struct gpu_buffer *buffer = batch->scratch[i];
@@ -1730,13 +1754,26 @@ enum {
     matrix_exact_offset = sizeof(VkDispatchIndirectCommand),
 };
 
-static void record_classified_matrix(struct gpu_submission *s, VkCommandBuffer command, VkDescriptorSet classifier_set,
-                                     VkDescriptorSet matrix_set, const uint32_t push[4],
-                                     uint32_t scan_x, uint32_t scan_y, uint32_t fast_x, uint32_t fast_y,
-                                     uint32_t exact_x, uint32_t exact_y) {
-    struct gpu_device *d = s->device;
-    VkBuffer buffer = s->dispatch_arguments->buffer;
-    const uint32_t initial[matrix_indirect_words] = { fast_x, fast_y, 1, 0, exact_y, 1, exact_x };
+struct gpu_classified_grid { uint32_t scan_x, scan_y, tiled_x, tiled_y; };
+
+static int matrix_classified_grid(const struct gpu_device *d, const uint32_t push[4], uint32_t minimum,
+                                  struct gpu_classified_grid *grid) {
+    const uint32_t rows = push[1], inner = push[2], columns = push[3];
+    if (!minimum || !rows || !inner || !columns || rows % matrix_tile_width || columns % matrix_tile_width) return 0;
+    const unsigned long left_words = (unsigned long)rows * inner, right_words = (unsigned long)inner * columns;
+    const unsigned long scan = left_words > right_words ? left_words : right_words;
+    const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t max_y = d->properties.limits.maxComputeWorkGroupCount[1];
+    return dispatch_grid(ceil_div(scan, gpu_workgroup_width), max_x, max_y, 1, gpu_workgroup_width, &grid->scan_x, &grid->scan_y) &&
+        dispatch_grid(push[0] / matrix_cells_per_tile, max_x, max_y, 1, gpu_workgroup_width, &grid->tiled_x, &grid->tiled_y);
+}
+
+static void record_classified_matrix(struct gpu_device *d, VkCommandBuffer command, VkDescriptorSet classifier_set,
+                                     VkDescriptorSet matrix_set, struct gpu_pipeline *ordinary, const uint32_t push[4],
+                                     const struct gpu_launch *launch, const struct gpu_classified_grid *grid,
+                                     const struct gpu_classified_resources *resources) {
+    VkBuffer buffer = resources->arguments->buffer;
+    const uint32_t initial[matrix_indirect_words] = { grid->tiled_x, grid->tiled_y, 1, 0, launch->y, 1, launch->x };
     d->api.CmdUpdateBuffer(command, buffer, 0, sizeof(initial), initial);
     VkMemoryBarrier initialize = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1744,15 +1781,15 @@ static void record_classified_matrix(struct gpu_submission *s, VkCommandBuffer c
     d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &initialize, 0, NULL, 0, NULL);
     const uint32_t scan[4] = { push[1] * push[2], push[2] * push[3], 0, 0 };
-    bind_dispatch(d, command, s->classifier, classifier_set, scan, 8);
-    d->api.CmdDispatch(command, scan_x, scan_y, 1);
+    bind_dispatch(d, command, resources->classifier, classifier_set, scan, 8);
+    d->api.CmdDispatch(command, grid->scan_x, grid->scan_y, 1);
     VkMemoryBarrier classified = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT };
     d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
         0, 1, &classified, 0, NULL, 0, NULL);
-    bind_dispatch(d, command, s->tiled, matrix_set, push, 16);
+    bind_dispatch(d, command, resources->tiled, matrix_set, push, 16);
     d->api.CmdDispatchIndirect(command, buffer, 0);
-    bind_dispatch(d, command, s->kernel, matrix_set, push, 16);
+    bind_dispatch(d, command, ordinary, matrix_set, push, 16);
     d->api.CmdDispatchIndirect(command, buffer, matrix_exact_offset);
 }
 
@@ -1980,17 +2017,8 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     }
     if (!legal_count) return -EOVERFLOW;
     const struct gpu_launch *launch = &launches[legal[0]];
-    const uint32_t max_x = d->properties.limits.maxComputeWorkGroupCount[0];
-    const uint32_t max_y = d->properties.limits.maxComputeWorkGroupCount[1];
-    uint32_t scan_x, scan_y, fast_x, fast_y;
-    int classified = 0;
-    if (kernel.matrix_minimum) {
-        const unsigned long left_words = (unsigned long)push_words[1] * push_words[2];
-        const unsigned long right_words = (unsigned long)push_words[2] * push_words[3];
-        const unsigned long scan = left_words > right_words ? left_words : right_words;
-        classified = dispatch_grid(ceil_div(scan, gpu_workgroup_width), max_x, max_y, 1, gpu_workgroup_width, &scan_x, &scan_y) &&
-            dispatch_grid(push_words[0] / matrix_cells_per_tile, max_x, max_y, 1, gpu_workgroup_width, &fast_x, &fast_y);
-    }
+    struct gpu_classified_grid classified_grid;
+    int classified = matrix_classified_grid(d, push_words, kernel.matrix_minimum, &classified_grid);
     long reserved = submission_reserve(a, b, c, predecessor);
     if (reserved < 0) return reserved;
     struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
@@ -2045,8 +2073,8 @@ prepare:
     d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
     if (classified) {
-        record_classified_matrix(s, command, sets[1], sets[0], push_words, scan_x, scan_y,
-                                 fast_x, fast_y, launch->x, launch->y);
+        const struct gpu_classified_resources resources = { s->classifier, s->tiled, s->dispatch_arguments };
+        record_classified_matrix(d, command, sets[1], sets[0], s->kernel, push_words, launch, &classified_grid, &resources);
     } else {
         bind_dispatch(d, command, s->kernel, sets[0], push_words, push_bytes);
         d->api.CmdDispatch(command, launch->x, launch->y, 1);
@@ -2362,6 +2390,31 @@ struct gpu_pipeline_recording {
     unsigned count, alternative_entries;
 };
 
+struct gpu_batch_classification {
+    struct gpu_classified_grid grid;
+    unsigned step;
+    int available;
+};
+
+/* Legality and image admission are shared with standalone matrix dispatch.
+ * Profitability comes from the complete mixed recording, including the
+ * real producer of the left operand and any in-queue exact fallback. */
+static struct gpu_batch_classification qualified_batch_classification(struct gpu_device *d,
+                                                                      const struct gpu_pipeline_recording *plan) {
+    struct gpu_batch_classification candidate = {0};
+    /* Both indirect alternatives are recorded even when one dispatches
+     * zero work. Reserve space for them and the classifier itself. */
+    if (plan->count > LINEA_GPU_PIPELINE_BATCH_LIMIT - 2) return candidate;
+    for (unsigned i = 0; i < plan->count; ++i) {
+        const struct gpu_pipeline_step *step = &plan->steps[i];
+        if (!matrix_classified_grid(d, step->push, step->image.matrix_minimum, &candidate.grid)) continue;
+        candidate.available = 1;
+        candidate.step = i;
+        break;
+    }
+    return candidate;
+}
+
 static long select_elementwise_launch(struct gpu_device *d, const char *entry, unsigned long count,
                                       struct gpu_pipeline_step *step) {
     const struct gpu_kernel_selection *image = &step->image;
@@ -2478,8 +2531,10 @@ static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_st
 }
 
 static int pipeline_matches(const struct gpu_pipeline_policy *entry, const struct gpu_pipeline_stage *stages,
-                            unsigned long length, unsigned long count) {
-    if (entry->length != length || entry->elements != count) return 0;
+                            unsigned long length, unsigned long count, unsigned alternatives,
+                            const struct gpu_batch_classification *classified) {
+    if (entry->length != length || entry->elements != count || entry->alternatives != alternatives) return 0;
+    if (classified && entry->classified_step != classified->step) return 0;
     for (unsigned i = 0; i < length; ++i) {
         const struct gpu_pipeline_stage *a = &entry->stages[i], *b = &stages[i];
         if (a->kind != b->kind || a->kernel != b->kernel || a->scalar_bits != b->scalar_bits ||
@@ -2511,27 +2566,43 @@ static unsigned pipeline_cold_entries(struct gpu_device *d, const struct gpu_pip
     return missing;
 }
 
+static unsigned pipeline_cold_classifiers(struct gpu_device *d, const struct gpu_pipeline_step *step) {
+    if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
+    const unsigned missing =
+        (find_pipeline(d, step->image.image, step->image.bytes, "linea_matmul_classify") == NULL ? 1u : 0u) +
+        (find_pipeline(d, step->image.image, step->image.bytes, "linea_matmul_tiled") == NULL ? 1u : 0u);
+    if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
+    return missing;
+}
+
 static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *s, const struct gpu_pipeline_stage *stages,
                                                         unsigned long length, unsigned long count,
                                                         const struct gpu_pipeline_recording *ordinary,
-                                                        const struct gpu_pipeline_recording *alternative, unsigned *selected) {
+                                                        const struct gpu_pipeline_recording *materialized,
+                                                        const struct gpu_batch_classification *classified, unsigned *selected) {
     struct gpu_device *d = s->device;
     /* An already cached image incurs no creation cost. Both recordings
      * pay their own preparation and execution costs in the actual sample. */
-    const unsigned cold_entries = pipeline_cold_entries(d, ordinary, alternative);
+    const unsigned cold_materialized = materialized ? pipeline_cold_entries(d, ordinary, materialized) : 0;
+    const unsigned cold_classified = classified ? pipeline_cold_classifiers(d, &ordinary->steps[classified->step]) : 0;
+    const unsigned variants = 1u + (materialized != NULL) + (classified != NULL);
+    const unsigned alternatives = (materialized ? 1u : 0u) | (classified ? 2u : 0u);
+    const unsigned rival_entries = cold_materialized > cold_classified ? cold_materialized : cold_classified;
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     const int isolated = d->active_submissions == 1;
     struct gpu_pipeline_policy *entry = NULL;
     if (atomic_load(&d->terminal)) goto done;
     for (unsigned i = 0; i < pipeline_policy_slots; ++i) {
-        if (!pipeline_matches(&d->pipeline_policies[i], stages, length, count)) continue;
+        if (!pipeline_matches(&d->pipeline_policies[i], stages, length, count, alternatives, classified)) continue;
         entry = &d->pipeline_policies[i];
         break;
     }
     if (!entry && isolated) {
         entry = &d->pipeline_policies[d->next_pipeline_policy];
         d->next_pipeline_policy = (d->next_pipeline_policy + 1) % pipeline_policy_slots;
-        *entry = (struct gpu_pipeline_policy){ .length = length, .elements = count };
+        *entry = (struct gpu_pipeline_policy){ .length = length, .elements = count, .alternatives = alternatives,
+            .classified_step = classified ? classified->step : 0 };
+
         for (unsigned i = 0; i < length; ++i) {
             entry->stages[i] = stages[i];
             entry->stages[i].right = 0;
@@ -2539,7 +2610,7 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
     }
     if (entry) {
         s->batch_creation_ns = entry->creation_ns;
-        *selected = execution_select(s, &entry->policy, 2, cold_entries, cold_entries, isolated);
+        *selected = execution_select(s, &entry->policy, variants, cold_materialized + cold_classified, rival_entries, isolated);
     }
 done:
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
@@ -2580,13 +2651,27 @@ static struct gpu_buffer *checkout_batch_scratch(struct gpu_device *d, unsigned 
     return buffer;
 }
 
-static long allocate_batch_scratch(struct gpu_device *d, unsigned long bytes) {
+static long allocate_batch_region(struct gpu_device *d, unsigned long bytes, VkBufferUsageFlags usage) {
+    if (atomic_load(&d->terminal)) return -EIO;
     const unsigned long remaining = batch_scratch_limit - d->batch_scratch_bytes;
     if (bytes > remaining) return -EAGAIN;
-    return buffer_new_with_usage((unsigned long)(uintptr_t)d, bytes, remaining, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, -EAGAIN);
+    return buffer_new_with_usage((unsigned long)(uintptr_t)d, bytes, remaining, usage, -EAGAIN);
 }
 
-static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long bytes[2]) {
+static long acquire_batch_region(struct gpu_device *d, unsigned long bytes, VkBufferUsageFlags usage,
+                                 struct gpu_buffer **buffer) {
+    long result = allocate_batch_region(d, bytes, usage);
+    if (result == -EAGAIN && d->idle_batch_scratch[0]) {
+        evict_idle_scratch(d);
+        result = allocate_batch_region(d, bytes, usage);
+    }
+    if (result < 0) return result;
+    *buffer = (struct gpu_buffer *)(uintptr_t)result;
+    d->batch_scratch_bytes += (*buffer)->allocated;
+    return 0;
+}
+
+static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long bytes[2], int classified) {
     struct gpu_device *d = s->device;
     long error = 0;
     linea_park_lock(&d->storage_changed);
@@ -2597,21 +2682,19 @@ static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long 
     for (unsigned i = 0; i < 2 && bytes[i]; ++i) {
         if (atomic_load(&d->terminal)) { error = -EIO; break; }
         if (s->batch->scratch[i]) continue;
-        long result = allocate_batch_scratch(d, bytes[i]);
-        if (result == -EAGAIN && d->idle_batch_scratch[0]) {
-            evict_idle_scratch(d);
-            result = atomic_load(&d->terminal) ? -EIO : allocate_batch_scratch(d, bytes[i]);
-        }
-        if (result < 0) { error = result; break; }
-        struct gpu_buffer *buffer = (struct gpu_buffer *)(uintptr_t)result;
-        s->batch->scratch[i] = buffer;
-        d->batch_scratch_bytes += buffer->allocated;
+        error = acquire_batch_region(d, bytes[i], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &s->batch->scratch[i]);
+        if (error < 0) break;
     }
+    if (!error && classified)
+        error = acquire_batch_region(d, matrix_indirect_words * sizeof(uint32_t),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            &s->batch->classified.arguments);
     linea_park_unlock(&d->storage_changed);
     return error;
 }
 
-static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_pipeline_step *stages) {
+static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_pipeline_step *stages,
+                                 const struct gpu_batch_classification *classified) {
     struct gpu_device *d = s->device;
     struct gpu_map_batch *batch = s->batch;
     VkDescriptorSetLayout layouts[LINEA_GPU_PIPELINE_BATCH_LIMIT];
@@ -2622,7 +2705,17 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_pipe
         if (r != VK_SUCCESS) return r;
         layouts[i] = batch->pipelines[i]->set_layout;
     }
-    VkResult r = create_recording(d, &s->recording, batch->count, layouts, sets, 0);
+    unsigned set_count = batch->count;
+    VkResult r;
+    if (classified) {
+        const struct gpu_pipeline_step *step = &stages[classified->step];
+        r = acquire_pipeline(d, step->image.image, step->image.bytes, "linea_matmul_classify", &batch->classified.classifier);
+        if (r != VK_SUCCESS) return r;
+        r = acquire_pipeline(d, step->image.image, step->image.bytes, "linea_matmul_tiled", &batch->classified.tiled);
+        if (r != VK_SUCCESS) return r;
+        layouts[set_count++] = batch->classified.classifier->set_layout;
+    }
+    r = create_recording(d, &s->recording, set_count, layouts, sets, 0);
     if (r != VK_SUCCESS) return r;
     VkCommandBuffer command = s->recording.command;
     const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -2647,8 +2740,17 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_pipe
         const unsigned long bytes[3] = {stage->input_bytes, stage->output_bytes,
             stage->right ? stage->right_bytes : stage->input_bytes};
         write_dispatch_descriptors(d, sets[i], buffers, bytes);
-        bind_dispatch(d, command, batch->pipelines[i], sets[i], stage->push, stage->push_bytes);
-        d->api.CmdDispatch(command, stage->launch.x, stage->launch.y, 1);
+        if (classified && i == classified->step) {
+            struct gpu_buffer *classifier_buffers[3] = {input, batch->classified.arguments, stage->right};
+            const unsigned long classifier_bytes[3] = {stage->input_bytes, batch->classified.arguments->bytes, stage->right_bytes};
+            const VkDescriptorSet classifier_set = sets[batch->count];
+            write_dispatch_descriptors(d, classifier_set, classifier_buffers, classifier_bytes);
+            record_classified_matrix(d, command, classifier_set, sets[i], batch->pipelines[i], stage->push,
+                &stage->launch, &classified->grid, &batch->classified);
+        } else {
+            bind_dispatch(d, command, batch->pipelines[i], sets[i], stage->push, stage->push_bytes);
+            d->api.CmdDispatch(command, stage->launch.x, stage->launch.y, 1);
+        }
         input = output;
     }
     const VkMemoryBarrier after = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -2665,7 +2767,7 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_pipe
 }
 
 static long prepare_pipeline_scratch(struct gpu_submission *s, const struct gpu_pipeline_recording *plan,
-                                     const struct gpu_pipeline_recording *fallback) {
+                                     const struct gpu_pipeline_recording *fallback, int classified) {
     if (!plan->count) return 0;
     s->batch = calloc(1, sizeof(*s->batch));
     if (!s->batch) return -ENOMEM;
@@ -2677,11 +2779,12 @@ static long prepare_pipeline_scratch(struct gpu_submission *s, const struct gpu_
      * fails after an arena output is reserved. */
     for (unsigned i = 0; i < 2; ++i)
         if (bytes[i] < fallback->scratch[i]) bytes[i] = fallback->scratch[i];
-    return acquire_batch_scratch(s, bytes);
+    return acquire_batch_scratch(s, bytes, classified);
 }
 
 static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_pipeline_recording *plan,
-                              const struct gpu_pipeline_recording *fallback, struct gpu_pipeline_policy *policy) {
+                              const struct gpu_pipeline_recording *fallback, struct gpu_pipeline_policy *policy,
+                              const struct gpu_batch_classification *classified) {
     if (!plan->count && !s->predecessor) {
         submission_detach(s, 0, 0);
         s->done = 1;
@@ -2689,14 +2792,16 @@ static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_pipelin
     }
     long result;
     if (plan->count) {
-        VkResult r = record_map_batch(s, plan->steps);
-        if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST && plan != fallback && !atomic_load(&s->device->terminal)) {
+        VkResult r = record_map_batch(s, plan->steps, classified);
+        if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST && (plan != fallback || classified) &&
+            !atomic_load(&s->device->terminal)) {
             execution_finish_preparation(s, 0);
             recording_destroy(s->device, &s->recording);
             s->recording = (struct gpu_recording){0};
             release_batch_pipelines(s);
+            discard_batch_arguments(s);
             s->batch->count = fallback->count;
-            r = record_map_batch(s, fallback->steps);
+            r = record_map_batch(s, fallback->steps, NULL);
         }
         if (r != VK_SUCCESS) {
             if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(s->device);
@@ -2747,21 +2852,28 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
     struct gpu_pipeline_policy *policy = NULL;
     struct gpu_submission *s = NULL;
     const struct gpu_pipeline_recording *selected = &ordinary;
+    struct gpu_batch_classification qualification;
+    const struct gpu_batch_classification *classified = NULL;
     if (!single_eager) {
         long reserved = submission_begin(d, prior);
         if (reserved < 0) return reserved == -EAGAIN ? -ENOMEM : reserved;
         s = (struct gpu_submission *)(uintptr_t)reserved;
-        if (materialized.count) {
+        qualification = qualified_batch_classification(d, &ordinary);
+        const struct gpu_pipeline_recording *reduction = materialized.count ? &materialized : NULL;
+        const struct gpu_batch_classification *matrix = qualification.available ? &qualification : NULL;
+        if (reduction || matrix) {
             unsigned choice = 0;
-            policy = pipeline_policy_begin(s, stages, stage_count, count, &ordinary, &materialized, &choice);
-            if (choice) selected = &materialized;
+            policy = pipeline_policy_begin(s, stages, stage_count, count, &ordinary, reduction, matrix, &choice);
+            if (choice && reduction && choice == 1) selected = reduction;
+            else if (choice) classified = matrix;
         }
-        result = prepare_pipeline_scratch(s, selected, &ordinary);
-        if (result < 0 && selected != &ordinary && !atomic_load(&d->terminal)) {
+        result = prepare_pipeline_scratch(s, selected, &ordinary, classified != NULL);
+        if (result < 0 && (selected != &ordinary || classified) && !atomic_load(&d->terminal)) {
             execution_finish_preparation(s, 0);
             discard_map_batch(s);
             selected = &ordinary;
-            result = prepare_pipeline_scratch(s, selected, &ordinary);
+            classified = NULL;
+            result = prepare_pipeline_scratch(s, selected, &ordinary, 0);
         }
         if (result < 0) goto abandon;
     }
@@ -2771,7 +2883,7 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
     if (s) {
         result = submission_attach(s, a, (struct gpu_buffer *)(uintptr_t)buffer, NULL);
         if (result < 0) submission_discard_unattached(s);
-        else result = enqueue_map_batch(s, selected, &ordinary, policy);
+        else result = enqueue_map_batch(s, selected, &ordinary, policy, classified);
     } else {
         const struct gpu_kernel_selection image = ordinary.steps[0].image;
         switch (first->kind) {
@@ -2883,10 +2995,6 @@ static long submit_matmul(unsigned long left, unsigned long right, unsigned long
     if (geometry.left > a->bytes / image.input_bytes || geometry.right > b->bytes / image.right_bytes ||
         geometry.result > c->bytes / image.output_bytes) return -EINVAL;
     const unsigned long cc = geometry.result;
-    /* The tiled entry has no partial tiles. Device-specific measurements
-     * choose between legal recordings independently of this shape check. */
-    if (!rows || !inner || !columns || rows % matrix_tile_width || columns % matrix_tile_width)
-        image.matrix_minimum = 0;
     const uint32_t push[4] = { (uint32_t)cc, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
     return gpu_dispatch(left, right, output, image, "linea_matmul", push, 16,
                         ceil_div(cc, gpu_workgroup_width), 0, prior);

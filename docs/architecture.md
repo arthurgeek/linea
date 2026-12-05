@@ -3359,8 +3359,15 @@ A reduction stage changes the logical extent to one. When both forms are
 admitted, the device planner compares complete recordings with the mapper
 inside the ordered reduction and with a separate parallel map. The compiler
 records both callable pairs by following the arguments of each selector call.
-Preparation failure can fall back to the fused recording without reserving
-another arena output.
+Preparation failure can fall back to the ordinary recording without
+reserving another arena output.
+A batch can try classified tiling for its first legal matrix stage after
+its own ordinary execution earns the preparation budget. The planner
+measures that complete recording as a separate candidate. Its classifier reads the actual queue-ordered
+operands and selects the tiled or ordered matrix dispatch. Its argument
+storage shares the batch scratch budget, and both indirect passes count
+toward the recording limit. Optional preparation failures use the
+ordinary recording and its original arena output.
 `std.tensor` owns rank, shapes and completed-value operations. Sequential
 CPU and GPU storage implement the same storage trait. The GPU adapter waits directly in the calling
 task. Ordinary task startup selects concurrency and execution context, without

@@ -295,12 +295,12 @@ static void VKAPI_CALL fake_CmdPipelineBarrier(VkCommandBuffer commandBuffer, Vk
         REQUIRE(dstStageMask == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         REQUIRE(pMemoryBarriers[0].srcAccessMask == (VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT));
         REQUIRE(pMemoryBarriers[0].dstAccessMask == (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT));
-    } else if (command->indirect_buffer && barrier == 1) {
+    } else if (command->indirect_buffer && barrier == command->classifier_barrier) {
         REQUIRE(srcStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT);
         REQUIRE(dstStageMask == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
         REQUIRE(pMemoryBarriers[0].srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT);
         REQUIRE(pMemoryBarriers[0].dstAccessMask == (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT));
-    } else if (command->indirect_buffer && barrier == 2) {
+    } else if (command->indirect_buffer && barrier == command->classifier_barrier + 1) {
         REQUIRE(srcStageMask == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && dstStageMask == VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
         REQUIRE(pMemoryBarriers[0].srcAccessMask == VK_ACCESS_SHADER_WRITE_BIT);
         REQUIRE(pMemoryBarriers[0].dstAccessMask == VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
@@ -346,7 +346,9 @@ static void record_dispatch(struct object *command) {
 static void VKAPI_CALL fake_CmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, const void *data) {
     struct object *command = &state.objects[ID(cmd)];
     struct object *target = &state.objects[ID(buffer)];
-    REQUIRE(command->barriers == 1 && !command->indirect_buffer);
+    REQUIRE(command->barriers == command->dispatch_count + 1 && !command->indirect_buffer);
+    command->classifier_pass = command->dispatch_count;
+    command->classifier_barrier = command->barriers;
     REQUIRE(target->usage == (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
     REQUIRE(offset == 0 && size == 7 * sizeof(uint32_t) && target->size == size);
     uint32_t words[7]; memcpy(words, data, size);
@@ -356,14 +358,15 @@ static void VKAPI_CALL fake_CmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer buffer
 }
 static void VKAPI_CALL fake_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) {
     struct object *command = &state.objects[ID(commandBuffer)];
-    REQUIRE(command->barriers == (state.map_batch ? command->dispatch_count + 1 : (command->indirect_buffer ? 2u : 1u)));
+    const int classify = command->indirect_buffer && command->dispatch_count == command->classifier_pass;
+    REQUIRE(command->barriers == command->dispatch_count + (classify ? 2u : 1u));
     if (state.inspect_pipeline) {
         REQUIRE(groupCountY == 1 && groupCountZ == 1 && command->dispatch_count < LINEA_GPU_PIPELINE_BATCH_LIMIT);
         command->dispatch_groups[command->dispatch_count] = groupCountX;
     }
     else REQUIRE(groupCountX == state.dispatched_x && groupCountY == state.dispatched_y && groupCountZ == 1);
     lock_state(); state.launched_width = state.objects[command->pipeline].local_width; unlock_state();
-    if (command->indirect_buffer) {
+    if (classify) {
         struct object *set = &state.objects[command->bound];
         REQUIRE(ID(set->bindings[1].buffer) == command->indirect_buffer);
         if (state.classifier_reject) {
@@ -377,9 +380,9 @@ static void VKAPI_CALL fake_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t 
 }
 static void VKAPI_CALL fake_CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) {
     struct object *command = &state.objects[ID(cmd)];
-    REQUIRE(command->barriers == 3 && ID(buffer) == command->indirect_buffer);
-    REQUIRE(command->dispatch_count == 1 || command->dispatch_count == 2);
-    unsigned alternative = command->dispatch_count - 1;
+    REQUIRE(command->barriers == command->classifier_barrier + 2 && ID(buffer) == command->indirect_buffer);
+    REQUIRE(command->dispatch_count == command->classifier_pass + 1 || command->dispatch_count == command->classifier_pass + 2);
+    unsigned alternative = command->dispatch_count - command->classifier_pass - 1;
     REQUIRE(offset == alternative * 3 * sizeof(uint32_t));
     struct object *set = &state.objects[command->bound];
     REQUIRE(ID(set->bindings[1].buffer) != command->indirect_buffer);
@@ -462,7 +465,8 @@ static VkResult VKAPI_CALL fake_QueueSubmit(VkQueue queue, uint32_t submitCount,
     if (state.plan_clock) {
         const unsigned width = state.objects[command->pipeline].local_width;
         if (state.local_ns[0]) state.plan_clock += state.local_ns[width == 32 ? 1 : (width == 128 ? 2 : 0)];
-        else if (state.inspect_pipeline) state.plan_clock += command->dispatch_count > 1 ? state.classified_ns : state.regular_ns;
+        else if (state.inspect_pipeline && !state.mixed_classification)
+            state.plan_clock += command->dispatch_count > 1 ? state.classified_ns : state.regular_ns;
         else state.plan_clock += command->indirect_buffer ? state.classified_ns : state.regular_ns;
     }
     ++state.queue_submits;
