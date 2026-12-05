@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const checked_wide_programs = [_][]const u8{
+    "runtime/tests/gpu_runtime/numerical_checked_int64.lin",
     "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin",
     "runtime/tests/gpu_runtime/numerical_wide_words.lin",
 };
