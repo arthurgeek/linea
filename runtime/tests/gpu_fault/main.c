@@ -3355,6 +3355,7 @@ static void scratch_pool_does_not_reuse_pending_buffers(void) {
 struct scratch_request {
     long input, result;
     unsigned long output;
+    int two_regions;
 };
 
 static void *submit_contended_scratch(void *context) {
@@ -3366,8 +3367,9 @@ static void *submit_contended_scratch(void *context) {
     state.credit_caller = pthread_self();
     state.watch_credit = 1;
     unlock_state();
-    request->result = submit_test_pipeline(0, (unsigned long)request->input,
-        &request->output, (uintptr_t)stages, 1, 1);
+    request->result = request->two_regions ?
+        submit_scratch_batch(request->input, &request->output, 3, 1) :
+        submit_test_pipeline(0, (unsigned long)request->input, &request->output, (uintptr_t)stages, 1, 1);
     lock_state();
     state.watch_credit = 0;
     state.credit_returned = 1;
@@ -3377,20 +3379,22 @@ static void *submit_contended_scratch(void *context) {
 }
 
 static void scratch_contention_retries_after_retirement(void) {
-    for (unsigned lose = 0; lose < 2; ++lose) {
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        const int lose = scenario == 1, two_regions = scenario == 2;
         reset();
         state.map_batch = state.selective_completion = 1;
         long d = device(), arena = linea_gpu_arena_new((unsigned long)d, 1024);
         REQUIRE(arena > 0);
         long input = linea_gpu_arena_buffer_new((unsigned long)arena, 4);
         REQUIRE(input > 0);
-        state.requirement_extra = batch_scratch_limit / 4 * 3;
+        state.requirement_extra = two_regions ? batch_scratch_limit / 3 : batch_scratch_limit / 4 * 3;
         unsigned long output = 0;
         long first = submit_scratch_batch(input, &output, 2, 1);
         REQUIRE(first > 0 && output);
         const struct gpu_submission *prior = (const struct gpu_submission *)(uintptr_t)first;
         const unsigned first_fence = ID(prior->recording.fence);
-        struct scratch_request request = {.input = input};
+        const unsigned long prior_charge = prior->batch->scratch[0]->allocated;
+        struct scratch_request request = {.input = input, .two_regions = two_regions};
         pthread_t caller;
         REQUIRE(pthread_create(&caller, NULL, submit_contended_scratch, &request) == 0);
         struct timespec end = deadline();
@@ -3399,7 +3403,12 @@ static void scratch_contention_retries_after_retirement(void) {
         REQUIRE(state.credit_parked && !state.credit_returned && state.queue_submits == 1);
         unlock_state();
 
-        if (lose) device_mark_lost((struct gpu_device *)(uintptr_t)d);
+        struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+        linea_park_lock(&device_state->storage_changed);
+        REQUIRE(device_state->batch_scratch_bytes == prior_charge);
+        linea_park_unlock(&device_state->storage_changed);
+
+        if (lose) device_mark_lost(device_state);
         else {
             lock_state();
             state.fence_allowed[first_fence] = 1;
