@@ -73,13 +73,14 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
  * accept optional kernels and always write one element, even for empty input.
  * External right operands are borrowed by the caller until submission
  * returns; accepted work pins them through settlement.
- * Stage words and the output slot are borrowed only during submission.
- * Success consumes a nonzero predecessor and publishes the owned output.
- * Failure leaves the output slot and predecessor untouched.
- * -EAGAIN on a multi-stage request permits a shorter recording before any
- * output allocation or queue acceptance. */
+ * Success consumes a nonzero predecessor, publishes the owned output
+ * and its byte extent, and replaces the offered length with the number
+ * of complete stages accepted within the physical dispatch limit.
+ * Failure leaves all inout slots and the predecessor untouched.
+ * -EAGAIN permits a shorter recording under scratch budget pressure. */
 long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
-                              unsigned long stages_at, unsigned long stage_count, unsigned long count);
+                              unsigned long *output_bytes, unsigned long stages_at, unsigned long *offered,
+                              unsigned long count);
 
 /* The compiler's immutable image descriptor, retained for the program's life. */
 struct linea_gpu_kernel {

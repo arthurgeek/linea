@@ -104,12 +104,14 @@ long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kern
 }
 
 long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
-                         unsigned long stages_at, unsigned long stage_count, unsigned long count) {
+                              unsigned long *output_bytes, unsigned long stages_at, unsigned long *offered,
+                              unsigned long count) {
     (void)predecessor;
     (void)input;
     (void)output;
+    (void)output_bytes;
     (void)stages_at;
-    (void)stage_count;
+    (void)offered;
     (void)count;
     return -ENODEV;
 }

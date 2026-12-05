@@ -2407,7 +2407,8 @@ struct gpu_pipeline_step {
 struct gpu_pipeline_recording {
     struct gpu_pipeline_step steps[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     unsigned long scratch[2], output_bytes;
-    unsigned count, alternative_entries;
+    unsigned count, length;
+    int has_alternative;
 };
 
 struct gpu_batch_classification {
@@ -2515,16 +2516,14 @@ static long select_pipeline_binary_step(struct gpu_device *d, const struct gpu_p
         image->linear_grid, gpu_workgroup_width, &step->launch) ? 0 : -EOVERFLOW;
 }
 
-static int append_pipeline_step(struct gpu_pipeline_recording *plan, const struct gpu_pipeline_step *step) {
-    if (!step->output_bytes) return 1;
-    if (plan->count == LINEA_GPU_PIPELINE_BATCH_LIMIT) return 0;
+static void append_pipeline_step(struct gpu_pipeline_recording *plan, const struct gpu_pipeline_step *step) {
+    if (!step->output_bytes) return;
     if (plan->count) {
         const unsigned previous = plan->count - 1;
         const unsigned long bytes = plan->steps[previous].output_bytes;
         if (bytes > plan->scratch[previous % 2]) plan->scratch[previous % 2] = bytes;
     }
     plan->steps[plan->count++] = *step;
-    return 1;
 }
 
 static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_stage *stages, unsigned long stage_count,
@@ -2539,7 +2538,6 @@ static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_st
             (stage->right ? select_pipeline_binary_step(d, stage, count, &last) :
                 select_pipeline_step(d, stage->kind, stage->kernel, stage->scalar_bits, count, &last));
         const int comparable = result == 0 && count && stage->kind == pipeline_reduce && stage->map_kernel;
-        if (comparable) plan->alternative_entries += 2;
         if ((comparable && materialize) || (result == -ENODEV && stage->kind == pipeline_reduce && stage->map_kernel)) {
             const struct gpu_kernel_selection fused = last.image;
             result = select_pipeline_step(d, pipeline_map, stage->map_kernel, 0, count, &first);
@@ -2553,8 +2551,15 @@ static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_st
 
         const unsigned long incoming = first.image.image ? first.image.input_bytes : last.image.input_bytes;
         if (i ? width != incoming : (count > input->bytes / incoming || input->offset % incoming)) return -EINVAL;
+        /* Keep a materialized reduction intact. Only complete logical
+         * stages may enter the prefix or change its published extent. */
+        const unsigned dispatches = (first.output_bytes != 0) + (last.output_bytes != 0);
+        if (dispatches > LINEA_GPU_PIPELINE_BATCH_LIMIT - plan->count) return materialize ? -E2BIG : 0;
+        append_pipeline_step(plan, &first);
+        append_pipeline_step(plan, &last);
+        ++plan->length;
+        plan->has_alternative |= comparable;
         width = last.image.output_bytes;
-        if (!append_pipeline_step(plan, &first) || !append_pipeline_step(plan, &last)) return -E2BIG;
         count = last.output_elements;
         plan->output_bytes = last.output_bytes;
     }
@@ -2861,16 +2866,17 @@ static long submit_matmul(unsigned long left, unsigned long right, unsigned long
                           unsigned long columns, struct gpu_submission *prior);
 
 static long submit_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
-                                  const struct gpu_pipeline_stage *stages, unsigned long stage_count, unsigned long count) {
+                                  unsigned long *output_bytes, const struct gpu_pipeline_stage *stages,
+                                  unsigned long *offered, unsigned long count) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_device *d = a->device;
     struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
     if (prior && prior->device != d) return -EINVAL;
     struct gpu_pipeline_recording ordinary = {0}, materialized = {0};
-    long result = plan_pipeline(a, stages, stage_count, count, 0, &ordinary);
-    if (result == -E2BIG) return -EAGAIN;
+    long result = plan_pipeline(a, stages, *offered, count, 0, &ordinary);
     if (result < 0) return result;
-    if (ordinary.alternative_entries) {
+    const unsigned long stage_count = ordinary.length;
+    if (ordinary.has_alternative) {
         result = plan_pipeline(a, stages, stage_count, count, 1, &materialized);
         if (result == -E2BIG || result == -EOVERFLOW || result == -ENODEV || result == -EINVAL) materialized.count = 0;
         else if (result < 0) return result;
@@ -2945,6 +2951,8 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
     }
     if (prior) submission_release(prior);
     *output = buffer;
+    *output_bytes = ordinary.output_bytes;
+    *offered = stage_count;
     return result;
 abandon:
     if (s) submission_discard_unattached(s);
@@ -2958,8 +2966,10 @@ static int valid_pipeline_arguments(const unsigned long *output, unsigned long s
 }
 
 long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
-                              unsigned long stages_at, unsigned long stage_count, unsigned long count) {
-    if (!valid_pipeline_arguments(output, stages_at, stage_count, count)) return -EINVAL;
+                              unsigned long *output_bytes, unsigned long stages_at, unsigned long *offered,
+                              unsigned long count) {
+    if (!output_bytes || !offered || !valid_pipeline_arguments(output, stages_at, *offered, count)) return -EINVAL;
+    const unsigned long stage_count = *offered;
     const unsigned long (*words)[9] = (const unsigned long (*)[9])(uintptr_t)stages_at;
     struct gpu_pipeline_stage stages[LINEA_GPU_PIPELINE_BATCH_LIMIT] = {0};
     for (unsigned i = 0; i < stage_count; ++i) {
@@ -2972,7 +2982,7 @@ long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, un
             .kernel = stage[1], .scalar_bits = stage[2], .map_kernel = stage[7], .combine_kernel = stage[8],
             .right = stage[3], .rows = stage[4], .inner = stage[5], .columns = stage[6] };
     }
-    return submit_pipeline_batch(predecessor, input, output, stages, stage_count, count);
+    return submit_pipeline_batch(predecessor, input, output, output_bytes, stages, offered, count);
 }
 
 static long submit_zip(unsigned long left, unsigned long right, unsigned long output,

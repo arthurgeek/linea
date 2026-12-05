@@ -3851,3 +3851,12 @@ three process medians were 2.403 ms and 2.430 ms for the smaller graph,
 and 11.478 ms and 11.299 ms for the larger graph. Machine load from other
 qualification and overlapping process medians make these exploratory
 results. They do not establish a repeatable latency improvement.
+
+A native fault case offered 16 logical stages with 17 physical dispatches.
+The first recording accepted 15 stages and reported its eight-byte
+output. The dependent recording executed the remaining two-dispatch
+reduction and returned a four-byte result. An injected submission
+failure left all three caller output fields untouched. A separate
+instrumented M1 Pro run forced a 15-dispatch limit and offered all 16
+stages from the long deferred-chain fixture. The library resumed at
+stage 15 and the fixture checked every final value.

@@ -305,6 +305,15 @@ static int test_dlclose(void *library) {
 
 static long device(void) { long value = linea_gpu_open(); REQUIRE(value > 0); return value; }
 static long buffer(long owner) { long value = linea_gpu_buffer_new((unsigned long)owner, 64); REQUIRE(value > 0); return value; }
+static long submit_test_pipeline(unsigned long predecessor, unsigned long input, unsigned long *output,
+                                 unsigned long stages, unsigned long count, unsigned long elements) {
+    unsigned long accepted = count, bytes = ULONG_MAX;
+    const long result = linea_gpu_pipeline_batch(predecessor, input, output, &bytes, stages, &accepted, elements);
+    REQUIRE(accepted == count);
+    REQUIRE(result < 0 ? bytes == ULONG_MAX : bytes != ULONG_MAX);
+    return result;
+}
+
 static void owners(long d, long a, long b, long c) {
     if (a > 0) linea_gpu_buffer_drop((unsigned long)a);
     if (b > 0 && b != a) linea_gpu_buffer_drop((unsigned long)b);
@@ -2193,7 +2202,7 @@ static void recorded_map_batch(void) {
     state.selective_completion = 1;
     long d = device(), input = buffer(d);
     unsigned long output = 0;
-    long job = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, length, 1);
+    long job = submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, length, 1);
     REQUIRE(job > 0 && state.queue_submits == 1);
     REQUIRE(state.push_bytes == 16 && state.push_words[2] == 2 && state.push_words[3] == 1);
     const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
@@ -2215,7 +2224,7 @@ static void recorded_map_batch(void) {
         REQUIRE(set->bindings[1].range == (i % 2 ? 4u : 8u));
     }
     unsigned long separate = 0;
-    long independent = linea_gpu_pipeline_batch(0, (unsigned long)input, &separate, (uintptr_t)stages, 1, 1);
+    long independent = submit_test_pipeline(0, (unsigned long)input, &separate, (uintptr_t)stages, 1, 1);
     REQUIRE(independent > 0 && state.queue_submits == 2 && state.thread_calls == 2);
     const struct gpu_submission *single = (const struct gpu_submission *)(uintptr_t)independent;
     REQUIRE(single->kernel && !single->batch);
@@ -2270,7 +2279,7 @@ static void pipeline_records_shape_changes(void) {
         const long input = linea_gpu_buffer_new((unsigned long)d, count * sizeof(uint32_t));
         REQUIRE(input > 0);
         unsigned long output = 0;
-        long job = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, 3, count);
+        long job = submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, 3, count);
         REQUIRE(job > 0 && output && ((struct gpu_buffer *)(uintptr_t)output)->bytes == sizeof(uint32_t));
         REQUIRE(state.queue_submits == 1 && state.thread_calls == 1);
         const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
@@ -2334,7 +2343,7 @@ static void pipeline_zip_retains_rhs(void) {
             {3, kernel, 0, (unsigned long)rhs, 0, 0, 0, 0, 0},
         };
         unsigned long output = 0;
-        long job = linea_gpu_pipeline_batch(0, (unsigned long)lhs, &output, (uintptr_t)stages, 2, 1);
+        long job = submit_test_pipeline(0, (unsigned long)lhs, &output, (uintptr_t)stages, 2, 1);
         REQUIRE(job > 0 && output && state.queue_submits == 1);
         struct gpu_buffer *right = (struct gpu_buffer *)(uintptr_t)rhs;
         struct gpu_arena *left = (struct gpu_arena *)(uintptr_t)left_arena;
@@ -2405,15 +2414,15 @@ static void pipeline_matrix_rhs_shape(void) {
         };
         unsigned long output = 0;
         stages[1][4] = (unsigned long)UINT32_MAX + 1;
-        REQUIRE(linea_gpu_pipeline_batch(0, (unsigned long)lhs, &output, (uintptr_t)stages, 3, count) == -EOVERFLOW);
+        REQUIRE(submit_test_pipeline(0, (unsigned long)lhs, &output, (uintptr_t)stages, 3, count) == -EOVERFLOW);
         stages[1][4] = 2;
         if (!empty) {
             stages[1][3] = (unsigned long)lhs;
-            REQUIRE(linea_gpu_pipeline_batch(0, (unsigned long)lhs, &output, (uintptr_t)stages, 3, count) == -EINVAL);
+            REQUIRE(submit_test_pipeline(0, (unsigned long)lhs, &output, (uintptr_t)stages, 3, count) == -EINVAL);
             stages[1][3] = (unsigned long)rhs;
         }
         REQUIRE(!output && !state.queue_submits);
-        long job = linea_gpu_pipeline_batch(0, (unsigned long)lhs, &output, (uintptr_t)stages, 3, count);
+        long job = submit_test_pipeline(0, (unsigned long)lhs, &output, (uintptr_t)stages, 3, count);
         REQUIRE(job > 0 && state.queue_submits == 1 && output);
         REQUIRE(((struct gpu_buffer *)(uintptr_t)output)->bytes == 8 * sizeof(uint32_t));
         const struct gpu_submission *submission = (const struct gpu_submission *)(uintptr_t)job;
@@ -2451,12 +2460,12 @@ static void pipeline_rhs_rejection_preserves_prefix(void) {
         {3, (uintptr_t)&zip, 0, (unsigned long)first_rhs, 0, 0, 0, 0, 0},
     };
     unsigned long previous = 0;
-    long first = linea_gpu_pipeline_batch(0, (unsigned long)lhs, &previous, (uintptr_t)stages, 2, 1);
+    long first = submit_test_pipeline(0, (unsigned long)lhs, &previous, (uintptr_t)stages, 2, 1);
     REQUIRE(first > 0 && previous);
     stages[0][3] = stages[1][3] = (unsigned long)second_rhs;
     unsigned long output = ULONG_MAX;
     inject("QueueSubmit", 1);
-    REQUIRE(linea_gpu_pipeline_batch((unsigned long)first, previous, &output, (uintptr_t)stages, 2, 1) == -ENOMEM);
+    REQUIRE(submit_test_pipeline((unsigned long)first, previous, &output, (uintptr_t)stages, 2, 1) == -ENOMEM);
     REQUIRE(output == ULONG_MAX && state.queue_submits == 1);
     REQUIRE(((struct gpu_buffer *)(uintptr_t)first_rhs)->in_flight == 2);
     REQUIRE(((struct gpu_buffer *)(uintptr_t)second_rhs)->in_flight == 0);
@@ -2487,7 +2496,7 @@ static void pipeline_standalone_matrix_reuses_classifier(void) {
     const unsigned long stages[][9] = {{4, (uintptr_t)&matrix_images, 0, (unsigned long)rhs, 16, 16, 16, 0, 0}};
     unsigned long output = 0;
     const unsigned submits = state.queue_submits, indirect = state.indirect_calls;
-    long job = linea_gpu_pipeline_batch(0, (unsigned long)lhs, &output, (uintptr_t)stages, 1, 16 * 16);
+    long job = submit_test_pipeline(0, (unsigned long)lhs, &output, (uintptr_t)stages, 1, 16 * 16);
     REQUIRE(job > 0 && output && state.queue_submits == submits + 1 && state.indirect_calls == indirect + 2);
     REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
     linea_gpu_submission_drop((unsigned long)job);
@@ -2498,7 +2507,7 @@ static void pipeline_standalone_matrix_reuses_classifier(void) {
 
 static unsigned measured_pipeline(long input, const unsigned long stages[][9], unsigned long count) {
     unsigned long output = 0;
-    long job = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, 1, count);
+    long job = submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, 1, count);
     REQUIRE(job > 0 && output);
     REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
     linea_gpu_submission_drop((unsigned long)job);
@@ -2508,7 +2517,7 @@ static unsigned measured_pipeline(long input, const unsigned long stages[][9], u
 
 static unsigned measure_classified_batch(long input, const unsigned long *stages, unsigned stage_count) {
     unsigned long output = 0;
-    long job = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, stage_count, 16 * 16);
+    long job = submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, stage_count, 16 * 16);
     REQUIRE(job > 0 && output && linea_gpu_wait((unsigned long)job) == 0);
     linea_gpu_submission_drop((unsigned long)job);
     linea_gpu_buffer_drop(output);
@@ -2580,7 +2589,7 @@ static void pipeline_classifies_only_after_mixed_measurements(void) {
             unlock_state();
             unsigned long output = 0;
             const unsigned submits = state.queue_submits;
-            long job = linea_gpu_pipeline_batch(0, (unsigned long)lhs, &output, (uintptr_t)stages, 3, 16 * 16);
+            long job = submit_test_pipeline(0, (unsigned long)lhs, &output, (uintptr_t)stages, 3, 16 * 16);
             REQUIRE(job > 0 && output && state.queue_submits == submits + 1 && state.pipeline_dispatches == 5);
             const struct gpu_submission *s = (const struct gpu_submission *)(uintptr_t)job;
             const struct object *command = &state.objects[ID(s->recording.command)];
@@ -2776,6 +2785,10 @@ static void pipeline_chooses_measured_materialization(void) {
 static void pipeline_caps_physical_dispatches(void) {
     const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
     const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
+    const struct linea_gpu_kernel widen = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_I64 | LINEA_GPU_KERNEL_BINDING_WIDTHS | UINT64_C(0x0008040400000000)};
+    const struct linea_gpu_kernel narrow = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_I64 | LINEA_GPU_KERNEL_BINDING_WIDTHS | UINT64_C(0x0004080800000000)};
     unsigned long stages[LINEA_GPU_PIPELINE_BATCH_LIMIT][9] = {0};
     for (unsigned i = 0; i < LINEA_GPU_PIPELINE_BATCH_LIMIT; ++i) {
         stages[i][0] = 2;
@@ -2784,6 +2797,7 @@ static void pipeline_caps_physical_dispatches(void) {
         stages[i][8] = (uintptr_t)&reduce;
     }
     reset();
+    state.int64 = VK_TRUE;
     state.map_batch = state.inspect_pipeline = 1;
     state.plan_clock = 1;
     state.regular_ns = 100;
@@ -2792,22 +2806,42 @@ static void pipeline_caps_physical_dispatches(void) {
      * and must never become an execution sample or reach the queue. */
     for (unsigned i = 0; i < 3; ++i) {
         unsigned long output = 0;
-        long job = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, LINEA_GPU_PIPELINE_BATCH_LIMIT, 1);
+        long job = submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, LINEA_GPU_PIPELINE_BATCH_LIMIT, 1);
         REQUIRE(job > 0 && output && state.pipeline_dispatches == LINEA_GPU_PIPELINE_BATCH_LIMIT);
         REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
         linea_gpu_submission_drop((unsigned long)job);
         linea_gpu_buffer_drop(output);
     }
-    /* A required materialization can still run in shorter recordings. */
-    for (unsigned i = 0; i < LINEA_GPU_PIPELINE_BATCH_LIMIT; ++i) stages[i][1] = 0;
-    unsigned long output = 0;
-    REQUIRE(linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, LINEA_GPU_PIPELINE_BATCH_LIMIT, 1) == -EAGAIN);
-    REQUIRE(!output && state.queue_submits == 3);
-    long job = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, LINEA_GPU_PIPELINE_BATCH_LIMIT / 2, 1);
-    REQUIRE(job > 0 && output && state.pipeline_dispatches == LINEA_GPU_PIPELINE_BATCH_LIMIT);
-    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
-    linea_gpu_submission_drop((unsigned long)job);
+    /* A required final materialization needs two dispatches. The maximum
+     * fitting prefix leaves one physical slot free instead of losing half
+     * the logical stages or recording just one half of the reduction. */
+    const unsigned prefix = LINEA_GPU_PIPELINE_BATCH_LIMIT - 1;
+    for (unsigned i = 0; i < prefix; ++i) {
+        stages[i][0] = 0;
+        stages[i][1] = (uintptr_t)&map;
+        stages[i][7] = stages[i][8] = 0;
+    }
+    stages[prefix - 1][1] = (uintptr_t)&widen;
+    stages[prefix][1] = 0;
+    stages[prefix][7] = (uintptr_t)&narrow;
+    unsigned long output = ULONG_MAX, output_bytes = ULONG_MAX, offered = LINEA_GPU_PIPELINE_BATCH_LIMIT;
+    inject("QueueSubmit", 1);
+    REQUIRE(linea_gpu_pipeline_batch(0, (unsigned long)input, &output, &output_bytes, (uintptr_t)stages, &offered, 1) == -ENOMEM);
+    REQUIRE(state.queue_submits == 3 && offered == LINEA_GPU_PIPELINE_BATCH_LIMIT &&
+            output == ULONG_MAX && output_bytes == ULONG_MAX);
+    state.fail_name = NULL;
+    long job = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, &output_bytes, (uintptr_t)stages, &offered, 1);
+    REQUIRE(job > 0 && output && state.queue_submits == 4 && state.pipeline_dispatches == prefix);
+    REQUIRE(offered == prefix && output_bytes == sizeof(uint64_t));
+    unsigned long reduced = 0, reduced_bytes = 0, remainder = LINEA_GPU_PIPELINE_BATCH_LIMIT - offered;
+    long tail = linea_gpu_pipeline_batch((unsigned long)job, output, &reduced, &reduced_bytes,
+        (uintptr_t)&stages[offered], &remainder, 1);
+    REQUIRE(tail > 0 && reduced && state.queue_submits == 5 && state.pipeline_dispatches == 2);
+    REQUIRE(remainder == 1 && reduced_bytes == sizeof(uint32_t));
+    REQUIRE(linea_gpu_wait((unsigned long)tail) == 0);
+    linea_gpu_submission_drop((unsigned long)tail);
     linea_gpu_buffer_drop(output);
+    linea_gpu_buffer_drop(reduced);
     owners(d, input, 0, 0);
     clean();
 }
@@ -2826,7 +2860,7 @@ static void pipeline_output_refusal_releases_measurement(void) {
     long input = linea_gpu_arena_buffer_new((unsigned long)arena, sizeof(uint32_t));
     REQUIRE(input > 0);
     unsigned long output = ULONG_MAX;
-    REQUIRE(linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, 1, 1) == -ENOMEM);
+    REQUIRE(submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, 1, 1) == -ENOMEM);
     REQUIRE(output == ULONG_MAX && state.queue_submits == 0);
     REQUIRE(!((struct gpu_device *)(uintptr_t)d)->execution_sample);
     linea_gpu_arena_drop((unsigned long)arena);
@@ -2842,7 +2876,7 @@ static long submit_scratch_batch(long input, unsigned long *output, unsigned len
         {0, (uintptr_t)&kernel, 0, 0, 0, 0, 0, 0, 0},
     };
     REQUIRE(length == 2 || length == 3);
-    return linea_gpu_pipeline_batch(0, (unsigned long)input, output, (uintptr_t)stages, length, count);
+    return submit_test_pipeline(0, (unsigned long)input, output, (uintptr_t)stages, length, count);
 }
 
 static void scratch_pool_does_not_reuse_pending_buffers(void) {
@@ -3016,12 +3050,12 @@ static void scratch_refusal_preserves_tight_arena(void) {
     const unsigned long cursor = owner->current->cursor;
     unsigned long output = ULONG_MAX;
     state.requirement_extra = batch_scratch_limit;
-    REQUIRE(linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, 2, 1) == -EAGAIN);
+    REQUIRE(submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, 2, 1) == -EAGAIN);
     REQUIRE(output == ULONG_MAX && state.queue_submits == 0);
     REQUIRE(owner->current->cursor == cursor);
     state.requirement_extra = 0;
 
-    long job = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, (uintptr_t)stages, 1, 1);
+    long job = submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, 1, 1);
     REQUIRE(job > 0 && output != ULONG_MAX);
     REQUIRE(((struct gpu_buffer *)(uintptr_t)output)->arena == owner);
     REQUIRE(owner->current->cursor == cursor + 64);
@@ -3045,26 +3079,26 @@ static void map_batch_rejection_preserves_predecessor(void) {
         const unsigned first_fence = ID(((struct gpu_submission *)(uintptr_t)first)->recording.fence);
         state.map_batch = 1;
         state.requirement_extra = batch_scratch_limit;
-        REQUIRE(linea_gpu_pipeline_batch((unsigned long)first, (unsigned long)middle, &output,
+        REQUIRE(submit_test_pipeline((unsigned long)first, (unsigned long)middle, &output,
             (uintptr_t)stages, 3, 1) == -EAGAIN);
         REQUIRE(state.queue_submits == 1 && ((struct gpu_device *)(uintptr_t)d)->batch_scratch_bytes == 0);
         state.requirement_extra = 0;
         inject("AllocateMemory", 2);
-        REQUIRE(linea_gpu_pipeline_batch((unsigned long)first, (unsigned long)middle, &output,
+        REQUIRE(submit_test_pipeline((unsigned long)first, (unsigned long)middle, &output,
             (uintptr_t)stages, 3, 1) == -ENOMEM);
         REQUIRE(((struct gpu_device *)(uintptr_t)d)->batch_scratch_bytes == 0);
         inject("QueueSubmit", 1);
-        REQUIRE(linea_gpu_pipeline_batch((unsigned long)first, (unsigned long)middle, &output,
+        REQUIRE(submit_test_pipeline((unsigned long)first, (unsigned long)middle, &output,
             (uintptr_t)stages, 3, 1) == -ENOMEM);
         REQUIRE(state.queue_submits == 1 && ((struct gpu_device *)(uintptr_t)d)->batch_scratch_bytes == 0);
         REQUIRE(output == ULONG_MAX);
         state.fail_name = NULL;
-        long batch = linea_gpu_pipeline_batch((unsigned long)first, (unsigned long)middle, &output,
+        long batch = submit_test_pipeline((unsigned long)first, (unsigned long)middle, &output,
             (uintptr_t)stages, 3, 1);
         REQUIRE(batch > 0 && output != ULONG_MAX && state.queue_submits == 2 && state.thread_calls == 1);
         const unsigned batch_fence = ID(((struct gpu_submission *)(uintptr_t)batch)->recording.fence);
         unsigned long empty = 0;
-        long tail = linea_gpu_pipeline_batch((unsigned long)batch, output, &empty,
+        long tail = submit_test_pipeline((unsigned long)batch, output, &empty,
             (uintptr_t)stages, 3, 0);
         REQUIRE(tail > 0 && empty && state.queue_submits == 2 && state.thread_calls == 1);
         linea_gpu_buffer_drop(output);

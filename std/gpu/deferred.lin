@@ -41,7 +41,7 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Defer
             stages.release()
             return .Err(.UnsupportedFunction)
         }
-        let stage: mem.GpuStage[B] = mem.GpuStage.zip(kernel, borrow (*right.storage()).buffer, mem.gpu_size[T](), mem.gpu_size[V]())
+        let stage: mem.GpuStage[B] = mem.GpuStage.zip(kernel, borrow (*right.storage()).buffer, mem.gpu_size[T]())
         .Ok(.{ source, shape, stages = append_stage(stages, stage)? })
     }
 
@@ -60,7 +60,7 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Defer
             stages.release()
             return .Err(.UnsupportedFunction)
         }
-        let stage: mem.GpuStage[B] = mem.GpuStage.reduce(kernel, mapper, reducer, mem.gpu_bits(initial), mem.gpu_size[T](), mem.gpu_size[V]())
+        let stage: mem.GpuStage[B] = mem.GpuStage.reduce(kernel, mapper, reducer, mem.gpu_bits(initial), mem.gpu_size[T]())
         .Ok(.{ source, shape = [], stages = append_stage(stages, stage)? })
     }
 
@@ -74,13 +74,17 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Defer
         var offset = length
         while offset < all.length() {
             var count = batch_length(all.length() - offset)
-            while !batch_result(&job.try_next_pipeline(all.subspan(start: offset, count: count).unwrap()))? {
+            while true {
+                let accepted = batch_result(&job.try_next_pipeline(all.subspan(start: offset, count: count).unwrap()))?
+                if accepted != 0 {
+                    offset += accepted
+                    break
+                }
                 if count == 1 {
                     return .Err(runtime_error(mem.gpu_batch_retry))
                 }
                 count /= 2
             }
-            offset += count
         }
         .Ok(.{ job, shape, inputs = .{} })
     }
@@ -108,7 +112,7 @@ impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator] Deferred[B, T, 2, A] {
             stages.release()
             return .Err(.UnsupportedFunction)
         }
-        let stage: mem.GpuStage[B] = mem.GpuStage.matrix(kernel, borrow (*right.storage()).buffer, [rows, inner, columns], mem.gpu_size[T](), mem.gpu_size[V]())
+        let stage: mem.GpuStage[B] = mem.GpuStage.matrix(kernel, borrow (*right.storage()).buffer, [rows, inner, columns], mem.gpu_size[T]())
         .Ok(.{ source, shape, stages = append_stage(stages, stage)? })
     }
 }
@@ -154,7 +158,7 @@ fn deferred_map[B: mem.GpuResidentBuffer, F: PendingMapBody](body: F) -> Result[
     if !kernel.is_available() {
         return .Err(.UnsupportedFunction)
     }
-    .Ok(mem.GpuStage.map(kernel, selected.uses_uniform, selected.uniform, mem.gpu_size[F.Input](), mem.gpu_size[F.Output]()))
+    .Ok(mem.GpuStage.map(kernel, selected.uses_uniform, selected.uniform, mem.gpu_size[F.Input]()))
 }
 
 fn reduction_identity[T: Element + Owned](value: T) -> T where carries() {
@@ -174,7 +178,7 @@ fn start_batch[B: mem.GpuResidentBuffer](source: B, stages: mem.Slice[mem.GpuSta
     while length > 1 {
         let first = mem.GpuJob.start_pipeline(source, stages.subspan(start: 0, count: length).unwrap())
         match first {
-            Ok(job) => return .Ok((job, length)),
+            Ok(batch) => return .Ok(batch),
             Err(code) => if code != mem.gpu_batch_retry {
                 return .Err(runtime_error(code))
             },
@@ -182,12 +186,12 @@ fn start_batch[B: mem.GpuResidentBuffer](source: B, stages: mem.Slice[mem.GpuSta
         length /= 2
     }
     match mem.GpuJob.start_pipeline(source, stages.subspan(start: 0, count: 1).unwrap()) {
-        Ok(job) => .Ok((job, UInt64(1))),
+        Ok(batch) => .Ok(batch),
         Err(code) => .Err(runtime_error(code)),
     }
 }
 
-fn batch_result(sink result: Result[Bool, Int64]) -> Result[Bool, GpuError] {
+fn batch_result(sink result: Result[UInt64, Int64]) -> Result[UInt64, GpuError] {
     match result {
         Ok(accepted) => .Ok(accepted),
         Err(code) => .Err(runtime_error(code)),

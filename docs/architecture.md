@@ -3356,8 +3356,12 @@ private scratch buffers for reuse. Idle buffers hold no device reference.
 Active and idle scratch share one budget charged at their actual Vulkan
 allocation sizes. The runtime evicts idle scratch before refusing a request
 for capacity. The library then tries a shorter recording, down to the
-ordinary one-stage path. The recording retains its pipelines and scratch
-until settlement and copies the host stage descriptions before returning.
+ordinary one-stage path. The runtime picks the longest prefix of complete
+logical stages that fits the ordinary recording's dispatch limit and
+returns the accepted length and byte extent together. A stage that expands
+into multiple dispatches stays within one recording. The recording retains
+its pipelines and scratch until settlement and copies the host stage
+descriptions before returning.
 A reduction stage changes the logical extent to one. When both forms are
 admitted, the device planner compares complete recordings with the mapper
 inside the ordered reduction and with a separate parallel map. The compiler

@@ -1,6 +1,6 @@
 import std.mem.address
 
-extern fn linea_gpu_pipeline_batch(predecessor: UInt64, input: UInt64, inout output: UInt64, stages_at: UInt64, stage_count: UInt64, count: UInt64) -> Int64
+extern fn linea_gpu_pipeline_batch(predecessor: UInt64, input: UInt64, inout output: UInt64, inout output_bytes: UInt64, stages_at: UInt64, inout stage_count: UInt64, count: UInt64) -> Int64
 
 @copyable
 enum GpuStageKind {
@@ -19,7 +19,6 @@ struct GpuStage[B: GpuResidentBuffer] {
     kernel: GpuKernel,
     scalar_bits: UInt64,
     input_bytes: UInt64,
-    output_bytes: UInt64,
     mapper: GpuKernel,
     reducer: GpuKernel,
     right: Option[borrow B],
@@ -27,23 +26,22 @@ struct GpuStage[B: GpuResidentBuffer] {
 }
 
 impl[B: GpuResidentBuffer] GpuStage[B] {
-    internal fn map(kernel: GpuKernel, uses_uniform: Bool, uniform: Float32, input_bytes: UInt64, output_bytes: UInt64) -> Self where carries() {
+    internal fn map(kernel: GpuKernel, uses_uniform: Bool, uniform: Float32, input_bytes: UInt64) -> Self where carries() {
         let kind: GpuStageKind = if uses_uniform {
             .Uniform
         } else {
             .Map
         }
-        .{ kind, kernel = copy(kernel), scalar_bits = UInt64(uniform.to_bits()), input_bytes, output_bytes, mapper = GpuKernel.none(), reducer = GpuKernel.none(), right = .None, dimensions = [0, 0, 0] }
+        .{ kind, kernel = copy(kernel), scalar_bits = UInt64(uniform.to_bits()), input_bytes, mapper = GpuKernel.none(), reducer = GpuKernel.none(), right = .None, dimensions = [0, 0, 0] }
     }
 
-    internal fn reduce(kernel: GpuKernel, mapper: GpuKernel, reducer: GpuKernel, scalar_bits: UInt64, input_bytes: UInt64, output_bytes: UInt64) -> Self where carries() {
+    internal fn reduce(kernel: GpuKernel, mapper: GpuKernel, reducer: GpuKernel, scalar_bits: UInt64, input_bytes: UInt64) -> Self where carries() {
         let materialized = mapper.is_available() && reducer.is_available()
         .{
             kind = .Reduce,
             kernel = copy(kernel),
             scalar_bits,
             input_bytes,
-            output_bytes,
             mapper = if materialized {
                 copy(mapper)
             } else {
@@ -59,34 +57,33 @@ impl[B: GpuResidentBuffer] GpuStage[B] {
         }
     }
 
-    internal fn zip(kernel: GpuKernel, right: borrow B, input_bytes: UInt64, output_bytes: UInt64) -> Self where carries(.right: right) {
-        .{ kind = .Zip, kernel = copy(kernel), scalar_bits = 0, input_bytes, output_bytes, mapper = GpuKernel.none(), reducer = GpuKernel.none(), right = .Some(copy(right)), dimensions = [0, 0, 0] }
+    internal fn zip(kernel: GpuKernel, right: borrow B, input_bytes: UInt64) -> Self where carries(.right: right) {
+        .{ kind = .Zip, kernel = copy(kernel), scalar_bits = 0, input_bytes, mapper = GpuKernel.none(), reducer = GpuKernel.none(), right = .Some(copy(right)), dimensions = [0, 0, 0] }
     }
 
-    internal fn matrix(kernel: GpuKernel, right: borrow B, dimensions: [UInt64; 3], input_bytes: UInt64, output_bytes: UInt64) -> Self where carries(.right: right) {
-        .{ kind = .Matrix, kernel = copy(kernel), scalar_bits = 0, input_bytes, output_bytes, mapper = GpuKernel.none(), reducer = GpuKernel.none(), right = .Some(copy(right)), dimensions = copy(dimensions) }
+    internal fn matrix(kernel: GpuKernel, right: borrow B, dimensions: [UInt64; 3], input_bytes: UInt64) -> Self where carries(.right: right) {
+        .{ kind = .Matrix, kernel = copy(kernel), scalar_bits = 0, input_bytes, mapper = GpuKernel.none(), reducer = GpuKernel.none(), right = .Some(copy(right)), dimensions = copy(dimensions) }
     }
 }
 
 impl[B: GpuResidentBuffer] Release for GpuStage[B] {
     fn release(sink self: Self) {
-        let GpuStage { kind: _, kernel: _, scalar_bits: _, input_bytes: _, output_bytes: _, mapper: _, reducer: _, right: _, dimensions: _ } = self
+        let GpuStage { kind: _, kernel: _, scalar_bits: _, input_bytes: _, mapper: _, reducer: _, right: _, dimensions: _ } = self
     }
 }
 
 internal let gpu_pipeline_batch_limit: UInt64 = 16
 
-// A scratch or recording capacity refusal before queue acceptance permits a shorter batch.
+// Scratch capacity can refuse a prefix before queue acceptance.
 internal let gpu_batch_retry: Int64 = -11
 
 let gpu_stage_words: UInt64 = 9
 
-fn submit_gpu_pipeline[B: GpuResidentBuffer](input: B, predecessor: UInt64, stages: Slice[GpuStage[B]]) -> Result[GpuJob[B], Int64] where carries(.Ok: input) {
+fn submit_gpu_pipeline[B: GpuResidentBuffer](input: B, predecessor: UInt64, stages: Slice[GpuStage[B]]) -> Result[(GpuJob[B], UInt64), Int64] where carries(.Ok: input) {
     if stages.length() == 0 || stages.length() > gpu_pipeline_batch_limit {
         return .Err(-22)
     }
     let count = input.resident_bytes() / stages[0].input_bytes
-    var result_count = count
     var words: [UInt64; gpu_pipeline_batch_limit * gpu_stage_words] = filled(0)
     for index in UInt64(0)..stages.length() {
         let stage = borrow stages[index]
@@ -94,15 +91,9 @@ fn submit_gpu_pipeline[B: GpuResidentBuffer](input: B, predecessor: UInt64, stag
         let kind = match stage.kind {
             Map => UInt64(0),
             Uniform => 1,
-            Reduce => {
-                result_count = 1
-                2
-            },
+            Reduce => 2,
             Zip => 3,
-            Matrix => {
-                result_count = stage.dimensions[0] * stage.dimensions[2]
-                4
-            },
+            Matrix => 4,
         }
         words[offset] = kind
         words[offset + 1] = stage.kernel.handle
@@ -117,30 +108,28 @@ fn submit_gpu_pipeline[B: GpuResidentBuffer](input: B, predecessor: UInt64, stag
         words[offset + 7] = stage.mapper.handle
         words[offset + 8] = stage.reducer.handle
     }
-    let output_width = stages[stages.length() - 1].output_bytes
-    if result_count > UInt64.max / output_width {
-        return .Err(-75)
-    }
     var identity = UInt64(0)
-    let submitted = linea_gpu_pipeline_batch(predecessor, gpu_identity(input), &identity, address.raw(slice_address(words.as_slice())), stages.length(), count)
+    var output_bytes = UInt64(0)
+    var accepted = stages.length()
+    let submitted = linea_gpu_pipeline_batch(predecessor, gpu_identity(input), &identity, &output_bytes, address.raw(slice_address(words.as_slice())), &accepted, count)
     if submitted < 0 {
         return .Err(submitted)
     }
-    let output = input.batch_result(.{ seal = 0 }, .{ handle = identity }, result_count * output_width)
-    .Ok(.{ handle = UInt64(submitted), output })
+    let output = input.batch_result(.{ seal = 0 }, .{ handle = identity }, output_bytes)
+    .Ok((GpuJob[B] { handle = UInt64(submitted), output }, accepted))
 }
 
 impl[B: GpuResidentBuffer] GpuJob[B] {
-    internal fn start_pipeline(input: B, stages: Slice[GpuStage[B]]) -> Result[Self, Int64] where carries(.Ok: input) {
+    internal fn start_pipeline(input: B, stages: Slice[GpuStage[B]]) -> Result[(Self, UInt64), Int64] where carries(.Ok: input) {
         submit_gpu_pipeline(input, 0, stages)
     }
 
-    internal fn try_next_pipeline(inout self: Self, stages: Slice[GpuStage[B]]) -> Result[Bool, Int64] {
-        let next = match submit_gpu_pipeline(self.output, self.handle, stages) {
-            Ok(job) => job,
+    internal fn try_next_pipeline(inout self: Self, stages: Slice[GpuStage[B]]) -> Result[UInt64, Int64] {
+        let (next, accepted) = match submit_gpu_pipeline(self.output, self.handle, stages) {
+            Ok(batch) => batch,
             Err(code) => {
                 if code == gpu_batch_retry {
-                    return .Ok(false)
+                    return .Ok(0)
                 }
                 return .Err(code)
             },
@@ -148,6 +137,6 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         let GpuJob { handle: _, output: previous } = self
         self = next
         previous.release()
-        .Ok(true)
+        .Ok(accepted)
     }
 }
