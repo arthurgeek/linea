@@ -13,14 +13,14 @@ fn double(value: UInt8) -> UInt8 {
 fn main() -> UInt8 {
     let port = "8080".parse[UInt16]().unwrap()
 //                          ^ type.builtin
-    let _empty = nothing[Point]()
-//               ^ function
-//                       ^ type
-    let _pair = nothing[[UInt8; 2]]()
-//                        ^ type.builtin
-    let _make = pair[UInt8, Bool]
+    let empty = nothing[Point]()
 //              ^ function
-//                   ^ type.builtin
+//                      ^ type
+    let pair = nothing[[UInt8; 2]]()
+//                       ^ type.builtin
+    let make = pair[UInt8, Bool]
+//             ^ function
+//                  ^ type.builtin
     let steps = [double, double]
     let at = 1
     let doubled = steps[at](5)

@@ -86,8 +86,8 @@ Qualified trait references
 trait Child: protocol.Parent {}
 template impl protocol.Marker {}
 impl protocol.Parent for Item {}
-fn accepts[T: protocol.Parent](read _value: T) {}
-fn open(read _item: Item) where Item: protocol.Parent {}
+fn accepts[T: protocol.Parent](read value: T) {}
+fn open(read item: Item) where Item: protocol.Parent {}
 @derive(protocol.Marker)
 struct Item {}
 

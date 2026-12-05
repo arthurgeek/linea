@@ -238,7 +238,7 @@ An implementation may be written for a tuple
 ==================
 
 impl[A, B] Show for (A, B) {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
         1
     }
 }
