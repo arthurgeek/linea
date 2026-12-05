@@ -136,7 +136,11 @@ fn main() -> UInt8 {
     let axis: @simd [Float32; 64] = input
     if bad_seed_before || bad_seed_after {
         let leaked = checked_seed(axis, -1.0, bad_seed_before)
-        return if leaked[63] == 3.0 { 10 } else { 11 }
+        return if leaked[63] == 3.0 {
+            10
+        } else {
+            11
+        }
     }
     let limit = if short || short_full || bad_after || bad_intervening {
         UInt64(36)
