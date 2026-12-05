@@ -23,7 +23,7 @@ const test_library = @import("../driver/test_library.zig");
 /// check replaces them.
 pub const Analysis = struct {
     arena: std.heap.ArenaAllocator,
-    /// Owned paths and text for reached input files; the library is static.
+    /// Owned input paths and text; the bundled library is static.
     source_arena: std.heap.ArenaAllocator,
     /// Every file the check read, with the source its spans index.
     table: FileTable,
@@ -53,9 +53,9 @@ pub const Analysis = struct {
 
     /// The checked library the analysis resumed from, the entry and the
     /// module checked as the entry, the disk an embedded file is read from,
-    /// and the remaining inputs for a recheck: manifests, embedded files and
-    /// the paths of unread sources in a partial load. Copied into
-    /// `source_arena`.
+    /// and the remaining inputs for a recheck: manifests, embedded files,
+    /// supplied buffers the check did not reach, and paths whose text is
+    /// still on disk. Copied into `source_arena`.
     pub const MadeFrom = struct {
         library: *const loader.CheckedLibrary,
         entry: []const u8,
@@ -121,10 +121,10 @@ pub const FileIdentities = struct {
 
 /// Loads and checks a module the editor is looking at.
 ///
-/// Reached sources are copied into their own arena, so what the caller
-/// supplied may be freed the moment this returns: a diagnostic's span indexes
-/// the bytes it was reported against, and an `Analysis` that pointed at a
-/// caller's buffer would answer about text the editor has since replaced.
+/// Input buffers are copied into their own arena, so what the caller
+/// supplied may be freed the moment this returns. A diagnostic's span indexes
+/// the bytes it was reported against, and a recheck may reach buffers the
+/// original check skipped.
 ///
 /// The library is checked once for a session and each module resumes from it,
 /// so an edit costs a check of the module rather than of the library as well.
@@ -187,8 +187,7 @@ fn analyze(
     // Loading through the checked library falls back to an ordinary load
     // where the program cannot resume from it, such as the library itself.
     // Copying what it reached means the library loads the module twice, once
-    // borrowed to decide whether it can resume and once copying: copying
-    // first would copy files the module never reaches.
+    // borrowed to decide whether it can resume and once copying.
     const z_load = tracy.beginZone(@src(), "load");
     const source_program = try a.create(Program);
     const ownership: loader.MemoryOwnership = if (embeds_from) |io|
@@ -231,24 +230,24 @@ fn analyze(
         for (m.files) |f| library_files[f.index()] = m.root == .standard;
     }
 
-    // A recheck must still know the root has sources it did not read. Keep
-    // their paths without copying their contents.
+    // A recheck can reach additional files in any root. Reuse the text in
+    // the file table for sources it already holds and preserve the original
+    // inputs for the rest. Deferred sources still carry only their paths.
     var reached: std.StringHashMapUnmanaged(void) = .empty;
     defer reached.deinit(gpa);
-    if (!program.primary_scope_complete) {
-        var source_files = publish.files(&program);
-        while (source_files.next()) |file| try reached.put(gpa, table.get(file).path, {});
-    }
+    var source_files = publish.files(&program);
+    while (source_files.next()) |file| try reached.put(gpa, table.get(file).path, {});
 
     const kept = source_arena.allocator();
     var extras: std.ArrayList(loader.InMemoryFile) = .empty;
     for (files) |f| {
-        if (std.mem.endsWith(u8, f.path, ".lin")) {
-            if (program.primary_scope_complete or reached.contains(f.path)) continue;
-            try extras.append(kept, .{ .path = try kept.dupe(u8, f.path), .text = "", .deferred = true });
-        } else {
-            try extras.append(kept, .{ .path = try kept.dupe(u8, f.path), .text = try kept.dupe(u8, f.text), .identity = try kept.dupe(u8, f.identity), .deferred = f.deferred });
-        }
+        if (std.mem.endsWith(u8, f.path, ".lin") and reached.contains(f.path)) continue;
+        try extras.append(kept, .{
+            .path = try kept.dupe(u8, f.path),
+            .text = try kept.dupe(u8, f.text),
+            .identity = try kept.dupe(u8, f.identity),
+            .deferred = f.deferred,
+        });
     }
     // Allocate through `kept` before the result copies `source_arena`: an
     // allocation after the copy would grow only the local arena, which
@@ -277,9 +276,8 @@ fn analyze(
 }
 
 /// The analysis of `checked`'s program with each of its own sources as
-/// `sources` holds it: the same library, entry, module and other inputs, so
-/// what differs is what the sources changed. A source `sources` leaves out
-/// keeps the text it was checked with.
+/// `sources` holds it, using the same library, entry and module. An input
+/// `sources` leaves out keeps its retained text or its deferred disk lookup.
 pub fn rechecked(gpa: std.mem.Allocator, checked: *const Analysis, sources: []const loader.InMemoryFile) !Analysis {
     var inputs: std.ArrayList(loader.InMemoryFile) = .empty;
     defer inputs.deinit(gpa);
@@ -315,27 +313,104 @@ test "rechecking a partial root does not diagnose an internal name with an unloa
     try testing.expect(!after.sink.hasErrors());
 }
 
-test "unrelated source payloads do not increase analysis allocation" {
+test "rechecking a newly introduced import in a virtual project uses the supplied dependency" {
+    const gpa = testing.allocator;
+    const dep_path = "workspace/library/feature/feature.lin";
+    const dep_text = "pub fn answer() -> UInt8 { 7 }\n";
+    var inputs = std.heap.ArenaAllocator.init(gpa);
+    defer inputs.deinit();
+    const input = inputs.allocator();
+    var checked = try of(gpa, gpa, test_library.get(), &.{
+        .{ .path = "workspace/app/linea.json", .text = "{ \"dependencies\": { \"lib\": { \"path\": \"../library\" } } }" },
+        .{ .path = "workspace/app/main.lin", .text = "fn main() -> UInt8 { 0 }\n" },
+        .{ .path = "workspace/library/linea.json", .text = "{ \"kind\": \"library\", \"name\": \"lib\" }" },
+        .{ .path = try input.dupe(u8, dep_path), .text = try input.dupe(u8, dep_text) },
+    }, "workspace/app");
+    defer checked.deinit();
+    _ = inputs.reset(.free_all);
+    try testing.expect(!checked.sink.hasErrors());
+    try testing.expect(checked.program.primary_scope_complete);
+    try testing.expect(checked.fileNamed(dep_path) == null);
+
+    var after = try rechecked(gpa, &checked, &.{
+        .{ .path = "workspace/app/main.lin", .text = "import lib.feature\nfn main() -> UInt8 { feature.answer() }\n" },
+    });
+    defer after.deinit();
+    try testing.expect(!after.sink.hasErrors());
+    try testing.expectEqualStrings(dep_text, after.table.get(after.fileNamed(dep_path).?).text);
+}
+
+test "rechecking a newly introduced import uses the unsaved buffer and reads deferred sources" {
+    const gpa = testing.allocator;
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const path_allocator = paths.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const open_text = "pub fn unsaved() -> UInt8 { 7 }\n";
+    const disk_text = "pub fn saved() -> UInt8 { 3 }\n";
+    try tmp.dir.createDirPath(io, "overlay");
+    try tmp.dir.createDirPath(io, "closed");
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/overlay.lin", .data = "pub fn old() -> UInt8 { 0 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "closed/closed.lin", .data = disk_text });
+    const root = try std.fmt.allocPrint(path_allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const main_path = try std.fs.path.join(path_allocator, &.{ root, "main.lin" });
+    const open_path = try std.fs.path.join(path_allocator, &.{ root, "overlay/overlay.lin" });
+    const disk_path = try std.fs.path.join(path_allocator, &.{ root, "closed/closed.lin" });
+    var checked = try onDisk(gpa, gpa, test_library.get(), &.{
+        .{ .path = main_path, .text = "fn main() -> UInt8 { 0 }\n" },
+        .{ .path = open_path, .text = open_text },
+        .{ .path = disk_path, .text = "", .deferred = true },
+    }, root, null, io);
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    try testing.expect(checked.fileNamed(open_path) == null);
+    try testing.expect(checked.fileNamed(disk_path) == null);
+
+    var after = try rechecked(gpa, &checked, &.{
+        .{ .path = main_path, .text = "import overlay\nimport closed\nfn main() -> UInt8 { overlay.unsaved() + closed.saved() }\n" },
+    });
+    defer after.deinit();
+    try testing.expect(!after.sink.hasErrors());
+    try testing.expectEqualStrings(open_text, after.table.get(after.fileNamed(open_path).?).text);
+    try testing.expectEqualStrings(disk_text, after.table.get(after.fileNamed(disk_path).?).text);
+}
+
+test "unrelated source payloads left on disk do not increase analysis allocation" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "unrelated");
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(root);
+    const main_path = try std.fs.path.join(gpa, &.{ root, "main.lin" });
+    defer gpa.free(main_path);
+    const unrelated_path = try std.fs.path.join(gpa, &.{ root, "unrelated/payload.lin" });
+    defer gpa.free(unrelated_path);
+
     const sizes = [_]usize{ 0, 64 << 10, 256 << 10, 1 << 20 };
     var allocated: [sizes.len]usize = undefined;
     const text = "fn main() -> UInt8 { 0 }\n";
     for (sizes, 0..) |size, i| {
-        const unrelated = try testing.allocator.alloc(u8, size);
-        defer testing.allocator.free(unrelated);
+        const unrelated = try gpa.alloc(u8, size);
+        defer gpa.free(unrelated);
         @memset(unrelated, 'x');
-        var counting = testing.FailingAllocator.init(testing.allocator, .{});
+        try tmp.dir.writeFile(io, .{ .sub_path = "unrelated/payload.lin", .data = unrelated });
+        var counting = testing.FailingAllocator.init(gpa, .{});
         var source_bytes: usize = 0;
         {
-            var checked = try of(counting.allocator(), counting.allocator(), test_library.get(), &.{
-                .{ .path = "app/main.lin", .text = text },
-                .{ .path = "app/unrelated/payload.lin", .text = unrelated },
-            }, "app");
+            var checked = try onDisk(counting.allocator(), counting.allocator(), test_library.get(), &.{
+                .{ .path = main_path, .text = text },
+                .{ .path = unrelated_path, .text = "", .deferred = true },
+            }, root, null, io);
             defer checked.deinit();
             try testing.expect(!checked.sink.hasErrors());
             for (0..checked.table.count()) |file| {
                 if (checked.library[file]) continue;
                 const source = checked.table.get(.from(file));
-                try testing.expectEqualStrings("app/main.lin", source.path);
+                try testing.expectEqualStrings(main_path, source.path);
                 source_bytes += source.text.len;
             }
             try testing.expectEqual(text.len, source_bytes);
