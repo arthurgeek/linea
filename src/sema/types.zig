@@ -7816,12 +7816,17 @@ pub const Typing = struct {
     }
 
     pub fn isIntegerWithin(self: *const Typing, owner: DeclId, t: TypeId) bool {
+        return isIntegerIn(self.pool, &self.contextual_constraints, owner, t);
+    }
+
+    fn isIntegerIn(pool: []const Type, constraints: *const ContextualConstraints, owner: DeclId, t: TypeId) bool {
         if (t.integerInfo() != null) return true;
         // An integer literal whose type no use has settled yet is an integer
         // whichever type it settles on.
-        if (self.get(t) == .open_integer) return true;
-        if (self.get(t) == .parameter and self.get(t).parameter.integer) return true;
-        return self.contextual_constraints.requiresInteger(owner, t);
+        const descriptor = pool[@intFromEnum(t)];
+        if (descriptor == .open_integer) return true;
+        if (descriptor == .parameter and descriptor.parameter.integer) return true;
+        return constraints.requiresInteger(owner, t);
     }
 
     pub fn representationSourceOwners(self: *const Typing) ?*const RepresentationSourceOwners {
@@ -10130,7 +10135,11 @@ pub const Typing = struct {
     /// covers both `Int64`'s minimum and `UInt64`'s maximum, which is why the
     /// checker folds constants into `i128` rather than the operand type.
     pub fn holds(self: *const Typing, t: TypeId, value: i128) bool {
-        return switch (self.get(t)) {
+        return holdsIn(self.pool, t, value);
+    }
+
+    fn holdsIn(pool: []const Type, t: TypeId, value: i128) bool {
+        return switch (pool[@intFromEnum(t)]) {
             .integer => |i| blk: {
                 const b = TypeId.boundsOf(i.signed, i.bits);
                 break :blk value >= b.min and value <= b.max;
@@ -10152,7 +10161,7 @@ pub const Typing = struct {
             // A refined newtype's domain is its own bounds, not its base's --
             // that is what the clause narrows. An unrefined one admits
             // exactly what its base does, which is what "unrefined" means.
-            .newtype => |n| if (n.refined) value >= n.lo and value <= n.hi else self.holds(n.base, value),
+            .newtype => |n| if (n.refined) value >= n.lo and value <= n.hi else holdsIn(pool, n.base, value),
         };
     }
 
@@ -13834,7 +13843,7 @@ pub const Typing = struct {
         /// checker needs this mid-build, and going through here keeps it from
         /// knowing how the pool is stored.
         pub fn holds(self: *const Builder, t: TypeId, value: i128) bool {
-            return self.view().holds(t, value);
+            return holdsIn(self.pool.items, t, value);
         }
 
         /// The pool as it stands, for the structural questions a `Typing`
@@ -15426,7 +15435,7 @@ pub const Typing = struct {
         }
 
         pub fn isIntegerWithin(self: *const Builder, owner: DeclId, t: TypeId) bool {
-            return self.view().isIntegerWithin(owner, t);
+            return isIntegerIn(self.pool.items, &self.contextual_constraints, owner, t);
         }
 
         pub fn meetsCapabilityWithin(self: *Builder, owner: DeclId, t: TypeId, requirement: CapabilityRequirement) std.mem.Allocator.Error!bool {
