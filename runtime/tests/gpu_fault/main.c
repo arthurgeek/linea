@@ -946,6 +946,60 @@ static void matrix_backs_off_failed_preparation(void) {
     clean();
 }
 
+static void matrix_overlapping_preparation_recovers(void) {
+    reset();
+    enable_classified_image();
+    state.plan_clock = 1;
+    state.regular_ns = 100; state.classified_ns = 50;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    long d = device(), scratch = buffer(d);
+    long input = linea_gpu_buffer_new((unsigned long)d, bytes);
+    long output = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(input > 0 && output > 0);
+    for (unsigned trial = 0; trial < matrix_plan_trials; ++trial)
+        measured_matrix(input, input, output, 16, 16, 16, (trial % 2) * 2);
+
+    state.selective_completion = 1;
+    state.dispatched_x = 1;
+    long pending = linea_gpu_submit((unsigned long)input, (unsigned long)scratch,
+        image_words, sizeof(image_words), 1);
+    REQUIRE(pending > 0);
+    const unsigned pending_fence = ID(((struct gpu_submission *)(uintptr_t)pending)->recording.fence);
+    inject("AllocateMemory", 0);
+    state.dispatched_x = 4;
+    unsigned tiled = 0;
+    for (unsigned i = 0; i < 144; ++i) {
+        if (i == 64) {
+            REQUIRE(state.named_calls <= 8);
+            state.fail_name = NULL;
+        }
+        const unsigned indirect = state.indirect_calls;
+        long job = linea_gpu_matmul((unsigned long)input, (unsigned long)input, (unsigned long)output,
+            (uintptr_t)&matrix_images, 16, 16, 16);
+        REQUIRE(job > 0);
+        struct gpu_submission *submission = (struct gpu_submission *)(uintptr_t)job;
+        REQUIRE(!submission->timing.started);
+        tiled += state.indirect_calls > indirect;
+        lock_state();
+        state.fence_allowed[ID(submission->recording.fence)] = 1;
+        changed();
+        unlock_state();
+        REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+    }
+    REQUIRE(tiled > 16);
+    REQUIRE(state.named_calls > 1);
+    lock_state();
+    state.fence_allowed[pending_fence] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)pending) == 0);
+    linea_gpu_submission_drop((unsigned long)pending);
+    linea_gpu_buffer_drop((unsigned long)scratch);
+    owners(d, input, output, 0);
+    clean();
+}
+
 static void matrix_rejection_does_not_train_shape(void) {
     reset();
     enable_classified_image();
@@ -1890,10 +1944,15 @@ static void workgroup_reconsiders_measured_changes(void) {
     reset();
     state.plan_clock = 1;
     state.max_local_width = 128;
-    state.local_ns[0] = 90; state.local_ns[1] = 60; state.local_ns[2] = 15;
+    state.local_ns[0] = 100; state.local_ns[1] = 4; state.local_ns[2] = 2;
+    state.matrix_pipeline_ns = 40;
     long d = device(), input = buffer(d), output = buffer(d);
     const unsigned widths[] = {64, 32, 128};
-    for (unsigned i = 0; i < 12; ++i) REQUIRE(run_workgroup_job(input, output) == widths[i % 3]);
+    for (unsigned i = 0; i < 12; ++i) {
+        /* Ordinary saves too little to justify fresh setup after warmup. */
+        if (i == 3) state.local_ns[0] = 5;
+        REQUIRE(run_workgroup_job(input, output) == widths[i % 3]);
+    }
     state.local_ns[2] = 70;
     for (unsigned i = 0; i < 36; ++i) REQUIRE(run_workgroup_job(input, output) == 128);
     for (unsigned i = 0; i < 12; ++i) REQUIRE(run_workgroup_job(input, output) == widths[i % 3]);
@@ -1953,6 +2012,35 @@ static void workgroup_screens_unrecoverable_preparation(void) {
     state.local_ns[0] = 90;
     for (unsigned i = 0; i < 3; ++i) (void)run_workgroup_job(input, output);
     REQUIRE(state.named_calls > 1);
+    owners(d, input, output, 0);
+    clean();
+}
+
+static void workgroup_screens_a_late_first_preparation(void) {
+    reset();
+    state.plan_clock = 1;
+    state.max_local_width = 128;
+    state.local_ns[0] = 100; state.local_ns[1] = 5; state.local_ns[2] = 15;
+    state.matrix_pipeline_ns = 40;
+    state.refused_width = 32;
+    long d = device(), input = buffer(d), output = buffer(d);
+    REQUIRE(run_workgroup_job(input, output) == 64);
+    REQUIRE(run_workgroup_job(input, output) == 64);
+    REQUIRE(state.refused_width_attempts == 1);
+
+    /* The refused width is skipped while its rival trains. By its first
+     * possible successful trial, ordinary work no longer repays setup. */
+    state.local_ns[0] = 1;
+    REQUIRE(run_workgroup_job(input, output) == 128);
+    REQUIRE(run_workgroup_job(input, output) == 64);
+    for (unsigned i = 0; i < 20; ++i) (void)run_workgroup_job(input, output);
+    REQUIRE(state.refused_width_attempts == 1);
+
+    state.local_ns[0] = 100;
+    state.refused_width = 0;
+    unsigned recovered = 0;
+    for (unsigned i = 0; i < 20; ++i) recovered += run_workgroup_job(input, output) == 32;
+    REQUIRE(recovered > 4);
     owners(d, input, output, 0);
     clean();
 }
@@ -2618,12 +2706,14 @@ int main(int argc, char **argv) {
     matrix_ready_policy_expires_on_observed_change();
     matrix_revisits_a_faster_classified_path();
     matrix_backs_off_failed_preparation();
+    matrix_overlapping_preparation_recovers();
     matrix_rejection_does_not_train_shape();
     matrix_training_recovers_after_rejections();
     matrix_planning();
     matrix_evidence_across_submissions();
     calibrated_workgroup_width();
     workgroup_screens_unrecoverable_preparation();
+    workgroup_screens_a_late_first_preparation();
     workgroup_reconsiders_measured_changes();
     workgroup_revisits_a_faster_rival();
     workgroup_backs_off_one_failed_width();

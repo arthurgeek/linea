@@ -95,6 +95,7 @@ static const uint32_t workgroup_widths[workgroup_variants] = {gpu_workgroup_widt
 
 struct gpu_execution_preparation {
     unsigned delay, skip;
+    int prepared;
 };
 
 /* The variant order and calibration policy are shared by every kernel
@@ -888,9 +889,9 @@ static uint64_t execution_cost_per_request(uint64_t cost, unsigned requests) {
 
 /* The ordinary entry's observed setup estimates preparation of other
  * entries on this device. Even free execution saves at most one ordinary
- * interval per request. Start calibration only when that upper bound can
- * pay back preparation of all candidates over one sampling window and
- * ordinary work has funded it. */
+ * interval per request. Before a candidate has prepared successfully,
+ * require ordinary work to fund setup and enough potential savings to
+ * repay preparation of all candidates over one sampling window. */
 static unsigned execution_measure_trial(struct gpu_submission *s, struct gpu_execution_plan *plan, unsigned count,
                                         unsigned choice, unsigned optional_entries) {
     const uint64_t cost = execution_preparation_cost(s, optional_entries);
@@ -898,7 +899,7 @@ static unsigned execution_measure_trial(struct gpu_submission *s, struct gpu_exe
     const unsigned latest = (plan->next_regular + execution_samples - 1) % execution_samples;
     const uint64_t observed = plan->recent_regular[execution_samples - 1] ?
         execution_median(plan->recent_regular) : plan->recent_regular[latest];
-    const int budget = choice && plan->trials == 1 &&
+    const int budget = choice && !plan->preparation[choice].prepared &&
         (observed < minimum_saving || plan->regular_spent < cost);
     if (!execution_start_measurement(s, plan, count, budget ? 0 : choice,
                                     budget ? execution_budget : execution_calibration)) return 0;
@@ -944,10 +945,12 @@ static unsigned execution_measure_ready(struct gpu_submission *s, struct gpu_exe
 static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_plan *plan, unsigned count,
                                  unsigned optional_entries, unsigned entries_per_rival, int isolated) {
     unsigned available = 0;
+    /* Retry spacing counts every request eligible for this plan. Starting
+     * a timing observation still requires an isolated submission. */
     for (unsigned choice = 0; choice < count; ++choice) {
         struct gpu_execution_preparation *preparation = &plan->preparation[choice];
         if (!preparation->skip) available |= 1u << choice;
-        else if (isolated) --preparation->skip;
+        else --preparation->skip;
     }
     unsigned selected = available & (1u << plan->winner) ? plan->winner : 0;
     if (isolated && plan->trials == execution_trials(count)) {
@@ -1006,7 +1009,7 @@ static void execution_finish_measurement(struct gpu_submission *s, uint64_t fini
         }
         return;
     }
-    if (sample.mode == execution_budget || !plan->trials) {
+    if (!sample.choice) {
         plan->regular_spent = execution_saturated_add(plan->regular_spent, elapsed);
         plan->recent_regular[plan->next_regular] = elapsed;
         plan->next_regular = (plan->next_regular + 1) % execution_samples;
@@ -1149,7 +1152,7 @@ static void execution_finish_preparation(struct gpu_submission *s, int prepared)
     if (!path) return;
     struct gpu_device *d = s->device;
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-    if (prepared) *path = (struct gpu_execution_preparation){0};
+    if (prepared) *path = (struct gpu_execution_preparation){ .prepared = 1 };
     else {
         if (!path->delay) path->delay = 1;
         else if (path->delay < execution_preparation_delay_limit) path->delay *= 2;
