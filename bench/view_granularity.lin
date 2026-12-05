@@ -29,30 +29,52 @@ fn combine(sink left: UInt64, sink right: UInt64) -> UInt64 {
 
 fn samples(work: UInt64, on: io.Io) -> Bool {
     let size = UInt64(65536)
+    let block_size = UInt64(64)
     defer var expected = mem.Vec.filled(size, UInt32(0)).unwrap()
     defer var actual = mem.Vec.filled(size, UInt32(0)).unwrap()
+    defer var dense = mem.Vec.filled(size, UInt64(0)).unwrap()
+    defer var blocks = mem.Vec.filled(size / block_size, UInt64(0)).unwrap()
     for i in UInt64(0)..size {
-        expected[i] = checksum(i, rounds(i, work))
+        let cost = rounds(i, work)
+        expected[i] = checksum(i, cost)
+        dense[i] = cost
+        blocks[i / block_size] += cost
     }
-    let batches = [UInt64(1), 2, 4, 8, 12, 0]
+    let batches = [UInt64(1), 2, 4, 8, 12, 0, 0, 0]
+    let names = ["batch", "batch", "batch", "batch", "batch", "automatic", "costed-element", "costed-block"]
     for trial in UInt64(0)..36 {
-        for position in UInt64(0)..6 {
-            let batch = batches[(position + trial) % 6]
+        for position in UInt64(0)..8 {
+            let mode = (position + trial) % 8
+            let batch = batches[mode]
+            let width = if mode == 7 {
+                block_size
+            } else {
+                UInt64(1)
+            }
+            let estimates = if mode == 7 {
+                blocks.as_slice()
+            } else {
+                dense.as_slice()
+            }
             let policy: task.Policy = if batch == 0 {
                 .Automatic
             } else {
                 .Threads(8 * batch)
             }
             var reductions = UInt64(0)
-            var fill = inout [work, on, policy, inout reductions] |inout view: mem.View[UInt32], inout _: mem.View[UInt32]| {
-                let generate = [work] |inout lane: mem.View[UInt32], first: UInt64| -> UInt64 {
+            var fill = inout [work, on, policy, mode, width, read estimates, inout reductions] |inout view: mem.View[UInt32], inout _: mem.View[UInt32]| {
+                let generate = [work, width] |inout lane: mem.View[UInt32], first: UInt64| -> UInt64 {
                     for at in UInt64(0)..lane.length() {
-                        let index = first + at
+                        let index = first * width + at
                         lane[at] = checksum(index, rounds(index, work))
                     }
                     1
                 }
-                reductions = task.reduce_view(&view, 1, generate, combine, policy: policy, on: on).unwrap()
+                reductions = if mode >= 6 {
+                    task.reduce_view_costed(&view, width, estimates, generate, combine, on: on).unwrap()
+                } else {
+                    task.reduce_view(&view, width, generate, combine, policy: policy, on: on).unwrap()
+                }
             }
             let start = time.Instant.now()
             &actual.split(size, &fill)
@@ -61,7 +83,7 @@ fn samples(work: UInt64, on: io.Io) -> Bool {
                 return false
             }
             if trial >= 8 {
-                io.println("{work},{batch},{reductions},{trial},{elapsed}").unwrap()
+                io.println("{work},{names[mode]},{batch},{reductions},{trial},{elapsed}").unwrap()
             }
         }
     }
@@ -70,7 +92,7 @@ fn samples(work: UInt64, on: io.Io) -> Bool {
 
 fn main() -> UInt8 {
     let on = io.Loop.open(carriers: 8).unwrap()
-    io.println("work,batches,ranges,trial,elapsed").unwrap()
+    io.println("work,plan,batches,ranges,trial,elapsed").unwrap()
     for work in UInt64(0)..3 {
         if !samples(work, on) {
             return 1

@@ -3914,6 +3914,17 @@ choices took 4.449 and 1.537 ms. Automatic used eight ranges and took
 An execution-lane count alone cannot pick the useful granularity for
 both kinds of work.
 
+The checksum probe also timed the cost-guided planner with exact update
+counts, supplied per element or in groups of 64. The estimates were built
+before timing. The timed traversal still computed its cuts. On the skewed
+workload, per-element and grouped estimates took 1.262 and 1.191 ms,
+respectively, with eight ranges. Automatic even splitting took 4.449 ms.
+Four explicit batches per carrier took 1.516 ms with 32 ranges. For the
+cheap uniform workload, the grouped and per-element cases took 0.145
+and 0.211 ms, while automatic took 0.146 ms. Grouping reduced the number
+of estimates scanned from 65,536 to 1,024. Each of four runs verified all
+outputs against serial evaluation. Guide checks were active.
+
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
 probe's even and weighted traversals selected `.Automatic`. Its production

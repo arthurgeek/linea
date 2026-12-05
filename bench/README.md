@@ -92,12 +92,14 @@ separate binary with `--check-storage` when comparing allocator costs.
 The checking allocator protects pages around temporary buffers, which can
 dominate short task timings.
 
-`bench/view_granularity.lin` compares automatic traversal with one, two,
-four, eight and twelve ranges per carrier on an eight-carrier loop. Work
+`bench/view_granularity.lin` compares automatic traversal, cost-guided
+traversal and one, two, four, eight and twelve ranges per carrier on an
+eight-carrier loop. The two cost-guided cases use one estimate per element
+or one per 64-element block. Estimates are built before timing. Work
 0 uses one checksum update per element. Work 1 uses 24. Work 2 uses 128
 updates for the first eighth of the view and one for the rest. The CSV
-uses batch count zero for automatic traversal. Each sample verifies the
-entire output against serial evaluation.
+uses batch count zero when the planner chooses the range count. Each
+sample verifies the entire output against serial evaluation.
 
 ```sh
 zig-out/bin/linea build -O3 bench/view_granularity.lin -o /tmp/linea-view-granularity
