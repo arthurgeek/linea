@@ -2058,7 +2058,10 @@ static void workgroup_screens_a_late_first_preparation(void) {
     state.local_ns[0] = 100;
     state.refused_width = 0;
     unsigned recovered = 0;
-    for (unsigned i = 0; i < 20; ++i) recovered += run_workgroup_job(input, output) == 32;
+    /* An incumbent keeps running between budget checks. Allow a full
+     * median refresh and the outstanding rival's calibration window. */
+    for (unsigned i = 0; i < 5 * execution_trials(3) + execution_trials(3); ++i)
+        recovered += run_workgroup_job(input, output) == 32;
     REQUIRE(recovered > 4);
     owners(d, input, output, 0);
     clean();
@@ -2623,6 +2626,64 @@ static void pipeline_classifies_only_after_mixed_measurements(void) {
         linea_gpu_close((unsigned long)d);
         clean();
     }
+}
+
+static void execution_calibrates_affordable_alternatives(void) {
+    reset();
+    state.plan_clock = 1;
+    struct gpu_device device = {0};
+    struct gpu_execution_plan plan = { .regular_budget = 1000, .next_trial = 1 };
+    plan.trained[0] = 1 + execution_samples;
+    plan.trials = plan.trained[0];
+    for (unsigned i = 0; i < execution_samples; ++i)
+        plan.elapsed[0][i] = plan.recent_regular[i] = 10;
+
+    for (unsigned trial = 0; trial < 1 + execution_samples; ++trial) {
+        struct gpu_submission s = { .device = &device, .batch_creation_ns = 80 };
+        REQUIRE(execution_select(&s, &plan, 3, (const unsigned[]){0, 2, 0}, 1) == 2);
+        REQUIRE(s.timing.choice == 2 && s.timing.mode == execution_calibration);
+        execution_finish_measurement(&s, s.timing.started + 5);
+    }
+    REQUIRE(plan.winner == 2 && !plan.trained[1] && plan.regular_budget == 1000);
+    unsigned ordinary_checks = 0;
+    for (unsigned i = 0; i < 4 * execution_trials(3); ++i) {
+        struct gpu_submission s = { .device = &device, .batch_creation_ns = 80 };
+        const unsigned choice = execution_select(&s, &plan, 3, (const unsigned[]){0, 2, 0}, 1);
+        if (choice == 1) {
+            REQUIRE(ordinary_checks == 2 && plan.regular_budget == 1000 + 200 - 160);
+            REQUIRE(s.timing.mode == execution_calibration);
+            break;
+        }
+        if (!s.timing.started) {
+            REQUIRE(choice == 2);
+            continue;
+        }
+        REQUIRE(s.timing.mode == (choice ? execution_validation : execution_budget));
+        ordinary_checks += choice == 0;
+        execution_finish_measurement(&s, s.timing.started + (choice ? 5 : 100));
+    }
+    REQUIRE(ordinary_checks == 2 && plan.regular_budget == 1040);
+    clean();
+}
+
+static void execution_revisits_a_faster_ordinary_recording(void) {
+    reset();
+    state.plan_clock = 1;
+    struct gpu_device device = {0};
+    struct gpu_execution_plan plan = { .winner = 2, .regular_budget = 1000, .next_trial = 1 };
+    plan.trained[0] = plan.trained[2] = 1 + execution_samples;
+    plan.trials = plan.trained[0] + plan.trained[2];
+    for (unsigned i = 0; i < execution_samples; ++i) {
+        plan.recent_regular[i] = plan.elapsed[0][i] = 10;
+        plan.elapsed[2][i] = 5;
+    }
+    for (unsigned i = 0; i < 3 * execution_trials(3); ++i) {
+        struct gpu_submission s = { .device = &device, .batch_creation_ns = 80 };
+        const unsigned choice = execution_select(&s, &plan, 3, (const unsigned[]){0, 2, 0}, 1);
+        if (s.timing.started) execution_finish_measurement(&s, s.timing.started + (choice ? 5 : 1));
+    }
+    REQUIRE(plan.winner == 0 && plan.trials == 0);
+    clean();
 }
 
 static void cold_classification_earns_pipeline_preparation(void) {
@@ -3845,6 +3906,8 @@ int main(int argc, char **argv) {
     pipeline_standalone_matrix_reuses_classifier();
     pipeline_classifies_only_after_mixed_measurements();
     cold_classification_earns_pipeline_preparation();
+    execution_calibrates_affordable_alternatives();
+    execution_revisits_a_faster_ordinary_recording();
     pipeline_chooses_measured_materialization();
     pipeline_caps_physical_dispatches();
     pipeline_output_refusal_releases_measurement();

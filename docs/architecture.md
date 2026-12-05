@@ -3266,15 +3266,18 @@ publish evidence after overlap if both operand generations remain
 current. A competing write invalidates the generation when it reserves
 the buffer, before queue order is established.
 
-Matrix and elementwise planning share a preparation budget. Candidate
-warmup waits until ordinary requests have funded estimated preparation and
-the recent ordinary interval could recover that cost within one calibration
-window. Initial calibration takes one warmup and three usable samples per
-explored candidate. A selected candidate is checked periodically against its rivals.
-Budgeted alternative probes also detect when a rival becomes faster.
-Preparation failures before submission retry the ordinary recording and
-back off the failing candidate for a bounded number of isolated requests.
-The planner updates its measurements only from usable samples.
+Matrix, elementwise and deferred planning use the same preparation policy.
+A cold candidate can warm up when ordinary requests have funded its setup
+and the recent ordinary interval could recover that cost within one
+calibration window. The estimate is charged to the budget when the trial
+starts. Other candidates can train as their own costs permit. Calibration
+takes one warmup and three usable samples per explored candidate. While a
+cold rival waits, the planner keeps a calibrated incumbent and periodically
+checks its speed and the ordinary budget. Budgeted alternative probes also
+detect when a rival becomes faster. Preparation failures before submission
+retry the ordinary recording and back off the failing candidate for a
+bounded number of eligible requests. Timing samples still require isolated
+execution.
 
 A separate cache keeps up to sixteen input-generation pairs. Classifier
 rejections dispatch regular execution for those generations, and host

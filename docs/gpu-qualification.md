@@ -3833,3 +3833,11 @@ case used zero tiled groups and 16,384 ordered groups with the
 separate map. Each reduction result matched its independent reference.
 The corresponding 512 × 512 by 512 × 528 graph returned the expected
 result through the ordinary recording in this run.
+
+With preparation charged to each candidate individually, the rerun
+also calibrated the 512 × 512 by 512 × 528 graph. The trace recorded
+4 classified batches with an in-reduction mapper and 87 with a
+separate map. The subnormal case used the ordered matrix dispatch
+with the separate map. Both shapes again matched every reference
+reduction result. These traces establish selection and correctness
+for the measured requests.
