@@ -3952,8 +3952,46 @@ splitting for all 71,280 inputs. With a one-unit minimum, 2,193 of 29,403
 plans exceeded the exact optimum, by at most two estimate units. With
 larger minima, 930 of 41,877 plans exceeded it, by at most four estimate
 units. The oracle enumerates legal boundaries independently of the planner.
-It measures the quality of the cuts for known estimates. The runtime cost
-of stronger planning still needs comparison with any savings in execution.
+It measures the quality of the cuts for known estimates.
+
+A separate one-unit-minimum Linea experiment computed prefix sums, searched
+for the smallest feasible peak, and reconstructed the cuts. At a given peak,
+a binary search finds the farthest boundary reachable from each start. Taking
+that boundary minimizes the number of ranges needed because the estimates are
+nonnegative. Reconstruction leaves one unit for each remaining range. The
+prototype matched the exhaustive optimum and preserved coverage in all
+29,403 one-unit-minimum cases. A C feasibility probe also matched the optimal
+peak for all 41,877 cases with larger minima, using reachable boundaries for
+each range count. That probe computed the peak only.
+
+The timing experiment ran both strategies through the same scoped task
+traversal, with the public receive and close operations. Each configuration
+ran six processes with 28 measured traversals per process and verified
+every checksum against serial evaluation. The figures are medians of
+process medians, in milliseconds. They include planning, dispatch and
+completion. Guide verification was running concurrently.
+
+| Checksum workload | Estimate units | Workers | Even | Weighted | Exact |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Skewed | 1,024 | 8 | 4.512 | 1.249 | 1.268 |
+| Skewed | 65,536 | 8 | 4.512 | 1.326 | 1.427 |
+| Four-range witness | 6 | 4 | 4.962 | 4.439 | 3.362 |
+| Four-range witness | 49,152 | 4 | 4.962 | 3.044 | 3.116 |
+
+The coarse witness assigned the six blocks estimates `[4, 4, 0, 4, 1, 1]`.
+Its weighted cut peaked at six estimate units and the exact cut at four.
+Each block contained 8,192 elements. The actual per-element work was
+24 checksum updates per estimate unit. A control multiplied each coarse
+estimate by the same factor and the weighted cut then matched the exact
+peak. The weighted planner rounds cumulative targets to estimate units,
+so the scale can change its cuts even when relative costs agree.
+
+Exact planning reduced end-to-end time when the supplied cut boundaries
+and estimate scale exposed a large error. It added work on dense estimates
+and gave no consistent benefit with already well-balanced cuts. This
+experiment supports keeping the linear weighted planner for one-shot
+traversals. Reusing a prepared exact split would move the search out of a
+repeated traversal's timed path, provided the estimates still describe its work.
 
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
