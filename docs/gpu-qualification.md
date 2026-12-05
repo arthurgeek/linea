@@ -3841,3 +3841,13 @@ separate map. The subnormal case used the ordered matrix dispatch
 with the separate map. Both shapes again matched every reference
 reduction result. These traces establish selection and correctness
 for the measured requests.
+
+An uninstrumented paired run compared the original preparation budget with
+candidate-specific budgeting. For each shape, each process used 80 warmup
+requests and 31 timed requests. Timing covered plan construction through
+completion and checked each result after timing. Six processes alternated
+the implementations in old/new/new/old/old/new order. The medians of the
+three process medians were 2.403 ms and 2.430 ms for the smaller graph,
+and 11.478 ms and 11.299 ms for the larger graph. Machine load from other
+qualification and overlapping process medians make these exploratory
+results. They do not establish a repeatable latency improvement.
