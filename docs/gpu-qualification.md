@@ -3786,6 +3786,37 @@ on the loop, the 256-element trial medians were 174–179 µs before the
 change and 23–32 µs afterward. The probe does not measure framebuffer
 generation or SIMD arithmetic throughput.
 
+The offscreen frame sampler from the cost-guided experiment was also built
+with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
+probe's even and weighted traversals selected `.Automatic`. Its production
+renderer served as an unchanged control. At 1920 × 1536 on the M1 Pro,
+the caller ran outside a two- or four-carrier loop. The earlier planner
+requested eight ranges in both cases. The new planner requested three or
+five, counting the caller's local range. There were six paired process runs
+per carrier count, with order alternating in each pair, two warmups and
+nine measured calls per variant and viewport in each process. All 4,320
+timed frames matched independently generated scalar packed pixels.
+
+| Loop carriers | Viewport | Even before → after (ms) | Retained cost before → after (ms) | Production control before → after (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 2 | Reset | 6.130 → 4.257 | 6.111 → 4.332 | 6.272 → 6.284 |
+| 2 | Interior | 1.094 → 0.746 | 1.090 → 0.750 | 1.379 → 1.384 |
+| 2 | Exterior | 3.240 → 2.220 | 3.248 → 2.223 | 3.458 → 3.460 |
+| 2 | Detail | 14.962 → 10.628 | 14.733 → 10.487 | 15.062 → 15.191 |
+| 4 | Reset | 3.490 → 2.885 | 3.357 → 2.679 | 3.995 → 3.966 |
+| 4 | Interior | 0.692 → 0.548 | 0.702 → 0.554 | 2.082 → 2.062 |
+| 4 | Exterior | 1.762 → 1.429 | 1.762 → 1.433 | 2.655 → 2.675 |
+| 4 | Detail | 7.869 → 6.692 | 7.652 → 6.478 | 8.301 → 8.300 |
+
+The table gives the median of process medians. At four carriers, reusing
+the sampled row costs brought reset from 2.885 to 2.679 ms relative to the
+new even split. Recomputing the estimates each frame took 2.966 ms in total.
+At detail those respective medians were 6.692, 6.478 and 7.736 ms. These
+comparisons qualify the carrier cap for constrained loops and show why
+estimate preparation needs its own profitability decision. Native SIMD
+parity and the best granularity with all host carriers still need matched
+measurements.
+
 ### Deferred map batching
 
 On the M1 Pro with MoltenVK, `bench/gpu_deferred.lin` alternated
