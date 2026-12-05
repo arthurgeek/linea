@@ -1,0 +1,88 @@
+// This benchmark is built in a temporary copy of the Mandelbrot module.
+import fractal
+import std.bench
+import std.env
+import std.ffi
+import std.io
+import std.mem
+import std.time
+
+extern fn mandelbrot_neon_open(xs: ffi.Bytes, ys: ffi.Bytes, palette: ffi.Bytes, width: UInt64, height: UInt64) -> Int32
+
+extern fn mandelbrot_neon_draw(batches: UInt64)
+
+extern fn mandelbrot_neon_matches(expected: ffi.Bytes, length: UInt64) -> Int32
+
+extern fn mandelbrot_neon_close()
+
+fn host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, batches: UInt64, simd: Bool, on: io.Io) {
+    // All paths use the per-point analytic shortcut. Leave the whole-view
+    // and periodic shortcuts out of this matched comparison.
+    let kernel = FrameKernel { uniform_limit = false, periodic = false, profile = false }
+    let _ = with_cpu_axes(
+        axes,
+        simd,
+        inout [inout output, size, batches, kernel, on] |coordinates| {
+            fill_frame_views(&output, coordinates, size, batches, kernel, on)
+        },
+    )
+}
+
+fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, on: io.Io) -> Result[(), DemoError] {
+    defer let axes = frame_coordinates(view, size.width, size.height)?
+    defer let xs = mem.Vec.from_fn(size.width, [read axes] |x| axes.real[x / tile_width].real[x % tile_width].to_bits())?
+    defer let ys = mem.Vec.from_fn(size.height, [read axes] |y| axes.imaginary[y].to_bits())?
+    let opened = mandelbrot_neon_open(ffi.bytes_of(xs.as_slice()), ffi.bytes_of(ys.as_slice()), ffi.bytes_of(palette_words.as_slice()), size.width, size.height)
+    if opened != 1 {
+        panic("native renderer requires a width divisible by four")
+    }
+    defer mandelbrot_neon_close()
+    defer var expected = mem.Vec.filled(size.width * size.height, UInt32(0))?
+    defer var pixels = mem.Vec.filled(expected.length(), UInt32(0))?
+    host_frame(&expected, axes, size, 1, false, on)
+    let labels = ["linea-8", "linea-96", "neon-8", "neon-96"]
+    let schedule = bench.Schedule.new(warmups: 12, repetitions: 1, samples: 21, cases: 4).unwrap()
+    for round in UInt64(0)..schedule.rounds() {
+        for turn in UInt64(0)..schedule.cases() {
+            let mode = schedule.case_at(round, turn).unwrap()
+            let batches = if mode % 2 == 0 {
+                UInt64(8)
+            } else {
+                UInt64(96)
+            }
+            let start = time.Instant.now()
+            if mode < 2 {
+                host_frame(&pixels, axes, size, batches, true, on)
+            } else {
+                mandelbrot_neon_draw(batches)
+            }
+            let ns = start.elapsed().nanoseconds()
+            let equal = if mode < 2 {
+                pixels.as_slice() == expected.as_slice()
+            } else {
+                mandelbrot_neon_matches(ffi.bytes_of(expected.as_slice()), expected.length()) == 1
+            }
+            if !equal {
+                panic("frame differs from the serial renderer")
+            }
+            if schedule.sample_index(round).is_some() {
+                io.println("{name},{labels[mode]},{round},{ns}")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn main() -> Result[UInt8, DemoError] {
+    if env.args().at(1) == .Some("--app") {
+        return app_main()
+    }
+    let on = io.Loop.open(carriers: 8)?
+    let size = Dimensions { width = 1920, height = 1536 }
+    io.println("viewport,path,round,nanoseconds")?
+    compare_native(fractal.Viewport.initial(), size, "reset", on)?
+    compare_native(.{ center_real = 0.0, center_imaginary = 0.0, span = 0.001 }, size, "interior", on)?
+    compare_native(.{ center_real = 2.8, center_imaginary = 0.0, span = 0.001 }, size, "exterior", on)?
+    compare_native(.{ center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.024 }, size, "detail", on)?
+    .Ok(0)
+}

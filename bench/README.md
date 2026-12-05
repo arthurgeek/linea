@@ -266,3 +266,23 @@ linea test -O3 --deny-skips --filter GPU bench/execution_policies
 The first command needs a supported GPU for its GPU cases. Keep comparisons
 between matching policies and data-handling boundaries; changing granularity
 also changes scheduling and copy overhead.
+
+## Mandelbrot native SIMD control
+
+On AArch64, run the control from the Nix development shell after building
+the compiler and production runtime. The script builds in a temporary copy
+of the renderer module. It uses the same coordinate axes, palette,
+per-point analytic shortcuts, and separately rounded Float32 recurrence
+as the Linea renderer. The timing excludes coordinate preparation,
+framebuffer allocation, SDL upload and presentation. The benchmark turns
+off whole-viewport and periodic shortcuts for the matched comparison.
+
+```sh
+bench/build_mandelbrot_neon.sh /tmp/linea-mandelbrot-neon
+/tmp/linea-mandelbrot-neon > /tmp/linea-mandelbrot-neon.csv
+```
+
+The four paths rotate through each trial and render using 8 or 96 row
+ranges. Linea opens a loop with eight carriers. The NEON control uses
+seven persistent threads and the caller. Every frame is checked against
+the serial renderer after timing. Use the production runtime for timings.
