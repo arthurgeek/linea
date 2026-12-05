@@ -3366,8 +3366,11 @@ description from a submittable plan, and each appended stage yields the
 submittable type. At submission the
 runtime can record several stages behind one fence. Each stage has a separate
 descriptor set, and compute barriers order reads and writes to two alternating
-private ranges. The last stage writes the returned result directly. After
-successful settlement and recording teardown, the device can retain two
+private ranges. The final dispatch writes directly to a nonempty result.
+If the final logical stage yields an empty result, the last dispatch still
+writes to a private range sized for its own output. The scratch budget can
+split the batch at the last stage with a nonempty output. After successful
+settlement and recording teardown, the device can retain two
 private scratch buffers for reuse. Idle buffers hold no device reference.
 Active and idle scratch share one budget charged at their actual Vulkan
 allocation sizes. The runtime evicts idle scratch before refusing a request

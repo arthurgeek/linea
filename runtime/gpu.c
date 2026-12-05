@@ -2611,23 +2611,25 @@ static long select_pipeline_binary_step(struct gpu_device *d, const struct gpu_p
         image->linear_grid, gpu_workgroup_width, &step->launch) ? 0 : -EOVERFLOW;
 }
 
+static void keep_last_pipeline_write(struct gpu_pipeline_recording *plan, unsigned long prefix) {
+    const unsigned previous = plan->count - 1;
+    const unsigned long bytes = plan->steps[previous].output_bytes;
+    if (bytes > plan->scratch[previous % 2]) {
+        plan->scratch[previous % 2] = bytes;
+        plan->before_scratch_growth = prefix;
+    }
+}
+
 static void append_pipeline_step(struct gpu_pipeline_recording *plan, const struct gpu_pipeline_step *step) {
     if (!step->output_bytes) return;
-    if (plan->count) {
-        const unsigned previous = plan->count - 1;
-        const unsigned long bytes = plan->steps[previous].output_bytes;
-        if (bytes > plan->scratch[previous % 2]) {
-            plan->scratch[previous % 2] = bytes;
-            plan->before_scratch_growth = plan->length;
-        }
-    }
+    if (plan->count) keep_last_pipeline_write(plan, plan->length);
     plan->steps[plan->count++] = *step;
 }
 
 static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_stage *stages, unsigned long stage_count,
                           unsigned long count, int materialize, struct gpu_pipeline_recording *plan) {
     struct gpu_device *d = input->device;
-    unsigned long width = 0;
+    unsigned long width = 0, last_write = 0;
     for (unsigned i = 0; i < stage_count; ++i) {
         const struct gpu_pipeline_stage *stage = &stages[i];
         struct gpu_pipeline_step first = {0}, last = {0};
@@ -2652,15 +2654,22 @@ static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_st
         /* Keep a materialized reduction intact. Only complete logical
          * stages may enter the prefix or change its published extent. */
         const unsigned dispatches = (first.output_bytes != 0) + (last.output_bytes != 0);
-        if (dispatches > LINEA_GPU_PIPELINE_BATCH_LIMIT - plan->count) return materialize ? -E2BIG : 0;
+        if (dispatches > LINEA_GPU_PIPELINE_BATCH_LIMIT - plan->count) {
+            if (materialize) return -E2BIG;
+            break;
+        }
         append_pipeline_step(plan, &first);
         append_pipeline_step(plan, &last);
         ++plan->length;
+        if (dispatches) last_write = plan->length;
         plan->has_alternative |= comparable;
         width = last.image.output_bytes;
         count = last.output_elements;
         plan->output_bytes = last.output_bytes;
     }
+    /* A zero-output tail has no dispatch. The last physical dispatch
+     * still needs writable storage for its nonempty result. */
+    if (plan->count && !plan->output_bytes) keep_last_pipeline_write(plan, last_write);
     return 0;
 }
 
@@ -2882,7 +2891,8 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_batc
         const struct gpu_pipeline_step *stage = &stages[i];
         if (i) d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &between, 0, NULL, 0, NULL);
-        struct gpu_buffer *output = i + 1 == batch->count ? s->output : batch->scratch[i % 2];
+        const int writes_output = i + 1 == batch->count && choice->recording->output_bytes;
+        struct gpu_buffer *output = writes_output ? s->output : batch->scratch[i % 2];
         struct gpu_buffer *buffers[3] = {input, output, stage->right ? stage->right : input};
         const unsigned long bytes[3] = {stage->input_bytes, stage->output_bytes,
             stage->right ? stage->right_bytes : stage->input_bytes};

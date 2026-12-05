@@ -2523,6 +2523,61 @@ static void pipeline_outer_records_rectangular_and_flat_grids(void) {
     }
 }
 
+static void pipeline_empty_outer_keeps_prefix_output_sized(int exhausted) {
+    reset();
+    state.map_batch = state.inspect_pipeline = 1;
+    state.allow_completion = 0;
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel outer = {image_words, sizeof(image_words), 1};
+    const long d = device();
+    const unsigned long column_count = 65;
+    const unsigned long column_bytes = column_count * sizeof(uint32_t);
+    const long arena = exhausted ? linea_gpu_arena_new((unsigned long)d, 4096) : 0;
+    if (exhausted) REQUIRE(arena > 0);
+    const long columns = exhausted ? linea_gpu_arena_buffer_new((unsigned long)arena, column_bytes) :
+        linea_gpu_buffer_new((unsigned long)d, column_bytes);
+    const long rows = linea_gpu_buffer_new((unsigned long)d, 0);
+    REQUIRE(columns > 0 && rows > 0);
+    const unsigned long stages[][9] = {
+        {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+        {5, (uintptr_t)&outer, 0, (unsigned long)rows, 0, 0, column_count, 0, 0},
+        {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+    };
+    unsigned long output = 0, bytes = ULONG_MAX, offered = 3;
+    if (exhausted) state.requirement_extra = batch_scratch_limit;
+    long job = linea_gpu_pipeline_batch(0, (unsigned long)columns, &output, &bytes,
+        (uintptr_t)stages, &offered, column_count);
+    REQUIRE(job > 0 && output && state.queue_submits == 1);
+    if (exhausted) {
+        REQUIRE(offered == 1 && bytes == column_bytes);
+        const unsigned long prefix = output;
+        state.requirement_extra = 0;
+        offered = 2;
+        job = linea_gpu_pipeline_batch((unsigned long)job, prefix, &output, &bytes,
+            (uintptr_t)(stages + 1), &offered, column_count);
+        REQUIRE(job > 0 && output && offered == 2 && state.queue_submits == 1);
+        linea_gpu_buffer_drop(prefix);
+    } else {
+        REQUIRE(offered == 3);
+        const struct gpu_submission *s = (const struct gpu_submission *)(uintptr_t)job;
+        const struct object *command = &state.objects[ID(s->recording.command)];
+        REQUIRE(command->dispatch_count == 1);
+        const VkDescriptorBufferInfo binding = state.objects[command->dispatch_sets[0]].bindings[1];
+        REQUIRE(binding.buffer != ((struct gpu_buffer *)(uintptr_t)output)->buffer && binding.range == column_bytes);
+    }
+    REQUIRE(bytes == 0);
+    const struct gpu_buffer *empty = (const struct gpu_buffer *)(uintptr_t)output;
+    REQUIRE(empty->bytes == 0);
+    if (exhausted) owners(d, rows, 0, 0);
+    else owners(d, columns, rows, 0);
+    release_completion();
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    if (exhausted) linea_gpu_arena_drop((unsigned long)arena);
+    else linea_gpu_buffer_drop(output);
+    clean();
+}
+
 static void pipeline_rhs_rejection_preserves_prefix(void) {
     const struct linea_gpu_kernel zip = {image_words, sizeof(image_words), 1};
     reset();
@@ -4250,6 +4305,8 @@ int main(int argc, char **argv) {
     pipeline_zip_retains_rhs();
     pipeline_matrix_rhs_shape();
     pipeline_outer_records_rectangular_and_flat_grids();
+    pipeline_empty_outer_keeps_prefix_output_sized(0);
+    pipeline_empty_outer_keeps_prefix_output_sized(1);
     pipeline_rhs_rejection_preserves_prefix();
     pipeline_standalone_matrix_reuses_classifier();
     pipeline_classifies_only_after_mixed_measurements();

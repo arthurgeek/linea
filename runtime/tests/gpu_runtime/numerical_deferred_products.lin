@@ -39,6 +39,18 @@ fn cartesian(device: gpu.Device, width: UInt64, height: UInt64) -> Result[Bool, 
     .Ok(true)
 }
 
+fn empty_system_outer(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let width = UInt64(65)
+    let empty: [UInt32; 0] = []
+    defer let values = mem.Vec.filled(width, Float32(1.0)).unwrap()
+    defer let columns = device.upload(values.as_slice(), [width])?
+    defer let rows = device.upload(empty.as_slice(), [UInt64(0)])?
+    let plan = gpu.prepare_map(columns, shift)?.then_outer_map(rows, add_word)?.then_map(bits)?
+    defer let result = plan.submit()?.wait()?
+    defer let words = gpu.download(result)?
+    .Ok(result.dimensions() == [UInt64(0), width] && words.length() == 0)
+}
+
 fn products(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     defer var left_arena = gpu.Arena.open(device, 65536)?
     defer var right_arena = gpu.Arena.open(device, 65536)?
@@ -110,7 +122,7 @@ fn reduced_product(device: gpu.Device, first: Float32, expected: Float32) -> Res
 
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
-    if !cartesian(device, 2, 3)? || !cartesian(device, 0, 3)? || !cartesian(device, 2, 0)? {
+    if !cartesian(device, 2, 3)? || !cartesian(device, 0, 3)? || !cartesian(device, 2, 0)? || !empty_system_outer(device)? {
         return .Ok(2)
     }
     .Ok(
