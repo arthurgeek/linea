@@ -4105,9 +4105,10 @@ pub fn resolveTree(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink) !Resolv
     defer interner.deinit(gpa);
     for (0..ast.tokenCount()) |i| {
         const tok = TokenId.at(@intCast(i));
-        if (ast.tokenTag(tok) != .identifier) continue;
+        const name = ast.tokenName(tok);
+        if (name == .none) continue;
         const id = try interner.intern(gpa, ast.tokenText(tok));
-        std.debug.assert(id == ast.tokenName(tok));
+        std.debug.assert(id == name);
     }
     var result = try resolve(gpa, source, &interner, sink, .program);
     errdefer result.expanded.deinit(gpa);
@@ -16957,6 +16958,22 @@ fn diagnosticCodeCount(sink: *const Sink, code: Code) usize {
         if (diagnostic.code == code) count += 1;
     }
     return count;
+}
+
+test "standalone resolution preserves names interned after a numeric selector" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const result = try resolveSource(arena.allocator(),
+        \\fn select(pair: (UInt8, UInt8)) -> UInt8 {
+        \\    pair.0
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let later = select((UInt8(1), UInt8(2)))
+        \\    later
+        \\}
+    );
+    try testing.expectEqual(@as(u32, 0), result.errors);
 }
 
 test "resolution borrows source syntax without expansion declarations" {
