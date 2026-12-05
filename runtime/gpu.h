@@ -75,9 +75,9 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
  * returns; accepted work pins them through settlement.
  * Success consumes a nonzero predecessor, publishes the owned output
  * and its byte extent, and replaces the offered length with the number
- * of complete stages accepted within the physical dispatch limit.
+ * of complete stages accepted within the dispatch and scratch limits.
  * Failure leaves all inout slots and the predecessor untouched.
- * -EAGAIN permits a shorter recording under scratch budget pressure. */
+ * -EAGAIN means the first logical stage requires unavailable scratch. */
 long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
                               unsigned long *output_bytes, unsigned long stages_at, unsigned long *offered,
                               unsigned long count);

@@ -79,9 +79,6 @@ impl[B: GpuResidentBuffer] Release for GpuStage[B] {
 
 internal let gpu_pipeline_batch_limit: UInt64 = 16
 
-// Scratch capacity can refuse a prefix before queue acceptance.
-internal let gpu_batch_retry: Int64 = -11
-
 let gpu_stage_words: UInt64 = 9
 
 fn submit_gpu_pipeline[B: GpuResidentBuffer](input: B, predecessor: UInt64, stages: Slice[GpuStage[B]]) -> Result[(GpuJob[B], UInt64), Int64] where carries(.Ok: input) {
@@ -130,15 +127,10 @@ impl[B: GpuResidentBuffer] GpuJob[B] {
         submit_gpu_pipeline(input, 0, stages)
     }
 
-    internal fn try_next_pipeline(inout self: Self, stages: Slice[GpuStage[B]]) -> Result[UInt64, Int64] {
+    internal fn next_pipeline(inout self: Self, stages: Slice[GpuStage[B]]) -> Result[UInt64, Int64] {
         let (next, accepted) = match submit_gpu_pipeline(self.output, self.handle, stages) {
             Ok(batch) => batch,
-            Err(code) => {
-                if code == gpu_batch_retry {
-                    return .Ok(0)
-                }
-                return .Err(code)
-            },
+            Err(code) => return .Err(code),
         }
         let GpuJob { handle: _, output: previous } = self
         self = next

@@ -3030,6 +3030,9 @@ static void scratch_pool_does_not_reuse_pending_buffers(void) {
 }
 
 static void scratch_pool_evicts_before_rounded_refusal(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
+    const unsigned long required[][9] = {{2, 0, 0, 0, 0, 0, 0, (uintptr_t)&map, (uintptr_t)&reduce}};
     reset();
     state.map_batch = state.selective_completion = 1;
     long d = device(), arena = linea_gpu_arena_new((unsigned long)d, 1024);
@@ -3059,7 +3062,7 @@ static void scratch_pool_evicts_before_rounded_refusal(void) {
     REQUIRE(device_state->batch_scratch_bytes == next->batch->scratch[0]->allocated);
     const unsigned long cursor = ((struct gpu_arena *)(uintptr_t)arena)->current->cursor;
     output = ULONG_MAX;
-    REQUIRE(submit_scratch_batch(input, &output, 2, 1) == -EAGAIN);
+    REQUIRE(submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)required, 1, 1) == -EAGAIN);
     REQUIRE(output == ULONG_MAX && ((struct gpu_arena *)(uintptr_t)arena)->current->cursor == cursor);
     lock_state();
     state.fence_allowed[ID(next->recording.fence)] = 1;
@@ -3139,7 +3142,9 @@ static void scratch_pool_does_not_keep_device_alive(void) {
 
 static void scratch_refusal_preserves_tight_arena(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
-    const unsigned long stages[][9] = { {0, (uintptr_t)&kernel}, {0, (uintptr_t)&kernel} };
+    const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
+    const unsigned long required[][9] = {{2, 0, 0, 0, 0, 0, 0, (uintptr_t)&kernel, (uintptr_t)&reduce}};
+    const unsigned long stages[][9] = {{0, (uintptr_t)&kernel}};
     reset();
     state.requirement_round = 64;
     long d = device(), arena = linea_gpu_arena_new((unsigned long)d, 128);
@@ -3150,7 +3155,7 @@ static void scratch_refusal_preserves_tight_arena(void) {
     const unsigned long cursor = owner->current->cursor;
     unsigned long output = ULONG_MAX;
     state.requirement_extra = batch_scratch_limit;
-    REQUIRE(submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, 2, 1) == -EAGAIN);
+    REQUIRE(submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)required, 1, 1) == -EAGAIN);
     REQUIRE(output == ULONG_MAX && state.queue_submits == 0);
     REQUIRE(owner->current->cursor == cursor);
     state.requirement_extra = 0;
@@ -3166,8 +3171,50 @@ static void scratch_refusal_preserves_tight_arena(void) {
     clean();
 }
 
+static void pipeline_keeps_longest_scratch_prefix(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel widen = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_I64 | LINEA_GPU_KERNEL_BINDING_WIDTHS | UINT64_C(0x0008040400000000)};
+    const struct linea_gpu_kernel narrow = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_I64 | LINEA_GPU_KERNEL_BINDING_WIDTHS | UINT64_C(0x0004080800000000)};
+    unsigned long stages[8][9] = {0};
+    for (unsigned i = 0; i < 8; ++i) stages[i][1] = (uintptr_t)&map;
+    stages[6][1] = (uintptr_t)&widen;
+    stages[7][1] = (uintptr_t)&narrow;
+    reset();
+    state.int64 = VK_TRUE;
+    state.map_batch = state.inspect_pipeline = 1;
+    state.requirement_round = 1;
+    const long d = device(), arena = linea_gpu_arena_new((unsigned long)d, 4096);
+    REQUIRE(arena > 0);
+    const long input = linea_gpu_arena_buffer_new((unsigned long)arena, sizeof(uint32_t));
+    REQUIRE(input > 0);
+    /* Two four-byte ranges fit once Vulkan's extra allocation charge is
+     * included. The eighth stage would also make the widened value scratch. */
+    state.requirement_extra = (batch_scratch_limit - 2 * sizeof(uint32_t)) / 2;
+    const struct gpu_arena *owner = (const struct gpu_arena *)(uintptr_t)arena;
+    const unsigned long cursor = owner->current->cursor;
+    unsigned long prefix = 8, output = ULONG_MAX, bytes = ULONG_MAX;
+    const long first = linea_gpu_pipeline_batch(0, (unsigned long)input, &output, &bytes,
+        (uintptr_t)stages, &prefix, 1);
+    REQUIRE(first > 0 && prefix == 7 && bytes == sizeof(uint64_t));
+    REQUIRE(state.queue_submits == 1 && state.pipeline_dispatches == prefix);
+    REQUIRE(cursor == sizeof(uint32_t) && owner->current->cursor == state.atom + sizeof(uint64_t));
+    unsigned long rest = 1, answer = ULONG_MAX, answer_bytes = ULONG_MAX;
+    const long tail = linea_gpu_pipeline_batch((unsigned long)first, output, &answer, &answer_bytes,
+        (uintptr_t)&stages[prefix], &rest, 1);
+    REQUIRE(tail > 0 && rest == 1 && answer_bytes == sizeof(uint32_t) && state.queue_submits == 2);
+    REQUIRE(linea_gpu_wait((unsigned long)tail) == 0);
+    linea_gpu_submission_drop((unsigned long)tail);
+    linea_gpu_arena_drop((unsigned long)arena);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
 static void map_batch_rejection_preserves_predecessor(void) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
+    const unsigned long required[][9] = {{2, 0, 0, 0, 0, 0, 0, (uintptr_t)&kernel, (uintptr_t)&reduce}};
     const unsigned long stages[][9] = { {0, (uintptr_t)&kernel}, {0, (uintptr_t)&kernel}, {0, (uintptr_t)&kernel} };
     for (unsigned scenario = 0; scenario < 4; ++scenario) {
         reset();
@@ -3180,7 +3227,7 @@ static void map_batch_rejection_preserves_predecessor(void) {
         state.map_batch = 1;
         state.requirement_extra = batch_scratch_limit;
         REQUIRE(submit_test_pipeline((unsigned long)first, (unsigned long)middle, &output,
-            (uintptr_t)stages, 3, 1) == -EAGAIN);
+            (uintptr_t)required, 1, 1) == -EAGAIN);
         REQUIRE(state.queue_submits == 1 && ((struct gpu_device *)(uintptr_t)d)->batch_scratch_bytes == 0);
         state.requirement_extra = 0;
         inject("AllocateMemory", 2);
@@ -4107,6 +4154,7 @@ int main(int argc, char **argv) {
     pipeline_caps_physical_dispatches();
     pipeline_output_refusal_releases_measurement();
     scratch_refusal_preserves_tight_arena();
+    pipeline_keeps_longest_scratch_prefix();
     scratch_pool_does_not_reuse_pending_buffers();
     scratch_pool_evicts_before_rounded_refusal();
     scratch_pool_stops_recycling_on_device_loss();

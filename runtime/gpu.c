@@ -2440,7 +2440,7 @@ struct gpu_pipeline_step {
 
 struct gpu_pipeline_recording {
     struct gpu_pipeline_step steps[LINEA_GPU_PIPELINE_BATCH_LIMIT];
-    unsigned long scratch[2], output_bytes;
+    unsigned long scratch[2], output_bytes, before_scratch_growth;
     unsigned count, length;
     int has_alternative;
 };
@@ -2573,7 +2573,10 @@ static void append_pipeline_step(struct gpu_pipeline_recording *plan, const stru
     if (plan->count) {
         const unsigned previous = plan->count - 1;
         const unsigned long bytes = plan->steps[previous].output_bytes;
-        if (bytes > plan->scratch[previous % 2]) plan->scratch[previous % 2] = bytes;
+        if (bytes > plan->scratch[previous % 2]) {
+            plan->scratch[previous % 2] = bytes;
+            plan->before_scratch_growth = plan->length;
+        }
     }
     plan->steps[plan->count++] = *step;
 }
@@ -2935,7 +2938,7 @@ static long submit_outer(unsigned long columns, unsigned long rows, unsigned lon
 
 static long submit_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
                                   unsigned long *output_bytes, const struct gpu_pipeline_stage *stages,
-                                  unsigned long *offered, unsigned long count) {
+                                  unsigned long *offered, unsigned long count, unsigned long *retry_length) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_device *d = a->device;
     struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
@@ -3000,7 +3003,13 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
             selected = choices;
             result = prepare_pipeline_scratch(s, &ordinary, &ordinary, 0);
         }
-        if (result < 0) goto abandon;
+        if (result < 0) {
+            /* Stop before the last logical stage that increased scratch.
+             * Every longer prefix needs the exact same two ranges. Both
+             * passes of a materialized reduction count as one stage. */
+            if (result == -EAGAIN) *retry_length = ordinary.before_scratch_growth;
+            goto abandon;
+        }
     }
     long allocated = linea_gpu_result_buffer_sized_like(input, ordinary.output_bytes);
     if (allocated < 0) { result = allocated; goto abandon; }
@@ -3060,7 +3069,17 @@ long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, un
             .kernel = stage[1], .scalar_bits = stage[2], .map_kernel = stage[7], .combine_kernel = stage[8],
             .right = stage[3], .rows = stage[4], .inner = stage[5], .columns = stage[6] };
     }
-    return submit_pipeline_batch(predecessor, input, output, output_bytes, stages, offered, count);
+    unsigned long length = stage_count;
+    while (1) {
+        unsigned long retry_length = 0;
+        long result = submit_pipeline_batch(predecessor, input, output, output_bytes, stages, &length, count, &retry_length);
+        if (result >= 0) {
+            *offered = length;
+            return result;
+        }
+        if (!retry_length) return result;
+        length = retry_length;
+    }
 }
 
 static long submit_zip(unsigned long left, unsigned long right, unsigned long output,

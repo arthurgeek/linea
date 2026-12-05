@@ -3819,6 +3819,21 @@ measurements.
 
 ### Deferred map batching
 
+A scratch-pressure regression offers eight stages with two four-byte
+intermediate ranges. The final stage would make an eight-byte intermediate
+occupy scratch and exceed the budget after Vulkan's allocation charge.
+The fault driver verifies that the runtime accepts the first seven stages,
+returns the eight-byte intermediate extent and records the remaining stage
+as a dependent submission. It checks a single arena reservation for the
+accepted prefix. Other fault cases cover an indivisible materialized
+reduction whose first stage cannot fit and verify that it cannot publish
+a result or consume its predecessor.
+
+A checked physical probe on the M1 Pro processed 5,700,001 UInt32 elements
+through six narrow maps, a widening map and a final narrowing map. An
+eight-stage recording would need at least 68,400,012 bytes of scratch, above
+the 64 MiB budget. Every final element matched the integer reference.
+
 Starting a deferred pipeline from an input observation lets a zip, matrix
 product or ordered reduction be its first dispatch. Checked M1 Pro fixtures
 covered those three entry points, an empty reduction with a raw NaN seed,

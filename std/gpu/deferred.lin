@@ -73,22 +73,13 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Defer
         let Deferred { source, shape, stages: described } = self
         defer let stages = described
         let all = stages.as_slice()
-        let (first, length) = start_batch(*source, all, batch_length(all.length()))?
+        let (first, length) = start_batch(*source, all.subspan(0, batch_length(all.length())).unwrap())?
         defer var job = first
         var offset = length
         while offset < all.length() {
-            var count = batch_length(all.length() - offset)
-            while true {
-                let accepted = batch_result(&job.try_next_pipeline(all.subspan(start: offset, count: count).unwrap()))?
-                if accepted != 0 {
-                    offset += accepted
-                    break
-                }
-                if count == 1 {
-                    return .Err(runtime_error(mem.gpu_batch_retry))
-                }
-                count /= 2
-            }
+            let count = batch_length(all.length() - offset)
+            let accepted = batch_result(&job.next_pipeline(all.subspan(start: offset, count: count).unwrap()))?
+            offset += accepted
         }
         .Ok(.{ job, shape, inputs = .{} })
     }
@@ -215,19 +206,8 @@ fn batch_length(remaining: UInt64) -> UInt64 {
     }
 }
 
-fn start_batch[B: mem.GpuResidentBuffer](source: B, stages: mem.Slice[mem.GpuStage[B]], count: UInt64) -> Result[(mem.GpuJob[B], UInt64), GpuError] where carries(.Ok: source) {
-    var length = count
-    while length > 1 {
-        let first = mem.GpuJob.start_pipeline(source, stages.subspan(start: 0, count: length).unwrap())
-        match first {
-            Ok(batch) => return .Ok(batch),
-            Err(code) => if code != mem.gpu_batch_retry {
-                return .Err(runtime_error(code))
-            },
-        }
-        length /= 2
-    }
-    match mem.GpuJob.start_pipeline(source, stages.subspan(start: 0, count: 1).unwrap()) {
+fn start_batch[B: mem.GpuResidentBuffer](source: B, stages: mem.Slice[mem.GpuStage[B]]) -> Result[(mem.GpuJob[B], UInt64), GpuError] where carries(.Ok: source) {
+    match mem.GpuJob.start_pipeline(source, stages) {
         Ok(batch) => .Ok(batch),
         Err(code) => .Err(runtime_error(code)),
     }
