@@ -3831,8 +3831,13 @@ In six interleaved process pairs with the same checked runtime, a
 256-element fill from outside a two-carrier loop moved from 64.5 to 45.0 µs
 and from outside a four-carrier loop from 146.0 to 134.5 µs. Inside the
 four-carrier loop the same fill took 88.0 and 87.5 µs. Native qualification
-was active and process medians varied widely. These runs verify every
-result and do not establish a general speedup.
+was active and process medians varied widely. Repeating six process pairs
+after the standard-library suite finished gave 51.5 to 47.0 µs and 141.5 to
+139.0 µs from outside the two- and four-carrier loops. On the four-carrier
+loop the 256-element fill took 90.5 and 89.0 µs. Each run verified every
+result. The quieter run puts the measured benefit at a few microseconds
+for the small fill. The 2,031 standard-library tests also passed,
+including the reduction that moves an owned, unshareable result.
 
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
