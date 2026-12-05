@@ -3270,15 +3270,13 @@ pub const Reach = struct {
         }
     }
 
-    /// Whether a `use` could bring `trait` into scope: this module has an
-    /// import route to the trait's, the question `Program.importRoute`
-    /// answers. The root module and a module beneath a directory such as
-    /// `my-lib` are reached by no import, so a trait either declares is not
-    /// offered as missing a `use`.
+    /// Whether a `use` could bring `trait` into scope: the declaring module
+    /// must be importable and the trait visible from this module.
     fn usable(self: Reach, trait: node.DeclId) bool {
         const m = self.moduleOf(trait);
         if (m == .none or m.index() >= self.source_program.modules.len) return true;
-        return self.source_program.importRoute(self.from, m) != null;
+        return self.source_program.importRoute(self.from, m) != null and
+            resolve_mod.memberIsReachable(self.ast, self.source_program, trait, m, self.from);
     }
 
     fn memberTakes(self: Reach, member: node.DeclId, kind: MemberSought) bool {
