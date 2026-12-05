@@ -7629,16 +7629,21 @@ reduction is the result of applying `map` to the corresponding input.
 The combine order and empty input result follow ordinary device reduction.
 The seed has the mapper's result type and is passed directly to the reduction.
 Both ordinary callables must form a pair the compiler can establish at a
-reached direct call to `gpu.reduce_map`. A pair for which no admitted image exists returns
-`.UnsupportedFunction`.
+reached direct call to `gpu.reduce_map` or `then_reduce_map`. A pair for which
+no admitted image exists returns `.UnsupportedFunction`.
 
 `gpu.submit_map(input, body)` queues a map and returns a pending result with
 the input shape and the callable's result element type.
-`then_map(body)` and `then_zip(right, body)` consume a pending result and
-queue a dependent operation. Each infers the next pending element type from
+`then_map(body)`, `then_zip(right, body)`, `then_matmul_map(right, body)` and
+`then_reduce_map(initial, map, combine)` consume a pending result and queue
+a dependent operation. Each infers the next pending element type from
 the callable's result and sizes its output in the original allocation domain.
-The zip checks shape and device compatibility and carries the right input's
-arena observation until the chain settles.
+The binary operations check shape and device compatibility and carry the
+right input's arena observation until the chain settles. A mapped reduction
+produces a rank-zero pending tensor and preserves the ordinary reduction's
+combine order and empty input result. A matrix product takes a rank-two
+pending tensor and applies the callable to each completed dot product.
+Each operation retains its own queue-acceptance boundary.
 `wait()` consumes the pending chain and returns its completed tensor or
 failure. The completed tensor carries the allocation domain of the
 original input, so an independent right arena can reset after the wait.

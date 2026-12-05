@@ -3365,8 +3365,9 @@ that workgroup puts extra work in each lane's ordered fold. A separate
 elementwise dispatch spreads the map across the device. A more general
 deferred pipeline needs the freedom to materialize a stage when fusing
 it would restrict parallelism, while preserving the specified reduction
-order. The current pending API covers the elementwise prefix and has no
-queued reduction operation.
+order. The measured pending implementation queued the elementwise prefix
+and waited before reducing. The subsequent dependent reduction and matrix
+methods retain one submission boundary per stage.
 
 ### SIMD work partition
 

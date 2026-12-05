@@ -3306,12 +3306,14 @@ call graph as one body. Its intermediate values remain local to each invocation.
 A reusable elementwise computation stores the certified image identity.
 Each binding establishes fresh observations without changing that identity.
 
-A pending map owns its unpublished output and the submission. A dependent
-map or zip consumes that pending value, reserves output in the same
-allocation domain and queues a read of the earlier output on the same
-device. It can change the element type while retaining that allocation
-domain. The next dispatch's compute barrier makes the predecessor's writes
-visible.
+A pending operation owns its unpublished output and the submission. A
+dependent map, zip, mapped reduction or matrix product consumes that
+pending value, reserves output in the same allocation domain and queues a
+read of the earlier output on the same device. It can change the element
+type while retaining that allocation domain. A reduction changes the rank
+to zero. Matrix products keep their classified and ordinary recording
+choices. The next dispatch's compute barrier makes the predecessor's
+writes visible.
 The submission retains its predecessor and settles the predecessor's
 status before publishing the result. Earlier failures propagate even
 when the successor's fence reports success. An empty dependent map settles the dependency without
