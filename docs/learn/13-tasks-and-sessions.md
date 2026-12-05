@@ -1563,6 +1563,17 @@ Each accepts an optional `policy: task.Policy` argument:
 - `Policy.Sequential`: runs every job on the caller, one after another, starts no task and is completely deterministic.
 - `Policy.Threads(max)`: runs at most `max` jobs at once, on tasks of their own. `map`, `all` and `lazy_map` start at most `max` worker tasks, and a worker that finishes takes the next items at once, so a call starts no more tasks however many items it maps; `join`, `join3` and `join4` run up to `max` jobs at once, on `max - 1` tasks of their own and the caller. `.Threads(1)` runs the jobs in turn on the caller, and a `max` of 0 stops the program.
 
+For an existing mutable `mem.View`, `task.reduce_view` lends disjoint,
+contiguous ranges to the worker callback and combines their answers in range
+order. A logical unit can span multiple elements, such as a whole row.
+`minimum_units_per_worker:` limits how finely the view is split, and
+`policy:` caps the number of ranges. The caller executes one range,
+and each other range needs at most one worker. A refused task preparation
+runs its portion on the caller with the same split and reduction order.
+To get the same result across worker counts, use a combine operation that
+can combine the answers to adjacent ranges. The `reduce_view_in` form
+takes a shareable allocator for the workers.
+
 `independent_work.lin`:
 
 ```linea
