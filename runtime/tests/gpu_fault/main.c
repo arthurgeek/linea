@@ -111,7 +111,7 @@ struct fake_state {
     unsigned queue_submits;
     uint32_t storage_limit;
     uint64_t plan_clock, regular_ns, classified_ns, combined_ns, matrix_observation_ns, matrix_pipeline_ns;
-    uint64_t local_ns[3];
+    uint64_t local_ns[3], materialized_local_ns[3];
     unsigned refused_width, refused_width_attempts;
     size_t shader_bytes;
     int standard_only, pinned_only;
@@ -2882,6 +2882,53 @@ static void pipeline_calibrates_workgroup_width(void) {
     clean();
 }
 
+static void pipeline_calibrates_materialized_workgroup_width(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_WORKGROUP_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID};
+    const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
+    const unsigned long stages[][9] = {
+        {2, (uintptr_t)&reduce, 0, 0, 0, 0, 0, (uintptr_t)&map, (uintptr_t)&reduce},
+    };
+    reset();
+    state.map_batch = state.inspect_pipeline = 1;
+    state.plan_clock = 1;
+    state.max_local_width = 128;
+    state.regular_ns = 90;
+    state.materialized_local_ns[0] = 100;
+    state.materialized_local_ns[1] = 80;
+    state.materialized_local_ns[2] = 15;
+    const long d = device(), arena = linea_gpu_arena_new((unsigned long)d, 16 * 1024);
+    REQUIRE(arena > 0);
+    const long input = linea_gpu_arena_buffer_new((unsigned long)arena, 65 * sizeof(uint32_t));
+    REQUIRE(input > 0);
+    const unsigned widths[] = {0, 64, 32, 128};
+    for (unsigned trial = 0; trial < 17; ++trial) {
+        unsigned long output = 0;
+        const long job = submit_test_pipeline(0, (unsigned long)input, &output, (uintptr_t)stages, 1, 65);
+        REQUIRE(job > 0 && output);
+        const unsigned width = trial < 16 ? widths[trial % 4] : 128;
+        const struct gpu_submission *s = (const struct gpu_submission *)(uintptr_t)job;
+        const struct object *command = &state.objects[ID(s->recording.command)];
+        REQUIRE(command->dispatch_count == (width ? 2u : 1u));
+        if (width) {
+            REQUIRE(state.objects[command->dispatch_pipelines[0]].local_width == width);
+            REQUIRE(command->dispatch_groups[0] == (65 + width - 1) / width);
+        }
+        REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+        linea_gpu_buffer_drop(output);
+    }
+    const struct gpu_arena *owner = (const struct gpu_arena *)(uintptr_t)arena;
+    const unsigned long cursor = owner->current->cursor;
+    const unsigned queued = state.queue_submits;
+    inject("EndCommandBuffer", 1);
+    REQUIRE(measured_pipeline(input, stages, 65) == 1);
+    REQUIRE(state.queue_submits == queued + 1 && owner->current->cursor == cursor + 64);
+    linea_gpu_arena_drop((unsigned long)arena);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
 static void pipeline_caps_physical_dispatches(void) {
     const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
     const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
@@ -4151,6 +4198,7 @@ int main(int argc, char **argv) {
     execution_revisits_a_faster_ordinary_recording();
     pipeline_chooses_measured_materialization();
     pipeline_calibrates_workgroup_width();
+    pipeline_calibrates_materialized_workgroup_width();
     pipeline_caps_physical_dispatches();
     pipeline_output_refusal_releases_measurement();
     scratch_refusal_preserves_tight_arena();

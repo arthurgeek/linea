@@ -3923,6 +3923,22 @@ the measured winner and re-records at the ordinary width on a preparation
 failure. Those tests also check the workgroup counts for every dispatch and
 one arena reservation and queue submission during the retry.
 
+The planner also compares width variants of materialized reductions and
+classified matrix recordings. A deterministic fault case makes the
+128-thread materialized mapper faster than the fused reduction and the
+32- and 64-thread materialized versions. All four choices calibrate, the
+materialized 128-thread choice wins, and an injected recording failure
+falls back to a single fused dispatch using the existing arena reservation.
+
+A paired M1 Pro rerun used the same changing-seed reduction workload,
+compiler, checked storage and warmup schedule. All 432 timed outputs
+matched the integer reference. Qualification ran concurrently. The
+million-element median of process medians was 2.531 ms with the preceding
+planner and 2.505 ms with the additional options. One preceding-planner
+process still spent 41.733 ms at its median, while the other two took
+2.531 and 2.506 ms. The new process medians ranged from 2.501 to 2.516 ms.
+The width-selection evidence comes from the deterministic fault case.
+
 On the M1 Pro with MoltenVK, `bench/gpu_deferred.lin` alternated
 eager-dependent and deferred map chains over the same resident Float32
 input. Each case used four warmups and 15 measured runs for each form.

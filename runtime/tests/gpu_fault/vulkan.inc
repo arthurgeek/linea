@@ -465,7 +465,10 @@ static VkResult VKAPI_CALL fake_QueueSubmit(VkQueue queue, uint32_t submitCount,
     if (state.inspect_pipeline) state.pipeline_dispatches = command->dispatch_count;
     if (state.plan_clock) {
         const unsigned width = state.objects[command->pipeline].local_width;
-        if (state.local_ns[0]) state.plan_clock += state.local_ns[width == 32 ? 1 : (width == 128 ? 2 : 0)];
+        if (state.materialized_local_ns[0] && command->dispatch_count == 2) {
+            const unsigned first_width = state.objects[command->dispatch_pipelines[0]].local_width;
+            state.plan_clock += state.materialized_local_ns[first_width == 32 ? 1 : (first_width == 128 ? 2 : 0)];
+        } else if (state.local_ns[0]) state.plan_clock += state.local_ns[width == 32 ? 1 : (width == 128 ? 2 : 0)];
         else if (state.inspect_pipeline && !state.mixed_classification)
             state.plan_clock += command->dispatch_count > 1 ? state.classified_ns : state.regular_ns;
         else if (state.combined_ns && command->indirect_buffer && command->dispatch_count == 6)

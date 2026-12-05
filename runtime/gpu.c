@@ -81,18 +81,20 @@ struct gpu_completion_worker {
     int stopping;
 };
 
+enum gpu_batch_traversal { batch_direct, batch_materialized, batch_classified, batch_combined, batch_traversal_count };
+enum { workgroup_plan_slots = 8, workgroup_variants = 3 };
+
 enum {
     matrix_plan_slots = 8,
     matrix_content_slots = 16,
     execution_samples = 3,
-    execution_variant_limit = 6,
+    execution_variant_limit = batch_traversal_count * workgroup_variants,
     execution_preparation_delay_limit = 64,
     execution_probe_interval_windows = 4,
     matrix_plan_trials = 2 * (1 + execution_samples),
     matrix_probe_delay_limit = 8 * matrix_plan_trials,
 };
 
-enum { workgroup_plan_slots = 8, workgroup_variants = 3 };
 static const uint32_t workgroup_widths[workgroup_variants] = {gpu_workgroup_width, 32, 128};
 
 struct gpu_execution_preparation {
@@ -2457,13 +2459,22 @@ struct gpu_batch_choice {
     unsigned workgroup;
 };
 
-enum gpu_batch_alternative {
-    batch_materialized = 1u << 0,
-    batch_classified = 1u << 1,
-    batch_combined = 1u << 2,
-    batch_workgroup32 = 1u << 3,
-    batch_workgroup128 = 1u << 4,
-};
+/* A recording can change the width of each eligible stage. Other stages
+ * keep their ordinary launch. The shape key records which combinations
+ * exist so a candidate's index always identifies the same combination. */
+static void add_batch_choices(struct gpu_batch_choice *choices, unsigned *count, unsigned *alternatives,
+                              struct gpu_batch_choice choice, enum gpu_batch_traversal traversal) {
+    unsigned widths = 1;
+    for (unsigned i = 0; i < choice.recording->count; ++i)
+        for (unsigned width = 1; width < workgroup_variants; ++width)
+            if (choice.recording->steps[i].workgroups[width - 1].entry) widths |= 1u << width;
+    for (unsigned width = 0; width < workgroup_variants; ++width) {
+        if (!(widths & (1u << width))) continue;
+        choice.workgroup = width;
+        choices[(*count)++] = choice;
+        *alternatives |= 1u << ((unsigned)traversal * workgroup_variants + width);
+    }
+}
 
 /* Legality and image admission are shared with standalone matrix dispatch.
  * Profitability comes from the complete mixed recording, including the
@@ -2675,14 +2686,26 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
                                                         const struct gpu_batch_choice *choices, unsigned variants,
                                                         unsigned alternatives, unsigned *selected) {
     struct gpu_device *d = s->device;
-    /* A combined recording can reuse either alternative's cached entries. */
+    /* Classification and width selection can reuse the same lookups. */
     unsigned cold_entries[execution_variant_limit] = {0};
+    unsigned width_costs[2][workgroup_variants] = {0}, checked_widths[2] = {1, 0};
+    unsigned classifier_costs[2] = {0}, checked_classifiers = 0;
     for (unsigned i = 1; i < variants; ++i) {
         const struct gpu_batch_choice *choice = &choices[i];
-        if (choice->recording != choices[0].recording || choice->workgroup)
-            cold_entries[i] = pipeline_cold_entries(d, &choices[0], choice);
-        if (choice->classified)
-            cold_entries[i] += pipeline_cold_classifiers(d, &choice->recording->steps[choice->classified->step]);
+        const unsigned recording = choice->recording != choices[0].recording;
+        const unsigned width = choice->workgroup;
+        if (!(checked_widths[recording] & (1u << width))) {
+            width_costs[recording][width] = pipeline_cold_entries(d, &choices[0], choice);
+            checked_widths[recording] |= 1u << width;
+        }
+        cold_entries[i] = width_costs[recording][width];
+        if (choice->classified) {
+            if (!(checked_classifiers & (1u << recording))) {
+                classifier_costs[recording] = pipeline_cold_classifiers(d, &choice->recording->steps[choice->classified->step]);
+                checked_classifiers |= 1u << recording;
+            }
+            cold_entries[i] += classifier_costs[recording];
+        }
     }
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     const int isolated = d->active_submissions == 1;
@@ -2957,7 +2980,7 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
         (ordinary.count == 1 || first->right);
     struct gpu_pipeline_policy *policy = NULL;
     struct gpu_submission *s = NULL;
-    struct gpu_batch_choice choices[execution_variant_limit] = {{ .recording = &ordinary }};
+    struct gpu_batch_choice choices[execution_variant_limit];
     const struct gpu_batch_choice *selected = &choices[0];
     struct gpu_batch_classification qualification, combined;
     if (!single_eager) {
@@ -2965,32 +2988,22 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
         if (reserved < 0) return reserved == -EAGAIN ? -ENOMEM : reserved;
         s = (struct gpu_submission *)(uintptr_t)reserved;
         qualification = qualified_batch_classification(d, &ordinary);
-        unsigned variants = 1, alternatives = 0;
-        if (materialized.count) {
-            choices[variants++] = (struct gpu_batch_choice){ .recording = &materialized };
-            alternatives |= batch_materialized;
-        }
+        unsigned variants = 0, alternatives = 0;
+        add_batch_choices(choices, &variants, &alternatives,
+            (struct gpu_batch_choice){ .recording = &ordinary }, batch_direct);
+        if (materialized.count)
+            add_batch_choices(choices, &variants, &alternatives,
+                (struct gpu_batch_choice){ .recording = &materialized }, batch_materialized);
         if (qualification.available) {
-            choices[variants++] = (struct gpu_batch_choice){ .recording = &ordinary, .classified = &qualification };
-            alternatives |= batch_classified;
+            add_batch_choices(choices, &variants, &alternatives,
+                (struct gpu_batch_choice){ .recording = &ordinary, .classified = &qualification }, batch_classified);
             if (materialized.count) {
                 combined = qualified_batch_classification(d, &materialized);
-                if (combined.available) {
-                    choices[variants++] = (struct gpu_batch_choice){ .recording = &materialized, .classified = &combined };
-                    alternatives |= batch_combined;
-                }
+                if (combined.available)
+                    add_batch_choices(choices, &variants, &alternatives,
+                        (struct gpu_batch_choice){ .recording = &materialized, .classified = &combined }, batch_combined);
             }
         }
-        /* Change only the widths available to this recording. Fixed-width
-         * stages and stages limited by the launch geometry keep their launch. */
-        const unsigned width_alternatives[] = {batch_workgroup32, batch_workgroup128};
-        for (unsigned i = 0; i < ordinary.count; ++i) {
-            for (unsigned width = 0; width < workgroup_variants - 1; ++width)
-                if (ordinary.steps[i].workgroups[width].entry) alternatives |= width_alternatives[width];
-        }
-        for (unsigned width = 0; width < workgroup_variants - 1; ++width)
-            if (alternatives & width_alternatives[width])
-                choices[variants++] = (struct gpu_batch_choice){ .recording = &ordinary, .workgroup = width + 1 };
         if (variants > 1) {
             unsigned choice = 0;
             policy = pipeline_policy_begin(s, stages, stage_count, count, choices, variants, alternatives, &choice);
