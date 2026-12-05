@@ -1,4 +1,5 @@
 import std.gpu
+import std.mem
 
 fn shift(value: Float32) -> Float32 {
     value + 1.0
@@ -48,10 +49,47 @@ fn empty_inner(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
     .Ok(true)
 }
 
+fn unchanged(value: Float32) -> Float32 {
+    value
+}
+
+fn half_word(word: UInt32) -> UInt32 {
+    word / 2
+}
+
+fn smaller(left: UInt32, right: UInt32) -> UInt32 {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+fn reduced_product(device: gpu.Device, first: Float32, expected: Float32) -> Result[Bool, gpu.GpuError] {
+    let width = UInt64(16)
+    defer let values = mem.Vec.from_fn(
+        width * width,
+        [first] |i| {
+            if i == 0 {
+                first
+            } else {
+                Float32(1.0)
+            }
+        },
+    ).unwrap()
+    defer let weights = mem.Vec.filled(width * width, Float32(1.0)).unwrap()
+    defer let left = device.upload(values.as_slice(), [width, width])?
+    defer let right = device.upload(weights.as_slice(), [width, width])?
+    let plan = gpu.prepare_map(left, unchanged)?.then_matmul_map(right, bits)?.then_reduce_map(UInt32.max, half_word, smaller)?
+    defer let output = plan.submit()?.wait()?
+    defer let words = gpu.download(output)?
+    .Ok(words.length() == 1 && words[0] == expected.to_bits() / 2)
+}
+
 fn main() -> Result[UInt8, gpu.GpuError] {
     defer let device = gpu.Device.open()?
     .Ok(
-        if products(device)? && empty_inner(device)? {
+        if products(device)? && empty_inner(device)? && reduced_product(device, 1.0, 16.0)? && reduced_product(device, Float32.from_bits(1), 15.0)? {
             0
         } else {
             1

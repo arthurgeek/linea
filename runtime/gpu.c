@@ -85,14 +85,14 @@ enum {
     matrix_plan_slots = 8,
     matrix_content_slots = 16,
     execution_samples = 3,
-    execution_variant_limit = 3,
+    execution_variant_limit = 4,
     execution_preparation_delay_limit = 64,
     execution_probe_interval_windows = 4,
     matrix_plan_trials = 2 * (1 + execution_samples),
     matrix_probe_delay_limit = 8 * matrix_plan_trials,
 };
 
-enum { workgroup_plan_slots = 8, workgroup_variants = execution_variant_limit };
+enum { workgroup_plan_slots = 8, workgroup_variants = 3 };
 static const uint32_t workgroup_widths[workgroup_variants] = {gpu_workgroup_width, 32, 128};
 
 struct gpu_execution_preparation {
@@ -134,7 +134,7 @@ enum { pipeline_policy_slots = 4 };
 struct gpu_pipeline_policy {
     struct gpu_pipeline_stage stages[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     unsigned long elements, length;
-    unsigned alternatives, classified_step;
+    unsigned alternatives;
     uint64_t creation_ns;
     struct gpu_execution_plan policy;
 };
@@ -2396,6 +2396,17 @@ struct gpu_batch_classification {
     int available;
 };
 
+struct gpu_batch_choice {
+    const struct gpu_pipeline_recording *recording;
+    const struct gpu_batch_classification *classified;
+};
+
+enum gpu_batch_alternative {
+    batch_materialized = 1u << 0,
+    batch_classified = 1u << 1,
+    batch_combined = 1u << 2,
+};
+
 /* Legality and image admission are shared with standalone matrix dispatch.
  * Profitability comes from the complete mixed recording, including the
  * real producer of the left operand and any in-queue exact fallback. */
@@ -2531,10 +2542,8 @@ static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_st
 }
 
 static int pipeline_matches(const struct gpu_pipeline_policy *entry, const struct gpu_pipeline_stage *stages,
-                            unsigned long length, unsigned long count, unsigned alternatives,
-                            const struct gpu_batch_classification *classified) {
+                            unsigned long length, unsigned long count, unsigned alternatives) {
     if (entry->length != length || entry->elements != count || entry->alternatives != alternatives) return 0;
-    if (classified && entry->classified_step != classified->step) return 0;
     for (unsigned i = 0; i < length; ++i) {
         const struct gpu_pipeline_stage *a = &entry->stages[i], *b = &stages[i];
         if (a->kind != b->kind || a->kernel != b->kernel || a->scalar_bits != b->scalar_bits ||
@@ -2577,31 +2586,35 @@ static unsigned pipeline_cold_classifiers(struct gpu_device *d, const struct gpu
 
 static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *s, const struct gpu_pipeline_stage *stages,
                                                         unsigned long length, unsigned long count,
-                                                        const struct gpu_pipeline_recording *ordinary,
-                                                        const struct gpu_pipeline_recording *materialized,
-                                                        const struct gpu_batch_classification *classified, unsigned *selected) {
+                                                        const struct gpu_batch_choice *choices, unsigned variants,
+                                                        unsigned alternatives, unsigned *selected) {
     struct gpu_device *d = s->device;
-    /* An already cached image incurs no creation cost. Both recordings
-     * pay their own preparation and execution costs in the actual sample. */
-    const unsigned cold_materialized = materialized ? pipeline_cold_entries(d, ordinary, materialized) : 0;
-    const unsigned cold_classified = classified ? pipeline_cold_classifiers(d, &ordinary->steps[classified->step]) : 0;
-    const unsigned variants = 1u + (materialized != NULL) + (classified != NULL);
-    const unsigned alternatives = (materialized ? 1u : 0u) | (classified ? 2u : 0u);
-    const unsigned rival_entries = cold_materialized > cold_classified ? cold_materialized : cold_classified;
+    /* Combined choices share the pipelines of their individual alternatives.
+     * Charge only absent entries, and measure the actual complete recording. */
+    unsigned startup_entries = 0, rival_entries = 0;
+    for (unsigned i = 1; i < variants; ++i) {
+        const struct gpu_batch_choice *choice = &choices[i];
+        const int materialized = choice->recording != choices[0].recording;
+        const unsigned extra = materialized ? pipeline_cold_entries(d, choices[0].recording, choice->recording) : 0;
+        const unsigned classifier = choice->classified ?
+            pipeline_cold_classifiers(d, &choice->recording->steps[choice->classified->step]) : 0;
+        if (!materialized || !choice->classified) startup_entries += extra + classifier;
+        if (rival_entries < extra + classifier) rival_entries = extra + classifier;
+    }
+    if (startup_entries < rival_entries) startup_entries = rival_entries;
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     const int isolated = d->active_submissions == 1;
     struct gpu_pipeline_policy *entry = NULL;
     if (atomic_load(&d->terminal)) goto done;
     for (unsigned i = 0; i < pipeline_policy_slots; ++i) {
-        if (!pipeline_matches(&d->pipeline_policies[i], stages, length, count, alternatives, classified)) continue;
+        if (!pipeline_matches(&d->pipeline_policies[i], stages, length, count, alternatives)) continue;
         entry = &d->pipeline_policies[i];
         break;
     }
     if (!entry && isolated) {
         entry = &d->pipeline_policies[d->next_pipeline_policy];
         d->next_pipeline_policy = (d->next_pipeline_policy + 1) % pipeline_policy_slots;
-        *entry = (struct gpu_pipeline_policy){ .length = length, .elements = count, .alternatives = alternatives,
-            .classified_step = classified ? classified->step : 0 };
+        *entry = (struct gpu_pipeline_policy){ .length = length, .elements = count, .alternatives = alternatives };
 
         for (unsigned i = 0; i < length; ++i) {
             entry->stages[i] = stages[i];
@@ -2610,7 +2623,7 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
     }
     if (entry) {
         s->batch_creation_ns = entry->creation_ns;
-        *selected = execution_select(s, &entry->policy, variants, cold_materialized + cold_classified, rival_entries, isolated);
+        *selected = execution_select(s, &entry->policy, variants, startup_entries, rival_entries, isolated);
     }
 done:
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
@@ -2852,20 +2865,35 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
     struct gpu_pipeline_policy *policy = NULL;
     struct gpu_submission *s = NULL;
     const struct gpu_pipeline_recording *selected = &ordinary;
-    struct gpu_batch_classification qualification;
+    struct gpu_batch_classification qualification, combined;
     const struct gpu_batch_classification *classified = NULL;
     if (!single_eager) {
         long reserved = submission_begin(d, prior);
         if (reserved < 0) return reserved == -EAGAIN ? -ENOMEM : reserved;
         s = (struct gpu_submission *)(uintptr_t)reserved;
         qualification = qualified_batch_classification(d, &ordinary);
-        const struct gpu_pipeline_recording *reduction = materialized.count ? &materialized : NULL;
-        const struct gpu_batch_classification *matrix = qualification.available ? &qualification : NULL;
-        if (reduction || matrix) {
+        struct gpu_batch_choice choices[execution_variant_limit] = {{ &ordinary, NULL }};
+        unsigned variants = 1, alternatives = 0;
+        if (materialized.count) {
+            choices[variants++] = (struct gpu_batch_choice){ &materialized, NULL };
+            alternatives |= batch_materialized;
+        }
+        if (qualification.available) {
+            choices[variants++] = (struct gpu_batch_choice){ &ordinary, &qualification };
+            alternatives |= batch_classified;
+            if (materialized.count) {
+                combined = qualified_batch_classification(d, &materialized);
+                if (combined.available) {
+                    choices[variants++] = (struct gpu_batch_choice){ &materialized, &combined };
+                    alternatives |= batch_combined;
+                }
+            }
+        }
+        if (variants > 1) {
             unsigned choice = 0;
-            policy = pipeline_policy_begin(s, stages, stage_count, count, &ordinary, reduction, matrix, &choice);
-            if (choice && reduction && choice == 1) selected = reduction;
-            else if (choice) classified = matrix;
+            policy = pipeline_policy_begin(s, stages, stage_count, count, choices, variants, alternatives, &choice);
+            selected = choices[choice].recording;
+            classified = choices[choice].classified;
         }
         result = prepare_pipeline_scratch(s, selected, &ordinary, classified != NULL);
         if (result < 0 && (selected != &ordinary || classified) && !atomic_load(&d->terminal)) {

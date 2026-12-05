@@ -3823,3 +3823,13 @@ containing a subnormal selected zero tiled groups and 4,224 ordered
 groups. All downloaded output words matched the scalar reference.
 The instrumentation read indirect arguments after the fence and was
 used only to establish which path executed.
+
+A follow-up cold graph used a 1,024 × 1,024 product with a UInt32
+epilogue and an ordered mapped minimum. Across 100 regular-input
+requests, the trace recorded 4 classified batches with an in-reduction
+mapper and 87 classified batches with a separate map. The latter path
+used 4,096 tiled groups and zero ordered groups. One later subnormal
+case used zero tiled groups and 16,384 ordered groups with the
+separate map. Each reduction result matched its independent reference.
+The corresponding 512 × 512 by 512 × 528 graph returned the expected
+result through the ordinary recording in this run.

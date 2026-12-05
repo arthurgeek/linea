@@ -3363,10 +3363,11 @@ Preparation failure can fall back to the ordinary recording without
 reserving another arena output.
 A batch can try classified tiling for its first legal matrix stage after
 its own ordinary execution earns the preparation budget. The planner
-measures that complete recording as a separate candidate. Its classifier reads the actual queue-ordered
-operands and selects the tiled or ordered matrix dispatch. Its argument
-storage shares the batch scratch budget, and both indirect passes count
-toward the recording limit. Optional preparation failures use the
+measures complete recordings with these choices separately and together
+when both fit within the dispatch limit. The classifier reads the actual
+queue-ordered operands and selects the tiled or ordered matrix dispatch.
+Its argument storage shares the batch scratch budget, and both indirect
+passes count toward the recording limit. Optional preparation failures use the
 ordinary recording and its original arena output.
 `std.tensor` owns rank, shapes and completed-value operations. Sequential
 CPU and GPU storage implement the same storage trait. The GPU adapter waits directly in the calling

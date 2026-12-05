@@ -109,7 +109,7 @@ struct fake_state {
     int hold_matrix_recording, matrix_recorded, resume_matrix_recording;
     unsigned queue_submits;
     uint32_t storage_limit;
-    uint64_t plan_clock, regular_ns, classified_ns, matrix_observation_ns, matrix_pipeline_ns;
+    uint64_t plan_clock, regular_ns, classified_ns, combined_ns, matrix_observation_ns, matrix_pipeline_ns;
     uint64_t local_ns[3];
     unsigned refused_width, refused_width_attempts;
     size_t shader_bytes;
@@ -2548,9 +2548,22 @@ static void pipeline_classifies_only_after_mixed_measurements(void) {
                 {4, (uintptr_t)&matrix_images, 0, (unsigned long)rhs, 16, 16, 16, 0, 0},
                 {2, (uintptr_t)&reduce, 0, 0, 0, 0, 0, (uintptr_t)&map, (uintptr_t)&reduce},
             };
+            state.combined_ns = 20;
+            for (unsigned trial = 0; trial < 16; ++trial)
+                REQUIRE(measure_classified_batch(lhs, &mixed[0][0], 3) == 3 + trial % 4);
+            REQUIRE(measure_classified_batch(lhs, &mixed[0][0], 3) == 6);
+            const unsigned combined_submits = state.queue_submits;
+            inject("BeginCommandBuffer", 1);
+            REQUIRE(measure_classified_batch(lhs, &mixed[0][0], 3) == 3);
+            REQUIRE(state.queue_submits == combined_submits + 1 && state.named_calls == 2);
+            state.fail_name = NULL;
+
+            enum { combined_limit = LINEA_GPU_PIPELINE_BATCH_LIMIT - 2 };
+            unsigned long limited[combined_limit][9];
+            for (unsigned i = 0; i < combined_limit; ++i)
+                memcpy(limited[i], mixed[i == combined_limit - 1 ? 2 : (i == 1 ? 1 : 0)], sizeof(limited[i]));
             for (unsigned trial = 0; trial < 12; ++trial)
-                REQUIRE(measure_classified_batch(lhs, &mixed[0][0], 3) == 3 + trial % 3);
-            REQUIRE(measure_classified_batch(lhs, &mixed[0][0], 3) == 5);
+                REQUIRE(measure_classified_batch(lhs, &limited[0][0], combined_limit) == combined_limit + trial % 3);
 
             enum { capped_length = LINEA_GPU_PIPELINE_BATCH_LIMIT - 1 };
             unsigned long capped[capped_length][9];

@@ -467,6 +467,8 @@ static VkResult VKAPI_CALL fake_QueueSubmit(VkQueue queue, uint32_t submitCount,
         if (state.local_ns[0]) state.plan_clock += state.local_ns[width == 32 ? 1 : (width == 128 ? 2 : 0)];
         else if (state.inspect_pipeline && !state.mixed_classification)
             state.plan_clock += command->dispatch_count > 1 ? state.classified_ns : state.regular_ns;
+        else if (state.combined_ns && command->indirect_buffer && command->dispatch_count == 6)
+            state.plan_clock += state.combined_ns;
         else state.plan_clock += command->indirect_buffer ? state.classified_ns : state.regular_ns;
     }
     ++state.queue_submits;
