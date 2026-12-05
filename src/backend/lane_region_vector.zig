@@ -28,13 +28,15 @@ pub fn canInterleaveDivergent(module: *const mir.Module, selection: Selection) b
     const region = selection.report.outcome.accepted;
     if (selection.width > std.math.maxInt(u32) / 2 or selection.width < 2) return false;
     const group_width = selection.width * 2;
-    if (region.count < group_width or region.count % group_width >= selection.width) return false;
-    return true;
+    if (region.count < group_width) return false;
+    // A runtime bound supplies the packet count after the interval guard.
+    // Its certified maximum cannot predict the scalar remainder.
+    return region.runtime_bound != null or region.count % group_width < selection.width;
 }
 
 pub fn supportsInterleaving(module: *const mir.Module, selection: Selection) bool {
     const region = selection.report.outcome.accepted;
-    if (selection.stages != null or region.runtime_bound != null or region.conditional or
+    if (selection.stages != null or region.conditional or
         !region.checked_calls or region.calls.len != 1) return false;
     const function = module.functionOf(selection.function);
     for (region.checked) |id| switch (function.tagOf(id)) {

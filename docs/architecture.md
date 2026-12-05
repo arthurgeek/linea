@@ -294,10 +294,14 @@ results. A common countdown is sufficient because every active packet charges
 one unit per step. The paired traversal admits immutable fixed-array reads
 and writes to fresh storage or a borrowed view. A borrowed destination
 uses the same whole-interval bounds, overflow and overlap guards before
-starting the paired traversal. A checked addition of an unchanged scalar
-parameter can shift a borrowed interval. The preheader reads the parameter
-slot and checks the shifted end before using the shifted base for packet
-addresses and overlap checks. Checked table reads gather under the lane bounds
+starting the paired traversal. A certified runtime bound caps the interval
+used for planning. At execution, the guarded count determines how many
+complete groups can run. The original scalar loop starts at the first
+uncommitted element, including when the interval is shorter than a group.
+A checked addition of an unchanged scalar parameter can shift a borrowed
+interval. The preheader reads the parameter slot and checks the shifted end
+before using the shifted base for packet addresses and overlap checks.
+Checked table reads gather under the lane bounds
 predicate. The traversal stages the group's writes until both packets complete
 and all active checks pass. A failed check or budget exhaustion replays the
 group from its first element in the original scalar traversal. The target
