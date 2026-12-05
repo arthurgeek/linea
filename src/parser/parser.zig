@@ -10754,7 +10754,7 @@ test "qualified trait references parse in every trait position" {
         \\@derive(protocol.Marker)
         \\struct Item {}
         \\impl protocol.Parent for Item {}
-        \\fn accepts[T: protocol.Parent](_value: T) where T: protocol.Parent {}
+        \\fn accepts[T: protocol.Parent](value: T) where T: protocol.Parent {}
         \\fn main() -> UInt8 { 0 }
     );
     try testing.expectEqual(@as(u32, 0), got.errors);
@@ -11580,9 +11580,9 @@ test "written selections follow applied grouped and chained bases" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const got = try parseProgramText(arena.allocator(),
-        \\fn first[T](_value: Box[T].Item) -> module.Box[T].Item { panic("unused") }
-        \\fn second[T](_value: (Box[T]).Item.Next) -> [UInt8; 2].Item { panic("unused") }
-        \\fn third[T](_value: (fn(read value: T) -> T).Item) {}
+        \\fn first[T](value: Box[T].Item) -> module.Box[T].Item { panic("unused") }
+        \\fn second[T](value: (Box[T]).Item.Next) -> [UInt8; 2].Item { panic("unused") }
+        \\fn third[T](value: (fn(read value: T) -> T).Item) {}
     );
     try testing.expectEqual(@as(u32, 0), got.errors);
     try testing.expect(std.mem.indexOf(u8, got.dump, "module.Box[T].Item") != null);
@@ -11595,7 +11595,7 @@ test "written selection missing member preserves following declarations" {
     defer arena.deinit();
     const gpa = arena.allocator();
     const source: Source = .{ .path = "t.lin", .text =
-        \\fn broken[T](_value: Box[T].) {}
+        \\fn broken[T](value: Box[T].) {}
         \\fn main() -> UInt8 { 0 }
     };
     var sink = Sink.init(gpa);
@@ -11618,7 +11618,7 @@ test "written selection height includes its completed base" {
     defer arena.deinit();
     const gpa = arena.allocator();
     var source: std.ArrayList(u8) = .empty;
-    try source.appendSlice(gpa, "fn consume(_value: ");
+    try source.appendSlice(gpa, "fn consume(value: ");
     for (0..max_nesting / 2) |_| try source.appendSlice(gpa, "Box[");
     try source.appendSlice(gpa, "UInt8");
     for (0..max_nesting / 2) |_| try source.append(gpa, ']');
@@ -12878,9 +12878,9 @@ test "benchmark declarations refuse invalid case shapes" {
 
 test "simd qualified array type syntax accepts numeric and Bool lanes" {
     const cases = [_][]const u8{
-        "fn consume(_value: @simd [Float32; 4]) {}",
-        "fn consume(_value: @simd [Bool; 9]) {}",
-        "fn consume[let n: UInt64](_value: @simd [Float32; n]) {}",
+        "fn consume(value: @simd [Float32; 4]) {}",
+        "fn consume(value: @simd [Bool; 9]) {}",
+        "fn consume[let n: UInt64](value: @simd [Float32; n]) {}",
     };
     for (cases) |text| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -12893,7 +12893,7 @@ test "simd qualified array type syntax accepts numeric and Bool lanes" {
 test "simd qualified array refuses a nonarray as a type error" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const codes = try codesOf(arena.allocator(), "fn consume(_value: @simd Float32) {}");
+    const codes = try codesOf(arena.allocator(), "fn consume(value: @simd Float32) {}");
     try testing.expect(std.mem.indexOfScalar(?Code, codes, .s_nesting) == null);
     try testing.expect(std.mem.indexOfScalar(?Code, codes, .s_type) != null);
 }
@@ -12903,7 +12903,7 @@ test "simd qualified array syntax reaches every written type position" {
         "fn produce() -> @simd [Float32; 4] { [1.0, 2.0, 3.0, 4.0] }",
         "fn produce(values: borrow @simd [Float32; 4]) -> borrow @simd [Float32; 4] where borrows(values) { values }",
         "fn local() { let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0] }",
-        "fn take(_f: fn() -> @simd [Float32; 4]) {}",
+        "fn take(callback: fn() -> @simd [Float32; 4]) {}",
         "fn local() { let f = [] || -> @simd [Float32; 4] { [1.0, 2.0, 3.0, 4.0] } }",
         "enum Packet { Data(@simd [Float32; 4]) }",
         "struct Holder { values: @simd [Float32; 4] }",
@@ -12919,10 +12919,10 @@ test "simd qualified array syntax reaches every written type position" {
 
 test "simd generic arguments use the ordinary written type reader" {
     const cases = [_][]const u8{
-        "fn consume(_values: mem.Vec[@simd [Float32; 3]]) {}",
-        "fn local() { let _values = make[@simd [Float32; 3]]() }",
+        "fn consume(values: mem.Vec[@simd [Float32; 3]]) {}",
+        "fn local() { let values = make[@simd [Float32; 3]]() }",
         "type Wrapped = Wrapper[@simd [Float32; 3]]",
-        "fn consume(_values: Wrapper[borrow @simd [Bool; 9]]) {}",
+        "fn consume(values: Wrapper[borrow @simd [Bool; 9]]) {}",
     };
     for (cases) |text| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
