@@ -5,7 +5,8 @@ import std.io
 enum CustomError { Unavailable }
 
 impl Display for CustomError {
-    fn fmt[W: Writer](_self: Self, inout w: W) -> Result[(), W.Error] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        let _ = borrow self
         "GPU capability unavailable: original reason".fmt(&w)
     }
 }
