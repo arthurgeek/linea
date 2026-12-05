@@ -1798,8 +1798,16 @@ static void write_dispatch_descriptors(struct gpu_device *d, VkDescriptorSet set
     VkDescriptorBufferInfo buffer_info[3];
     VkWriteDescriptorSet writes[3];
     for (uint32_t i = 0; i < 3; ++i) {
+        unsigned long range = binding_bytes ? binding_bytes[i] : buffers[i]->bytes;
+        if (!range) {
+            /* An omitted empty stage can leave an earlier, narrower buffer
+             * as this descriptor's backing. The shader has no elements to read. */
+            const unsigned long backing = storage_extent(d, buffers[i]->bytes);
+            const unsigned long empty = storage_extent(d, 0);
+            range = backing < empty ? backing : empty;
+        }
         buffer_info[i] = (VkDescriptorBufferInfo){ .buffer = buffers[i]->buffer, .offset = buffers[i]->offset,
-            .range = storage_extent(d, binding_bytes ? binding_bytes[i] : buffers[i]->bytes) };
+            .range = range };
         writes[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = set, .dstBinding = i, .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_info[i] };

@@ -2578,6 +2578,39 @@ static void pipeline_empty_outer_keeps_prefix_output_sized(int exhausted) {
     clean();
 }
 
+static void pipeline_reduce_after_empty_outer_respects_binding_extent(void) {
+    reset();
+    state.int64 = VK_TRUE;
+    state.map_batch = state.inspect_pipeline = 1;
+    state.allow_completion = 0;
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel binary = {image_words, sizeof(image_words), 1};
+    const long d = device();
+    const long columns = linea_gpu_buffer_new((unsigned long)d, sizeof(uint32_t));
+    const long rows = linea_gpu_buffer_new((unsigned long)d, 0);
+    REQUIRE(columns > 0 && rows > 0);
+    const unsigned long stages[][9] = {
+        {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+        {5, (uintptr_t)&binary, 0, (unsigned long)rows, 0, 0, 1, 0, 0},
+        {2, (uintptr_t)&binary, UINT32_C(0x80000000), 0, 0, 0, 0, 0, 0},
+    };
+    unsigned long output = 0;
+    const long job = submit_test_pipeline(0, (unsigned long)columns, &output, (uintptr_t)stages, 3, 1);
+    REQUIRE(job > 0 && output && state.queue_submits == 1);
+    const struct gpu_submission *s = (const struct gpu_submission *)(uintptr_t)job;
+    const struct object *command = &state.objects[ID(s->recording.command)];
+    REQUIRE(command->dispatch_count == 2 && command->dispatch_elements[1] == 0);
+    const VkDescriptorBufferInfo written = state.objects[command->dispatch_sets[0]].bindings[1];
+    const VkDescriptorBufferInfo read = state.objects[command->dispatch_sets[1]].bindings[0];
+    REQUIRE(written.buffer == read.buffer && read.range == sizeof(uint32_t));
+    owners(d, columns, rows, 0);
+    release_completion();
+    REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+    linea_gpu_submission_drop((unsigned long)job);
+    linea_gpu_buffer_drop(output);
+    clean();
+}
+
 static void pipeline_rhs_rejection_preserves_prefix(void) {
     const struct linea_gpu_kernel zip = {image_words, sizeof(image_words), 1};
     reset();
@@ -4307,6 +4340,7 @@ int main(int argc, char **argv) {
     pipeline_outer_records_rectangular_and_flat_grids();
     pipeline_empty_outer_keeps_prefix_output_sized(0);
     pipeline_empty_outer_keeps_prefix_output_sized(1);
+    pipeline_reduce_after_empty_outer_respects_binding_extent();
     pipeline_rhs_rejection_preserves_prefix();
     pipeline_standalone_matrix_reuses_classifier();
     pipeline_classifies_only_after_mixed_measurements();
