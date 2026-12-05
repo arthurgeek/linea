@@ -1,8 +1,8 @@
-error[T-UnknownOperation]: `gpu.Deferred[mem.GpuBuffer, Float32, 1, mem.SystemAllocator, gpu.NoStages]` has no operation `submit`
+error[T-UnknownOperation]: `gpu.Deferred[mem.GpuBuffer, Float32, 1, mem.SystemAllocator, gpu.NoStages, ()]` has no operation `submit`
  --> tests/tensor/empty_gpu_pipeline_cannot_submit.lin:7:25
   |
 7 |     defer let pending = gpu.prepare_pipeline(input).submit()?
-  |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^ this is `gpu.Deferred[mem.GpuBuffer, Float32, 1, mem.SystemAllocator, gpu.NoStages]`, which `Deferred[B, T, rank, A]` does not match
+  |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^ this is `gpu.Deferred[mem.GpuBuffer, Float32, 1, mem.SystemAllocator, gpu.NoStages, ()]`, which `Deferred[B, T, rank, A, (), Root]` does not match
  ::: std/gpu/deferred.lin
-L | impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Deferred[B, T, rank, A] {
-  |                                                                            ----------------------- `submit` is declared for `Deferred[B, T, rank, A]`
+L | impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, Root: DeferredRoot[B]] Deferred[B, T, rank, A ...
+  |                                                                                                   ---------------------- `submit` is declared for `Deferred[B, T, rank, A, (), Root]`

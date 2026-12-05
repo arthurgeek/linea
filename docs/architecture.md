@@ -3378,6 +3378,12 @@ complete logical stages. A stage that expands into multiple dispatches
 stays within one recording. The recording retains
 its pipelines and scratch until settlement and copies the host stage
 descriptions before returning.
+Deferred joins keep the two descriptions as typed children and append
+later stages to the joined result. The queue contract receives the left
+allocation domain separately from those descriptions. Each child uses
+the same prefix batching as a linear plan. The join queues two pending
+branches and their consumer in order, with branch outputs retained on the
+device until their consumers settle.
 An outer-map stage uses the previous vector as its column input and pins a
 separate resident row vector. The stage changes the logical extent to the
 checked Cartesian product. It uses the eager operation's rectangular or

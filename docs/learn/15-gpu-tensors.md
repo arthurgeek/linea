@@ -494,6 +494,12 @@ The input remains borrowed until the plan is submitted or released.
 and `prepare_map_in` forms take a host allocator for the descriptions.
 It can be reclaimed after `submit()` returns.
 
+`gpu.zip_deferred(left, right, body)` joins two nonempty deferred plans of
+the same shape. Append operations to the joined plan or use it as a branch
+of another join. One call to `submit()` queues the branches and their
+consumer in device order. Each branch can still use batched recording, and
+the joined output uses the left allocation domain.
+
 ## Errors and verification
 
 `GpuError.Shape` reports inconsistent dimensions or a host-side size overflow.

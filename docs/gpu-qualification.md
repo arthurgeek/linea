@@ -3819,6 +3819,32 @@ measurements.
 
 ### Deferred map batching
 
+`zip_deferred` adds a join to a description before submitting either branch.
+The checked M1 Pro fixture nests two joins, maps between them, resets a
+separate right arena before the final wait and compares the final bits.
+It also covers empty inputs and rejection of the join description
+allocation. In the rejected case both host allocators report that every
+description allocation was released.
+
+A paired M1 Pro probe compared six synchronized eager operations with one
+deferred submit followed by a wait. Both forms applied two maps to each
+resident Float32 input, zipped the results with subtraction, and mapped
+each output to its UInt32 bits. The deferred form batches each two-map
+arm and uses dependent submissions for the zip and final map. Three
+processes alternated both cases within each trial, with 12 warmups and 21
+timed calls per case and length. The timer covered plan construction,
+submission and completion. All 378 timed results agreed bit for bit.
+
+| Elements | Eager (ms) | Deferred (ms) |
+| ---: | ---: | ---: |
+| 73 | 1.855 | 0.471 |
+| 65,539 | 2.173 | 0.493 |
+| 1,048,576 | 3.805 | 0.955 |
+
+These are medians of process medians. At 1,048,576 elements the eager
+trial medians ranged from 2.611 to 3.855 ms and deferred medians ranged
+from 0.888 to 0.966 ms.
+
 A scratch-pressure regression offers eight stages with two four-byte
 intermediate ranges. The final stage would make an eight-byte intermediate
 occupy scratch and exceed the budget after Vulkan's allocation charge.

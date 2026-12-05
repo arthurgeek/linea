@@ -7675,6 +7675,13 @@ current shape. A mapped reduction produces a scalar, and a later map reads
 that single result. Preparation can report a shape, allocation or admission
 failure and submits no device work. Each stage can start a plan. A plan with
 no operations can be released or extended and has no `submit` operation.
+`gpu.zip_deferred(left, right, body)` consumes two nonempty descriptions
+of matching shapes and makes a deferred binary map of their results.
+Both descriptions remain deferred. The result can take further stages
+and be used as either branch of another deferred join. At submission,
+the left description is queued before the right, and the zip reads both
+pending results without requiring them to become host-visible. The
+result uses the left allocation domain.
 `plan.submit()` consumes a nonempty description and returns a pending final tensor
 in the original input's allocation domain. It may queue several recordings
 for one plan. Each recording pins the right operands it uses through
