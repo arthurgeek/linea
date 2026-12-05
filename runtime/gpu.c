@@ -51,7 +51,7 @@ struct gpu_api {
 
 enum { pipeline_cache_slots = 8, recording_cache_slots = 2, gpu_workgroup_width = 64, result_cache_limit = 32 * 1024 * 1024 };
 enum { submission_credit_limit = 64, submission_chain_limit = 16, independent_credit_reserve = 8 };
-enum { batch_scratch_limit = 64 * 1024 * 1024 };
+enum { batch_scratch_limit = 64 * 1024 * 1024, idle_batch_scratch_slots = 2 };
 
 struct gpu_pipeline {
     VkDescriptorSetLayout set_layout;
@@ -197,7 +197,9 @@ struct gpu_device {
     struct gpu_submission *execution_sample;
     struct linea_park storage_changed;
     struct linea_park credits_changed;
-    unsigned long batch_scratch_bytes; /* guarded by storage_changed */
+    /* Guarded by storage_changed. Idle scratch owns no device reference. */
+    struct gpu_buffer *idle_batch_scratch[idle_batch_scratch_slots];
+    unsigned long batch_scratch_bytes; /* active and idle Vulkan allocations */
     unsigned submission_credits;
     atomic_int terminal;
 };
@@ -248,6 +250,21 @@ static void buffer_destroy(struct gpu_device *d, struct gpu_buffer *b) {
     free(b);
 }
 
+static void destroy_idle_scratch(struct gpu_device *d, struct gpu_buffer *buffer) {
+    if (!buffer) return;
+    if (buffer->references || buffer->in_flight || buffer->arena || d->batch_scratch_bytes < buffer->allocated) abort();
+    const unsigned long charged = buffer->allocated;
+    buffer_destroy(d, buffer);
+    d->batch_scratch_bytes -= charged;
+}
+
+static void evict_idle_scratch(struct gpu_device *d) {
+    for (unsigned i = 0; i < idle_batch_scratch_slots; ++i) {
+        destroy_idle_scratch(d, d->idle_batch_scratch[i]);
+        d->idle_batch_scratch[i] = NULL;
+    }
+}
+
 static void recording_destroy(struct gpu_device *d, struct gpu_recording *r) {
     if (r->fence) d->api.DestroyFence(d->logical, r->fence, NULL);
     if (r->commands) d->api.DestroyCommandPool(d->logical, r->commands, NULL);
@@ -256,7 +273,7 @@ static void recording_destroy(struct gpu_device *d, struct gpu_recording *r) {
 }
 
 static void device_destroy(struct gpu_device *d) {
-    if (d->submission_credits || d->batch_scratch_bytes) abort();
+    if (d->submission_credits) abort();
     struct gpu_completion_worker *worker = d->idle_worker;
     if (worker) {
         /* The worker owns its park and frees it after observing shutdown.
@@ -268,6 +285,8 @@ static void device_destroy(struct gpu_device *d) {
     }
     for (unsigned i = 0; i < recording_cache_slots; ++i) recording_destroy(d, &d->idle_recordings[i]);
     buffer_destroy(d, d->idle_result);
+    evict_idle_scratch(d);
+    if (d->batch_scratch_bytes) abort();
     for (unsigned i = 0; i < pipeline_cache_slots; ++i) pipeline_release(d, d->pipelines[i]);
     if (pthread_mutex_destroy(&d->pipeline_lock) != 0) abort();
     if (d->logical) d->api.DestroyDevice(d->logical, NULL);
@@ -1272,7 +1291,29 @@ static void release_batch_pipelines(struct gpu_submission *s) {
     }
 }
 
-static void release_batch_resources(struct gpu_submission *s) {
+/* The submission keeps the device alive during the transfer. A parked
+ * buffer owns its Vulkan handles but has no independent device reference. */
+static int cache_batch_scratch(struct gpu_device *d, struct gpu_buffer *buffer) {
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    const int cached = !atomic_load(&d->terminal);
+    struct gpu_buffer *evicted = NULL;
+    if (cached) {
+        if (buffer->references != 1 || buffer->in_flight || buffer->arena) abort();
+        buffer->references = 0;
+        evicted = d->idle_batch_scratch[idle_batch_scratch_slots - 1];
+        memmove(d->idle_batch_scratch + 1, d->idle_batch_scratch,
+            (idle_batch_scratch_slots - 1) * sizeof(d->idle_batch_scratch[0]));
+        d->idle_batch_scratch[0] = buffer;
+    }
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    if (cached) {
+        destroy_idle_scratch(d, evicted);
+        linea_gpu_close((unsigned long)(uintptr_t)d);
+    }
+    return cached;
+}
+
+static void release_batch_resources(struct gpu_submission *s, int completed) {
     struct gpu_map_batch *batch = s->batch;
     if (!batch) return;
     struct gpu_device *d = s->device;
@@ -1281,6 +1322,8 @@ static void release_batch_resources(struct gpu_submission *s) {
     for (unsigned i = 0; i < 2; ++i) {
         struct gpu_buffer *buffer = batch->scratch[i];
         if (!buffer) continue;
+        batch->scratch[i] = NULL;
+        if (completed && cache_batch_scratch(d, buffer)) continue;
         const unsigned long charged = buffer->allocated;
         linea_gpu_buffer_drop((unsigned long)(uintptr_t)buffer);
         d->batch_scratch_bytes -= charged;
@@ -1289,7 +1332,7 @@ static void release_batch_resources(struct gpu_submission *s) {
 }
 
 static void discard_map_batch(struct gpu_submission *s) {
-    release_batch_resources(s);
+    release_batch_resources(s, 0);
     free(s->batch);
     s->batch = NULL;
 }
@@ -1333,7 +1376,7 @@ static void submission_detach(struct gpu_submission *s, int completed, uint64_t 
     pipeline_release(d, s->kernel);
     s->kernel = NULL;
     discard_classified_resources(s);
-    release_batch_resources(s);
+    release_batch_resources(s, completed);
     struct gpu_buffer *buffers[submission_buffer_limit];
     const unsigned count = submission_buffers(s, s->input, s->output, s->right, buffers);
     linea_park_lock(&d->storage_changed);
@@ -2516,15 +2559,49 @@ static void pipeline_note_creation(struct gpu_submission *s, struct gpu_pipeline
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
 }
 
+static struct gpu_buffer *checkout_batch_scratch(struct gpu_device *d, unsigned long bytes) {
+    struct gpu_buffer *buffer = NULL;
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    if (!atomic_load(&d->terminal)) {
+        for (unsigned i = 0; i < idle_batch_scratch_slots; ++i) {
+            struct gpu_buffer *candidate = d->idle_batch_scratch[i];
+            if (!candidate || candidate->capacity != bytes) continue;
+            if (candidate->references || candidate->in_flight || candidate->arena) abort();
+            memmove(d->idle_batch_scratch + i, d->idle_batch_scratch + i + 1,
+                (idle_batch_scratch_slots - i - 1) * sizeof(d->idle_batch_scratch[0]));
+            d->idle_batch_scratch[idle_batch_scratch_slots - 1] = NULL;
+            candidate->references = 1;
+            buffer = candidate;
+            break;
+        }
+    }
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    if (buffer) device_retain(d);
+    return buffer;
+}
+
+static long allocate_batch_scratch(struct gpu_device *d, unsigned long bytes) {
+    const unsigned long remaining = batch_scratch_limit - d->batch_scratch_bytes;
+    if (bytes > remaining) return -EAGAIN;
+    return buffer_new_with_usage((unsigned long)(uintptr_t)d, bytes, remaining, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, -EAGAIN);
+}
+
 static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long bytes[2]) {
     struct gpu_device *d = s->device;
     long error = 0;
     linea_park_lock(&d->storage_changed);
+    /* Take all matching capacities before evicting unmatched idle space.
+     * An exact-capacity hit does not pin an oversized allocation. */
+    for (unsigned i = 0; i < 2 && bytes[i]; ++i)
+        s->batch->scratch[i] = checkout_batch_scratch(d, bytes[i]);
     for (unsigned i = 0; i < 2 && bytes[i]; ++i) {
-        const unsigned long remaining = batch_scratch_limit - d->batch_scratch_bytes;
         if (atomic_load(&d->terminal)) { error = -EIO; break; }
-        if (bytes[i] > remaining) { error = -EAGAIN; break; }
-        long result = buffer_new_with_usage((uintptr_t)d, bytes[i], remaining, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, -EAGAIN);
+        if (s->batch->scratch[i]) continue;
+        long result = allocate_batch_scratch(d, bytes[i]);
+        if (result == -EAGAIN && d->idle_batch_scratch[0]) {
+            evict_idle_scratch(d);
+            result = atomic_load(&d->terminal) ? -EIO : allocate_batch_scratch(d, bytes[i]);
+        }
         if (result < 0) { error = result; break; }
         struct gpu_buffer *buffer = (struct gpu_buffer *)(uintptr_t)result;
         s->batch->scratch[i] = buffer;

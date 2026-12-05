@@ -2502,6 +2502,8 @@ static unsigned measured_pipeline(long input, const unsigned long stages[][9], u
     return state.pipeline_dispatches;
 }
 
+static long submit_scratch_batch(long input, unsigned long *output, unsigned length, unsigned long count);
+
 static void pipeline_chooses_measured_materialization(void) {
     const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
     const struct linea_gpu_kernel reduce = {image_words, sizeof(image_words), 1};
@@ -2531,7 +2533,13 @@ static void pipeline_chooses_measured_materialization(void) {
     REQUIRE(measured_pipeline(input, stages, 65) == 2);
     REQUIRE(measured_pipeline(input, different_seed, 65) == 1);
 
-    /* A temporary scratch refusal retains the legal fused batch. */
+    /* Replace the matching materialized scratch with two other capacities
+     * before making a new allocation attempt fail. */
+    unsigned long filler_output = 0;
+    long filler = submit_scratch_batch(input, &filler_output, 3, 64);
+    REQUIRE(filler > 0 && linea_gpu_wait((unsigned long)filler) == 0);
+    linea_gpu_submission_drop((unsigned long)filler);
+    linea_gpu_buffer_drop(filler_output);
     state.requirement_extra = batch_scratch_limit;
     REQUIRE(measured_pipeline(input, stages, 65) == 1);
     state.requirement_extra = 0;
@@ -2605,6 +2613,175 @@ static void pipeline_output_refusal_releases_measurement(void) {
     REQUIRE(!((struct gpu_device *)(uintptr_t)d)->execution_sample);
     linea_gpu_arena_drop((unsigned long)arena);
     linea_gpu_close((unsigned long)d);
+    clean();
+}
+
+static long submit_scratch_batch(long input, unsigned long *output, unsigned length, unsigned long count) {
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    const unsigned long stages[][9] = {
+        {0, (uintptr_t)&kernel, 0, 0, 0, 0, 0, 0, 0},
+        {0, (uintptr_t)&kernel, 0, 0, 0, 0, 0, 0, 0},
+        {0, (uintptr_t)&kernel, 0, 0, 0, 0, 0, 0, 0},
+    };
+    REQUIRE(length == 2 || length == 3);
+    return linea_gpu_pipeline_batch(0, (unsigned long)input, output, (uintptr_t)stages, length, count);
+}
+
+static void scratch_pool_does_not_reuse_pending_buffers(void) {
+    reset();
+    state.map_batch = state.selective_completion = 1;
+    long d = device(), arena = linea_gpu_arena_new((unsigned long)d, 4096);
+    REQUIRE(arena > 0);
+    long input = linea_gpu_arena_buffer_new((unsigned long)arena, 4);
+    REQUIRE(input > 0);
+    struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+    unsigned long outputs[3] = {0};
+    long jobs[3];
+    unsigned fences[3], scratch[2][2];
+    for (unsigned i = 0; i < 2; ++i) {
+        jobs[i] = submit_scratch_batch(input, &outputs[i], 3, 1);
+        REQUIRE(jobs[i] > 0 && outputs[i] > 0);
+        struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)jobs[i];
+        fences[i] = ID(s->recording.fence);
+        for (unsigned side = 0; side < 2; ++side) scratch[i][side] = ID(s->batch->scratch[side]->buffer);
+        REQUIRE(scratch[i][0] != scratch[i][1]);
+    }
+    for (unsigned side = 0; side < 2; ++side)
+        REQUIRE(scratch[0][side] != scratch[1][0] && scratch[0][side] != scratch[1][1]);
+    REQUIRE(device_state->batch_scratch_bytes == 4 * state.requirement_round);
+    const unsigned allocations = state.memory_calls;
+    lock_state();
+    state.fence_allowed[fences[0]] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)jobs[0]) == 0);
+    REQUIRE(device_state->batch_scratch_bytes == 4 * state.requirement_round);
+    jobs[2] = submit_scratch_batch(input, &outputs[2], 3, 1);
+    REQUIRE(jobs[2] > 0 && outputs[2] > 0 && state.memory_calls == allocations);
+    const struct gpu_submission *third = (const struct gpu_submission *)(uintptr_t)jobs[2];
+    fences[2] = ID(third->recording.fence);
+    const unsigned a = ID(third->batch->scratch[0]->buffer), b = ID(third->batch->scratch[1]->buffer);
+    REQUIRE((a == scratch[0][0] && b == scratch[0][1]) || (a == scratch[0][1] && b == scratch[0][0]));
+    REQUIRE(device_state->batch_scratch_bytes == 4 * state.requirement_round);
+    lock_state();
+    state.fence_allowed[fences[1]] = state.fence_allowed[fences[2]] = 1;
+    changed();
+    unlock_state();
+    for (unsigned i = 0; i < 3; ++i) {
+        REQUIRE(linea_gpu_wait((unsigned long)jobs[i]) == 0);
+        linea_gpu_submission_drop((unsigned long)jobs[i]);
+    }
+    REQUIRE(device_state->batch_scratch_bytes == 2 * state.requirement_round);
+    linea_gpu_arena_drop((unsigned long)arena);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
+static void scratch_pool_evicts_before_rounded_refusal(void) {
+    reset();
+    state.map_batch = state.selective_completion = 1;
+    long d = device(), arena = linea_gpu_arena_new((unsigned long)d, 1024);
+    REQUIRE(arena > 0);
+    long input = linea_gpu_arena_buffer_new((unsigned long)arena, 8);
+    REQUIRE(input > 0);
+    struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+    state.requirement_extra = batch_scratch_limit / 4 * 3;
+    unsigned long output = 0;
+    long first = submit_scratch_batch(input, &output, 2, 1);
+    REQUIRE(first > 0);
+    const struct gpu_submission *prior = (const struct gpu_submission *)(uintptr_t)first;
+    const unsigned old = ID(prior->batch->scratch[0]->buffer);
+    const unsigned long old_charge = prior->batch->scratch[0]->allocated;
+    lock_state();
+    state.fence_allowed[ID(prior->recording.fence)] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)first) == 0);
+    linea_gpu_submission_drop((unsigned long)first);
+    REQUIRE(device_state->batch_scratch_bytes == old_charge && state.objects[old].alive);
+
+    state.requirement_extra = batch_scratch_limit / 2;
+    long second = submit_scratch_batch(input, &output, 2, 2);
+    REQUIRE(second > 0 && !state.objects[old].alive);
+    const struct gpu_submission *next = (const struct gpu_submission *)(uintptr_t)second;
+    REQUIRE(device_state->batch_scratch_bytes == next->batch->scratch[0]->allocated);
+    const unsigned long cursor = ((struct gpu_arena *)(uintptr_t)arena)->current->cursor;
+    output = ULONG_MAX;
+    REQUIRE(submit_scratch_batch(input, &output, 2, 1) == -EAGAIN);
+    REQUIRE(output == ULONG_MAX && ((struct gpu_arena *)(uintptr_t)arena)->current->cursor == cursor);
+    lock_state();
+    state.fence_allowed[ID(next->recording.fence)] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)second) == 0);
+    linea_gpu_submission_drop((unsigned long)second);
+    linea_gpu_arena_drop((unsigned long)arena);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
+static void scratch_pool_stops_recycling_on_device_loss(void) {
+    reset();
+    state.map_batch = state.selective_completion = 1;
+    long d = device(), arena = linea_gpu_arena_new((unsigned long)d, 4096);
+    REQUIRE(arena > 0);
+    long input = linea_gpu_arena_buffer_new((unsigned long)arena, 12);
+    REQUIRE(input > 0);
+    struct gpu_device *device_state = (struct gpu_device *)(uintptr_t)d;
+    long jobs[3];
+    unsigned fences[3], scratch[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned long output = 0;
+        jobs[i] = submit_scratch_batch(input, &output, 2, i + 1);
+        REQUIRE(jobs[i] > 0 && output > 0);
+        struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)jobs[i];
+        fences[i] = ID(s->recording.fence);
+        scratch[i] = ID(s->batch->scratch[0]->buffer);
+        if (i == 0) {
+            lock_state();
+            state.fence_allowed[fences[0]] = 1;
+            changed();
+            unlock_state();
+            REQUIRE(linea_gpu_wait((unsigned long)jobs[0]) == 0);
+        }
+    }
+    REQUIRE(device_state->batch_scratch_bytes == 3 * state.requirement_round);
+    lock_state();
+    state.fence_results[fences[1]] = VK_ERROR_DEVICE_LOST;
+    state.fence_allowed[fences[1]] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)jobs[1]) == -EIO);
+    REQUIRE(!state.objects[scratch[1]].alive && state.objects[scratch[2]].pending);
+    lock_state();
+    state.fence_allowed[fences[2]] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)jobs[2]) == 0);
+    REQUIRE(!state.objects[scratch[2]].alive && state.objects[scratch[0]].alive);
+    REQUIRE(device_state->batch_scratch_bytes == state.requirement_round);
+    unsigned long output = ULONG_MAX;
+    REQUIRE(submit_scratch_batch(input, &output, 2, 1) == -EIO && output == ULONG_MAX);
+    for (unsigned i = 0; i < 3; ++i) linea_gpu_submission_drop((unsigned long)jobs[i]);
+    linea_gpu_arena_drop((unsigned long)arena);
+    linea_gpu_close((unsigned long)d);
+    clean();
+}
+
+static void scratch_pool_does_not_keep_device_alive(void) {
+    reset();
+    state.map_batch = 1;
+    state.allow_completion = 0;
+    long d = device(), input = buffer(d);
+    unsigned long output = 0;
+    long job = submit_scratch_batch(input, &output, 3, 1);
+    REQUIRE(job > 0 && output > 0);
+    struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)job;
+    linea_gpu_buffer_drop(output);
+    owners(d, input, 0, 0);
+    /* Leave the completion worker with the final submission reference. */
+    submission_release(s);
+    release_completion();
     clean();
 }
 
@@ -3513,6 +3690,10 @@ int main(int argc, char **argv) {
     pipeline_caps_physical_dispatches();
     pipeline_output_refusal_releases_measurement();
     scratch_refusal_preserves_tight_arena();
+    scratch_pool_does_not_reuse_pending_buffers();
+    scratch_pool_evicts_before_rounded_refusal();
+    scratch_pool_stops_recycling_on_device_loss();
+    scratch_pool_does_not_keep_device_alive();
     map_batch_rejection_preserves_predecessor();
     device_recording_backpressure();
     long_dependent_chains(0);

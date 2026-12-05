@@ -3347,11 +3347,14 @@ chain, reserving capacity for independent work. A deferred map plan builds an
 ordered list of admitted stage descriptions on the host. At submission the
 runtime can record several stages behind one fence. Each stage has a separate
 descriptor set, and compute barriers order reads and writes to two alternating
-private ranges. The last stage writes the returned result directly. The runtime
-accounts for private scratch using Vulkan allocation sizes and can refuse it
-before submission. The library then tries a shorter recording, down to the
-ordinary one-stage path. The recording retains its pipelines and scratch until
-settlement. The host stage descriptions are no longer needed once it is recorded.
+private ranges. The last stage writes the returned result directly. After
+successful settlement and recording teardown, the device can retain two
+private scratch buffers for reuse. Idle buffers hold no device reference.
+Active and idle scratch share one budget charged at their actual Vulkan
+allocation sizes. The runtime evicts idle scratch before refusing a request
+for capacity. The library then tries a shorter recording, down to the
+ordinary one-stage path. The recording retains its pipelines and scratch
+until settlement and copies the host stage descriptions before returning.
 A reduction stage changes the logical extent to one. When both forms are
 admitted, the device planner compares complete recordings with the mapper
 inside the ordered reduction and with a separate parallel map. The compiler
