@@ -1,28 +1,30 @@
 trait Measure[T] {
-    fn count_as(self: Self, _x: T) -> UInt8
+    fn count_as(self: Self, argument: T) -> UInt8
 }
 
 struct Wrap[I] { value: I, stamp: UInt8 }
 
 impl[I: Iterator] Measure[UInt8] for Wrap[I] where I.Item == UInt8 {
-    fn count_as(self: Self, _x: UInt8) -> UInt8 {
+    fn count_as(self: Self, argument: UInt8) -> UInt8 {
+        let _ = borrow argument
         self.stamp
     }
 }
 
 impl[I: Iterator] Measure[UInt16] for Wrap[I] where I.Item == UInt16 {
-    fn count_as(self: Self, _x: UInt16) -> UInt8 {
+    fn count_as(self: Self, argument: UInt16) -> UInt8 {
+        let _ = borrow argument
         self.stamp
     }
 }
 
 pub fn choose_wide[I: Iterator](_: Wrap[I]) -> UInt8 {
-    let _: fn(self: Wrap[I], _x: UInt16) -> UInt8 = Measure.count_as
+    let _: fn(self: Wrap[I], argument: UInt16) -> UInt8 = Measure.count_as
     0
 }
 
 fn main() -> UInt8 {
-    let _: fn(self: Wrap[Range[UInt32]], _x: UInt8) -> UInt8 = Measure.count_as
-    let _: fn(self: Wrap[Range[UInt32]], _x: UInt16) -> UInt8 = Measure.count_as
+    let _: fn(self: Wrap[Range[UInt32]], argument: UInt8) -> UInt8 = Measure.count_as
+    let _: fn(self: Wrap[Range[UInt32]], argument: UInt16) -> UInt8 = Measure.count_as
     0
 }

@@ -1,6 +1,7 @@
 // The first call settles `choose` as taking functions that return `UInt8`, so
 // a function returning `UInt16` does not fit it, in either position.
-fn pick[R](_first: fn() -> R, otherwise: fn() -> R) -> R {
+fn pick[R](first: fn() -> R, otherwise: fn() -> R) -> R {
+    let _ = borrow first
     otherwise()
 }
 

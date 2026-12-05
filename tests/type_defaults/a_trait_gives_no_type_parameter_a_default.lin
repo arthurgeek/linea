@@ -1,5 +1,5 @@
-trait _Source[T = UInt8] {
-    fn _next(self: Self) -> T
+pub trait Source[T = UInt8] {
+    fn next(self: Self) -> T
 }
 
 fn main() -> UInt8 {
