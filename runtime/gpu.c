@@ -50,6 +50,7 @@ struct gpu_api {
 };
 
 enum { pipeline_cache_slots = 8, recording_cache_slots = 2, gpu_workgroup_width = 64, result_cache_limit = 32 * 1024 * 1024 };
+enum { submission_credit_limit = 64, submission_chain_limit = 16, independent_credit_reserve = 8 };
 
 struct gpu_pipeline {
     VkDescriptorSetLayout set_layout;
@@ -175,6 +176,8 @@ struct gpu_device {
     unsigned long next_content_identity, active_submissions;
     struct gpu_submission *execution_sample;
     struct linea_park storage_changed;
+    struct linea_park credits_changed;
+    unsigned submission_credits;
     atomic_int terminal;
 };
 
@@ -232,6 +235,7 @@ static void recording_destroy(struct gpu_device *d, struct gpu_recording *r) {
 }
 
 static void device_destroy(struct gpu_device *d) {
+    if (d->submission_credits) abort();
     struct gpu_completion_worker *worker = d->idle_worker;
     if (worker) {
         /* The worker owns its park and frees it after observing shutdown.
@@ -251,6 +255,7 @@ static void device_destroy(struct gpu_device *d) {
     if (pthread_mutex_destroy(&d->queue_lock) != 0) abort();
     if (pthread_mutex_destroy(&d->references_lock) != 0) abort();
     linea_park_destroy(&d->storage_changed);
+    linea_park_destroy(&d->credits_changed);
     free(d);
 }
 
@@ -291,7 +296,10 @@ void linea_gpu_close(unsigned long device) {
 /* Serialize loss with acquiring and returning idle resources. Operations
  * already admitted at loss retain their resources until the driver settles. */
 static void device_mark_lost_locked(struct gpu_device *d) {
-    atomic_store(&d->terminal, 1);
+    if (atomic_exchange(&d->terminal, 1)) return;
+    linea_park_lock(&d->credits_changed);
+    linea_unpark(&d->credits_changed);
+    linea_park_unlock(&d->credits_changed);
 }
 
 static void device_mark_lost(struct gpu_device *d) {
@@ -319,8 +327,17 @@ long linea_gpu_open(void) {
     }
     lock_status = linea_park_init(&d->storage_changed);
     if (lock_status != 0) { pthread_mutex_destroy(&d->queue_lock); pthread_mutex_destroy(&d->references_lock); free(d); return -lock_status; }
+    lock_status = linea_park_init(&d->credits_changed);
+    if (lock_status != 0) {
+        linea_park_destroy(&d->storage_changed);
+        pthread_mutex_destroy(&d->queue_lock);
+        pthread_mutex_destroy(&d->references_lock);
+        free(d);
+        return -lock_status;
+    }
     lock_status = pthread_mutex_init(&d->pipeline_lock, NULL);
     if (lock_status != 0) {
+        linea_park_destroy(&d->credits_changed);
         linea_park_destroy(&d->storage_changed);
         pthread_mutex_destroy(&d->queue_lock);
         pthread_mutex_destroy(&d->references_lock);
@@ -754,6 +771,8 @@ struct gpu_submission {
     struct gpu_buffer *right;
     struct gpu_submission *predecessor;
     struct gpu_submission *successor; /* queued, with a completion reference */
+    struct gpu_submission *credit_head; /* retained by every descendant */
+    unsigned chain_credits; /* stored on the head, guarded by credits_changed */
     unsigned long result_identity;
     struct gpu_pipeline *kernel;
     struct gpu_pipeline *classifier;
@@ -769,6 +788,34 @@ struct gpu_submission {
     int done;
     long status;
 };
+
+/* Dependent callers may use the shared capacity and each chain has a
+ * smaller limit. Head submissions can also use the independent reserve.
+ * The credit lock never nests any other lock, including submission parks. */
+static int submission_acquire_credit(struct gpu_device *d, struct gpu_submission *head) {
+    const unsigned limit = submission_credit_limit - (head ? independent_credit_reserve : 0);
+    linea_park_lock(&d->credits_changed);
+    while (!atomic_load(&d->terminal) &&
+           (d->submission_credits >= limit || (head && head->chain_credits >= submission_chain_limit))) {
+        (void)linea_park(&d->credits_changed, 0);
+    }
+    const int acquired = !atomic_load(&d->terminal);
+    if (acquired) {
+        ++d->submission_credits;
+        if (head) ++head->chain_credits;
+    }
+    linea_park_unlock(&d->credits_changed);
+    return acquired;
+}
+
+static void submission_return_credit(struct gpu_device *d, struct gpu_submission *head) {
+    linea_park_lock(&d->credits_changed);
+    if (!d->submission_credits || (head && !head->chain_credits)) abort();
+    --d->submission_credits;
+    if (head) --head->chain_credits;
+    linea_unpark(&d->credits_changed);
+    linea_park_unlock(&d->credits_changed);
+}
 
 static uint64_t execution_time(void) {
     struct timespec now;
@@ -1225,6 +1272,7 @@ static void submission_detach(struct gpu_submission *s, int completed, uint64_t 
     s->input = NULL; s->output = NULL; s->right = NULL;
     linea_unpark(&d->storage_changed);
     linea_park_unlock(&d->storage_changed);
+    submission_return_credit(d, s->credit_head);
 }
 static void submission_retain(struct gpu_submission *s) {
     linea_park_lock(&s->park);
@@ -1241,8 +1289,11 @@ static void submission_release(struct gpu_submission *s) {
         if (!last) return;
         struct gpu_device *d = s->device;
         struct gpu_submission *predecessor = s->predecessor;
+        struct gpu_submission *head = s->credit_head == s ? NULL : s->credit_head;
         linea_park_destroy(&s->park); free(s);
         linea_gpu_close((unsigned long)(uintptr_t)d);
+        /* A credit head has no predecessor or separately retained head. */
+        if (head) submission_release(head);
         s = predecessor;
     }
 }
@@ -1664,11 +1715,13 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
             dispatch_grid(push_words[0] / matrix_cells_per_tile, max_x, max_y, 1, gpu_workgroup_width, &fast_x, &fast_y);
     }
     struct gpu_buffer *buffers[3] = { a, b, c };
+    struct gpu_submission *head = predecessor ? predecessor->credit_head : NULL;
+    if (!submission_acquire_credit(d, head)) return -EIO;
     struct gpu_submission *s = calloc(1, sizeof(*s));
-    if (!s) return -ENOMEM;
-    if ((uintptr_t)s > LONG_MAX) { free(s); return -EOVERFLOW; }
+    if (!s) { submission_return_credit(d, head); return -ENOMEM; }
+    if ((uintptr_t)s > LONG_MAX) { free(s); submission_return_credit(d, head); return -EOVERFLOW; }
     int status = linea_park_init(&s->park);
-    if (status != 0) { free(s); return -status; }
+    if (status != 0) { free(s); submission_return_credit(d, head); return -status; }
     s->input = a;
     s->output = b;
     s->right = c;
@@ -1677,16 +1730,23 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
         submission_retain(predecessor);
         s->predecessor = predecessor;
     }
+    if (head) submission_retain(head);
+    else s->chain_credits = 1;
+    s->credit_head = head ? head : s;
     s->device = d; device_retain(d);
     linea_park_lock(&d->storage_changed);
     if (atomic_load(&d->terminal) || (a->arena && a->arena->draining) || (b->arena && b->arena->draining) || (c->arena && c->arena->draining)) {
         long rejected = atomic_load(&d->terminal) ? -EIO : -EBUSY;
-        linea_park_unlock(&d->storage_changed); submission_release(s); return rejected;
+        linea_park_unlock(&d->storage_changed);
+        submission_return_credit(d, s->credit_head);
+        submission_release(s);
+        return rejected;
     }
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     if (predecessor && (!predecessor->result_identity || predecessor->result_identity != a->content_identity)) {
         if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
         linea_park_unlock(&d->storage_changed);
+        submission_return_credit(d, s->credit_head);
         submission_release(s);
         return -EINVAL;
     }

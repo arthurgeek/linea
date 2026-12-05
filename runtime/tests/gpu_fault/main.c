@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include "../../fiber.h"
 #include "../../loop.h"
+#include "../../park.h"
 #include "../../task.h"
 
 /* Substitute the dynamic loader and failure-capable CPU resource constructors,
@@ -32,6 +33,7 @@ static int test_attr_init(pthread_attr_t *);
 static int test_attr_setdetachstate(pthread_attr_t *, int);
 static int test_attr_destroy(pthread_attr_t *);
 static int test_clock_gettime(clockid_t, struct timespec *);
+static int test_gpu_park(struct linea_park *, unsigned long);
 static int test_thread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static void test_abort(void) __attribute__((noreturn));
 #undef LINEA_VULKAN_LIBRARY
@@ -48,9 +50,11 @@ static void test_abort(void) __attribute__((noreturn));
 #define pthread_attr_destroy test_attr_destroy
 #define pthread_create test_thread_create
 #define clock_gettime test_clock_gettime
+#define linea_park(park, timeout) test_gpu_park((park), (timeout))
 #define abort test_abort
 #include "../../gpu.c"
 #undef abort
+#undef linea_park
 #undef dlopen
 #undef dlsym
 #undef dlclose
@@ -118,6 +122,8 @@ struct fake_state {
     unsigned host_entries, host_active, host_peak, host_workers;
     pthread_mutex_t *host_reference_lock;
     pthread_t gpu_carrier, cpu_carrier;
+    pthread_t credit_caller;
+    int watch_credit, credit_parked, credit_returned;
 };
 static struct fake_state state;
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -138,6 +144,15 @@ static void wait_changed(const struct timespec *end) {
     int result = pthread_cond_timedwait(&state_changed, &state_lock, end);
     if (result == ETIMEDOUT) { fprintf(stderr, "GPU fault: timed out waiting for deterministic completion/cleanup\n"); _Exit(1); }
     REQUIRE(result == 0);
+}
+static int test_gpu_park(struct linea_park *park, unsigned long timeout) {
+    lock_state();
+    if (state.watch_credit && pthread_equal(pthread_self(), state.credit_caller)) {
+        state.credit_parked = 1;
+        changed();
+    }
+    unlock_state();
+    return linea_park(park, timeout);
 }
 static void reset(void) {
     lock_state();
@@ -2158,11 +2173,189 @@ static void *drop_dependent_chain(void *argument) {
     return NULL;
 }
 
+struct credit_append {
+    long previous, input, output, result;
+};
+
+static void *append_at_capacity(void *context) {
+    struct credit_append *append = context;
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    lock_state();
+    state.credit_caller = pthread_self();
+    state.watch_credit = 1;
+    unlock_state();
+    append->result = append->previous ?
+        linea_gpu_map_after((unsigned long)append->previous, (unsigned long)append->input,
+            (unsigned long)append->output, (uintptr_t)&kernel, 1, 0, 0) :
+        linea_gpu_map((unsigned long)append->input, (unsigned long)append->output, (uintptr_t)&kernel, 1);
+    lock_state();
+    state.watch_credit = 0;
+    state.credit_returned = 1;
+    changed();
+    unlock_state();
+    return NULL;
+}
+
+static pthread_t wait_for_blocked_append(struct credit_append *append, unsigned submitted) {
+    lock_state();
+    const unsigned allocations = state.cpu_calls;
+    state.credit_parked = state.credit_returned = 0;
+    unlock_state();
+    pthread_t caller;
+    REQUIRE(pthread_create(&caller, NULL, append_at_capacity, append) == 0);
+    struct timespec end = deadline();
+    lock_state();
+    while (!state.credit_parked && !state.credit_returned) wait_changed(&end);
+    REQUIRE(state.credit_parked && !state.credit_returned);
+    REQUIRE(state.cpu_calls == allocations && state.queue_submits == submitted);
+    unlock_state();
+    REQUIRE(((struct gpu_buffer *)(uintptr_t)append->output)->in_flight == 0);
+    return caller;
+}
+
+static void dependent_recording_backpressure(void) {
+    enum { held = 16 };
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    for (unsigned lose = 0; lose < 2; ++lose) {
+        reset();
+        state.selective_completion = 1;
+        long d = device(), original = buffer(d), input = original, job = 0;
+        unsigned fences[held];
+        for (unsigned i = 0; i < held; ++i) {
+            long output = buffer(d);
+            job = i ? linea_gpu_map_after((unsigned long)job, (unsigned long)input, (unsigned long)output,
+                (uintptr_t)&kernel, 1, 0, 0) : linea_gpu_map((unsigned long)input, (unsigned long)output, (uintptr_t)&kernel, 1);
+            REQUIRE(job > 0);
+            fences[i] = ID(((struct gpu_submission *)(uintptr_t)job)->recording.fence);
+            if (input != original) linea_gpu_buffer_drop((unsigned long)input);
+            input = output;
+        }
+        struct credit_append append = { .previous = job, .input = input, .output = buffer(d) };
+        pthread_t caller = wait_for_blocked_append(&append, held);
+        struct timespec end = deadline();
+
+        long out = buffer(d);
+        long independent = linea_gpu_map((unsigned long)original, (unsigned long)out, (uintptr_t)&kernel, 1);
+        REQUIRE(independent > 0);
+        const unsigned fence = ID(((struct gpu_submission *)(uintptr_t)independent)->recording.fence);
+        lock_state();
+        REQUIRE(state.thread_calls == 2 && !state.credit_returned);
+        if (lose) state.fence_results[fence] = VK_ERROR_DEVICE_LOST;
+        state.fence_allowed[fence] = 1;
+        changed();
+        unlock_state();
+        REQUIRE(linea_gpu_wait((unsigned long)independent) == (lose ? -EIO : 0));
+        linea_gpu_submission_drop((unsigned long)independent);
+        if (!lose) {
+            lock_state();
+            REQUIRE(!state.credit_returned);
+            state.teardown_gate = 1;
+            state.fence_allowed[fences[0]] = 1;
+            changed();
+            while (!state.teardown_entered) wait_changed(&end);
+            REQUIRE(!state.credit_returned);
+            state.allow_teardown = 1;
+            changed();
+            unlock_state();
+        }
+        REQUIRE(pthread_join(caller, NULL) == 0);
+        REQUIRE(lose ? append.result == -EIO : append.result > 0);
+        if (!lose) job = append.result;
+        lock_state();
+        if (!lose) state.fence_allowed[ID(((struct gpu_submission *)(uintptr_t)job)->recording.fence)] = 1;
+        for (unsigned i = 0; i < held; ++i) state.fence_allowed[fences[i]] = 1;
+        changed();
+        unlock_state();
+        REQUIRE(linea_gpu_wait((unsigned long)job) == 0);
+        linea_gpu_submission_drop((unsigned long)job);
+        linea_gpu_buffer_drop((unsigned long)append.output);
+        linea_gpu_buffer_drop((unsigned long)input);
+        owners(d, original, out, 0);
+        clean();
+    }
+}
+
+static void device_recording_backpressure(void) {
+    enum { chain_count = 4, shared = 56, total = 64 };
+    const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
+    reset();
+    state.selective_completion = 1;
+    long d = device(), original = buffer(d);
+    long jobs[chain_count] = {0}, inputs[chain_count];
+    unsigned fences[total + 2];
+    for (unsigned i = 0; i < shared; ++i) {
+        unsigned chain = i % chain_count;
+        long output = buffer(d);
+        if (jobs[chain]) {
+            jobs[chain] = linea_gpu_map_after((unsigned long)jobs[chain], (unsigned long)inputs[chain], (unsigned long)output,
+                (uintptr_t)&kernel, 1, 0, 0);
+            linea_gpu_buffer_drop((unsigned long)inputs[chain]);
+        } else jobs[chain] = linea_gpu_map((unsigned long)original, (unsigned long)output, (uintptr_t)&kernel, 1);
+        REQUIRE(jobs[chain] > 0);
+        fences[i] = ID(((struct gpu_submission *)(uintptr_t)jobs[chain])->recording.fence);
+        inputs[chain] = output;
+    }
+    struct credit_append dependent = { .previous = jobs[0], .input = inputs[0], .output = buffer(d) };
+    pthread_t caller = wait_for_blocked_append(&dependent, shared);
+    long out = buffer(d);
+    long independent = linea_gpu_map((unsigned long)original, (unsigned long)out, (uintptr_t)&kernel, 1);
+    REQUIRE(independent > 0);
+    const unsigned fence = ID(((struct gpu_submission *)(uintptr_t)independent)->recording.fence);
+    lock_state();
+    state.fence_allowed[fence] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(linea_gpu_wait((unsigned long)independent) == 0);
+    linea_gpu_submission_drop((unsigned long)independent);
+    linea_gpu_buffer_drop((unsigned long)out);
+    lock_state();
+    REQUIRE(!state.credit_returned);
+    state.fence_allowed[fences[0]] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(pthread_join(caller, NULL) == 0 && dependent.result > 0);
+    jobs[0] = dependent.result;
+    fences[total] = ID(((struct gpu_submission *)(uintptr_t)jobs[0])->recording.fence);
+
+    long reserved[total - shared], outputs[total - shared];
+    for (unsigned i = 0; i < total - shared; ++i) {
+        outputs[i] = buffer(d);
+        reserved[i] = linea_gpu_map((unsigned long)original, (unsigned long)outputs[i], (uintptr_t)&kernel, 1);
+        REQUIRE(reserved[i] > 0);
+        fences[shared + i] = ID(((struct gpu_submission *)(uintptr_t)reserved[i])->recording.fence);
+    }
+    struct credit_append head = { .input = original, .output = buffer(d) };
+    caller = wait_for_blocked_append(&head, total + 2);
+    lock_state();
+    state.fence_allowed[fences[shared]] = 1;
+    changed();
+    unlock_state();
+    REQUIRE(pthread_join(caller, NULL) == 0 && head.result > 0);
+    fences[total + 1] = ID(((struct gpu_submission *)(uintptr_t)head.result)->recording.fence);
+    lock_state();
+    for (unsigned i = 0; i < total + 2; ++i) state.fence_allowed[fences[i]] = 1;
+    changed();
+    unlock_state();
+    linea_gpu_submission_drop((unsigned long)head.result);
+    linea_gpu_buffer_drop((unsigned long)head.output);
+    for (unsigned i = 0; i < total - shared; ++i) {
+        linea_gpu_submission_drop((unsigned long)reserved[i]);
+        linea_gpu_buffer_drop((unsigned long)outputs[i]);
+    }
+    for (unsigned chain = 0; chain < chain_count; ++chain) {
+        linea_gpu_submission_drop((unsigned long)jobs[chain]);
+        linea_gpu_buffer_drop((unsigned long)inputs[chain]);
+    }
+    owners(d, original, dependent.output, 0);
+    clean();
+}
+
 static void long_dependent_chains(int report) {
     const struct linea_gpu_kernel kernel = {image_words, sizeof(image_words), 0};
     const unsigned lengths[] = {2, 16, 128, 1024};
     for (unsigned size = 0; size < sizeof(lengths) / sizeof(*lengths); ++size) {
         const unsigned count = lengths[size];
+        const int running = count > submission_chain_limit;
         for (unsigned scenario = 0; scenario < 5; ++scenario) {
             reset();
             state.selective_completion = 1;
@@ -2174,6 +2367,7 @@ static void long_dependent_chains(int report) {
             long job = 0;
             unsigned fences[1024];
             const uint64_t started = dependent_test_time();
+            const unsigned submitted = scenario == 4 ? count - 1 : count;
             for (unsigned stage = 0; stage < count; ++stage) {
                 long output = linea_gpu_buffer_sized_like((unsigned long)input, 4);
                 REQUIRE(output > 0);
@@ -2188,14 +2382,21 @@ static void long_dependent_chains(int report) {
                     (unsigned long)output, (uintptr_t)&kernel, 1, 0, 0);
                 REQUIRE(job > 0);
                 fences[stage] = ID(((struct gpu_submission *)(uintptr_t)job)->recording.fence);
+                if (running && stage + 2 < submitted) {
+                    lock_state();
+                    state.fence_allowed[fences[stage]] = 1;
+                    changed();
+                    unlock_state();
+                }
                 linea_gpu_buffer_drop((unsigned long)input);
                 input = output;
             }
             const uint64_t prepared = dependent_test_time();
-            unsigned submitted = scenario == 4 ? count - 1 : count;
             lock_state();
             REQUIRE(state.thread_calls == 1);
-            REQUIRE(state.queue_submits == submitted && state.gpu_pending == (int)submitted);
+            REQUIRE(state.queue_submits == submitted);
+            REQUIRE(state.gpu_pending > 0 && state.gpu_pending <= (int)submission_chain_limit);
+            if (!running) REQUIRE(state.gpu_pending == (int)submitted);
             unsigned resources = state.live, allocations = state.cpu_live;
             unlock_state();
 
@@ -2220,8 +2421,10 @@ static void long_dependent_chains(int report) {
             if (scenario == 3)
                 REQUIRE(pthread_create(&abandon, NULL, drop_dependent_chain, (void *)(uintptr_t)job) == 0);
             lock_state();
-            if (scenario == 1 || scenario == 2)
-                state.fence_results[fences[scenario == 1 ? 0 : submitted - 1]] = VK_ERROR_DEVICE_LOST;
+            if (scenario == 1 || scenario == 2) {
+                const unsigned lost = scenario == 2 ? submitted - 1 : (running ? submitted - 2 : 0);
+                state.fence_results[fences[lost]] = VK_ERROR_DEVICE_LOST;
+            }
             for (unsigned stage = 0; stage < submitted; ++stage) state.fence_allowed[fences[stage]] = 1;
             changed();
             unlock_state();
@@ -2237,7 +2440,7 @@ static void long_dependent_chains(int report) {
             }
             clean();
             if (report && scenario == 0)
-                printf("Dependent stages %u: 1 chain worker, %u Vulkan objects, %u host allocations, %.3f ms enqueue, %.3f ms settlement\n",
+                printf("Dependent stages %u: 1 chain worker, %u live Vulkan objects, %u live host allocations after enqueue, %.3f ms enqueue, %.3f ms settlement\n",
                     count, resources, allocations, (double)(prepared - started) / 1e6,
                     (double)(dependent_test_time() - prepared) / 1e6);
         }
@@ -2778,6 +2981,8 @@ int main(int argc, char **argv) {
     dependent_submission_empty_and_refused();
     dependent_zip();
     dependent_matrix_reduction();
+    dependent_recording_backpressure();
+    device_recording_backpressure();
     long_dependent_chains(0);
     reuse_stress();
     if (!stress_only) {
