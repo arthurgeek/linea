@@ -7647,6 +7647,11 @@ produces a rank-zero pending tensor and preserves the ordinary reduction's
 combine order and empty input result. A matrix product takes a rank-two
 pending tensor and applies the callable to each completed dot product.
 Each operation retains its own queue-acceptance boundary.
+`gpu.zip_pending(left, right, body)` consumes two pending tensors of
+matching shape on the same device and queues a binary map on their results.
+The successor retains both dependencies through settlement and uses the
+left allocation domain. If its own dispatch succeeds, a failure in either
+input still prevents publication.
 `wait()` consumes the pending chain and returns its completed tensor or
 failure. The completed tensor carries the allocation domain of the
 original input, so an independent right arena can reset after the wait.

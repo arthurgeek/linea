@@ -186,6 +186,14 @@ long linea_gpu_zip_after(unsigned long predecessor, unsigned long left, unsigned
     return linea_gpu_zip(left, right, output, kernel, count);
 }
 
+long linea_gpu_zip_join(unsigned long left_pending, unsigned long right_pending,
+                        unsigned long left, unsigned long right, unsigned long output,
+                        unsigned long kernel, unsigned long count) {
+    (void)left_pending;
+    (void)right_pending;
+    return linea_gpu_zip(left, right, output, kernel, count);
+}
+
 long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
                            unsigned long kernel, unsigned long width, unsigned long height) {
     (void)columns;

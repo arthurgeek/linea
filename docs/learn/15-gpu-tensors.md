@@ -458,6 +458,10 @@ keep consecutive results in different representations.
 `pending.then_zip(right, body)` queues a binary operation with a second resident
 tensor of the same shape and carries any arena observation of that tensor
 through subsequent stages.
+`gpu.zip_pending(left, right, body)` joins two pending tensors of the same
+shape and device. It queues the binary operation on both results and
+retains their observations until completion. Its result uses the left
+allocation domain.
 For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
 product and maps each rounded result. `pending.then_reduce_map(initial, map,
 combine)` uses the same ordered reduction as `gpu.reduce_map` and returns a

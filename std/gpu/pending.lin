@@ -136,6 +136,29 @@ impl[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64] Release for Pending
     }
 }
 
+/// Queue a binary operation after both pending inputs. The result uses the left allocation domain.
+pub fn zip_pending[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64](
+    sink left: Pending[B, L, rank],
+    sink right: Pending[B, R, rank],
+    body: fn(left: L, right: R) -> T where carries(),
+) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: left.job), carries(.Ok.inputs: left.inputs, right) {
+    defer let first = left
+    defer let second = right
+    if first.shape != second.shape {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_binary_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let Pending { job, shape, inputs } = first
+    let Pending { job: right_job, shape: _, inputs: _ } = second
+    match job.zip_join(right_job, kernel, mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()) {
+        Ok(next) => .Ok(.{ job = next, shape, inputs }),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
 /// Submit an ordinary numerical map and keep its result on the device.
 pub fn submit_map[R: mem.GpuResidentBuffer, T: Element, let rank: UInt64, B: PendingMapBody](
     input: tensor.Tensor[T, rank, Resident[R, T]],

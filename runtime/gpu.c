@@ -825,6 +825,7 @@ struct gpu_submission {
     struct gpu_buffer *output;
     struct gpu_buffer *right;
     struct gpu_submission *predecessor;
+    struct gpu_submission *right_predecessor;
     struct gpu_submission *successor; /* queued, with a completion reference */
     struct gpu_submission *credit_head; /* retained by every descendant */
     unsigned chain_credits; /* stored on the head, guarded by credits_changed */
@@ -1457,11 +1458,15 @@ static void submission_release(struct gpu_submission *s) {
         if (!last) return;
         struct gpu_device *d = s->device;
         struct gpu_submission *predecessor = s->predecessor;
+        struct gpu_submission *right_predecessor = s->right_predecessor;
         struct gpu_submission *head = s->credit_head == s ? NULL : s->credit_head;
         linea_park_destroy(&s->park); free(s);
         linea_gpu_close((unsigned long)(uintptr_t)d);
         /* A credit head has no predecessor or separately retained head. */
         if (head) submission_release(head);
+        /* An accepted right predecessor keeps its own completion reference
+         * until it has cleared both of its dependency references. */
+        if (right_predecessor) submission_release(right_predecessor);
         s = predecessor;
     }
 }
@@ -1493,6 +1498,15 @@ static struct gpu_submission *complete_submission(struct gpu_completion_worker *
         linea_park_unlock(&prior->park);
         submission_release(prior);
         s->predecessor = NULL;
+    }
+    if (s->right_predecessor) {
+        struct gpu_submission *right = s->right_predecessor;
+        /* Only the left predecessor hands off its worker. The independent
+         * right chain settles on its own worker. Its fence status may be
+         * published after this recording's fence has already completed. */
+        if (s->status == 0) s->status = linea_gpu_wait((unsigned long)(uintptr_t)right);
+        submission_release(right);
+        s->right_predecessor = NULL;
     }
     int completed = s->status == 0;
     if (completed && s->matrix_inspect && !atomic_load(&d->terminal)) {
@@ -1924,7 +1938,9 @@ static long submission_attach(struct gpu_submission *s, struct gpu_buffer *a, st
         return rejected;
     }
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
-    if (predecessor && (!predecessor->result_identity || predecessor->result_identity != a->content_identity)) {
+    const struct gpu_submission *right_predecessor = s->right_predecessor;
+    if ((predecessor && (!predecessor->result_identity || predecessor->result_identity != a->content_identity)) ||
+        (right_predecessor && (!c || !right_predecessor->result_identity || right_predecessor->result_identity != c->content_identity))) {
         if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
         linea_park_unlock(&d->storage_changed);
         return -EINVAL;
@@ -1949,10 +1965,14 @@ static long submission_attach(struct gpu_submission *s, struct gpu_buffer *a, st
 }
 
 static long submission_reserve(struct gpu_buffer *a, struct gpu_buffer *b, struct gpu_buffer *c,
-                               struct gpu_submission *predecessor) {
+                               struct gpu_submission *predecessor, struct gpu_submission *right_predecessor) {
     long reserved = submission_begin(a->device, predecessor);
     if (reserved < 0) return reserved;
     struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
+    if (right_predecessor) {
+        submission_retain(right_predecessor);
+        s->right_predecessor = right_predecessor;
+    }
     long result = submission_attach(s, a, b, c);
     if (result < 0) {
         submission_discard_unattached(s);
@@ -2013,12 +2033,15 @@ static long submission_enqueue(struct gpu_submission *s, struct gpu_completion_w
 static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long output,
                          struct gpu_kernel_selection kernel, const char *entry,
                          const uint32_t push_words[4], uint32_t push_bytes, unsigned long groups,
-                         uint32_t grid_rows, struct gpu_submission *predecessor) {
+                         uint32_t grid_rows, struct gpu_submission *predecessor,
+                         struct gpu_submission *right_predecessor) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)right;
     struct gpu_device *d = a->device;
     if (predecessor && predecessor->device != d) return -EINVAL;
+    if (right_predecessor && (!predecessor || right_predecessor->device != d ||
+        right_predecessor->credit_head == predecessor->credit_head)) return -EINVAL;
     if (b->device != d || c->device != d || buffer_overlap(a, b) || buffer_overlap(c, b) ||
         a->offset % kernel.input_bytes || b->offset % kernel.output_bytes || c->offset % kernel.right_bytes ||
         !kernel.image || kernel.bytes < 20 || kernel.bytes % 4 || (uintptr_t)kernel.image % 4) return -EINVAL;
@@ -2039,7 +2062,7 @@ static long gpu_dispatch(unsigned long input, unsigned long right, unsigned long
     const struct gpu_launch *launch = &launches[legal[0]];
     struct gpu_classified_grid classified_grid;
     int classified = matrix_classified_grid(d, push_words, kernel.matrix_minimum, &classified_grid);
-    long reserved = submission_reserve(a, b, c, predecessor);
+    long reserved = submission_reserve(a, b, c, predecessor, right_predecessor);
     if (reserved < 0) return reserved;
     struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
     struct gpu_buffer *buffers[3] = { a, b, c };
@@ -2159,7 +2182,7 @@ static long submit_map(unsigned long input, unsigned long output, struct gpu_ker
     if (count > UINT32_MAX || count > a->bytes / kernel.input_bytes || count > b->bytes / kernel.output_bytes) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
     return gpu_dispatch(input, input, output, kernel, "linea_map", push, 4,
-                        ceil_div(count, gpu_workgroup_width), 0, predecessor);
+                        ceil_div(count, gpu_workgroup_width), 0, predecessor, NULL);
 }
 
 long linea_gpu_submit(unsigned long input, unsigned long output, const void *image,
@@ -2332,7 +2355,7 @@ static long submit_reduce(unsigned long input, unsigned long output, unsigned lo
         count > a->bytes / image.input_bytes || b->bytes < image.output_bytes) return -EINVAL;
     uint32_t push[4] = {0};
     const uint32_t push_bytes = push_scalar_bits(push, count, initial_bits, image.output_bytes, image.direct_f64);
-    return gpu_dispatch(input, input, output, image, "linea_reduce", push, push_bytes, 1, 0, prior);
+    return gpu_dispatch(input, input, output, image, "linea_reduce", push, push_bytes, 1, 0, prior, NULL);
 }
 
 long linea_gpu_reduce(unsigned long input, unsigned long output, unsigned long kernel,
@@ -2358,7 +2381,7 @@ static long submit_uniform(unsigned long input, unsigned long output, struct gpu
     uint32_t push[4] = {0};
     const uint32_t push_bytes = push_scalar_bits(push, count, uniform_bits, image.right_bytes, image.direct_f64);
     return gpu_dispatch(input, input, output, image, "linea_uniform", push, push_bytes,
-                        ceil_div(count, gpu_workgroup_width), 0, predecessor);
+                        ceil_div(count, gpu_workgroup_width), 0, predecessor, NULL);
 }
 
 long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned long kernel,
@@ -2901,7 +2924,8 @@ fail:
 }
 
 static long submit_zip(unsigned long left, unsigned long right, unsigned long output,
-                       unsigned long kernel, unsigned long count, struct gpu_submission *prior);
+                       unsigned long kernel, unsigned long count, struct gpu_submission *prior,
+                       struct gpu_submission *right_prior);
 static long submit_matmul(unsigned long left, unsigned long right, unsigned long output,
                           unsigned long kernel, unsigned long rows, unsigned long inner,
                           unsigned long columns, struct gpu_submission *prior);
@@ -2990,7 +3014,7 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
         switch (first->kind) {
             case pipeline_map: result = submit_map(input, buffer, image, count, prior); break;
             case pipeline_uniform: result = submit_uniform(input, buffer, image, count, first->scalar_bits, prior); break;
-            case pipeline_zip: result = submit_zip(input, first->right, buffer, first->kernel, count, prior); break;
+            case pipeline_zip: result = submit_zip(input, first->right, buffer, first->kernel, count, prior, NULL); break;
             case pipeline_matrix: result = submit_matmul(input, first->right, buffer, first->kernel,
                 first->rows, first->inner, first->columns, prior); break;
             case pipeline_outer: result = submit_outer(input, first->right, buffer, first->kernel,
@@ -3040,7 +3064,8 @@ long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, un
 }
 
 static long submit_zip(unsigned long left, unsigned long right, unsigned long output,
-                       unsigned long kernel, unsigned long count, struct gpu_submission *prior) {
+                       unsigned long kernel, unsigned long count, struct gpu_submission *prior,
+                       struct gpu_submission *right_prior) {
     struct gpu_kernel_selection image;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)left;
     struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)right;
@@ -3051,20 +3076,34 @@ static long submit_zip(unsigned long left, unsigned long right, unsigned long ou
         count > b->bytes / image.right_bytes || count > c->bytes / image.output_bytes) return -EINVAL;
     const uint32_t push[4] = { (uint32_t)count, 0, 0, 0 };
     return gpu_dispatch(left, right, output, image, "linea_zip", push, 4,
-                        ceil_div(count, gpu_workgroup_width), 0, prior);
+                        ceil_div(count, gpu_workgroup_width), 0, prior, right_prior);
 }
 
 long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output,
                    unsigned long kernel, unsigned long count) {
-    return submit_zip(left, right, output, kernel, count, NULL);
+    return submit_zip(left, right, output, kernel, count, NULL, NULL);
 }
 
 long linea_gpu_zip_after(unsigned long predecessor, unsigned long left, unsigned long right,
                          unsigned long output, unsigned long kernel, unsigned long count) {
     if (!predecessor) return -EINVAL;
     struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    long result = submit_zip(left, right, output, kernel, count, prior);
+    long result = submit_zip(left, right, output, kernel, count, prior, NULL);
     if (result >= 0) submission_release(prior);
+    return result;
+}
+
+long linea_gpu_zip_join(unsigned long left_pending, unsigned long right_pending,
+                        unsigned long left, unsigned long right, unsigned long output,
+                        unsigned long kernel, unsigned long count) {
+    if (!left_pending || !right_pending) return -EINVAL;
+    struct gpu_submission *left_prior = (struct gpu_submission *)(uintptr_t)left_pending;
+    struct gpu_submission *right_prior = (struct gpu_submission *)(uintptr_t)right_pending;
+    long result = submit_zip(left, right, output, kernel, count, left_prior, right_prior);
+    if (result >= 0) {
+        submission_release(left_prior);
+        submission_release(right_prior);
+    }
     return result;
 }
 
@@ -3084,7 +3123,7 @@ static long submit_outer(unsigned long columns, unsigned long rows, unsigned lon
     const uint32_t push[4] = { (uint32_t)width, (uint32_t)height, 0, 0 };
     const uint32_t grid_rows = outer_grid_rows(a->device, width, height);
     return gpu_dispatch(columns, rows, output, image, grid_rows ? "linea_outer_words" : "linea_outer_words_flat",
-        push, 8, ceil_div(grid_rows ? width : count, gpu_workgroup_width), grid_rows, prior);
+        push, 8, ceil_div(grid_rows ? width : count, gpu_workgroup_width), grid_rows, prior, NULL);
 }
 
 long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
@@ -3108,7 +3147,7 @@ static long submit_matmul(unsigned long left, unsigned long right, unsigned long
     const unsigned long cc = geometry.result;
     const uint32_t push[4] = { (uint32_t)cc, (uint32_t)rows, (uint32_t)inner, (uint32_t)columns };
     return gpu_dispatch(left, right, output, image, "linea_matmul", push, 16,
-                        ceil_div(cc, gpu_workgroup_width), 0, prior);
+                        ceil_div(cc, gpu_workgroup_width), 0, prior, NULL);
 }
 
 long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long output,

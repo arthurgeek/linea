@@ -3497,6 +3497,64 @@ static void long_dependent_chains(int report) {
     }
 }
 
+static void dependent_zip_join(void) {
+    const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
+    const struct linea_gpu_kernel zip = {image_words, sizeof(image_words), 1};
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        reset();
+        state.selective_completion = 1;
+        const unsigned long d = (unsigned long)device();
+        const unsigned long input = (unsigned long)buffer((long)d);
+        const unsigned long left = (unsigned long)buffer((long)d);
+        const unsigned long right = (unsigned long)buffer((long)d);
+        const unsigned long output = (unsigned long)buffer((long)d);
+        const long a = linea_gpu_map(input, left, (uintptr_t)&unary, 1);
+        const long b = linea_gpu_map(input, right, (uintptr_t)&unary, 1);
+        REQUIRE(a > 0 && b > 0);
+        const unsigned left_fence = ID(((struct gpu_submission *)(uintptr_t)a)->recording.fence);
+        const unsigned right_fence = ID(((struct gpu_submission *)(uintptr_t)b)->recording.fence);
+        REQUIRE(linea_gpu_zip_join((unsigned long)a, (unsigned long)b, left, input, output,
+            (uintptr_t)&zip, 1) == -EINVAL);
+        REQUIRE(linea_gpu_zip_join((unsigned long)a, (unsigned long)a, left, left, output,
+            (uintptr_t)&zip, 1) == -EINVAL);
+        if (scenario == 2) inject("QueueSubmit", 1);
+        const long joined = linea_gpu_zip_join((unsigned long)a, (unsigned long)b, left, right, output,
+            (uintptr_t)&zip, 1);
+        REQUIRE(scenario == 2 ? joined == -ENOMEM : joined > 0);
+        const unsigned fence = joined > 0 ? ID(((struct gpu_submission *)(uintptr_t)joined)->recording.fence) : 0;
+        lock_state();
+        REQUIRE(state.thread_calls == 2 && state.queue_submits == (fence ? 3u : 2u));
+        state.fence_allowed[left_fence] = 1;
+        if (fence) state.fence_allowed[fence] = 1;
+        changed();
+        if (fence) {
+            struct timespec until = deadline();
+            while (!state.objects[fence].signaled) wait_changed(&until);
+        }
+        unlock_state();
+        if (fence) {
+            uint32_t word;
+            REQUIRE(linea_gpu_buffer_read(output, &word, sizeof(word)) == -EBUSY);
+        }
+        lock_state();
+        if (scenario == 1) state.fence_results[right_fence] = VK_ERROR_DEVICE_LOST;
+        state.fence_allowed[right_fence] = 1;
+        changed();
+        unlock_state();
+        if (fence) {
+            REQUIRE(linea_gpu_wait((unsigned long)joined) == (scenario == 1 ? -EIO : 0));
+            linea_gpu_submission_drop((unsigned long)joined);
+        } else {
+            REQUIRE(linea_gpu_wait((unsigned long)a) == 0 && linea_gpu_wait((unsigned long)b) == 0);
+            linea_gpu_submission_drop((unsigned long)a);
+            linea_gpu_submission_drop((unsigned long)b);
+        }
+        linea_gpu_buffer_drop(output);
+        owners((long)d, (long)input, (long)left, (long)right);
+        clean();
+    }
+}
+
 static void dependent_zip(void) {
     const struct linea_gpu_kernel unary = {image_words, sizeof(image_words), 0};
     const struct linea_gpu_kernel binary = {image_words, sizeof(image_words),
@@ -4030,6 +4088,7 @@ int main(int argc, char **argv) {
     dependent_submission();
     dependent_submission_empty_and_refused();
     dependent_zip();
+    dependent_zip_join();
     dependent_matrix_reduction();
     dependent_recording_backpressure();
     recorded_map_batch();

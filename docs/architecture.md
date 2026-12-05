@@ -3327,6 +3327,11 @@ The submission retains its predecessor and settles the predecessor's
 status before publishing the result. Earlier failures propagate even
 when the successor's fence reports success. An empty dependent map settles the dependency without
 recording a device dispatch.
+Joining two pending inputs consumes distinct submission chains. The runtime
+checks each input's result generation before reserving the writes. The left
+chain supplies the result domain and can hand off its existing worker. The
+right chain retains its own worker, so the join can observe its terminal
+status without creating a third completion worker for two live inputs.
 
 Tensor download allocates its owned host snapshot in the runtime. The
 runtime copies the mapped range before handing the allocation to the
