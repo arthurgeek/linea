@@ -7,13 +7,13 @@ struct Box[phantom T] {}
 
 impl[T] Mark[UInt8] for Box[T] {}
 
-fn _too_few[T](_x: T) where Box[T]: Mark {}
+fn _too_few[T](_: T) where Box[T]: Mark {}
 
-fn _too_many[T](_x: T) where Box[T]: Mark[UInt8, UInt8] {}
+fn _too_many[T](_: T) where Box[T]: Mark[UInt8, UInt8] {}
 
-fn _exact[T](_x: T) where Box[T]: Mark[UInt8] {}
+fn _exact[T](_: T) where Box[T]: Mark[UInt8] {}
 
-fn _repeated[T](_x: T) where Box[T]: Copyable + Copyable {}
+fn _repeated[T](_: T) where Box[T]: Copyable + Copyable {}
 
 fn main() -> UInt8 {
     0

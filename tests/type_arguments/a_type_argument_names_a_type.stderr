@@ -1,15 +1,15 @@
 error[T-Bound]: `empty` declares `T` as a type, and `count` is a length
-  --> tests/type_arguments/a_type_argument_names_a_type.lin:23:30
+  --> tests/type_arguments/a_type_argument_names_a_type.lin:23:25
    |
-23 |     let _first = shelf.empty[count]()
-   |                              ^^^^^ this is a length
+23 |     let _ = shelf.empty[count]()
+   |                         ^^^^^ this is a length
 error[T-Bound]: `nothing` declares `T` as a type, and `count` is a length
-  --> tests/type_arguments/a_type_argument_names_a_type.lin:24:27
+  --> tests/type_arguments/a_type_argument_names_a_type.lin:24:21
    |
-24 |     let _second = nothing[count]()
-   |                           ^^^^^ this is a length
+24 |     let _ = nothing[count]()
+   |                     ^^^^^ this is a length
 error[N-Undefined]: undefined name `Shelve`
-  --> tests/type_arguments/a_type_argument_names_a_type.lin:25:30
+  --> tests/type_arguments/a_type_argument_names_a_type.lin:25:25
    |
-25 |     let _third = shelf.empty[Shelve]()
-   |                              ^^^^^^ no type with this name is declared here
+25 |     let _ = shelf.empty[Shelve]()
+   |                         ^^^^^^ no type with this name is declared here

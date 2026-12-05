@@ -39,7 +39,7 @@ fn fill(inout view: mem.View[Float32], start: Float32, execution: io.Io) {
 fn main() -> UInt8 {
     let execution = io.Loop.open(carriers: 4).unwrap()
     defer var words = mem.Vec.filled(9, Float32(0.0)).unwrap()
-    var write = inout [execution] |inout left: mem.View[Float32], inout _right: mem.View[Float32]| {
+    var write = inout [execution] |inout left: mem.View[Float32], inout _: mem.View[Float32]| {
         fill(&left, 1.0, execution)
     }
     &words.split(9, &write)

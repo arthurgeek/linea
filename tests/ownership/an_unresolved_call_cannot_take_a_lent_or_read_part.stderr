@@ -1,13 +1,13 @@
 error[N-Undefined]: undefined name `lookup`
-  --> tests/ownership/an_unresolved_call_cannot_take_a_lent_or_read_part.lin:17:17
+  --> tests/ownership/an_unresolved_call_cannot_take_a_lent_or_read_part.lin:17:13
    |
-17 |     let _lent = lookup(&ticket)
-   |                 ^^^^^^ no binding with this name is in scope
+17 |     let _ = lookup(&ticket)
+   |             ^^^^^^ no binding with this name is in scope
 error[N-Undefined]: undefined name `lookup`
-  --> tests/ownership/an_unresolved_call_cannot_take_a_lent_or_read_part.lin:18:17
+  --> tests/ownership/an_unresolved_call_cannot_take_a_lent_or_read_part.lin:18:13
    |
-18 |     let _read = lookup(holder.row)
-   |                 ^^^^^^ no binding with this name is in scope
+18 |     let _ = lookup(holder.row)
+   |             ^^^^^^ no binding with this name is in scope
 error[O-Leak]: `ticket` (a linear `Ticket`) is still owned when this path leaves
   --> tests/ownership/an_unresolved_call_cannot_take_a_lent_or_read_part.lin:15:9
    |

@@ -17,13 +17,15 @@ struct Crate {
 }
 
 impl Scale for Crate {
-    fn scaled[U: Copyable](_self: Self, by: U) -> U where carries(by) {
+    fn scaled[U: Copyable](self: Self, by: U) -> U where carries(by) {
+        let _ = borrow self
         copy(by)
     }
 }
 
 impl Crate {
-    fn pack[T: Copyable](_self: Self, extra: T) -> T where carries(extra) {
+    fn pack[T: Copyable](self: Self, extra: T) -> T where carries(extra) {
+        let _ = borrow self
         copy(extra)
     }
 }

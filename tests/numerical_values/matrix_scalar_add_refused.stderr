@@ -1,5 +1,5 @@
 error[T-Operands]: this operation is not defined for `num.Matrix[Float64, 1, 2]` and `Float64`
- --> tests/numerical_values/matrix_scalar_add_refused.lin:5:22
+ --> tests/numerical_values/matrix_scalar_add_refused.lin:5:19
   |
-5 |     let _sum = value + 2.0
-  |                      ^ matrix products need matching inner dimensions; addition and subtraction need identical matrix types
+5 |     let _ = value + 2.0
+  |                   ^ matrix products need matching inner dimensions; addition and subtraction need identical matrix types

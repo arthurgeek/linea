@@ -37,11 +37,11 @@ alias A28[T] = P[A27[T], A27[T]]
 alias A29[T] = P[A28[T], A28[T]]
 alias A30[T] = P[A29[T], A29[T]]
 
-fn width[T](_value: A30[T]) -> UInt8 {
+fn width[T](_: A30[T]) -> UInt8 {
     4
 }
 
-fn after[T](_first: T, _value: A30[T]) -> UInt8 {
+fn after[T](_: T, _: A30[T]) -> UInt8 {
     1
 }
 
@@ -50,17 +50,17 @@ enum Opt[T] {
     None,
 }
 
-fn within[T](_value: Opt[A30[T]], _second: T) -> UInt8 {
+fn within[T](_: Opt[A30[T]], _: T) -> UInt8 {
     1
 }
 
-fn apply[T](sink _value: A30[T], f: fn(v: A30[T]) -> UInt8) -> UInt8 {
+fn apply[T](sink _: A30[T], f: fn(v: A30[T]) -> UInt8) -> UInt8 {
     let held: A30[T] = .{}
     f(held)
 }
 
 fn produce[T](f: fn() -> A30[T]) -> UInt8 {
-    let _held = f()
+    let _ = f()
     1
 }
 

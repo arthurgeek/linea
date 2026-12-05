@@ -7,7 +7,7 @@ fn impossible_inout(inout value: Never) -> Never {
 }
 
 fn main() -> UInt8 {
-    let _sink: fn(sink value: Never) -> Never = impossible_sink
-    let _inout: fn(inout value: Never) -> Never = impossible_inout
+    let _: fn(sink value: Never) -> Never = impossible_sink
+    let _: fn(inout value: Never) -> Never = impossible_inout
     0
 }

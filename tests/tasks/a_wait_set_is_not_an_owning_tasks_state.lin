@@ -20,7 +20,7 @@ fn main() -> UInt8 {
     }
     let handle = task.start(body).unwrap().detach()
     var waiting: task.WaitSet[Waited] = task.WaitSet.open()
-    let _key = &waiting.received(handle, |sink ready| Waited.Answer(ready))
+    let _ = &waiting.received(handle, |sink ready| Waited.Answer(ready))
     let owner = task.own(waiting).unwrap()
     owner.close().close().finish().unwrap()
     0

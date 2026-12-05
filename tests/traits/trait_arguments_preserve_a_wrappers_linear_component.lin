@@ -9,7 +9,8 @@ struct Coin {
 }
 
 impl Lookup[Bool] for Coin {
-    fn at(self: Coin, _i: Bool) -> UInt8 {
+    fn at(self: Coin, i: Bool) -> UInt8 {
+        let _ = borrow i
         self.n
     }
 }
@@ -20,7 +21,8 @@ struct Tag {
 }
 
 impl Lookup[UInt64] for Tag {
-    fn at(self: Tag, _i: UInt64) -> UInt8 {
+    fn at(self: Tag, i: UInt64) -> UInt8 {
+        let _ = borrow i
         self.m
     }
 }

@@ -2,7 +2,7 @@
 // the range, and the message names the range as it was written.
 type Temp = Int8 where it in -40..=40
 
-fn wants(_t: Temp) -> UInt8 {
+fn wants(_: Temp) -> UInt8 {
     0
 }
 

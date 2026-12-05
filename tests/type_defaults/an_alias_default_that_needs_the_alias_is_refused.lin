@@ -1,6 +1,6 @@
 alias Layer[T = Layer] = Option[T]
 
-fn _wrapped(_layer: Layer) -> UInt8 {
+fn _wrapped(_: Layer) -> UInt8 {
     0
 }
 

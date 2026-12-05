@@ -38,6 +38,6 @@ impl Pair for Gauge {
 
 fn main() -> UInt8 {
     let c: Counter = .{ at = 7 }
-    let _g: Gauge = .{ at = 1 }
+    let _: Gauge = .{ at = 1 }
     Measure.of(c)
 }

@@ -9,7 +9,8 @@ trait Render {
 }
 
 template impl Render {
-    fn render[Output: Sink](_self: Self, inout writer: Output) -> Result[(), Output.Error] where carries(.Err: writer) {
+    fn render[Output: Sink](self: Self, inout writer: Output) -> Result[(), Output.Error] where carries(.Err: writer) {
+        let _ = borrow self
         Sink.write(&writer, 7)
     }
 }
@@ -25,7 +26,9 @@ enum FirstSink {
 impl Sink for FirstSink {
     type Error = FirstError
 
-    fn write(inout _self: FirstSink, _value: UInt8) -> Result[(), FirstError] {
+    fn write(inout self: FirstSink, value: UInt8) -> Result[(), FirstError] {
+        let _ = borrow self
+        let _ = borrow value
         .Ok({})
     }
 }
@@ -41,7 +44,9 @@ enum SecondSink {
 impl Sink for SecondSink {
     type Error = SecondError
 
-    fn write(inout _self: SecondSink, _value: UInt8) -> Result[(), SecondError] {
+    fn write(inout self: SecondSink, value: UInt8) -> Result[(), SecondError] {
+        let _ = borrow self
+        let _ = borrow value
         .Ok({})
     }
 }

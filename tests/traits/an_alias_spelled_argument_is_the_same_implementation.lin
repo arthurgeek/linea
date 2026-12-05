@@ -7,7 +7,7 @@ struct Cell {
 alias Spot = Cell
 
 trait Give[T] {
-    fn give(_self: Self, x: T) -> UInt8
+    fn give(_: Self, x: T) -> UInt8
 }
 
 struct Holder {
@@ -15,18 +15,18 @@ struct Holder {
 }
 
 impl Give[Cell] for Holder {
-    fn give(_self: Self, x: Cell) -> UInt8 {
+    fn give(_: Self, x: Cell) -> UInt8 {
         x.value
     }
 }
 
 impl Give[Spot] for Holder {
-    fn give(_self: Self, x: Spot) -> UInt8 {
+    fn give(_: Self, x: Spot) -> UInt8 {
         x.value + 1
     }
 }
 
 fn main() -> UInt8 {
-    let _holder: Holder = .{ value = 0 }
+    let _: Holder = .{ value = 0 }
     0
 }

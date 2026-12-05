@@ -7,7 +7,7 @@ struct Shelf[T, A: Allocator = SystemAllocator] {
     items: Vec[T, A],
 }
 
-fn _nothing(_shelf: Shelf) -> UInt8 {
+fn _nothing(_: Shelf) -> UInt8 {
     0
 }
 

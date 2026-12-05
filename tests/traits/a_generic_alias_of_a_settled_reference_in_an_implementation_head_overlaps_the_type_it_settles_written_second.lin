@@ -45,7 +45,7 @@ impl Count for Shelf[Read[Celsius]] {
     }
 }
 
-fn counted[S: Count](_shelf: S) -> UInt8 {
+fn counted[S: Count](_: S) -> UInt8 {
     S.count()
 }
 

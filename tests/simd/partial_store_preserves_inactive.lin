@@ -15,7 +15,7 @@ fn main() -> UInt8 {
             return 1
         }
     }
-    var empty_write = inout [lanes] |inout _left: mem.View[UInt32], inout right: mem.View[UInt32]| {
+    var empty_write = inout [lanes] |inout _: mem.View[UInt32], inout right: mem.View[UInt32]| {
         simd.store_partial(&right, lanes, 0)
     }
     &destination.split(4, &empty_write)
@@ -26,7 +26,7 @@ fn main() -> UInt8 {
     }
     defer var floats: mem.Vec[Float32] = mem.Vec.filled(4, Float32.from_bits(0)).unwrap()
     let float_values = [Float32.from_bits(2139095041), Float32.from_bits(2147483648), Float32.from_bits(4286578689), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    var write_floats = inout [float_values] |inout _left: mem.View[Float32], inout right: mem.View[Float32]| {
+    var write_floats = inout [float_values] |inout _: mem.View[Float32], inout right: mem.View[Float32]| {
         simd.store_partial(&right, float_values, 3)
     }
     &floats.split(1, &write_floats)
@@ -36,7 +36,7 @@ fn main() -> UInt8 {
             return 3
         }
     }
-    var empty_floats = inout [float_values] |inout _left: mem.View[Float32], inout right: mem.View[Float32]| {
+    var empty_floats = inout [float_values] |inout _: mem.View[Float32], inout right: mem.View[Float32]| {
         simd.store_partial(&right, float_values, 0)
     }
     &floats.split(4, &empty_floats)
@@ -47,7 +47,7 @@ fn main() -> UInt8 {
     }
     defer var doubles: mem.Vec[Float64] = mem.Vec.filled(4, Float64.from_bits(0)).unwrap()
     let double_values = [Float64.from_bits(9218868437227405313), Float64.from_bits(9223372036854775808), Float64.from_bits(18442240474082181121), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    var write_doubles = inout [double_values] |inout _left: mem.View[Float64], inout right: mem.View[Float64]| {
+    var write_doubles = inout [double_values] |inout _: mem.View[Float64], inout right: mem.View[Float64]| {
         simd.store_partial(&right, double_values, 3)
     }
     &doubles.split(1, &write_doubles)
@@ -57,7 +57,7 @@ fn main() -> UInt8 {
             return 5
         }
     }
-    var empty_doubles = inout [double_values] |inout _left: mem.View[Float64], inout right: mem.View[Float64]| {
+    var empty_doubles = inout [double_values] |inout _: mem.View[Float64], inout right: mem.View[Float64]| {
         simd.store_partial(&right, double_values, 0)
     }
     &doubles.split(4, &empty_doubles)

@@ -1,13 +1,13 @@
 error[T-UnknownParameter]: `Mix` declares no parameter `r`
-  --> tests/decl/a_name_no_parameter_declares.lin:14:29
+  --> tests/decl/a_name_no_parameter_declares.lin:14:24
    |
-14 |     let _mixed = Colour.Mix(r: 1)
-   |                             ^ no such parameter
+14 |     let _ = Colour.Mix(r: 1)
+   |                        ^ no such parameter
 error[T-UnknownParameter]: `UInt8` declares no parameter `x`
-  --> tests/decl/a_name_no_parameter_declares.lin:15:27
+  --> tests/decl/a_name_no_parameter_declares.lin:15:19
    |
-15 |     let _narrowed = UInt8(x: 3)
-   |                           ^ no such parameter
+15 |     let _ = UInt8(x: 3)
+   |                   ^ no such parameter
 error[T-UnknownParameter]: `add` declares no parameter `c`
   --> tests/decl/a_name_no_parameter_declares.lin:16:16
    |

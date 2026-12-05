@@ -16,7 +16,7 @@ fn compute(value: Int32) -> Int32 {
     if value == 0 {
         return 100
     }
-    let _quotient = divide(value)
+    let _ = divide(value)
     scale(value + 1)
 }
 

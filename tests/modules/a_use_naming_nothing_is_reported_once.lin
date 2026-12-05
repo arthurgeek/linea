@@ -5,6 +5,6 @@ import std.mem
 use mem.Owner
 
 fn main() -> UInt8 {
-    let _arena = mem.system()
+    let _ = mem.system()
     0
 }

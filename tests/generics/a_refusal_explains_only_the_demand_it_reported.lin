@@ -14,7 +14,7 @@ trait Lookup[I] {
 }
 
 trait Shout {
-    fn shout(_self: Self) -> UInt8
+    fn shout(_: Self) -> UInt8
 }
 
 @copyable
@@ -27,7 +27,7 @@ struct Box[T] {
 }
 
 impl[T: Lookup[UInt8]] Shout for Box[T] {
-    fn shout(_self: Self) -> UInt8 {
+    fn shout(_: Self) -> UInt8 {
         1
     }
 }
@@ -47,7 +47,7 @@ struct Holder[T, F] {
 }
 
 impl[T: Copyable, F: fn(value: T) -> Bool] Shout for Holder[T, F] {
-    fn shout(_self: Self) -> UInt8 {
+    fn shout(_: Self) -> UInt8 {
         2
     }
 }
@@ -65,7 +65,7 @@ struct Num[N] {
 }
 
 impl[N: Integer] Shout for Num[N] {
-    fn shout(_self: Self) -> UInt8 {
+    fn shout(_: Self) -> UInt8 {
         3
     }
 }

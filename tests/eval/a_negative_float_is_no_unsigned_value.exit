@@ -1,2 +1,2 @@
 trap
-linea: value out of range for its type at tests/eval/a_negative_float_is_no_unsigned_value.lin:3:14
+linea: value out of range for its type at tests/eval/a_negative_float_is_no_unsigned_value.lin:3:13

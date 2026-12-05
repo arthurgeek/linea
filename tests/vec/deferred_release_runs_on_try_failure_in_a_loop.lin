@@ -20,7 +20,7 @@ fn run() -> Result[(), UInt8] {
     defer values.release()
     let token: Token = .{ number = 19 }
     match Vec.push(&values, token) { Ok(_) => {}, Err(_) => panic("push failed") }
-    for _position in 0..3 {
+    for _ in 0..3 {
         refuse()?
     }
     return .Ok({})

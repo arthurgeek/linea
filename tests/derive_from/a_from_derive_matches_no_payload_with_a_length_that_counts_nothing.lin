@@ -9,6 +9,6 @@ enum Frame {
 }
 
 fn main() -> UInt8 {
-    let _frame = Frame.Unknown
+    let _ = Frame.Unknown
     0
 }

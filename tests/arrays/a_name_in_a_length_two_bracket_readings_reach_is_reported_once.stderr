@@ -1,5 +1,5 @@
 error[N-Undefined]: undefined name `missing`
-  --> tests/arrays/a_name_in_a_length_two_bracket_readings_reach_is_reported_once.lin:23:39
+  --> tests/arrays/a_name_in_a_length_two_bracket_readings_reach_is_reported_once.lin:23:38
    |
-23 |     let _b = shelf.empty[Slot[[UInt8; missing]]]()
-   |                                       ^^^^^^^ no binding with this name is in scope
+23 |     let _ = shelf.empty[Slot[[UInt8; missing]]]()
+   |                                      ^^^^^^^ no binding with this name is in scope

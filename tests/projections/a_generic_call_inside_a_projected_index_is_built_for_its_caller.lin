@@ -13,7 +13,7 @@ impl Index[UInt64] for Grid {
     }
 }
 
-fn key[T](_value: T) -> UInt64 {
+fn key[T](_: T) -> UInt64 {
     0
 }
 

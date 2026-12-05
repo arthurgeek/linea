@@ -1,53 +1,53 @@
 error[T-UnknownOperation]: `{interpolation Str}` has no operation `to_owned`
- --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:7:18
+ --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:7:13
   |
-7 |     let _owned = "hi {name}".to_owned()
-  |                  ^^^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+7 |     let _ = "hi {name}".to_owned()
+  |             ^^^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation Str}` has no operation `length`
- --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:8:19
+ --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:8:13
   |
-8 |     let _length = "hi {name}".length()
-  |                   ^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+8 |     let _ = "hi {name}".length()
+  |             ^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation Str}` has no operation `view`
- --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:9:17
+ --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:9:13
   |
-9 |     let _view = "hi {name}".view()
-  |                 ^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+9 |     let _ = "hi {name}".view()
+  |             ^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation Str}` has no operation `into_captures`
-  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:10:21
+  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:10:13
    |
-10 |     let _captures = "hi {name}".into_captures()
-   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+10 |     let _ = "hi {name}".into_captures()
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation UInt8:>4}` has no operation `pad`
-  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:11:19
+  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:11:13
    |
-11 |     let _padded = "[{count:>4}]".pad()
-   |                   ^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+11 |     let _ = "[{count:>4}]".pad()
+   |             ^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation Str}` has no operation `trim`
-  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:12:20
+  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:12:13
    |
-12 |     let _grouped = ("hi {name}").trim()
-   |                    ^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+12 |     let _ = ("hi {name}").trim()
+   |             ^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation {interpolation UInt8}}` has no operation `trim`
-  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:13:19
+  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:13:13
    |
-13 |     let _nested = "[{"x={count}"}]".trim()
-   |                   ^^^^^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+13 |     let _ = "[{"x={count}"}]".trim()
+   |             ^^^^^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation Str}` has no operation `trim`
-  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:14:20
+  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:14:13
    |
-14 |     let _chained = "hi {name}".trim().length()
-   |                    ^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+14 |     let _ = "hi {name}".trim().length()
+   |             ^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation Str}` has no operation `parse`
-  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:15:18
+  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:15:13
    |
-15 |     let _typed = "hi {name}".parse[UInt8]()
-   |                  ^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+15 |     let _ = "hi {name}".parse[UInt8]()
+   |             ^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation Str}` has no operation `parse`
-  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:16:20
+  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:16:13
    |
-16 |     let _indexed = "hi {name}".parse[0]()
-   |                    ^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+16 |     let _ = "hi {name}".parse[0]()
+   |             ^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation UInt8}` has no operation `trim`
   --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:18:14
    |
@@ -59,7 +59,7 @@ error[T-UnknownOperation]: `{interpolation UInt8}` has no operation `trim`
 19 |         _ => "other {count}".trim(),
    |              ^^^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `{interpolation Str}` has no operation `trim`
-  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:21:28
+  --> tests/text/an_interpolation_has_only_the_operations_its_type_declares.lin:21:23
    |
-21 |     let _later = [name] || "later {name}".trim()
-   |                            ^^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type
+21 |     let _ = [name] || "later {name}".trim()
+   |                       ^^^^^^^^^^^^^^^^^^^ no operation of this name is declared for this type

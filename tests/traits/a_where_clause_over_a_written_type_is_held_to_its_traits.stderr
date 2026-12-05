@@ -1,15 +1,15 @@
 error[T-Bound]: `Box` is bounded `Copyable` twice
-  --> tests/traits/a_where_clause_over_a_written_type_is_held_to_its_traits.lin:16:30
+  --> tests/traits/a_where_clause_over_a_written_type_is_held_to_its_traits.lin:16:29
    |
-16 | fn _repeated[T](_x: T) where Box[T]: Copyable + Copyable {}
-   |                              ^^^ drop one of the two bounds
+16 | fn _repeated[T](_: T) where Box[T]: Copyable + Copyable {}
+   |                             ^^^ drop one of the two bounds
 error[T-Bound]: `Mark` takes 1 type argument(s), and this bound supplies 0
-  --> tests/traits/a_where_clause_over_a_written_type_is_held_to_its_traits.lin:10:37
+  --> tests/traits/a_where_clause_over_a_written_type_is_held_to_its_traits.lin:10:36
    |
-10 | fn _too_few[T](_x: T) where Box[T]: Mark {}
-   |                                     ^^^^ supply the arguments it declares
+10 | fn _too_few[T](_: T) where Box[T]: Mark {}
+   |                                    ^^^^ supply the arguments it declares
 error[T-Bound]: `Mark` takes 1 type argument(s), and this bound supplies 2
-  --> tests/traits/a_where_clause_over_a_written_type_is_held_to_its_traits.lin:12:38
+  --> tests/traits/a_where_clause_over_a_written_type_is_held_to_its_traits.lin:12:37
    |
-12 | fn _too_many[T](_x: T) where Box[T]: Mark[UInt8, UInt8] {}
-   |                                      ^^^^ supply the arguments it declares
+12 | fn _too_many[T](_: T) where Box[T]: Mark[UInt8, UInt8] {}
+   |                                     ^^^^ supply the arguments it declares

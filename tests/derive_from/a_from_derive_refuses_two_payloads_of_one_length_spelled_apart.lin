@@ -5,6 +5,6 @@ enum Frame {
 }
 
 fn main() -> UInt8 {
-    let _frame = Frame.Pair([1, 2])
+    let _ = Frame.Pair([1, 2])
     0
 }

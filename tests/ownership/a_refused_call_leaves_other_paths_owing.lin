@@ -9,7 +9,7 @@ fn main() -> UInt8 {
     let ticket = Ticket.Seat(4)
     let pick = true
     if pick {
-        let _found = lookup(ticket)
+        let _ = lookup(ticket)
     }
     0
 }

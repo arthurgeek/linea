@@ -13,6 +13,6 @@ fn main() -> UInt8 {
     var values: Vec[Token, mem.SystemAllocator] = Vec.new()
     let token: Token = .{ number = 7 }
     match Vec.push(&values, token) { Ok(_) => {}, Err(_) => panic("push failed") }
-    let _length = values.length()
+    let _ = values.length()
     0
 }

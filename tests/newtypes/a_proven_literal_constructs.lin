@@ -2,7 +2,7 @@
 // proves it at the call, and nothing runs to check it again.
 type Percent = UInt8 where it in 0..=99
 
-fn wants(_p: Percent) -> UInt8 {
+fn wants(_: Percent) -> UInt8 {
     9
 }
 

@@ -4,11 +4,11 @@ struct Holder {
     count: UInt8,
 }
 
-fn weigh(_given: borrow Holder, _wide: borrow [UInt16; 2147483648], _again: borrow [UInt16; 2147483648]) -> UInt8 {
+fn weigh(_: borrow Holder, _: borrow [UInt16; 2147483648], _: borrow [UInt16; 2147483648]) -> UInt8 {
     0
 }
 
 fn main() -> UInt8 {
-    let _weigher = weigh
+    let _ = weigh
     0
 }

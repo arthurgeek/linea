@@ -12,7 +12,7 @@ struct Env[T] {
 }
 
 impl[T] Env[T] {
-    pub fn one(_s: Self) -> UInt8 {
+    pub fn one(_: Self) -> UInt8 {
         1
     }
 

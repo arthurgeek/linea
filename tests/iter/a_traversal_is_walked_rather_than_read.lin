@@ -12,6 +12,6 @@ impl Grid {
 }
 
 fn main() -> UInt8 {
-    let _it = Grid.positions
+    let _ = Grid.positions
     0
 }

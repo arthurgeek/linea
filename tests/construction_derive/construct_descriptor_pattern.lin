@@ -32,6 +32,6 @@ type Shape = UInt64
 
 fn main() -> UInt8 {
     let original = Shape(4)
-    let _rebuilt = Rebuild.rebuild(original)
+    let _ = Rebuild.rebuild(original)
     0
 }

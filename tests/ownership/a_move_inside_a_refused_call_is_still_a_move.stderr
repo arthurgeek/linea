@@ -1,12 +1,12 @@
 error[N-Undefined]: undefined name `lookup`
-  --> tests/ownership/a_move_inside_a_refused_call_is_still_a_move.lin:17:18
+  --> tests/ownership/a_move_inside_a_refused_call_is_still_a_move.lin:17:13
    |
-17 |     let _found = lookup(redeem(ticket))
-   |                  ^^^^^^ no binding with this name is in scope
+17 |     let _ = lookup(redeem(ticket))
+   |             ^^^^^^ no binding with this name is in scope
 error[O-Move]: `ticket` has already been moved
   --> tests/ownership/a_move_inside_a_refused_call_is_still_a_move.lin:18:12
    |
-17 |     let _found = lookup(redeem(ticket))
-   |                                ------ it was taken here
+17 |     let _ = lookup(redeem(ticket))
+   |                           ------ it was taken here
 18 |     redeem(ticket)
    |            ^^^^^^ it was already taken, and a value is taken once

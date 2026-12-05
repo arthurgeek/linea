@@ -5,7 +5,7 @@ template impl Ready where reflect.components: Ready {}
 @derive(Ready)
 struct Empty {}
 
-fn accept[T: Ready](_value: T) -> UInt8 {
+fn accept[T: Ready](_: T) -> UInt8 {
     7
 }
 

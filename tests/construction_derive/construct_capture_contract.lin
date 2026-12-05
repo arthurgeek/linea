@@ -15,7 +15,7 @@ template impl Zero where reflect.target: struct, reflect.components: Zero {
             |component| {
                 let input: UInt64 = 0
                 let observe = [input] || -> where borrows(input) borrow input
-                let _seen = observe()
+                let _ = observe()
                 let value: component.Type = Zero.zero()
                 value
             },

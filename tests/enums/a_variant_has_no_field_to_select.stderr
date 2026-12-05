@@ -1,5 +1,5 @@
 error[T-UnknownField]: `Light` has no field `Nope`
-  --> tests/enums/a_variant_has_no_field_to_select.lin:10:14
+  --> tests/enums/a_variant_has_no_field_to_select.lin:10:13
    |
-10 |     let _x = Light.Off.Nope
-   |              ^^^^^^^^^^^^^^ not a field of this value
+10 |     let _ = Light.Off.Nope
+   |             ^^^^^^^^^^^^^^ not a field of this value

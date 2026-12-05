@@ -12,7 +12,7 @@ impl HasItem for Source {
     type Item = UInt8
 }
 
-fn equal_items[I: HasItem](_source: I, left: I.Item, right: I.Item) -> Bool
+fn equal_items[I: HasItem](_: I, left: I.Item, right: I.Item) -> Bool
 where I.Item: Equatable {
     left == right
 }

@@ -1,18 +1,18 @@
 error[T-Bound]: `T` requires `Copyable`, and `Key` does not have that capability
-  --> tests/generics/a_bound_admits_the_argument.lin:29:22
+  --> tests/generics/a_bound_admits_the_argument.lin:29:18
    |
-29 |     let _copy: Key = twin(k)
-   |                      ^^^^ mark `Key` `@copyable`, or drop the bound
+29 |     let _: Key = twin(k)
+   |                  ^^^^ mark `Key` `@copyable`, or drop the bound
 error[T-Bound]: `T` requires `Discardable`, and `Key` does not have that capability
   --> tests/generics/a_bound_admits_the_argument.lin:30:5
    |
 30 |     drop_it(Key.Forged(3))
    |     ^^^^^^^ `Key` is not `Discardable`; pass a value whose type is `Discardable`, or drop the bound
 error[T-Bound]: `T` requires `Discardable`, and `Key` does not have that capability
-  --> tests/generics/a_bound_admits_the_argument.lin:28:16
+  --> tests/generics/a_bound_admits_the_argument.lin:28:12
    |
-28 |     let _kept: Held[Key] = .{ v = Key.Forged(2) }
-   |                ^^^^ `Key` is not `Discardable`; pass a value whose type is `Discardable`, or drop the bound
+28 |     let _: Held[Key] = .{ v = Key.Forged(2) }
+   |            ^^^^ `Key` is not `Discardable`; pass a value whose type is `Discardable`, or drop the bound
 error[O-Leak]: `k` (a linear `Key`) is still owned when this path leaves
   --> tests/generics/a_bound_admits_the_argument.lin:27:9
    |

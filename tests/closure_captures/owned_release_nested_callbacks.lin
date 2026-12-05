@@ -20,7 +20,7 @@ fn main() -> UInt8 {
     let inner = [sink first] || first.number
     let second: Token = .{ number = 2 }
     let outer = [sink inner, sink second] || {
-        let _number = inner() + second.number
+        let _ = inner() + second.number
         panic("releasing nested callbacks invoked a body")
     }
     settle(outer)

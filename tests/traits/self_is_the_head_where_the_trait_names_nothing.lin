@@ -7,7 +7,7 @@ struct Holder[T] {
 }
 
 impl[T] Nope for Holder[T] {
-    fn get(_self: Self) -> UInt8 {
+    fn get(_: Self) -> UInt8 {
         1
     }
 }

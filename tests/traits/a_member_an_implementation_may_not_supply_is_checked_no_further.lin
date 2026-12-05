@@ -4,7 +4,7 @@
 trait Named {
     fn name(self: Self) -> Str where borrows(self)
 
-    fn label(self: Self, _other: String) -> Str where borrows(self) {
+    fn label(self: Self, _: String) -> Str where borrows(self) {
         self.name()
     }
 }

@@ -9,7 +9,8 @@ struct Wrap[U] {
 }
 
 impl[T] Show for Wrap[T] {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
+        let _ = borrow self
         7
     }
 }

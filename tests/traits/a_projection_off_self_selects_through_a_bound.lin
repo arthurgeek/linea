@@ -26,7 +26,8 @@ struct Top { _n: UInt8 }
 impl Inner for Middle {
     type Item = Leaf
 
-    fn peek(sink _self: Middle) -> Self.Item {
+    fn peek(sink self: Middle) -> Self.Item {
+        let _ = borrow self
         .{ n = 9 }
     }
 }
@@ -34,7 +35,8 @@ impl Inner for Middle {
 impl Outer for Top {
     type Mid = Middle
 
-    fn mid(_self: Top) -> Self.Mid {
+    fn mid(self: Top) -> Self.Mid {
+        let _ = borrow self
         .{ _n = 2 }
     }
 

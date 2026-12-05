@@ -10,7 +10,7 @@ impl HasCallback for Source {
     type Callback = fn(value: UInt8) -> UInt8
 }
 
-fn apply[I: HasCallback](_source: I, callback: I.Callback, sink value: UInt8) -> UInt8
+fn apply[I: HasCallback](_: I, callback: I.Callback, sink value: UInt8) -> UInt8
 where I.Callback: fn(value: UInt8) -> UInt8 {
     callback(value)
 }

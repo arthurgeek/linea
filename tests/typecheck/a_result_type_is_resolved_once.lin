@@ -5,8 +5,8 @@ fn make() -> [Int64; "3"] {
 }
 
 fn main() -> UInt8 {
-    let _a = make()
-    let _b = make()
-    let _c = make()
+    let _ = make()
+    let _ = make()
+    let _ = make()
     0
 }

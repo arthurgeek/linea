@@ -4,7 +4,7 @@
 import std.testing
 
 trait Naming {
-    fn name(_self: Self) -> Str
+    fn name(_: Self) -> Str
 
     test "a_label_is_named" {
         let label = Label {}
@@ -15,11 +15,11 @@ trait Naming {
 struct Label {}
 
 impl Naming for Label {
-    fn name(_self: Self) -> Str {
+    fn name(_: Self) -> Str {
         "label"
     }
 
-    fn a_label_is_named(_self: Self) -> Bool {
+    fn a_label_is_named(_: Self) -> Bool {
         true
     }
 }

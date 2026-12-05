@@ -4,6 +4,6 @@ struct Token {
 }
 
 fn main() -> UInt8 {
-    let _token: Token = .{ value = 0 }
+    let _: Token = .{ value = 0 }
     0
 }

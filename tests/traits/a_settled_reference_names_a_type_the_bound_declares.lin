@@ -20,11 +20,11 @@ impl Measure for Counter {
     }
 }
 
-fn _weighed[W: Measure](_v: W.Weight) -> UInt8 {
+fn _weighed[W: Measure](_: W.Weight) -> UInt8 {
     0
 }
 
-fn _called[W: Measure](_v: W.of) -> UInt8 {
+fn _called[W: Measure](_: W.of) -> UInt8 {
     0
 }
 

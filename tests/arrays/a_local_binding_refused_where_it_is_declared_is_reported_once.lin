@@ -3,6 +3,6 @@
 // so the length says nothing more.
 fn main() -> UInt8 {
     let count: UInt8 = true
-    let _held: [UInt8; count] = [1]
+    let _: [UInt8; count] = [1]
     0
 }

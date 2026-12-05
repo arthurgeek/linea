@@ -6,7 +6,7 @@ struct B[U = A] {
     value: U,
 }
 
-fn _use_a(_a: A) -> UInt8 {
+fn _use_a(_: A) -> UInt8 {
     0
 }
 

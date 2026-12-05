@@ -6,6 +6,6 @@ import shapes
 
 fn main() -> UInt8 {
     let door = shapes.door()
-    let _opener = door.open
+    let _ = door.open
     0
 }

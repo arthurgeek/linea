@@ -5,7 +5,7 @@ trait Duplicable: Copyable {
 }
 
 fn _twice[T: Duplicable + Linear](x: T) -> UInt8 {
-    let _a = copy(x)
+    let _ = copy(x)
     Duplicable.tag(x)
 }
 

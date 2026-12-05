@@ -50,7 +50,7 @@ alias Twice38[T] = Pair[Twice37[T], Twice37[T]]
 alias Twice39[T] = Pair[Twice38[T], Twice38[T]]
 alias Twice40[T] = Pair[Twice39[T], Twice39[T]]
 
-fn _take(_given: Twice40[UInt8]) -> UInt8 {
+fn _take(_: Twice40[UInt8]) -> UInt8 {
     0
 }
 

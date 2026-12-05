@@ -6,7 +6,7 @@ struct Shelf[T, A: Allocator = UInt8] {
     items: Vec[T, A],
 }
 
-fn _shelved(_shelf: Shelf[UInt8]) -> UInt8 {
+fn _shelved(_: Shelf[UInt8]) -> UInt8 {
     0
 }
 

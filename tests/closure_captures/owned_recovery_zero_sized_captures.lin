@@ -7,8 +7,8 @@ struct Holder { marker: Marker, count: UInt8 }
 fn main() -> UInt8 {
     let markers = [sink _a = Marker {}, sink _b = Marker {}] || {}
     let { _a: first, _b: second } = markers.into_captures()
-    let _x = first
-    let _y = second
+    let _ = first
+    let _ = second
 
     let holder: Holder = .{ marker = Marker {}, count = 3 }
     let held = [sink _holder = holder, sink _marker = Marker {}] || {}

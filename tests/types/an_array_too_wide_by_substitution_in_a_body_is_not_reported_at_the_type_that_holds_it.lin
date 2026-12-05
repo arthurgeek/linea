@@ -2,8 +2,8 @@
 // an `Option`. The array is too wide once the parameter is an array of
 // 2000000000 bytes, and `Option` wrote none of it, so it is reported where
 // the body writes it.
-fn probe[T: Discardable](sink _given: Option[T]) -> UInt8 {
-    let _held: Option[[T; 3]] = .None
+fn probe[T: Discardable](sink _: Option[T]) -> UInt8 {
+    let _: Option[[T; 3]] = .None
     0
 }
 

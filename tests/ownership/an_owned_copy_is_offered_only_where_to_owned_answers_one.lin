@@ -37,7 +37,7 @@ impl Label {
 }
 
 impl Note {
-    fn to_owned(_self: Self) -> Result[Note, UInt8] {
+    fn to_owned(_: Self) -> Result[Note, UInt8] {
         .Ok(Note { text = "fixed" })
     }
 }

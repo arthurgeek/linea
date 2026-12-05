@@ -3,6 +3,6 @@
 // name reaches rather than how it is spelled, so the answer here is the answer
 // a declared type gets.
 fn main() -> UInt8 {
-    let _wide = UInt8
+    let _ = UInt8
     0
 }

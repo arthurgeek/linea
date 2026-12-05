@@ -2,7 +2,7 @@ import std.bench
 
 fn repeated(left: @simd [Int32; 1], right: [Int32; 1]) -> Int32 {
     var sum: Int32 = 0
-    for _index in UInt64(0)..1000000 {
+    for _ in UInt64(0)..1000000 {
         let result = left + right
         sum += result[0]
     }

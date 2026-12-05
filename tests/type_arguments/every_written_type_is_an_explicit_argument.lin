@@ -13,7 +13,7 @@ impl Source for Value {
     type Item = UInt8
 }
 
-fn first[A, B](_a: A, _b: B) -> UInt8 {
+fn first[A, B](_: A, _: B) -> UInt8 {
     1
 }
 

@@ -23,7 +23,7 @@ fn main() -> UInt8 {
     let Descriptor(_number) = out
 
     let said: testing.Failure = .{ said = "built by hand" }
-    let _read = copy(said.said)
+    let _ = copy(said.said)
 
     0
 }

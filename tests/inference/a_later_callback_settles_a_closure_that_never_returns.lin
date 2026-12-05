@@ -1,7 +1,7 @@
 // The first closure never finishes, so it says nothing about `R`. The named
 // function after it settles `R` as `UInt8`, and that settles the closure's
 // result too, so the call is accepted.
-fn fallback[R](_never: fn() -> R, otherwise: fn() -> R) -> R {
+fn fallback[R](_: fn() -> R, otherwise: fn() -> R) -> R {
     otherwise()
 }
 

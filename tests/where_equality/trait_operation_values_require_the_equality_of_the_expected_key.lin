@@ -16,13 +16,13 @@ impl[I: Iterator] Measure[UInt16] for Wrap[I] where I.Item == UInt16 {
     }
 }
 
-fn _choose_wide[I: Iterator](_wrap: Wrap[I]) -> UInt8 {
-    let _operation: fn(self: Wrap[I], _x: UInt16) -> UInt8 = Measure.count_as
+fn _choose_wide[I: Iterator](_: Wrap[I]) -> UInt8 {
+    let _: fn(self: Wrap[I], _x: UInt16) -> UInt8 = Measure.count_as
     0
 }
 
 fn main() -> UInt8 {
-    let _small: fn(self: Wrap[Range[UInt32]], _x: UInt8) -> UInt8 = Measure.count_as
-    let _wide: fn(self: Wrap[Range[UInt32]], _x: UInt16) -> UInt8 = Measure.count_as
+    let _: fn(self: Wrap[Range[UInt32]], _x: UInt8) -> UInt8 = Measure.count_as
+    let _: fn(self: Wrap[Range[UInt32]], _x: UInt16) -> UInt8 = Measure.count_as
     0
 }

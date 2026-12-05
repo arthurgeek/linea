@@ -37,7 +37,7 @@ template impl Make where reflect.target: struct, reflect.components: Make {
                 field
             },
             {
-                let _base = base
+                let _ = base
             },
         )
     }

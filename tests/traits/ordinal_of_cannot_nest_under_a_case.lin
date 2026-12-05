@@ -13,7 +13,7 @@ template impl Ordinal {
 @derive(Ordinal)
 struct Item {}
 
-fn _holds(_item: Item) {}
+fn _holds(_: Item) {}
 
 fn main() -> UInt8 {
     0

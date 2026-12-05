@@ -11,5 +11,5 @@ error[S-Defer]: a `defer` runs while its scope is ending, so what it schedules m
 error[S-Defer]: a `defer` runs while its scope is ending, so what it schedules may not schedule as well
   --> tests/defer/a_schedule_may_not_schedule.lin:38:9
    |
-38 |         defer let _lamp = Lamp { id = 1 }
-   |         ^^^^^^^^^^^^^^^ `defer let` inside a `defer`
+38 |         defer let _ = Lamp { id = 1 }
+   |         ^^^^^^^^^^^ `defer let` inside a `defer`

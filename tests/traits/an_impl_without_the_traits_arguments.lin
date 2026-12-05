@@ -14,7 +14,7 @@ trait Holds[T] {
 }
 
 impl Holds for Coins {
-    fn held(x: Self, _t: UInt8) -> UInt8 {
+    fn held(x: Self, _: UInt8) -> UInt8 {
         x.count
     }
 }

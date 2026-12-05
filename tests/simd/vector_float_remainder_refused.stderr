@@ -1,5 +1,5 @@
 error[T-Operands]: `%` is not defined for `[Float64; 2]`
- --> tests/simd/vector_float_remainder_refused.lin:3:25
+ --> tests/simd/vector_float_remainder_refused.lin:3:19
   |
-3 |     let _result = input % input
-  |                         ^ a float division leaves no remainder to take
+3 |     let _ = input % input
+  |                   ^ a float division leaves no remainder to take

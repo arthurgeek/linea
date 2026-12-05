@@ -4,7 +4,7 @@
 import gauge
 
 fn fresh[G: gauge.Gauge]() -> G {
-    let _tank = gauge.Tank.zero()
+    let _ = gauge.Tank.zero()
     G.zero()
 }
 

@@ -21,7 +21,7 @@ impl[A: Copyable] Make[A] for Leaf[A] {
 impl[A: Copyable] Make[A] for Branch[A] {
     fn make(input: A) -> Self where carries(input) {
         let next: Branch[A] = .{ value = copy(input) }
-        let _result = cycle(next)
+        let _ = cycle(next)
         return .{ value = copy(input) }
     }
 }
@@ -30,14 +30,14 @@ fn build[A: Copyable, T: Make[A]](input: A) -> T where carries(input) {
     Make.make(input)
 }
 
-fn later[A: Copyable, T: Make[A]](input: A, _seed: T) -> UInt8 {
-    let _value: T = build(input)
+fn later[A: Copyable, T: Make[A]](input: A, _: T) -> UInt8 {
+    let _: T = build(input)
     return 0
 }
 
-fn route[A: Copyable, X: Make[A], Y: Make[A]](input: A, _x: X, y: Y) -> UInt8 {
-    let _later = later(input, y)
-    let _first: X = build(input)
+fn route[A: Copyable, X: Make[A], Y: Make[A]](input: A, _: X, y: Y) -> UInt8 {
+    let _ = later(input, y)
+    let _: X = build(input)
     return 0
 }
 

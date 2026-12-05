@@ -1,10 +1,10 @@
 error[M-Opaque]: `Ticket` is opaque outside `box`
- --> tests/modules/a_refused_opaque_construction_owns_nothing/main.lin:9:27
+ --> tests/modules/a_refused_opaque_construction_owns_nothing/main.lin:9:21
   |
-9 |     let _forged: Ticket = .{ seat = 3 }
-  |                           ^^^^^^^^^^^^^ only its own module can build one
+9 |     let _: Ticket = .{ seat = 3 }
+  |                     ^^^^^^^^^^^^^ only its own module can build one
 error[M-Opaque]: `Ticket` is opaque outside `box`
-  --> tests/modules/a_refused_opaque_construction_owns_nothing/main.lin:10:20
+  --> tests/modules/a_refused_opaque_construction_owns_nothing/main.lin:10:13
    |
-10 |     let _written = Ticket { seat = 4 }
-   |                    ^^^^^^^^^^^^^^^^^^^ only its own module can build one
+10 |     let _ = Ticket { seat = 4 }
+   |             ^^^^^^^^^^^^^^^^^^^ only its own module can build one

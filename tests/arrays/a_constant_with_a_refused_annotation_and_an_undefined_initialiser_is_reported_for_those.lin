@@ -6,6 +6,6 @@ let table: Nope = nope
 let called: Nope = missing()
 
 fn main() -> UInt8 {
-    let _both = (table, called)
+    let _ = (table, called)
     0
 }

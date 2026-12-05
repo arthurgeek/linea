@@ -27,7 +27,9 @@ impl Measure for Counter {
         x.at
     }
 
-    fn kept[W: Measure](_x: Self, _w: W, sink v: W.Item) -> W.Item where carries(v) {
+    fn kept[W: Measure](x: Self, w: W, sink v: W.Item) -> W.Item where carries(v) {
+        let _ = borrow x
+        let _ = borrow w
         v
     }
 }
@@ -39,7 +41,9 @@ impl Measure for Flag {
         x.on == 1
     }
 
-    fn kept[W: Measure](_x: Self, _w: W, sink v: W.Item) -> W.Item where carries(v) {
+    fn kept[W: Measure](x: Self, w: W, sink v: W.Item) -> W.Item where carries(v) {
+        let _ = borrow x
+        let _ = borrow w
         v
     }
 }

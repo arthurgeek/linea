@@ -1,7 +1,7 @@
 import labels
 
 default impl[T: Copyable] labels.Label for T {
-    fn label(_self: T) -> UInt8 {
+    fn label(_: T) -> UInt8 {
         1
     }
 }

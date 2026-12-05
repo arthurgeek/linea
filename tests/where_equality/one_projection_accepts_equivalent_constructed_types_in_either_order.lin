@@ -1,4 +1,4 @@
-fn _early[I: Iterator, J: Iterator, K: Iterator](_a: I, _b: J, _c: K, sink v: I.Item) -> Option[K.Item] where
+fn _early[I: Iterator, J: Iterator, K: Iterator](_: I, _: J, _: K, sink v: I.Item) -> Option[K.Item] where
     J.Item == K.Item,
     I.Item == Option[J.Item],
     I.Item == Option[K.Item],
@@ -7,7 +7,7 @@ fn _early[I: Iterator, J: Iterator, K: Iterator](_a: I, _b: J, _c: K, sink v: I.
     v
 }
 
-fn _late[I: Iterator, J: Iterator, K: Iterator](_a: I, _b: J, _c: K, sink v: I.Item) -> Option[J.Item] where
+fn _late[I: Iterator, J: Iterator, K: Iterator](_: I, _: J, _: K, sink v: I.Item) -> Option[J.Item] where
     Option[K.Item] == I.Item,
     Option[J.Item] == I.Item,
     K.Item == J.Item,

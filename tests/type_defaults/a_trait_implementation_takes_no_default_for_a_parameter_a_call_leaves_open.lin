@@ -13,6 +13,6 @@ impl[T: Default] Make for Box[T] {
 }
 
 fn main() -> UInt8 {
-    let _boxed = Box.make()
+    let _ = Box.make()
     0
 }

@@ -7,6 +7,6 @@ fn value() -> Int8 {
 fn main() -> UInt8 {
     let left = num.matrix([[value(), value()]])
     let right = num.matrix([[Int8(2)], [-2]])
-    let _product = left * right
+    let _ = left * right
     0
 }

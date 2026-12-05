@@ -12,6 +12,6 @@ fn main() -> UInt8 {
     // Deliberately unused, so nothing downstream imposes a type on the sum:
     // an annotation or a use would make the context the thing it disagreed
     // with, which is the neighbouring rule rather than this one.
-    let _wide = a + b
+    let _ = a + b
     0
 }

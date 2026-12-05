@@ -19,7 +19,7 @@ struct Chan[phantom P: Protocol] {
     endpoint: UInt64,
 }
 
-fn send[T, N: Protocol](c: Chan[Send[T, N]], _value: T) -> Chan[N] {
+fn send[T, N: Protocol](c: Chan[Send[T, N]], _: T) -> Chan[N] {
     .{ endpoint = c.endpoint }
 }
 

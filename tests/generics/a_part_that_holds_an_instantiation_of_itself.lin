@@ -17,7 +17,7 @@ struct Rec[T] {
     b: Wrap[Rec[T]],
 }
 
-fn _keep[T](_s: Rec[T]) -> UInt8 {
+fn _keep[T](_: Rec[T]) -> UInt8 {
     1
 }
 

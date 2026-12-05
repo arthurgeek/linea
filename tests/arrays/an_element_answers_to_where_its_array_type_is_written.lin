@@ -5,6 +5,6 @@ fn total(prices: [UInt8; 2]) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _counts: [UInt8; 2] = [1, true]
+    let _: [UInt8; 2] = [1, true]
     total([2, false])
 }

@@ -8,7 +8,8 @@ struct Local {}
 impl tensor.AllocationDomain for Local {
     type Store = tensor.Cpu[mem.SystemAllocator]
 
-    fn copy_slice(_self: Self, values: mem.Slice[Float32]) -> Result[tensor.Cpu[mem.SystemAllocator], tensor.CpuError] where carries() {
+    fn copy_slice(self: Self, values: mem.Slice[Float32]) -> Result[tensor.Cpu[mem.SystemAllocator], tensor.CpuError] where carries() {
+        let _ = borrow self
         mem.system().copy_slice(values)
     }
 

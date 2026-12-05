@@ -5,7 +5,7 @@
 struct HasRelease[phantom T: Release] {}
 
 fn main() -> UInt8 {
-    let _never_release: HasRelease[Never] = .{}
+    let _: HasRelease[Never] = .{}
     Release.release({})
     Release.release(Int8(0))
     Release.release(Int16(0))

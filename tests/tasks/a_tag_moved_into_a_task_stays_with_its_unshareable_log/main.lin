@@ -41,7 +41,7 @@ fn main() -> UInt8 {
     let log = Log { count = 0 }
     let tag = log.tag(1)
     let body = sink [sink tag] |sink me: Chan[End]| {
-        let _code = tag.close()
+        let _ = tag.close()
         me.close()
     }
     let slot = task.prepare(body).unwrap()

@@ -19,7 +19,7 @@ fn main() -> UInt8 {
     var nothing = {}
     let answered = match &sent.send_to(&router, &nothing) {
         Ok(response) => {
-            let _printed = io.println("{response.status().code()} {response.header("Vary").unwrap_or("")}")
+            match io.println("{response.status().code()} {response.header("Vary").unwrap_or("")}") { _ => {} }
             0
         },
         Err(_) => 1,

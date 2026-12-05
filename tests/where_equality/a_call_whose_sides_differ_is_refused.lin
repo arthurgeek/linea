@@ -42,6 +42,6 @@ impl Source for Wide {
 }
 
 fn main() -> UInt8 {
-    let _joined = Span { stop = 3 }.then(Wide { stop = 3 })
+    let _ = Span { stop = 3 }.then(Wide { stop = 3 })
     0
 }

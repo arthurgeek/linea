@@ -4,7 +4,7 @@ struct Tally {
 }
 
 // `state` is `()` when a call gives none, and the call's own value otherwise.
-fn pass[S: Release = ()](_label: UInt8, sink state: S = ()) -> S where carries(state) {
+fn pass[S: Release = ()](_: UInt8, sink state: S = ()) -> S where carries(state) {
     state
 }
 
@@ -15,8 +15,8 @@ fn count(sink tally: Tally) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _nothing = pass(1)
+    let _ = pass(1)
     let kept = pass(2, state: Tally { visits = 4 })
-    let _named: () = pass(3, state: ())
+    let _: () = pass(3, state: ())
     count(kept) + 3
 }

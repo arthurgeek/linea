@@ -14,7 +14,7 @@ impl[A: Allocator] Shelf[UInt8, A] {
     }
 }
 
-fn _count[B: Allocator](_allocator: B) -> UInt64 {
+fn _count[B: Allocator](_: B) -> UInt64 {
     let shelf = Shelf.blank()
     let length = shelf.items.length()
     shelf.release()

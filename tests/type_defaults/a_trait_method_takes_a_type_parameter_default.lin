@@ -6,7 +6,8 @@ trait Wrap {
 }
 
 impl Wrap for UInt8 {
-    fn wrap[T: Copyable](_self: Self, extra: T) -> T where carries(extra) {
+    fn wrap[T: Copyable](self: Self, extra: T) -> T where carries(extra) {
+        let _ = borrow self
         copy(extra)
     }
 }

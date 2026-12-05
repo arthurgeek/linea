@@ -23,6 +23,6 @@ struct Digits {
 }
 
 fn main() -> UInt8 {
-    let _digits: Digits = .{ tens = 2, ones = 5 }
+    let _: Digits = .{ tens = 2, ones = 5 }
     0
 }

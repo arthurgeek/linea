@@ -9,7 +9,7 @@ error[M-Opaque]: `Failure` is opaque outside `testing`
 25 |     let said: testing.Failure = .{ said = "built by hand" }
    |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^ only its own module can build one
 error[M-Opaque]: `Failure` is opaque outside `testing`
-  --> tests/text/a_library_type_seals_its_representation.lin:26:22
+  --> tests/text/a_library_type_seals_its_representation.lin:26:18
    |
-26 |     let _read = copy(said.said)
-   |                      ^^^^^^^^^ only its own module can read its parts
+26 |     let _ = copy(said.said)
+   |                  ^^^^^^^^^ only its own module can read its parts

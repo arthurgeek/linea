@@ -18,8 +18,8 @@ impl Measure for Counter {
     type Item = UInt8
 
     fn of(x: Self) -> Self.Item {
-        let _named: Counter.Item = 0
-        let _deeper: Self.Item.Wider = 0
+        let _: Counter.Item = 0
+        let _: Self.Item.Wider = 0
         x.at
     }
 }

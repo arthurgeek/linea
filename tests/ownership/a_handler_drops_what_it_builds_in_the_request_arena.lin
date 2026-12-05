@@ -31,7 +31,7 @@ fn main() -> UInt8 {
     let answered = match &sent.send_to(&router, &nothing) {
         Ok(response) => {
             let body = response.text().unwrap()
-            let _printed = io.println("{response.status().code()} {body}")
+            match io.println("{response.status().code()} {body}") { _ => {} }
             0
         },
         Err(_) => 1,

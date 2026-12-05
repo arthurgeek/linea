@@ -11,12 +11,12 @@ struct Chan[phantom P: Protocol] {
     endpoint: UInt64,
 }
 
-fn open[Q: Protocol, P: Protocol](_q: Q) -> Chan[P] {
+fn open[Q: Protocol, P: Protocol](_: Q) -> Chan[P] {
     .{ endpoint = 7 }
 }
 
 fn main() -> UInt8 {
     let ended: Chan[End] = open(End {})
-    let _wrong: Chan[UInt8] = open(UInt16(4))
+    let _: Chan[UInt8] = open(UInt16(4))
     UInt8(ended.endpoint)
 }

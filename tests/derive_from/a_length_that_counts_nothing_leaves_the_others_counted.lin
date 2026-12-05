@@ -9,6 +9,6 @@ enum Outer {
 }
 
 fn main() -> UInt8 {
-    let _outer = Outer.Unknown
+    let _ = Outer.Unknown
     0
 }

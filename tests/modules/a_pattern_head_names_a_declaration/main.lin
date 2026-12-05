@@ -17,7 +17,7 @@ fn local() -> Point {
 }
 
 fn main() -> UInt8 {
-    let _p = local()
+    let _ = local()
     match a.make() {
         Point { x: c, y: d } => c + d,
     }

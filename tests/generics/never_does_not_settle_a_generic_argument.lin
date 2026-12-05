@@ -5,6 +5,6 @@ fn choose[T](sink value: T) -> T {
 }
 
 fn main() -> UInt8 {
-    let _answer = choose(panic("stop"))
+    let _ = choose(panic("stop"))
     0
 }

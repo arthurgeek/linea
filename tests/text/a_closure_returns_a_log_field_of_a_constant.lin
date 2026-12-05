@@ -14,7 +14,8 @@ struct Untimed {}
 impl log.Sink for Untimed {
     type Error = io.IoError
 
-    fn write_line(_self: Self, line: Str) -> Result[(), io.IoError] where carries() {
+    fn write_line(self: Self, line: Str) -> Result[(), io.IoError] where carries() {
+        let _ = borrow self
         let (_, message) = line.split_once(" ") else {
             ("", copy(line))
         }

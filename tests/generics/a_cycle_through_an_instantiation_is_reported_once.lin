@@ -9,7 +9,7 @@ struct Node {
     next: Wrap[Node],
 }
 
-fn _keep(_n: Node) -> UInt8 {
+fn _keep(_: Node) -> UInt8 {
     1
 }
 

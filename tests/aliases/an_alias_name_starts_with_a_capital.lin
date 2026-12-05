@@ -1,6 +1,6 @@
 alias meters = UInt64
 
 fn main() -> UInt8 {
-    let _unused: meters = 0
+    let _: meters = 0
     0
 }

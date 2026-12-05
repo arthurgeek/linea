@@ -16,7 +16,7 @@ impl Index[UInt64] for Grid {
     }
 }
 
-fn holds[C: Index[UInt64]](_c: C) -> UInt8 {
+fn holds[C: Index[UInt64]](_: C) -> UInt8 {
     4
 }
 

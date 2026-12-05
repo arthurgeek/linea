@@ -12,7 +12,8 @@ struct Holder[T] {
 }
 
 impl[T] Give[Option[T]] for Holder[T] {
-    fn give(_self: Self, u: Option[T]) -> UInt8 {
+    fn give(self: Self, u: Option[T]) -> UInt8 {
+        let _ = borrow self
         match read u {
             None => 4,
             Some(_v) => 6,

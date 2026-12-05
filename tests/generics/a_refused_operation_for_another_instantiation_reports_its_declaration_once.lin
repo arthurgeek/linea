@@ -6,7 +6,7 @@ struct Box[T] {
 }
 
 impl Box[UInt8] {
-    fn get(_self: Nope) -> UInt8 {
+    fn get(_: Nope) -> UInt8 {
         1
     }
 }

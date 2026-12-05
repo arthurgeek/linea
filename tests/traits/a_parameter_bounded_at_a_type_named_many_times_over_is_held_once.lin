@@ -48,7 +48,9 @@ struct Holder[S: Give[A30[UInt8]]] {
 struct Seed {}
 
 impl Give[A30[UInt8]] for Seed {
-    fn give(_self: Self, _x: A30[UInt8]) -> UInt8 {
+    fn give(self: Self, x: A30[UInt8]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow x
         0
     }
 }

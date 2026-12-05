@@ -26,9 +26,9 @@ fn identity[T: Copyable](value: T) -> T {
 
 fn main() -> UInt8 {
     let same = identity
-    let _ticket = same(Ticket { number = 1 })
+    let _ = same(Ticket { number = 1 })
     let size = Measure.size
-    let _grams = size(Pebble { grams = 3 })
+    let _ = size(Pebble { grams = 3 })
     let length = Measure.size
     length(Rope { length = 3 })
 }

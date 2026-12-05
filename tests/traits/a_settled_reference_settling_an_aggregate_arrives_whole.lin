@@ -24,7 +24,9 @@ impl Holds[UInt8] for Coins {
         .{ left = x.count, right = a }
     }
 
-    fn total(_x: Self, _a: UInt8, sink v: Self.Item) -> UInt8 {
+    fn total(x: Self, a: UInt8, sink v: Self.Item) -> UInt8 {
+        let _ = borrow x
+        let _ = borrow a
         v.left + v.right
     }
 }
@@ -32,11 +34,14 @@ impl Holds[UInt8] for Coins {
 impl Holds[Bool] for Coins {
     type Item = UInt8
 
-    fn of(x: Self, _a: Bool) -> Self.Item where carries() {
+    fn of(x: Self, a: Bool) -> Self.Item where carries() {
+        let _ = borrow a
         x.count
     }
 
-    fn total(_x: Self, _a: Bool, sink v: Self.Item) -> UInt8 {
+    fn total(x: Self, a: Bool, sink v: Self.Item) -> UInt8 {
+        let _ = borrow x
+        let _ = borrow a
         v
     }
 }

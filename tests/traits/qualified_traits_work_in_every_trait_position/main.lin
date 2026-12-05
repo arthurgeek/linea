@@ -17,7 +17,7 @@ impl protocol.Parent for Item {
 
 impl Child for Item {}
 
-fn accepts[T: protocol.Parent, Item](value: T, _item: Item) -> UInt8
+fn accepts[T: protocol.Parent, Item](value: T, _: Item) -> UInt8
 where Item: protocol.Parent {
     protocol.Parent.value(value)
 }

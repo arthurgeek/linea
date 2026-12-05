@@ -3,7 +3,7 @@
 // binding was to hold leaves the function instead, so there is no binding and
 // no end of block to arrive at.
 fn one() -> UInt8 {
-    let _n: UInt8 = return 1
+    let _: UInt8 = return 1
 }
 
 fn main() -> UInt8 {

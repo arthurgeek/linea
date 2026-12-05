@@ -28,10 +28,10 @@ fn main() -> UInt8 {
         1
     }
     var pending_doubles = doubles.drain()
-    for _row in &pending_doubles {}
+    for _ in &pending_doubles {}
     pending_doubles.finish().unwrap()
     var pending_singles = singles.drain()
-    for _row in &pending_singles {}
+    for _ in &pending_singles {}
     pending_singles.finish().unwrap()
     answer
 }

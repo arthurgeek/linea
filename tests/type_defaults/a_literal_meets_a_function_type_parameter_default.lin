@@ -5,7 +5,7 @@ struct W[T = UInt8] {
     v: T,
 }
 
-fn two[T: Copyable = UInt8](a: T, _b: T = 1) -> T where carries(a) {
+fn two[T: Copyable = UInt8](a: T, _: T = 1) -> T where carries(a) {
     copy(a)
 }
 

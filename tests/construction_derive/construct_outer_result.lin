@@ -14,7 +14,7 @@ template impl Zero where reflect.target: struct, reflect.components: Zero {
         reflect.construct(
             reflect.product,
             |component| {
-                let _field: component.Type = Zero.zero()
+                let _: component.Type = Zero.zero()
                 outer
             },
             {},

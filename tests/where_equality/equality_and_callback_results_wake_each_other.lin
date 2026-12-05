@@ -1,4 +1,4 @@
-fn consume[A: Iterator, T, B: Iterator, U, F: fn(read value: T) -> B, G: fn(read value: U) -> UInt8](_a: A, _f: F, _g: G) -> UInt8 where A.Item == T, B.Item == U {
+fn consume[A: Iterator, T, B: Iterator, U, F: fn(read value: T) -> B, G: fn(read value: U) -> UInt8](_: A, _: F, _: G) -> UInt8 where A.Item == T, B.Item == U {
     7
 }
 

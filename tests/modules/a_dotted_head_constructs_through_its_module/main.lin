@@ -11,6 +11,6 @@ fn declined(sink k: UInt8) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _s = pct.Score(4)
+    let _ = pct.Score(4)
     declined(0) * 8 + declined(200)
 }

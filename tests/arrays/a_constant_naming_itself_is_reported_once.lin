@@ -28,7 +28,7 @@ enum Choice {
 }
 
 fn take(
-    _shelf: borrow Shelf,
+    _: borrow Shelf,
     _crate: borrow Crate,
     _row: borrow Row,
     _rack: borrow Rack[UInt8],
@@ -40,7 +40,7 @@ fn take(
 }
 
 fn main() -> UInt8 {
-    let _held: [UInt8; second] = [1]
-    let _taker = take
+    let _: [UInt8; second] = [1]
+    let _ = take
     0
 }

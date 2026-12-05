@@ -31,7 +31,7 @@ fn ask_within(sink peer: Reply, limit: time.Duration) -> Asked {
     let timer = &waiting.after(limit, (), |sink _late| Waited.Late)
     let asked = match &waiting.next() {
         Some(Answer(peer)) => {
-            let _unfired = &waiting.take(timer)
+            let _ = &waiting.take(timer)
             let (reply, done) = peer.recv()
             done.close()
             Asked.Answered(reply)

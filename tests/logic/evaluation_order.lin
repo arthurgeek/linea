@@ -9,6 +9,6 @@ fn append(inout n: UInt8, digit: UInt8) -> Bool {
 
 fn main() -> UInt8 {
     var n: UInt8 = 0
-    let _unused = append(&n, 1) && append(&n, 2) && append(&n, 4)
+    let _ = append(&n, 1) && append(&n, 2) && append(&n, 4)
     n
 }

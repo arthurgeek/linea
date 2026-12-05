@@ -14,7 +14,7 @@ fn main() -> UInt8 {
     loop {
         n += 1
         if n == 3 {
-            let _skipped = digit(40) else {
+            let _ = digit(40) else {
                 continue
             }
         }

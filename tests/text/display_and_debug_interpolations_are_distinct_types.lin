@@ -2,7 +2,7 @@
 // make display and debug literals one branch result with two behaviours.
 fn main() -> UInt8 {
     let x: UInt8 = 7
-    let _message = if true {
+    let _ = if true {
         "{x:?}"
     } else {
         "{x}"

@@ -37,7 +37,7 @@ fn main() -> UInt8 {
     &counter.add(counter.count)
     &counter.absorb(&counter)
     // A call lending its receiver inside an argument mutates it too.
-    let _both = sum(counter.total(), &counter.next())
+    let _ = sum(counter.total(), &counter.next())
 
     // Two fields of one value are two places.
     var pair = Pair { left = Counter { count = 1 }, right = Counter { count = 2 } }
