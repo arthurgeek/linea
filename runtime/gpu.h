@@ -66,11 +66,12 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
                          unsigned long kernel, unsigned long count, unsigned long use_uniform,
                          unsigned long uniform_bits);
 /* Each stage is a kernel handle, a uniform flag, and its raw uniform bits.
- * The stage words are borrowed only during submission. A nonzero predecessor
- * is consumed only on success. For multiple stages, -EAGAIN identifies a
- * scratch budget refusal before queue submission. */
+ * Stage words and the output slot are borrowed only during submission.
+ * Success consumes a nonzero predecessor and publishes the newly owned
+ * output handle. Failure leaves the slot and predecessor untouched.
+ * Multi-stage -EAGAIN is a scratch budget refusal before output allocation. */
 #define LINEA_GPU_MAP_BATCH_LIMIT 16
-long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigned long output,
+long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
                          unsigned long stages_at, unsigned long stage_count, unsigned long count);
 
 /* The compiler's immutable image descriptor, retained for the program's life. */

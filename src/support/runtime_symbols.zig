@@ -273,6 +273,7 @@ const spawned_pipe: Parameter = .{ .scalar = .i32, .passing = .inout, .held = .d
 const child: Parameter = .{ .scalar = .i32, .held = .child };
 
 const gpu_object: Parameter = .{ .scalar = .u64, .held = .gpu };
+const gpu_output: Parameter = .{ .scalar = .u64, .passing = .inout, .held = .gpu };
 
 /// What C's startup calls: the wrapper the emitted module defines around the
 /// program's entry. The runtime's `linea_set_args` receives what it is passed.
@@ -565,7 +566,7 @@ pub const runtime_functions = [_]Signature{
     .{ .symbol = "linea_gpu_download_owned", .parameters = &.{ gpu_object, p(.u64) }, .result = .i64, .answers = .allocation, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "tensor download" } } },
     .{ .symbol = "linea_gpu_map", .parameters = &.{ gpu_object, gpu_object, gpu_object, p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "tensor map" } } },
     .{ .symbol = "linea_gpu_map_after", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, p(.u64), p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "the dependent GPU tensor operations" } } },
-    .{ .symbol = "linea_gpu_map_batch", .parameters = &.{ gpu_object, gpu_object, gpu_object, bytes_at, p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "deferred GPU tensor maps" } } },
+    .{ .symbol = "linea_gpu_map_batch", .parameters = &.{ gpu_object, gpu_object, gpu_output, bytes_at, p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "deferred GPU tensor maps" } } },
     .{ .symbol = "linea_gpu_zip_after", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "the dependent GPU tensor operations" } } },
     .{ .symbol = "linea_gpu_reduce_after", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "the dependent GPU tensor operations" } } },
     .{ .symbol = "linea_gpu_matmul_after", .parameters = &.{ gpu_object, gpu_object, gpu_object, gpu_object, gpu_object, p(.u64), p(.u64), p(.u64) }, .result = .i64, .answers = .gpu, .declared_by = .{ .library = .{ .module = "mem", .reached_through = "the dependent GPU tensor operations" } } },

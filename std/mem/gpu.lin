@@ -39,7 +39,7 @@ extern fn linea_gpu_map_after(predecessor: UInt64, input: UInt64, output: UInt64
 
 // The call copies the stage bindings into its recording and retains only the
 // resulting Vulkan resources. It never retains the host stage array.
-extern fn linea_gpu_map_batch(predecessor: UInt64, input: UInt64, output: UInt64, stages_at: UInt64, stage_count: UInt64, count: UInt64) -> Int64
+extern fn linea_gpu_map_batch(predecessor: UInt64, input: UInt64, inout output: UInt64, stages_at: UInt64, stage_count: UInt64, count: UInt64) -> Int64
 
 extern fn linea_gpu_map_uniform(input: UInt64, output: UInt64, kernel: UInt64, count: UInt64, uniform_bits: UInt64) -> Int64
 
@@ -251,6 +251,8 @@ internal trait GpuResidentBuffer: Release {
     fn resident_bytes(self: Self) -> UInt64
 
     fn sized_like(self: Self, bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self)
+
+    fn batch_result(self: Self, permit: GpuPermit, identity: GpuIdentity, bytes: UInt64) -> Self where carries(self)
 }
 
 impl GpuResidentBuffer for GpuBuffer {
@@ -271,6 +273,12 @@ impl GpuResidentBuffer for GpuBuffer {
             .Ok(.{ handle = UInt64(handle), bytes })
         }
     }
+
+    fn batch_result(self: Self, permit: GpuPermit, identity: GpuIdentity, bytes: UInt64) -> Self {
+        let _ = borrow self
+        let _ = borrow permit
+        .{ handle = identity.handle, bytes }
+    }
 }
 
 impl GpuResidentBuffer for GpuArenaView {
@@ -285,6 +293,11 @@ impl GpuResidentBuffer for GpuArenaView {
 
     fn sized_like(self: Self, bytes: UInt64) -> Result[Self, Int64] where carries(.Ok: self) {
         self.arena.allocate(bytes)
+    }
+
+    fn batch_result(self: Self, permit: GpuPermit, identity: GpuIdentity, bytes: UInt64) -> Self where carries(self) {
+        let _ = borrow permit
+        .{ handle = identity.handle, bytes, arena = copy(self.arena) }
     }
 }
 
@@ -495,7 +508,7 @@ impl Release for GpuMapStage {
     }
 }
 
-fn submit_map_batch[B: GpuResidentBuffer](input: B, output: B, predecessor: UInt64, stages: Slice[GpuMapStage], count: UInt64) -> Int64 {
+fn submit_map_batch[B: GpuResidentBuffer](input: B, predecessor: UInt64, stages: Slice[GpuMapStage], count: UInt64) -> Result[GpuJob[B], Int64] where carries(.Ok: input) {
     var words: [UInt64; gpu_map_batch_limit * 3] = filled(0)
     for index in UInt64(0)..stages.length() {
         let stage = borrow stages[index]
@@ -504,7 +517,14 @@ fn submit_map_batch[B: GpuResidentBuffer](input: B, output: B, predecessor: UInt
         words[offset + 1] = stage.uniform_flag
         words[offset + 2] = stage.uniform_bits
     }
-    linea_gpu_map_batch(predecessor, gpu_identity(input), gpu_identity(output), address.raw(slice_address(words.as_slice())), stages.length(), count)
+    var identity = UInt64(0)
+    let submitted = linea_gpu_map_batch(predecessor, gpu_identity(input), &identity, address.raw(slice_address(words.as_slice())), stages.length(), count)
+    if submitted < 0 {
+        return .Err(submitted)
+    }
+    let bytes = count * stages[stages.length() - 1].output_bytes
+    let output = input.batch_result(.{ seal = 0 }, .{ handle = identity }, bytes)
+    .Ok(.{ handle = UInt64(submitted), output })
 }
 
 fn map_batch_count[B: GpuResidentBuffer](input: B, stages: Slice[GpuMapStage]) -> Result[UInt64, Int64] {
@@ -521,24 +541,22 @@ fn map_batch_count[B: GpuResidentBuffer](input: B, stages: Slice[GpuMapStage]) -
 impl[B: GpuResidentBuffer] GpuJob[B] {
     internal fn start_batch(input: B, stages: Slice[GpuMapStage]) -> Result[Self, Int64] where carries(.Ok: input) {
         let count = map_batch_count(input, stages)?
-        let output = input.sized_like(count * stages[stages.length() - 1].output_bytes)?
-        let handle = submit_map_batch(input, output, 0, stages, count)
-        gpu_job(output, handle)
+        submit_map_batch(input, 0, stages, count)
     }
 
     internal fn try_next_batch(inout self: Self, stages: Slice[GpuMapStage]) -> Result[Bool, Int64] {
         let count = map_batch_count(self.output, stages)?
-        let next = self.output.sized_like(count * stages[stages.length() - 1].output_bytes)?
-        let submitted = submit_map_batch(self.output, next, self.handle, stages, count)
-        if submitted < 0 {
-            next.release()
-            if submitted == gpu_batch_scratch_busy {
-                return .Ok(false)
-            }
-            return .Err(submitted)
+        let next = match submit_map_batch(self.output, self.handle, stages, count) {
+            Ok(job) => job,
+            Err(code) => {
+                if code == gpu_batch_scratch_busy {
+                    return .Ok(false)
+                }
+                return .Err(code)
+            },
         }
         let GpuJob { handle: _, output: previous } = self
-        self = .{ handle = UInt64(submitted), output = next }
+        self = next
         previous.release()
         .Ok(true)
     }

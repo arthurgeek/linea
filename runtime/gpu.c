@@ -1707,13 +1707,7 @@ static VkResult acquire_recording(struct gpu_submission *s) {
     return create_recording(d, r, s->classifier ? 2u : 1u, layouts, r->sets, !s->classifier);
 }
 
-/* One command path owns layouts, synchronization and completion for every
- * kernel kind. Repeated input handles deliberately acquire repeated references
- * and in-flight counts, so aliased matrix operands have symmetric settlement. */
-static long submission_reserve(struct gpu_buffer *a, struct gpu_buffer *b, struct gpu_buffer *c,
-                               struct gpu_submission *predecessor) {
-    struct gpu_device *d = a->device;
-    struct gpu_buffer *buffers[3] = { a, b, c };
+static long submission_begin(struct gpu_device *d, struct gpu_submission *predecessor) {
     struct gpu_submission *head = predecessor ? predecessor->credit_head : NULL;
     if (!submission_acquire_credit(d, head)) return -EIO;
     struct gpu_submission *s = calloc(1, sizeof(*s));
@@ -1721,9 +1715,6 @@ static long submission_reserve(struct gpu_buffer *a, struct gpu_buffer *b, struc
     if ((uintptr_t)s > LONG_MAX) { free(s); submission_return_credit(d, head); return -EOVERFLOW; }
     const int status = linea_park_init(&s->park);
     if (status != 0) { free(s); submission_return_credit(d, head); return -status; }
-    s->input = a;
-    s->output = b;
-    s->right = c;
     s->references = 1;
     if (predecessor) {
         submission_retain(predecessor);
@@ -1733,28 +1724,51 @@ static long submission_reserve(struct gpu_buffer *a, struct gpu_buffer *b, struc
     else s->chain_credits = 1;
     s->credit_head = head ? head : s;
     s->device = d; device_retain(d);
+
+    /* Exclude concurrent preparation as well as queued work from an
+     * isolated timing observation. */
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    if (d->active_submissions == ULONG_MAX) abort();
+    ++d->active_submissions;
+    d->execution_sample = NULL;
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    return (long)(uintptr_t)s;
+}
+
+static void submission_discard_unattached(struct gpu_submission *s) {
+    struct gpu_device *d = s->device;
+    discard_map_batch(s);
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    if (!d->active_submissions) abort();
+    --d->active_submissions;
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    submission_return_credit(d, s->credit_head);
+    submission_release(s);
+}
+
+/* Repeated input occurrences have separate pins, including aliased matrix
+ * operands. The public caller owns each buffer until pins are established. */
+static long submission_attach(struct gpu_submission *s, struct gpu_buffer *a, struct gpu_buffer *b,
+                              struct gpu_buffer *c) {
+    struct gpu_device *d = s->device;
+    struct gpu_submission *predecessor = s->predecessor;
+    struct gpu_buffer *buffers[3] = { a, b, c };
     linea_park_lock(&d->storage_changed);
     if (atomic_load(&d->terminal) || (a->arena && a->arena->draining) || (b->arena && b->arena->draining) || (c->arena && c->arena->draining)) {
         long rejected = atomic_load(&d->terminal) ? -EIO : -EBUSY;
         linea_park_unlock(&d->storage_changed);
-        submission_return_credit(d, s->credit_head);
-        submission_release(s);
         return rejected;
     }
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     if (predecessor && (!predecessor->result_identity || predecessor->result_identity != a->content_identity)) {
         if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
         linea_park_unlock(&d->storage_changed);
-        submission_return_credit(d, s->credit_head);
-        submission_release(s);
         return -EINVAL;
     }
-    if (d->active_submissions == ULONG_MAX) abort();
-    ++d->active_submissions;
-    /* Overlapping submissions invalidate the current timing observation.
-     * Publishing a write also separates the new input contents, even if
-     * the submission later fails or reuses the same allocation. */
-    d->execution_sample = NULL;
+    s->input = a;
+    s->output = b;
+    s->right = c;
+    /* Reserve a distinct write generation even if queue admission fails. */
     b->content_identity = 0;
     s->result_identity = buffer_content_identity(d, b);
     for (unsigned i = 0; i < 3; ++i) {
@@ -1767,7 +1781,20 @@ static long submission_reserve(struct gpu_buffer *a, struct gpu_buffer *b, struc
     }
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     linea_park_unlock(&d->storage_changed);
-    return (long)(uintptr_t)s;
+    return 0;
+}
+
+static long submission_reserve(struct gpu_buffer *a, struct gpu_buffer *b, struct gpu_buffer *c,
+                               struct gpu_submission *predecessor) {
+    long reserved = submission_begin(a->device, predecessor);
+    if (reserved < 0) return reserved;
+    struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)reserved;
+    long result = submission_attach(s, a, b, c);
+    if (result < 0) {
+        submission_discard_unattached(s);
+        return result;
+    }
+    return reserved;
 }
 
 /* A successful pending lookup keeps the predecessor locked until the
@@ -2303,22 +2330,44 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_map_
     return r;
 }
 
-long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigned long output,
-                         unsigned long stages_at, unsigned long stage_count, unsigned long count) {
-    if (!stages_at || stages_at % sizeof(unsigned long) || !stage_count || stage_count > LINEA_GPU_MAP_BATCH_LIMIT ||
-        count > UINT32_MAX || count > ULONG_MAX / 8) return -EINVAL;
-    const unsigned long (*words)[3] = (const unsigned long (*)[3])(uintptr_t)stages_at;
-    if (stage_count == 1) {
-        if (!words[0][0] || words[0][1] > 1) return -EINVAL;
-        if (predecessor) return linea_gpu_map_after(predecessor, input, output, words[0][0], count, words[0][1], words[0][2]);
-        return words[0][1] ? linea_gpu_map_uniform(input, output, words[0][0], count, words[0][2]) :
-            linea_gpu_map(input, output, words[0][0], count);
+static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_map_stage *stages, unsigned long count) {
+    if (!count && !s->predecessor) {
+        submission_detach(s, 0, 0);
+        s->done = 1;
+        return (long)(uintptr_t)s;
     }
+    long result;
+    if (count) {
+        VkResult r = record_map_batch(s, stages, count);
+        if (r != VK_SUCCESS) {
+            if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(s->device);
+            result = gpu_error(r);
+            goto fail;
+        }
+    }
+    struct gpu_completion_worker *worker = NULL;
+    int follows_pending = submission_follow_pending(s);
+    if (follows_pending < 0) { result = follows_pending; goto fail; }
+    if (!follows_pending) {
+        int status = acquire_completion_worker(s->device, &worker);
+        if (status) { result = status == EAGAIN ? -ENOMEM : -status; goto fail; }
+    }
+    return submission_enqueue(s, worker, follows_pending, count != 0);
+fail:
+    submission_detach(s, 0, 0);
+    submission_release(s);
+    return result;
+}
+
+long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
+                         unsigned long stages_at, unsigned long stage_count, unsigned long count) {
+    if (!output || !stages_at || stages_at % sizeof(unsigned long) || !stage_count ||
+        stage_count > LINEA_GPU_MAP_BATCH_LIMIT || count > UINT32_MAX || count > ULONG_MAX / 8) return -EINVAL;
+    const unsigned long (*words)[3] = (const unsigned long (*)[3])(uintptr_t)stages_at;
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
-    struct gpu_buffer *b = (struct gpu_buffer *)(uintptr_t)output;
     struct gpu_device *d = a->device;
     struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
-    if ((prior && prior->device != d) || b->device != d || buffer_overlap(a, b)) return -EINVAL;
+    if (prior && prior->device != d) return -EINVAL;
     struct gpu_map_stage stages[LINEA_GPU_MAP_BATCH_LIMIT] = {0};
     unsigned long scratch[2] = {0};
     unsigned long previous_width = 0;
@@ -2332,37 +2381,42 @@ long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigne
         const unsigned long bytes = count * previous_width;
         if (i + 1 < stage_count && bytes > scratch[i % 2]) scratch[i % 2] = bytes;
     }
-    if (count > b->bytes / previous_width || b->offset % previous_width) return -EINVAL;
-    long result = submission_reserve(a, b, a, prior);
-    if (result < 0) return result == -EAGAIN ? -ENOMEM : result;
-    struct gpu_submission *s = (struct gpu_submission *)(uintptr_t)result;
-    if (!count && !prior) { submission_detach(s, 0, 0); s->done = 1; return result; }
-    if (count) {
-        s->batch = calloc(1, sizeof(*s->batch));
-        if (!s->batch) { result = -ENOMEM; goto fail; }
-        s->batch->count = (unsigned)stage_count;
-        result = acquire_batch_scratch(s, scratch);
-        if (result < 0) goto fail;
-        VkResult r = record_map_batch(s, stages, count);
-        if (r != VK_SUCCESS) {
-            if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(d);
-            result = gpu_error(r);
-            goto fail;
+    struct gpu_submission *s = NULL;
+    long result;
+    if (stage_count > 1) {
+        long reserved = submission_begin(d, prior);
+        if (reserved < 0) return reserved == -EAGAIN ? -ENOMEM : reserved;
+        s = (struct gpu_submission *)(uintptr_t)reserved;
+        if (count) {
+            s->batch = calloc(1, sizeof(*s->batch));
+            if (!s->batch) { result = -ENOMEM; goto abandon; }
+            s->batch->count = (unsigned)stage_count;
+            /* A smaller batch can retry a scratch refusal without acquiring
+             * an arena view. An arena reservation cannot be rolled back. */
+            result = acquire_batch_scratch(s, scratch);
+            if (result < 0) goto abandon;
         }
     }
-    struct gpu_completion_worker *worker = NULL;
-    int follows_pending = submission_follow_pending(s);
-    if (follows_pending < 0) { result = follows_pending; goto fail; }
-    if (!follows_pending) {
-        int status = acquire_completion_worker(d, &worker);
-        if (status) { result = status == EAGAIN ? -ENOMEM : -status; goto fail; }
+    long allocated = linea_gpu_result_buffer_sized_like(input, count * previous_width);
+    if (allocated < 0) { result = allocated; goto abandon; }
+    const unsigned long buffer = (unsigned long)allocated;
+    if (s) {
+        result = submission_attach(s, a, (struct gpu_buffer *)(uintptr_t)buffer, a);
+        if (result < 0) submission_discard_unattached(s);
+        else result = enqueue_map_batch(s, stages, count);
+    } else {
+        result = words[0][1] ? submit_uniform(input, buffer, stages[0].image, count, words[0][2], prior) :
+            submit_map(input, buffer, stages[0].image, count, prior);
     }
-    result = submission_enqueue(s, worker, follows_pending, count != 0);
-    if (result >= 0 && prior) submission_release(prior);
+    if (result < 0) {
+        linea_gpu_buffer_drop(buffer);
+        return result;
+    }
+    if (prior) submission_release(prior);
+    *output = buffer;
     return result;
-fail:
-    submission_detach(s, 0, 0);
-    submission_release(s);
+abandon:
+    if (s) submission_discard_unattached(s);
     return result;
 }
 
