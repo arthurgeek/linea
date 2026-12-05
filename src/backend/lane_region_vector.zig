@@ -2,6 +2,7 @@
 const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const control_flow = @import("../mir/control_flow.zig");
+const index_loops = @import("../mir/index_loops.zig");
 const regions = @import("lane_regions.zig");
 const lanes = @import("lane_functions.zig");
 const bulk = @import("bulk.zig");
@@ -352,8 +353,7 @@ const InitializerEffect = union(enum) {
                 // constant limit. Any other cycle could delay observable work.
                 if (proof != .acyclic or f.index_loops.len != 1) return null;
                 const loop = f.index_loops[0];
-                const step = f.instsOf(block);
-                if (successor != loop.header or step.len == 0 or step[step.len - 1] != loop.step) return null;
+                if (successor != loop.header or !index_loops.entersHeaderAfterWrite(f, block, loop.header, loop.step)) return null;
                 proof = .{ .counted = .at(0) };
             }
             for (f.instsOf(block)) |id| switch (f.tagOf(id)) {

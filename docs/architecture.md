@@ -2812,8 +2812,12 @@ index zero, with one unguarded unit-stride store per iteration and no replay
 or checked effects. Its normal exit must dominate each return of the slot.
 Only the proved store, a fresh initialization transfer, and the return may
 use the slot address. Emission binds the slot pointer to the ABI result
-buffer and omits the final copy. A borrowed output still has its own extent
-and alias checks before any SIMD writes.
+buffer and omits the final copy. Before removing an initializer call, the
+emitter also proves that its reachable operations are non-failing and use
+only scalar inputs and private frame storage. A cyclic initializer requires
+a verified counted loop. The verifier and emitter share the check that the
+counter update immediately precedes the jump into the loop header. A
+borrowed output still has its own extent and alias checks before SIMD writes.
 
 `storage_addr` shares the raw-access address renderer: the verified integer
 base becomes a pointer, and a non-inbounds byte GEP applies the verified offset.
