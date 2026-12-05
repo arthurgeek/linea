@@ -85,7 +85,7 @@ enum {
     matrix_plan_slots = 8,
     matrix_content_slots = 16,
     execution_samples = 3,
-    execution_variant_limit = 4,
+    execution_variant_limit = 6,
     execution_preparation_delay_limit = 64,
     execution_probe_interval_windows = 4,
     matrix_plan_trials = 2 * (1 + execution_samples),
@@ -2398,7 +2398,7 @@ static int matrix_geometry(unsigned long rows, unsigned long inner, unsigned lon
 
 struct gpu_pipeline_step {
     struct gpu_kernel_selection image;
-    struct gpu_launch launch;
+    struct gpu_launch launch, workgroups[workgroup_variants - 1];
     uint32_t push[4], push_bytes;
     struct gpu_buffer *right;
     unsigned long input_bytes, right_bytes, output_bytes, output_elements;
@@ -2420,12 +2420,15 @@ struct gpu_batch_classification {
 struct gpu_batch_choice {
     const struct gpu_pipeline_recording *recording;
     const struct gpu_batch_classification *classified;
+    unsigned workgroup;
 };
 
 enum gpu_batch_alternative {
     batch_materialized = 1u << 0,
     batch_classified = 1u << 1,
     batch_combined = 1u << 2,
+    batch_workgroup32 = 1u << 3,
+    batch_workgroup128 = 1u << 4,
 };
 
 /* Legality and image admission are shared with standalone matrix dispatch.
@@ -2453,11 +2456,14 @@ static long select_elementwise_launch(struct gpu_device *d, const char *entry, u
     const char *const *entries = image->tune_workgroup ? workgroup_entries(entry) : NULL;
     const unsigned variants = entries ? workgroup_variants : 1;
     for (unsigned i = 0; i < variants; ++i) {
+        struct gpu_launch launch;
         const uint32_t width = workgroup_widths[i];
-        if (dispatch_launch(d, entries ? entries[i] : entry, ceil_div(count, width), 0,
-                            image->linear_grid, width, &step->launch)) return 0;
+        if (!dispatch_launch(d, entries ? entries[i] : entry, ceil_div(count, width), 0,
+                             image->linear_grid, width, &launch)) continue;
+        if (!step->launch.entry) step->launch = launch;
+        else step->workgroups[i - 1] = launch;
     }
-    return -EOVERFLOW;
+    return step->launch.entry ? 0 : -EOVERFLOW;
 }
 
 static long select_pipeline_step(struct gpu_device *d, enum gpu_pipeline_kind kind, unsigned long kernel,
@@ -2578,23 +2584,29 @@ static int pipeline_matches(const struct gpu_pipeline_policy *entry, const struc
     return 1;
 }
 
-static int pipeline_step_present(const struct gpu_pipeline_step *steps, unsigned count,
-                                 const struct gpu_pipeline_step *step) {
+static const struct gpu_launch *pipeline_launch(const struct gpu_pipeline_step *step, unsigned workgroup) {
+    return workgroup && step->workgroups[workgroup - 1].entry ? &step->workgroups[workgroup - 1] : &step->launch;
+}
+
+static int pipeline_step_present(const struct gpu_batch_choice *choice, unsigned count,
+                                 const struct gpu_pipeline_step *step, const char *entry) {
+    const struct gpu_pipeline_step *steps = choice->recording->steps;
     for (unsigned i = 0; i < count; ++i)
         if (steps[i].image.image == step->image.image && steps[i].image.bytes == step->image.bytes &&
-            strcmp(steps[i].launch.entry, step->launch.entry) == 0) return 1;
+            strcmp(pipeline_launch(&steps[i], choice->workgroup)->entry, entry) == 0) return 1;
     return 0;
 }
 
-static unsigned pipeline_cold_entries(struct gpu_device *d, const struct gpu_pipeline_recording *ordinary,
-                                      const struct gpu_pipeline_recording *alternative) {
+static unsigned pipeline_cold_entries(struct gpu_device *d, const struct gpu_batch_choice *ordinary,
+                                      const struct gpu_batch_choice *alternative) {
     unsigned missing = 0;
     if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
-    for (unsigned i = 0; i < alternative->count; ++i) {
-        const struct gpu_pipeline_step *step = &alternative->steps[i];
-        if (pipeline_step_present(ordinary->steps, ordinary->count, step) ||
-            pipeline_step_present(alternative->steps, i, step)) continue;
-        if (!find_pipeline(d, step->image.image, step->image.bytes, step->launch.entry)) ++missing;
+    for (unsigned i = 0; i < alternative->recording->count; ++i) {
+        const struct gpu_pipeline_step *step = &alternative->recording->steps[i];
+        const char *entry = pipeline_launch(step, alternative->workgroup)->entry;
+        if (pipeline_step_present(ordinary, ordinary->recording->count, step, entry) ||
+            pipeline_step_present(alternative, i, step, entry)) continue;
+        if (!find_pipeline(d, step->image.image, step->image.bytes, entry)) ++missing;
     }
     if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
     return missing;
@@ -2618,8 +2630,8 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
     unsigned cold_entries[execution_variant_limit] = {0};
     for (unsigned i = 1; i < variants; ++i) {
         const struct gpu_batch_choice *choice = &choices[i];
-        if (choice->recording != choices[0].recording)
-            cold_entries[i] = pipeline_cold_entries(d, choices[0].recording, choice->recording);
+        if (choice->recording != choices[0].recording || choice->workgroup)
+            cold_entries[i] = pipeline_cold_entries(d, &choices[0], choice);
         if (choice->classified)
             cold_entries[i] += pipeline_cold_classifiers(d, &choice->recording->steps[choice->classified->step]);
     }
@@ -2730,15 +2742,17 @@ static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long 
     return error;
 }
 
-static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_pipeline_step *stages,
-                                 const struct gpu_batch_classification *classified) {
+static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_batch_choice *choice) {
     struct gpu_device *d = s->device;
     struct gpu_map_batch *batch = s->batch;
+    const struct gpu_pipeline_step *stages = choice->recording->steps;
+    const struct gpu_batch_classification *classified = choice->classified;
     VkDescriptorSetLayout layouts[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     VkDescriptorSet sets[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     for (unsigned i = 0; i < batch->count; ++i) {
         const struct gpu_pipeline_step *stage = &stages[i];
-        VkResult r = acquire_pipeline(d, stage->image.image, stage->image.bytes, stage->launch.entry, &batch->pipelines[i]);
+        const char *entry = pipeline_launch(stage, choice->workgroup)->entry;
+        VkResult r = acquire_pipeline(d, stage->image.image, stage->image.bytes, entry, &batch->pipelines[i]);
         if (r != VK_SUCCESS) return r;
         layouts[i] = batch->pipelines[i]->set_layout;
     }
@@ -2785,8 +2799,9 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_pipe
             record_classified_matrix(d, command, classifier_set, sets[i], batch->pipelines[i], stage->push,
                 &stage->launch, &classified->grid, &batch->classified);
         } else {
+            const struct gpu_launch *launch = pipeline_launch(stage, choice->workgroup);
             bind_dispatch(d, command, batch->pipelines[i], sets[i], stage->push, stage->push_bytes);
-            d->api.CmdDispatch(command, stage->launch.x, stage->launch.y, 1);
+            d->api.CmdDispatch(command, launch->x, launch->y, 1);
         }
         input = output;
     }
@@ -2819,9 +2834,9 @@ static long prepare_pipeline_scratch(struct gpu_submission *s, const struct gpu_
     return acquire_batch_scratch(s, bytes, classified);
 }
 
-static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_pipeline_recording *plan,
-                              const struct gpu_pipeline_recording *fallback, struct gpu_pipeline_policy *policy,
-                              const struct gpu_batch_classification *classified) {
+static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_batch_choice *choice,
+                              const struct gpu_batch_choice *fallback, struct gpu_pipeline_policy *policy) {
+    const struct gpu_pipeline_recording *plan = choice->recording;
     if (!plan->count && !s->predecessor) {
         submission_detach(s, 0, 0);
         s->done = 1;
@@ -2829,16 +2844,16 @@ static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_pipelin
     }
     long result;
     if (plan->count) {
-        VkResult r = record_map_batch(s, plan->steps, classified);
-        if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST && (plan != fallback || classified) &&
+        VkResult r = record_map_batch(s, choice);
+        if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST && choice != fallback &&
             !atomic_load(&s->device->terminal)) {
             execution_finish_preparation(s, 0);
             recording_destroy(s->device, &s->recording);
             s->recording = (struct gpu_recording){0};
             release_batch_pipelines(s);
             discard_batch_arguments(s);
-            s->batch->count = fallback->count;
-            r = record_map_batch(s, fallback->steps, NULL);
+            s->batch->count = fallback->recording->count;
+            r = record_map_batch(s, fallback);
         }
         if (r != VK_SUCCESS) {
             if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(s->device);
@@ -2889,44 +2904,51 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
         (ordinary.count == 1 || first->right);
     struct gpu_pipeline_policy *policy = NULL;
     struct gpu_submission *s = NULL;
-    const struct gpu_pipeline_recording *selected = &ordinary;
+    struct gpu_batch_choice choices[execution_variant_limit] = {{ .recording = &ordinary }};
+    const struct gpu_batch_choice *selected = &choices[0];
     struct gpu_batch_classification qualification, combined;
-    const struct gpu_batch_classification *classified = NULL;
     if (!single_eager) {
         long reserved = submission_begin(d, prior);
         if (reserved < 0) return reserved == -EAGAIN ? -ENOMEM : reserved;
         s = (struct gpu_submission *)(uintptr_t)reserved;
         qualification = qualified_batch_classification(d, &ordinary);
-        struct gpu_batch_choice choices[execution_variant_limit] = {{ &ordinary, NULL }};
         unsigned variants = 1, alternatives = 0;
         if (materialized.count) {
-            choices[variants++] = (struct gpu_batch_choice){ &materialized, NULL };
+            choices[variants++] = (struct gpu_batch_choice){ .recording = &materialized };
             alternatives |= batch_materialized;
         }
         if (qualification.available) {
-            choices[variants++] = (struct gpu_batch_choice){ &ordinary, &qualification };
+            choices[variants++] = (struct gpu_batch_choice){ .recording = &ordinary, .classified = &qualification };
             alternatives |= batch_classified;
             if (materialized.count) {
                 combined = qualified_batch_classification(d, &materialized);
                 if (combined.available) {
-                    choices[variants++] = (struct gpu_batch_choice){ &materialized, &combined };
+                    choices[variants++] = (struct gpu_batch_choice){ .recording = &materialized, .classified = &combined };
                     alternatives |= batch_combined;
                 }
             }
         }
+        /* Change only the widths available to this recording. Fixed-width
+         * stages and stages limited by the launch geometry keep their launch. */
+        const unsigned width_alternatives[] = {batch_workgroup32, batch_workgroup128};
+        for (unsigned i = 0; i < ordinary.count; ++i) {
+            for (unsigned width = 0; width < workgroup_variants - 1; ++width)
+                if (ordinary.steps[i].workgroups[width].entry) alternatives |= width_alternatives[width];
+        }
+        for (unsigned width = 0; width < workgroup_variants - 1; ++width)
+            if (alternatives & width_alternatives[width])
+                choices[variants++] = (struct gpu_batch_choice){ .recording = &ordinary, .workgroup = width + 1 };
         if (variants > 1) {
             unsigned choice = 0;
             policy = pipeline_policy_begin(s, stages, stage_count, count, choices, variants, alternatives, &choice);
-            selected = choices[choice].recording;
-            classified = choices[choice].classified;
+            selected = &choices[choice];
         }
-        result = prepare_pipeline_scratch(s, selected, &ordinary, classified != NULL);
-        if (result < 0 && (selected != &ordinary || classified) && !atomic_load(&d->terminal)) {
+        result = prepare_pipeline_scratch(s, selected->recording, &ordinary, selected->classified != NULL);
+        if (result < 0 && selected != choices && !atomic_load(&d->terminal)) {
             execution_finish_preparation(s, 0);
             discard_map_batch(s);
-            selected = &ordinary;
-            classified = NULL;
-            result = prepare_pipeline_scratch(s, selected, &ordinary, 0);
+            selected = choices;
+            result = prepare_pipeline_scratch(s, &ordinary, &ordinary, 0);
         }
         if (result < 0) goto abandon;
     }
@@ -2936,7 +2958,7 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
     if (s) {
         result = submission_attach(s, a, (struct gpu_buffer *)(uintptr_t)buffer, NULL);
         if (result < 0) submission_discard_unattached(s);
-        else result = enqueue_map_batch(s, selected, &ordinary, policy, classified);
+        else result = enqueue_map_batch(s, selected, choices, policy);
     } else {
         const struct gpu_kernel_selection image = ordinary.steps[0].image;
         switch (first->kind) {

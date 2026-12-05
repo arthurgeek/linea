@@ -3858,6 +3858,30 @@ The fault suite separately checks that the planner trains across distinct
 seeds, selects the faster materialized recording and pushes the actual seed
 on every invocation.
 
+A paired M1 Pro probe also compared deferred map chains before and after
+adding workgroup alternatives to batch planning. Both binaries used the
+same compiler and `-O3 --check-storage`, with the runtime from `06e480bb`
+as the baseline. Three process pairs alternated order. Each case used 40
+warmups and 21 timed calls per process, with plan construction, submission
+and completion timed. All 756 timed calls matched the expected bits for
+every output. GPU and CPU-only qualification ran concurrently.
+
+| Elements | Stages | Ordinary width (ms) | Measured alternatives (ms) |
+| ---: | ---: | ---: | ---: |
+| 73 | 2 | 0.307 | 0.298 |
+| 73 | 8 | 0.448 | 0.460 |
+| 65,539 | 2 | 0.314 | 0.330 |
+| 65,539 | 8 | 0.494 | 0.501 |
+| 1,048,576 | 2 | 0.491 | 0.490 |
+| 1,048,576 | 8 | 1.018 | 1.018 |
+
+These medians of process medians show no repeatable improvement for the
+paired map chains. The deterministic fault tests exercise different device
+costs, so they verify the planner tries all legal candidate widths, selects
+the measured winner and re-records at the ordinary width on a preparation
+failure. Those tests also check the workgroup counts for every dispatch and
+one arena reservation and queue submission during the retry.
+
 On the M1 Pro with MoltenVK, `bench/gpu_deferred.lin` alternated
 eager-dependent and deferred map chains over the same resident Float32
 input. Each case used four warmups and 15 measured runs for each form.

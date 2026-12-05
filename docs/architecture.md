@@ -3385,6 +3385,15 @@ queue-ordered operands and selects the tiled or ordered matrix dispatch.
 Its argument storage shares the batch scratch budget, and both indirect
 passes count toward the recording limit. Optional preparation failures use the
 ordinary recording and its original arena output.
+Deferred batches can also compare the ordinary recording with versions that
+use 32- or 128-thread workgroups in eligible elementwise stages. Each stage
+uses its ordinary launch when the alternate width exceeds a device or grid
+limit. The planner times the complete alternatives and accounts for the
+missing width-specific pipelines in the preparation budget. If optional
+recording fails before submission, the ordinary recording uses the same
+scratch capacity and result reservation. Width alternatives are measured on
+the ordinary stage sequence. Materialized and classified variants retain
+their own ordinary widths.
 `std.tensor` owns rank, shapes and completed-value operations. Sequential
 CPU and GPU storage implement the same storage trait. The GPU adapter waits directly in the calling
 task. Ordinary task startup selects concurrency and execution context, without
