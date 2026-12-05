@@ -282,7 +282,9 @@ bench/build_mandelbrot_neon.sh /tmp/linea-mandelbrot-neon
 /tmp/linea-mandelbrot-neon > /tmp/linea-mandelbrot-neon.csv
 ```
 
-The four paths rotate through each trial and render using 8 or 96 row
-ranges. Linea opens a loop with eight carriers. The NEON control uses
+The six paths rotate through each trial and render using 8 or 96 row
+ranges. The two Linea paths use the renderer's own task traversal and
+the shared scoped traversal, respectively. Both use the same renderer
+row function and a loop with eight carriers. The NEON control uses
 seven persistent threads and the caller. Every frame is checked against
 the serial renderer after timing. Use the production runtime for timings.

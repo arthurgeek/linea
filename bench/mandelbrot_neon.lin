@@ -5,6 +5,7 @@ import std.env
 import std.ffi
 import std.io
 import std.mem
+import std.task
 import std.time
 
 extern fn mandelbrot_neon_open(xs: ffi.Bytes, ys: ffi.Bytes, palette: ffi.Bytes, width: UInt64, height: UInt64) -> Int32
@@ -28,6 +29,28 @@ fn host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, 
     )
 }
 
+fn scoped_host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, batches: UInt64, on: io.Io) {
+    let kernel = FrameKernel { uniform_limit = false, periodic = false, profile = false }
+    with_cpu_axes(
+        axes,
+        true,
+        inout [inout output, size, batches, kernel, on] |coordinates| {
+            let length = output.length()
+            var draw = inout [read coordinates, size, batches, kernel, on] |inout whole: mem.View[UInt32], inout _: mem.View[UInt32]| {
+                let work = [read coordinates, size, kernel] |inout rows: mem.View[UInt32], first: UInt64| {
+                    let count = rows.length() / size.width
+                    write_view_rows(&rows, coordinates, size.width, first, count, kernel)
+                }
+                let combine = |sink left: TileTiming, sink right: TileTiming| {
+                    TileTiming { shade_ns = left.shade_ns + right.shade_ns, store_ns = left.store_ns + right.store_ns }
+                }
+                let _ = task.reduce_view(&whole, size.width, work, combine, policy: .Threads(batches), on: on).unwrap()
+            }
+            &output.split(length, &draw)
+        },
+    )
+}
+
 fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, on: io.Io) -> Result[(), DemoError] {
     defer let axes = frame_coordinates(view, size.width, size.height)?
     defer let xs = mem.Vec.from_fn(size.width, [read axes] |x| axes.real[x / tile_width].real[x % tile_width].to_bits())?
@@ -40,8 +63,8 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, on: io.Io
     defer var expected = mem.Vec.filled(size.width * size.height, UInt32(0))?
     defer var pixels = mem.Vec.filled(expected.length(), UInt32(0))?
     host_frame(&expected, axes, size, 1, false, on)
-    let labels = ["linea-8", "linea-96", "neon-8", "neon-96"]
-    let schedule = bench.Schedule.new(warmups: 12, repetitions: 1, samples: 21, cases: 4).unwrap()
+    let labels = ["linea-8", "linea-96", "scoped-8", "scoped-96", "neon-8", "neon-96"]
+    let schedule = bench.Schedule.new(warmups: 12, repetitions: 1, samples: 21, cases: 6).unwrap()
     for round in UInt64(0)..schedule.rounds() {
         for turn in UInt64(0)..schedule.cases() {
             let mode = schedule.case_at(round, turn).unwrap()
@@ -53,11 +76,13 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, on: io.Io
             let start = time.Instant.now()
             if mode < 2 {
                 host_frame(&pixels, axes, size, batches, true, on)
+            } else if mode < 4 {
+                scoped_host_frame(&pixels, axes, size, batches, on)
             } else {
                 mandelbrot_neon_draw(batches)
             }
             let ns = start.elapsed().nanoseconds()
-            let equal = if mode < 2 {
+            let equal = if mode < 4 {
                 pixels.as_slice() == expected.as_slice()
             } else {
                 mandelbrot_neon_matches(ffi.bytes_of(expected.as_slice()), expected.length()) == 1
