@@ -142,6 +142,19 @@ deferred planning as path 2. Warmups include all three paths, so this
 compares warmed pipelines. The probe validates the scalar result after
 timing.
 
+`bench/gpu_deferred_join.lin` runs two branches of two maps each, then
+a matrix product with an epilogue and a final encoding map. The CSV uses
+path 0 for eager execution, 1 for a pending join and 2 for a deferred join.
+Timing starts with resident inputs and ends when the result is ready.
+All paths rotate through the same schedule. The probe verifies the shape
+and compares every result bit with an integer oracle after timing. Its
+inputs vary across rows, columns and the inner dimension.
+
+```sh
+zig-out/bin/linea build -O3 bench/gpu_deferred_join.lin -o /tmp/linea-gpu-deferred-join
+/tmp/linea-gpu-deferred-join > /tmp/linea-gpu-deferred-join.csv
+```
+
 For a new run, `bench/capture.zig` records this provenance automatically
 from an explicit JSON build manifest. It runs the existing executable with the
 arguments after `--`, without a shell or any workload changes. All paths in the
