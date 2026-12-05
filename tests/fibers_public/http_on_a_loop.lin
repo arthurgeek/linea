@@ -31,7 +31,7 @@ fn exchange(address: net.Address, home: io.Io) -> Bool {
     var client = net.connect(address).unwrap()
     &client.set_timeouts(read_ms: 5000, write_ms: 5000)
     let request = "POST /echo HTTP/1.1\r\nHost: loopback\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping"
-    let _sent = io.write_all(&client, request.as_bytes()).unwrap()
+    let _ = io.write_all(&client, request.as_bytes()).unwrap()
     defer let received = io.read_text(&client, max_bytes: 4096).unwrap()
     client.close().unwrap()
     io.current() == home && received.view().starts_with("HTTP/1.1 200 OK\r\n") && received.view().ends_with("loop:ping")
@@ -49,11 +49,12 @@ fn main() -> UInt8 {
         let limits = http.Limits { connections = .Some(1), first_byte_timeout_ms = 5000, read_timeout_ms = 5000, write_timeout_ms = 5000, ..http.Limits.default() }
         http.serve(listener, || answer, limits: limits, policy: .Threads(2), shutdown: .Manual).unwrap()
         var waiting: task.WaitSet[Wake] = task.WaitSet.open()
-        let _reply = &waiting.received(client, |sink ready| Wake.Answer(ready))
-        let timer = &waiting.after(time.Duration.from_seconds(5), (), |sink _late| Wake.TimedOut)
+        let registration = &waiting.received(client, |sink ready| Wake.Answer(ready))
+        let _ = borrow registration
+        let timer = &waiting.after(time.Duration.from_seconds(5), (), |sink _| Wake.TimedOut)
         let correct = match &waiting.next() {
             Some(Answer(reply)) => {
-                let _unfired = &waiting.take(timer)
+                let _ = &waiting.take(timer)
                 let (correct, done) = reply.recv()
                 done.close()
                 correct

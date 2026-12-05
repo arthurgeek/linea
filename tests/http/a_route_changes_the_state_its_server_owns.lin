@@ -14,7 +14,7 @@ struct App {
 fn count[P: Allocator](inout app: App, request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
     let _ = borrow incoming
     app.visits += 1
-    let _pushed = &app.seen.push(app.visits)
+    match &app.seen.push(app.visits) { _ => {} }
     http.text(request, "visit {app.visits}")
 }
 

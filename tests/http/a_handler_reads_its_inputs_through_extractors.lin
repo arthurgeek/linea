@@ -35,7 +35,8 @@ impl[P: Allocator] http.Extract[P] for Author {
     }
 }
 
-fn day[P: Allocator](inout _: (), request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn day[P: Allocator](inout _: (), request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     let Day { year, day } = request.extract[http.Path[Day]]()?
     let Page { size, after } = request.extract[http.Query[Page]]()?
     let shown = size.unwrap_or(20)

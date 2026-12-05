@@ -18,7 +18,7 @@ fn remember[P: Allocator](inout app: App, request: http.Request[P], inout incomi
 
 fn main() -> UInt8 {
     var router: http.Router[App, mem.SystemAllocator] = http.Router.new()
-    let _registered = &router.route_raw("GET /", remember)
+    match &router.route_raw("GET /", remember) { _ => {} }
     let server = http.with_state(App { last = String.new() }, router)
     server.release()
     0
