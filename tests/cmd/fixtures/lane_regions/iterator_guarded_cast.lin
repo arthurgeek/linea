@@ -13,7 +13,7 @@ impl Iterator for Cursor {
 
     fn next(inout self: Self) -> Option[UInt64] where carries() {
         if self.closed {
-            let _ignored = roundtrip(self.cursor)
+            let _ = roundtrip(self.cursor)
             return .None
         }
         if self.cursor < self.stop {

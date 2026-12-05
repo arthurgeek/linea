@@ -8,7 +8,7 @@ trait Blank {
     fn reading(self: Self) -> UInt8
 }
 
-fn _level_of[G: gauge.Gauge + Blank](level: G) -> UInt8 {
+pub fn level_of[G: gauge.Gauge + Blank](level: G) -> UInt8 {
     level.reading()
 }
 

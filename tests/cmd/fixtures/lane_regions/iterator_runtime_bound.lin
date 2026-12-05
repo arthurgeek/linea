@@ -3,7 +3,7 @@ import std.mem
 
 fn compute(value: Float32, rounds: UInt64) -> Float32 {
     var x = value
-    for _i in UInt64(0)..rounds {
+    for _ in UInt64(0)..rounds {
         x = x * 0.75 + (x * x) * 0.125
     }
     x

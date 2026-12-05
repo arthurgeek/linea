@@ -11,7 +11,7 @@ struct S[T] {
     b: Box[S[T]],
 }
 
-fn _keep[T](_: S[T]) -> UInt8 {
+pub fn keep[T](_: S[T]) -> UInt8 {
     1
 }
 
