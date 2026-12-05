@@ -3260,6 +3260,15 @@ Apple Clang's AddressSanitizer also stalled before its main function.
 The local run therefore provides no AddressSanitizer result for this
 candidate.
 
+On the same M1 Pro running macOS 27.0 (26A428), the signed tip `a37a47d3`
+built both GPU runtime harnesses with ThreadSanitizer. Both runs exited
+with `SIGSEGV` before any test output. A standalone C program that writes
+a marker at the start of `main` also exited with `SIGSEGV` before writing
+the marker with either Nix Clang or Apple Clang and `-fsanitize=thread`.
+The uninstrumented control reached `main` and exited successfully. The
+results repeated outside the sandbox. This host produced no
+ThreadSanitizer qualification result for the current runtime.
+
 ### Explicit fusion against eager execution
 
 Three paired M1 Pro trials used pre-uploaded Float32 tensors and the same
