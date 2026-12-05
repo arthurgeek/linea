@@ -72,7 +72,7 @@ checks every element after each sample. The CSV includes the actual number of
 ranges.
 
 ```sh
-zig-out/bin/linea build -O3 --check-storage bench/view_traversal.lin -o /tmp/linea-view-traversal
+zig-out/bin/linea build -O3 bench/view_traversal.lin -o /tmp/linea-view-traversal
 /tmp/linea-view-traversal > /tmp/linea-view-traversal.csv
 ```
 
@@ -83,9 +83,14 @@ The CSV gives cumulative nanoseconds at each boundary. Subtract consecutive
 columns per sample to obtain the time spent in each phase.
 
 ```sh
-zig-out/bin/linea build -O3 --check-storage bench/task_fork_phases.lin -o /tmp/linea-task-fork-phases
+zig-out/bin/linea build -O3 bench/task_fork_phases.lin -o /tmp/linea-task-fork-phases
 /tmp/linea-task-fork-phases > /tmp/linea-task-fork-phases.csv
 ```
+
+Both probes check their results with the production runtime. Build a
+separate binary with `--check-storage` when comparing allocator costs.
+The checking allocator protects pages around temporary buffers, which can
+dominate short task timings.
 
 ## Deferred GPU maps
 

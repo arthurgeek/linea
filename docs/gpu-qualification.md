@@ -3858,6 +3858,45 @@ result. The quieter run puts the measured benefit at a few microseconds
 for the small fill. The 2,031 standard-library tests also passed,
 including the reduction that moves an owned, unshareable result.
 
+The allocator control rebuilt both probes at `-O3` with the same compiler
+and alternated production and checked storage in six process pairs on the
+M1 Pro. Both builds checked their numerical results at the source level.
+For a caller inside a four-carrier loop, the medians of process medians
+were:
+
+| Probe | Production (µs) | Checked storage (µs) |
+| --- | ---: | ---: |
+| One-shot worker with queued result | 6.0 | 30.0 |
+| One-shot worker with lent result slot | 6.0 | 16.5 |
+| Automatic traversal, 256 elements | 15.0 | 92.5 |
+| Automatic traversal, 65,536 elements | 54.0 | 115.5 |
+
+The checked-storage allocator protects each small allocation with virtual
+memory and validates releases under a shared lock. A queued scalar result
+uses an extra temporary on each end. The production timing did not
+resolve a difference between the two one-shot return paths. The earlier
+result-handoff gap therefore describes checked-storage performance. GPU
+qualification was finishing during these trials.
+
+A separate allocator control held the offscreen source, eight carriers
+and `-O3` constant at 1920 × 1536. Six paired process runs checked all
+3,360 frames, including warmups, against the serial renderer. The table
+shows median generation time in milliseconds for the renderer's explicit
+12 batches per carrier and the probe's automatic, evenly split traversal.
+
+| Viewport | Explicit, production | Explicit, checked | Automatic, production | Automatic, checked |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 2.385 | 5.576 | 2.684 | 2.747 |
+| Analytic interior | 1.135 | 4.722 | 0.477 | 0.607 |
+| Exterior | 1.536 | 5.215 | 1.402 | 1.523 |
+| Boundary detail | 5.126 | 7.373 | 6.313 | 6.450 |
+
+Production storage changes the traversal ranking at reset and boundary
+detail. The automatic traversal still leads in the interior and
+exterior. Use the production results to assess work granularity. These
+trials compare Linea traversal policies with the same inputs and do not
+include a fresh native SIMD control.
+
 The offscreen frame sampler from the cost-guided experiment was also built
 with checked storage at `-O3` against `4d50a144` and `f56e3373`. Only the
 probe's even and weighted traversals selected `.Automatic`. Its production
