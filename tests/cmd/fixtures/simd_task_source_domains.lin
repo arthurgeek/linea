@@ -20,7 +20,7 @@ fn requested_inputs() -> mem.Vec[@simd [Float32; 4]] {
 
 fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
     var pending = rows.drain()
-    for _row in &pending {}
+    for _ in &pending {}
     pending.finish().unwrap()
 }
 
