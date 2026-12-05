@@ -26,8 +26,8 @@ module {
     llvm.store %pw0, %s0 : i32, !llvm.ptr
     cf.br ^b0
   ^b0:
-    %lw0 = llvm.load %s0 : !llvm.ptr -> i32 loc("tests/library/an_export_answering_unit/main.lin":2:27)
-    %v0 = arith.extsi %lw0 : i32 to i64 loc("tests/library/an_export_answering_unit/main.lin":2:27)
+    %lw0 = llvm.load %s0 : !llvm.ptr -> i32 loc("tests/library/an_export_answering_unit/main.lin":2:13)
+    %v0 = arith.extsi %lw0 : i32 to i64 loc("tests/library/an_export_answering_unit/main.lin":2:13)
     %sw1 = arith.trunci %v0 : i64 to i32 loc("tests/library/an_export_answering_unit/main.lin":2:5)
     llvm.store %sw1, %s1 : i32, !llvm.ptr loc("tests/library/an_export_answering_unit/main.lin":2:5)
     %v2 = arith.constant 0 : i64 loc("tests/library/an_export_answering_unit/main.lin":1:28)
