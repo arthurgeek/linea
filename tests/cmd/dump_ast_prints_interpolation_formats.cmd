@@ -8,7 +8,7 @@ Dump ast prints interpolation formats.
       expr %10 block tokens 6..29
         stmt %0 let_decl tokens 7..13 "value" : UInt8
           expr %0 int_literal tokens 12..13 "7"
-        stmt %1 let_decl tokens 13..27 "_text"
+        stmt %1 let_decl tokens 13..27 "_"
           expr %8 interp tokens 16..27
             expr %1 str_literal tokens 16..17 ""display={"
             format display

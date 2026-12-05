@@ -4,8 +4,8 @@ The restricted owner API refuses invalid access or authority transitions.
   $ cp "$LINEA_ROOT"/tests/cmd/foreign_owner/fixtures/extract-resource.fixture app/main.lin
   $ linea check app
   error[M-Opaque]: `Client` is opaque outside `confined`
-   --> app/main.lin:6:21
+   --> app/main.lin:6:18
     |
-  6 |     let _raw = copy(client.raw)
-    |                     ^^^^^^^^^^ only its own module can read its parts
+  6 |     let _ = copy(client.raw)
+    |                  ^^^^^^^^^^ only its own module can read its parts
   [1]

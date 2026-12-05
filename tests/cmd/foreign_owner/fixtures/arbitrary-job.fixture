@@ -5,7 +5,7 @@ fn main() -> UInt8 {
     active.client().call(|inout state| state)
     match active.shutdown() {
         Ok(_) => (),
-        Err(closing) => match closing.retry() { Ok(_) => (), Err(_closing) => panic("retry failed") },
+        Err(closing) => match closing.retry() { Ok(_) => (), Err(_) => panic("retry failed") },
     }
     0
 }

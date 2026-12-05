@@ -6,5 +6,5 @@ fn main() -> UInt8 {
 }
 
 bench "selected benchmark" -> Result[bench.Measurement, mem.Oom] {
-    bench.iter(|_iteration| bench.black_box(UInt64(37)))
+    bench.iter(|_| bench.black_box(UInt64(37)))
 }
