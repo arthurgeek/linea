@@ -66,10 +66,13 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
                          unsigned long kernel, unsigned long count, unsigned long use_uniform,
                          unsigned long uniform_bits);
 #define LINEA_GPU_PIPELINE_BATCH_LIMIT 16
-/* A stage is nine words: kind (map 0, uniform 1, mapped reduction 2),
- * kernel, scalar bits, zero right/rows/inner/columns, and optional unary map
- * and ordered-combine kernels for a mapped reduction. A reduction consumes
- * the previous element count and writes one element, including empty input.
+/* A stage is nine words: kind (map 0, uniform 1, mapped reduction 2, zip 3,
+ * matrix 4), kernel, scalar bits, right operand, rows/inner/columns, and
+ * optional unary map and ordered-combine kernels. Zip and matrix require
+ * a right operand; dimensions are used only for matrix. Only reductions
+ * accept optional kernels and always write one element, even for empty input.
+ * External right operands are borrowed by the caller until submission
+ * returns; accepted work pins them through settlement.
  * Stage words and the output slot are borrowed only during submission.
  * Success consumes a nonzero predecessor and publishes the owned output.
  * Failure leaves the output slot and predecessor untouched.

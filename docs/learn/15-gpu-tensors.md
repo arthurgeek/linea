@@ -469,7 +469,11 @@ the final result even when a later fence completes.
 Use `gpu.prepare_map(input, body)` to start describing a computation before
 submitting device work. `plan.then_map(body)` appends a map.
 `plan.then_reduce_map(initial, map, combine)` appends an ordered reduction.
-It yields a scalar that another map can read. `plan.submit()` takes the
+It yields a scalar that another map can read. `plan.then_zip(right, body)`
+appends a binary map over matching shapes, and
+`plan.then_matmul_map(right, body)` appends a matrix product with a callable
+on each rounded output. The plan borrows those right tensors until submission
+or release. `plan.submit()` takes the
 final plan and returns a pending result. The runtime can record multiple
 stages together and reuse private storage for intermediate tensors. The
 input remains borrowed until the plan is submitted or released. The

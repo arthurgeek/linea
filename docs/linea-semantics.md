@@ -7654,12 +7654,17 @@ result.
 retains the input observation. `prepare_map_in` takes the host allocator
 for the description. `plan.then_map(body)` and
 `plan.then_reduce_map(initial, map, combine)` consume the old description
-and append an operation. Maps retain the current shape. A mapped reduction
-produces a scalar, and a later map reads that single result. Preparation can
-report an allocation or admission failure and submits no device work.
+and append an operation. `plan.then_zip(right, body)` appends a binary map
+over matching shapes. `plan.then_matmul_map(right, body)` appends a matrix
+product and applies the callable to each rounded dot product. Both retain
+an observation of the right tensor through submission. Maps retain the
+current shape. A mapped reduction produces a scalar, and a later map reads
+that single result. Preparation can report a shape, allocation or admission
+failure and submits no device work.
 `plan.submit()` consumes the description and returns a pending final tensor
 in the original input's allocation domain. It may queue several recordings
-for one plan. Earlier accepted recordings settle if a later recording fails.
+for one plan. Each recording pins the right operands it uses through
+settlement. Earlier accepted recordings settle if a later recording fails.
 An admitted fused or materialized reduction uses the same mapper result bits,
 ordered combine and empty input result. Releasing a plan before submission
 releases its description and its observation.

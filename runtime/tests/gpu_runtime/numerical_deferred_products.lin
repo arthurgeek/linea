@@ -1,0 +1,60 @@
+import std.gpu
+
+fn shift(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn add_word(left: Float32, right: UInt32) -> Float32 {
+    left + Float32(right)
+}
+
+fn bits(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn products(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let left_values = [Float32(1.0), 2.0]
+    let offsets = [UInt32(1), 2]
+    let weights = [Float32(3.0), 4.0]
+    let left = left_arena.handle().upload(left_values.as_slice(), [UInt64(1), 2])?
+    let right = right_arena.handle().upload(offsets.as_slice(), [UInt64(1), 2])?
+    let matrix = right_arena.handle().upload(weights.as_slice(), [UInt64(2), 1])?
+    let plan = gpu.prepare_map(left, shift)?.then_zip(right, add_word)?.then_matmul_map(matrix, bits)?
+    defer let pending = plan.submit()?
+    &right_arena.reset()?
+    let product = pending.wait()?
+    defer let actual = gpu.download(product)?
+    &left_arena.reset()?
+    .Ok(actual.length() == 1 && actual[0] == Float32(29.0).to_bits())
+}
+
+fn empty_inner(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let empty: [Float32; 0] = []
+    defer let left = device.upload(empty.as_slice(), [UInt64(2), 0])?
+    defer let right = device.upload(empty.as_slice(), [UInt64(0), 3])?
+    let plan = gpu.prepare_map(left, shift)?.then_matmul_map(right, shift)?.then_map(bits)?
+    defer let product = plan.submit()?.wait()?
+    defer let words = gpu.download(product)?
+    if product.dimensions() != [UInt64(2), 3] || words.length() != 6 {
+        return .Ok(false)
+    }
+    for word in words.as_slice() {
+        if *word != Float32(1.0).to_bits() {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    .Ok(
+        if products(device)? && empty_inner(device)? {
+            0
+        } else {
+            1
+        },
+    )
+}

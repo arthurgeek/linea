@@ -8,7 +8,7 @@ use mem.PushFailure
 struct Deferred[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64, A: Allocator = mem.SystemAllocator] {
     source: borrow B,
     shape: [UInt64; rank],
-    stages: mem.Vec[mem.GpuStage, A],
+    stages: mem.Vec[mem.GpuStage[B], A],
 }
 
 impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Deferred[B, T, rank, A] {
@@ -18,10 +18,30 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Defer
         body: F,
     ) -> Result[Deferred[B, F.Output, rank, A], GpuError] where F.Input == T, F.Output: Element, carries(.Ok.source: self.source), carries(.Ok.stages: self.stages) {
         let Deferred { source, shape, stages } = self
-        let stage = deferred_map(body) else |error| {
+        let stage = deferred_map[B, F](body) else |error| {
             stages.release()
             return .Err(error)
         }
+        .Ok(.{ source, shape, stages = append_stage(stages, stage)? })
+    }
+
+    /// Append a binary map with a resident tensor of the current shape.
+    pub fn then_zip[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[B, U]],
+        body: fn(left: T, right: U) -> V where carries(),
+    ) -> Result[Deferred[B, V, rank, A], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), borrows(.Ok.stages: right) {
+        let Deferred { source, shape, stages } = self
+        if shape != right.dimensions() {
+            stages.release()
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_binary_typed(body)
+        if !kernel.is_available() {
+            stages.release()
+            return .Err(.UnsupportedFunction)
+        }
+        let stage: mem.GpuStage[B] = mem.GpuStage.zip(kernel, borrow (*right.storage()).buffer, mem.gpu_size[T](), mem.gpu_size[V]())
         .Ok(.{ source, shape, stages = append_stage(stages, stage)? })
     }
 
@@ -40,7 +60,7 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Defer
             stages.release()
             return .Err(.UnsupportedFunction)
         }
-        let stage = mem.GpuStage.reduce(kernel, mapper, reducer, mem.gpu_bits(initial), mem.gpu_size[T](), mem.gpu_size[V]())
+        let stage: mem.GpuStage[B] = mem.GpuStage.reduce(kernel, mapper, reducer, mem.gpu_bits(initial), mem.gpu_size[T](), mem.gpu_size[V]())
         .Ok(.{ source, shape = [], stages = append_stage(stages, stage)? })
     }
 
@@ -66,6 +86,33 @@ impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Defer
     }
 }
 
+impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator] Deferred[B, T, 2, A] {
+    /// Append a matrix product, applying a callable to each rounded result.
+    pub fn then_matmul_map[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[B, T]],
+        body: fn(value: T) -> V where carries(),
+    ) -> Result[Deferred[B, V, 2, A], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), borrows(.Ok.stages: right) {
+        let Deferred { source, shape: left_shape, stages } = self
+        let right_shape = right.dimensions()
+        let rows = left_shape[0]
+        let inner = left_shape[1]
+        let columns = right_shape[1]
+        let shape = [rows, columns]
+        if inner != right_shape[0] || element_count[V, 2](shape).is_none() {
+            stages.release()
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_matmul_map_typed(body)
+        if !kernel.is_available() {
+            stages.release()
+            return .Err(.UnsupportedFunction)
+        }
+        let stage: mem.GpuStage[B] = mem.GpuStage.matrix(kernel, borrow (*right.storage()).buffer, [rows, inner, columns], mem.gpu_size[T](), mem.gpu_size[V]())
+        .Ok(.{ source, shape, stages = append_stage(stages, stage)? })
+    }
+}
+
 impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator] Release for Deferred[B, T, rank, A] {
     fn release(sink self: Self) {
         let Deferred { source: _, shape: _, stages } = self
@@ -87,12 +134,12 @@ pub fn prepare_map_in[A: Allocator, B: mem.GpuResidentBuffer, T: Element, let ra
     input: tensor.Tensor[T, rank, Resident[B, T]],
     body: F,
 ) -> Result[Deferred[B, F.Output, rank, A], GpuError] where F.Input == T, F.Output: Element, borrows(.Ok.source: input), carries(.Ok.stages: allocator) {
-    let stage = deferred_map(body)?
-    let stages: mem.Vec[mem.GpuStage, A] = mem.Vec.new_in(allocator)
+    let stage = deferred_map[B, F](body)?
+    let stages: mem.Vec[mem.GpuStage[B], A] = mem.Vec.new_in(allocator)
     .Ok(.{ source = borrow (*input.storage()).buffer, shape = input.dimensions(), stages = append_stage(stages, stage)? })
 }
 
-fn append_stage[A: Allocator](sink stages: mem.Vec[mem.GpuStage, A], sink stage: mem.GpuStage) -> Result[mem.Vec[mem.GpuStage, A], GpuError] where carries(.Ok: stages) {
+fn append_stage[B: mem.GpuResidentBuffer, A: Allocator](sink stages: mem.Vec[mem.GpuStage[B], A], sink stage: mem.GpuStage[B]) -> Result[mem.Vec[mem.GpuStage[B], A], GpuError] where carries(.Ok: stages, stage) {
     defer var result = stages
     let _ = &result.push(stage) else |failure| {
         let PushFailure { reason: _, value: _ } = failure
@@ -101,7 +148,7 @@ fn append_stage[A: Allocator](sink stages: mem.Vec[mem.GpuStage, A], sink stage:
     .Ok(result)
 }
 
-fn deferred_map[F: PendingMapBody](body: F) -> Result[mem.GpuStage, GpuError] where F.Input: Element, F.Output: Element {
+fn deferred_map[B: mem.GpuResidentBuffer, F: PendingMapBody](body: F) -> Result[mem.GpuStage[B], GpuError] where F.Input: Element, F.Output: Element, carries() {
     let selected = body.select_pending_map()
     let kernel = copy(selected.kernel)
     if !kernel.is_available() {
@@ -122,7 +169,7 @@ fn batch_length(remaining: UInt64) -> UInt64 {
     }
 }
 
-fn start_batch[B: mem.GpuResidentBuffer](source: B, stages: mem.Slice[mem.GpuStage], count: UInt64) -> Result[(mem.GpuJob[B], UInt64), GpuError] where carries(.Ok: source) {
+fn start_batch[B: mem.GpuResidentBuffer](source: B, stages: mem.Slice[mem.GpuStage[B]], count: UInt64) -> Result[(mem.GpuJob[B], UInt64), GpuError] where carries(.Ok: source) {
     var length = count
     while length > 1 {
         let first = mem.GpuJob.start_pipeline(source, stages.subspan(start: 0, count: length).unwrap())

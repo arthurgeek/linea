@@ -1,0 +1,23 @@
+import std.gpu
+
+fn increment(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn add(left: Float32, right: Float32) -> Float32 {
+    left + right
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    defer var left_arena = gpu.Arena.open(device, 65536).unwrap()
+    defer var right_arena = gpu.Arena.open(device, 65536).unwrap()
+    let values = [Float32(1.0)]
+    let left = left_arena.handle().upload(values.as_slice(), [values.length()]).unwrap()
+    let right = right_arena.handle().upload(values.as_slice(), [values.length()]).unwrap()
+    let plan = gpu.prepare_map(left, increment).unwrap().then_zip(right, add).unwrap()
+    &right_arena.reset().unwrap()
+    let pending = plan.submit().unwrap()
+    pending.release()
+    0
+}

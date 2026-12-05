@@ -121,11 +121,12 @@ struct gpu_execution_sample {
     enum gpu_execution_measurement mode;
 };
 
-enum gpu_pipeline_kind { pipeline_map, pipeline_uniform, pipeline_reduce };
+enum gpu_pipeline_kind { pipeline_map, pipeline_uniform, pipeline_reduce, pipeline_zip, pipeline_matrix };
 
 struct gpu_pipeline_stage {
     enum gpu_pipeline_kind kind;
     unsigned long kernel, scalar_bits, map_kernel, combine_kernel;
+    unsigned long right, rows, inner, columns;
 };
 
 enum { pipeline_policy_slots = 4 };
@@ -787,7 +788,8 @@ long linea_gpu_buffer_read(unsigned long buffer, void *destination, unsigned lon
 struct gpu_map_batch {
     struct gpu_buffer *scratch[2];
     struct gpu_pipeline *pipelines[LINEA_GPU_PIPELINE_BATCH_LIMIT];
-    unsigned count;
+    struct gpu_buffer *rights[LINEA_GPU_PIPELINE_BATCH_LIMIT];
+    unsigned count, right_count;
 };
 
 struct gpu_submission {
@@ -1270,7 +1272,7 @@ static void release_batch_pipelines(struct gpu_submission *s) {
     }
 }
 
-static void discard_map_batch(struct gpu_submission *s) {
+static void release_batch_resources(struct gpu_submission *s) {
     struct gpu_map_batch *batch = s->batch;
     if (!batch) return;
     struct gpu_device *d = s->device;
@@ -1284,8 +1286,27 @@ static void discard_map_batch(struct gpu_submission *s) {
         d->batch_scratch_bytes -= charged;
     }
     linea_park_unlock(&d->storage_changed);
-    free(batch);
+}
+
+static void discard_map_batch(struct gpu_submission *s) {
+    release_batch_resources(s);
+    free(s->batch);
     s->batch = NULL;
+}
+
+enum { submission_buffer_limit = 3 + LINEA_GPU_PIPELINE_BATCH_LIMIT };
+
+static unsigned submission_buffers(struct gpu_submission *s, struct gpu_buffer *a, struct gpu_buffer *b,
+                                   struct gpu_buffer *c, struct gpu_buffer *buffers[submission_buffer_limit]) {
+    unsigned count = 2;
+    buffers[0] = a;
+    buffers[1] = b;
+    if (c) buffers[count++] = c;
+    if (s->batch) {
+        for (unsigned i = 0; i < s->batch->right_count; ++i)
+            buffers[count++] = s->batch->rights[i];
+    }
+    return count;
 }
 
 static void submission_detach(struct gpu_submission *s, int completed, uint64_t measured_end) {
@@ -1312,21 +1333,24 @@ static void submission_detach(struct gpu_submission *s, int completed, uint64_t 
     pipeline_release(d, s->kernel);
     s->kernel = NULL;
     discard_classified_resources(s);
-    discard_map_batch(s);
+    release_batch_resources(s);
+    struct gpu_buffer *buffers[submission_buffer_limit];
+    const unsigned count = submission_buffers(s, s->input, s->output, s->right, buffers);
     linea_park_lock(&d->storage_changed);
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     if (!d->active_submissions) abort();
     --d->active_submissions;
     execution_finish_measurement(s, matrix_qualify_measurement(s, measured_end));
-    struct gpu_buffer *buffers[3] = {s->input, s->output, s->right};
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         if (!buffers[i]->in_flight) abort();
         --buffers[i]->in_flight;
         if (buffers[i]->arena) { if (!buffers[i]->arena->pending) abort(); --buffers[i]->arena->pending; }
     }
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
-    for (unsigned i = 0; i < 3; ++i) linea_gpu_buffer_drop((unsigned long)(uintptr_t)buffers[i]);
+    for (unsigned i = 0; i < count; ++i) linea_gpu_buffer_drop((unsigned long)(uintptr_t)buffers[i]);
     s->input = NULL; s->output = NULL; s->right = NULL;
+    free(s->batch);
+    s->batch = NULL;
     linea_unpark(&d->storage_changed);
     linea_park_unlock(&d->storage_changed);
     submission_return_credit(d, s->credit_head);
@@ -1787,10 +1811,15 @@ static long submission_attach(struct gpu_submission *s, struct gpu_buffer *a, st
                               struct gpu_buffer *c) {
     struct gpu_device *d = s->device;
     struct gpu_submission *predecessor = s->predecessor;
-    struct gpu_buffer *buffers[3] = { a, b, c };
+    struct gpu_buffer *buffers[submission_buffer_limit];
+    const unsigned count = submission_buffers(s, a, b, c, buffers);
     linea_park_lock(&d->storage_changed);
-    if (atomic_load(&d->terminal) || (a->arena && a->arena->draining) || (b->arena && b->arena->draining) || (c->arena && c->arena->draining)) {
-        long rejected = atomic_load(&d->terminal) ? -EIO : -EBUSY;
+    long rejected = atomic_load(&d->terminal) ? -EIO : 0;
+    for (unsigned i = 0; !rejected && i < count; ++i) {
+        if (buffers[i]->device != d) rejected = -EINVAL;
+        else if (buffers[i]->arena && buffers[i]->arena->draining) rejected = -EBUSY;
+    }
+    if (rejected) {
         linea_park_unlock(&d->storage_changed);
         return rejected;
     }
@@ -1806,7 +1835,7 @@ static long submission_attach(struct gpu_submission *s, struct gpu_buffer *a, st
     /* Reserve a distinct write generation even if queue admission fails. */
     b->content_identity = 0;
     s->result_identity = buffer_content_identity(d, b);
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         if (buffers[i]->in_flight == ULONG_MAX || buffers[i]->references == ULONG_MAX) abort();
         ++buffers[i]->in_flight;
         if (buffers[i]->arena) {
@@ -2265,11 +2294,23 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
     return result;
 }
 
+struct gpu_matrix_geometry { unsigned long left, right, result; };
+
+static int matrix_geometry(unsigned long rows, unsigned long inner, unsigned long columns,
+                           struct gpu_matrix_geometry *geometry) {
+    if (rows > UINT32_MAX || inner > UINT32_MAX || columns > UINT32_MAX ||
+        (inner && rows > UINT32_MAX / inner) || (columns && inner > UINT32_MAX / columns) ||
+        (columns && rows > UINT32_MAX / columns)) return 0;
+    *geometry = (struct gpu_matrix_geometry){ rows * inner, inner * columns, rows * columns };
+    return 1;
+}
+
 struct gpu_pipeline_step {
     struct gpu_kernel_selection image;
     struct gpu_launch launch;
     uint32_t push[4], push_bytes;
-    unsigned long input_bytes, output_bytes;
+    struct gpu_buffer *right;
+    unsigned long input_bytes, right_bytes, output_bytes, output_elements;
 };
 
 struct gpu_pipeline_recording {
@@ -2277,6 +2318,19 @@ struct gpu_pipeline_recording {
     unsigned long scratch[2], output_bytes;
     unsigned count, alternative_entries;
 };
+
+static long select_elementwise_launch(struct gpu_device *d, const char *entry, unsigned long count,
+                                      struct gpu_pipeline_step *step) {
+    const struct gpu_kernel_selection *image = &step->image;
+    const char *const *entries = image->tune_workgroup ? workgroup_entries(entry) : NULL;
+    const unsigned variants = entries ? workgroup_variants : 1;
+    for (unsigned i = 0; i < variants; ++i) {
+        const uint32_t width = workgroup_widths[i];
+        if (dispatch_launch(d, entries ? entries[i] : entry, ceil_div(count, width), 0,
+                            image->linear_grid, width, &step->launch)) return 0;
+    }
+    return -EOVERFLOW;
+}
 
 static long select_pipeline_step(struct gpu_device *d, enum gpu_pipeline_kind kind, unsigned long kernel,
                                  unsigned long scalar, unsigned long count, struct gpu_pipeline_step *step) {
@@ -2286,7 +2340,8 @@ static long select_pipeline_step(struct gpu_device *d, enum gpu_pipeline_kind ki
     if (status < 0) return status;
     if (!image->image || image->bytes < 20 || image->bytes % 4 || (uintptr_t)image->image % 4) return -EINVAL;
     step->input_bytes = count * image->input_bytes;
-    step->output_bytes = (kind == pipeline_reduce ? 1 : count) * image->output_bytes;
+    step->output_elements = kind == pipeline_reduce ? 1 : count;
+    step->output_bytes = step->output_elements * image->output_bytes;
     step->push[0] = (uint32_t)count;
     step->push_bytes = 4;
     if (kind != pipeline_map) {
@@ -2297,14 +2352,40 @@ static long select_pipeline_step(struct gpu_device *d, enum gpu_pipeline_kind ki
     if (kind == pipeline_reduce)
         return dispatch_launch(d, "linea_reduce", 1, 0, 0, gpu_workgroup_width, &step->launch) ? 0 : -EOVERFLOW;
     const char *entry = kind == pipeline_uniform ? "linea_uniform" : "linea_map";
-    const char *const *entries = image->tune_workgroup ? workgroup_entries(entry) : NULL;
-    const unsigned variants = entries ? workgroup_variants : 1;
-    for (unsigned i = 0; i < variants; ++i) {
-        const uint32_t width = workgroup_widths[i];
-        if (dispatch_launch(d, entries ? entries[i] : entry, ceil_div(count, width), 0,
-                            image->linear_grid, width, &step->launch)) return 0;
+    return select_elementwise_launch(d, entry, count, step);
+}
+
+static long select_pipeline_binary_step(struct gpu_device *d, const struct gpu_pipeline_stage *stage,
+                                        unsigned long count, struct gpu_pipeline_step *step) {
+    const int matrix = stage->kind == pipeline_matrix;
+    struct gpu_kernel_selection *image = &step->image;
+    const unsigned kinds = matrix ? 1u << 2 : (1u << 1) | (1u << LINEA_GPU_KERNEL_ZIP_WORDS);
+    long status = kernel_image(d, stage->kernel, kinds, image);
+    if (status < 0) return status;
+    if (!image->image || image->bytes < 20 || image->bytes % 4 || (uintptr_t)image->image % 4) return -EINVAL;
+    struct gpu_buffer *right = (struct gpu_buffer *)(uintptr_t)stage->right;
+    if (right->device != d || right->offset % image->right_bytes) return -EINVAL;
+
+    struct gpu_matrix_geometry geometry = { count, count, count };
+    if (matrix) {
+        if (!matrix_geometry(stage->rows, stage->inner, stage->columns, &geometry)) return -EOVERFLOW;
+        if (geometry.left != count) return -EINVAL;
     }
-    return -EOVERFLOW;
+    if (geometry.right > right->bytes / image->right_bytes) return -EINVAL;
+    step->right = right;
+    step->input_bytes = count * image->input_bytes;
+    step->right_bytes = geometry.right * image->right_bytes;
+    step->output_elements = geometry.result;
+    step->output_bytes = geometry.result * image->output_bytes;
+    step->push[0] = (uint32_t)geometry.result;
+    step->push_bytes = 4;
+    if (!matrix) return select_elementwise_launch(d, "linea_zip", count, step);
+    step->push[1] = (uint32_t)stage->rows;
+    step->push[2] = (uint32_t)stage->inner;
+    step->push[3] = (uint32_t)stage->columns;
+    step->push_bytes = 16;
+    return dispatch_launch(d, "linea_matmul", ceil_div(geometry.result, gpu_workgroup_width), 0,
+        image->linear_grid, gpu_workgroup_width, &step->launch) ? 0 : -EOVERFLOW;
 }
 
 static int append_pipeline_step(struct gpu_pipeline_recording *plan, const struct gpu_pipeline_step *step) {
@@ -2328,7 +2409,8 @@ static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_st
         struct gpu_pipeline_step first = {0}, last = {0};
         const int materialized_only = stage->kind == pipeline_reduce && !stage->kernel && stage->map_kernel;
         long result = materialized_only ? -ENODEV :
-            select_pipeline_step(d, stage->kind, stage->kernel, stage->scalar_bits, count, &last);
+            (stage->right ? select_pipeline_binary_step(d, stage, count, &last) :
+                select_pipeline_step(d, stage->kind, stage->kernel, stage->scalar_bits, count, &last));
         const int comparable = result == 0 && count && stage->kind == pipeline_reduce && stage->map_kernel;
         if (comparable) plan->alternative_entries += 2;
         if ((comparable && materialize) || (result == -ENODEV && stage->kind == pipeline_reduce && stage->map_kernel)) {
@@ -2346,8 +2428,8 @@ static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_st
         if (i ? width != incoming : (count > input->bytes / incoming || input->offset % incoming)) return -EINVAL;
         width = last.image.output_bytes;
         if (!append_pipeline_step(plan, &first) || !append_pipeline_step(plan, &last)) return -E2BIG;
-        if (stage->kind == pipeline_reduce) count = 1;
-        plan->output_bytes = count * width;
+        count = last.output_elements;
+        plan->output_bytes = last.output_bytes;
     }
     return 0;
 }
@@ -2358,7 +2440,8 @@ static int pipeline_matches(const struct gpu_pipeline_policy *entry, const struc
     for (unsigned i = 0; i < length; ++i) {
         const struct gpu_pipeline_stage *a = &entry->stages[i], *b = &stages[i];
         if (a->kind != b->kind || a->kernel != b->kernel || a->scalar_bits != b->scalar_bits ||
-            a->map_kernel != b->map_kernel || a->combine_kernel != b->combine_kernel) return 0;
+            a->map_kernel != b->map_kernel || a->combine_kernel != b->combine_kernel ||
+            a->rows != b->rows || a->inner != b->inner || a->columns != b->columns) return 0;
     }
     return 1;
 }
@@ -2406,7 +2489,10 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
         entry = &d->pipeline_policies[d->next_pipeline_policy];
         d->next_pipeline_policy = (d->next_pipeline_policy + 1) % pipeline_policy_slots;
         *entry = (struct gpu_pipeline_policy){ .length = length, .elements = count };
-        memcpy(entry->stages, stages, length * sizeof(stages[0]));
+        for (unsigned i = 0; i < length; ++i) {
+            entry->stages[i] = stages[i];
+            entry->stages[i].right = 0;
+        }
     }
     if (entry) {
         s->batch_creation_ns = entry->creation_ns;
@@ -2480,8 +2566,9 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_pipe
         if (i) d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &between, 0, NULL, 0, NULL);
         struct gpu_buffer *output = i + 1 == batch->count ? s->output : batch->scratch[i % 2];
-        struct gpu_buffer *buffers[3] = {input, output, input};
-        const unsigned long bytes[3] = {stage->input_bytes, stage->output_bytes, stage->input_bytes};
+        struct gpu_buffer *buffers[3] = {input, output, stage->right ? stage->right : input};
+        const unsigned long bytes[3] = {stage->input_bytes, stage->output_bytes,
+            stage->right ? stage->right_bytes : stage->input_bytes};
         write_dispatch_descriptors(d, sets[i], buffers, bytes);
         bind_dispatch(d, command, batch->pipelines[i], sets[i], stage->push, stage->push_bytes);
         d->api.CmdDispatch(command, stage->launch.x, stage->launch.y, 1);
@@ -2506,6 +2593,8 @@ static long prepare_pipeline_scratch(struct gpu_submission *s, const struct gpu_
     s->batch = calloc(1, sizeof(*s->batch));
     if (!s->batch) return -ENOMEM;
     s->batch->count = plan->count;
+    for (unsigned i = 0; i < plan->count; ++i)
+        if (plan->steps[i].right) s->batch->rights[s->batch->right_count++] = plan->steps[i].right;
     unsigned long bytes[2] = {plan->scratch[0], plan->scratch[1]};
     /* Both plans fit the already allocated scratch if optional recording
      * fails after an arena output is reserved. */
@@ -2554,6 +2643,12 @@ fail:
     return result;
 }
 
+static long submit_zip(unsigned long left, unsigned long right, unsigned long output,
+                       unsigned long kernel, unsigned long count, struct gpu_submission *prior);
+static long submit_matmul(unsigned long left, unsigned long right, unsigned long output,
+                          unsigned long kernel, unsigned long rows, unsigned long inner,
+                          unsigned long columns, struct gpu_submission *prior);
+
 static long submit_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
                                   const struct gpu_pipeline_stage *stages, unsigned long stage_count, unsigned long count) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
@@ -2569,11 +2664,13 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
         if (result == -E2BIG || result == -EOVERFLOW || result == -ENODEV || result == -EINVAL) materialized.count = 0;
         else if (result < 0) return result;
     }
-    const int single_map = stage_count == 1 && ordinary.count == 1 && stages[0].kind != pipeline_reduce;
+    const struct gpu_pipeline_stage *first = &stages[0];
+    const int single_eager = stage_count == 1 && first->kind != pipeline_reduce &&
+        (ordinary.count == 1 || first->right);
     struct gpu_pipeline_policy *policy = NULL;
     struct gpu_submission *s = NULL;
     const struct gpu_pipeline_recording *selected = &ordinary;
-    if (!single_map) {
+    if (!single_eager) {
         long reserved = submission_begin(d, prior);
         if (reserved < 0) return reserved == -EAGAIN ? -ENOMEM : reserved;
         s = (struct gpu_submission *)(uintptr_t)reserved;
@@ -2595,13 +2692,19 @@ static long submit_pipeline_batch(unsigned long predecessor, unsigned long input
     if (allocated < 0) { result = allocated; goto abandon; }
     const unsigned long buffer = (unsigned long)allocated;
     if (s) {
-        result = submission_attach(s, a, (struct gpu_buffer *)(uintptr_t)buffer, a);
+        result = submission_attach(s, a, (struct gpu_buffer *)(uintptr_t)buffer, NULL);
         if (result < 0) submission_discard_unattached(s);
         else result = enqueue_map_batch(s, selected, &ordinary, policy);
     } else {
         const struct gpu_kernel_selection image = ordinary.steps[0].image;
-        result = stages[0].kind == pipeline_uniform ? submit_uniform(input, buffer, image, count, stages[0].scalar_bits, prior) :
-            submit_map(input, buffer, image, count, prior);
+        switch (first->kind) {
+            case pipeline_map: result = submit_map(input, buffer, image, count, prior); break;
+            case pipeline_uniform: result = submit_uniform(input, buffer, image, count, first->scalar_bits, prior); break;
+            case pipeline_zip: result = submit_zip(input, first->right, buffer, first->kernel, count, prior); break;
+            case pipeline_matrix: result = submit_matmul(input, first->right, buffer, first->kernel,
+                first->rows, first->inner, first->columns, prior); break;
+            case pipeline_reduce: abort();
+        }
     }
     if (result < 0) {
         linea_gpu_buffer_drop(buffer);
@@ -2628,9 +2731,13 @@ long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, un
     struct gpu_pipeline_stage stages[LINEA_GPU_PIPELINE_BATCH_LIMIT] = {0};
     for (unsigned i = 0; i < stage_count; ++i) {
         const unsigned long *stage = words[i];
-        if (stage[0] > pipeline_reduce || stage[3] || stage[4] || stage[5] || stage[6] ||
+        const int binary = stage[0] == pipeline_zip || stage[0] == pipeline_matrix;
+        if (stage[0] > pipeline_matrix || binary != !!stage[3] || (binary && (!stage[1] || stage[2])) ||
+            (stage[0] != pipeline_matrix && (stage[4] || stage[5] || stage[6])) ||
             (!!stage[7] != !!stage[8]) || (stage[0] != pipeline_reduce && stage[7])) return -EINVAL;
-        stages[i] = (struct gpu_pipeline_stage){ (enum gpu_pipeline_kind)stage[0], stage[1], stage[2], stage[7], stage[8] };
+        stages[i] = (struct gpu_pipeline_stage){ .kind = (enum gpu_pipeline_kind)stage[0],
+            .kernel = stage[1], .scalar_bits = stage[2], .map_kernel = stage[7], .combine_kernel = stage[8],
+            .right = stage[3], .rows = stage[4], .inner = stage[5], .columns = stage[6] };
     }
     return submit_pipeline_batch(predecessor, input, output, stages, stage_count, count);
 }
@@ -2694,13 +2801,11 @@ static long submit_matmul(unsigned long left, unsigned long right, unsigned long
     struct gpu_buffer *c = (struct gpu_buffer *)(uintptr_t)output;
     long status = kernel_image(a->device, kernel, 1u << 2, &image);
     if (status < 0) return status;
-    if (rows > UINT32_MAX || inner > UINT32_MAX || columns > UINT32_MAX ||
-        (inner && rows > UINT32_MAX / inner) ||
-        (columns && inner > UINT32_MAX / columns) ||
-        (columns && rows > UINT32_MAX / columns)) return -EOVERFLOW;
-    const unsigned long ac = rows * inner, bc = inner * columns, cc = rows * columns;
-    if (ac > a->bytes / image.input_bytes || bc > b->bytes / image.right_bytes ||
-        cc > c->bytes / image.output_bytes) return -EINVAL;
+    struct gpu_matrix_geometry geometry;
+    if (!matrix_geometry(rows, inner, columns, &geometry)) return -EOVERFLOW;
+    if (geometry.left > a->bytes / image.input_bytes || geometry.right > b->bytes / image.right_bytes ||
+        geometry.result > c->bytes / image.output_bytes) return -EINVAL;
+    const unsigned long cc = geometry.result;
     /* The tiled entry has no partial tiles. Device-specific measurements
      * choose between legal recordings independently of this shape check. */
     if (!rows || !inner || !columns || rows % matrix_tile_width || columns % matrix_tile_width)
