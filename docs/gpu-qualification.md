@@ -3744,3 +3744,25 @@ median at 48 chunks. Total operation count alone missed the effect of
 where the work fell in the input. This probe and the renderer both show
 why a general granularity decision needs the cost of a job and the
 distribution of work across its partitions.
+
+### Deferred map batching
+
+On the M1 Pro with MoltenVK, `bench/gpu_deferred.lin` alternated
+eager-dependent and deferred map chains over the same resident Float32
+input. Each case used four warmups and 15 measured runs for each form.
+The timer covered plan construction, submission and completion. The
+probe downloaded and checked every result bit after timing. Compiler
+qualification was running concurrently, so these are exploratory medians
+from a shared machine.
+
+| Elements | Stages | Eager-dependent (ms) | Deferred (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 73 | 2 | 0.459 | 0.400 | 1.15× |
+| 73 | 16 | 1.158 | 0.855 | 1.35× |
+| 73 | 128 | 11.527 | 4.103 | 2.81× |
+| 73 | 1,024 | 67.532 | 23.297 | 2.90× |
+| 65,539 | 16 | 1.473 | 0.903 | 1.63× |
+
+The checked hardware fixture also covered a uniform map, heterogeneous
+results, empty input, a chain crossing the recording limit and reclamation
+of the host stage allocator before waiting for the device.
