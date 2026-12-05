@@ -4357,6 +4357,29 @@ to the row view through two paired NEON stores. The production tile
 producer still emits an intermediate 1,024-byte copy in its optimized
 row function. The direct-write numbers describe the isolated probe.
 
+The equal-worker rerun gave Linea seven carriers and the caller, matching
+the native pool's eight participants. Three production-runtime runs and
+one checked-storage run exercised all seven viewports. All 8,232 measured
+frames matched the serial output. The table reports production medians
+of process medians and the checked-storage process median, in
+milliseconds. All columns use 96 ranges.
+
+| Viewport | Linea production | Linea checked storage | NEON 1 packet | NEON 2 packets | NEON 4 packets | Linea direct writes, production |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reset | 2.915 | 6.071 | 2.621 | 1.994 | 1.696 | 2.446 |
+| Boundary 4× | 2.639 | 5.916 | 2.585 | 1.845 | 1.500 | 2.249 |
+| Boundary 16× | 3.545 | 6.291 | 4.903 | 3.245 | 2.465 | 3.150 |
+| Boundary 100× | 6.476 | 8.591 | 12.253 | 7.725 | 5.433 | 6.023 |
+| Boundary 2,400× | 10.524 | 12.362 | 23.005 | 14.274 | 9.590 | 10.064 |
+| Interior 2,400× | 1.565 | 5.467 | 0.382 | 0.383 | 0.365 | 1.303 |
+| Exterior 2,400× | 2.182 | 5.800 | 0.828 | 0.792 | 0.801 | 1.696 |
+
+Direct writes at eight ranges took 0.836 ms in the interior and 1.575 ms
+in the exterior. The separate 1932-pixel tail check matched all 14
+paths, including the native four-packet path's eight- and four-pixel
+cleanup. The largest remaining SIMD gaps are the inexpensive frames,
+even when production storage and equal worker counts are used.
+
 In three separate paired trials, the Metal control copied its shared
 output into a reused host allocation. The Linea probe separately timed
 dispatch through completion and download into a reused host allocation.
