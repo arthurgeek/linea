@@ -10,7 +10,7 @@ import std.time
 
 extern fn mandelbrot_neon_open(xs: ffi.Bytes, ys: ffi.Bytes, palette: ffi.Bytes, width: UInt64, height: UInt64) -> Int32
 
-extern fn mandelbrot_neon_draw(batches: UInt64)
+extern fn mandelbrot_neon_draw(batches: UInt64, packets: UInt64)
 
 extern fn mandelbrot_neon_matches(expected: ffi.Bytes, length: UInt64) -> Int32
 
@@ -106,11 +106,28 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_d
     defer var expected = mem.Vec.filled(size.width * size.height, UInt32(0))?
     defer var pixels = mem.Vec.filled(expected.length(), UInt32(0))?
     host_frame(&expected, axes, size, 1, false, on)
-    let labels = ["linea-8", "linea-96", "scoped-8", "scoped-96", "neon-8", "neon-96", "direct-8", "direct-96", "fixed-direct-8", "fixed-direct-96"]
+    let labels = [
+        "linea-8",
+        "linea-96",
+        "scoped-8",
+        "scoped-96",
+        "neon-8",
+        "neon-96",
+        "neon-2x-8",
+        "neon-2x-96",
+        "neon-4x-8",
+        "neon-4x-96",
+        "direct-8",
+        "direct-96",
+        "fixed-direct-8",
+        "fixed-direct-96",
+    ]
+    let first_native = UInt64(4)
+    let first_direct = UInt64(10)
     let cases = if include_direct {
-        UInt64(10)
+        labels.length()
     } else {
-        UInt64(6)
+        first_direct
     }
     let schedule = bench.Schedule.new(warmups: 12, repetitions: 1, samples: 21, cases: cases).unwrap()
     for round in UInt64(0)..schedule.rounds() {
@@ -121,15 +138,21 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_d
             } else {
                 UInt64(96)
             }
+            let native = mode >= first_native && mode < first_direct
+            let packets = if native {
+                [UInt64(1), 2, 4][(mode - first_native) / 2]
+            } else {
+                0
+            }
             let start = time.Instant.now()
             if mode < 2 {
                 host_frame(&pixels, axes, size, batches, true, on)
             } else if mode < 4 {
                 scoped_host_frame(&pixels, axes, size, batches, .TileCopy, on)
-            } else if mode < 6 {
-                mandelbrot_neon_draw(batches)
+            } else if native {
+                mandelbrot_neon_draw(batches, packets)
             } else {
-                let output_mode: RowOutput = if mode < 8 {
+                let output_mode: RowOutput = if mode < first_direct + 2 {
                     .Dynamic
                 } else {
                     .FixedFullTiles
@@ -137,10 +160,10 @@ fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_d
                 scoped_host_frame(&pixels, axes, size, batches, output_mode, on)
             }
             let ns = start.elapsed().nanoseconds()
-            let equal = if mode < 4 || mode >= 6 {
-                pixels.as_slice() == expected.as_slice()
-            } else {
+            let equal = if native {
                 mandelbrot_neon_matches(ffi.bytes_of(expected.as_slice()), expected.length()) == 1
+            } else {
+                pixels.as_slice() == expected.as_slice()
             }
             if !equal {
                 panic("frame differs from the serial renderer")
@@ -160,10 +183,15 @@ fn main() -> Result[UInt8, DemoError] {
     let on = io.Loop.open(carriers: 8)?
     let include_direct = env.args().at(1) == .Some("--direct")
     let size = Dimensions { width = 1920, height = 1536 }
+    let boundary_real = -0.743643887037151
+    let boundary_imaginary = 0.13182590420533
     io.println("viewport,path,round,nanoseconds")?
     compare_native(fractal.Viewport.initial(), size, "reset", include_direct, on)?
+    compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.6 }, size, "boundary-4x", include_direct, on)?
+    compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.15 }, size, "boundary-16x", include_direct, on)?
+    compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.024 }, size, "boundary-100x", include_direct, on)?
+    compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.001 }, size, "boundary-2400x", include_direct, on)?
     compare_native(.{ center_real = 0.0, center_imaginary = 0.0, span = 0.001 }, size, "interior", include_direct, on)?
-    compare_native(.{ center_real = 2.8, center_imaginary = 0.0, span = 0.001 }, size, "exterior", include_direct, on)?
-    compare_native(.{ center_real = -0.743643887037151, center_imaginary = 0.13182590420533, span = 0.024 }, size, "detail", include_direct, on)?
+    compare_native(.{ center_real = 1.0, center_imaginary = 1.0, span = 0.001 }, size, "exterior", include_direct, on)?
     .Ok(0)
 }

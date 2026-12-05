@@ -289,16 +289,18 @@ framebuffer allocation, SDL upload and presentation. The benchmark turns
 off whole-viewport and periodic shortcuts for the matched comparison.
 
 ```sh
-bench/build_mandelbrot_neon.sh /tmp/linea-mandelbrot-neon
+LINEA_RUNTIME="$PWD/zig-out/lib/liblinea_rt.a" bench/build_mandelbrot_neon.sh /tmp/linea-mandelbrot-neon
 /tmp/linea-mandelbrot-neon > /tmp/linea-mandelbrot-neon.csv
 ```
 
-The six paths rotate through each trial and render using 8 or 96 row
-ranges. The two Linea paths use the renderer's own task traversal and
-the shared scoped traversal, respectively. Both use the same renderer
-row function and a loop with eight carriers. The NEON control uses
-seven persistent threads and the caller. Every frame is checked against
-the serial renderer after timing. Use the production runtime for timings.
+The ten paths rotate through each trial at all seven original viewports,
+from reset through the 2,400× boundary, interior and exterior. Each path
+uses 8 or 96 row ranges. The Linea paths use the renderer's task traversal
+and the shared scoped traversal, respectively, with the same row function
+and eight carriers. The native control uses seven persistent threads and
+the caller, advancing one, two or four independent four-lane NEON packets
+per recurrence round. Every frame is checked against the serial renderer
+after timing.
 
 Pass `--direct` to include checked writes into the borrowed row view at
 both partition counts. The `direct` paths use dynamic bounds on every tile.

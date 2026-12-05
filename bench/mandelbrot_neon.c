@@ -15,7 +15,7 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t submitted, finished;
     pthread_t threads[workers - 1];
-    unsigned generation, pending;
+    unsigned generation, pending, packets;
     int stopping;
     size_t width, height, batches;
     atomic_size_t next;
@@ -26,7 +26,13 @@ static struct {
 
 static float32x4_t splat(float value) { return vdupq_n_f32(value); }
 
-static uint32x4_t escape4(float32x4_t cr, float32x4_t ci) {
+typedef struct {
+    float32x4_t cr, zr, zi;
+    uint32x4_t active, counts;
+} EscapePacket;
+
+static inline EscapePacket start_packet(const float *xs, float32x4_t ci) {
+    const float32x4_t cr = vld1q_f32(xs);
     const float32x4_t a = vsubq_f32(cr, splat(0.25f));
     const float32x4_t b = vaddq_f32(cr, splat(1.0f));
     const float32x4_t yy = vmulq_f32(ci, ci);
@@ -35,29 +41,80 @@ static uint32x4_t escape4(float32x4_t cr, float32x4_t ci) {
         vsubq_f32(vmulq_f32(splat(0.25f), yy), splat(0.0000001f)));
     const uint32x4_t bulb = vcltq_f32(vaddq_f32(vmulq_f32(b, b), yy),
         splat(0.0625f - 0.0000001f));
-    uint32x4_t active = vmvnq_u32(vorrq_u32(cardioid, bulb));
-    uint32x4_t counts = vbicq_u32(vdupq_n_u32(limit), active);
-    float32x4_t zr = splat(0.0f), zi = zr;
-    for (unsigned round = 0; round < limit && vmaxvq_u32(active); ++round) {
-        const float32x4_t rr = vmulq_f32(zr, zr), ii = vmulq_f32(zi, zi);
-        active = vbicq_u32(active, vcgtq_f32(vaddq_f32(rr, ii), splat(4.0f)));
-        counts = vaddq_u32(counts, vandq_u32(active, vdupq_n_u32(1)));
-        zi = vaddq_f32(vmulq_f32(vmulq_f32(splat(2.0f), zr), zi), ci);
-        zr = vaddq_f32(vsubq_f32(rr, ii), cr);
-    }
-    return counts;
+    const uint32x4_t active = vmvnq_u32(vorrq_u32(cardioid, bulb));
+    return (EscapePacket){
+        .cr = cr,
+        .zr = splat(0.0f),
+        .zi = splat(0.0f),
+        .active = active,
+        .counts = vbicq_u32(vdupq_n_u32(limit), active),
+    };
 }
 
-static void render_rows(size_t first, size_t end) {
+static inline void step_packet(EscapePacket *packet, float32x4_t ci) {
+    const float32x4_t rr = vmulq_f32(packet->zr, packet->zr);
+    const float32x4_t ii = vmulq_f32(packet->zi, packet->zi);
+    packet->active = vbicq_u32(packet->active, vcgtq_f32(vaddq_f32(rr, ii), splat(4.0f)));
+    packet->counts = vaddq_u32(packet->counts, vandq_u32(packet->active, vdupq_n_u32(1)));
+    packet->zi = vaddq_f32(vmulq_f32(vmulq_f32(splat(2.0f), packet->zr), packet->zi), ci);
+    packet->zr = vaddq_f32(vsubq_f32(rr, ii), packet->cr);
+}
+
+static inline void store_packet(uint32_t *out, uint32x4_t packet_counts) {
+    uint32_t counts[4];
+    vst1q_u32(counts, packet_counts);
+    for (unsigned lane = 0; lane < 4; ++lane)
+        out[lane] = frame.palette[counts[lane]];
+}
+
+static inline void draw_one(uint32_t *out, const float *xs, float32x4_t ci) {
+    EscapePacket a = start_packet(xs, ci);
+    for (unsigned round = 0; round < limit && vmaxvq_u32(a.active); ++round)
+        step_packet(&a, ci);
+    store_packet(out, a.counts);
+}
+
+static inline void draw_two(uint32_t *out, const float *xs, float32x4_t ci) {
+    EscapePacket a = start_packet(xs, ci);
+    EscapePacket b = start_packet(xs + 4, ci);
+    for (unsigned round = 0; round < limit && vmaxvq_u32(vorrq_u32(a.active, b.active)); ++round) {
+        step_packet(&a, ci);
+        step_packet(&b, ci);
+    }
+    store_packet(out, a.counts);
+    store_packet(out + 4, b.counts);
+}
+
+static inline void draw_four(uint32_t *out, const float *xs, float32x4_t ci) {
+    EscapePacket a = start_packet(xs, ci);
+    EscapePacket b = start_packet(xs + 4, ci);
+    EscapePacket c = start_packet(xs + 8, ci);
+    EscapePacket d = start_packet(xs + 12, ci);
+    for (unsigned round = 0; round < limit; ++round) {
+        const uint32x4_t active = vorrq_u32(vorrq_u32(a.active, b.active), vorrq_u32(c.active, d.active));
+        if (!vmaxvq_u32(active)) break;
+        step_packet(&a, ci);
+        step_packet(&b, ci);
+        step_packet(&c, ci);
+        step_packet(&d, ci);
+    }
+    store_packet(out, a.counts);
+    store_packet(out + 4, b.counts);
+    store_packet(out + 8, c.counts);
+    store_packet(out + 12, d.counts);
+}
+
+static void render_rows(size_t first, size_t end, unsigned packets) {
+    const size_t width = frame.width;
     for (size_t y = first; y < end; ++y) {
         const float32x4_t ci = splat(frame.ys[y]);
-        uint32_t *out = frame.pixels + y * frame.width;
-        for (size_t x = 0; x < frame.width; x += 4) {
-            uint32_t counts[4];
-            vst1q_u32(counts, escape4(vld1q_f32(frame.xs + x), ci));
-            for (unsigned lane = 0; lane < 4; ++lane)
-                out[x + lane] = frame.palette[counts[lane]];
-        }
+        uint32_t *out = frame.pixels + y * width;
+        size_t x = 0;
+        if (packets == 4)
+            for (; x < width - width % 16; x += 16) draw_four(out + x, frame.xs + x, ci);
+        if (packets >= 2)
+            for (; x < width - width % 8; x += 8) draw_two(out + x, frame.xs + x, ci);
+        for (; x < width; x += 4) draw_one(out + x, frame.xs + x, ci);
     }
 }
 
@@ -65,7 +122,7 @@ static void render_jobs(void) {
     for (;;) {
         const size_t job = atomic_fetch_add_explicit(&frame.next, 1, memory_order_relaxed);
         if (job >= frame.batches) return;
-        render_rows(job * frame.height / frame.batches, (job + 1) * frame.height / frame.batches);
+        render_rows(job * frame.height / frame.batches, (job + 1) * frame.height / frame.batches, frame.packets);
     }
 }
 
@@ -108,10 +165,11 @@ int32_t mandelbrot_neon_open(const uint8_t *xs, const uint8_t *ys, const uint8_t
     return 1;
 }
 
-void mandelbrot_neon_draw(uint64_t batches) {
-    if (!batches || batches > frame.height) abort();
+void mandelbrot_neon_draw(uint64_t batches, uint64_t packets) {
+    if (!batches || batches > frame.height || (packets != 1 && packets != 2 && packets != 4)) abort();
     pthread_mutex_lock(&frame.lock);
     frame.batches = (size_t)batches;
+    frame.packets = (unsigned)packets;
     frame.pending = workers - 1;
     atomic_store_explicit(&frame.next, 0, memory_order_relaxed);
     ++frame.generation;
