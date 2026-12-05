@@ -7650,6 +7650,20 @@ original input, so an independent right arena can reset after the wait.
 Releasing a pending chain settles its queued operations and releases its
 result.
 
+`gpu.prepare_map(input, body)` creates a deferred plan with one map and
+retains the input observation. `prepare_map_in` takes the host allocator
+for the description. `plan.then_map(body)` and
+`plan.then_reduce_map(initial, map, combine)` consume the old description
+and append an operation. Maps retain the current shape. A mapped reduction
+produces a scalar, and a later map reads that single result. Preparation can
+report an allocation or admission failure and submits no device work.
+`plan.submit()` consumes the description and returns a pending final tensor
+in the original input's allocation domain. It may queue several recordings
+for one plan. Earlier accepted recordings settle if a later recording fails.
+An admitted fused or materialized reduction uses the same mapper result bits,
+ordered combine and empty input result. Releasing a plan before submission
+releases its description and its observation.
+
 `gpu.download` copies a resident tensor's elements to an independently owned
 host vector of their original type. `gpu.download_into` replaces an exclusively
 lent typed vector with the same snapshot and reuses sufficient capacity.

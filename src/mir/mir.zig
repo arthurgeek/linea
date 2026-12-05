@@ -729,7 +729,7 @@ pub const Module = struct {
     gpu_binary_typed_decl: node.DeclId = .none,
     gpu_matmul_map_typed_decl: node.DeclId = .none,
     gpu_map_reduce_typed_decl: node.DeclId = .none,
-    gpu_map_reduce_wrappers: [3]node.DeclId = .{ .none, .none, .none },
+    gpu_map_reduce_wrappers: []const node.DeclId = &.{},
     gpu_matmul_function: FunctionId = .none,
     gpu_function_f64: FunctionId = .none,
     gpu_reduce_function_f64: FunctionId = .none,
@@ -1106,6 +1106,7 @@ pub const Module = struct {
             gpa.free(o.impl_args);
         }
         gpa.free(self.origins);
+        gpa.free(self.gpu_map_reduce_wrappers);
         self.representations.deinit(gpa);
         self.types.deinit(gpa);
         gpa.free(self.layouts);

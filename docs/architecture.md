@@ -3352,6 +3352,12 @@ accounts for private scratch using Vulkan allocation sizes and can refuse it
 before submission. The library then tries a shorter recording, down to the
 ordinary one-stage path. The recording retains its pipelines and scratch until
 settlement. The host stage descriptions are no longer needed once it is recorded.
+A reduction stage changes the logical extent to one. When both forms are
+admitted, the device planner compares complete recordings with the mapper
+inside the ordered reduction and with a separate parallel map. The compiler
+records both callable pairs by following the arguments of each selector call.
+Preparation failure can fall back to the fused recording without reserving
+another arena output.
 `std.tensor` owns rank, shapes and completed-value operations. Sequential
 CPU and GPU storage implement the same storage trait. The GPU adapter waits directly in the calling
 task. Ordinary task startup selects concurrency and execution context, without

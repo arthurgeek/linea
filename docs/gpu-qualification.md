@@ -3766,3 +3766,24 @@ from a shared machine.
 The checked hardware fixture also covered a uniform map, heterogeneous
 results, empty input, a chain crossing the recording limit and reclamation
 of the host stage allocator before waiting for the device.
+
+### Deferred reduction planning
+
+`bench/gpu_deferred_reduce.lin` compared the same prefix map and ordered
+mapped reduction on the M1 Pro through MoltenVK. Each shape used 40
+alternating warmups and 21 recorded trials per path. Inputs stayed resident,
+and every run checked the exact scalar bits after timing. Other compiler
+qualification was running on the host.
+
+| Elements | Dependent fused (ms) | Dependent materialized (ms) | Deferred planner (ms) |
+| ---: | ---: | ---: | ---: |
+| 73 | 0.564 | 0.609 | 0.501 |
+| 65,539 | 1.155 | 1.271 | 1.243 |
+| 1,048,576 | 6.337 | 4.783 | 5.181 |
+
+A separate instrumented run stayed fused at 73 elements, selected fused
+after calibration at 65,539, and selected materialization at 1,048,576.
+Warmup dispatches from the explicit paths populated the pipeline cache.
+The first device run exposed a setup charge for already cached candidates.
+The planner now charges the estimated creation cost only for additional
+entries outside the cache, and still measures recording and execution costs.

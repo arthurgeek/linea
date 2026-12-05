@@ -121,6 +121,22 @@ struct gpu_execution_sample {
     enum gpu_execution_measurement mode;
 };
 
+enum gpu_pipeline_kind { pipeline_map, pipeline_uniform, pipeline_reduce };
+
+struct gpu_pipeline_stage {
+    enum gpu_pipeline_kind kind;
+    unsigned long kernel, scalar_bits, map_kernel, combine_kernel;
+};
+
+enum { pipeline_policy_slots = 4 };
+
+struct gpu_pipeline_policy {
+    struct gpu_pipeline_stage stages[LINEA_GPU_PIPELINE_BATCH_LIMIT];
+    unsigned long elements, length;
+    uint64_t creation_ns;
+    struct gpu_execution_plan policy;
+};
+
 struct gpu_workgroup_plan {
     unsigned long pipeline, columns;
     uint32_t rows;
@@ -171,6 +187,8 @@ struct gpu_device {
     struct gpu_buffer *idle_result;
     struct gpu_workgroup_plan workgroups[workgroup_plan_slots];
     unsigned next_workgroup;
+    struct gpu_pipeline_policy pipeline_policies[pipeline_policy_slots];
+    unsigned next_pipeline_policy;
     struct gpu_matrix_plan matrix_plans[matrix_plan_slots];
     struct gpu_matrix_contents matrix_contents[matrix_content_slots];
     unsigned next_matrix_plan, next_matrix_content;
@@ -768,7 +786,7 @@ long linea_gpu_buffer_read(unsigned long buffer, void *destination, unsigned lon
 
 struct gpu_map_batch {
     struct gpu_buffer *scratch[2];
-    struct gpu_pipeline *pipelines[LINEA_GPU_MAP_BATCH_LIMIT];
+    struct gpu_pipeline *pipelines[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     unsigned count;
 };
 
@@ -790,6 +808,7 @@ struct gpu_submission {
     struct gpu_recording recording;
     struct gpu_map_batch *batch;
     struct gpu_execution_sample timing;
+    uint64_t batch_creation_ns;
     struct gpu_execution_preparation *optional_preparation;
     struct gpu_matrix_plan *matrix_plan;
     struct gpu_matrix_contents matrix_content;
@@ -936,7 +955,8 @@ static int execution_start_measurement(struct gpu_submission *s, struct gpu_exec
 }
 
 static uint64_t execution_preparation_cost(const struct gpu_submission *s, unsigned entries) {
-    const uint64_t cost = s->kernel->creation_ns;
+    if (!entries) return 0;
+    const uint64_t cost = s->kernel ? s->kernel->creation_ns : s->batch_creation_ns;
     return cost > UINT64_MAX / entries ? UINT64_MAX : cost * entries;
 }
 
@@ -1242,11 +1262,19 @@ static void discard_classified_resources(struct gpu_submission *s) {
     }
 }
 
+static void release_batch_pipelines(struct gpu_submission *s) {
+    struct gpu_map_batch *batch = s->batch;
+    for (unsigned i = 0; i < batch->count; ++i) {
+        pipeline_release(s->device, batch->pipelines[i]);
+        batch->pipelines[i] = NULL;
+    }
+}
+
 static void discard_map_batch(struct gpu_submission *s) {
     struct gpu_map_batch *batch = s->batch;
     if (!batch) return;
     struct gpu_device *d = s->device;
-    for (unsigned i = 0; i < batch->count; ++i) pipeline_release(d, batch->pipelines[i]);
+    release_batch_pipelines(s);
     linea_park_lock(&d->storage_changed);
     for (unsigned i = 0; i < 2; ++i) {
         struct gpu_buffer *buffer = batch->scratch[i];
@@ -1504,17 +1532,23 @@ done:
     return result;
 }
 
+/* The caller holds pipeline_lock. Images supplied by native callers can
+ * reuse an address, so match their contents as well as the entry name. */
+static struct gpu_pipeline *find_pipeline(struct gpu_device *d, const void *image, unsigned long image_bytes,
+                                          const char *entry) {
+    for (unsigned i = 0; i < pipeline_cache_slots; ++i) {
+        struct gpu_pipeline *p = d->pipelines[i];
+        if (p && p->image_bytes == image_bytes && strcmp(entry, p->entry) == 0 &&
+            memcmp(image, p->image, image_bytes) == 0) return p;
+    }
+    return NULL;
+}
+
 static VkResult acquire_pipeline(struct gpu_device *d, const void *image, unsigned long image_bytes,
                                  const char *entry, struct gpu_pipeline **out) {
     if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
-    struct gpu_pipeline *p = NULL, *evicted = NULL;
+    struct gpu_pipeline *p = find_pipeline(d, image, image_bytes, entry), *evicted = NULL;
     VkResult result = VK_SUCCESS;
-    for (unsigned i = 0; i < pipeline_cache_slots; ++i) {
-        p = d->pipelines[i];
-        if (p && p->image_bytes == image_bytes && strcmp(entry, p->entry) == 0 &&
-            memcmp(image, p->image, image_bytes) == 0) break;
-        p = NULL;
-    }
     if (!p) {
         const uint64_t started = execution_time();
         result = make_pipeline(d, image, image_bytes, entry, &p);
@@ -1741,6 +1775,7 @@ static void submission_discard_unattached(struct gpu_submission *s) {
     if (pthread_mutex_lock(&d->references_lock) != 0) abort();
     if (!d->active_submissions) abort();
     --d->active_submissions;
+    execution_finish_measurement(s, 0);
     if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
     submission_return_credit(d, s->credit_head);
     submission_release(s);
@@ -2112,9 +2147,8 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
             (output_bytes != 4 && output_bytes != 8) || ((kind == 0 || kind == 2) && input_bytes != right_bytes) ||
             (!wide && (input_bytes == 8 || right_bytes == 8 || output_bytes == 8))) return -EINVAL;
     }
-    if ((wide == LINEA_GPU_KERNEL_F64 && (!d->f64_native || (!direct_f64 && !d->shader_int64))) ||
-        (converts && !d->f32_f64_native) ||
-        (wide == LINEA_GPU_KERNEL_I64 && !d->shader_int64)) return -ENODEV;
+    const int unavailable = (wide == LINEA_GPU_KERNEL_F64 && (!d->f64_native || (!direct_f64 && !d->shader_int64))) ||
+        (converts && !d->f32_f64_native) || (wide == LINEA_GPU_KERNEL_I64 && !d->shader_int64);
     struct linea_gpu_image image = { kernel->image, kernel->bytes };
     uint32_t matrix_minimum = 0;
     if (flags & LINEA_GPU_KERNEL_VARIANTS) {
@@ -2135,7 +2169,7 @@ static long kernel_image(struct gpu_device *d, unsigned long handle, unsigned al
         .direct_f64 = direct_f64,
         .linear_grid = !!(flags & LINEA_GPU_KERNEL_LINEAR_GRID),
         .tune_workgroup = !!(flags & LINEA_GPU_KERNEL_WORKGROUP_VARIANTS), .matrix_minimum = matrix_minimum };
-    return 0;
+    return unavailable ? -ENODEV : 0;
 }
 
 long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count) {
@@ -2231,32 +2265,169 @@ long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigne
     return result;
 }
 
-struct gpu_map_stage {
+struct gpu_pipeline_step {
     struct gpu_kernel_selection image;
     struct gpu_launch launch;
     uint32_t push[4], push_bytes;
+    unsigned long input_bytes, output_bytes;
 };
 
-static long select_map_stage(struct gpu_device *d, const unsigned long words[3], unsigned long count,
-                             struct gpu_map_stage *stage) {
-    const unsigned long uniform = words[1];
-    if (!words[0] || uniform > 1) return -EINVAL;
-    struct gpu_kernel_selection *image = &stage->image;
-    long status = kernel_image(d, words[0], 1u << uniform, image);
+struct gpu_pipeline_recording {
+    struct gpu_pipeline_step steps[LINEA_GPU_PIPELINE_BATCH_LIMIT];
+    unsigned long scratch[2], output_bytes;
+    unsigned count, alternative_entries;
+};
+
+static long select_pipeline_step(struct gpu_device *d, enum gpu_pipeline_kind kind, unsigned long kernel,
+                                 unsigned long scalar, unsigned long count, struct gpu_pipeline_step *step) {
+    if (!kernel) return -EINVAL;
+    struct gpu_kernel_selection *image = &step->image;
+    long status = kernel_image(d, kernel, kind == pipeline_map ? 1u << 0 : 1u << 1, image);
     if (status < 0) return status;
-    if (!image->image || image->bytes < 20 || image->bytes % 4 || (uintptr_t)image->image % 4 ||
-        (uniform && image->right_bytes == 4 && words[2] > UINT32_MAX)) return -EINVAL;
-    stage->push[0] = (uint32_t)count;
-    stage->push_bytes = uniform ? push_scalar_bits(stage->push, count, words[2], image->right_bytes, image->direct_f64) : 4;
-    const char *entry = uniform ? "linea_uniform" : "linea_map";
+    if (!image->image || image->bytes < 20 || image->bytes % 4 || (uintptr_t)image->image % 4) return -EINVAL;
+    step->input_bytes = count * image->input_bytes;
+    step->output_bytes = (kind == pipeline_reduce ? 1 : count) * image->output_bytes;
+    step->push[0] = (uint32_t)count;
+    step->push_bytes = 4;
+    if (kind != pipeline_map) {
+        const unsigned long width = kind == pipeline_reduce ? image->output_bytes : image->right_bytes;
+        if (width == 4 && scalar > UINT32_MAX) return -EINVAL;
+        step->push_bytes = push_scalar_bits(step->push, count, scalar, width, image->direct_f64);
+    }
+    if (kind == pipeline_reduce)
+        return dispatch_launch(d, "linea_reduce", 1, 0, 0, gpu_workgroup_width, &step->launch) ? 0 : -EOVERFLOW;
+    const char *entry = kind == pipeline_uniform ? "linea_uniform" : "linea_map";
     const char *const *entries = image->tune_workgroup ? workgroup_entries(entry) : NULL;
     const unsigned variants = entries ? workgroup_variants : 1;
     for (unsigned i = 0; i < variants; ++i) {
         const uint32_t width = workgroup_widths[i];
         if (dispatch_launch(d, entries ? entries[i] : entry, ceil_div(count, width), 0,
-                            image->linear_grid, width, &stage->launch)) return 0;
+                            image->linear_grid, width, &step->launch)) return 0;
     }
     return -EOVERFLOW;
+}
+
+static int append_pipeline_step(struct gpu_pipeline_recording *plan, const struct gpu_pipeline_step *step) {
+    if (!step->output_bytes) return 1;
+    if (plan->count == LINEA_GPU_PIPELINE_BATCH_LIMIT) return 0;
+    if (plan->count) {
+        const unsigned previous = plan->count - 1;
+        const unsigned long bytes = plan->steps[previous].output_bytes;
+        if (bytes > plan->scratch[previous % 2]) plan->scratch[previous % 2] = bytes;
+    }
+    plan->steps[plan->count++] = *step;
+    return 1;
+}
+
+static long plan_pipeline(struct gpu_buffer *input, const struct gpu_pipeline_stage *stages, unsigned long stage_count,
+                          unsigned long count, int materialize, struct gpu_pipeline_recording *plan) {
+    struct gpu_device *d = input->device;
+    unsigned long width = 0;
+    for (unsigned i = 0; i < stage_count; ++i) {
+        const struct gpu_pipeline_stage *stage = &stages[i];
+        struct gpu_pipeline_step first = {0}, last = {0};
+        const int materialized_only = stage->kind == pipeline_reduce && !stage->kernel && stage->map_kernel;
+        long result = materialized_only ? -ENODEV :
+            select_pipeline_step(d, stage->kind, stage->kernel, stage->scalar_bits, count, &last);
+        const int comparable = result == 0 && count && stage->kind == pipeline_reduce && stage->map_kernel;
+        if (comparable) plan->alternative_entries += 2;
+        if ((comparable && materialize) || (result == -ENODEV && stage->kind == pipeline_reduce && stage->map_kernel)) {
+            const struct gpu_kernel_selection fused = last.image;
+            result = select_pipeline_step(d, pipeline_map, stage->map_kernel, 0, count, &first);
+            if (result < 0) return result;
+            result = select_pipeline_step(d, pipeline_reduce, stage->combine_kernel, stage->scalar_bits, count, &last);
+            if (result < 0) return result;
+            if (first.image.output_bytes != last.image.input_bytes || last.image.input_bytes != last.image.output_bytes ||
+                (!materialized_only && (first.image.input_bytes != fused.input_bytes || last.image.output_bytes != fused.output_bytes)))
+                return -EINVAL;
+        } else if (result < 0) return result;
+
+        const unsigned long incoming = first.image.image ? first.image.input_bytes : last.image.input_bytes;
+        if (i ? width != incoming : (count > input->bytes / incoming || input->offset % incoming)) return -EINVAL;
+        width = last.image.output_bytes;
+        if (!append_pipeline_step(plan, &first) || !append_pipeline_step(plan, &last)) return -E2BIG;
+        if (stage->kind == pipeline_reduce) count = 1;
+        plan->output_bytes = count * width;
+    }
+    return 0;
+}
+
+static int pipeline_matches(const struct gpu_pipeline_policy *entry, const struct gpu_pipeline_stage *stages,
+                            unsigned long length, unsigned long count) {
+    if (entry->length != length || entry->elements != count) return 0;
+    for (unsigned i = 0; i < length; ++i) {
+        const struct gpu_pipeline_stage *a = &entry->stages[i], *b = &stages[i];
+        if (a->kind != b->kind || a->kernel != b->kernel || a->scalar_bits != b->scalar_bits ||
+            a->map_kernel != b->map_kernel || a->combine_kernel != b->combine_kernel) return 0;
+    }
+    return 1;
+}
+
+static int pipeline_step_present(const struct gpu_pipeline_step *steps, unsigned count,
+                                 const struct gpu_pipeline_step *step) {
+    for (unsigned i = 0; i < count; ++i)
+        if (steps[i].image.image == step->image.image && steps[i].image.bytes == step->image.bytes &&
+            strcmp(steps[i].launch.entry, step->launch.entry) == 0) return 1;
+    return 0;
+}
+
+static unsigned pipeline_cold_entries(struct gpu_device *d, const struct gpu_pipeline_recording *ordinary,
+                                      const struct gpu_pipeline_recording *alternative) {
+    unsigned missing = 0;
+    if (pthread_mutex_lock(&d->pipeline_lock) != 0) abort();
+    for (unsigned i = 0; i < alternative->count; ++i) {
+        const struct gpu_pipeline_step *step = &alternative->steps[i];
+        if (pipeline_step_present(ordinary->steps, ordinary->count, step) ||
+            pipeline_step_present(alternative->steps, i, step)) continue;
+        if (!find_pipeline(d, step->image.image, step->image.bytes, step->launch.entry)) ++missing;
+    }
+    if (pthread_mutex_unlock(&d->pipeline_lock) != 0) abort();
+    return missing;
+}
+
+static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *s, const struct gpu_pipeline_stage *stages,
+                                                        unsigned long length, unsigned long count,
+                                                        const struct gpu_pipeline_recording *ordinary,
+                                                        const struct gpu_pipeline_recording *alternative, unsigned *selected) {
+    struct gpu_device *d = s->device;
+    /* An already cached image incurs no creation cost. Both recordings
+     * pay their own preparation and execution costs in the actual sample. */
+    const unsigned cold_entries = pipeline_cold_entries(d, ordinary, alternative);
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    const int isolated = d->active_submissions == 1;
+    struct gpu_pipeline_policy *entry = NULL;
+    if (atomic_load(&d->terminal)) goto done;
+    for (unsigned i = 0; i < pipeline_policy_slots; ++i) {
+        if (!pipeline_matches(&d->pipeline_policies[i], stages, length, count)) continue;
+        entry = &d->pipeline_policies[i];
+        break;
+    }
+    if (!entry && isolated) {
+        entry = &d->pipeline_policies[d->next_pipeline_policy];
+        d->next_pipeline_policy = (d->next_pipeline_policy + 1) % pipeline_policy_slots;
+        *entry = (struct gpu_pipeline_policy){ .length = length, .elements = count };
+        memcpy(entry->stages, stages, length * sizeof(stages[0]));
+    }
+    if (entry) {
+        s->batch_creation_ns = entry->creation_ns;
+        *selected = execution_select(s, &entry->policy, 2, cold_entries, cold_entries, isolated);
+    }
+done:
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
+    return entry;
+}
+
+static void pipeline_note_creation(struct gpu_submission *s, struct gpu_pipeline_policy *entry) {
+    if (!entry || s->timing.choice) return;
+    struct gpu_device *d = s->device;
+    if (pthread_mutex_lock(&d->references_lock) != 0) abort();
+    if (d->execution_sample == s) {
+        for (unsigned i = 0; i < s->batch->count; ++i) {
+            const uint64_t cost = s->batch->pipelines[i]->creation_ns;
+            if (cost > entry->creation_ns) entry->creation_ns = cost;
+        }
+    }
+    if (pthread_mutex_unlock(&d->references_lock) != 0) abort();
 }
 
 static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long bytes[2]) {
@@ -2277,13 +2448,13 @@ static long acquire_batch_scratch(struct gpu_submission *s, const unsigned long 
     return error;
 }
 
-static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_map_stage *stages, unsigned long count) {
+static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_pipeline_step *stages) {
     struct gpu_device *d = s->device;
     struct gpu_map_batch *batch = s->batch;
-    VkDescriptorSetLayout layouts[LINEA_GPU_MAP_BATCH_LIMIT];
-    VkDescriptorSet sets[LINEA_GPU_MAP_BATCH_LIMIT];
+    VkDescriptorSetLayout layouts[LINEA_GPU_PIPELINE_BATCH_LIMIT];
+    VkDescriptorSet sets[LINEA_GPU_PIPELINE_BATCH_LIMIT];
     for (unsigned i = 0; i < batch->count; ++i) {
-        const struct gpu_map_stage *stage = &stages[i];
+        const struct gpu_pipeline_step *stage = &stages[i];
         VkResult r = acquire_pipeline(d, stage->image.image, stage->image.bytes, stage->launch.entry, &batch->pipelines[i]);
         if (r != VK_SUCCESS) return r;
         layouts[i] = batch->pipelines[i]->set_layout;
@@ -2305,13 +2476,12 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_map_
         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
     struct gpu_buffer *input = s->input;
     for (unsigned i = 0; i < batch->count; ++i) {
-        const struct gpu_map_stage *stage = &stages[i];
+        const struct gpu_pipeline_step *stage = &stages[i];
         if (i) d->api.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &between, 0, NULL, 0, NULL);
         struct gpu_buffer *output = i + 1 == batch->count ? s->output : batch->scratch[i % 2];
         struct gpu_buffer *buffers[3] = {input, output, input};
-        const unsigned long bytes[3] = {count * stage->image.input_bytes, count * stage->image.output_bytes,
-            count * stage->image.input_bytes};
+        const unsigned long bytes[3] = {stage->input_bytes, stage->output_bytes, stage->input_bytes};
         write_dispatch_descriptors(d, sets[i], buffers, bytes);
         bind_dispatch(d, command, batch->pipelines[i], sets[i], stage->push, stage->push_bytes);
         d->api.CmdDispatch(command, stage->launch.x, stage->launch.y, 1);
@@ -2330,20 +2500,44 @@ static VkResult record_map_batch(struct gpu_submission *s, const struct gpu_map_
     return r;
 }
 
-static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_map_stage *stages, unsigned long count) {
-    if (!count && !s->predecessor) {
+static long prepare_pipeline_scratch(struct gpu_submission *s, const struct gpu_pipeline_recording *plan,
+                                     const struct gpu_pipeline_recording *fallback) {
+    if (!plan->count) return 0;
+    s->batch = calloc(1, sizeof(*s->batch));
+    if (!s->batch) return -ENOMEM;
+    s->batch->count = plan->count;
+    unsigned long bytes[2] = {plan->scratch[0], plan->scratch[1]};
+    /* Both plans fit the already allocated scratch if optional recording
+     * fails after an arena output is reserved. */
+    for (unsigned i = 0; i < 2; ++i)
+        if (bytes[i] < fallback->scratch[i]) bytes[i] = fallback->scratch[i];
+    return acquire_batch_scratch(s, bytes);
+}
+
+static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_pipeline_recording *plan,
+                              const struct gpu_pipeline_recording *fallback, struct gpu_pipeline_policy *policy) {
+    if (!plan->count && !s->predecessor) {
         submission_detach(s, 0, 0);
         s->done = 1;
         return (long)(uintptr_t)s;
     }
     long result;
-    if (count) {
-        VkResult r = record_map_batch(s, stages, count);
+    if (plan->count) {
+        VkResult r = record_map_batch(s, plan->steps);
+        if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST && plan != fallback && !atomic_load(&s->device->terminal)) {
+            execution_finish_preparation(s, 0);
+            recording_destroy(s->device, &s->recording);
+            s->recording = (struct gpu_recording){0};
+            release_batch_pipelines(s);
+            s->batch->count = fallback->count;
+            r = record_map_batch(s, fallback->steps);
+        }
         if (r != VK_SUCCESS) {
             if (r == VK_ERROR_DEVICE_LOST) device_mark_lost(s->device);
             result = gpu_error(r);
             goto fail;
         }
+        pipeline_note_creation(s, policy);
     }
     struct gpu_completion_worker *worker = NULL;
     int follows_pending = submission_follow_pending(s);
@@ -2352,61 +2546,62 @@ static long enqueue_map_batch(struct gpu_submission *s, const struct gpu_map_sta
         int status = acquire_completion_worker(s->device, &worker);
         if (status) { result = status == EAGAIN ? -ENOMEM : -status; goto fail; }
     }
-    return submission_enqueue(s, worker, follows_pending, count != 0);
+    execution_finish_preparation(s, 1);
+    return submission_enqueue(s, worker, follows_pending, plan->count != 0);
 fail:
     submission_detach(s, 0, 0);
     submission_release(s);
     return result;
 }
 
-long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
-                         unsigned long stages_at, unsigned long stage_count, unsigned long count) {
-    if (!output || !stages_at || stages_at % sizeof(unsigned long) || !stage_count ||
-        stage_count > LINEA_GPU_MAP_BATCH_LIMIT || count > UINT32_MAX || count > ULONG_MAX / 8) return -EINVAL;
-    const unsigned long (*words)[3] = (const unsigned long (*)[3])(uintptr_t)stages_at;
+static long submit_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
+                                  const struct gpu_pipeline_stage *stages, unsigned long stage_count, unsigned long count) {
     struct gpu_buffer *a = (struct gpu_buffer *)(uintptr_t)input;
     struct gpu_device *d = a->device;
     struct gpu_submission *prior = (struct gpu_submission *)(uintptr_t)predecessor;
     if (prior && prior->device != d) return -EINVAL;
-    struct gpu_map_stage stages[LINEA_GPU_MAP_BATCH_LIMIT] = {0};
-    unsigned long scratch[2] = {0};
-    unsigned long previous_width = 0;
-    for (unsigned i = 0; i < stage_count; ++i) {
-        long result = select_map_stage(d, words[i], count, &stages[i]);
-        if (result < 0) return result;
-        const struct gpu_kernel_selection *image = &stages[i].image;
-        if (i ? previous_width != image->input_bytes :
-            (count > a->bytes / image->input_bytes || a->offset % image->input_bytes)) return -EINVAL;
-        previous_width = image->output_bytes;
-        const unsigned long bytes = count * previous_width;
-        if (i + 1 < stage_count && bytes > scratch[i % 2]) scratch[i % 2] = bytes;
+    struct gpu_pipeline_recording ordinary = {0}, materialized = {0};
+    long result = plan_pipeline(a, stages, stage_count, count, 0, &ordinary);
+    if (result == -E2BIG) return -EAGAIN;
+    if (result < 0) return result;
+    if (ordinary.alternative_entries) {
+        result = plan_pipeline(a, stages, stage_count, count, 1, &materialized);
+        if (result == -E2BIG || result == -EOVERFLOW || result == -ENODEV || result == -EINVAL) materialized.count = 0;
+        else if (result < 0) return result;
     }
+    const int single_map = stage_count == 1 && ordinary.count == 1 && stages[0].kind != pipeline_reduce;
+    struct gpu_pipeline_policy *policy = NULL;
     struct gpu_submission *s = NULL;
-    long result;
-    if (stage_count > 1) {
+    const struct gpu_pipeline_recording *selected = &ordinary;
+    if (!single_map) {
         long reserved = submission_begin(d, prior);
         if (reserved < 0) return reserved == -EAGAIN ? -ENOMEM : reserved;
         s = (struct gpu_submission *)(uintptr_t)reserved;
-        if (count) {
-            s->batch = calloc(1, sizeof(*s->batch));
-            if (!s->batch) { result = -ENOMEM; goto abandon; }
-            s->batch->count = (unsigned)stage_count;
-            /* A smaller batch can retry a scratch refusal without acquiring
-             * an arena view. An arena reservation cannot be rolled back. */
-            result = acquire_batch_scratch(s, scratch);
-            if (result < 0) goto abandon;
+        if (materialized.count) {
+            unsigned choice = 0;
+            policy = pipeline_policy_begin(s, stages, stage_count, count, &ordinary, &materialized, &choice);
+            if (choice) selected = &materialized;
         }
+        result = prepare_pipeline_scratch(s, selected, &ordinary);
+        if (result < 0 && selected != &ordinary && !atomic_load(&d->terminal)) {
+            execution_finish_preparation(s, 0);
+            discard_map_batch(s);
+            selected = &ordinary;
+            result = prepare_pipeline_scratch(s, selected, &ordinary);
+        }
+        if (result < 0) goto abandon;
     }
-    long allocated = linea_gpu_result_buffer_sized_like(input, count * previous_width);
+    long allocated = linea_gpu_result_buffer_sized_like(input, ordinary.output_bytes);
     if (allocated < 0) { result = allocated; goto abandon; }
     const unsigned long buffer = (unsigned long)allocated;
     if (s) {
         result = submission_attach(s, a, (struct gpu_buffer *)(uintptr_t)buffer, a);
         if (result < 0) submission_discard_unattached(s);
-        else result = enqueue_map_batch(s, stages, count);
+        else result = enqueue_map_batch(s, selected, &ordinary, policy);
     } else {
-        result = words[0][1] ? submit_uniform(input, buffer, stages[0].image, count, words[0][2], prior) :
-            submit_map(input, buffer, stages[0].image, count, prior);
+        const struct gpu_kernel_selection image = ordinary.steps[0].image;
+        result = stages[0].kind == pipeline_uniform ? submit_uniform(input, buffer, image, count, stages[0].scalar_bits, prior) :
+            submit_map(input, buffer, image, count, prior);
     }
     if (result < 0) {
         linea_gpu_buffer_drop(buffer);
@@ -2418,6 +2613,26 @@ long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigne
 abandon:
     if (s) submission_discard_unattached(s);
     return result;
+}
+
+static int valid_pipeline_arguments(const unsigned long *output, unsigned long stages_at,
+                                    unsigned long stage_count, unsigned long count) {
+    return output && stages_at && stages_at % sizeof(unsigned long) == 0 && stage_count &&
+        stage_count <= LINEA_GPU_PIPELINE_BATCH_LIMIT && count <= UINT32_MAX && count <= ULONG_MAX / 8;
+}
+
+long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
+                              unsigned long stages_at, unsigned long stage_count, unsigned long count) {
+    if (!valid_pipeline_arguments(output, stages_at, stage_count, count)) return -EINVAL;
+    const unsigned long (*words)[9] = (const unsigned long (*)[9])(uintptr_t)stages_at;
+    struct gpu_pipeline_stage stages[LINEA_GPU_PIPELINE_BATCH_LIMIT] = {0};
+    for (unsigned i = 0; i < stage_count; ++i) {
+        const unsigned long *stage = words[i];
+        if (stage[0] > pipeline_reduce || stage[3] || stage[4] || stage[5] || stage[6] ||
+            (!!stage[7] != !!stage[8]) || (stage[0] != pipeline_reduce && stage[7])) return -EINVAL;
+        stages[i] = (struct gpu_pipeline_stage){ (enum gpu_pipeline_kind)stage[0], stage[1], stage[2], stage[7], stage[8] };
+    }
+    return submit_pipeline_batch(predecessor, input, output, stages, stage_count, count);
 }
 
 static long submit_zip(unsigned long left, unsigned long right, unsigned long output,

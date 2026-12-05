@@ -1,0 +1,53 @@
+import std.gpu
+import std.mem
+
+fn shift(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn weight(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn subtract(left: Float32, right: Float32) -> Float32 {
+    left - right
+}
+
+fn bits(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn qualify(device: gpu.Device, source: mem.Slice[Float32], seed: Float32) -> Result[Bool, gpu.GpuError] {
+    defer let input = device.upload(source, [source.length()])?
+    defer let mapped = gpu.map(input, shift)?
+    defer let reference = gpu.reduce_map(mapped, seed, weight, subtract)?
+    defer let wanted = gpu.download(reference)?
+    // Reuse the same plan shape long enough to exercise calibration as well
+    // as the first-use path. The map after the reduction sees one element.
+    for _ in UInt64(0)..16 {
+        let plan = gpu.prepare_map(input, shift)?.then_reduce_map(seed, weight, subtract)?.then_map(bits)?
+        defer let actual = plan.submit()?.wait()?
+        defer let found = gpu.download(actual)?
+        if found.length() != 1 || wanted.length() != 1 || found[0] != wanted[0].to_bits() {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    let data = [Float32(16777216.0), 1.0, -16777216.0, 3.0, -0.0, Float32.from_bits(1)]
+    let empty: [Float32; 0] = []
+    if !qualify(device, data.as_slice(), 1.0)? || !qualify(device, empty.as_slice(), Float32.from_bits(2139095041))? {
+        return .Ok(1)
+    }
+    defer let large = mem.Vec.filled(65539, Float32(0.5)).unwrap()
+    .Ok(
+        if qualify(device, large.as_slice(), -0.0)? {
+            0
+        } else {
+            2
+        },
+    )
+}

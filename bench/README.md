@@ -76,6 +76,13 @@ zig-out/bin/linea build -O3 bench/gpu_deferred.lin -o /tmp/linea-gpu-deferred
 /tmp/linea-gpu-deferred > /tmp/linea-gpu-deferred.csv
 ```
 
+`bench/gpu_deferred_reduce.lin` runs the same prefix map and ordered
+reduction through three paths. The CSV records an eager dependent fused
+reduction as path 0, explicit dependent materialization as path 1, and
+deferred planning as path 2. Warmups include all three paths, so this
+compares warmed pipelines. The probe validates the scalar result after
+timing.
+
 For a new run, `bench/capture.zig` records this provenance automatically
 from an explicit JSON build manifest. It runs the existing executable with the
 arguments after `--`, without a shell or any workload changes. All paths in the

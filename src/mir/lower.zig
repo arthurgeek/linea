@@ -464,6 +464,11 @@ pub fn lower(
         for (statics) |held| gpa.free(held.parts);
         gpa.free(statics);
     }
+    const gpu_map_reduce_wrappers: []const DeclId = if (gpu_map_reduce_typed_decl == .none)
+        &.{}
+    else
+        try gpuReductionWrappers(gpa, program);
+    errdefer gpa.free(gpu_map_reduce_wrappers);
     const functions = try lowered.toOwnedSlice(gpa);
     // The backend retains source text only. Expanded virtual files collapse
     // through declaration origins before crossing the MIR boundary.
@@ -480,11 +485,7 @@ pub fn lower(
         .gpu_binary_typed_decl = gpu_binary_typed_decl,
         .gpu_matmul_map_typed_decl = gpu_matmul_map_typed_decl,
         .gpu_map_reduce_typed_decl = gpu_map_reduce_typed_decl,
-        .gpu_map_reduce_wrappers = .{
-            program.libraryDeclIn("mem", "gpu_map_reduce_typed") orelse .none,
-            program.libraryDeclIn("gpu", "reduce_map") orelse .none,
-            program.libraryDeclIn("gpu", "then_reduce_map") orelse .none,
-        },
+        .gpu_map_reduce_wrappers = gpu_map_reduce_wrappers,
         .gpu_matmul_function = functionIfReached(instances, library.raw.gpu_matmul_function),
         .gpu_function_f64 = functionIfReached(instances, library.raw.gpu_function_f64),
         .gpu_reduce_function_f64 = functionIfReached(instances, library.raw.gpu_reduce_function_f64),
@@ -509,6 +510,29 @@ pub fn lower(
             .poison,
         .entry = entry,
     };
+}
+
+/// The mem adapter is visited before the public reduction wrappers that
+/// call it. Pending and deferred plans both declare a then_reduce_map member.
+fn gpuReductionWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram) ![]const DeclId {
+    var declarations: std.ArrayList(DeclId) = .empty;
+    errdefer declarations.deinit(gpa);
+    if (program.libraryDeclIn("mem", "gpu_map_reduce_typed")) |declaration|
+        try declarations.append(gpa, declaration);
+    const source = program.source;
+    for (source.modules) |module| {
+        if (!module.library or !std.mem.eql(u8, module.name, "gpu")) continue;
+        for (module.decls.start..module.decls.end) |i| {
+            const declaration = DeclId.at(@intCast(i));
+            const token = source.ast.declName(declaration);
+            if (token == .none) continue;
+            const name = source.ast.tokenText(token);
+            if (std.mem.eql(u8, name, "reduce_map") or std.mem.eql(u8, name, "then_reduce_map"))
+                try declarations.append(gpa, declaration);
+        }
+        break;
+    }
+    return declarations.toOwnedSlice(gpa);
 }
 
 /// A constant at the erased type it is laid out at.

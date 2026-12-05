@@ -466,14 +466,15 @@ Call `wait()` on the final pending value to take the finished tensor in the
 original input's allocation domain. A failure in an earlier submission reaches
 the final result even when a later fence completes.
 
-Use `gpu.prepare_map(input, body)` to describe a chain of maps before
-submitting any device work. Each `plan.then_map(body)` takes the previous plan
-and adds a stage. `plan.submit()` takes the final plan and returns a pending
-result. The runtime can record multiple stages together and reuse private
-storage for intermediate tensors. The input remains borrowed until the plan
-is submitted or released. The `prepare_map_in` form takes a host allocator
-for the stage descriptions. Those descriptions are released by `submit()`,
-so the allocator can be reclaimed while the device is still running.
+Use `gpu.prepare_map(input, body)` to start describing a computation before
+submitting device work. `plan.then_map(body)` appends a map.
+`plan.then_reduce_map(initial, map, combine)` appends an ordered reduction.
+It yields a scalar that another map can read. `plan.submit()` takes the
+final plan and returns a pending result. The runtime can record multiple
+stages together and reuse private storage for intermediate tensors. The
+input remains borrowed until the plan is submitted or released. The
+`prepare_map_in` form takes a host allocator for the descriptions. It can be
+reclaimed after `submit()` returns.
 
 ## Errors and verification
 

@@ -1,0 +1,59 @@
+import std.bench
+import std.gpu
+import std.io
+import std.mem
+import std.time
+
+fn shift(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn transform(value: Float32) -> Float32 {
+    value * 2.0 + 1.0
+}
+
+fn identity(value: Float32) -> Float32 {
+    value
+}
+
+fn combine(left: Float32, right: Float32) -> Float32 {
+    left + right
+}
+
+fn compare(device: gpu.Device, length: UInt64) -> Bool {
+    defer let values = mem.Vec.filled(length, Float32(0.5)).unwrap()
+    defer let source = device.upload(values.as_slice(), [length]).unwrap()
+    let schedule = bench.Schedule.new(warmups: 40, repetitions: 1, samples: 21, cases: 3).unwrap()
+    for round in UInt64(0)..schedule.rounds() {
+        for turn in UInt64(0)..schedule.cases() {
+            let mode = schedule.case_at(round, turn).unwrap()
+            let start = time.Instant.now()
+            let pending = match mode {
+                0 => gpu.submit_map(source, shift).unwrap().then_reduce_map(0.0, transform, combine).unwrap(),
+                1 => gpu.submit_map(source, shift).unwrap().then_map(transform).unwrap().then_reduce_map(0.0, identity, combine).unwrap(),
+                _ => gpu.prepare_map(source, shift).unwrap().then_reduce_map(0.0, transform, combine).unwrap().submit().unwrap(),
+            }
+            defer let result = pending.wait().unwrap()
+            let nanoseconds = start.elapsed().nanoseconds()
+            defer let bits = gpu.download(result).unwrap()
+            if bits.length() != 1 || bits[0].to_bits() != Float32(length * 4).to_bits() {
+                return false
+            }
+            if schedule.sample_index(round).is_some() {
+                io.println("{length},{mode},{round},{nanoseconds}").unwrap()
+            }
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    io.println("elements,path,trial,nanoseconds").unwrap()
+    for length in [UInt64(73), 65539, 1048576] {
+        if !compare(device, length) {
+            return 1
+        }
+    }
+    0
+}

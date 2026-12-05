@@ -289,7 +289,7 @@ static void VKAPI_CALL fake_CmdPipelineBarrier(VkCommandBuffer commandBuffer, Vk
     REQUIRE(!dependencyFlags && memoryBarrierCount == 1 && !bufferMemoryBarrierCount && !imageMemoryBarrierCount);
     struct object *command = &state.objects[ID(commandBuffer)];
     unsigned barrier = command->barriers++;
-    REQUIRE(barrier < (state.map_batch ? LINEA_GPU_MAP_BATCH_LIMIT + 1u : (command->indirect_buffer ? 4u : 2u)));
+    REQUIRE(barrier < (state.map_batch ? LINEA_GPU_PIPELINE_BATCH_LIMIT + 1u : (command->indirect_buffer ? 4u : 2u)));
     if (barrier == 0) {
         REQUIRE(srcStageMask == (VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT));
         REQUIRE(dstStageMask == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -338,9 +338,10 @@ static void VKAPI_CALL fake_CmdPushConstants(VkCommandBuffer commandBuffer, VkPi
 }
 static void record_dispatch(struct object *command) {
     unsigned i = command->dispatch_count++;
-    REQUIRE(i < (state.map_batch ? LINEA_GPU_MAP_BATCH_LIMIT : 3u) && command->pipeline && command->bound);
+    REQUIRE(i < (state.map_batch ? LINEA_GPU_PIPELINE_BATCH_LIMIT : 3u) && command->pipeline && command->bound);
     command->dispatch_pipelines[i] = command->pipeline;
     command->dispatch_sets[i] = command->bound;
+    if (state.inspect_pipeline) command->dispatch_elements[i] = state.push_words[0];
 }
 static void VKAPI_CALL fake_CmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, const void *data) {
     struct object *command = &state.objects[ID(cmd)];
@@ -356,7 +357,11 @@ static void VKAPI_CALL fake_CmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer buffer
 static void VKAPI_CALL fake_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) {
     struct object *command = &state.objects[ID(commandBuffer)];
     REQUIRE(command->barriers == (state.map_batch ? command->dispatch_count + 1 : (command->indirect_buffer ? 2u : 1u)));
-    REQUIRE(groupCountX == state.dispatched_x && groupCountY == state.dispatched_y && groupCountZ == 1);
+    if (state.inspect_pipeline) {
+        REQUIRE(groupCountY == 1 && groupCountZ == 1 && command->dispatch_count < LINEA_GPU_PIPELINE_BATCH_LIMIT);
+        command->dispatch_groups[command->dispatch_count] = groupCountX;
+    }
+    else REQUIRE(groupCountX == state.dispatched_x && groupCountY == state.dispatched_y && groupCountZ == 1);
     lock_state(); state.launched_width = state.objects[command->pipeline].local_width; unlock_state();
     if (command->indirect_buffer) {
         struct object *set = &state.objects[command->bound];
@@ -452,10 +457,12 @@ static VkResult VKAPI_CALL fake_QueueSubmit(VkQueue queue, uint32_t submitCount,
     completion->bound = ID(*pSubmits->pCommandBuffers);
     pending_resources(ID(fence), 1);
     if (state.host_active) state.submit_host_overlap = 1;
+    const struct object *command = &state.objects[completion->bound];
+    if (state.inspect_pipeline) state.pipeline_dispatches = command->dispatch_count;
     if (state.plan_clock) {
-        const struct object *command = &state.objects[completion->bound];
         const unsigned width = state.objects[command->pipeline].local_width;
         if (state.local_ns[0]) state.plan_clock += state.local_ns[width == 32 ? 1 : (width == 128 ? 2 : 0)];
+        else if (state.inspect_pipeline) state.plan_clock += command->dispatch_count > 1 ? state.classified_ns : state.regular_ns;
         else state.plan_clock += command->indirect_buffer ? state.classified_ns : state.regular_ns;
     }
     ++state.queue_submits;

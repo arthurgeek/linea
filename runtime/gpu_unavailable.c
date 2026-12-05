@@ -103,7 +103,7 @@ long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kern
     return -ENODEV;
 }
 
-long linea_gpu_map_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
+long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
                          unsigned long stages_at, unsigned long stage_count, unsigned long count) {
     (void)predecessor;
     (void)input;
