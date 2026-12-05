@@ -4316,3 +4316,89 @@ medians of process medians.
 The deferred description keeps the two axis pipelines until submission.
 Each branch can batch its maps. The Cartesian join depends on both branch
 results, and the final encoding reads the joined matrix.
+
+### Review retest with the original C++ and Metal controls
+
+The M1 Pro retest used the production code at `cafd452f`, eight CPU
+workers, 1920 × 1536 pixels, 64 iterations, the same palette and the same
+per-point analytic shortcut. The runs omitted whole-viewport and periodic
+shortcuts from the offscreen comparison. The original C++ reference was
+rebuilt against SDL 3.4.12 with Metal safe math and separate rounding.
+Four paired process runs alternated which implementation went first.
+Each SIMD path checked all 21 measured frames per viewport against the
+scalar renderer. All 8,232 measured SIMD frames matched. The Linea Vulkan,
+native Metal and original C++ SIMD frame hashes agreed in every
+viewport and process pair. The table gives medians of process medians in
+milliseconds. Offscreen timing excludes texture upload and presentation.
+
+| Viewport | Linea GPU | Metal shared RGBA | Linea SIMD, 96 ranges | Original C++ SIMD | NEON 1 packet, 96 ranges | NEON 2 packets, 96 ranges | NEON 4 packets, 96 ranges | Linea direct writes, 96 ranges |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reset | 0.998 | 0.587 | 2.829 | 1.835 | 2.625 | 1.990 | 1.700 | 2.406 |
+| Boundary 4× | 1.010 | 0.771 | 2.556 | 1.800 | 2.589 | 1.849 | 1.497 | 2.217 |
+| Boundary 16× | 1.053 | 0.637 | 3.406 | 3.181 | 4.909 | 3.243 | 2.469 | 3.027 |
+| Boundary 100× | 1.454 | 1.098 | 6.184 | 7.307 | 12.308 | 7.723 | 5.463 | 5.784 |
+| Boundary 2,400× | 2.029 | 1.761 | 9.976 | 13.447 | 23.029 | 14.269 | 9.605 | 9.560 |
+| Interior 2,400× | 0.849 | 0.450 | 1.567 | 0.419 | 0.384 | 0.382 | 0.365 | 1.348 |
+| Exterior 2,400× | 0.893 | 0.677 | 2.175 | 0.624 | 0.831 | 0.788 | 0.800 | 1.714 |
+
+The [SIMD probe](../bench/mandelbrot_neon.lin) also measured the eight-range
+variants. Dynamic direct writes at eight ranges took 0.845 ms for the
+interior and 1.576 ms for the exterior. The optimized LLVM contains
+a bounded dynamic loop and a separate scalar remainder for the checked
+borrowed writes. Both the full and partial tile paths issue a 16-word
+vector store in the packet loop. In AArch64 assembly the dynamic loop
+loads the palette lanes individually and stores the resulting 64 bytes
+to the row view through two paired NEON stores. The production tile
+producer still emits an intermediate 1,024-byte copy in its optimized
+row function. The direct-write numbers describe the isolated probe.
+
+In three separate paired trials, the Metal control copied its shared
+output into a reused host allocation. The Linea probe separately timed
+dispatch through completion and download into a reused host allocation.
+All frame hashes matched again. This uses the same host result boundary
+for both paths and keeps the Metal copy outside its dispatch timer.
+
+| Viewport | Linea dispatch and wait | Linea download | Metal dispatch and wait | Median paired Linea overhead including copies | Range across pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reset | 0.886 ms | 0.256 ms | 0.545 ms | +16.3% | +13.5% to +33.6% |
+| Boundary 4× | 0.736 ms | 0.263 ms | 0.906 ms | −15.0% | −23.4% to +7.6% |
+| Boundary 16× | 0.809 ms | 0.263 ms | 0.675 ms | +10.7% | +10.4% to +12.2% |
+| Boundary 100× | 1.200 ms | 0.263 ms | 1.131 ms | +2.1% | +1.0% to +3.4% |
+| Boundary 2,400× | 1.763 ms | 0.264 ms | 1.788 ms | −2.6% | −2.9% to −1.6% |
+| Interior 2,400× | 0.592 ms | 0.272 ms | 0.457 ms | +8.9% | +8.3% to +40.6% |
+| Exterior 2,400× | 0.637 ms | 0.266 ms | 0.477 ms | +23.4% | +11.4% to +33.7% |
+
+The exterior keeps a dispatch-and-completion gap even with matching
+copies. The deepest boundary's paired generation samples favor Linea.
+These finite viewport comparisons leave the earlier exceptional-value
+qualification as a separate requirement.
+
+The SDL probe called the application's overlap renderer and recorded
+timestamps immediately after each successful presentation, checking the
+1920 × 1536 drawable and the requested synchronization setting. It
+counted 720 presentation intervals per viewport and setting after warmup.
+Across 10,080 measured intervals, rates were 119.926–120.018 FPS and p99
+intervals were 9.328–9.490 ms. At maximum-zoom boundary, the display
+presented 119.997 FPS with synchronization disabled and 120.005 FPS with
+it enabled. SDL reported a 120 Hz display in both runs.
+
+### Exact weighted cuts and fixed-range scheduling
+
+The partition probe repeated all 71,280 original cost cases at scale
+`UInt64.max / 32`. Every range matched and every peak scaled exactly.
+The exact proportional midpoint cut exceeded the exhaustive optimum in
+830 of 29,403 minimum-one cases, with a gap of at most two estimate units.
+It exceeded the optimum in 382 of 41,877 larger-minimum cases, with a
+gap of at most four units. The checked regression verifies that worker
+preparation failure preserves the balanced tree with a nonassociative
+combiner and writes each element exactly once.
+
+The structured CPU traversal already lets idle carriers steal eligible
+queued ranges. Claiming queued work cannot split a range after its
+callback starts. In the skewed checksum case with eight carriers, the
+heaviest of eight fixed ranges contains 1,048,576 updates, 7.59 times the
+ideal per-carrier work. With 32 fixed ranges the maximum is 262,144, or
+1.90 times ideal. The range callback sees the contents and extent of its
+view, and the ordered combiner can observe the reduction tree. Cheaper
+claiming for a fixed set of ranges can preserve both. Choosing different
+logical ranges automatically would require a contract for that change.
