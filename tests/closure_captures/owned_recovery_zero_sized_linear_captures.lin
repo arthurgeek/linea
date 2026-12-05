@@ -11,8 +11,11 @@ impl Token {
 }
 
 fn main() -> UInt8 {
-    let pair = [sink _first = Token {}, sink _second = Token {}] || {}
-    let { _first: first, _second: second } = pair.into_captures()
+    let pair = [sink captured_first = Token {}, sink captured_second = Token {}] || {
+        let _ = borrow captured_first
+        let _ = borrow captured_second
+    }
+    let { captured_first: first, captured_second: second } = pair.into_captures()
     first.settle()
     second.settle()
 

@@ -31,6 +31,6 @@ where L.Entry: Discardable {
 
 fn main() -> UInt8 {
     let first = tally(Desk[Shop] { claim = Claim[Shop] { entry = 7 } }, 0)
-    let _printed = io.println("desks dropped: {first}")
+    match io.println("desks dropped: {first}") { _ => {} }
     first
 }

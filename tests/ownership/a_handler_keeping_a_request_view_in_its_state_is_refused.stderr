@@ -1,7 +1,7 @@
 error[O-Escapes]: this boundary carries an observation from an owner its signature does not permit
-  --> tests/ownership/a_handler_keeping_a_request_view_in_its_state_is_refused.lin:11:21
+  --> tests/ownership/a_handler_keeping_a_request_view_in_its_state_is_refused.lin:12:21
    |
-11 |         self.path = request.path()
+12 |         self.path = request.path()
    |                     ^^^^^^^^^^^^^^ escape observations only from the signature's declared sources
    |
    = help: `serve_http` implements `http.Handler`, whose signature does not permit `where borrows(self, _body), carries(request), retains(_body: _body), retains(self: request)`, so it cannot be added here: keep only what that signature permits

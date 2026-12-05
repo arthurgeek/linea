@@ -44,6 +44,6 @@ fn desk(entry: UInt8) -> Desk[Shop] {
 
 fn main() -> UInt8 {
     let total = close(desk(8), tally(desk(7), 0))
-    let _printed = io.println("desks dropped: {total}")
+    match io.println("desks dropped: {total}") { _ => {} }
     total
 }

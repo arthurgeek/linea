@@ -72,5 +72,5 @@ fn main() -> UInt8 {
     let value: A30[UInt8] = .{}
     let other: A30[UInt8] = .{}
     let one: UInt8 = 1
-    width(value) + after(one, .{}) + within(.None, one) + apply(other, |_v| 1) + produce(give) + produce(|| give())
+    width(value) + after(one, .{}) + within(.None, one) + apply(other, |_| 1) + produce(give) + produce(|| give())
 }

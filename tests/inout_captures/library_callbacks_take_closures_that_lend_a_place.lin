@@ -117,7 +117,7 @@ fn main() -> Result[UInt8, io.IoError] {
             held.release()
             .Ok(())
         },
-        inout [inout judged] |_error| {
+        inout [inout judged] |_| {
             judged += 1
             true
         },

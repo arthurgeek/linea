@@ -20,7 +20,7 @@ fn main() -> UInt8 {
     exchange.release()
     match answered {
         Ok(response) => {
-            let _printed = io.println("{response.status().code()}")
+            match io.println("{response.status().code()}") { _ => {} }
             0
         },
         Err(_) => 1,

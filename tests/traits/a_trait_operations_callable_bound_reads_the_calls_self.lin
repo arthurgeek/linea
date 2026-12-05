@@ -39,7 +39,7 @@ fn tenths(sink litres: UInt16) -> UInt32 {
 
 // A generic receiver reads the bound at the type parameter.
 fn counted[G: Gauge](gauge: G) -> UInt8 where G.Reading: Discardable {
-    gauge.reading_as(|sink _reading| UInt8(1))
+    gauge.reading_as(|sink _| UInt8(1))
 }
 
 fn main() -> UInt8 {

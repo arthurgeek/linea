@@ -53,7 +53,8 @@ struct Log {
 }
 
 impl Journal for Log {
-    fn write_str(inout self: Log, _s: Str) -> Result[(), Str] {
+    fn write_str(inout self: Log, s: Str) -> Result[(), Str] {
+        let _ = borrow s
         self.lines = self.lines + 1
         return .Ok({})
     }
@@ -62,7 +63,8 @@ impl Journal for Log {
 impl Writer for Log {
     type Error = Str
 
-    fn write_str(inout self: Log, _s: Str) -> Result[(), Str] {
+    fn write_str(inout self: Log, s: Str) -> Result[(), Str] {
+        let _ = borrow s
         self.lines = self.lines + 2
         return .Ok({})
     }

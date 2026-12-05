@@ -4,7 +4,8 @@ let done: Result[(), UInt8] = .Ok({})
 
 let kept: Option[()] = .Some({})
 
-fn settle(_value: Option[()] = .Some({})) -> UInt8 {
+fn settle(value: Option[()] = .Some({})) -> UInt8 {
+    let _ = borrow value
     0
 }
 

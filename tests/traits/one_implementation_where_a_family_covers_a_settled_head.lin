@@ -12,13 +12,17 @@ struct Holder[T] {
 }
 
 impl[T] Give[T] for Holder[T] {
-    fn give(_self: Self, _u: T) -> UInt8 {
+    fn give(self: Self, u: T) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow u
         5
     }
 }
 
 impl Give[UInt8] for Holder[UInt8] {
-    fn give(_self: Holder[UInt8], _u: UInt8) -> UInt8 {
+    fn give(self: Holder[UInt8], u: UInt8) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow u
         9
     }
 }

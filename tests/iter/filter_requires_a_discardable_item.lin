@@ -10,7 +10,8 @@ struct Tokens {
 impl Iterator for Tokens {
     type Item = Token
 
-    fn next(inout _self: Tokens) -> Option[Token] {
+    fn next(inout self: Tokens) -> Option[Token] {
+        let _ = borrow self
         .None
     }
 }

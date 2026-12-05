@@ -17,13 +17,17 @@ struct Holder[T] {
 }
 
 impl[T] Give[Pair[T, T]] for Holder[T] {
-    fn give(_self: Self, _u: Pair[T, T]) -> UInt8 {
+    fn give(self: Self, u: Pair[T, T]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow u
         4
     }
 }
 
 impl[T] Give[Pair[T, Bool]] for Holder[T] {
-    fn give(_self: Self, _u: Pair[T, Bool]) -> UInt8 {
+    fn give(self: Self, u: Pair[T, Bool]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow u
         7
     }
 }

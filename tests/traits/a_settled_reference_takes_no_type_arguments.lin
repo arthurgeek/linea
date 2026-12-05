@@ -14,7 +14,8 @@ struct Scale {
 impl Measure for Scale {
     type Item = UInt8
 
-    fn of(_self: Scale) -> Self.Item {
+    fn of(self: Scale) -> Self.Item {
+        let _ = borrow self
         7
     }
 }

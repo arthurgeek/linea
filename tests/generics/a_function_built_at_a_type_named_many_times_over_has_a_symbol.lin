@@ -46,8 +46,8 @@ fn other[U](sink x: U) -> U {
 fn main() -> UInt8 {
     let value: A30[UInt8] = .{}
     let narrow: A30[Bool] = .{}
-    let _kept = same(value)
+    let kept = same(value)
     let _ = same(narrow)
-    let _ = other(_kept)
+    let _ = other(kept)
     3
 }

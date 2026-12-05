@@ -23,7 +23,8 @@ impl Elem for Thing {
 impl Holder for Box {
     type Iter = Thing
 
-    fn get(_self: Box) -> Self.Iter {
+    fn get(self: Box) -> Self.Iter {
+        let _ = borrow self
         .{ n = 7 }
     }
 }

@@ -17,7 +17,7 @@ fn through_elements(owner: Item) -> [borrow Item; 1] where borrows(owner) {
 fn through_capture(first: Item, second: Item) -> [borrow Item; 1] where borrows(first, second) {
     let items = [borrow first]
     let selected = borrow second
-    items.map([sink selected] |_value| copy(selected))
+    items.map([sink selected] |_| copy(selected))
 }
 
 fn main() -> UInt8 {

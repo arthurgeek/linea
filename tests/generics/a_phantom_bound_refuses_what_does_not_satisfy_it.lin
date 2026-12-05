@@ -20,7 +20,8 @@ enum Upstream {
 }
 
 impl Source for Upstream {
-    fn label(_self: Upstream) -> UInt8 {
+    fn label(self: Upstream) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
@@ -31,7 +32,8 @@ struct Held[phantom A: Source] {
 
 // Written in a signature, which is where a reader meets a type they cannot
 // have. Nothing is constructed: what is refused is the type itself.
-fn _refused(_h: Held[UInt8]) -> UInt64 {
+fn _refused(h: Held[UInt8]) -> UInt64 {
+    let _ = borrow h
     0
 }
 

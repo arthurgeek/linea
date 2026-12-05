@@ -13,13 +13,16 @@ struct Board {
 }
 
 impl Lookup[Bool] for Board {
-    fn at(_self: Board, _i: Bool) -> UInt8 {
+    fn at(self: Board, i: Bool) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow i
         1
     }
 }
 
 impl Fancy for Board {
-    fn tag(_self: Board) -> UInt8 {
+    fn tag(self: Board) -> UInt8 {
+        let _ = borrow self
         7
     }
 }

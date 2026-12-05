@@ -29,7 +29,8 @@ impl[P: Allocator, H: http.Handler[App, P]] http.Handler[App, P] for Counted[H] 
     }
 }
 
-fn number[P: Allocator](inout app: App, request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn number[P: Allocator](inout app: App, request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     http.text(request, "request {app.requests}")
 }
 

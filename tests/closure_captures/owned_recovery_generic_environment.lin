@@ -2,8 +2,10 @@
 struct Key { id: UInt8 }
 
 fn recover[T](sink item: T) -> T {
-    let callback = [sink _item = item] || {}
-    let { _item: recovered } = callback.into_captures()
+    let callback = [sink captured_item = item] || {
+        let _ = borrow captured_item
+    }
+    let { captured_item: recovered } = callback.into_captures()
     recovered
 }
 

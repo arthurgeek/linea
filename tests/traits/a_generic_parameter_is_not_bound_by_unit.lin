@@ -4,7 +4,8 @@ trait Value {
 }
 
 impl[T] Value for () {
-    fn value(_self: ()) -> UInt8 {
+    fn value(self: ()) -> UInt8 {
+        let _ = borrow self
         7
     }
 }

@@ -5,8 +5,11 @@ struct Marker {}
 struct Holder { marker: Marker, count: UInt8 }
 
 fn main() -> UInt8 {
-    let markers = [sink _a = Marker {}, sink _b = Marker {}] || {}
-    let { _a: first, _b: second } = markers.into_captures()
+    let markers = [sink captured_a = Marker {}, sink captured_b = Marker {}] || {
+        let _ = borrow captured_a
+        let _ = borrow captured_b
+    }
+    let { captured_a: first, captured_b: second } = markers.into_captures()
     let _ = first
     let _ = second
 

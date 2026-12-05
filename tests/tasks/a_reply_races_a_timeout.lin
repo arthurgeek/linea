@@ -28,7 +28,7 @@ enum Asked {
 fn ask_within(sink peer: Reply, limit: time.Duration) -> Asked {
     var waiting: task.WaitSet[Waited] = task.WaitSet.open()
     let answer = &waiting.received(peer, |sink ready| Waited.Answer(ready))
-    let timer = &waiting.after(limit, (), |sink _late| Waited.Late)
+    let timer = &waiting.after(limit, (), |sink _| Waited.Late)
     let asked = match &waiting.next() {
         Some(Answer(peer)) => {
             let _ = &waiting.take(timer)

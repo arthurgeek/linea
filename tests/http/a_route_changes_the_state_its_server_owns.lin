@@ -11,7 +11,8 @@ struct App {
     seen: Vec[UInt64, mem.SystemAllocator],
 }
 
-fn count[P: Allocator](inout app: App, request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn count[P: Allocator](inout app: App, request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     app.visits += 1
     let _pushed = &app.seen.push(app.visits)
     http.text(request, "visit {app.visits}")
@@ -36,7 +37,7 @@ fn main() -> UInt8 {
     let counted = &router.route_raw("GET /count", count)
     // A route that only reads the state takes it `inout` like every route,
     // and a lambda passes it on to `visits`, which reads it.
-    let listed = &router.route_raw("GET /seen", |inout app, request, inout _incoming| visits(app, request))
+    let listed = &router.route_raw("GET /seen", |inout app, request, inout _| visits(app, request))
     var server = http.with_state(App { visits = 0, seen = Vec.new() }, router)
     answer(&server, "/count")
     answer(&server, "/count")

@@ -5,13 +5,15 @@ trait Selected {
 struct Box[T] { value: T }
 
 default impl[T] Selected for T {
-    fn selected(_self: T) -> UInt8 {
+    fn selected(self: T) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl[T] Selected for Box[T] where Box[T]: Selected {
-    fn selected(_self: Box[T]) -> UInt8 {
+    fn selected(self: Box[T]) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

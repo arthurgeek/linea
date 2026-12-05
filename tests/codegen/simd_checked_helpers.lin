@@ -34,7 +34,7 @@ fn triple(value: Int64) -> Int64 {
 
 fn repeat(value: Int64, rounds: UInt64) -> Int64 {
     var current = value
-    for _index in UInt64(0)..rounds {
+    for _ in UInt64(0)..rounds {
         current = triple(current)
     }
     current
