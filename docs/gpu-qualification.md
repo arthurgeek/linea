@@ -3745,6 +3745,23 @@ where the work fell in the input. This probe and the renderer both show
 why a general granularity decision needs the cost of a job and the
 distribution of work across its partitions.
 
+### Cost-guided disjoint CPU traversal
+
+An offscreen 1920 × 1536 probe at `f0b60210` compared the production
+12-batch SIMD renderer, even row partitioning, and `task.reduce_view_costed`
+with either fresh or retained row estimates. All 680 timed frames matched the
+scalar packed pixels. With eight carriers, sampling 12 columns per row
+reduced the heaviest partition's measured recurrence-work proxy from
+1.350 to 1.047 times ideal at reset and from 1.130 to 1.057 at the detail
+viewport. Two samples per row increased those ratios to 1.596 and 1.783.
+
+Compiler qualification ran concurrently. At eight carriers on the detail
+viewport, the production median was 15.194 ms, the retained-estimate median
+was 18.814 ms, and the fresh-estimate median was 22.040 ms. Building the
+fresh estimates took a median 3.132 ms. Denser sampling improved the
+recurrence-work balance in these probes. Elapsed time still favored the
+production partitioner, which remains the renderer default.
+
 ### Deferred map batching
 
 On the M1 Pro with MoltenVK, `bench/gpu_deferred.lin` alternated
@@ -3766,6 +3783,13 @@ from a shared machine.
 The checked hardware fixture also covered a uniform map, heterogeneous
 results, empty input, a chain crossing the recording limit and reclamation
 of the host stage allocator before waiting for the device.
+
+A second paired comparison ran the same probe in baseline, pooled, pooled,
+baseline process order on the M1 Pro. For 73 elements and 1,024 stages, the
+two deferred baseline medians were 30.530 and 28.732 ms. Device-retained
+scratch gave 25.163 and 28.167 ms. For 65,539 elements and 16 stages, they
+were 1.357 and 1.313 ms before pooling and 0.876 and 0.853 ms with pooling.
+Other qualification ran concurrently with these exploratory measurements.
 
 ### Deferred reduction planning
 
