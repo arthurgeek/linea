@@ -13,6 +13,6 @@ impl Chooser for First {
 }
 
 fn main() -> UInt8 {
-    let _chosen = First {}.choose("a", "b")
+    let _ = First {}.choose("a", "b")
     0
 }

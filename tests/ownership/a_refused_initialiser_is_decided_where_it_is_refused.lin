@@ -11,7 +11,7 @@ fn make(row: UInt8) -> Ticket {
 }
 
 fn main() -> UInt8 {
-    let _made = make("one")
+    let _ = make("one")
     let choice: UInt8 = 2
     let _kept: Ticket = match choice {
         0 => Ticket.Seat(1),

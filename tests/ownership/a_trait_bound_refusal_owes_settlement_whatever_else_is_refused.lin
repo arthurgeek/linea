@@ -11,7 +11,8 @@ struct NeedsEq[R: cmp.Equatable] { value: R }
 struct Session { id: UInt64 }
 
 fn elsewhere() -> UInt8 {
-    let _copied: NeedsCopy[Session] = .{ value = Session { id = 2 } }
+    let copied: NeedsCopy[Session] = .{ value = Session { id = 2 } }
+    let _ = borrow copied
     0
 }
 

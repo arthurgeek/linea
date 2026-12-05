@@ -26,7 +26,7 @@ fn run[S, H: Handle[S]](inout state: S, handler: H) -> UInt64 {
 
 fn main() -> UInt8 {
     var state = ()
-    let _pair = run(&state, pair)
-    let _consume = run(&state, consume)
+    let _ = run(&state, pair)
+    let _ = run(&state, consume)
     0
 }

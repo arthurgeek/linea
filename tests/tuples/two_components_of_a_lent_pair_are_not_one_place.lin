@@ -10,7 +10,7 @@ fn main() -> UInt8 {
     for inout (left, right) in pairs {
         add_into(&left, &right)
     }
-    for inout (first, _second) in pairs {
+    for inout (first, _) in pairs {
         add_into(&first, &first)
     }
     pairs[0].0

@@ -3,6 +3,6 @@
 extern fn scale(f: Float32) -> Float32
 
 fn main() -> UInt8 {
-    let _s = scale(1.0)
+    let _ = scale(1.0)
     0
 }

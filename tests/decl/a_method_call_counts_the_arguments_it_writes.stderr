@@ -68,10 +68,10 @@ L  | pub fn to_stderr(minimum: Level) -> Logger[io.Descriptor, mem.SystemAllocat
    |
    = help: `to_stderr` uses the system allocator; use `to_stderr_in(allocator, …)` to choose the allocator
 error[T-Arity]: expected 2 argument(s), found 3
-  --> tests/decl/a_method_call_counts_the_arguments_it_writes.lin:34:48
+  --> tests/decl/a_method_call_counts_the_arguments_it_writes.lin:34:42
    |
-34 |     let _filled: Result[Vec[UInt8], mem.Oom] = Vec.filled(mem.system(), 2, UInt8(0))
-   |                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the wrong number of arguments
+34 |     let _: Result[Vec[UInt8], mem.Oom] = Vec.filled(mem.system(), 2, UInt8(0))
+   |                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the wrong number of arguments
   ::: std/mem/vec.lin
 L  |     pub fn filled(count: UInt64, value: T) -> Result[Self, Oom] where carries(.Ok: value) {
    |            ------ declared here

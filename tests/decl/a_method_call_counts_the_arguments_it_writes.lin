@@ -31,6 +31,6 @@ fn main() -> UInt8 {
     let _ = borrow parsed
     let logger = log.to_stderr(mem.system())
     let _ = borrow logger
-    let _filled: Result[Vec[UInt8], mem.Oom] = Vec.filled(mem.system(), 2, UInt8(0))
+    let _: Result[Vec[UInt8], mem.Oom] = Vec.filled(mem.system(), 2, UInt8(0))
     many + few + through
 }

@@ -5,8 +5,10 @@ fn main() -> UInt8 {
         Ok(reader) => reader,
         Err(_) => return 1,
     }
-    let _attempt = io.BufferedReader.read_raw_line_borrowed(&reader, max_bytes: 0)
+    let attempt = io.BufferedReader.read_raw_line_borrowed(&reader, max_bytes: 0)
+    let _ = borrow attempt
     let pending = reader.pending()
-    let _input = reader.abandon()
+    let input = reader.abandon()
+    let _ = borrow input
     return UInt8(pending.length())
 }

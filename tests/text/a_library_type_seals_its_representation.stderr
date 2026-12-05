@@ -1,8 +1,8 @@
 error[M-Opaque]: `Descriptor` is opaque outside `core`
   --> tests/text/a_library_type_seals_its_representation.lin:23:9
    |
-23 |     let Descriptor(_number) = out
-   |         ^^^^^^^^^^^^^^^^^^^ only its own module can take one apart
+23 |     let Descriptor(_) = out
+   |         ^^^^^^^^^^^^^ only its own module can take one apart
 error[M-Opaque]: `Failure` is opaque outside `testing`
   --> tests/text/a_library_type_seals_its_representation.lin:25:33
    |

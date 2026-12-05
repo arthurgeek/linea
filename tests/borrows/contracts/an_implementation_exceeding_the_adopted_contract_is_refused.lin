@@ -22,6 +22,6 @@ impl Handler for Greeter {
 
 fn main() -> UInt8 {
     let greeter = Greeter { motd = "hi" }
-    let _greeting = greeter.handle(Request { name = "world" })
+    let _ = greeter.handle(Request { name = "world" })
     0
 }

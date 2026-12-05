@@ -36,7 +36,7 @@ fn main() -> UInt8 {
     match annotated() {
         Some(a) => match as_an_argument() {
             Some(b) => match as_a_tail() {
-                Some(_c) => a + b,
+                Some(_) => a + b,
                 None => 0,
             },
             None => 0,

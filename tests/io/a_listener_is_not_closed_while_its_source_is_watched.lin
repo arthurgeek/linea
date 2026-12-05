@@ -27,7 +27,7 @@ fn main() -> UInt8 {
         Wait(source) => source,
     }
     var waiting: task.WaitSet[Watching] = task.WaitSet.open()
-    let _key = &waiting.readable(Watching { source }, |sink ready| ready).unwrap()
+    let _ = &waiting.readable(Watching { source }, |sink ready| ready).unwrap()
     listener.close().unwrap()
     waiting.close().finish().unwrap()
     0

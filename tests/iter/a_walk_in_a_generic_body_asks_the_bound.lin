@@ -2,7 +2,7 @@
 // A consuming walk must be able to abandon the iterator on an early exit.
 fn walk[S: Sequence](sink s: S) -> UInt8 {
     for _x in s {
-        let _q: UInt8 = 0
+        let _: UInt8 = 0
     }
     0
 }

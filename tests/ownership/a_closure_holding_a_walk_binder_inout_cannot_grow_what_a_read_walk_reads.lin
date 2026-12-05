@@ -6,11 +6,13 @@ fn main() -> UInt8 {
     var total: UInt64 = 0
     for inout list in held {
         for _ in 0..4 {
-            let _p = &list.push(3)
+            let p = &list.push(3)
+            let _ = borrow p
         }
         var grow = inout [inout list] || {
             for _ in 0..100 {
-                let _q = &list.push(7)
+                let q = &list.push(7)
+                let _ = borrow q
             }
         }
         for read x in list {

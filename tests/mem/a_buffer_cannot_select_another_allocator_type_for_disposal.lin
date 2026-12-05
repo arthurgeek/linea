@@ -18,7 +18,7 @@ impl Allocator for Elsewhere {
     }
 
     fn dispose(sink b: Buffer[Elsewhere]) {
-        let _length = b.length()
+        let _ = b.length()
         panic("this allocator never hands out buffers")
     }
 

@@ -17,6 +17,7 @@ impl Maker for Note {
 }
 
 fn main() -> UInt8 {
-    let _made = Note { body = "n" }.make("t")
+    let made = Note { body = "n" }.make("t")
+    let _ = borrow made
     0
 }

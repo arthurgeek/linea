@@ -12,6 +12,6 @@ template impl[A] Measure[A] {
 struct Product {}
 
 fn main() -> UInt8 {
-    let _product: Product = .{}
+    let _: Product = .{}
     0
 }

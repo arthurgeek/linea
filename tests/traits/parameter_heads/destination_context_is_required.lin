@@ -22,6 +22,6 @@ impl Build[UInt8] for Output {
 }
 
 fn main() -> UInt8 {
-    let _answer = UInt8(0).deliver()
+    let _ = UInt8(0).deliver()
     0
 }

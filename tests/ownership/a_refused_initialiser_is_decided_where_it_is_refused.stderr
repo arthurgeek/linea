@@ -4,12 +4,12 @@ error[N-Undefined]: undefined name `nope`
 18 |         _ => nope,
    |              ^^^^ no binding with this name is in scope
 error[T-Mismatch]: expected `UInt8`, found `Str`
-  --> tests/ownership/a_refused_initialiser_is_decided_where_it_is_refused.lin:14:22
+  --> tests/ownership/a_refused_initialiser_is_decided_where_it_is_refused.lin:14:18
    |
 9  | fn make(row: UInt8) -> Ticket {
    |         --- expected because of this parameter
-14 |     let _made = make("one")
-   |                      ^^^^^ expected `UInt8`, found `Str`
+14 |     let _ = make("one")
+   |                  ^^^^^ expected `UInt8`, found `Str`
 error[O-Leak]: `_kept` (a linear `Ticket`) is still owned when this path leaves
   --> tests/ownership/a_refused_initialiser_is_decided_where_it_is_refused.lin:16:9
    |

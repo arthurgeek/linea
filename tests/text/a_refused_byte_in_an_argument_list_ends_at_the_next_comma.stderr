@@ -4,10 +4,10 @@ error[S-Char]: unexpected character 'é'
 9 |     let held = [é, 1, nope]
   |                 ^ not a valid token
 error[S-Char]: unexpected character 'é'
-  --> tests/text/a_refused_byte_in_an_argument_list_ends_at_the_next_comma.lin:10:18
+  --> tests/text/a_refused_byte_in_an_argument_list_ends_at_the_next_comma.lin:10:14
    |
-10 |     let _pair = (é, 2, also_nope)
-   |                  ^ not a valid token
+10 |     let _ = (é, 2, also_nope)
+   |              ^ not a valid token
 error[S-Char]: unexpected character 'é'
   --> tests/text/a_refused_byte_in_an_argument_list_ends_at_the_next_comma.lin:11:11
    |
@@ -19,10 +19,10 @@ error[N-Undefined]: undefined name `nope`
 9 |     let held = [é, 1, nope]
   |                       ^^^^ no binding with this name is in scope
 error[N-Undefined]: undefined name `also_nope`
-  --> tests/text/a_refused_byte_in_an_argument_list_ends_at_the_next_comma.lin:10:24
+  --> tests/text/a_refused_byte_in_an_argument_list_ends_at_the_next_comma.lin:10:20
    |
-10 |     let _pair = (é, 2, also_nope)
-   |                        ^^^^^^^^^ no binding with this name is in scope
+10 |     let _ = (é, 2, also_nope)
+   |                    ^^^^^^^^^ no binding with this name is in scope
 error[T-Arity]: expected 3 argument(s), found 4
   --> tests/text/a_refused_byte_in_an_argument_list_ends_at_the_next_comma.lin:11:5
    |

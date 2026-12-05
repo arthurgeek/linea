@@ -16,6 +16,6 @@ struct Readings[let n: UInt64] {
 }
 
 fn main() -> UInt8 {
-    let _readings = Readings[1] { values = [UInt8(1)] }
+    let _ = Readings[1] { values = [UInt8(1)] }
     0
 }

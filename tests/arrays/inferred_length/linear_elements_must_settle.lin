@@ -2,6 +2,7 @@
 struct Ticket { value: UInt8 }
 
 fn main() -> UInt8 {
-    let _tickets: [Ticket; _] = [.{ value = 1 }, .{ value = 2 }]
+    let tickets: [Ticket; _] = [.{ value = 1 }, .{ value = 2 }]
+    let _ = borrow tickets
     0
 }

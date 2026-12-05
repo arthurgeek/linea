@@ -18,6 +18,6 @@ impl Handler for Echo {
 }
 
 fn main() -> UInt8 {
-    let _echoed = Echo {}.handle(Request { name = "world" })
+    let _ = Echo {}.handle(Request { name = "world" })
     0
 }

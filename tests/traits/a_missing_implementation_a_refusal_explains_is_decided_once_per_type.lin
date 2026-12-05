@@ -42,7 +42,7 @@ fn display[S: Show](s: S) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _first = display(UInt8(1))
+    let _ = display(UInt8(1))
     let x: A18[UInt8] = .{}
     x.show()
 }

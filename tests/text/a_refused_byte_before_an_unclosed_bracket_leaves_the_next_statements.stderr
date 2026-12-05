@@ -26,12 +26,12 @@ error[S-Char]: unexpected character 'é'
 error[S-Bracket]: expected `]`
   --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:15:5
    |
-15 |     let _z = true + 1
+15 |     let _ = true + 1
    |     ^^^ an array literal is written `[a, b, c]`
 error[S-Paren]: expected `)`
   --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:21:5
    |
-21 |     let _z = true + 1
+21 |     let _ = true + 1
    |     ^^^ this call is never closed
 error[S-Paren]: unclosed `(`
   --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:26:14
@@ -41,17 +41,17 @@ error[S-Paren]: unclosed `(`
 error[S-Bracket]: expected `]`
   --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:33:5
    |
-33 |     let _z = true + 1
+33 |     let _ = true + 1
    |     ^^^ an array literal is written `[a, b, c]`
 error[S-Match]: expected `,`
   --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:40:5
    |
-40 |     let _z = true + 1
+40 |     let _ = true + 1
    |     ^^^ arms are separated by commas
 error[S-Match]: expected a pattern
   --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:40:5
    |
-40 |     let _z = true + 1
+40 |     let _ = true + 1
    |     ^^^ an arm begins with a variant, `_`, a number, a string, `true` or `false`
 error[S-Brace]: unclosed `{`
   --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:37:25
@@ -59,11 +59,11 @@ error[S-Brace]: unclosed `{`
 37 | fn in_an_arm() -> UInt8 {
    |                         ^ this body is never closed
 error[T-Operands]: expected `Bool`, found `Int64`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:15:21
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:15:20
    |
-15 |     let _z = true + 1
-   |              ---- expected because of this operand
-   |                     ^ expected `Bool`, found `Int64`
+15 |     let _ = true + 1
+   |             ---- expected because of this operand
+   |                    ^ expected `Bool`, found `Int64`
 error[T-MissingArgument]: `_c` receives no argument
   --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:20:14
    |
@@ -72,23 +72,23 @@ error[T-MissingArgument]: `_c` receives no argument
 20 |     let _a = three(1, é (
    |              ^^^^^^^^^^^^ every parameter receives one
 error[T-Operands]: expected `Bool`, found `Int64`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:21:21
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:21:20
    |
-21 |     let _z = true + 1
-   |              ---- expected because of this operand
-   |                     ^ expected `Bool`, found `Int64`
+21 |     let _ = true + 1
+   |             ---- expected because of this operand
+   |                    ^ expected `Bool`, found `Int64`
 error[T-Operands]: expected `Bool`, found `Int64`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:27:21
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:27:20
    |
-27 |     let _z = true + 1
-   |              ---- expected because of this operand
-   |                     ^ expected `Bool`, found `Int64`
+27 |     let _ = true + 1
+   |             ---- expected because of this operand
+   |                    ^ expected `Bool`, found `Int64`
 error[T-Operands]: expected `Bool`, found `Int64`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:33:21
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:33:20
    |
-33 |     let _z = true + 1
-   |              ---- expected because of this operand
-   |                     ^ expected `Bool`, found `Int64`
+33 |     let _ = true + 1
+   |             ---- expected because of this operand
+   |                    ^ expected `Bool`, found `Int64`
 error[T-Mismatch]: expected `UInt8`, found `()`
   --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:37:25
    |
