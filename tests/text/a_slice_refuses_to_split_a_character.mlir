@@ -3003,12 +3003,15 @@ module {
   func.func private @"lin.UInt8;std.release;Release.release"(%a0: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     %z0 = arith.constant 1 : i64
     %s0 = llvm.alloca %z0 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
+    %z1 = arith.constant 1 : i64
+    %s1 = llvm.alloca %z1 x !llvm.ptr {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %pw0 = arith.trunci %a0 : i64 to i8
     llvm.store %pw0, %s0 : i8, !llvm.ptr
     cf.br ^b0
   ^b0:
-    %v0 = arith.constant 0 : i64 loc("std/release/release.lin":L:C)
-    func.return %v0 : i64 loc("std/release/release.lin":L:C)
+    llvm.store %s0, %s1 : !llvm.ptr, !llvm.ptr loc("std/release/release.lin":L:C)
+    %v3 = arith.constant 0 : i64 loc("std/release/release.lin":L:C)
+    func.return %v3 : i64 loc("std/release/release.lin":L:C)
   }
   func.func private @"lin.std.option.Option[std.mem.Buffer[std.mem.SystemAllocator]];std.release;Release.release"(%a0: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     %z0 = arith.constant 40 : i64

@@ -6101,7 +6101,20 @@ const Lowerer = struct {
         const params = self.ast.declParams(declaration);
         if (params.len != 1 or params[0].pattern != .none) return false;
         const block = self.ast.blockOf(body);
-        return block.tail == .none and self.ast.blockStmts(block).len == 0;
+        if (block.tail != .none) return false;
+        const statements = self.ast.blockStmts(block);
+        if (statements.len == 0) return true;
+        if (statements.len != 1 or self.ast.stmtTag(statements[0]) != .let_decl) return false;
+        const statement = self.ast.stmtData(statements[0]);
+        if (!std.mem.eql(u8, self.ast.tokenText(statement.name), "_") or statement.init == .none) return false;
+        const value_expr = self.ast.withoutGroups(statement.init);
+        if (self.ast.exprTag(value_expr) != .borrow) return false;
+
+        // An unobserved borrow of the input's slot has no effects. A
+        // projection can evaluate a checked index while finding its place.
+        const place = self.ast.withoutGroups(self.ast.unaryOperand(value_expr));
+        const bindings = self.res.parametersOf(declaration);
+        return self.ast.exprTag(place) == .name_ref and bindings.len == 1 and self.res.targetOf(place) == bindings[0];
     }
 
     fn fieldValue(self: *Lowerer, base: InstId, ty: TypeId, name: []const u8, span: Span) !InstId {

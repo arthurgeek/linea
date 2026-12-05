@@ -1,3 +1,4 @@
+import std.env
 import std.io
 import std.mem
 
@@ -12,7 +13,24 @@ impl Release for Notice {
     }
 }
 
+@copyable
+struct CheckedObservation {
+    values: [UInt8; 1],
+    index: UInt64,
+}
+
+impl Release for CheckedObservation {
+    fn release(sink self: Self) {
+        let _ = borrow self.values[self.index]
+    }
+}
+
 fn main() -> UInt8 {
+    if env.args().count() > 1 {
+        let values = mem.Vec.from_fn(1, |_| CheckedObservation { values = [7], index = 1 }).unwrap()
+        values.release()
+        return 0
+    }
     let values = mem.Vec.from_fn(3, |index| Notice { tag = index }).unwrap()
     values.release()
     0
