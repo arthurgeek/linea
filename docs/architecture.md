@@ -3436,11 +3436,13 @@ ordinary recording and its original arena output.
 Deferred batches can also compare the ordinary recording with versions that
 use 32- or 128-thread workgroups in eligible elementwise stages. Each stage
 uses its ordinary launch when the alternate width exceeds a device or grid
-limit. The width choices apply to each eligible combination of ordered or
-materialized reduction and direct or classified matrix traversal. The
-planner times the complete recordings and charges missing pipelines to the
-preparation budget. Widths that apply to the same stage sequence share
-preparation lookups with its classified recordings. If optional recording
+limit. The planner measures widths separately for ordered and materialized
+reductions because a materialized reduction may add a parallel map. It
+reuses those measurements when deciding whether to try combining an
+alternate width with a classifier. The combination earns a trial when every
+timed sample of that width beats every baseline sample for the same stage
+sequence. The planner times complete recordings and charges missing
+pipelines to the preparation budget. If optional recording
 fails before submission, the ordinary recording uses the same scratch
 capacity and result reservation.
 `std.tensor` owns rank, shapes and completed-value operations. Sequential

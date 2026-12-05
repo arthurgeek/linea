@@ -2979,6 +2979,47 @@ static void deferred_classifier_reuses_resident_generation_evidence(void) {
     clean();
 }
 
+static void deferred_workgroup_trials_reuse_width_evidence(void) {
+    const struct linea_gpu_kernel map = {image_words, sizeof(image_words),
+        LINEA_GPU_KERNEL_WORKGROUP_VARIANTS | LINEA_GPU_KERNEL_LINEAR_GRID};
+    reset();
+    enable_classified_image();
+    state.map_batch = state.inspect_pipeline = state.mixed_classification = 1;
+    state.max_local_width = 128;
+    state.plan_clock = 1;
+    state.regular_ns = 100;
+    state.classified_ns = 60;
+    const unsigned long bytes = 16 * 16 * sizeof(uint32_t);
+    const long d = device(), input = linea_gpu_buffer_new((unsigned long)d, bytes);
+    REQUIRE(input > 0);
+    const unsigned long stages[][9] = {
+        {4, (uintptr_t)&matrix_images, 0, (unsigned long)input, 16, 16, 16, 0, 0},
+        {0, (uintptr_t)&map, 0, 0, 0, 0, 0, 0, 0},
+    };
+    for (unsigned i = 0; i < 32; ++i)
+        measure_classified_batch(input, &stages[0][0], 2);
+
+    const struct gpu_device *device_state = (const struct gpu_device *)(uintptr_t)d;
+    const struct gpu_execution_plan *plan = &device_state->pipeline_policies[0].policy;
+    REQUIRE(plan->trials == 16 && plan->winner == 3);
+    REQUIRE(plan->trained[1] == 4 && plan->trained[2] == 4);
+    REQUIRE(!plan->trained[4] && !plan->trained[5]);
+
+    const struct gpu_pipeline_recording recording = {0};
+    const struct gpu_batch_classification classifier = {0};
+    struct gpu_batch_choice choices[6];
+    for (unsigned i = 0; i < 6; ++i)
+        choices[i] = (struct gpu_batch_choice){ .recording = &recording,
+            .workgroup = i % 3, .classified = i < 3 ? NULL : &classifier };
+    struct gpu_execution_plan observed = *plan;
+    observed.elapsed[1][0] = 99;
+    REQUIRE(pipeline_exploration_candidates(choices, 6, &observed) == 0x0f);
+    for (unsigned i = 0; i < execution_samples; ++i) observed.elapsed[1][i] = 84 + i;
+    REQUIRE(pipeline_exploration_candidates(choices, 6, &observed) == 0x1f);
+    owners(d, input, 0, 0);
+    clean();
+}
+
 static void cold_classification_earns_pipeline_preparation(void) {
     const struct linea_gpu_kernel map = {image_words, sizeof(image_words), 0};
     reset();
@@ -4591,6 +4632,7 @@ int main(int argc, char **argv) {
     pipeline_classifies_only_after_mixed_measurements();
     deferred_classifier_rejection_is_not_a_tiled_timing();
     deferred_classifier_reuses_resident_generation_evidence();
+    deferred_workgroup_trials_reuse_width_evidence();
     cold_classification_earns_pipeline_preparation();
     execution_calibrates_affordable_alternatives();
     execution_revisits_a_faster_ordinary_recording();

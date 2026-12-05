@@ -111,7 +111,7 @@ struct gpu_execution_plan {
     struct gpu_execution_preparation preparation[execution_variant_limit];
     unsigned trained[execution_variant_limit], sampled_probes[execution_variant_limit];
     unsigned trials, winner, until_validation, validations, next_regular;
-    unsigned next_trial, until_budget, until_probe, next_probe;
+    unsigned next_trial, until_budget, until_probe, next_probe, enabled;
 };
 
 enum gpu_execution_measurement { execution_calibration, execution_budget, execution_validation, execution_probe };
@@ -1059,16 +1059,16 @@ static void execution_recalibrate(struct gpu_execution_plan *plan) {
 }
 
 static unsigned execution_measure_ready(struct gpu_submission *s, struct gpu_execution_plan *plan, unsigned count,
-                                        unsigned available, const unsigned *cold_entries) {
+                                        unsigned available, const unsigned *cold_entries, unsigned window) {
     if (!(available & (1u << plan->winner))) return 0;
-    if (++plan->until_validation == execution_trials(count)) {
+    if (++plan->until_validation >= window) {
         plan->until_validation = 0;
         (void)execution_start_measurement(s, plan, count, plan->winner, execution_validation);
         return plan->winner;
     }
     /* Spend at most one request per interval on an alternative. The measured
      * incumbent must pay back the estimated setup within that interval. */
-    const unsigned interval = execution_probe_interval_windows * execution_trials(count);
+    const unsigned interval = execution_probe_interval_windows * window;
     if (plan->until_probe < interval) ++plan->until_probe;
     if (plan->until_probe == interval) {
         const uint64_t incumbent = execution_median(plan->elapsed[plan->winner]);
@@ -1087,6 +1087,9 @@ static unsigned execution_measure_ready(struct gpu_submission *s, struct gpu_exe
 
 static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_plan *plan, unsigned count,
                                  const unsigned *cold_entries, int isolated, unsigned unavailable) {
+    const unsigned enabled = plan->enabled ? plan->enabled : (1u << count) - 1;
+    const unsigned candidates = (unsigned)__builtin_popcount(enabled);
+    const unsigned window = execution_trials(candidates);
     unsigned available = 0;
     uint64_t setup[execution_variant_limit] = {0};
     /* Retry spacing counts every request eligible for this plan. Starting
@@ -1100,23 +1103,24 @@ static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_
         /* Training survives eviction, but its previous payment covered
          * the earlier pipeline. Charge again whenever setup is cold. */
         setup[choice] = choice ? execution_preparation_cost(s, cold_entries[choice]) : 0;
-        if (!(unavailable & (1u << choice)) && setup[choice] <= plan->regular_budget) available |= 1u << choice;
+        if ((enabled & ~unavailable & (1u << choice)) && setup[choice] <= plan->regular_budget)
+            available |= 1u << choice;
     }
     unsigned selected = available & (1u << plan->winner) ? plan->winner : 0;
-    if (isolated && plan->trials == execution_trials(count)) {
-        selected = execution_measure_ready(s, plan, count, available, cold_entries);
+    if (isolated && plan->trials == window) {
+        selected = execution_measure_ready(s, plan, count, available, cold_entries, window);
     } else if (isolated) {
         for (unsigned i = 0; i < count; ++i) {
             const unsigned choice = (plan->next_trial + i) % count;
             if (!(available & (1u << choice)) || plan->trained[choice] == 1 + execution_samples) continue;
-            if (!execution_trial_affordable(plan, count, setup[choice])) continue;
+            if (!execution_trial_affordable(plan, candidates, setup[choice])) continue;
             if (execution_start_measurement(s, plan, count, choice, execution_calibration)) {
                 if (!choice) plan->until_budget = 0;
                 selected = choice;
             }
             break;
         }
-        if (!s->timing.started && selected && ++plan->until_budget == execution_trials(count)) {
+        if (!s->timing.started && selected && ++plan->until_budget >= window) {
             /* Keep using the incumbent between budget and speed checks
              * while a cold rival waits to be admitted. */
             plan->until_budget = 0;
@@ -1130,7 +1134,7 @@ static unsigned execution_select(struct gpu_submission *s, struct gpu_execution_
         }
     }
     if (isolated && !s->timing.started && !selected &&
-        (plan->winner || plan->trials != execution_trials(count)))
+        (plan->winner || plan->trials != window))
         (void)execution_start_measurement(s, plan, count, 0, execution_budget);
     if (selected) {
         plan->regular_budget -= setup[selected];
@@ -2818,6 +2822,38 @@ static struct gpu_matrix_contents batch_matrix_contents(struct gpu_device *d, st
     };
 }
 
+/* Classification changes a matrix stage, while alternate workgroup widths
+ * change other stages in the same recording. Measure each dimension alone
+ * first. Combine them when every measured width sample beat every baseline
+ * sample. Materialization can create an entirely different parallel map,
+ * so each recording must first measure its own widths. */
+static unsigned pipeline_exploration_candidates(const struct gpu_batch_choice *choices, unsigned count,
+                                                const struct gpu_execution_plan *plan) {
+    unsigned enabled = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const struct gpu_batch_choice *choice = &choices[i];
+        if (!choice->classified || !choice->workgroup || plan->trained[i]) {
+            enabled |= 1u << i;
+            continue;
+        }
+        unsigned width = count, ordinary = count;
+        for (unsigned j = 0; j < i; ++j) {
+            if (choices[j].recording != choice->recording || choices[j].classified) continue;
+            if (choices[j].workgroup == choice->workgroup) width = j;
+            if (!choices[j].workgroup) ordinary = j;
+        }
+        if (width == count || ordinary == count) continue;
+        if (plan->trained[width] != 1 + execution_samples || plan->trained[ordinary] != 1 + execution_samples) continue;
+        uint64_t widest = 0, ordinary_best = UINT64_MAX;
+        for (unsigned k = 0; k < execution_samples; ++k) {
+            if (plan->elapsed[width][k] > widest) widest = plan->elapsed[width][k];
+            if (plan->elapsed[ordinary][k] < ordinary_best) ordinary_best = plan->elapsed[ordinary][k];
+        }
+        if (widest < ordinary_best) enabled |= 1u << i;
+    }
+    return enabled;
+}
+
 static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *s, struct gpu_buffer *input,
                                                         const struct gpu_pipeline_stage *stages,
                                                         unsigned long length, unsigned long count,
@@ -2898,6 +2934,7 @@ static struct gpu_pipeline_policy *pipeline_policy_begin(struct gpu_submission *
                 unavailable |= 1u << i;
             }
         }
+        entry->policy.enabled = pipeline_exploration_candidates(choices, variants, &entry->policy);
         *selected = execution_select(s, &entry->policy, variants, cold_entries, isolated, unavailable);
     }
 done:
