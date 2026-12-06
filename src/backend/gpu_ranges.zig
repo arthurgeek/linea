@@ -672,23 +672,27 @@ test "device signed ranges contain every result for independent operands" {
             for (ops) |tag| {
                 const result = signedOperation(tag, left, right) orelse continue;
                 for (values[start_left .. end_left + 1]) |x| for (values[start_right .. end_right + 1]) |y| {
-                    const sx: i64 = x;
-                    const sy: i64 = y;
-                    const actual = switch (tag) {
-                        .add => sx + sy,
-                        .sub => sx - sy,
-                        .mul => sx * sy,
-                        .div, .rem => blk: {
-                            try std.testing.expect(y != 0);
-                            try std.testing.expect(x != std.math.minInt(i32) or y != -1);
-                            const quotient = @divTrunc(sx, sy);
-                            break :blk if (tag == .div) quotient else sx - quotient * sy;
-                        },
-                        else => unreachable,
-                    };
+                    if (tag == .div or tag == .rem) {
+                        try std.testing.expect(y != 0);
+                        try std.testing.expect(x != std.math.minInt(i32) or y != -1);
+                    }
+                    const actual = signedRangeOracle(tag, x, y);
                     try std.testing.expect(actual >= result.min and actual <= result.max);
                 };
             }
         };
     };
+}
+
+// Keep the oracle outside the nested traversal: Zig 0.16's x86-64 Debug
+// backend can reuse the wrong operand register for subtraction in that switch.
+noinline fn signedRangeOracle(tag: mir_mod.Inst.Tag, x: i64, y: i64) i64 {
+    switch (tag) {
+        .add => return x + y,
+        .sub => return x - y,
+        .mul => return x * y,
+        .div => return @divTrunc(x, y),
+        .rem => return x - @divTrunc(x, y) * y,
+        else => unreachable,
+    }
 }
