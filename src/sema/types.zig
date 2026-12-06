@@ -718,6 +718,11 @@ const Arrangement = struct {
     /// means every query recomputes, which is what a typing built by hand
     /// gets.
     laid_out: []StampedLayout = &.{},
+    /// Stamped answers for qualified fields, indexed by field position. The
+    /// table is allocated only if a record declares a qualified field. Field
+    /// layout may recurse into other qualified fields, so a memo keeps shared
+    /// records from expanding once per path through the types.
+    columnar_fields: []StampedLayout = &.{},
     /// Which generation each answer was worked out in is stored beside it.
     ///
     /// Writing a part invalidates every layout, and clearing the table to say
@@ -767,7 +772,15 @@ const Arrangement = struct {
     }
 
     fn fieldLayout(self: Arrangement, index: usize) Layout {
-        return self.storageLayout(self.fieldStorage(index)) orelse Layout.recorded(Layout.stop, 1, true);
+        const storage = self.fieldStorage(index);
+        if (storage.array == .ordinary) return self.layoutOf(storage.ty);
+        const entry = if (index < self.columnar_fields.len) &self.columnar_fields[index] else null;
+        if (entry) |cached| {
+            if (cached.generation == self.generation) return cached.value;
+        }
+        const layout = self.storageLayout(storage) orelse Layout.recorded(Layout.stop, 1, true);
+        if (entry) |cached| cached.* = .{ .value = layout, .generation = self.generation };
+        return layout;
     }
 
     /// Arrange the record's top-level fields by column. A field's elements
@@ -7773,6 +7786,7 @@ pub const Typing = struct {
     /// What each pool entry was already laid out as. Empty means every query
     /// recomputes, which is what a typing built by hand gets.
     laid_out: []StampedLayout = &.{},
+    columnar_fields: []StampedLayout = &.{},
     /// `Arrangement.offsets` and its companions, sized with `fields`, and the
     /// generation their stamps are read against.
     offsets: []u32 = &.{},
@@ -7898,6 +7912,7 @@ pub const Typing = struct {
             .fields = self.fields,
             .variants = self.variants,
             .laid_out = self.laid_out,
+            .columnar_fields = self.columnar_fields,
             .offsets = self.offsets,
             .placed_at = self.placed_at,
             .generation = self.generation,
@@ -8080,6 +8095,7 @@ pub const Typing = struct {
         gpa.free(self.constant_texts);
         self.call_index.deinit(gpa);
         gpa.free(self.laid_out);
+        gpa.free(self.columnar_fields);
         gpa.free(self.offsets);
         gpa.free(self.placed_at);
         gpa.free(self.by_name);
@@ -10644,6 +10660,7 @@ pub const Typing = struct {
         /// out as, so a new entry arrives with the type it describes; writing
         /// a part can change every type above it, so the whole table is invalidated.
         laid_out: std.ArrayList(StampedLayout) = .empty,
+        columnar_fields: std.ArrayList(StampedLayout) = .empty,
         /// Whether each pool type has an open integer anywhere inside it:
         /// 0 not yet asked, 1 no, 2 yes. A type never changes once interned,
         /// so the answer is kept for every later question.
@@ -12925,6 +12942,7 @@ pub const Typing = struct {
                 return;
             }
             for (self.laid_out.items) |*cached| cached.generation = 0;
+            for (self.columnar_fields.items) |*cached| cached.generation = 0;
             @memset(self.placed_at.items, 0);
             self.generation = 1;
         }
@@ -12939,6 +12957,13 @@ pub const Typing = struct {
             const from = self.placed_at.items.len;
             const want = self.fields.len;
             if (want <= from) return;
+
+            const first_unstamped = self.columnar_fields.items.len;
+            if (first_unstamped != 0 or
+                std.mem.indexOfScalar(ArrayStorage, self.fields.items(.layout)[from..want], .columnar) != null)
+            {
+                try self.columnar_fields.appendNTimes(self.gpa, .{}, want - first_unstamped);
+            }
 
             try self.offsets.resize(self.gpa, want);
             try self.placed_at.resize(self.gpa, want);
@@ -13272,6 +13297,7 @@ pub const Typing = struct {
             self.awaiting.deinit(self.gpa);
             self.instance_args.deinit(self.gpa);
             self.laid_out.deinit(self.gpa);
+            self.columnar_fields.deinit(self.gpa);
             self.offsets.deinit(self.gpa);
             self.placed_at.deinit(self.gpa);
             self.by_name.deinit(self.gpa);
@@ -14084,6 +14110,7 @@ pub const Typing = struct {
                 .standin_of = self.standin_of.items,
                 .expr_types = &.{},
                 .laid_out = self.laid_out.items,
+                .columnar_fields = self.columnar_fields.items,
                 .offsets = self.offsets.items,
                 .placed_at = self.placed_at.items,
                 .generation = self.generation,
@@ -15837,6 +15864,9 @@ pub const Typing = struct {
 
             const laid_out = try self.laid_out.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(laid_out);
+
+            const columnar_fields = try self.columnar_fields.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(columnar_fields);
             // Only the checker asks which types hold an open integer.
             self.open_mentions.deinit(self.gpa);
             self.open_mentions = .empty;
@@ -15915,6 +15945,7 @@ pub const Typing = struct {
                 .owned_callable_bounds = owned_callable_bounds,
                 .binding_types = binding_types,
                 .laid_out = laid_out,
+                .columnar_fields = columnar_fields,
                 .offsets = offsets,
                 .placed_at = placed_at,
                 .generation = self.generation,
@@ -17609,6 +17640,27 @@ test "columnar layout inside a record determines the following field offset" {
     var cloned = try Typing.Builder.reopen(gpa, &typing);
     defer cloned.deinit();
     try testing.expectEqual(@as(u32, 40), cloned.view().fieldOffset(columnar, 2));
+}
+
+test "nested columnar fields memoize each reachable field once" {
+    const gpa = testing.allocator;
+    var b = try Typing.Builder.init(gpa);
+    defer b.deinit();
+    var row = try b.addStruct("Leaf", .copyable, &.{.{ .name = "id", .ty = .u8 }});
+    for (0..27) |_| {
+        const children = try b.arrayOf(row, 1);
+        row = try b.addStruct("Branch", .copyable, &.{
+            .{ .name = "left", .ty = children, .layout = .columnar },
+            .{ .name = "right", .ty = children, .layout = .columnar },
+        });
+    }
+
+    const view = b.view();
+    try testing.expectEqual(@as(u32, 1 << 27), view.layoutOf(row).size);
+    try testing.expectEqual(@as(usize, 54), view.columnar_fields.len - 1);
+    for (view.columnar_fields[1..]) |cached| {
+        try testing.expectEqual(view.generation, cached.generation);
+    }
 }
 
 test "columnar layout handles aligned zero strides and rejects oversized columns" {
