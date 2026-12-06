@@ -738,10 +738,9 @@ const Plan = struct {
         const native = self.native_integers;
         if (!self.admitsScalar(f.return_type) and !aggregate(self.module, f.return_type)) return null;
         if (!self.supportsFloat(f.return_type)) return null;
-        var indices = (try Ranges.init(self.gpa, f, .{ .counts = &self.counts, .function = id })) orelse return null;
+        var indices = (try Ranges.init(self.gpa, f, .{ .counts = &self.counts, .function = id }, native)) orelse return null;
         var retained = false;
         defer if (!retained) indices.deinit(self.gpa);
-        if (native) try indices.enableNative(self.gpa);
         const params = self.module.types.callableParams(self.module.types.get(f.signature).callable);
         for (f.locals, f.slot_roles, 0..) |ty, role, i| {
             if (!self.supportsFloat(ty)) return null;

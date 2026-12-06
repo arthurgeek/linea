@@ -37,7 +37,7 @@ pub const SignedInterval = struct {
     }
 };
 
-const SignedSlot = union(enum) {
+const SlotDefinition = union(enum) {
     unseen,
     definition: InstId,
     unknown,
@@ -46,8 +46,8 @@ const SignedSlot = union(enum) {
 /// A single direct store fixes the range of a scalar's value wherever it
 /// can be loaded. Parameters, addressed slots and slots with multiple
 /// writers keep their full range.
-fn signedSlots(gpa: std.mem.Allocator, mir: *const Mir) ![]SignedSlot {
-    const slots = try gpa.alloc(SignedSlot, mir.locals.len);
+fn slotDefinitions(gpa: std.mem.Allocator, mir: *const Mir) ![]SlotDefinition {
+    const slots = try gpa.alloc(SlotDefinition, mir.locals.len);
     @memset(slots, .unseen);
     for (slots[0..mir.param_count]) |*slot| slot.* = .unknown;
     for (mir.insts.items(.tag), 0..) |tag, i| {
@@ -83,7 +83,7 @@ pub const Ranges = struct {
 
     pub const Conversions = struct { counts: *count_ranges.Counts, function: mir_mod.FunctionId };
 
-    pub fn init(gpa: std.mem.Allocator, mir: *const Mir, conversions: ?Conversions) !?Ranges {
+    pub fn init(gpa: std.mem.Allocator, mir: *const Mir, conversions: ?Conversions, native_integers: bool) !?Ranges {
         var loops = switch (try loops_mod.analyze(gpa, mir)) {
             .valid => |facts| facts,
             .invalid => return null,
@@ -96,7 +96,7 @@ pub const Ranges = struct {
         const signed: []?SignedInterval = if (has_signed) try gpa.alloc(?SignedInterval, mir.insts.len) else &.{};
         errdefer gpa.free(signed);
         @memset(signed, null);
-        const slots = if (has_signed) try signedSlots(gpa, mir) else &.{};
+        const slots = if (has_signed or native_integers) try slotDefinitions(gpa, mir) else &.{};
         defer gpa.free(slots);
         var result: Ranges = .{ .items = items, .signed = signed, .loops = loops, .mir = mir };
         for (items, 0..) |*item, i| {
@@ -118,6 +118,15 @@ pub const Ranges = struct {
             }
             item.* = result.derive(id);
         }
+        // Full source-width scalar facts depend on the completed address
+        // bounds, but never make a pointer offset fit the device index.
+        if (native_integers) {
+            result.native = try gpa.alloc(?IntegerInterval, mir.insts.len);
+            @memset(result.native, null);
+            for (result.native, 0..) |*fact, i| {
+                fact.* = result.deriveNative(InstId.at(@intCast(i)), slots);
+            }
+        }
         return result;
     }
 
@@ -129,25 +138,13 @@ pub const Ranges = struct {
         self.* = undefined;
     }
 
-    /// Full source-width scalar facts do not make a pointer offset fit i32.
-    /// Keep the independently checked address and induction facts unchanged.
-    pub fn enableNative(self: *Ranges, gpa: std.mem.Allocator) !void {
-        const slots = try signedSlots(gpa, self.mir);
-        defer gpa.free(slots);
-        self.native = try gpa.alloc(?IntegerInterval, self.mir.insts.len);
-        @memset(self.native, null);
-        for (self.native, 0..) |*fact, i| {
-            fact.* = self.deriveNative(InstId.at(@intCast(i)), slots);
-        }
-    }
-
     pub fn nativeAt(self: *const Ranges, id: InstId, use: InstId) ?IntegerInterval {
         if (self.native[id.index()]) |range| return range;
         const range = self.at(id, use) orelse return null;
         return if (range.empty) null else .{ .min = range.min, .max = range.max };
     }
 
-    fn deriveNative(self: *const Ranges, id: InstId, slots: []const SignedSlot) ?IntegerInterval {
+    fn deriveNative(self: *const Ranges, id: InstId, slots: []const SlotDefinition) ?IntegerInterval {
         const mir = self.mir;
         const ty = mir.typeOf(id);
         if (mir.resultRoleOf(id) != .value or !(ty == .i32 or ty == .u32 or ty == .i64 or ty == .u64)) return null;
@@ -205,7 +202,7 @@ pub const Ranges = struct {
         return self.signed[value.index()];
     }
 
-    fn deriveSigned(self: *const Ranges, id: InstId, slots: []const SignedSlot) ?SignedInterval {
+    fn deriveSigned(self: *const Ranges, id: InstId, slots: []const SlotDefinition) ?SignedInterval {
         const mir = self.mir;
         if (mir.resultRoleOf(id) != .value) return null;
         return switch (mir.tagOf(id)) {
@@ -529,7 +526,7 @@ test "device index ranges consume verified loop witnesses without truncation" {
     for ([_]u64{ 0, 4, std.math.maxInt(u32), @as(u64, std.math.maxInt(u32)) + 1, std.math.maxInt(u64) }) |count| {
         var mir = try loops_mod.Test.counted(gpa, count);
         defer mir.deinit(gpa);
-        var ranges = (try Ranges.init(gpa, &mir, null)).?;
+        var ranges = (try Ranges.init(gpa, &mir, null, false)).?;
         defer ranges.deinit(gpa);
         const loop = mir.index_loops[0];
         const header = ranges.at(loop.position, loop.position);
@@ -551,7 +548,7 @@ test "device nested index ranges preserve guarded bounds and empty derived facts
         for ([_]u64{ 0, 1, 3 }) |inner_count| {
             var mir = try loops_mod.Test.nested(gpa, outer_count, inner_count);
             defer mir.deinit(gpa);
-            var ranges = (try Ranges.init(gpa, &mir, null)).?;
+            var ranges = (try Ranges.init(gpa, &mir, null, false)).?;
             defer ranges.deinit(gpa);
             const outer = mir.index_loops[0];
             const inner = mir.index_loops[1];
@@ -614,7 +611,7 @@ test "device index checks require exact values and satisfied predicates" {
         _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = span, .data = .{ .unary = check } });
         var mir = try builder.finish(block, .from(0));
         defer mir.deinit(gpa);
-        var ranges = (try Ranges.init(gpa, &mir, null)).?;
+        var ranges = (try Ranges.init(gpa, &mir, null, false)).?;
         defer ranges.deinit(gpa);
         const result = ranges.at(check, check);
         try std.testing.expectEqual(case.accepted, result != null);
