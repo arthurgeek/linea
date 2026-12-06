@@ -7419,6 +7419,15 @@ test "a columnar row gathers before scattering through a second checked index" {
     try testing.expectEqual(@as(usize, 2), countTag(f, .call));
     try testing.expectEqual(@as(usize, 2), bounds_checks);
     try testing.expectEqual([2]usize{ 3, 3 }, dynamic_column_indices);
+
+    var sink = Sink.init(gpa);
+    // Source admission and emission remain gated while call layouts are
+    // unsettled. The locally lowered addresses must pass every other check.
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    if (sink.items().len != 1) for (sink.items()) |report|
+        std.debug.print("{s}\n", .{report.message});
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectStringEndsWith(sink.items()[0].message, "columnar storage has no verified lowering");
 }
 
 test "a tuple literal writes each component through its field address" {

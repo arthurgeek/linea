@@ -618,6 +618,35 @@ const Members = struct {
     /// Reads the module's own pool for which parts exist and where, so the
     /// number compared against is the one the constant in the instruction was
     /// supposed to have been taken from.
+    fn isStorageMember(self: Members, storage: types_mod.StorageType, off: u32, width: u32) std.mem.Allocator.Error!bool {
+        if (storage.array == .ordinary) return self.isMember(storage.ty, off, width);
+        const layout = self.module.column_layouts.entries.get(storage.ty) orelse return false;
+        if (off == 0 and width == layout.storage.size) return true;
+        const types = &self.module.types;
+        const array = types.get(storage.ty).array;
+        const count = types.concreteCount(array.length);
+
+        // Columns are placed at non-decreasing offsets. Only the last column
+        // starting at or before the access can contain nonempty bytes.
+        var lo: usize = 0;
+        var hi = layout.columns.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (layout.columns[mid].offset <= off) lo = mid + 1 else hi = mid;
+        }
+        while (lo > 0) {
+            lo -= 1;
+            const column = layout.columns[lo];
+            const within = off - column.offset;
+            const extent = @as(u64, column.stride) * count;
+            if (within == 0 and width == extent) return true;
+            if (try self.arrayHolds(types.fieldType(array.element, @intCast(lo)), count, column.stride, within, width))
+                return true;
+            if (within != 0) break;
+        }
+        return false;
+    }
+
     fn isMember(self: Members, declared: TypeId, off: u32, width: u32) std.mem.Allocator.Error!bool {
         // A newtype has the same parts and offsets as its base.
         const container = self.module.types.erased(declared);
@@ -649,7 +678,7 @@ const Members = struct {
                 while (at > 0) {
                     at -= 1;
                     const start = types.fieldOffset(container, at);
-                    if (try self.partHolds(types.fieldType(container, at), start, off, width)) {
+                    if (try self.partHoldsStorage(types.fieldStorage(container, at), start, off, width)) {
                         break :blk true;
                     }
                     if (start != off) break;
@@ -676,16 +705,7 @@ const Members = struct {
             // the object and nothing further, and the sharpness is bought back
             // only by marking the access in MIR, which is the same trade the
             // three exemptions above are held to.
-            .array => |a| blk: {
-                const stride = types.strideOf(a.element);
-                const count = types.concreteCount(a.length);
-                if (stride == 0 or count == 0) break :blk false;
-                const which = off / stride;
-                if (which >= count) break :blk false;
-                if (try self.partHolds(a.element, @intCast(which * stride), off, width)) break :blk true;
-                break :blk off % stride == 0 and width % stride == 0 and
-                    off + width <= count * stride;
-            },
+            .array => |a| try self.arrayHolds(a.element, types.concreteCount(a.length), types.strideOf(a.element), off, width),
             .enum_ => blk: {
                 // The tag occupies a full word at the front, and every variant
                 // is overlaid behind it.
@@ -720,6 +740,14 @@ const Members = struct {
             },
             else => false,
         };
+    }
+
+    fn arrayHolds(self: Members, element: TypeId, count: u32, stride: u64, off: u32, width: u32) std.mem.Allocator.Error!bool {
+        if (stride == 0 or count == 0) return false;
+        const which = off / stride;
+        if (which >= count) return false;
+        if (try self.partHolds(element, @intCast(which * stride), off, width)) return true;
+        return off % stride == 0 and width % stride == 0 and @as(u64, off) + width <= count * stride;
     }
 
     /// Whether an offset names this exact type, rather than only a part with
@@ -867,14 +895,19 @@ const Members = struct {
         off: u32,
         width: u32,
     ) std.mem.Allocator.Error!bool {
-        if (!coversType(self.module, part)) return false;
-        const l = self.module.layoutOf(part);
+        return self.partHoldsStorage(.{ .ty = part, .array = .ordinary }, at, off, width);
+    }
+
+    fn partHoldsStorage(self: Members, part: types_mod.StorageType, at: u32, off: u32, width: u32) std.mem.Allocator.Error!bool {
+        if (!coversType(self.module, part.ty)) return false;
+        if (part.array == .columnar and !self.module.column_layouts.entries.contains(part.ty)) return false;
+        const l = self.module.layoutOfStorage(part);
         if (off == at and width == l.size) return true;
         if (off < at or off - at > l.size) return false;
         // An access of no width at the part's end is held only by a field of
         // no width that closes the part.
         if (off - at == l.size and width != 0) return false;
-        return self.isMember(part, off - at, width);
+        return self.isStorageMember(part, off - at, width);
     }
 };
 
@@ -2401,28 +2434,27 @@ const Function = struct {
     /// than restated here: the bound an access is checked against and the width
     /// a slot is allocated with are one sentence, and two statements of it are
     /// two numbers someone has to keep equal.
-    const Object = struct { ty: TypeId, extent: u32 };
+    const Object = struct { storage: types_mod.StorageType, extent: u32 };
 
     fn objectOf(self: *const Function, place: Place) ?Object {
         return switch (place) {
             .none => null,
             .slot => |p| blk: {
-                const t = self.mir.locals[p.local.index()];
                 break :blk Object{
-                    .ty = t,
+                    .storage = self.mir.slotStorageOf(p.local),
                     .extent = self.module.slotExtentOf(self.mir, p.local),
                 };
             },
             // What the address points at, not the slot holding the address:
             // the callee's own type for the parameter says what is there.
             .lent => |p| blk: {
-                const t = self.mir.locals[p.local.index()];
-                break :blk Object{ .ty = t, .extent = self.layoutOf(t).size };
+                const storage = self.mir.slotStorageOf(p.local);
+                break :blk Object{ .storage = storage, .extent = self.module.layoutOfStorage(storage).size };
             },
             .returned, .heap, .static => |p| blk: {
                 const t = p.ty;
                 if (!self.covers(t)) break :blk null;
-                break :blk Object{ .ty = t, .extent = self.layoutOf(t).size };
+                break :blk Object{ .storage = .{ .ty = t, .array = .ordinary }, .extent = self.layoutOf(t).size };
             },
         };
     }
@@ -2606,9 +2638,9 @@ const Function = struct {
         // at its own alignment -- so an offset that is a member offset is an
         // aligned one, and a second test of it would be this pass asking the
         // table a question it just answered.
-        if (!try self.members().isMember(object.ty, off, width)) {
+        if (!try self.members().isStorageMember(object.storage, off, width)) {
             try self.reportInstruction(id, "%{d} {s} {d} byte(s) at offset {d}, which is no part of `{s}`", .{
-                id.index(), how, width, off, self.module.types.nameOf(object.ty),
+                id.index(), how, width, off, self.module.types.nameOf(object.storage.ty),
             });
         }
     }
