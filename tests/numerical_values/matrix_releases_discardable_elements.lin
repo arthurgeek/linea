@@ -2,7 +2,7 @@ import std.num
 
 struct Ticket { number: UInt8 }
 
-fn _release_affine(sink matrix: num.Matrix[Ticket, 2, 3]) {
+pub fn release_affine(sink matrix: num.Matrix[Ticket, 2, 3]) {
     matrix.release()
 }
 

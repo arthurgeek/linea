@@ -18,7 +18,7 @@ pub fn overwritten(first: [Float32; 4], second: [Float32; 4]) -> [Float32; 4] {
 
 pub fn loop_carried(first: [Float32; 4], second: [Float32; 4], count: UInt64) -> [Float32; 4] {
     var values = copy(second)
-    for _index in UInt64(0)..count {
+    for _ in UInt64(0)..count {
         values = copy(first)
     }
     values * 2.0

@@ -15,6 +15,6 @@ impl Inspect[Wrapper] for Reader {}
 impl Inspect[Wrapper[Bytes[UInt8, 2]]] for Reader {}
 
 fn main() -> UInt8 {
-    let _reader = Reader {}
+    let _ = Reader {}
     0
 }

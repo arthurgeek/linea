@@ -1,0 +1,70 @@
+import std.bench
+import std.gpu
+import std.io
+import std.mem
+import std.time
+
+fn increment(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn planned(sink plan: gpu.Deferred[mem.GpuBuffer, Float32, 1], remaining: UInt64) -> gpu.Deferred[mem.GpuBuffer, Float32, 1] where carries(plan) {
+    if remaining == 0 {
+        return plan
+    }
+    planned(plan.then_map(increment).unwrap(), remaining - 1)
+}
+
+fn chained(sink pending: gpu.Pending[mem.GpuBuffer, Float32, 1], remaining: UInt64) -> gpu.Pending[mem.GpuBuffer, Float32, 1] where carries(pending) {
+    if remaining == 0 {
+        return pending
+    }
+    chained(pending.then_map(increment).unwrap(), remaining - 1)
+}
+
+fn compare(device: gpu.Device, length: UInt64, depth: UInt64) -> Bool {
+    defer let values = mem.Vec.filled(length, Float32(-3.0)).unwrap()
+    defer let source = device.upload(values.as_slice(), [length]).unwrap()
+    let schedule = bench.Schedule.new(warmups: 4, repetitions: 1, samples: 15, cases: 2).unwrap()
+    for round in UInt64(0)..schedule.rounds() {
+        for turn in UInt64(0)..schedule.cases() {
+            let mode = schedule.case_at(round, turn).unwrap()
+            let started = time.Instant.now()
+            let next = if mode == 0 {
+                chained(gpu.submit_map(source, increment).unwrap(), depth - 1)
+            } else {
+                planned(gpu.prepare_map(source, increment).unwrap(), depth - 1).submit().unwrap()
+            }
+            defer let answer = next.wait().unwrap()
+            let elapsed = started.elapsed().nanoseconds()
+            defer let actual = gpu.download(answer).unwrap()
+            if actual.length() != length {
+                return false
+            }
+            for position in UInt64(0)..length {
+                if actual[position].to_bits() != (Float32(depth) - 3.0).to_bits() {
+                    return false
+                }
+            }
+            if schedule.sample_index(round).is_some() {
+                io.println("{length},{depth},{mode},{round},{elapsed}").unwrap()
+            }
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    io.println("elements,stages,batched,round,nanoseconds").unwrap()
+    for depth in [UInt64(2), 16, 128, 1024] {
+        if !compare(device, 73, depth) {
+            return 1
+        }
+    }
+    if compare(device, 65539, 16) {
+        0
+    } else {
+        1
+    }
+}

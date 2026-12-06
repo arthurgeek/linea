@@ -1,0 +1,203 @@
+// bench/build_mandelbrot_neon.sh stages this file in the Mandelbrot module.
+import fractal
+import std.bench
+import std.env
+import std.ffi
+import std.io
+import std.mem
+import std.task
+import std.time
+
+extern fn mandelbrot_neon_open(xs: ffi.Bytes, ys: ffi.Bytes, palette: ffi.Bytes, width: UInt64, height: UInt64) -> Int32
+
+extern fn mandelbrot_neon_draw(batches: UInt64, packets: UInt64)
+
+extern fn mandelbrot_neon_matches(expected: ffi.Bytes, length: UInt64) -> Int32
+
+extern fn mandelbrot_neon_close()
+
+fn host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, batches: UInt64, simd: Bool, on: io.Io) {
+    // All paths use the per-point analytic shortcut. Leave the whole-view
+    // and periodic shortcuts out of this matched comparison.
+    let kernel = FrameKernel { uniform_limit = false, periodic = false, profile = false }
+    let _ = with_cpu_axes(
+        axes,
+        simd,
+        inout [inout output, size, batches, kernel, on] |coordinates| {
+            fill_frame_views(&output, coordinates, size, batches, kernel, on)
+        },
+    )
+}
+
+// Compare a checked dynamic store to the renderer’s fixed-array producer.
+fn direct_tile(real: RealTile, imaginary: Float32, inout destination: mem.View[UInt32], start: UInt64, columns: UInt64)
+where requires(columns <= tile_width) {
+    for x in UInt64(0)..columns {
+        destination[start + x] = visible_color(real[x], imaginary)
+    }
+}
+
+fn direct_full_tile(real: RealTile, imaginary: Float32, inout destination: mem.View[UInt32], start: UInt64) {
+    for x in UInt64(0)..tile_width {
+        destination[start + x] = visible_color(real[x], imaginary)
+    }
+}
+
+@derive(Equatable)
+enum RowOutput { TileCopy, Dynamic, FixedFullTiles }
+
+fn direct_rows(inout output: mem.View[UInt32], axes: FrameAxes, width: UInt64, first: UInt64, count: UInt64, mode: RowOutput) -> TileTiming {
+    for row in UInt64(0)..count {
+        let imaginary = axes.imaginary[first + row]
+        for tile in UInt64(0)..axes.real.length() {
+            let column = tile * tile_width
+            let remaining = width - column
+            let columns = if remaining < tile_width {
+                remaining
+            } else {
+                tile_width
+            }
+            let start = row * width + column
+            if mode == .FixedFullTiles && columns == tile_width {
+                direct_full_tile(axes.real[tile].real, imaginary, &output, start)
+            } else {
+                direct_tile(axes.real[tile].real, imaginary, &output, start, columns)
+            }
+        }
+    }
+    TileTiming { shade_ns = 0, store_ns = 0 }
+}
+
+fn scoped_host_frame(inout output: mem.Vec[UInt32], axes: FrameAxes, size: Dimensions, batches: UInt64, mode: RowOutput, on: io.Io) {
+    let kernel = FrameKernel { uniform_limit = false, periodic = false, profile = false }
+    with_cpu_axes(
+        axes,
+        true,
+        inout [inout output, size, batches, kernel, on, mode] |coordinates| {
+            let length = output.length()
+            var draw = inout [read coordinates, size, batches, kernel, on, mode] |inout whole: mem.View[UInt32], inout _: mem.View[UInt32]| {
+                let work = [read coordinates, size, kernel, mode] |inout rows: mem.View[UInt32], first: UInt64| {
+                    let count = rows.length() / size.width
+                    if mode == .TileCopy {
+                        write_view_rows(&rows, coordinates, size.width, first, count, kernel)
+                    } else {
+                        direct_rows(&rows, coordinates, size.width, first, count, mode)
+                    }
+                }
+                let combine = |sink left: TileTiming, sink right: TileTiming| {
+                    TileTiming { shade_ns = left.shade_ns + right.shade_ns, store_ns = left.store_ns + right.store_ns }
+                }
+                let _ = task.reduce_view(&whole, size.width, work, combine, policy: .Threads(batches), on: on).unwrap()
+            }
+            &output.split(length, &draw)
+        },
+    )
+}
+
+fn compare_native(view: fractal.Viewport, size: Dimensions, name: Str, include_direct: Bool, on: io.Io, warmups: UInt64 = 12, samples: UInt64 = 21) -> Result[(), DemoError] {
+    defer let axes = frame_coordinates(view, size.width, size.height)?
+    defer let xs = mem.Vec.from_fn(size.width, [read axes] |x| axes.real[x / tile_width].real[x % tile_width].to_bits())?
+    defer let ys = mem.Vec.from_fn(size.height, [read axes] |y| axes.imaginary[y].to_bits())?
+    let opened = mandelbrot_neon_open(ffi.bytes_of(xs.as_slice()), ffi.bytes_of(ys.as_slice()), ffi.bytes_of(palette_words.as_slice()), size.width, size.height)
+    if opened != 1 {
+        panic("native renderer requires a width divisible by four")
+    }
+    defer mandelbrot_neon_close()
+    defer var expected = mem.Vec.filled(size.width * size.height, UInt32(0))?
+    defer var pixels = mem.Vec.filled(expected.length(), UInt32(0))?
+    host_frame(&expected, axes, size, 1, false, on)
+    let labels = [
+        "linea-8",
+        "linea-96",
+        "scoped-8",
+        "scoped-96",
+        "neon-8",
+        "neon-96",
+        "neon-2x-8",
+        "neon-2x-96",
+        "neon-4x-8",
+        "neon-4x-96",
+        "direct-8",
+        "direct-96",
+        "fixed-direct-8",
+        "fixed-direct-96",
+    ]
+    let first_native = UInt64(4)
+    let first_direct = UInt64(10)
+    let cases = if include_direct {
+        labels.length()
+    } else {
+        first_direct
+    }
+    let schedule = bench.Schedule.new(warmups: warmups, repetitions: 1, samples: samples, cases: cases).unwrap()
+    for round in UInt64(0)..schedule.rounds() {
+        for turn in UInt64(0)..schedule.cases() {
+            let mode = schedule.case_at(round, turn).unwrap()
+            let batches = if mode % 2 == 0 {
+                UInt64(8)
+            } else {
+                UInt64(96)
+            }
+            let native = mode >= first_native && mode < first_direct
+            let packets = if native {
+                [UInt64(1), 2, 4][(mode - first_native) / 2]
+            } else {
+                0
+            }
+            let start = time.Instant.now()
+            if mode < 2 {
+                host_frame(&pixels, axes, size, batches, true, on)
+            } else if mode < 4 {
+                scoped_host_frame(&pixels, axes, size, batches, .TileCopy, on)
+            } else if native {
+                mandelbrot_neon_draw(batches, packets)
+            } else {
+                let output_mode: RowOutput = if mode < first_direct + 2 {
+                    .Dynamic
+                } else {
+                    .FixedFullTiles
+                }
+                scoped_host_frame(&pixels, axes, size, batches, output_mode, on)
+            }
+            let ns = start.elapsed().nanoseconds()
+            let equal = if native {
+                mandelbrot_neon_matches(ffi.bytes_of(expected.as_slice()), expected.length()) == 1
+            } else {
+                pixels.as_slice() == expected.as_slice()
+            }
+            if !equal {
+                panic("frame differs from the serial renderer")
+            }
+            if schedule.sample_index(round).is_some() {
+                io.println("{name},{labels[mode]},{round},{ns}")?
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn main() -> Result[UInt8, DemoError] {
+    if env.args().at(1) == .Some("--app") {
+        return app_main()
+    }
+    // The caller also renders a range, as it does in the native control.
+    let on = io.Loop.open(carriers: 7)?
+    io.println("viewport,path,round,nanoseconds")?
+    if env.args().at(1) == .Some("--tail-check") {
+        let tail = Dimensions { width = 1932, height = 128 }
+        compare_native(fractal.Viewport.initial(), tail, "tail", true, on, warmups: 0, samples: 1)?
+        return .Ok(0)
+    }
+    let include_direct = env.args().at(1) == .Some("--direct")
+    let size = Dimensions { width = 1920, height = 1536 }
+    let boundary_real = -0.743643887037151
+    let boundary_imaginary = 0.13182590420533
+    compare_native(fractal.Viewport.initial(), size, "reset", include_direct, on)?
+    compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.6 }, size, "boundary-4x", include_direct, on)?
+    compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.15 }, size, "boundary-16x", include_direct, on)?
+    compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.024 }, size, "boundary-100x", include_direct, on)?
+    compare_native(.{ center_real = boundary_real, center_imaginary = boundary_imaginary, span = 0.001 }, size, "boundary-2400x", include_direct, on)?
+    compare_native(.{ center_real = 0.0, center_imaginary = 0.0, span = 0.001 }, size, "interior", include_direct, on)?
+    compare_native(.{ center_real = 1.0, center_imaginary = 1.0, span = 0.001 }, size, "exterior", include_direct, on)?
+    .Ok(0)
+}

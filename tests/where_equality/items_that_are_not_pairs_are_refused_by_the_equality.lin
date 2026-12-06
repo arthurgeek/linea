@@ -3,13 +3,13 @@
 fn last_second[L: Discardable, R: Discardable, S: Sequence](sink pairs: S) -> Option[R] where S.Iter.Item == (L, R), S.Iter: Discardable {
     var last: Option[R] = .None
     for pair in pairs {
-        let (_first, second) = pair
+        let (_, second) = pair
         last = .Some(second)
     }
     last
 }
 
 fn main() -> UInt8 {
-    let _last = last_second(UInt8(1)..4)
+    let _ = last_second(UInt8(1)..4)
     0
 }

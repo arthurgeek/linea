@@ -1,7 +1,9 @@
 // A byte no token begins is reported where it is written. A call that holds
 // one and is closed on its line has the arguments it writes, so it is held to
 // how many its callee takes, too many or too few.
-fn three(_a: Str, b: UInt8, _c: UInt8) -> UInt8 {
+fn three(a: Str, b: UInt8, c: UInt8) -> UInt8 {
+    let _ = borrow a
+    let _ = borrow c
     b
 }
 

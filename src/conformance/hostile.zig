@@ -208,7 +208,7 @@ fn statedAs(buffer: []u8, limit: Limit, at: usize) !?[]const u8 {
                 inWords(most),
             }),
             1 => try std.fmt.bufPrint(buffer, "| `Tuple{d}` | a tuple of {s} components constructs this type |", .{ most, inWords(most) }),
-            2 => try std.fmt.bufPrint(buffer, "and likewise through `Tuple{d}`", .{most}),
+            2 => try std.fmt.bufPrint(buffer, "likewise through `Tuple{d}`", .{most}),
             else => null,
         },
         .answer_links => switch (at) {

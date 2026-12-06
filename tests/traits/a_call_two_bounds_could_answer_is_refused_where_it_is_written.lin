@@ -7,19 +7,19 @@ trait Scale[T] {
     fn scale(self: Self, by: T) -> UInt8
 }
 
-fn _either[S: Scale[UInt8] + Scale[UInt16]](s: S) -> UInt8 {
+pub fn either[S: Scale[UInt8] + Scale[UInt16]](s: S) -> UInt8 {
     Scale.scale(s, 1)
 }
 
-fn _neither[S: Scale[UInt8] + Scale[UInt16]](s: S) -> UInt8 {
+pub fn neither[S: Scale[UInt8] + Scale[UInt16]](s: S) -> UInt8 {
     Scale.scale(s, true) + s.scale(false)
 }
 
-fn _too_large[S: Scale[UInt8] + Scale[UInt16]](s: S) -> UInt8 {
+pub fn too_large[S: Scale[UInt8] + Scale[UInt16]](s: S) -> UInt8 {
     s.scale(70000)
 }
 
-fn _one[S: Scale[UInt8] + Scale[UInt16]](s: S) -> UInt8 {
+pub fn one[S: Scale[UInt8] + Scale[UInt16]](s: S) -> UInt8 {
     let wide: UInt16 = 300
     Scale.scale(s, wide) + s.scale(UInt8(1))
 }

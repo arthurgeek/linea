@@ -1,4 +1,4 @@
-error[T-Lend]: `_Board` already declares a traversal
+error[T-Lend]: `Board` already declares a traversal
  --> tests/delegation/traversal_delegation_keeps_one_traversal.lin:7:10
   |
 7 |     trav second via values

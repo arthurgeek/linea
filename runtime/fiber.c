@@ -76,6 +76,8 @@ void linea_thread_guard_bounds(unsigned long *low, unsigned long *high);
 static const unsigned long guard_bytes = 65536;
 static const unsigned long signal_bytes = 65536;
 static const size_t no_timer = (size_t)-1;
+static const unsigned long reusable_stack_bytes = 2097152;
+enum { max_idle_stacks = 8 };
 
 enum scheduling { running, parking, parked, notified, runnable, finished };
 enum waiting { waiting_none, waiting_park, waiting_yield, waiting_io };
@@ -215,6 +217,8 @@ struct fiber_loop {
     unsigned long next;
     struct carrier *carriers;
     pthread_mutex_t metadata;
+    void *idle_stacks[max_idle_stacks];
+    unsigned long idle_stack_count;
     pthread_mutex_t startup_lock;
     pthread_cond_t startup;
     unsigned long began;
@@ -2247,6 +2251,28 @@ cleanup:
     return -(long)error;
 }
 
+unsigned long linea_io_traversal_lanes(unsigned long identity) {
+    switch (linea_loop_kind(identity)) {
+        case LINEA_LOOP_SYSTEM: return 0;
+        case LINEA_LOOP_SIMULATION: return 1;
+        case LINEA_LOOP_FIBERS: {
+            const struct fiber_loop *loop = linea_loop_find(identity);
+            /* Successful fiber loops live for the process. Their carrier
+             * count is immutable. A caller on another Io runs one range. */
+            return loop->count + (linea_io_current() != identity);
+        }
+        default:
+            fail("linea: unknown loop kind\n");
+            return 0;
+    }
+}
+
+static int cacheable_stack(const struct fiber_loop *loop, unsigned long usable) {
+    /* Simulations own their mappings directly. ASan keeps the original
+     * unmap boundary for its stack shadow and fake-stack bookkeeping. */
+    return !__has_feature(address_sanitizer) && loop != NULL && usable == reusable_stack_bytes;
+}
+
 struct linea_fiber *linea_fiber_create(unsigned long identity, unsigned long stack_bytes,
                                       linea_fiber_entry entry, linea_fiber_entry ended, void *argument, int *error) {
     const uint8_t kind = linea_loop_kind(identity);
@@ -2261,21 +2287,32 @@ struct linea_fiber *linea_fiber_create(unsigned long identity, unsigned long sta
     struct linea_fiber *f = calloc(1, sizeof *f);
     if (f == NULL) { *error = ENOMEM; return NULL; }
     f->mapping_bytes = usable + guard_bytes;
-    f->mapping = mmap(NULL, f->mapping_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (f->mapping == MAP_FAILED) { *error = errno; free(f); return NULL; }
-    if (mprotect(f->mapping, guard_bytes, PROT_NONE) != 0) {
-        *error = errno; (void)munmap(f->mapping, f->mapping_bytes); free(f); return NULL;
+    struct fiber_loop *loop = kind == LINEA_LOOP_FIBERS ? linea_loop_find(identity) : NULL;
+    if (cacheable_stack(loop, usable)) {
+        lock_metadata(loop);
+        if (loop->idle_stack_count != 0) {
+            const unsigned long slot = --loop->idle_stack_count;
+            f->mapping = loop->idle_stacks[slot];
+            loop->idle_stacks[slot] = NULL;
+        }
+        unlock_metadata(loop);
+    }
+    if (f->mapping == NULL) {
+        f->mapping = mmap(NULL, f->mapping_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (f->mapping == MAP_FAILED) { *error = errno; free(f); return NULL; }
+        if (mprotect(f->mapping, guard_bytes, PROT_NONE) != 0) {
+            *error = errno; (void)munmap(f->mapping, f->mapping_bytes); free(f); return NULL;
+        }
     }
     if (kind == LINEA_LOOP_SIMULATION) {
         f->home = linea_sim_carrier(identity);
         __atomic_fetch_add(&f->home->live, 1UL, __ATOMIC_ACQ_REL);
     } else {
-    struct fiber_loop *loop = linea_loop_find(identity);
-    f->loop = loop;
-    lock_metadata(loop);
-    f->home = &loop->carriers[loop->next];
-    loop->next = loop->next + 1 == loop->count ? 0 : loop->next + 1;
-    unlock_metadata(loop);
+        f->loop = loop;
+        lock_metadata(loop);
+        f->home = &loop->carriers[loop->next];
+        loop->next = loop->next + 1 == loop->count ? 0 : loop->next + 1;
+        unlock_metadata(loop);
     }
     f->stack = (char *)f->mapping + guard_bytes;
     f->stack_bytes = usable;
@@ -2367,7 +2404,19 @@ void linea_fiber_destroy(struct linea_fiber *f) {
 #if __has_feature(thread_sanitizer)
     if (f->tsan_fiber != NULL) __tsan_destroy_fiber(f->tsan_fiber);
 #endif
-    if (munmap(f->mapping, f->mapping_bytes) != 0) fail("linea: a fiber's stack could not be unmapped\n");
+    void *mapping = f->mapping;
+    struct fiber_loop *loop = f->loop;
+    if (cacheable_stack(loop, f->stack_bytes)) {
+        /* All scheduler references have retired and guard bounds have
+         * returned to the carrier. Publish only the raw guarded mapping. */
+        lock_metadata(loop);
+        if (loop->idle_stack_count < loop->count && loop->idle_stack_count < max_idle_stacks) {
+            loop->idle_stacks[loop->idle_stack_count++] = mapping;
+            mapping = NULL;
+        }
+        unlock_metadata(loop);
+    }
+    if (mapping != NULL && munmap(mapping, f->mapping_bytes) != 0) fail("linea: a fiber's stack could not be unmapped\n");
     free(f);
 #if (defined(LINEA_FIBER_BUSY_SOURCE_TEST) || defined(LINEA_FIBER_NEW_WORK_TEST))
     if (report_busy) {

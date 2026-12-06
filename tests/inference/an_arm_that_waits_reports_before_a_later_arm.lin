@@ -4,7 +4,7 @@
 fn pick(n: UInt8) -> UInt8 {
     let chosen = match n {
         0 => {
-            let _flag: UInt8 = true
+            let _: UInt8 = true
             Option.None
         },
         1 => Option.Some(n),

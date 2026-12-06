@@ -10,7 +10,7 @@ error[O-Leak]: `ticket` (a linear `Ticket`) is still owned when this write repla
 error[O-Leak]: `items` (a linear `Vec[UInt8, mem.SystemAllocator]`) is still owned when this write replaces it
   --> tests/pattern_parameters/a_write_over_an_inout_binders_linear_part_is_refused.lin:21:5
    |
-20 | fn reset(inout pair (items, _size): (Vec[UInt8], UInt8)) {
+20 | fn reset(inout pair (items, _): (Vec[UInt8], UInt8)) {
    |                      ----- acquired here
 21 |     items = Vec.new()
    |     ^^^^^ this write drops the old value

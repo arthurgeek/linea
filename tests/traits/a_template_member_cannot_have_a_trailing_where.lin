@@ -3,7 +3,7 @@ trait Structural {
 }
 
 template impl Structural {
-    fn value[T](_self: Self, _value: T) -> UInt8
+    fn value[T](_: Self, _: T) -> UInt8
     where T: Copyable {
         7
     }

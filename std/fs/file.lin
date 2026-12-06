@@ -90,7 +90,7 @@ impl FsFailure {
 
 // Close `fd`, returning the error of a failed close.
 fn close_descriptor(fd: Int32) -> Option[io.IoError] where carries() {
-    let answer = mem._close_fd(fd)
+    let answer = mem.close_fd(fd)
     if answer < 0 {
         return .Some(io.IoError.from_os(.Close, Int32(-answer)))
     }
@@ -110,14 +110,14 @@ fn prepare[A: Allocator](allocator: A, path: Path) -> Result[Target[A], FsFailur
     let parts = path.components() else |reason| {
         return .Err(FsFailure.new(.Path(reason)))
     }
-    let parent = mem._terminated(allocator, parts.parent) else |reason| {
+    let parent = mem.terminated(allocator, parts.parent) else |reason| {
         return .Err(FsFailure.new(.Allocation(reason)))
     }
-    let name = mem._terminated(allocator, parts.name) else |reason| {
+    let name = mem.terminated(allocator, parts.name) else |reason| {
         parent.release()
         return .Err(FsFailure.new(.Allocation(reason)))
     }
-    let answer = mem._open_parent_fd(parent)
+    let answer = mem.open_parent_fd(parent)
     parent.release()
     if answer < 0 {
         name.release()
@@ -148,7 +148,7 @@ impl File {
         defer let owned = scratch_path()
         let path = Path.from_str(owned.view()).unwrap()
         defer remove_scratch(path)
-        let _written = write_file(path, "tea".as_bytes(), policy: .CreateNew).unwrap()
+        let _ = write_file(path, "tea".as_bytes(), policy: .CreateNew).unwrap()
         var file = File.open(path) else |_| {
             return testing.assert(false, "opening a written file failed")
         }
@@ -178,7 +178,7 @@ impl File {
         defer let owned = scratch_path()
         let path = Path.from_str(owned.view()).unwrap()
         defer remove_scratch(path)
-        let _written = write_file(path, "tea".as_bytes(), policy: .CreateNew).unwrap()
+        let _ = write_file(path, "tea".as_bytes(), policy: .CreateNew).unwrap()
         var file = File.open_in(arena.handle(), path) else |_| {
             return testing.assert(false, "opening a file over an arena failed")
         }
@@ -377,7 +377,7 @@ impl io.Close for File {
 // policy, closing the parent whether or not the open succeeds.
 fn open_file[A: Allocator](allocator: A, path: Path, policy: mem.OpenPolicy) -> Result[File, FsFailure] where carries() {
     let target = prepare(allocator, path)?
-    let answer = mem._open_at_fd(target.name, target.parent, policy, default_file_mode)
+    let answer = mem.open_at_fd(target.name, target.parent, policy, default_file_mode)
     if answer < 0 {
         let failure = FsFailure.new(.Io(io.IoError.from_os(.Open, Int32(-answer))))
         match complete(target, failure) {
@@ -438,7 +438,7 @@ test "each allocation failure covers a direct file write" -> Result[(), testing.
             defer let owned = scratch_path()
             let path = Path.from_str(owned.view()).unwrap()
             defer remove_scratch(path)
-            let _written = write_file_in(allocator, path, "tea".as_bytes(), policy: .CreateNew)?
+            let _ = write_file_in(allocator, path, "tea".as_bytes(), policy: .CreateNew)?
             return .Ok(())
         },
         FsFailure.is_refusal,
@@ -507,7 +507,7 @@ test "direct file writes require a policy and report the accepted extent" {
 // and a failure to close the parent is kept beside it.
 pub fn remove_file_in[A: Allocator](allocator: A, path: Path) -> Result[(), FsFailure] where carries() {
     let target = prepare(allocator, path)?
-    let removed = mem._unlink_at_fd(target.name, target.parent)
+    let removed = mem.unlink_at_fd(target.name, target.parent)
     let failure = if removed < 0 {
         FsFailure.new(.Io(io.IoError.from_os(.Remove, Int32(-removed))))
     } else {
@@ -525,11 +525,11 @@ pub fn remove_file(path: Path) -> Result[(), FsFailure] where carries() {
 test "removing a file takes its name and reports a missing one" {
     defer let owned = scratch_path()
     let path = Path.from_str(owned.view()).unwrap()
-    let _written = write_file(path, "abc".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(path, "abc".as_bytes(), policy: .CreateNew).unwrap()
     testing.assert_ok_eq(remove_file(path), (), "an existing file was not removed")?
     let reopened = match File.open(path) {
         Ok(file) => {
-            let _closed = file.close()
+            match file.close() { _ => {} }
             true
         },
         Err(_) => false,
@@ -545,14 +545,14 @@ test "removing a file takes its name and reports a missing one" {
     testing.assert(missing, "removing a missing file did not report it as not found")?
     // The arena holds only the parent's and the name's scratch copies.
     defer let arena = mem.Arena.open(mem.system(), size: 4096)
-    let _again = write_file(path, "abc".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(path, "abc".as_bytes(), policy: .CreateNew).unwrap()
     testing.assert_ok_eq(remove_file_in(arena.handle(), path), (), "a file was not removed with an arena's scratch")?
 }
 
 impl Release for File {
     fn release(sink self: Self) {
         let File { fd: fd } = self
-        let _closed = close_descriptor(fd)
+        let _ = close_descriptor(fd)
     }
 }
 
@@ -568,7 +568,8 @@ impl io.Reader for File {
 impl io.ByteWriter for File {
     type Error = io.IoError
 
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 

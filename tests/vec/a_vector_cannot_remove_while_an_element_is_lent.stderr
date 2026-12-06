@@ -1,5 +1,5 @@
 error[O-Lent]: this writes a place the construct around it is lending
- --> tests/vec/a_vector_cannot_remove_while_an_element_is_lent.lin:7:35
+ --> tests/vec/a_vector_cannot_remove_while_an_element_is_lent.lin:7:28
   |
-7 |         let _removed = Vec.remove(&values, 0)
-  |                                   ^^^^^^^ write it after the construct ends, or take what it names instead of lending it
+7 |         let _ = Vec.remove(&values, 0)
+  |                            ^^^^^^^ write it after the construct ends, or take what it names instead of lending it

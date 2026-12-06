@@ -5,9 +5,9 @@ struct Reader {}
 
 impl Label[2] for Reader {}
 
-fn _read[R: Label[3]](_reader: R) {}
+pub fn read_label[R: Label[3]](_: R) {}
 
 fn main() -> UInt8 {
-    let _reader = Reader {}
+    let _ = Reader {}
     0
 }

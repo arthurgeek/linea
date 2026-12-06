@@ -4,7 +4,7 @@ error[N-Ambiguous]: `Left` and `Right` both declare `Item`, and `Self` reaches b
 17 |     fn pick(self: Self) -> Self.Item
    |                            ^^^^^^^^^ read it through a parameter bounded by one of them alone
 error[N-Ambiguous]: `Left` and `Right` both declare `Item`, and `T` reaches both through its bounds
-  --> tests/traits/two_supertraits_declaring_one_name_make_it_ambiguous.lin:24:28
+  --> tests/traits/two_supertraits_declaring_one_name_make_it_ambiguous.lin:24:31
    |
-24 | fn _both[T: Both](t: T) -> T.Item {
-   |                            ^^^^^^ read it through a parameter bounded by one of them alone
+24 | pub fn both[T: Both](t: T) -> T.Item {
+   |                               ^^^^^^ read it through a parameter bounded by one of them alone

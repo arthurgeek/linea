@@ -4,7 +4,8 @@ use counter.Counter
 
 // An optional counter is `Shareable` only where the counter is, and the
 // counter holds a handle C has not said two threads may read.
-fn read_from_any_task[T: Shareable](_value: T) -> UInt8 {
+fn read_from_any_task[T: Shareable](value: T) -> UInt8 {
+    let _ = borrow value
     0
 }
 

@@ -8,7 +8,8 @@ struct Holder {
 }
 
 impl Holder {
-    pub fn give[T](h: Holder, _u: T) -> UInt8 {
+    pub fn give[T](h: Holder, value: T) -> UInt8 {
+        let _ = borrow value
         h.n
     }
 }
@@ -21,6 +22,5 @@ fn main() -> UInt8 {
     let a = Holder.give(h, right)
     let b = Holder.give(h, left)
     let c = Holder.give(h, pair)
-    let _h = h
     a + b + c
 }

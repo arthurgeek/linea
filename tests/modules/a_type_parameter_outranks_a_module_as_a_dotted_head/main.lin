@@ -31,6 +31,6 @@ fn first[_1: Carry](h: _1) -> _1.Item {
 fn main() -> UInt8 {
     let held: Holder = .{ v = 4 }
     let r = first(held)
-    let _h = held
+    let _ = held
     r + _1.zero()
 }

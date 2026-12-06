@@ -22,6 +22,6 @@ impl Iterator for Protocol {
 fn main() -> UInt8 {
     let protocol: Protocol = .{ at = 0, stop = 2 }
     let selected = protocol.filter(|item| item >= 1)
-    for _item in selected {}
+    for _ in selected {}
     0
 }

@@ -2,7 +2,7 @@ trait Mark {}
 
 impl[T, let n: UInt64] Mark for [T; n] {}
 
-fn count(_values: [UInt8; 1]) -> UInt8
+fn count(_: [UInt8; 1]) -> UInt8
 where [UInt8; 1]: Mark {
     0
 }

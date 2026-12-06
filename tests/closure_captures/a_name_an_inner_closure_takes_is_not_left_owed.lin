@@ -24,7 +24,7 @@ fn wrong_result() -> UInt8 {
 
 fn wrong_annotation() -> UInt8 {
     let ticket = Ticket.Seat(2)
-    let _outer: UInt8 = || {
+    let _: UInt8 = || {
         let inner = || redeem(ticket)
         inner()
     }
@@ -33,7 +33,8 @@ fn wrong_annotation() -> UInt8 {
 
 fn unknown_callee() -> UInt8 {
     let ticket = Ticket.Seat(3)
-    let _spare = Ticket.Seat(4)
+    let spare = Ticket.Seat(4)
+    let _ = borrow spare
     lookup(
         || {
             let inner = || redeem(ticket)

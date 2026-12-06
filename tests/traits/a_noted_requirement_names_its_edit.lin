@@ -13,7 +13,7 @@ impl[T: Weigh] Show for Pair[T] {}
 
 struct Token {}
 
-fn shown[S: Show](_s: S) -> UInt8 {
+fn shown[S: Show](_: S) -> UInt8 {
     5
 }
 

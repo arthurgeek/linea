@@ -1,9 +1,9 @@
 trait Label {
-    fn label(_self: Self) -> UInt8
+    fn label(_: Self) -> UInt8
 }
 
 template impl Label where reflect.target: struct {
-    fn label(_self: Self) -> UInt8 {
+    fn label(_: Self) -> UInt8 {
         7
     }
 }
@@ -14,6 +14,6 @@ enum Choice {
 }
 
 fn main() -> UInt8 {
-    let _choice: Choice = .First
+    let _: Choice = .First
     0
 }

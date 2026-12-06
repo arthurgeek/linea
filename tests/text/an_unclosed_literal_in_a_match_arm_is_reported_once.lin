@@ -2,7 +2,7 @@
 // after it, so the arm on the next line is still read, and a mistake in it is
 // reported.
 fn main() -> UInt8 {
-    let _said = match 1 {
+    let _ = match 1 {
         1 => "unterminated
         _ => nope,
     }

@@ -23,11 +23,11 @@ fn wild(go: Bool) -> UInt8 {
     }
 }
 
-fn _absurd(sink n: Nothing) -> UInt8 {
+pub fn absurd(sink n: Nothing) -> UInt8 {
     match n {}
 }
 
-fn _second(sink p: (Nothing, UInt8)) -> UInt8 {
+pub fn second(sink p: (Nothing, UInt8)) -> UInt8 {
     match p {
         (_, n) => n,
     }

@@ -5,6 +5,6 @@ struct Forged {}
 impl mem.GpuResidentBuffer for Forged {}
 
 fn main() -> UInt8 {
-    let _forged = Forged {}
+    let _ = Forged {}
     0
 }

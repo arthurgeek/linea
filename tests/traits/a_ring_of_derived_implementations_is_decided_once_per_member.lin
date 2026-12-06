@@ -207,7 +207,7 @@ struct Stop39[X] {
     x: X,
 }
 
-fn settled[T: Settle](_value: T) {}
+fn settled[T: Settle](_: T) {}
 
 fn main() -> UInt8 {
     let stop: Stop0[UInt8] = .{ x = 0 }

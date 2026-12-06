@@ -4,7 +4,8 @@ trait View {
 }
 
 template impl View {
-    fn get(_self: Self) -> Str where borrows(_self) {
+    fn get(self: Self) -> Str where borrows(self) {
+        let _ = borrow self
         ""
     }
 }

@@ -21,7 +21,9 @@ struct Pair[A, B] {
 }
 
 impl[_T, _T] Give[_T] for Pair[_T, _T] {
-    fn give(_self: Self, _u: _T) -> UInt8 {
+    fn give(self: Self, u: _T) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow u
         5
     }
 }

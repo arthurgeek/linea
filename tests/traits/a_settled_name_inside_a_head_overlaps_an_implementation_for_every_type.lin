@@ -19,13 +19,15 @@ trait Peeks {
 }
 
 impl Peeks for Holder[Probe.Reading] {
-    fn peek(_self: Self) -> UInt8 {
+    fn peek(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl[T] Peeks for T {
-    fn peek(_self: Self) -> UInt8 {
+    fn peek(self: Self) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

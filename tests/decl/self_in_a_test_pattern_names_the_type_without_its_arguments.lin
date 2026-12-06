@@ -24,7 +24,7 @@ struct Shelf[T] {
 }
 
 impl[T] Shelf[T] {
-    pub fn count(_self: Self) -> UInt32 {
+    pub fn count(_: Self) -> UInt32 {
         1
     }
 

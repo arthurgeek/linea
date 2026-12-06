@@ -29,9 +29,16 @@ test "text is lent at its first byte" {
     .Ok(())
 }
 
-// Lend the bytes `view` holds to C, at a non-null address even when it holds
-// none.
-pub fn bytes_of(view: mem.Slice[UInt8]) -> Bytes where carries(view) {
+// Types with a fully initialized byte representation and no padding.
+internal trait ByteRepresentation {}
+
+impl ByteRepresentation for UInt8 {}
+
+impl ByteRepresentation for UInt32 {}
+
+// Lend the native representation to C, at a non-null address even for an
+// empty view. Keep the original owner borrowed for the lifetime of the view.
+pub fn bytes_of[T: ByteRepresentation](view: mem.Slice[T]) -> Bytes where carries(view) {
     if view.length() != 0 {
         return Bytes(address.raw(mem.foreign_address(view)))
     }

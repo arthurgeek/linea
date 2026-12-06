@@ -1,8 +1,8 @@
 error[S-String]: unterminated string literal
- --> tests/text/an_unclosed_literal_ending_a_one_line_match_is_reported_once.lin:5:32
+ --> tests/text/an_unclosed_literal_ending_a_one_line_match_is_reported_once.lin:5:28
   |
-5 |     let _said = match 1 { 1 => "x }
-  |                                ^^^^ string starts here and is never closed
+5 |     let _ = match 1 { 1 => "x }
+  |                            ^^^^ string starts here and is never closed
 error[N-Undefined]: undefined name `nope`
  --> tests/text/an_unclosed_literal_ending_a_one_line_match_is_reported_once.lin:6:5
   |

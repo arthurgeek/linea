@@ -14,23 +14,23 @@ error[T-Bound]: `Option` takes 1 type argument(s), and was given 2
 6 |     fn tally(self: Self, counts: [Int64; "3"], marks: [Bool; -1], note: Option[Str, Str]) -> Int64
   |                                                                         ^^^^^^ give it the arguments it declares
 error[T-ArraySize]: an array's length is a count, and a count is a number
-  --> tests/typecheck/a_parameter_type_is_resolved_once.lin:12:44
+  --> tests/typecheck/a_parameter_type_is_resolved_once.lin:12:34
    |
-12 |     fn tally(_self: Self, _counts: [Int64; "3"], _marks: [Bool; -1], _note: Option[Str, Str]) -> Int64 {
-   |                                            ^^^ this is not a number
+12 |     fn tally(_: Self, _: [Int64; "3"], _: [Bool; -1], _: Option[Str, Str]) -> Int64 {
+   |                                  ^^^ this is not a number
 error[T-ArraySize]: an array's length is a count, and a count is not negative
-  --> tests/typecheck/a_parameter_type_is_resolved_once.lin:12:65
+  --> tests/typecheck/a_parameter_type_is_resolved_once.lin:12:50
    |
-12 |     fn tally(_self: Self, _counts: [Int64; "3"], _marks: [Bool; -1], _note: Option[Str, Str]) -> Int64 {
-   |                                                                 ^^ this is negative
+12 |     fn tally(_: Self, _: [Int64; "3"], _: [Bool; -1], _: Option[Str, Str]) -> Int64 {
+   |                                                  ^^ this is negative
 error[T-Bound]: `Option` takes 1 type argument(s), and was given 2
-  --> tests/typecheck/a_parameter_type_is_resolved_once.lin:12:77
+  --> tests/typecheck/a_parameter_type_is_resolved_once.lin:12:58
    |
-12 |     fn tally(_self: Self, _counts: [Int64; "3"], _marks: [Bool; -1], _note: Option[Str, Str]) -> Int64 {
-   |                                                                             ^^^^^^ give it the arguments it declares
+12 |     fn tally(_: Self, _: [Int64; "3"], _: [Bool; -1], _: Option[Str, Str]) -> Int64 {
+   |                                                          ^^^^^^ give it the arguments it declares
 error[T-Operands]: expected `Int64`, found `Bool`
-  --> tests/typecheck/a_parameter_type_is_resolved_once.lin:17:31
+  --> tests/typecheck/a_parameter_type_is_resolved_once.lin:17:25
    |
-17 | fn total(_counts: [Int64; 1 + true]) -> Int64 {
-   |                           - expected because of this operand
-   |                               ^^^^ expected `Int64`, found `Bool`
+17 | fn total(_: [Int64; 1 + true]) -> Int64 {
+   |                     - expected because of this operand
+   |                         ^^^^ expected `Int64`, found `Bool`

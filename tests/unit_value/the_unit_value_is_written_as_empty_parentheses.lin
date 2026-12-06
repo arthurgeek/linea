@@ -4,7 +4,7 @@
 // passes the value.
 let nothing: () = ()
 
-fn keep[T](_value: T) {}
+fn keep[T](_: T) {}
 
 fn finished(early: Bool) -> Result[(), Int64] {
     if early {
@@ -25,7 +25,7 @@ fn wrap[T](sink value: T) -> Option[T] {
     .Some(value)
 }
 
-fn settle(_value: () = nothing) -> UInt8 {
+fn settle(_: () = nothing) -> UInt8 {
     0
 }
 

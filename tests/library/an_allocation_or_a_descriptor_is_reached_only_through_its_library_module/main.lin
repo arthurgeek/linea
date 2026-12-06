@@ -17,9 +17,9 @@ fn main() -> UInt8 {
     let at = linea_alloc(16, 8)
     linea_free(at, 16, 8)
     linea_free(at, 16, 8)
-    let _closed = linea_close(1)
+    let _ = linea_close(1)
     var bits: UInt64 = 0
     var offset: UInt64 = 0
-    let _parsed = linea_float64_parse(4096, 8, &bits, &offset)
+    let _ = linea_float64_parse(4096, 8, &bits, &offset)
     0
 }

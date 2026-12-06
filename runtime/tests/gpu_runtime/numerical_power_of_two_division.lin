@@ -1,0 +1,39 @@
+import std.gpu
+
+fn half(value: Float32) -> Float32 {
+    value / -2.0
+}
+
+fn grow(value: Float32) -> Float32 {
+    value / 0.0009765625
+}
+
+fn third(value: Float32) -> Float32 {
+    value / 3.0
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let input = [
+        Float32(0.0), -0.0, Float32.from_bits(1), Float32.from_bits(3),
+        Float32.from_bits(2155872255), Float32.from_bits(8388608), Float32.from_bits(8388609),
+        1.0, -2.0, Float32.from_bits(2139095039), Float32.from_bits(2139095040),
+        Float32.from_bits(4286578688), Float32.from_bits(2139095041), Float32.from_bits(4290847557),
+    ]
+    defer let device = gpu.Device.open()?
+    defer let values = device.upload(input.as_slice(), [UInt64(14)])?
+    defer let halves = values.map(half)?
+    defer let scaled = values.map(grow)?
+    defer let rounded = values.map(third)?
+    defer let a = gpu.download(halves)?
+    defer let b = gpu.download(scaled)?
+    defer let c = gpu.download(rounded)?
+    for i in UInt64(0)..14 {
+        if a[i].to_bits() != half(input[i]).to_bits() || b[i].to_bits() != grow(input[i]).to_bits() || c[i].to_bits() != third(input[i]).to_bits() {
+            return .Ok(1)
+        }
+    }
+    if a[0].to_bits() != 2147483648 || a[1].to_bits() != 0 || a[3].to_bits() != 2147483650 {
+        return .Ok(2)
+    }
+    .Ok(0)
+}

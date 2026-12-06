@@ -7,11 +7,11 @@ impl[T] Box[T] {
         panic("x")
     }
 
-    fn count(_self: Self, n: UInt8) -> UInt8 {
+    fn count(_: Self, n: UInt8) -> UInt8 {
         n
     }
 
-    fn put(inout _self: Self, _v: T) {
+    fn put(inout _: Self, _: T) {
         panic("x")
     }
 }

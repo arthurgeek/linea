@@ -16,7 +16,8 @@ trait Apply {
 }
 
 template impl Apply where reflect.target: struct, reflect.components: Zero {
-    fn apply(_self: Self, f: fn(x: UInt64) -> UInt64) -> UInt64 {
+    fn apply(self: Self, f: fn(x: UInt64) -> UInt64) -> UInt64 {
+        let _ = borrow self
         let twice = |x: UInt64| f(x: f(x: x))
         twice(x: 1)
     }

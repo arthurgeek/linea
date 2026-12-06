@@ -1,7 +1,7 @@
 error[T-RangePlace]: a range place is copied out of or assigned into whole
- --> tests/ownership/selection_recovery/invalid_range_place.lin:3:18
+ --> tests/ownership/selection_recovery/invalid_range_place.lin:3:13
   |
-3 |     let _wrong = values[0..1]
-  |                  ^^^^^^^^^^^^ this use is neither, and a part of a range place names nothing
+3 |     let _ = values[0..1]
+  |             ^^^^^^^^^^^^ this use is neither, and a part of a range place names nothing
   |
   = help: write `copy(values[0..1])` to bind a new array holding the run's elements

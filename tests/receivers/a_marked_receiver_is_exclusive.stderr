@@ -17,11 +17,11 @@ error[N-Aliased]: this names a place another argument mutates
    |      ------- mutated as the receiver
    |                     ^^^^^^^^ already lent as the receiver of this `&` call
 error[N-Aliased]: this names a place another argument mutates
-  --> tests/receivers/a_marked_receiver_is_exclusive.lin:40:21
+  --> tests/receivers/a_marked_receiver_is_exclusive.lin:40:17
    |
-40 |     let _both = sum(counter.total(), &counter.next())
-   |                     ^^^^^^^^^^^^^^^ this argument accesses the same place
-   |                                      --------------- mutated by this argument
+40 |     let _ = sum(counter.total(), &counter.next())
+   |                 ^^^^^^^^^^^^^^^ this argument accesses the same place
+   |                                  --------------- mutated by this argument
 error[N-Aliased]: this names a place another argument mutates
   --> tests/receivers/a_marked_receiver_is_exclusive.lin:45:20
    |

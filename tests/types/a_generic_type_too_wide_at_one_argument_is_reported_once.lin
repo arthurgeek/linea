@@ -5,11 +5,11 @@ struct Edge[T] {
     last: T,
 }
 
-fn weigh(_given: borrow Edge[UInt64]) -> UInt8 {
+fn weigh(_: borrow Edge[UInt64]) -> UInt8 {
     0
 }
 
 fn main() -> UInt8 {
-    let _weigher = weigh
+    let _ = weigh
     0
 }

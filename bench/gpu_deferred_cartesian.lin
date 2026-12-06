@@ -1,0 +1,82 @@
+import std.bench
+import std.gpu
+import std.io
+import std.mem
+import std.time
+
+fn shift(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn double(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn halve(value: UInt32) -> UInt32 {
+    value / 2
+}
+
+fn add(column: Float32, row: UInt32) -> Float32 {
+    column + Float32(row)
+}
+
+fn encode(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn compare(device: gpu.Device, width: UInt64, height: UInt64) -> Result[Bool, gpu.GpuError] {
+    defer let xs = mem.Vec.from_fn(width, |index| Float32(index % 7)).unwrap()
+    defer let ys = mem.Vec.from_fn(height, |index| UInt32(index % 11)).unwrap()
+    defer let columns = device.upload(xs.as_slice(), [width])?
+    defer let rows = device.upload(ys.as_slice(), [height])?
+    // All intermediate values are small integers. The oracle needs only
+    // the seven column classes and eleven row classes.
+    defer let expected = mem.Vec.from_fn(77, |index| Float32(2 * (index % 7 + 1) + (index / 7) / 4).to_bits()).unwrap()
+    let schedule = bench.Schedule.new(warmups: 16, repetitions: 1, samples: 21, cases: 2).unwrap()
+    for round in UInt64(0)..schedule.rounds() {
+        for turn in UInt64(0)..schedule.cases() {
+            let mode = schedule.case_at(round, turn).unwrap()
+            let start = time.Instant.now()
+            defer let result = if mode == 0 {
+                defer let shifted = gpu.map(columns, shift)?
+                defer let halved = gpu.map(rows, halve)?
+                defer let mapped_columns = gpu.map(shifted, double)?
+                defer let mapped_rows = gpu.map(halved, halve)?
+                defer let grid = gpu.outer_map(mapped_columns, mapped_rows, add)?
+                gpu.map(grid, encode)?
+            } else {
+                defer let first = gpu.prepare_map(columns, shift)?.then_map(double)?
+                let second = gpu.prepare_map(rows, halve)?.then_map(halve)?
+                gpu.outer_deferred(first, second, add)?.then_map(encode)?.submit()?.wait()?
+            }
+            let nanoseconds = start.elapsed().nanoseconds()
+            if result.dimensions() != [height, width] {
+                return .Ok(false)
+            }
+            defer let received = gpu.download(result)?
+            if received.length() != width * height {
+                return .Ok(false)
+            }
+            for index in UInt64(0)..received.length() {
+                let row = (index / width) % 11
+                let column = index % width % 7
+                if received[index] != expected[row * 7 + column] {
+                    return .Ok(false)
+                }
+            }
+            if schedule.sample_index(round).is_some() {
+                io.println("{width},{height},{mode},{round},{nanoseconds}").unwrap()
+            }
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    io.println("width,height,path,trial,nanoseconds").unwrap()
+    if !compare(device, 7, 16)? || !compare(device, 65, 129)? || !compare(device, 528, 512)? {
+        return .Ok(1)
+    }
+    .Ok(0)
+}

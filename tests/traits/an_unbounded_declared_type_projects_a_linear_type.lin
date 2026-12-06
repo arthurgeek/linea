@@ -14,17 +14,19 @@ struct Middle {
 }
 
 struct Top {
-    _n: UInt8,
+    n_field: UInt8,
 }
 
 impl Outer for Top {
     type Mid = Middle
 
-    fn mid(_self: Top) -> Self.Mid {
+    fn mid(self: Top) -> Self.Mid {
+        let _ = borrow self
         .{ n = 2 }
     }
 
-    fn size(_self: Top, sink m: Self.Mid) -> UInt8 {
+    fn size(self: Top, sink m: Self.Mid) -> UInt8 {
+        let _ = borrow self
         m.n
     }
 }
@@ -36,6 +38,6 @@ fn both[O: Outer](o: O) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let t: Top = .{ _n = 1 }
+    let t: Top = .{ n_field = 1 }
     both(t)
 }

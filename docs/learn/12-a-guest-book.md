@@ -182,15 +182,15 @@ settle one:
 
 <!-- guide: unchecked diagnostic from tests/cmd/guest_book/a_forgotten_statement_is_refused.cmd -->
 ```text
-error[O-Leak]: `_statement` (a linear `sqlite.Statement`) is still owned when this path leaves
+error[O-Leak]: `statement` (a linear `sqlite.Statement`) is still owned when this path leaves
  --> app/main.lin:6:9
   |
-6 |     let _statement = db.prepare("SELECT COUNT(*) FROM entries")?
-  |         ^^^^^^^^^^ never settled on the path that reaches the end of this block
-8 | }
+6 |     let statement = db.prepare("SELECT COUNT(*) FROM entries")?
+  |         ^^^^^^^^^ never settled on the path that reaches the end of this block
+9 | }
   | - the block ends here
   |
-  = help: settle it first with `_statement.release()` or `_statement.finish()`
+  = help: settle it first with `statement.release()` or `statement.finish()`
 ```
 
 Because `Statement` also implements `Release` by calling `finish`, a caller in
@@ -469,7 +469,8 @@ or wait on a socket without holding the database connection:
 
 <!-- guide: excerpt examples/guest-book/main.lin -->
 ```linea
-fn home(inout ctx: Ctx, request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn home(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     defer let entries = match ctx.book.newest(newest_shown) {
         Ok(entries) => entries,
         Err(error) => return .Err(unavailable(request, error)),
@@ -501,7 +502,7 @@ fn open_store(name: Str, memory: Bool) -> Result[Store, OpenError] {
             let connected = if memory {
                 Book.open_in_memory(owned_name.view())
             } else {
-                Book.initialize(owned_name.view()).and_then([owned_name] |sink _initialized| Book.connect(owned_name.view()))
+                Book.initialize(owned_name.view()).and_then([owned_name] |sink _| Book.connect(owned_name.view()))
             }
             match connected {
                 Ok(book) => {
@@ -671,7 +672,7 @@ error[T-Bound]: `R.Error` requires `Owned`, and `Str` can carry a borrow: it hol
 9   |     let _ = http.listen_and_serve(net.loopback(8080), routes) else |_| {
     |                  ^^^^^^^^^^^^^^^^ `Str` is not `Owned`; pass a value whose type owns everything it holds
    ::: std/http/serve.lin
-985 | ... ler: Handler[(), mem.SystemAllocator] + Observer + Release, R.Error: Owned + Isolated + Release {
+987 | ... ler: Handler[(), mem.SystemAllocator] + Observer + Release, R.Error: Owned + Isolated + Release {
     |                                                                 ------- required by this `where` clause
 ```
 

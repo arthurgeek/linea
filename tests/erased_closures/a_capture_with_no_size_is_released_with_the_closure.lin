@@ -19,7 +19,8 @@ impl Release for Ticket {
 fn main() -> Result[UInt8, mem.Oom] {
     let ticket = Ticket {}
     let admit = mem.Closure.open(
-        [sink _held = ticket] || -> UInt8 {
+        [sink held = ticket] || -> UInt8 {
+            let _ = borrow held
             5
         },
     )?

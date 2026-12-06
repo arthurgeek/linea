@@ -1,0 +1,76 @@
+import std.gpu
+
+fn add_positive(value: Float32) -> Float32 {
+    value + 0.0
+}
+
+fn add_negative(value: Float32) -> Float32 {
+    -0.0 + value
+}
+
+fn subtract_positive(value: Float32) -> Float32 {
+    value - 0.0
+}
+
+fn subtract_negative(value: Float32) -> Float32 {
+    value - -0.0
+}
+
+fn positive_subtract(value: Float32) -> Float32 {
+    0.0 - value
+}
+
+fn negative_subtract(value: Float32) -> Float32 {
+    -0.0 - value
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let values = [
+        Float32(0.0),
+        -0.0,
+        1.0,
+        -1.0,
+        Float32.from_bits(1),
+        Float32.from_bits(2147483649),
+        Float32.from_bits(2139095040),
+        Float32.from_bits(4286578688),
+        Float32.from_bits(2139095041),
+        Float32.from_bits(4290772993),
+    ]
+    defer let device = gpu.Device.open()?
+    defer let input = device.upload(values.as_slice(), [UInt64(10)])?
+    defer let a = input.map(add_positive)?
+    defer let b = input.map(add_negative)?
+    defer let c = input.map(subtract_positive)?
+    defer let d = input.map(subtract_negative)?
+    defer let e = input.map(positive_subtract)?
+    defer let f = input.map(negative_subtract)?
+    defer let ap = gpu.download(a)?
+    defer let an = gpu.download(b)?
+    defer let sp = gpu.download(c)?
+    defer let sn = gpu.download(d)?
+    defer let ps = gpu.download(e)?
+    defer let ns = gpu.download(f)?
+    for i in UInt64(0)..10 {
+        let value = values[i]
+        if ap[i].to_bits() != add_positive(value).to_bits() {
+            return .Ok(1)
+        }
+        if an[i].to_bits() != add_negative(value).to_bits() {
+            return .Ok(2)
+        }
+        if sp[i].to_bits() != subtract_positive(value).to_bits() {
+            return .Ok(3)
+        }
+        if sn[i].to_bits() != subtract_negative(value).to_bits() {
+            return .Ok(4)
+        }
+        if ps[i].to_bits() != positive_subtract(value).to_bits() {
+            return .Ok(5)
+        }
+        if ns[i].to_bits() != negative_subtract(value).to_bits() {
+            return .Ok(6)
+        }
+    }
+    .Ok(0)
+}

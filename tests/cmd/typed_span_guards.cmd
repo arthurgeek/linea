@@ -24,7 +24,7 @@ guards already bound the scaled offset and the end of the element.
   >         UInt64(1)
   >     }
   >     defer var words = mem.Vec.filled(2, UInt32(0)).unwrap()
-  >     var fill = inout [position] |inout left: mem.View[UInt32], inout _right: mem.View[UInt32]| {
+  >     var fill = inout [position] |inout left: mem.View[UInt32], inout _: mem.View[UInt32]| {
   >         write(&left, position)
   >     }
   >     &words.split(2, &fill)

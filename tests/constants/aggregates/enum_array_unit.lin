@@ -8,7 +8,7 @@ let rows: [Entry; 2] = [.{ name = "a", mode = .Plain }, .{ name = "tea", mode = 
 
 let empty: () = ()
 
-fn settle(_value: () = empty) -> UInt8 {
+fn settle(_: () = empty) -> UInt8 {
     0
 }
 

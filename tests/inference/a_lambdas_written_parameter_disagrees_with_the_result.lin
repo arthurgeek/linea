@@ -25,7 +25,7 @@ impl Protocol for Boss {
 
 // Runs `body` on the worker's end and hands back the other end.
 fn start[P: Protocol, F: sink fn(sink me: Chan[P]) -> UInt64](sink body: F) -> Chan[P.Dual] {
-    let _answer = body(.{ id = 1 })
+    let _ = body(.{ id = 1 })
     .{ id = 2 }
 }
 

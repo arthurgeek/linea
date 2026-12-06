@@ -4,7 +4,7 @@
 fn main() -> UInt8 {
     let xs: Range[UInt8] = 5..5
     var n: UInt8 = 0
-    for _x in xs {
+    for _ in xs {
         n += 1
     }
     n

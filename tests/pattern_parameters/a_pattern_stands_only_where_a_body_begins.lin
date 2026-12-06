@@ -19,11 +19,11 @@ impl Pair {
 
 impl Score for Pair {
     fn score(self: Self, entry: (UInt8, UInt8)) -> UInt8 {
-        self.left + entry._0
+        self.left + entry.0
     }
 
     fn bonus(self: Self, entry: (UInt8, UInt8)) -> UInt8 {
-        self.right + entry._1
+        self.right + entry.1
     }
 }
 
@@ -33,5 +33,5 @@ fn apply[F: fn(entry (a, b): (UInt8, UInt8)) -> UInt8](pair: (UInt8, UInt8), wit
 
 fn main() -> UInt8 {
     let pair: Pair = .{ left = 1, right = 2 }
-    pair.sum() + pair.score((1, 2)) + pair.bonus((1, 2)) + apply((1, 2), |entry| entry._0)
+    pair.sum() + pair.score((1, 2)) + pair.bonus((1, 2)) + apply((1, 2), |entry| entry.0)
 }

@@ -9,7 +9,8 @@ fn add(inout database: Database, name: Str, visits: Int64) -> Result[(), Error] 
     defer var insert = &database.prepare("INSERT INTO guests VALUES (?1, ?2)")?
     &insert.bind_text(1, name)?
     &insert.bind_integer(2, visits)?
-    let _row = &insert.step()?
+    let row = &insert.step()?
+    let _ = borrow row
     .Ok(())
 }
 
@@ -24,7 +25,7 @@ fn main() -> Result[UInt8, io.IoError] {
     defer var database = Database.open(":memory:") else |_| {
         return .Ok(1)
     }
-    let _recorded = record_guests(&database) else |_| {
+    let _ = record_guests(&database) else |_| {
         return .Ok(2)
     }
     defer var guests = &database.prepare("SELECT name, visits FROM guests ORDER BY name") else |_| {

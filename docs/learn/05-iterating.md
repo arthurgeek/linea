@@ -599,7 +599,7 @@ jam costs 40 cents
 ```
 
 `(i, item)` names the position and the item where the loop begins, with no
-`.0` or `._1` in the body. The items here come from slices, so each one is a
+`.0` or `.1` in the body. The items here come from slices, so each one is a
 view of a `Str` in the array, and `*item` reads the text it points at, just as
 `*cents` read a number in the chains above.
 
@@ -1475,7 +1475,7 @@ fn main() -> Result[UInt8, io.IoError] {
         io.println("number: {number}")?
         total += number
         // `next` takes the `+` between two numbers.
-        let _plus = &bytes.next()
+        let _ = &bytes.next()
     }
     io.println("{sum} = {total}")?
     .Ok(0)
@@ -2526,7 +2526,7 @@ fn send(inout output: Output) -> Result[(), json.EncodeError[io.WriteFailure[io.
         // reading this one sees each reading without waiting for the buffer
         // to fill. It answers how many bytes it handed on, which this
         // program does not need.
-        let _sent = &output.flush()?
+        let _ = &output.flush()?
     }
     .Ok(())
 }
@@ -2536,7 +2536,7 @@ fn main() -> UInt8 {
         return 1
     }
     let sent = send(&output)
-    let _stdout = output.finish().settled() else |_| {
+    let _ = output.finish().settled() else |_| {
         return 1
     }
     match sent {

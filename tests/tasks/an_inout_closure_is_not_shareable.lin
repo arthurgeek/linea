@@ -9,7 +9,7 @@ fn wrap_value[T](sink held: T) -> Wrapper[T] where carries(held) {
     .{ held }
 }
 
-fn require_shareable[T: Shareable](_value: T) -> UInt64 {
+fn require_shareable[T: Shareable](_: T) -> UInt64 {
     1
 }
 

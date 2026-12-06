@@ -3,12 +3,12 @@
 // last instance, whether or not the value is called.
 struct Wrap[phantom T] {}
 
-fn spin[T](_seed: T) -> UInt8 {
-    let _next = spin[Wrap[T]]
+fn spin[T](_: T) -> UInt8 {
+    let _ = spin[Wrap[T]]
     0
 }
 
-fn turn[T](_seed: T, again: Bool) -> UInt8 {
+fn turn[T](_: T, again: Bool) -> UInt8 {
     let next = turn[Wrap[T]]
     if again {
         next(Wrap[T] {}, false)

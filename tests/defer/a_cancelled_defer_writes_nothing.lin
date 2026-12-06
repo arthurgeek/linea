@@ -14,15 +14,15 @@ fn take(sink token: Token) -> UInt8 {
 fn run(early: Bool) -> UInt8 {
     var token: Token = .{ id = 1 }
     defer {
-        let _last = take(token)
+        let _ = take(token)
     }
     {
         defer {
-            let _inner = take(token)
+            let _ = take(token)
             token = .{ id = 5 }
         }
         if early {
-            let _first = take(token)
+            let _ = take(token)
             return 1
         }
     }

@@ -13,10 +13,14 @@ fn ;main() -> UInt8 {
     Holder[UInt8];;Give[UInt8].give(a, n) + Holder[Bool];;Give[Bool].give(b, true)
 }
 
-fn Holder[UInt8];;Give[UInt8].give(_self: Holder[UInt8], _u: UInt8) -> UInt8 {
+fn Holder[UInt8];;Give[UInt8].give(self: Holder[UInt8], u: UInt8) -> UInt8 {
+    let _ = borrow self
+    let _ = borrow u
     3
 }
 
-fn Holder[Bool];;Give[Bool].give(_self: Holder[Bool], _u: Bool) -> UInt8 {
+fn Holder[Bool];;Give[Bool].give(self: Holder[Bool], u: Bool) -> UInt8 {
+    let _ = borrow self
+    let _ = borrow u
     3
 }

@@ -46,7 +46,7 @@ fn longest_ascent(elevations: mem.Slice[Int64]) -> Int64 {
         }
         // Take the flat or falling step that ended the ascent, if the trail
         // has one left.
-        let _ended_by = &changes.next()
+        let _ = &changes.next()
     }
     longest
 }

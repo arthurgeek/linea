@@ -1,13 +1,46 @@
 const std = @import("std");
 
+const checked_wide_programs = [_][]const u8{
+    "runtime/tests/gpu_runtime/numerical_checked_int64.lin",
+    "runtime/tests/gpu_runtime/numerical_wide_intermediate.lin",
+    "runtime/tests/gpu_runtime/numerical_wide_words.lin",
+};
+
 const programs = [_][]const u8{
     "runtime/tests/gpu_runtime/numerical_map.lin",
+    "runtime/tests/gpu_runtime/numerical_bits.lin",
+    "runtime/tests/gpu_runtime/numerical_words.lin",
+    "runtime/tests/gpu_runtime/numerical_signed.lin",
+    "runtime/tests/gpu_runtime/numerical_dependent_chain.lin",
+    "runtime/tests/gpu_runtime/numerical_pending_zip.lin",
+    "runtime/tests/gpu_runtime/numerical_pending_join.lin",
+    "runtime/tests/gpu_runtime/numerical_deferred_reduce.lin",
+    "runtime/tests/gpu_runtime/numerical_deferred_products.lin",
+    "runtime/tests/gpu_runtime/numerical_deferred_matmul_join.lin",
+    "runtime/tests/gpu_runtime/numerical_heterogeneous.lin",
+    "runtime/tests/gpu_runtime/numerical_wide.lin",
+    "runtime/tests/gpu_runtime/numerical_static_words.lin",
+    "runtime/tests/gpu_runtime/numerical_count_conversion.lin",
+    "runtime/tests/gpu_runtime/numerical_replay.lin",
+    "runtime/tests/gpu_runtime/numerical_replay_guards.lin",
+    "runtime/tests/gpu_runtime/numerical_replay_counted.lin",
+    "runtime/tests/gpu_runtime/numerical_replay_invariant_operands.lin",
+    "runtime/tests/gpu_runtime/numerical_replay_loop_bounds.lin",
+    "runtime/tests/gpu_runtime/numerical_same_sign_replay.lin",
+    "runtime/tests/gpu_runtime/numerical_unit_scales.lin",
+    "runtime/tests/gpu_runtime/numerical_power_of_two_division.lin",
+    "runtime/tests/gpu_runtime/numerical_zero_offsets.lin",
+    "runtime/tests/gpu_runtime/numerical_nan_observation.lin",
     "runtime/tests/gpu_runtime/numerical_arena.lin",
     "runtime/tests/gpu_runtime/numerical_values.lin",
-    "runtime/tests/gpu_runtime/numerical_reduce.lin",
+    "runtime/tests/gpu_runtime/numerical_irregular.lin",
     "runtime/tests/gpu_runtime/numerical_matmul.lin",
     "runtime/tests/gpu_runtime/numerical_control_flow.lin",
     "runtime/tests/gpu_runtime/numerical_pipeline.lin",
+    "runtime/tests/gpu_runtime/numerical_composition.lin",
+    "runtime/tests/gpu_runtime/numerical_matrix_epilogue.lin",
+    "runtime/tests/gpu_runtime/numerical_map_reduce.lin",
+    "runtime/tests/gpu_runtime/numerical_entry_ranges.lin",
     "runtime/tests/gpu_runtime/numerical_failures.lin",
     "runtime/tests/gpu_runtime/numerical_tasks.lin",
     "runtime/tests/gpu_runtime/numerical_shared.lin",
@@ -22,6 +55,21 @@ const programs = [_][]const u8{
 /// Execute through the actual driver, with mandatory hardware discovery.
 pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-language", "Execute Linea tensor programs on a real GPU");
+    const native_f64 = b.step("test-gpu-float64-native", "Require and exercise strict native Float64 tensor operations");
+    const wide = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_wide.lin");
+    wide.addArgs(&.{ "--", "--require-native" });
+    native_f64.dependOn(&wide.step);
+    const direct_f64 = b.step("test-gpu-float64-direct", "Require strict Float64 execution without Int64 instructions");
+    const direct = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_heterogeneous.lin");
+    direct.addArgs(&.{ "--", "--require-direct" });
+    direct_f64.dependOn(&direct.step);
+    const mixed = b.step("test-gpu-mixed-native", "Require strict mixed Float32 and Float64 tensor execution");
+    const mixed_run = command(b, compiler, runtime, "run", "runtime/tests/gpu_runtime/numerical_heterogeneous.lin");
+    mixed_run.addArgs(&.{ "--", "--require-mixed" });
+    mixed.dependOn(&mixed_run.step);
+    const checked_int64 = b.step("test-gpu-checked-int64", "Require checked Int64 and UInt64 GPU execution");
+    for (checked_wide_programs) |path|
+        checked_int64.dependOn(&command(b, compiler, runtime, "run", path).step);
     for (programs) |path| {
         const variants: usize = if (std.mem.endsWith(u8, path, "numerical_pipeline.lin")) 2 else 1;
         for (0..variants) |variant| {
@@ -38,6 +86,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
         "gpu.SIMD GPU Float32 operations and helper calls preserve raw component bits",
         "gpu.matrix dimensions follow nested array lengths",
         "gpu.opening a device reports unavailable capability or owns a device",
+        "gpu.pending maps publish the final result after dependent dispatch",
         "gpu.upload preserves raw bits and checks zero dimensions before overflow",
         "gpu.an arena opens without committing bytes and rejects a zero budget reservation",
         "gpu.an arena handle copies rows directly without changing their bits",
@@ -56,6 +105,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
     step.dependOn(&benchmark.step);
     const mandelbrot = hardwareTests(b, compiler, runtime, "examples/mandelbrot", "GPU", &.{
         "Mandelbrot GPU matches the CPU frame bit for bit",
+        "Mandelbrot GPU overlap returns a complete frame",
         "the GPU shader selects the expected colors",
     });
     step.dependOn(&mandelbrot.step);
@@ -72,7 +122,7 @@ pub fn add(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyP
 /// this driver path in the ordinary suite as well.
 pub fn addCompile(b: *std.Build, compiler: std.Build.LazyPath, runtime: std.Build.LazyPath) *std.Build.Step {
     const step = b.step("test-gpu-compile", "Compile and embed Linea GPU programs without hardware");
-    for (programs) |path| {
+    for (programs ++ checked_wide_programs) |path| {
         const run = command(b, compiler, runtime, "build", path);
         run.addArg("-o");
         _ = run.addOutputFileArg(std.fs.path.stem(path));

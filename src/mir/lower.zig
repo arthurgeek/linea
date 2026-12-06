@@ -335,12 +335,25 @@ pub fn lower(
 
     const names = try gpa.alloc([]const u8, instances.instances.len + extra);
     var named: usize = 0;
+    var gpu_unary_typed_decl: DeclId = .none;
+    var gpu_binary_typed_decl: DeclId = .none;
+    var gpu_matmul_map_typed_decl: DeclId = .none;
+    var gpu_map_reduce_typed_decl: DeclId = .none;
     errdefer {
         for (names[0..named]) |name| gpa.free(name);
         gpa.free(names);
     }
     for (instances.instances, 0..) |instance, i| {
-        names[i] = try gpa.dupe(u8, instance.name);
+        const declaration = if (instance.key.body == .declaration) instance.key.body.declaration else .none;
+        const kind = library.raw.typedGpuKind(declaration);
+        if (kind) |mode| switch (mode) {
+            .map_typed => gpu_unary_typed_decl = declaration,
+            .zip_typed => gpu_binary_typed_decl = declaration,
+            .matmul_map_typed => gpu_matmul_map_typed_decl = declaration,
+            .map_reduce_typed => gpu_map_reduce_typed_decl = declaration,
+            else => unreachable,
+        };
+        names[i] = if (kind != null) try std.fmt.allocPrint(gpa, "{s}.{d}", .{ instance.name, i }) else try gpa.dupe(u8, instance.name);
         named += 1;
     }
 
@@ -451,6 +464,11 @@ pub fn lower(
         for (statics) |held| gpa.free(held.parts);
         gpa.free(statics);
     }
+    const gpu_map_reduce_wrappers: []const DeclId = if (gpu_map_reduce_typed_decl == .none)
+        &.{}
+    else
+        try gpuReductionWrappers(gpa, program);
+    errdefer gpa.free(gpu_map_reduce_wrappers);
     const functions = try lowered.toOwnedSlice(gpa);
     // The backend retains source text only. Expanded virtual files collapse
     // through declaration origins before crossing the MIR boundary.
@@ -463,7 +481,15 @@ pub fn lower(
         .source_file_count = source_file_count,
         .gpu_function = functionIfReached(instances, library.raw.gpu_function),
         .gpu_reduce_function = functionIfReached(instances, library.raw.gpu_reduce_function),
+        .gpu_unary_typed_decl = gpu_unary_typed_decl,
+        .gpu_binary_typed_decl = gpu_binary_typed_decl,
+        .gpu_matmul_map_typed_decl = gpu_matmul_map_typed_decl,
+        .gpu_map_reduce_typed_decl = gpu_map_reduce_typed_decl,
+        .gpu_map_reduce_wrappers = gpu_map_reduce_wrappers,
         .gpu_matmul_function = functionIfReached(instances, library.raw.gpu_matmul_function),
+        .gpu_function_f64 = functionIfReached(instances, library.raw.gpu_function_f64),
+        .gpu_reduce_function_f64 = functionIfReached(instances, library.raw.gpu_reduce_function_f64),
+        .gpu_matmul_function_f64 = functionIfReached(instances, library.raw.gpu_matmul_function_f64),
         .zeroed_allocator = functionIfReached(instances, instances.zeroed_allocator),
         .bytes = bytes,
         .statics = statics,
@@ -484,6 +510,29 @@ pub fn lower(
             .poison,
         .entry = entry,
     };
+}
+
+/// The mem adapter is visited before the public reduction wrappers that
+/// call it. Pending and deferred plans both declare a then_reduce_map member.
+fn gpuReductionWrappers(gpa: std.mem.Allocator, program: *const ExpandedProgram) ![]const DeclId {
+    var declarations: std.ArrayList(DeclId) = .empty;
+    errdefer declarations.deinit(gpa);
+    if (program.libraryDeclIn("mem", "gpu_map_reduce_typed")) |declaration|
+        try declarations.append(gpa, declaration);
+    const source = program.source;
+    for (source.modules) |module| {
+        if (!module.library or !std.mem.eql(u8, module.name, "gpu")) continue;
+        for (module.decls.start..module.decls.end) |i| {
+            const declaration = DeclId.at(@intCast(i));
+            const token = source.ast.declName(declaration);
+            if (token == .none) continue;
+            const name = source.ast.tokenText(token);
+            if (std.mem.eql(u8, name, "reduce_map") or std.mem.eql(u8, name, "then_reduce_map"))
+                try declarations.append(gpa, declaration);
+        }
+        break;
+    }
+    return declarations.toOwnedSlice(gpa);
 }
 
 /// A constant at the erased type it is laid out at.
@@ -4351,38 +4400,15 @@ const Lowerer = struct {
         const count = self.types().concreteCount(self.types().get(ty).array.length);
         const base = try self.baseFor(ty, span, null);
 
-        const counter = try self.b.addLocal(.u64, .value);
-        try self.storeLocal(counter, .u64, span, try self.emit(.constant, .u64, span, .{ .constant = 0 }));
-        const header = try self.b.addBlock();
-        const body = try self.b.addBlock();
-        const exit = try self.b.addBlock();
-        _ = try self.b.setTerminator(self.block, .{ .tag = .jump, .ty = .unit, .span = span, .data = .{ .target = header } });
-
-        self.block = header;
-        const position = try self.loadLocal(counter, .u64, span);
-        const length = try self.emit(.constant, .u64, span, .{ .constant = count });
-        const more = try self.emit(.cmp_lt, .bool_, span, .{ .binary = .{ .lhs = position, .rhs = length } });
-        _ = try self.b.setTerminator(self.block, .{
-            .tag = .branch,
-            .ty = .unit,
-            .span = span,
-            .data = .{ .branch = .{ .cond = more, .then_block = body, .else_block = exit } },
-        });
-
-        self.block = body;
-        const at = try self.loadLocal(counter, .u64, span);
+        const loop = try self.numericLoop(count, span);
         const stride = try self.emit(.constant, .u64, span, .{ .constant = self.types().strideOf(element) });
-        const offset = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = at, .rhs = stride } });
+        const offset = try self.numericIndex(.mul, loop.position, stride, span);
         const place = try self.emit(.field_addr, element, span, .{ .field = .{ .base = base, .offset = offset } });
         if (self.isAggregate(element)) {
             if (self.carriesBytes(element)) _ = try self.emit(.copy_value, element, span, .{ .binary = .{ .lhs = place, .rhs = value } });
         } else try self.writeThrough(place, element, value, span);
-        const one = try self.emit(.constant, .u64, span, .{ .constant = 1 });
-        const next = try self.emit(.add, .u64, span, .{ .binary = .{ .lhs = at, .rhs = one } });
-        try self.storeLocal(counter, .u64, span, next);
-        _ = try self.b.setTerminator(self.block, .{ .tag = .jump, .ty = .unit, .span = span, .data = .{ .target = header } });
+        try self.endNumericLoop(loop, span);
 
-        self.block = exit;
         return base;
     }
 
@@ -5884,7 +5910,7 @@ const Lowerer = struct {
             // address has the type the `extern` declares: a function given for
             // a runtime callback may take a `mem.address.Address` where C
             // passes the `UInt64` it stands for, and its entry is the same.
-            if (self.ast.declIsExtern(named) and !self.library.raw.selectsGpu(named) and self.typing.get(param.ty) == .callable) {
+            if (self.ast.declIsExtern(named) and !self.library.raw.typed(named) and self.typing.get(param.ty) == .callable) {
                 const value = self.calls.functionValueOf(self.typing, self.ast.withoutGroups(a)) orelse
                     @panic("compiler defect: a callback passed to C has no fixed target");
                 const target = try self.functionTarget(value);
@@ -5946,6 +5972,12 @@ const Lowerer = struct {
 
         if (d == self.library.raw.stride) {
             return self.emit(.constant, .u64, span, .{ .constant = @max(self.types().layoutOf(settled[0]).size, 1) });
+        }
+        if (d == self.library.raw.slot_release_is_empty) {
+            const layout = self.types().layoutOf(settled[0]);
+            const aligned_stride = @max(layout.size, 1) % layout.alignment == 0;
+            const empty = aligned_stride and self.isEmptyRelease(args.items[1]);
+            return self.emit(.constant, .bool_, span, .{ .constant = @intFromBool(empty) });
         }
         if (d == self.library.raw.benchmark_barrier) {
             if (self.types().layoutOf(settled[0]).size != 0) _ = try self.emit(.benchmark_barrier, .unit, span, .{ .unary = args.items[0] });
@@ -6054,6 +6086,36 @@ const Lowerer = struct {
     }
 
     const LibraryField = struct { ty: TypeId, offset: u32 };
+
+    /// A bound function value names its actual instance, including the
+    /// selected trait implementation. Unknown callables remain effectful.
+    fn isEmptyRelease(self: *const Lowerer, value: InstId) bool {
+        if (self.b.insts.items(.tag)[value.index()] != .function_addr) return false;
+        const target = self.b.insts.items(.data)[value.index()].function;
+        const declaration = switch (self.mono.instances.get(InstanceId.at(target.index())).key.body) {
+            .declaration => |decl| decl,
+            else => return false,
+        };
+        const body = self.ast.declBody(declaration);
+        if (body == .none or self.ast.exprTag(body) != .block) return false;
+        const params = self.ast.declParams(declaration);
+        if (params.len != 1 or params[0].pattern != .none) return false;
+        const block = self.ast.blockOf(body);
+        if (block.tail != .none) return false;
+        const statements = self.ast.blockStmts(block);
+        if (statements.len == 0) return true;
+        if (statements.len != 1 or self.ast.stmtTag(statements[0]) != .let_decl) return false;
+        const statement = self.ast.stmtData(statements[0]);
+        if (!std.mem.eql(u8, self.ast.tokenText(statement.name), "_") or statement.init == .none) return false;
+        const value_expr = self.ast.withoutGroups(statement.init);
+        if (self.ast.exprTag(value_expr) != .borrow) return false;
+
+        // An unobserved borrow of the input's slot has no effects. A
+        // projection can evaluate a checked index while finding its place.
+        const place = self.ast.withoutGroups(self.ast.unaryOperand(value_expr));
+        const bindings = self.res.parametersOf(declaration);
+        return self.ast.exprTag(place) == .name_ref and bindings.len == 1 and self.res.targetOf(place) == bindings[0];
+    }
 
     fn fieldValue(self: *Lowerer, base: InstId, ty: TypeId, name: []const u8, span: Span) !InstId {
         const field = self.libraryField(ty, name);
@@ -7156,7 +7218,7 @@ test "a tuple literal writes each component through its field address" {
 
     var module = try lowerSourceAsPrelude(gpa,
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
+        \\pub struct Tuple2[A, B] { first: A, second: B }
         \\fn main() -> UInt8 {
         \\    let pair: (UInt8, UInt8) = (1, 2)
         \\    let (a, b) = pair
@@ -7164,8 +7226,8 @@ test "a tuple literal writes each component through its field address" {
         \\}
     );
     defer module.deinit(gpa);
-    // The literal writes `_0` and `_1` through one field address each, the
-    // pattern reads them back through two more, and nothing is poisoned.
+    // The literal writes each component through its own field address.
+    // The pattern reads them back through two more addresses.
     var field_addresses: usize = 0;
     for (module.functions) |function| {
         for (function.insts.items(.tag), function.insts.items(.ty)) |tag, ty| {
@@ -7183,8 +7245,8 @@ test "a tuple pattern binds each component by position" {
 
     var module = try lowerSourceAsPrelude(gpa,
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
-        \\fn pair() -> (UInt8, UInt8) { Tuple2[UInt8, UInt8] { _0 = 1, _1 = 2 } }
+        \\pub struct Tuple2[A, B] { first: A, second: B }
+        \\fn pair() -> (UInt8, UInt8) { (1, 2) }
         \\fn main() -> UInt8 {
         \\    let (a, b) = pair()
         \\    a + b
@@ -7211,7 +7273,7 @@ test "a lambda parameter's tuple pattern is taken apart where the closure begins
 
     var module = try lowerSourceAsPrelude(gpa,
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
+        \\pub struct Tuple2[A, B] { first: A, second: B }
         \\fn apply[F: fn(read pair: (UInt8, UInt8)) -> UInt8](pair: (UInt8, UInt8), take: F) -> UInt8 {
         \\    take(pair)
         \\}
@@ -9196,7 +9258,7 @@ test "precondition scalar pattern binders retain their existing entry slots" {
     const gpa = arena.allocator();
     var module = try lowerSourceAsPrelude(gpa,
         \\@copyable
-        \\pub struct Tuple2[A, B] { _0: A, _1: B }
+        \\pub struct Tuple2[A, B] { first: A, second: B }
         \\fn bounded(pair (active, lanes): (UInt64, UInt64)) -> Bool
         \\where requires(active <= lanes) { active <= lanes }
         \\fn main() -> UInt8 { if bounded(pair: (2, 3)) { 0 } else { 1 } }

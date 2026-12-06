@@ -1,0 +1,4 @@
+fn main() -> UInt8 {
+    let pair: (UInt8, UInt8) = (4, 7)
+    pair.8
+}

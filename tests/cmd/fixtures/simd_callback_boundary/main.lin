@@ -33,7 +33,7 @@ fn apply_known[F: Owned + Copyable + fn(values: [Float32; 4]) -> [Float32; 4]](t
 
 fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
     var pending = rows.drain()
-    for _row in &pending {}
+    for _ in &pending {}
     pending.finish().unwrap()
 }
 

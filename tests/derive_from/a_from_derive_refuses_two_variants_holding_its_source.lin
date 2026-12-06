@@ -9,6 +9,6 @@ enum Failure {
 }
 
 fn main() -> UInt8 {
-    let _failure = Failure.Absent(Missing { key = 1 })
+    let _ = Failure.Absent(Missing { key = 1 })
     0
 }

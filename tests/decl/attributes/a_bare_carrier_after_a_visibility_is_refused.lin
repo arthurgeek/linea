@@ -4,6 +4,6 @@ pub carrier struct Session {
 }
 
 fn main() -> UInt8 {
-    let _session = Session { user = "ada" }
+    let _ = Session { user = "ada" }
     0
 }

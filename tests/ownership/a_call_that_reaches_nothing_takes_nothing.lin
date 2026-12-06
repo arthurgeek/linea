@@ -13,7 +13,7 @@ fn main() -> Result[UInt8, io.IoError] {
             Some(_) => io.println("{text} is an address.")?,
             None => io.println("{text} is not an address.")?,
         }
-        let _found = lookup(text)
+        let _ = lookup(text)
         io.println("looked up {text}")?
     }
     return .Ok(0)

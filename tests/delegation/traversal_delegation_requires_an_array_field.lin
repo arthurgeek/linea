@@ -1,6 +1,6 @@
-struct _Board { value: UInt8 }
+pub struct Board { value: UInt8 }
 
-impl _Board {
+impl Board {
     trav positions via value
 }
 

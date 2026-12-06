@@ -19,7 +19,7 @@ fn main() -> UInt8 {
     defer var listener = net.listen(net.loopback(0)).unwrap()
     defer var client = net.connect(listener.local_address().unwrap()).unwrap()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
-    let _written = io.write_all(&client, "head\ntail\n".as_bytes()).unwrap()
+    let _ = io.write_all(&client, "head\ntail\n".as_bytes()).unwrap()
     var reading = io.BufferedReader.open(capacity: 32, reader: connection).unwrap()
     let head_matches = &reading.read_line_borrowed(max_bytes: 32).unwrap().unwrap() == "head"
     let worker = sink [] |sink me: Chan[Recv[Reading, Send[Bool, End]]]| {

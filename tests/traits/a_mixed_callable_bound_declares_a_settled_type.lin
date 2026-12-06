@@ -2,10 +2,10 @@ trait Measure {
     type Item
 }
 
-trait _Use {
+pub trait Use {
     fn measured[
         F: fn(read value: UInt8) -> UInt8 + Measure,
-    ](_value: F) -> F.Item
+    ](value: F) -> F.Item
 }
 
 fn main() -> UInt8 {

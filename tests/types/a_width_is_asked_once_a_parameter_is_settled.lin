@@ -5,11 +5,11 @@ struct Row[T] {
     items: [T; 1073741824],
 }
 
-fn weigh(_given: borrow Row[UInt8]) -> UInt8 {
+fn weigh(_: borrow Row[UInt8]) -> UInt8 {
     0
 }
 
 fn main() -> UInt8 {
-    let _weigher = weigh
+    let _ = weigh
     0
 }

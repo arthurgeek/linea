@@ -4,12 +4,12 @@ error[T-ArraySize]: an inferred array length belongs to a binding initialized wi
 1 | struct Table { values: [UInt8; _] }
   |                                ^ write an explicit length in this type
 error[T-ArraySize]: an inferred array length belongs to a binding initialized with an array literal
- --> tests/arrays/inferred_length/declarations_need_concrete_lengths.lin:3:27
+ --> tests/arrays/inferred_length/declarations_need_concrete_lengths.lin:3:22
   |
-3 | fn values(_input: [UInt8; _]) -> [UInt8; _] {
-  |                           ^ write an explicit length in this type
+3 | fn values(_: [UInt8; _]) -> [UInt8; _] {
+  |                      ^ write an explicit length in this type
 error[T-ArraySize]: an inferred array length belongs to a binding initialized with an array literal
- --> tests/arrays/inferred_length/declarations_need_concrete_lengths.lin:3:42
+ --> tests/arrays/inferred_length/declarations_need_concrete_lengths.lin:3:37
   |
-3 | fn values(_input: [UInt8; _]) -> [UInt8; _] {
-  |                                          ^ write an explicit length in this type
+3 | fn values(_: [UInt8; _]) -> [UInt8; _] {
+  |                                     ^ write an explicit length in this type

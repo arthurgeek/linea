@@ -8,6 +8,6 @@ fn invoke(action: fn(active: Bool) -> Bool, active: Bool) -> Bool {
 
 fn main() -> UInt8 {
     let callback = bounded
-    let _answer = invoke(callback, false)
+    let _ = invoke(callback, false)
     0
 }

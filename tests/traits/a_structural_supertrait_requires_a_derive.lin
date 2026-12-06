@@ -12,6 +12,6 @@ struct Item {}
 impl Base for Item {}
 
 fn main() -> UInt8 {
-    let _item: Item = .{}
+    let _: Item = .{}
     0
 }

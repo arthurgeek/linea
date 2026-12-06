@@ -3,7 +3,7 @@
 @linear
 type Ticket = UInt8
 
-fn peek(_t: Ticket) -> UInt8 {
+fn peek(_: Ticket) -> UInt8 {
     0
 }
 

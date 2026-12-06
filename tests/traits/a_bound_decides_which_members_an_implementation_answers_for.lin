@@ -11,7 +11,7 @@ impl Show for UInt8 {}
 
 impl[T: Show] Show for Holder[T] {}
 
-fn shown[S: Show](_s: S) -> UInt8 {
+fn shown[S: Show](_: S) -> UInt8 {
     5
 }
 

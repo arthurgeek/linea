@@ -3,6 +3,6 @@ import std.bench
 fn main() -> UInt8 {
     let left: @simd [Int8; 35] = bench.black_box([Int8(1), 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -128, 1, 1, 1, 1, 1, 1, 1, 1, 1])
     let right: @simd [Int8; 35] = bench.black_box([Int8(1), 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, -1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
-    let _result = left / right
+    let _ = left / right
     0
 }

@@ -6,8 +6,8 @@ export alias Meters = UInt64
 alias Grams = UInt8
 
 fn main() -> UInt8 {
-    let _distance: Meters = 0
-    let _tokens: Tokens = 0
-    let _weight: Grams = 0
+    let _: Meters = 0
+    let _: Tokens = 0
+    let _: Grams = 0
     0
 }

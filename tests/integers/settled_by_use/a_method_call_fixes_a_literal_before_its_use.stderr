@@ -3,7 +3,7 @@ error[T-Mismatch]: expected `UInt8`, found `Int64`
    |
 11 | fn narrow(value: UInt8) -> UInt8 {
    |           ----- expected because of this parameter
-17 |     let _half = k.halve()
-   |                 - fell back to `Int64` here, where an operation needed a type
+17 |     let _ = k.halve()
+   |             - fell back to `Int64` here, where an operation needed a type
 18 |     narrow(k)
    |            ^ expected `UInt8`, found `Int64`

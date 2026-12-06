@@ -6,7 +6,7 @@
 // at a call are separate questions with separate answers. What this records is
 // that the parameter is written, is a type where a signature names it, and is
 // used by being named there.
-trait _Holds[T] {
+pub trait Holds[T] {
     fn held(x: Self, t: T) -> UInt8
 }
 

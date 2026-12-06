@@ -5,7 +5,8 @@ import std.io
 import std.mem
 
 // Answer the words of the query, `+` between them, in reverse order.
-fn reverse[P: Allocator](inout _: (), request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn reverse[P: Allocator](inout _: (), request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     let query = request.query().unwrap_or("")
     // `words` lives in the arena and is dropped when the handler returns.
     var words: Vec[Str, mem.Handle[P]] = Vec.new_in(request.allocator())
@@ -31,7 +32,7 @@ fn main() -> UInt8 {
     let answered = match &sent.send_to(&router, &nothing) {
         Ok(response) => {
             let body = response.text().unwrap()
-            let _printed = io.println("{response.status().code()} {body}")
+            match io.println("{response.status().code()} {body}") { _ => {} }
             0
         },
         Err(_) => 1,

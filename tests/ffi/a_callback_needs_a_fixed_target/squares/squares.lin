@@ -8,7 +8,7 @@ extern fn squares_visit(count: Int32, visit: fn(inout tally: Tally, square: Int3
 // handed for it.
 pub fn sum_with(visit: fn(inout tally: Tally, square: Int32) -> Int32) -> Int64 {
     var tally = Tally { total = 0 }
-    let _visited = squares_visit(3, visit, &tally)
+    let _ = squares_visit(3, visit, &tally)
     tally.total
 }
 

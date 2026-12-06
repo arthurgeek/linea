@@ -3,7 +3,9 @@ trait Selected[A] {
 }
 
 default impl[T] Selected[Bool] for T {
-    fn selected(_self: T, _argument: Bool) -> UInt8 {
+    fn selected(self: T, argument: Bool) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow argument
         0
     }
 }

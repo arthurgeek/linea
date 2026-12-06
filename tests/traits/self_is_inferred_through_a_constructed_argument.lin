@@ -5,11 +5,11 @@ struct Account {
 }
 
 trait Measure {
-    fn of(_b: Option[Self]) -> UInt8
+    fn of(_: Option[Self]) -> UInt8
 }
 
 impl Measure for Account {
-    fn of(_b: Option[Self]) -> UInt8 {
+    fn of(_: Option[Self]) -> UInt8 {
         1
     }
 }

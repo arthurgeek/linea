@@ -14,6 +14,6 @@ fn child_handle(outer: Arena[SystemAllocator]) -> Handle[Handle[SystemAllocator]
 fn main() -> UInt8 {
     let outer = Arena.open(system(), 128)
     defer outer.release()
-    let _handle = child_handle(outer)
+    let _ = child_handle(outer)
     0
 }

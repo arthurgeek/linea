@@ -9,13 +9,15 @@ enum AppError {
 }
 
 impl Display for AppError {
-    fn fmt[W: Writer](_self: AppError, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+    fn fmt[W: Writer](self: AppError, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+        let _ = borrow self
         Writer.write_str(&w, "configuration is incomplete")
     }
 }
 
 impl From[ConfigError] for AppError {
-    fn from(sink _source: ConfigError) -> AppError {
+    fn from(sink source: ConfigError) -> AppError {
+        let _ = borrow source
         return .Config
     }
 }

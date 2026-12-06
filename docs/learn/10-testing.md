@@ -382,7 +382,7 @@ test "the label joins row and seat" {
 
 // `test trap` marks a test that passes only when its body stops the program.
 test trap "seat twenty one stops the program" {
-    let _label = seat_label(3, 21)
+    let _ = seat_label(3, 21)
 }
 
 fn main() -> Result[UInt8, io.IoError] {
@@ -518,7 +518,7 @@ failed assertion is not, so it still fails the test. Add this test to
 // Every run that builds the banner must build it right, whichever allocation
 // was refused before it.
 test "every banner that is built reads right" {
-    let _attempts = testing.each_allocation_failure(
+    let _ = testing.each_allocation_failure(
         mem.system(),
         |allocator| -> Result[(), testing.Failure] {
             let heading = testing.allocated(banner_in(allocator, "Daily report"), "the banner was refused")?
@@ -636,7 +636,8 @@ import std.testing
 // A router whose tables and answers come from the test allocator's handle.
 alias Routes = http.Router[(), testing.SharedTestHandle[mem.SystemAllocator]]
 
-fn hello[P: mem.Allocator](inout _: (), request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn hello[P: mem.Allocator](inout _: (), request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     http.text(request, "hello")
 }
 
@@ -692,7 +693,8 @@ import std.testing
 
 // Answer `hello, NAME` for the name the query holds, and refuse a request
 // that names nobody.
-fn greet(inout _: (), request: http.Request, inout _body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_body), retains(_body: _body) {
+fn greet(inout _: (), request: http.Request, inout body: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let name = request.query() else {
         return .Err(http.error(request, .BadRequest, "say who to greet"))
     }

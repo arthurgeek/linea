@@ -148,10 +148,10 @@ impl[K: Release, V: Release, E: Release] release.Settle for UpsertFailure[K, V, 
 
 test "settling an upsert mismatch releases the built entry" {
     defer var values: Map[UInt64, MapBadge] = Map.new()
-    var wrong = |_query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, MapBadge], UInt64] where carries() {
+    var wrong = |_: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, MapBadge], UInt64] where carries() {
         .Ok(.{ key = 3, value = .{ id = 9 } })
     }
-    var failing = |_query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, MapBadge], UInt64] where carries() {
+    var failing = |_: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, MapBadge], UInt64] where carries() {
         .Err(41)
     }
     let mismatched = &values.upsert(2, &wrong, |sink value| value).settled()
@@ -264,7 +264,7 @@ fn following(index: UInt64, capacity: UInt64) -> UInt64 {
 fn vacant[K, V, A: Allocator](slots: Vec[Bucket[K, V], A], code: UInt64) -> UInt64 {
     let capacity = slots.length()
     var index = code % capacity
-    for _probe in UInt64(0)..capacity {
+    for _ in UInt64(0)..capacity {
         match read slots[index] {
             Empty => return index,
             Tombstone => return index,
@@ -276,7 +276,8 @@ fn vacant[K, V, A: Allocator](slots: Vec[Bucket[K, V], A], code: UInt64) -> UInt
 }
 
 impl hash.Hash for ZeroKey {
-    fn hash(_self: Self) -> UInt64 {
+    fn hash(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 }
@@ -296,7 +297,8 @@ impl Equatable for CollisionKey {
 }
 
 impl hash.Hash for CollisionKey {
-    fn hash(_self: Self) -> UInt64 {
+    fn hash(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 }
@@ -403,7 +405,7 @@ impl[K, V, A: Allocator] Map[K, V, A] {
     // tombstone. Allocate before transferring entries, so allocation refusal
     // leaves self intact.
     fn rehash(inout self: Self, capacity: UInt64) -> Result[(), mem.Oom] where carries(), retains(self: self) {
-        let allocated: Result[Vec[Bucket[K, V], A], mem.Oom] = Vec.from_fn_in(self.allocator, capacity, |_index| .Empty)
+        let allocated: Result[Vec[Bucket[K, V], A], mem.Oom] = Vec.from_fn_in(self.allocator, capacity, |_| .Empty)
         var next = allocated?
         let Map { slots, allocator, len, used: _ } = self
         var previous = slots
@@ -506,7 +508,7 @@ impl[K: Hash, V, A: Allocator] Map[K, V, A] {
             return .None
         }
         var index = code % capacity
-        for _probe in UInt64(0)..capacity {
+        for _ in UInt64(0)..capacity {
             match read self.slots[index] {
                 Empty => return .None,
                 Tombstone => {},
@@ -633,7 +635,7 @@ impl[K: Hash, V, A: Allocator] Map[K, V, A] {
                 settle_ticket(.{ key, value })
             },
             Ok(previous) => {
-                let _settled = settle_previous(previous)
+                let _ = settle_previous(previous)
                 panic("allocation unexpectedly succeeded")
             },
         }
@@ -774,7 +776,7 @@ impl[K: Hash, V, A: Allocator] Map[K, V, A] {
         }
         &values.merge(0, 5, |sink current, sink incoming| current + incoming).unwrap()
         testing.assert_eq(*values.get(0).unwrap(), UInt64(15), "a full map refused an occupied merge")?
-        let refused = &values.merge(accepted, 99, |sink _current, sink _incoming| panic("a missing key combined values"))
+        let refused = &values.merge(accepted, 99, |sink _, sink _| panic("a missing key combined values"))
         testing.assert_eq(refused, .Err(.{ reason = .Exhausted, key = accepted, value = 99 }), "refusal lost the key or value it was given")?
         testing.assert_eq(values.length(), accepted, "refusal changed the map")?
     }
@@ -896,7 +898,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
         defer var values: Map[UInt64, UInt64] = Map.new()
         &values.insert(1, 10).unwrap().release()
         testing.assert(&values.update(1, |sink old| old + 4), "update missed an existing key")?
-        let updated_missing = &values.update(2, |sink _old| panic("a missing key invoked the callback"))
+        let updated_missing = &values.update(2, |sink _| panic("a missing key invoked the callback"))
         testing.assert(!updated_missing, "update inserted a missing key")?
         testing.assert_eq(*values.get(1).unwrap(), UInt64(14), "update did not transform the value")?
         testing.assert_eq(values.length(), UInt64(1), "update changed the entry count")?
@@ -906,7 +908,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
         defer var counts: Map[String, UInt64] = Map.new()
         &counts.insert("café".to_owned().unwrap(), 2).unwrap().release()
         testing.assert(&counts.update("café", |sink count| count + 1), "borrowed update missed an owned key")?
-        let updated_absent = &counts.update("absent", |sink _count| panic("missing query invoked the callback"))
+        let updated_absent = &counts.update("absent", |sink _| panic("missing query invoked the callback"))
         testing.assert(!updated_absent, "missing query updated an entry")?
         testing.assert_eq(*counts.get("café").unwrap(), UInt64(3), "borrowed update lost the value")?
     }
@@ -953,7 +955,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
         for key in [UInt64(1), 2, 1] {
             &values.upsert(
                 key,
-                inout [inout made] |query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
+                inout [inout made] |query: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
                     made += 1
                     .Ok(.{ key = query, value = 1 })
                 },
@@ -970,11 +972,11 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
 
     test "upsert constructs only missing entries and preserves resident keys" {
         defer var values: Map[CollisionKey, UInt64] = Map.new()
-        var make = |query: CollisionKey, _allocator: mem.SystemAllocator| -> Result[Entry[CollisionKey, UInt64], mem.Oom] where carries() {
+        var make = |query: CollisionKey, _: mem.SystemAllocator| -> Result[Entry[CollisionKey, UInt64], mem.Oom] where carries() {
             .Ok(.{ key = .{ id = query.id, version = 7 }, value = 10 })
         }
-        &values.upsert(.{ id = 1, version = 0 }, &make, |sink _value| panic("missing entry was transformed")).unwrap()
-        var refuse = |_query: CollisionKey, _allocator: mem.SystemAllocator| -> Result[Entry[CollisionKey, UInt64], mem.Oom] where carries() {
+        &values.upsert(.{ id = 1, version = 0 }, &make, |sink _| panic("missing entry was transformed")).unwrap()
+        var refuse = |_: CollisionKey, _: mem.SystemAllocator| -> Result[Entry[CollisionKey, UInt64], mem.Oom] where carries() {
             panic("occupied entry invoked its factory")
         }
         &values.upsert(.{ id = 1, version = 99 }, &refuse, |sink value| value + 4).unwrap()
@@ -1000,11 +1002,11 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
                 },
             }
         }
-        var factory = |_query: UInt64, _allocator: mem.Handle| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
+        var factory = |_: UInt64, _: mem.Handle| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
             panic("factory ran without reserved storage")
         }
         &values.upsert(0, &factory, |sink value| value + 1).unwrap()
-        let refused = &values.upsert(accepted, &factory, |sink _value| panic("missing entry invoked update"))
+        let refused = &values.upsert(accepted, &factory, |sink _| panic("missing entry invoked update"))
         testing.assert_eq(refused, .Err(.Allocation(.Exhausted)), "full arena did not refuse reservation")?
         testing.assert_eq(values.length(), accepted, "refusal changed the map length")?
         testing.assert_eq(*values.get(0).unwrap(), UInt64(11), "occupied update failed after allocation refusal")?
@@ -1015,7 +1017,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
             mem.system(),
             |allocator| -> Result[(), UpsertFailure[UInt64, UInt64, mem.Oom]] {
                 defer var counts: Map[UInt64, UInt64, testing.TestHandle[mem.SystemAllocator]] = Map.new_in(allocator)
-                var first = |query: UInt64, _allocator: testing.TestHandle[mem.SystemAllocator]| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
+                var first = |query: UInt64, _: testing.TestHandle[mem.SystemAllocator]| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
                     .Ok(.{ key = query, value = 1 })
                 }
                 for word in UInt64(0)..30 {
@@ -1032,12 +1034,12 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
     test "upsert factory failure and key mismatch preserve contents" {
         defer var values: Map[UInt64, UInt64] = Map.new()
         &values.insert(1, 10).unwrap().release()
-        var failing = |_query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, UInt64], UInt64] where carries() {
+        var failing = |_: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, UInt64], UInt64] where carries() {
             .Err(77)
         }
         let failed = &values.upsert(2, &failing, |sink value| value)
         testing.assert_eq(failed, .Err(.Factory(77)), "factory error was not returned")?
-        var wrong = |_query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, UInt64], UInt64] where carries() {
+        var wrong = |_: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, UInt64], UInt64] where carries() {
             .Ok(.{ key = 3, value = 99 })
         }
         let mismatched = &values.upsert(2, &wrong, |sink value| value)
@@ -1048,7 +1050,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
 
     test "upsert reuses collision tombstones and accepts zero sized entries" {
         defer var values: Map[CollisionKey, UInt64] = Map.new()
-        var make = |query: CollisionKey, _allocator: mem.SystemAllocator| -> Result[Entry[CollisionKey, UInt64], mem.Oom] where carries() {
+        var make = |query: CollisionKey, _: mem.SystemAllocator| -> Result[Entry[CollisionKey, UInt64], mem.Oom] where carries() {
             .Ok(.{ key = .{ id = query.id, version = 1 }, value = query.id })
         }
         for id in UInt64(0)..40 {
@@ -1070,17 +1072,17 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
         }
         testing.assert_eq(values.length(), UInt64(40), "upsert tombstones changed the live count")?
         defer var zero: Map[ZeroKey, ()] = Map.new()
-        var empty = |_query: ZeroKey, _allocator: mem.SystemAllocator| -> Result[Entry[ZeroKey, ()], mem.Oom] where carries() {
+        var empty = |_: ZeroKey, _: mem.SystemAllocator| -> Result[Entry[ZeroKey, ()], mem.Oom] where carries() {
             .Ok(.{ key = .{}, value = () })
         }
-        &zero.upsert(.{}, &empty, |sink _value| {}).unwrap()
-        &zero.upsert(.{}, &empty, |sink _value| {}).unwrap()
+        &zero.upsert(.{}, &empty, |sink _| {}).unwrap()
+        &zero.upsert(.{}, &empty, |sink _| {}).unwrap()
         testing.assert_eq(zero.length(), UInt64(1), "zero-sized update inserted twice")?
     }
 
     test "upsert transfers linear values without release" {
         var values: Map[UInt64, MapTicket] = Map.new()
-        var make = |query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, MapTicket], mem.Oom] where carries() {
+        var make = |query: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, MapTicket], mem.Oom] where carries() {
             .Ok(.{ key = query, value = .{ id = 10 } })
         }
         &values.upsert(2, &make, |sink value| value).unwrap()
@@ -1103,7 +1105,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
         let source: UInt64 = 23
         var values: Map[UInt64, borrow UInt64] = Map.new()
         {
-            var make = [source] |query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, borrow UInt64], mem.Oom] where borrows(.Ok: source) {
+            var make = [source] |query: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, borrow UInt64], mem.Oom] where borrows(.Ok: source) {
                 .Ok(.{ key = query, value = borrow source })
             }
             &values.upsert(1, &make, |sink value| value).unwrap()
@@ -1115,7 +1117,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
 
     test "upsert returns linear factory errors and mismatched entries" {
         var values: Map[UInt64, MapTicket] = Map.new()
-        var wrong = |_query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, MapTicket], MapTicket] where carries() {
+        var wrong = |_: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, MapTicket], MapTicket] where carries() {
             .Ok(.{ key = 3, value = .{ id = 9 } })
         }
         let recovered = match &values.upsert(2, &wrong, |sink value| value) {
@@ -1124,7 +1126,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
             Err(Allocation(_)) => panic("system allocation refused"),
             Ok(_) => panic("mismatched key entered the map"),
         }
-        var fail = |_query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, MapTicket], MapTicket] where carries() {
+        var fail = |_: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, MapTicket], MapTicket] where carries() {
             .Err(.{ id = 41 })
         }
         let reason = match &values.upsert(2, &fail, |sink value| value) {
@@ -1158,10 +1160,10 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
         Map.upsert(
             &values,
             .{ id = accepted, version = 0 },
-            |query, _allocator| -> Result[Entry[CollisionKey, UInt64], mem.Oom] where carries() {
+            |query, _| -> Result[Entry[CollisionKey, UInt64], mem.Oom] where carries() {
                 return .Ok(.{ key = .{ id = query.id, version = 2 }, value = 999 })
             },
-            |sink _value| panic("missing entry was updated"),
+            |sink _| panic("missing entry was updated"),
         ).unwrap()
         testing.assert_eq(values.length(), accepted, "tombstone reuse changed the entry count")?
         testing.assert_eq(*values.get(.{ id = accepted, version = 0 }).unwrap(), UInt64(999), "upsert did not reuse the tombstone")?
@@ -1172,7 +1174,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
         let rejected = match Map.upsert(
             &values,
             7,
-            |query, _allocator| -> Result[Entry[MismatchedQueryHash, UInt64], mem.Oom] where carries() {
+            |query, _| -> Result[Entry[MismatchedQueryHash, UInt64], mem.Oom] where carries() {
                 return .Ok(.{ key = .{ id = query }, value = 19 })
             },
             |sink value| value,
@@ -1223,7 +1225,7 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
     test "upsert leaves owned callback captures with the caller" {
         defer var values: Map[UInt64, UInt64] = Map.new()
         let ticket = MapTicket { id = 42 }
-        var make = [sink ticket] |query: UInt64, _allocator: mem.SystemAllocator| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
+        var make = [sink ticket] |query: UInt64, _: mem.SystemAllocator| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
             .Ok(.{ key = query, value = ticket.id })
         }
         let added = MapTicket { id = 3 }
@@ -1240,8 +1242,8 @@ impl[K: Key, V, A: Allocator] Map[K, V, A] {
         let arena = mem.Arena.open(mem.system(), size: 8)
         var values: Map[UInt64, UInt64, mem.Handle] = Map.new_in(arena.handle())
         let ticket = MapTicket { id = 42 }
-        var make = [sink ticket] |_query: UInt64, _allocator: mem.Handle| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
-            let _id = ticket.id
+        var make = [sink ticket] |_: UInt64, _: mem.Handle| -> Result[Entry[UInt64, UInt64], mem.Oom] where carries() {
+            let _ = ticket.id
             panic("reservation refusal invoked owned factory")
         }
         let added = MapTicket { id = 3 }
@@ -1299,7 +1301,7 @@ impl[K, V, A: Allocator] Map[K, V, A] {
         testing.assert(&entries.next().is_none(), "exhausted entry iteration restarted")?
         entries.release()
         testing.assert_eq(observed.value, UInt64(14), "advancing the iterator invalidated an entry")?
-        for _entry in values.entries() {
+        for _ in values.entries() {
             break
         }
         testing.assert(&values.remove(1).is_some(), "early iterator exit kept the map borrowed")?
@@ -1411,7 +1413,7 @@ impl[K, V, A: Allocator] Map[K, V, A] {
         let drained = match &drain.next() {
             None => true,
             Some(entry) => {
-                let _settled = settle_ticket(entry)
+                let _ = settle_ticket(entry)
                 false
             },
         }

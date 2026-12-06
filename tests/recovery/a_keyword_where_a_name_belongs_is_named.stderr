@@ -29,10 +29,10 @@ error[S-Name]: `phantom` is a keyword, and a keyword cannot be a name
 22 |     let phantom = 3
    |         ^^^^^^^ choose another name
 error[S-Params]: `match` is a keyword, and a keyword cannot be a name
-  --> tests/recovery/a_keyword_where_a_name_belongs_is_named.lin:23:18
+  --> tests/recovery/a_keyword_where_a_name_belongs_is_named.lin:23:14
    |
-23 |     let _pick = |match: UInt8| 1
-   |                  ^^^^^ choose another name
+23 |     let _ = |match: UInt8| 1
+   |              ^^^^^ choose another name
 error[S-Name]: `match` is a keyword, and a keyword cannot be a name
   --> tests/recovery/a_keyword_where_a_name_belongs_is_named.lin:24:9
    |

@@ -1,5 +1,5 @@
 trait Give[U] {
-    fn give(_self: Self, _value: U) -> UInt8
+    fn give(_: Self, _: U) -> UInt8
 }
 
 struct Holder {
@@ -7,18 +7,18 @@ struct Holder {
 }
 
 impl Give[fn(read flag: Bool = true) -> Bool] for Holder {
-    fn give(_self: Holder, _value: fn(read flag: Bool = true) -> Bool) -> UInt8 {
+    fn give(_: Holder, _: fn(read flag: Bool = true) -> Bool) -> UInt8 {
         0
     }
 }
 
 impl Give[fn(read flag: Bool = true) -> Bool] for Holder {
-    fn give(_self: Holder, _value: fn(read flag: Bool = true) -> Bool) -> UInt8 {
+    fn give(_: Holder, _: fn(read flag: Bool = true) -> Bool) -> UInt8 {
         1
     }
 }
 
 fn main() -> UInt8 {
-    let _holder: Holder = .{ value = 0 }
+    let _: Holder = .{ value = 0 }
     0
 }

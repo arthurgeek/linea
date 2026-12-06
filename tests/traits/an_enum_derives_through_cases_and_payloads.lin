@@ -9,10 +9,10 @@ template impl Rank {
             reflect.case => match read right {
                 reflect.same_case => {
                     for component in reflect.components {
-                        let _name: Str = component.name
-                        let _ordinal: UInt64 = component.ordinal
-                        let _left = component.of(left)
-                        let _right = component.of(right)
+                        let _: Str = component.name
+                        let _: UInt64 = component.ordinal
+                        let _ = component.of(left)
+                        let _ = component.of(right)
                     }
                     reflect.case.ordinal
                 },

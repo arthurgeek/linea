@@ -25,6 +25,6 @@ impl Carry for Holder {
 fn main() -> UInt8 {
     let held: Holder = .{ v = 4 }
     let r = Carry.get(held)
-    let _h = held
+    let _ = borrow held
     r + Self.zero()
 }

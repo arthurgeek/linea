@@ -41,11 +41,11 @@ fn after[A = mem.SystemAllocator](size: UInt64, allocator: A = .System) -> UInt6
     held
 }
 
-fn _a_where_bound_callee[B: Allocator](_allocator: B) -> UInt64 {
+pub fn a_where_bound_callee[B: Allocator](_: B) -> UInt64 {
     after(8)
 }
 
-fn _a_distant_caller[B: Level9](_allocator: B) -> UInt64 {
+pub fn a_distant_caller[B: Level9](_: B) -> UInt64 {
     beside(8)
 }
 

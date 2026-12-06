@@ -1,5 +1,5 @@
 // Copyable is a built-in capability and accepts no type arguments.
-fn keep[T: Copyable[UInt8]](_t: T) -> UInt8 {
+fn keep[T: Copyable[UInt8]](_: T) -> UInt8 {
     5
 }
 

@@ -101,9 +101,8 @@ fn run_serve(options: ServeOptions) -> UInt8 {
     }
     let bound = listener.local_address() else |error| {
         logger.error("cannot read the bound address", log.field("error", error))
-        // `close` consumes the listener and returns a Result; binding it to
-        // `_closed` ignores that result deliberately while a failure is reported.
-        let _closed = listener.close()
+        // Ignore any close error while reporting the original failure.
+        match listener.close() { _ => () }
         return 1
     }
     // Standard error is an unbuffered descriptor and the logger writes each
@@ -178,7 +177,7 @@ fn echo_connection(sink connection: net.Connection, peer: net.Address, logger: l
             Err(error) => logger.warn("cannot write an echo", log.field("peer", peer).and("error", error)),
         }
     }
-    let _closed = conn.close()
+    match conn.close() { _ => () }
 }
 
 fn run_send(port: UInt16, messages: Vec[Str]) -> UInt8 {
@@ -195,14 +194,14 @@ fn run_send(port: UInt16, messages: Vec[Str]) -> UInt8 {
     // `&connection` lends the connection to `send_messages`, so it is still
     // here to close whether or not every message went out.
     if !send_messages(messages, &connection) {
-        let _closed = connection.close()
+        match connection.close() { _ => () }
         return 1
     }
     // shutdown_write tells the server no more lines are coming, so its read
     // ends and it closes this connection.
     let _ = &connection.shutdown_write() else |error| {
         io.eprintln("bounded_echo: cannot shut down writes: {error}")
-        let _closed = connection.close()
+        match connection.close() { _ => () }
         return 1
     }
     var reader = io.BufferedReader.open(capacity: read_capacity, reader: connection).settled() else |reason| {
@@ -242,7 +241,7 @@ fn print_echo(inout reader: io.BufferedReader[net.Connection]) -> Bool {
         match &reader.read_line_borrowed(max_bytes: max_line_bytes) {
             Ok(None) => return true,
             Ok(Some(received)) => {
-                let _printed = io.println(received)
+                match io.println(received) { _ => () }
             },
             Err(error) => {
                 io.eprintln("bounded_echo: reading the echo failed: {error}")
@@ -270,7 +269,7 @@ let standard_bounds: Bounds = .{ session_ms = 10000, max_echo_bytes = 65536 }
 fn serve_one(bounds: Bounds, lines: Str, silent: Bool) -> String {
     var listener = net.listen(net.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
-    let _sent = io.write_all(&client, lines.as_bytes()).unwrap()
+    let _ = io.write_all(&client, lines.as_bytes()).unwrap()
     if !silent {
         &client.shutdown_write().unwrap()
     }

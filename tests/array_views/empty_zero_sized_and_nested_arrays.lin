@@ -8,7 +8,7 @@ fn main() -> UInt8 {
     let units = markers.as_slice()
     let rows = nested.as_slice()
     let last = units.subspan(start: 2, count: 1).unwrap()
-    let _unit = last.get(0).unwrap()
+    let _ = last.get(0).unwrap()
     if none.length() == 0 && none.get(0).is_none() && units.length() == 3 && rows[1][0] == 7 {
         0
     } else {

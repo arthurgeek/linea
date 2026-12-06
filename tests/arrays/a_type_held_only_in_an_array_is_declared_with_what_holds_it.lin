@@ -12,7 +12,7 @@ struct Row {
 
 let filled: Row = .{ cells = [Cell { value = 7 }, Cell { value = 9 }] }
 
-fn width(_row: Row) -> UInt8 {
+fn width(_: Row) -> UInt8 {
     2
 }
 

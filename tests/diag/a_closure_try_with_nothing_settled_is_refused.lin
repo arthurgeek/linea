@@ -15,6 +15,6 @@ fn main() -> UInt8 {
             n = half(n)?
         }
     }
-    let _never = halve
+    let _ = halve
     0
 }

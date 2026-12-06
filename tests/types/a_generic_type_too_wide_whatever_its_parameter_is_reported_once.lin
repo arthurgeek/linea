@@ -8,17 +8,20 @@ struct Big[T] {
     last: T,
 }
 
-struct _Vast[T] {
+pub struct Vast[T] {
     first: [UInt8; 4294967290],
     second: [UInt8; 4294967290],
     items: [T; 2147483648],
 }
 
-fn weigh(_small: borrow Big[UInt8], _large: borrow Big[UInt64]) -> UInt8 {
+fn weigh(small: borrow Big[UInt8], large: borrow Big[UInt64]) -> UInt8 {
+    let _ = borrow small
+    let _ = borrow large
     0
 }
 
 fn main() -> UInt8 {
-    let _weigher = weigh
+    let weigher = weigh
+    let _ = borrow weigher
     0
 }

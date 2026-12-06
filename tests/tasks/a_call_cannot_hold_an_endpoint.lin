@@ -29,7 +29,12 @@ fn main() -> UInt8 {
     let clerk = task.prepare(
         sink [sink counter = copy(counter)] |sink me: Chan[Send[Bool, Recv[UInt64, End]]]| {
             let desk = Desk { line = me }
-            counter.call([sink _desk = desk] |inout n: UInt64| n += 1)
+            counter.call(
+                [sink captured = desk] |inout n: UInt64| {
+                    let _ = borrow captured
+                    n += 1
+                },
+            )
         },
     ).unwrap().start()
     let (_, rest) = clerk.recv()

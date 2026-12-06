@@ -1878,7 +1878,7 @@ const Analysis = struct {
                 const tag = self.ast.exprTag(id);
                 const fields = tag == .struct_literal;
                 // A tuple's declaration names its components as fields, and
-                // `t._0` selects by that name, so a component's facts sit
+                // `t.0` selects by that name, so a component's facts sit
                 // under the field's head rather than an element's. A tuple
                 // literal the checker refused has no declaration, and what
                 // its components carry reaches nothing.

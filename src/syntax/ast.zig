@@ -1829,9 +1829,8 @@ pub const Ast = struct {
         return self.tokens.items(.span)[t.index()];
     }
 
-    /// The interned identifier a token carries, or `.none` where it is not an
-    /// identifier. Comparing two of these answers "are these the same name?"
-    /// without touching the source.
+    /// An interned identifier or numeric component spelling, or `.none` for
+    /// a token that carries neither. Compare these without touching the source.
     pub fn tokenName(self: *const Ast, t: TokenId) StringId {
         return self.tokens.items(.name)[t.index()];
     }

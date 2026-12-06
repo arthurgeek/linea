@@ -64,7 +64,7 @@ struct T4 {
     f: UInt8,
 }
 
-fn _hold(_t: T1) -> UInt8 {
+pub fn hold(_: T1) -> UInt8 {
     0
 }
 

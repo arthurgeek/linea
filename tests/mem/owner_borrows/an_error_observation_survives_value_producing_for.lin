@@ -4,7 +4,7 @@ struct Failure { view: borrow UInt64 }
 
 impl Token {
     fn close(sink self: Token) {
-        let Token { number: _number } = self
+        let Token { number: _ } = self
     }
 }
 
@@ -15,7 +15,7 @@ fn fail(sink failure: Failure) -> Result[Token, Failure] where carries(.Err: fai
 fn work(sink failure: Failure) -> Result[UInt8, Failure] where carries(.Err: failure) {
     let pending = fail(failure)
     let selected = for index in UInt8(0)..1 {
-        let _index = index
+        let _ = index
         break pending
     }
     let answer = match selected {

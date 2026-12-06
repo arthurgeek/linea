@@ -19,6 +19,6 @@ fn burn(sink k: Key) -> UInt8 {
 
 fn main() -> UInt8 {
     let key: Key = .Forged(7)
-    let _spent = burn(key)
+    let _ = burn(key)
     3
 }

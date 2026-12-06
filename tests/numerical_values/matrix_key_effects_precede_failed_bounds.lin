@@ -8,6 +8,6 @@ fn column() -> UInt64 {
 
 fn main() -> UInt8 {
     let matrix = num.matrix([[Int32(1), 2], [3, 4]])
-    let _value = matrix[2, column()]
+    let _ = matrix[2, column()]
     0
 }

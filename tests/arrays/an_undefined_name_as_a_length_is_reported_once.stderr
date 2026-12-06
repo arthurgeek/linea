@@ -4,7 +4,7 @@ error[N-Undefined]: undefined name `missing`
 5 |     items: [UInt8; missing],
   |                    ^^^^^^^ no binding with this name is in scope
 error[N-Undefined]: undefined name `absent`
- --> tests/arrays/an_undefined_name_as_a_length_is_reported_once.lin:8:52
+ --> tests/arrays/an_undefined_name_as_a_length_is_reported_once.lin:8:44
   |
-8 | fn take(_shelf: borrow Shelf, _row: borrow [UInt8; absent]) -> UInt8 {
-  |                                                    ^^^^^^ no binding with this name is in scope
+8 | fn take(_: borrow Shelf, _: borrow [UInt8; absent]) -> UInt8 {
+  |                                            ^^^^^^ no binding with this name is in scope

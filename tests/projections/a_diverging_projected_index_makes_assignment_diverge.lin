@@ -12,7 +12,7 @@ impl Index[UInt64] for Grid {
 
 fn main() -> UInt8 {
     var g: Grid = .{ cells = [0] }
-    let _assignment: Bool = if false {
+    let _: Bool = if false {
         g[panic("index")] = 1
     } else {
         true

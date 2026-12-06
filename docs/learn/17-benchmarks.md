@@ -150,7 +150,7 @@ The CPU array benchmarks differ only in the input's SIMD request:
 bench "CPU ordinary" -> Result[bench.Measurement, mem.Oom] {
     let values = bench.black_box(inputs())
     bench.iter(
-        [values] |_iteration| bench.black_box(values.map(compute)),
+        [values] |_| bench.black_box(values.map(compute)),
     )
 }
 ```
@@ -160,7 +160,7 @@ bench "CPU ordinary" -> Result[bench.Measurement, mem.Oom] {
 bench "CPU @simd" -> Result[bench.Measurement, mem.Oom] {
     let values: @simd [Float32; count] = bench.black_box(inputs())
     bench.iter(
-        [values] |_iteration| bench.black_box(values.map(compute)),
+        [values] |_| bench.black_box(values.map(compute)),
     )
 }
 ```
@@ -185,7 +185,7 @@ batches.
 bench "CPU parallel" -> Result[bench.Measurement, bench.SampleError[mem.Oom]] {
     let values = bench.black_box(inputs())
     bench.try_iter(
-        [values] |_iteration| -> Result[(), mem.Oom] {
+        [values] |_| -> Result[(), mem.Oom] {
             let items = mem.Vec.from_fn(count, [values] |index| values[index])?
             defer let output = bench.black_box(task.map(items, |sink value| compute(value)))
             .Ok(())
@@ -212,7 +212,7 @@ bench "GPU resident" -> Result[bench.Measurement, BenchmarkError] {
     defer let input = device.upload(values.as_slice(), [count])?
     .Ok(
         bench.try_iter(
-            [input] |_iteration| -> Result[(), gpu.GpuError] {
+            [input] |_| -> Result[(), gpu.GpuError] {
                 // Timing includes output allocation, completed computation and release.
                 defer let output = bench.black_box(input.map(compute)?)
                 .Ok(())

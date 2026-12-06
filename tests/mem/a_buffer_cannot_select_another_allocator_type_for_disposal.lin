@@ -11,16 +11,19 @@ enum Elsewhere { Only }
 impl Allocator for Elsewhere {
     type Obligation = ()
 
-    fn acquire(_self: Elsewhere, _size: UInt64) -> Result[Buffer[Elsewhere], Oom] {
+    fn acquire(self: Elsewhere, size: UInt64) -> Result[Buffer[Elsewhere], Oom] {
+        let _ = borrow self
+        let _ = borrow size
         .Err(Oom.Exhausted)
     }
 
     fn dispose(sink b: Buffer[Elsewhere]) {
-        let _length = b.length()
+        let _ = b.length()
         panic("this allocator never hands out buffers")
     }
 
-    fn reclaims(_self: Elsewhere) -> Bool {
+    fn reclaims(self: Elsewhere) -> Bool {
+        let _ = borrow self
         true
     }
 }

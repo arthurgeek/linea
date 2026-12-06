@@ -3,7 +3,8 @@ pub trait Score {
 }
 
 template impl Score {
-    fn score(_self: Self) -> UInt8 {
+    fn score(self: Self) -> UInt8 {
+        let _ = borrow self
         7
     }
 }

@@ -8,6 +8,6 @@ struct Failure {
 }
 
 fn main() -> UInt8 {
-    let _failure = Failure { cause = Missing { key = 1 } }
+    let _ = Failure { cause = Missing { key = 1 } }
     0
 }

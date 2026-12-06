@@ -661,11 +661,15 @@ static void begin_main_thread(void) {
 
 static pthread_once_t main_thread_once = PTHREAD_ONCE_INIT;
 
-/* Zeroed heap memory from the C allocator, or zero where it refuses. */
-static unsigned long system_alloc(unsigned long size) {
-    unsigned long at = (unsigned long)calloc(1, size);
+static unsigned long aligned_heap_address(void *memory) {
+    unsigned long at = (unsigned long)memory;
     if (at % 8 != 0) fail("linea: the allocator answered a misaligned address\n");
     return at;
+}
+
+/* Zeroed heap memory from the C allocator, or zero where it refuses. */
+static unsigned long system_alloc(unsigned long size) {
+    return aligned_heap_address(calloc(1, size));
 }
 
 #if LINEA_CHECK_STORAGE
@@ -691,6 +695,25 @@ static const char *const storage_reports[] = {
 enum { used_after_free, reached_outside, freed_twice, not_allocated, wrong_size, stored_outside };
 #endif
 
+static unsigned long allocate_buffer(unsigned long size, int zeroed) {
+    if (size == 0) size = 1;
+    /* Requests past the runtime's address space fail before entering libc,
+     * including under sanitizer allocators that would abort instead. */
+    if (size >> 47 != 0) return 0;
+#if LINEA_CHECK_STORAGE
+    (void)zeroed;
+    return checked_alloc(size);
+#else
+    return zeroed ? system_alloc(size) : aligned_heap_address(malloc(size));
+#endif
+}
+
+/* Only native code can hold this storage until every byte it publishes
+ * has been written. It settles through the ordinary buffer deallocator. */
+unsigned long linea_alloc_for_overwrite(unsigned long size) {
+    return allocate_buffer(size, 0);
+}
+
 /* Heap memory for a buffer, zeroed. Answers the address, or zero where the
  * allocation is refused -- zero rather than an abort because refusal is an
  * answer a program can hold, and this is the one failure it must be able to.
@@ -711,17 +734,7 @@ unsigned long linea_alloc(unsigned long size, unsigned long align) {
         snprintf(message, sizeof message, "linea: the runtime cannot honour %lu-byte alignment\n", align);
         fail(message);
     }
-    if (size == 0) size = 1;
-    /* No address space this runtime targets answers a request past 2^47
-     * bytes, so it is refused before the allocator sees it. That also keeps
-     * a refusal a refusal under allocators that abort on an impossible size
-     * rather than answering zero -- a sanitizer's allocator is one. */
-    if (size >> 47 != 0) return 0;
-#if LINEA_CHECK_STORAGE
-    return checked_alloc(size);
-#else
-    return system_alloc(size);
-#endif
+    return allocate_buffer(size, 1);
 }
 
 /* The size and alignment travel so the interface is the one a real allocator

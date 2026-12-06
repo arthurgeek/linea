@@ -24,6 +24,6 @@ let in_a_named_structure: [UInt64; true] = Wrap { part = get() }
 let under_an_undefined_name: Nope = .Some(get())
 
 fn main() -> UInt8 {
-    let _all = (in_an_array, in_a_variant, in_a_sum, in_a_tuple, in_a_structure, in_a_named_structure, under_an_undefined_name)
+    let _ = (in_an_array, in_a_variant, in_a_sum, in_a_tuple, in_a_structure, in_a_named_structure, under_an_undefined_name)
     0
 }

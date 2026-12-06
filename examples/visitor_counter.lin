@@ -18,7 +18,7 @@ fn greet(sink connection: net.Connection, inout visitors: UInt64) {
         Ok(None) => "stranger",
         Err(error) => {
             io.eprintln("cannot read a name: {error}")
-            let _closed = reader.abandon().close()
+            match reader.abandon().close() { _ => () }
             return
         },
     }
@@ -31,7 +31,7 @@ fn greet(sink connection: net.Connection, inout visitors: UInt64) {
     if !built || &conn.write_str(greeting.view()).is_err() {
         io.eprintln("cannot greet a visitor")
     }
-    let _closed = conn.close()
+    match conn.close() { _ => () }
 }
 
 // Connect, send `name` as a line, and tell the server nothing more is coming.
@@ -45,7 +45,7 @@ fn arrive(address: net.Address, name: Str) -> Option[net.Connection] {
     let sent = io.line(name, &visitor).is_ok() && &visitor.shutdown_write().is_ok()
     if !sent {
         io.eprintln("cannot send {name}")
-        let _closed = visitor.close()
+        match visitor.close() { _ => () }
         return .None
     }
     .Some(visitor)
@@ -59,12 +59,12 @@ fn read_greeting(sink visitor: net.Connection) {
     }
     match &reader.read_line_borrowed(max_bytes: 256) {
         Ok(Some(text)) => {
-            let _printed = io.println(text)
+            match io.println(text) { _ => () }
         },
         Ok(None) => io.eprintln("the server said nothing"),
         Err(error) => io.eprintln("cannot read a greeting: {error}"),
     }
-    let _closed = reader.abandon().close()
+    match reader.abandon().close() { _ => () }
 }
 
 fn main() -> UInt8 {
@@ -74,7 +74,7 @@ fn main() -> UInt8 {
     }
     let address = listener.local_address() else |error| {
         io.eprintln("cannot read the bound address: {error}")
-        let _closed = listener.close()
+        match listener.close() { _ => () }
         return 1
     }
     let ada = arrive(address, "Ada")
@@ -83,7 +83,7 @@ fn main() -> UInt8 {
     // `serve` hands each accepted connection to the handler and returns once
     // three have been served. The handler counts visitors in a captured
     // variable, which `into_captures` returns afterwards.
-    var handler = inout [sink visitors = UInt64(0)] |sink connection: net.Connection, _peer: net.Address| {
+    var handler = inout [sink visitors = UInt64(0)] |sink connection: net.Connection, _: net.Address| {
         greet(connection, &visitors)
     }
     let ended = net.serve(listener, &handler, connections: .Some(3))
@@ -96,7 +96,7 @@ fn main() -> UInt8 {
     }
     match ended {
         Ok(_) => {
-            let _printed = io.println("{visitors} visitors")
+            match io.println("{visitors} visitors") { _ => () }
             0
         },
         Err(error) => {

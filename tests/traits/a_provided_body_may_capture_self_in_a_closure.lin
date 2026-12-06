@@ -24,7 +24,7 @@ trait Priced[K] {
     }
 
     fn bill(self: Self, unit: K, count: UInt8) -> UInt8 {
-        (UInt8(0)..count).fold(0, [self, unit] |sink sum, sink _step| sum + self.price(unit))
+        (UInt8(0)..count).fold(0, [self, unit] |sink sum, sink _| sum + self.price(unit))
     }
 }
 

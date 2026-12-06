@@ -15,7 +15,7 @@ impl Shelf {
         .Empty(self.width)
     }
 
-    fn holding[T, U: Discardable](self: Shelf, _first: T, sink second: U) -> Slot[U] where carries(second) {
+    fn holding[T, U: Discardable](self: Shelf, _: T, sink second: U) -> Slot[U] where carries(second) {
         if self.width == 0 {
             .Empty(0)
         } else {

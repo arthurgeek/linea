@@ -36,6 +36,6 @@ fn first(board: B) -> M.Item {
 }
 
 fn main() -> UInt8 {
-    let _make = first
+    let _ = first
     0
 }

@@ -1,0 +1,12 @@
+error[N-Immutable]: `words` is a constant
+ --> tests/gpu/static_nested_writes.lin:8:5
+  |
+1 | let words: [[UInt32; 2]; 2] = [[1, 2], [3, 4]]
+  |     ----- declared here
+8 |     words[1][0] = 99
+  |     ^^^^^ this binding cannot be assigned
+error[N-Immutable]: an observation grants read-only access to its place
+  --> tests/gpu/static_nested_writes.lin:10:16
+   |
+10 |     overwrite(&(*row)[1])
+   |                ^^^^^^^^^ this place cannot be lent

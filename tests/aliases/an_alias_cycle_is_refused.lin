@@ -2,6 +2,6 @@ alias Left = Right
 alias Right = Left
 
 fn main() -> UInt8 {
-    let _unused: Left = 0
+    let _: Left = 0
     0
 }

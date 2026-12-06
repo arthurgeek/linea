@@ -21,12 +21,13 @@ impl Sealed for Key {
 }
 
 impl[T: Discardable] Sealed for Locked[T] {
-    fn seal(_x: Self) -> UInt8 {
+    fn seal(x: Self) -> UInt8 {
+        let _ = borrow x
         1
     }
 }
 
-struct _Holder[T: Discardable + Sealed] {
+pub struct Holder[T: Discardable + Sealed] {
     v: T,
 }
 

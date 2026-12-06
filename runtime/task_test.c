@@ -175,6 +175,24 @@ static void close_joins_after_the_body_returns(void) {
     assert(b.endpoint == (handle | 1UL) && handle != b.endpoint);
 }
 
+/* Collect the final result as part of joining, including payloads that
+ * require the queue's out-of-line storage. */
+static void join_returns_the_final_payload(void) {
+    struct body word = {.kind = sends_and_returns, .answer = 37};
+    unsigned long result = 0;
+    linea_task_join_result(started(&word, 1UL << 20), (unsigned long)&result, sizeof result);
+    assert(result == 37 && word.ran == 1 && word.returned == 1 && word.released == 1);
+
+    struct body large = {.kind = echoes_large};
+    const unsigned long handle = started(&large, 1UL << 20);
+    unsigned char sent[large_bytes], received[large_bytes];
+    memset(sent, 73, sizeof sent);
+    linea_chan_send(handle, (unsigned long)sent, sizeof sent);
+    linea_task_join_result(handle, (unsigned long)received, sizeof received);
+    for (size_t i = 0; i < sizeof received; ++i) assert(received[i] == 74);
+    assert(large.ran == 1 && large.returned == 1 && large.released == 1);
+}
+
 /* A prepared task runs nothing until it is started. */
 static void a_body_never_runs_before_start(void) {
     struct body b = {.kind = counts};
@@ -490,6 +508,7 @@ static void an_owner_serves_every_call_alone(void) {
 
 int main(void) {
     close_joins_after_the_body_returns();
+    join_returns_the_final_payload();
     a_body_never_runs_before_start();
     cancel_settles_the_parked_thread();
     a_send_returns_before_its_receiver_takes_it();

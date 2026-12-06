@@ -6,6 +6,7 @@ enum Key { Forged(UInt8) }
 struct Holder { k: Key }
 
 fn main() -> UInt8 {
-    let _h: Holder = .{ k = Key.Forged(1) }
+    let holder: Holder = .{ k = Key.Forged(1) }
+    let _ = borrow holder
     0
 }

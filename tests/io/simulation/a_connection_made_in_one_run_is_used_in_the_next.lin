@@ -13,17 +13,17 @@ use net.Acceptor
 fn main() -> Result[UInt8, io.IoError] {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let (listener, client, accepted) = &sim.run(
-        |inout _world| {
+        |inout _| {
             var listener = net.listen(net.loopback(80)).unwrap()
             var client = net.connect(net.loopback(80)).unwrap()
             let Accepted { connection, address: _ } = &listener.accept().unwrap()
-            let _sent = io.write_all(&client, "hello".as_bytes()).unwrap()
+            let _ = io.write_all(&client, "hello".as_bytes()).unwrap()
             (listener, client, connection)
         },
     )
     var server = accepted
     let received = &sim.run(
-        inout [inout server] |inout _world| {
+        inout [inout server] |inout _| {
             var buffer = mem.system().acquire(8).unwrap()
             let count = &server.read_some(&buffer, offset: 0, count: 8).unwrap()
             buffer.release()

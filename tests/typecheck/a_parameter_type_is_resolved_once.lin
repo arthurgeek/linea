@@ -9,17 +9,17 @@ trait Tally {
 struct Board {}
 
 impl Tally for Board {
-    fn tally(_self: Self, _counts: [Int64; "3"], _marks: [Bool; -1], _note: Option[Str, Str]) -> Int64 {
+    fn tally(_: Self, _: [Int64; "3"], _: [Bool; -1], _: Option[Str, Str]) -> Int64 {
         0
     }
 }
 
-fn total(_counts: [Int64; 1 + true]) -> Int64 {
+fn total(_: [Int64; 1 + true]) -> Int64 {
     0
 }
 
 fn main() -> UInt8 {
-    let _board = Board {}
-    let _total = total([1])
+    let _ = Board {}
+    let _ = total([1])
     0
 }

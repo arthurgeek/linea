@@ -240,7 +240,7 @@ impl Viewport {
         }
         var zr = Interval { low = 0.0, high = 0.0 }
         var zi = Interval { low = 0.0, high = 0.0 }
-        for _round in UInt64(0)..UInt64(round_limit()) {
+        for _ in UInt64(0)..UInt64(round_limit()) {
             let r = square_bounds(zr)
             let i = square_bounds(zi)
             if !(r.high + i.high <= 4.0) {

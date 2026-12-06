@@ -1,0 +1,10 @@
+error[S-Field]: only a tuple can declare a numeric component
+ --> tests/tuples/an_ordinal_cannot_name_an_ordinary_field.lin:1:16
+  |
+1 | struct Point { 0: UInt8, y: UInt8 }
+  |                ^ an ordinary field needs a name
+error[N-Unused]: `Point` is never used
+ --> tests/tuples/an_ordinal_cannot_name_an_ordinary_field.lin:1:8
+  |
+1 | struct Point { 0: UInt8, y: UInt8 }
+  |        ^^^^^ name it in an annotation, or remove it

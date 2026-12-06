@@ -179,7 +179,8 @@ pub fn eprintln[T: Display](x: T) {
 struct Noisy {}
 
 impl Display for Noisy {
-    fn fmt[W: Writer](_self: Self, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+        let _ = borrow self
         eprintln("rendering a noisy value")
         "noisy".fmt(&w)
     }

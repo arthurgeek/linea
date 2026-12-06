@@ -86,7 +86,7 @@ test "extend returns the rejected item and resumes without recomputing" {
     testing.assert_eq(&values.remove(0).unwrap(), UInt64(1), "removal changed the second item")?
     testing.assert_eq(&values.remove(0).unwrap(), UInt64(2), "removal changed the third item")?
     testing.assert(extend(&values, &source).is_ok(), "resuming the unread suffix attempted growth")?
-    let (_remaining, callback) = source.into_parts()
+    let (_, callback) = source.into_parts()
     let { produced } = callback.into_captures()
     testing.assert_eq(produced, UInt64(7), "retry recomputed or skipped an item")?
     for index in UInt64(0)..4 {
@@ -299,8 +299,8 @@ test "unzip hands back the refused pair and the pairs before it" {
     }
     testing.assert(report.is_some(), "an arena too small for every half accepted them all")?
     let (held, refused, reason) = report.unwrap()
-    testing.assert_eq(held._0, held._1, "the vectors hold different numbers of halves after a refusal")?
-    testing.assert_eq(refused, (held._0 + 1, held._0 + 11), "the failure holds a pair other than the refused one")?
+    testing.assert_eq(held.0, held.1, "the vectors hold different numbers of halves after a refusal")?
+    testing.assert_eq(refused, (held.0 + 1, held.0 + 11), "the failure holds a pair other than the refused one")?
     testing.assert_eq(reason, mem.Oom.Exhausted, "the failure lost the allocator's reason")?
 }
 

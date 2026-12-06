@@ -136,6 +136,8 @@ struct task {
     unsigned long oldest;
     unsigned long count;
     unsigned long from;
+    /* The creator is waiting for both its final payload and body return. */
+    int joining_result;
 
     /* The wait-set registration watching each end of the session, by the
      * endpoint's lowest bit, and whether the handle's watches for the body
@@ -412,7 +414,9 @@ void linea_chan_send(unsigned long endpoint, unsigned long at, unsigned long len
     if (allocated == 0 && len != 0) memcpy(q->held, (const void *)at, len);
     t->from = endpoint;
     t->count += 1;
-    linea_unpark(&t->park);
+    /* A final-result join waits for body return too. A peer sending after
+     * body return still owns the wake that makes the result available. */
+    if (!t->joining_result || t->state == finished) linea_unpark(&t->park);
     /* The peer's end is the other bit. A handle watched for its body's
      * return is at its end, so no send reaches it. */
     const unsigned long peer = (endpoint & 1UL) ^ 1UL;
@@ -487,20 +491,10 @@ void linea_chan_unwatch(unsigned long endpoint) {
     linea_park_unlock(&t->park);
 }
 
-/* The creator's close joins the body, releases what the body captured and
- * frees its execution; the task's own end has nothing to wait for. Each
- * then records its end as closed, and the end that closes second frees the
+/* Record an end as closed. The end that closes second frees the
  * record. Until this end is recorded closed the record is alive, because the
  * other end cannot free it before then. */
-void linea_chan_close(unsigned long endpoint) {
-    struct task *t = task_of(endpoint);
-    execution_context(t->loop);
-    const unsigned side = (unsigned)(endpoint & 1UL);
-    if (side == 0) {
-        join(t);
-        t->release(t->release_at, t->len);
-        destroy_execution(t);
-    }
+static void close_end(struct task *t, unsigned side) {
     linea_park_lock(&t->park);
     t->ends_closed |= 1U << side;
     const int last = t->ends_closed == 3U;
@@ -510,6 +504,37 @@ void linea_chan_close(unsigned long endpoint) {
      * runtime cannot release what a value owns. */
     if (t->count != 0) fail("linea: a session ended holding a value its receiver never took\n");
     destroy_record(t);
+}
+
+static void release_body(struct task *t) {
+    t->release(t->release_at, t->len);
+    destroy_execution(t);
+}
+
+void linea_chan_close(unsigned long endpoint) {
+    struct task *t = task_of(endpoint);
+    execution_context(t->loop);
+    const unsigned side = (unsigned)(endpoint & 1UL);
+    if (side == 0) {
+        join(t);
+        release_body(t);
+    }
+    close_end(t, side);
+}
+
+void linea_task_join_result(unsigned long endpoint, unsigned long at, unsigned long len) {
+    if ((endpoint & 1UL) != 0) fail("linea: only a task's creator can join its result\n");
+    struct task *t = task_of(endpoint);
+    execution_context(t->loop);
+    linea_storage_extent(at, len);
+    linea_park_lock(&t->park);
+    t->joining_result = 1;
+    while (t->state != finished || !queued_for(t, endpoint)) (void)linea_park(&t->park, 0);
+    t->joining_result = 0;
+    take_oldest(t, at, len);
+    if (t->fiber == NULL) join_thread(t);
+    release_body(t);
+    close_end(t, 0);
 }
 
 /* An owning task's call queue. One request slot is filled by a caller and

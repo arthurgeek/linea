@@ -10,8 +10,8 @@ fn main() -> UInt8 {
         (3, 4)
     }
     let n: UInt8 = a
-    let (x, _s) = ("x", 1)
+    let (x, _) = ("x", 1)
     let m: UInt8 = x
-    let _p: (UInt8, Str) = ("x", 1)
+    let _: (UInt8, Str) = ("x", 1)
     n + b + m
 }

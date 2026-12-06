@@ -1,6 +1,9 @@
 struct Holder { item: borrow UInt8 }
 
-fn rejected(inout _holder: borrow Holder, _value: borrow UInt8) where retains(*_holder: _value) {}
+fn rejected(inout holder: borrow Holder, value: borrow UInt8) where retains(*holder: value) {
+    let _ = borrow holder
+    let _ = borrow value
+}
 
 fn main() -> UInt8 {
     let number: UInt8 = 7

@@ -28,7 +28,7 @@ fn main() -> UInt8 {
     match held {
         Empty => 0,
         Full(k) => {
-            let _spent = burn(k)
+            let _ = burn(k)
             1
         },
     }

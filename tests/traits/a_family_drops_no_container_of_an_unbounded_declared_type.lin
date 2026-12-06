@@ -28,7 +28,8 @@ enum Wrap[W: Measure] {
 }
 
 impl[W: Measure] Wrap[W] {
-    pub fn drop_it(sink _self: Self) -> UInt8 {
+    pub fn drop_it(sink self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }

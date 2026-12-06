@@ -12,7 +12,7 @@ fn main() -> UInt8 {
     let real = &waiting.signal(.User1, |sink share| share).unwrap()
     var sim = io.Simulation.open(seed: 1).unwrap()
     let simulated = &sim.run(
-        |inout _world| {
+        |inout _| {
             var inner: task.WaitSet[io.SignalShare] = task.WaitSet.open()
             let key = &inner.signal(.User1, |sink share| share).unwrap()
             let share = &inner.take(key).unwrap()
@@ -22,7 +22,7 @@ fn main() -> UInt8 {
     )
     sim.close()
     match &waiting.signal_with(simulated, |sink share| share) {
-        Ok(_key) => {},
+        Ok(_) => {},
         Err(refused) => {
             let Unregistered { value, reason: _ } = refused
             value.settle()

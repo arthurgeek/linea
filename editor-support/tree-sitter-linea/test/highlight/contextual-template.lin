@@ -1,6 +1,6 @@
 template impl Label where reflect.target: struct {
 // <- keyword.storage.type
-    fn label(_self: Self) -> UInt8 { 7 }
+    fn label(self: Self) -> UInt8 { 7 }
 }
 
 fn holes(template: Str) -> UInt8 {

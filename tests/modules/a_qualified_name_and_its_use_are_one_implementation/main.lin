@@ -12,13 +12,17 @@ trait Takes[T] {
 }
 
 impl Takes[Pair[UInt8]] for P {
-    fn take(_self: Self, _value: Pair[UInt8]) -> UInt8 {
+    fn take(self: Self, value: Pair[UInt8]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow value
         1
     }
 }
 
 impl Takes[geo.Pair[UInt8]] for P {
-    fn take(_self: Self, _value: geo.Pair[UInt8]) -> UInt8 {
+    fn take(self: Self, value: geo.Pair[UInt8]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow value
         2
     }
 }

@@ -686,10 +686,16 @@ const Renderer = struct {
         };
     }
 
-    /// Whether a case's components are written by name: a struct's fields
-    /// are, a variant's payloads and a newtype's base are positional.
+    fn isTuple(self: *const Renderer) bool {
+        if (self.ast.declTag(self.target) != .struct_) return false;
+        const fields = self.ast.declFields(self.target);
+        return fields.len != 0 and self.ast.tokenTag(fields[0].name) == .int_literal;
+    }
+
+    /// Ordinary struct fields are named. Tuple components, variant payloads
+    /// and newtype bases are positional.
     fn componentsNamed(self: *const Renderer) bool {
-        return self.ast.declTag(self.target) == .struct_;
+        return self.ast.declTag(self.target) == .struct_ and !self.isTuple();
     }
 
     fn caseName(self: *const Renderer, case: CaseOrdinal) []const u8 {
@@ -709,40 +715,36 @@ const Renderer = struct {
         case: CaseOrdinal,
         bind_components: bool,
     ) RenderError!void {
-        try self.append(self.caseName(case));
-        switch (self.ast.declTag(self.target)) {
-            .struct_ => {
-                try self.append(" {");
-                for (self.fieldsOfCase(case), 0..) |field, component_index| {
-                    const component: ComponentOrdinal = @enumFromInt(component_index);
-                    try self.append(" ");
-                    try self.append(self.ast.tokenText(field.name));
-                    try self.append(": ");
-                    if (bind_components) {
-                        try self.appendComponentBinding(expression, subject, case, component);
-                    } else {
-                        try self.append("_");
-                    }
-                    try self.append(",");
+        if (!self.isTuple()) try self.append(self.caseName(case));
+        if (self.componentsNamed()) {
+            try self.append(" {");
+            for (self.fieldsOfCase(case), 0..) |field, component_index| {
+                const component: ComponentOrdinal = @enumFromInt(component_index);
+                try self.append(" ");
+                try self.append(self.ast.tokenText(field.name));
+                try self.append(": ");
+                if (bind_components) {
+                    try self.appendComponentBinding(expression, subject, case, component);
+                } else {
+                    try self.append("_");
                 }
-                try self.append(" }");
-            },
-            .newtype, .enum_ => {
-                const count = try self.componentCount(case);
-                if (count == 0) return;
-                try self.append("(");
-                for (0..count) |component_index| {
-                    if (component_index != 0) try self.append(", ");
-                    const component: ComponentOrdinal = @enumFromInt(component_index);
-                    if (bind_components) {
-                        try self.appendComponentBinding(expression, subject, case, component);
-                    } else {
-                        try self.append("_");
-                    }
+                try self.append(",");
+            }
+            try self.append(" }");
+        } else {
+            const count = try self.componentCount(case);
+            if (count == 0) return;
+            try self.append("(");
+            for (0..count) |component_index| {
+                if (component_index != 0) try self.append(", ");
+                const component: ComponentOrdinal = @enumFromInt(component_index);
+                if (bind_components) {
+                    try self.appendComponentBinding(expression, subject, case, component);
+                } else {
+                    try self.append("_");
                 }
-                try self.append(")");
-            },
-            else => return error.UnsupportedReflectionTarget,
+            }
+            try self.append(")");
         }
     }
 
@@ -855,6 +857,8 @@ const Renderer = struct {
         const start = self.ast.tokenSpan(tokens.start).end;
         const end = self.ast.exprSpan(block.tail).start;
         const count = try self.componentCount(case);
+        const struct_target = self.ast.declTag(self.target) == .struct_;
+        const positional = self.isTuple();
         var closing = tokens.end.index();
         while (closing > tokens.start.index() and self.ast.tokenTag(token.TokenId.at(closing - 1)).isTrivia()) closing -= 1;
         const tail_end = self.ast.exprSpan(block.tail).end;
@@ -875,7 +879,9 @@ const Renderer = struct {
         const finalization = self.ast.exprSpan(plan.finalization);
         try self.renderRange(finalization.start, finalization.end, .{ .case = case });
         try self.append(";\n");
-        if (self.ast.declTag(self.target) == .struct_) {
+        if (positional) {
+            try self.append("(");
+        } else if (struct_target) {
             try self.append(".{ ");
         } else {
             try self.append(self.ast.tokenText(self.ast.declName(self.target)));
@@ -887,14 +893,14 @@ const Renderer = struct {
             const component: ComponentOrdinal = @enumFromInt(index);
             const component_origin = try self.beginOrigin(plan.call, .{ .case = case, .component = component });
             if (index != 0) try self.append(", ");
-            if (self.ast.declTag(self.target) == .struct_) {
+            if (struct_target and !positional) {
                 try self.append(self.ast.tokenText(self.fieldsOfCase(case)[index].name));
                 try self.append(" = ");
             }
             try self.append(try self.binding(plan.result, case, component));
             try self.endOrigin(component_origin);
         }
-        if (self.ast.declTag(self.target) == .struct_) try self.append(" }") else if (count != 0) try self.append(")");
+        if (struct_target and !positional) try self.append(" }") else if (count != 0) try self.append(")");
         try self.append("\n}");
         try self.endOrigin(origin);
     }

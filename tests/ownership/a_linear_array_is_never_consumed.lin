@@ -11,6 +11,7 @@ struct Key {
 }
 
 fn main() -> UInt8 {
-    let _ks: [Key; 2] = [.{ n = 1 }, .{ n = 2 }]
+    let ks: [Key; 2] = [.{ n = 1 }, .{ n = 2 }]
+    let _ = borrow ks
     0
 }

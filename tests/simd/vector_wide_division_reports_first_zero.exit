@@ -1,2 +1,2 @@
 trap
-linea: division by zero at tests/simd/vector_wide_division_reports_first_zero.lin:6:24
+linea: division by zero at tests/simd/vector_wide_division_reports_first_zero.lin:6:18

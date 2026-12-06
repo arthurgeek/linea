@@ -21,7 +21,7 @@ error[N-Case]: functions start with a lowercase letter
 error[N-Case]: type parameters start with a capital letter
   --> tests/names/a_respelling_keeps_its_words.lin:21:9
    |
-21 | fn pick[self](_value: self) -> UInt8 {
+21 | fn pick[self](_: self) -> UInt8 {
    |         ^^^^ rename it: `Self` is not a name a program declares
 error[N-Case]: constants start with a lowercase letter
   --> tests/names/a_respelling_keeps_its_words.lin:29:5

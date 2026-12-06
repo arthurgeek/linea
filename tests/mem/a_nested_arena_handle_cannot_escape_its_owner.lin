@@ -17,7 +17,7 @@ fn scratch(outer: Arena[SystemAllocator]) -> Handle[Handle[SystemAllocator]] {
 
 fn main() -> UInt8 {
     let outer = Arena.open(system(), 4096)
-    let _a = scratch(outer)
+    let _ = scratch(outer)
     outer.release()
     0
 }

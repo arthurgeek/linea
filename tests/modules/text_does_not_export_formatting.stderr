@@ -1,5 +1,5 @@
 error[N-Undefined]: `Debug` is not declared in `text`
- --> tests/modules/text_does_not_export_formatting.lin:4:23
+ --> tests/modules/text_does_not_export_formatting.lin:4:18
   |
-4 |     let _debug = text.Debug
-  |                       ^^^^^ no declaration of that name is in that module
+4 |     let _ = text.Debug
+  |                  ^^^^^ no declaration of that name is in that module

@@ -17,7 +17,8 @@ trait G[T]: H[[T; 2]] {
 struct Seed {}
 
 impl G[UInt8] for Seed {
-    fn g(_self: Self, by: UInt8) -> UInt8 {
+    fn g(self: Self, by: UInt8) -> UInt8 {
+        let _ = borrow self
         by
     }
 }

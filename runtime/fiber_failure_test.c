@@ -329,6 +329,39 @@ static void fiber_preparation_unwinds(void) {
     assert(pthread_mutex_destroy(&loop.metadata) == 0);
 }
 
+#if !__has_feature(address_sanitizer)
+/* Hold both mappings live at once so a reused address cannot be attributed
+ * to the kernel returning the immediately preceding address from mmap. */
+static void fiber_stack_reuse_is_bounded(void) {
+    const long loop = linea_loop_open(1);
+    assert(loop > 0);
+    const long carrier_mappings = mappings;
+    const unsigned long bytes = 2097152;
+    int error = -1;
+    struct linea_fiber *first = linea_fiber_create((unsigned long)loop, bytes, never_entered, never_entered, NULL, &error);
+    assert(first != NULL && error == 0);
+    struct linea_fiber *second = linea_fiber_create((unsigned long)loop, bytes, never_entered, never_entered, NULL, &error);
+    assert(second != NULL && first->mapping != second->mapping);
+    void *const retained = first->mapping;
+    assert(mappings == carrier_mappings + 2);
+    linea_fiber_destroy(first);
+    linea_fiber_destroy(second);
+    assert(mappings == carrier_mappings + 1);
+
+    refuse(mapping_failure, 1);
+    assert(linea_fiber_create((unsigned long)loop, bytes / 2, never_entered, never_entered, NULL, &error) == NULL);
+    assert(error == ENOMEM);
+    refuse(mapping_failure, 1);
+    struct linea_fiber *reused = linea_fiber_create((unsigned long)loop, bytes, never_entered, never_entered, NULL, &error);
+    assert(reused != NULL && reused->mapping == retained && error == 0 && attempts == 0);
+    assert(linea_fiber_create((unsigned long)loop, bytes, never_entered, never_entered, NULL, &error) == NULL);
+    assert(error == ENOMEM);
+    linea_fiber_destroy(reused);
+    assert(mappings == carrier_mappings + 1);
+    refuse(no_failure, 0);
+}
+#endif
+
 static unsigned operation_attempts;
 static long completes_once(struct linea_op *operation) {
     (void)operation;
@@ -539,5 +572,8 @@ int main(int argc, char **argv) {
     stale_events_do_not_complete_reused_slots();
     duplicate_failure_releases_only_its_slot();
     real_signal_wakes_a_fiber();
+#if !__has_feature(address_sanitizer)
+    fiber_stack_reuse_is_bounded();
+#endif
     return 0;
 }

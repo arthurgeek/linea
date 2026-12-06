@@ -11,7 +11,7 @@ struct Chan[phantom P: Protocol] {
 
 // Receives where the protocol's next step is a receive. No peer answers
 // here, so it stops the program.
-fn recv[T, N: Protocol](sink _c: Chan[Recv[T, N]]) -> (T, Chan[N]) {
+fn recv[T, N: Protocol](sink _: Chan[Recv[T, N]]) -> (T, Chan[N]) {
     panic("no peer sends")
 }
 

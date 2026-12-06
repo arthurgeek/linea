@@ -36,7 +36,9 @@ impl Inner for Core {
 }
 
 impl Inner for Plain {
-    fn inner[U: Copyable](self: Plain, _depth: UInt8, _value: U) -> UInt8 {
+    fn inner[U: Copyable](self: Plain, depth: UInt8, value: U) -> UInt8 {
+        let _ = borrow depth
+        let _ = borrow value
         self.size
     }
 }

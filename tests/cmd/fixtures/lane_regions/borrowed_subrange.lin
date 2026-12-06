@@ -30,7 +30,7 @@ fn main() -> UInt8 {
         let end = bench.black_box(bound)
         let values = collect(source, end)
         defer var destination: mem.Vec[Float32] = mem.Vec.filled(18, Float32(-1.0)).unwrap()
-        var write = inout [values, end] |inout _left: mem.View[Float32], inout right: mem.View[Float32]| {
+        var write = inout [values, end] |inout _: mem.View[Float32], inout right: mem.View[Float32]| {
             let requested: @simd [Float32; 17] = copy(values)
             update(&right, requested, end)
         }

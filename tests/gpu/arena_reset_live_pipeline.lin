@@ -1,0 +1,20 @@
+import std.gpu
+
+fn pair(left: Float32, right: Float32) -> UInt32 {
+    (left + right).to_bits()
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    defer var arena = gpu.Arena.open(device, 65536).unwrap()
+    let values = [Float32(1.0)]
+    let input = arena.handle().upload(values.as_slice(), [values.length()]).unwrap()
+    let plan = gpu.prepare_zip(input, input, pair).unwrap()
+    &arena.reset().unwrap()
+    let result = plan.complete().unwrap()
+    if result.dimensions()[0] == 1 {
+        0
+    } else {
+        1
+    }
+}

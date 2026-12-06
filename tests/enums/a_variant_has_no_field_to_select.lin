@@ -7,6 +7,6 @@ enum Light {
 }
 
 fn main() -> UInt8 {
-    let _x = Light.Off.Nope
+    let _ = Light.Off.Nope
     0
 }

@@ -4105,9 +4105,10 @@ pub fn resolveTree(gpa: std.mem.Allocator, ast: *const Ast, sink: *Sink) !Resolv
     defer interner.deinit(gpa);
     for (0..ast.tokenCount()) |i| {
         const tok = TokenId.at(@intCast(i));
-        if (ast.tokenTag(tok) != .identifier) continue;
+        const name = ast.tokenName(tok);
+        if (name == .none) continue;
         const id = try interner.intern(gpa, ast.tokenText(tok));
-        std.debug.assert(id == ast.tokenName(tok));
+        std.debug.assert(id == name);
     }
     var result = try resolve(gpa, source, &interner, sink, .program);
     errdefer result.expanded.deinit(gpa);
@@ -7739,7 +7740,7 @@ const Resolver = struct {
                 generated_calls.holds(self.program.get(self.current).name, text) or
                 (self.ast.declTag(d) != .import_ and std.mem.startsWith(u8, text, "_")) or
                 (self.ast.declTag(d) == .import_ and self.current == self.program.prelude) or
-                reachForVisibility(self.ast.declVisibility(d)) == .public,
+                self.mayHaveUnloadedCaller(self.current, reachForVisibility(self.ast.declVisibility(d))),
             .reach = reachForVisibility(self.ast.declVisibility(d)),
         });
 
@@ -7749,6 +7750,13 @@ const Resolver = struct {
         if (self.ast.declTag(d) == .import_) {
             try self.noteModule(BindingId.at(@intCast(self.bindings.items.len - 1)));
         }
+    }
+
+    /// An internal declaration can be used by any module of its root. Only
+    /// a complete load of the owning root can establish that it is unused.
+    fn mayHaveUnloadedCaller(self: *const Resolver, module: ModuleId, reach: Reach) bool {
+        return reach == .public or
+            (reach == .root and (self.program.get(module).root != .primary or !self.program.primary_scope_complete));
     }
 
     /// Enters a declaration written inside a type or a trait into its
@@ -7836,7 +7844,7 @@ const Resolver = struct {
             // it through the type it is declared on, so no expression ever
             // spells its name and the unused rule would make it unwritable.
             .exempt = std.mem.startsWith(u8, text, "_") or
-                reachForVisibility(self.ast.declVisibility(d)) == .public or
+                self.mayHaveUnloadedCaller(in, reachForVisibility(self.ast.declVisibility(d))) or
                 self.ast.declTag(d) == .traversal_ or
                 self.ast.declIsTraitMember(d),
             .reach = reachForVisibility(self.ast.declVisibility(d)),
@@ -8731,7 +8739,7 @@ const Resolver = struct {
         const gpa = arena.allocator();
         for ([_][]const u8{ "(UInt8)", "(UInt8,)", "(UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8)" }) |head| {
             const text = try std.fmt.allocPrint(gpa, "trait Show {{}}\nimpl Show for {s} {{}}\nfn main() -> UInt8 {{ 0 }}\n", .{head});
-            const result = try resolveWithPrelude(gpa, text, "pub struct Tuple2[A, B] { _0: A, _1: B }\n");
+            const result = try resolveWithPrelude(gpa, text, "pub struct Tuple2[A, B] { 0: A, 1: B }\n");
             try testing.expectEqual(@as(u32, 1), result.errors);
             try testing.expectEqual(@as(u32, 0), result.undefined);
         }
@@ -8742,7 +8750,7 @@ const Resolver = struct {
             \\impl Show for (UInt8, Bool, UInt16) {}
             \\fn main() -> UInt8 { 0 }
             \\
-        , "pub struct Tuple2[A, B] { _0: A, _1: B }\n");
+        , "pub struct Tuple2[A, B] { 0: A, 1: B }\n");
         try testing.expectEqual(@as(u32, 1), unpublished.undefined);
     }
 
@@ -9402,7 +9410,7 @@ const Resolver = struct {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const gpa = arena.allocator();
-        const prelude = "pub struct Tuple2[A, B] { _0: A, _1: B }\n";
+        const prelude = "pub struct Tuple2[A, B] { 0: A, 1: B }\n";
 
         // The two spellings of one trait argument.
         const argument = try resolveWithPrelude(gpa,
@@ -12901,7 +12909,16 @@ const Resolver = struct {
                     var elements = source.pathElements(d);
                     while (elements.next()) |element| try checks.name(element, .module, .none);
                 },
-                .struct_ => for (source.declFields(d)) |f| try checks.name(f.name, .field, .{ .list = .{ .decl = d, .of = .fields } }),
+                .struct_ => for (source.declFields(d), 0..) |f, i_field| {
+                    if (source.tokenTag(f.name) == .int_literal) {
+                        const spelling = source.tokenText(f.name);
+                        const ordinal = spelling.len == 1 and spelling[0] - '0' == i_field;
+                        if (!ordinal or std.mem.indexOfScalar(DeclId, &self.tuple_decls, d) == null)
+                            try self.sink.addError(.s_field, source.fileOf(f.name), source.tokenSpan(f.name), "only a tuple can declare a numeric component", "an ordinary field needs a name");
+                    } else {
+                        try checks.name(f.name, .field, .{ .list = .{ .decl = d, .of = .fields } });
+                    }
+                },
                 .enum_ => for (source.declVariants(d)) |v| try checks.name(v.name, .variant, .{ .list = .{ .decl = d, .of = .variants } }),
                 else => {},
             }
@@ -16943,6 +16960,22 @@ fn diagnosticCodeCount(sink: *const Sink, code: Code) usize {
     return count;
 }
 
+test "standalone resolution preserves names interned after a numeric selector" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const result = try resolveSource(arena.allocator(),
+        \\fn select(pair: (UInt8, UInt8)) -> UInt8 {
+        \\    pair.0
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let later = select((UInt8(1), UInt8(2)))
+        \\    later
+        \\}
+    );
+    try testing.expectEqual(@as(u32, 0), result.errors);
+}
+
 test "resolution borrows source syntax without expansion declarations" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -17796,12 +17829,12 @@ test "structural reflection plans template operations" {
         \\    fn value(self: Self) -> UInt8
         \\}
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self {
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self {
         \\            reflect.case => {
         \\                var total: UInt8 = 0
         \\                for component in reflect.components.reversed {
-        \\                    total = total + component.of(_self)
+        \\                    total = total + component.of(self)
         \\                }
         \\                total
         \\            }
@@ -17845,11 +17878,11 @@ test "structural reflection renders ordinary members" {
     const struct_result = try resolveSource(gpa,
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => {
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => {
         \\            var total: UInt8 = 0
         \\            for component in reflect.components.reversed {
-        \\                total = total * 10 + component.of(_self)
+        \\                total = total * 10 + component.of(self)
         \\            }
         \\            total
         \\        } }
@@ -17874,9 +17907,9 @@ test "structural reflection renders ordinary members" {
     const newtype_result = try resolveSource(gpa,
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => for component in reflect.components {
-        \\            component.of(_self)
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => for component in reflect.components {
+        \\            component.of(self)
         \\        } }
         \\    }
         \\}
@@ -17892,7 +17925,7 @@ test "structural reflection renders ordinary members" {
     const empty_result = try resolveSource(gpa,
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 { match _self { reflect.case => 7 } }
+        \\    fn value(self: Self) -> UInt8 { match self { reflect.case => 7 } }
         \\}
         \\@derive(Structural)
         \\struct Empty {}
@@ -17901,7 +17934,7 @@ test "structural reflection renders ordinary members" {
     try testing.expectEqual(@as(u32, 0), empty_result.errors);
     const empty_text = empty_result.tree.expanded.generated_sources.get(0);
     try testing.expect(std.mem.indexOf(u8, empty_text, "reflect") == null);
-    try testing.expect(std.mem.indexOf(u8, empty_text, "match _self {\nEmpty { } => 7,") != null);
+    try testing.expect(std.mem.indexOf(u8, empty_text, "match self {\nEmpty { } => 7,") != null);
 }
 
 test "structural reflection renames erased parameters in source contracts" {
@@ -18023,9 +18056,9 @@ test "structural reflection renders a component loop as one expression" {
     const result = try resolveSource(arena.allocator(),
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => for component in reflect.components {
-        \\            let _value = component.of(_self)
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => for component in reflect.components {
+        \\            let _ = component.of(self)
         \\        } }
         \\        0
         \\    }
@@ -18041,9 +18074,9 @@ test "structural reflection renders a component loop as one expression" {
     const empty = try resolveSource(arena.allocator(),
         \\trait Structural { fn visit(sink self: Self) }
         \\template impl Structural {
-        \\    fn visit(sink _self: Self) {
-        \\        match _self { reflect.case => for component in reflect.components {
-        \\            let _ = component.of(_self)
+        \\    fn visit(sink self: Self) {
+        \\        match self { reflect.case => for component in reflect.components {
+        \\            let _ = component.of(self)
         \\        } }
         \\    }
         \\}
@@ -18097,8 +18130,8 @@ test "structural reflection plans T-Reflection rejects reflected loop transfers"
     try expectReflectionError(
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => for _component in reflect.components { break } }
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => for _component in reflect.components { break } }
         \\    }
         \\}
         \\fn main() -> UInt8 { 0 }
@@ -18107,8 +18140,8 @@ test "structural reflection plans T-Reflection rejects reflected loop transfers"
     try expectReflectionError(
         \\trait Structural { fn value(self: Self) -> UInt8 }
         \\template impl Structural {
-        \\    fn value(_self: Self) -> UInt8 {
-        \\        match read _self { reflect.case => for _component in reflect.components { continue } }
+        \\    fn value(self: Self) -> UInt8 {
+        \\        match read self { reflect.case => for _component in reflect.components { continue } }
         \\    }
         \\}
         \\fn main() -> UInt8 { 0 }

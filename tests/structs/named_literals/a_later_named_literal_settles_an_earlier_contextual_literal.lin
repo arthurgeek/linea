@@ -1,6 +1,6 @@
 struct Cell[T] { value: T }
 
-fn choose[T: Discardable](sink first: T, sink _second: T) -> T where carries(first) {
+fn choose[T: Discardable](sink first: T, sink _: T) -> T where carries(first) {
     first
 }
 

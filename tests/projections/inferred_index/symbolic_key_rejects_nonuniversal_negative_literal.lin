@@ -2,7 +2,7 @@ struct Board[I] { values: [UInt8; 2], key: I }
 
 impl[I: Integer] Index[I] for Board[I] via values
 
-fn first[I: Integer, C: Index[I]](container: C, _key: I) -> borrow C.Elem where borrows(container) {
+fn first[I: Integer, C: Index[I]](container: C, _: I) -> borrow C.Elem where borrows(container) {
     borrow container[-1]
 }
 

@@ -1,0 +1,35 @@
+import std.gpu
+import std.io
+import std.mem
+
+fn increment(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn extend(sink pending: gpu.Pending[mem.GpuArenaView, Float32, 1], remaining: UInt64) -> gpu.Pending[mem.GpuArenaView, Float32, 1] where carries(pending) {
+    if remaining == 0 {
+        return pending
+    }
+    extend(pending.then_map(increment).unwrap(), remaining - 1)
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    let counts = [UInt64(2), 16, 128, 1024]
+    let values = [Float32(1.0), 2.0, -3.0]
+    for count in counts {
+        defer let arena = gpu.Arena.open(device, 4 * 1024 * 1024).unwrap()
+        let source = arena.handle().upload(values.as_slice(), [values.length()]).unwrap()
+        let first = gpu.submit_map(source, increment).unwrap()
+        let pending = extend(first, count - 1)
+        defer let output = pending.wait().unwrap()
+        defer let actual = gpu.download(output).unwrap()
+        for i in UInt64(0)..values.length() {
+            if actual[i] != values[i] + Float32(count) {
+                return 1
+            }
+        }
+        io.println("passed dependent stages {count}").unwrap()
+    }
+    0
+}

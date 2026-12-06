@@ -318,13 +318,13 @@ fn edit_configuration() -> Result[(), ConfigFailure] {
         }
         // `map_err` replaces the allocation failure with this step's own
         // variant, which `?` returns.
-        given.to_owned().map_err(|sink _oom| ConfigFailure.ValueAllocation)?
+        given.to_owned().map_err(|sink _| ConfigFailure.ValueAllocation)?
     } else {
         var reader = io.BufferedReader.open(capacity: input_capacity, reader: io.stdin()) else |_| {
             return .Err(.PromptBuffer)
         }
         let answer = io.prompt(&reader, message: "new value: ", max_bytes: max_value_bytes)
-        let _stdin = reader.abandon()
+        let _ = reader.abandon()
         let answered = answer? else {
             return .Err(.NoValue)
         }

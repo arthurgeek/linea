@@ -22,7 +22,7 @@ fn main() -> UInt8 {
     var limits = [UInt64(1), 2, 3]
     let ticket = issue(
         sink [read limits] || {
-            let _first = limits[0]
+            let _ = limits[0]
         },
     )
     limits[0] = 9

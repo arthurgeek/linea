@@ -14,6 +14,6 @@ fn main() -> UInt8 {
     let token: Token = .{ number = 7 }
     match Vec.push(&values, token) { Ok(_) => {}, Err(_) => panic("push failed") }
     values.release()
-    let _length = values.length()
+    let _ = values.length()
     0
 }

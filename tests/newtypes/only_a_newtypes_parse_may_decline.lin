@@ -9,8 +9,8 @@ fn double(n: UInt8) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _a = double?(5)
-    let _b = UInt8?(30)
-    let _c = Point?(1)
+    let _ = double?(5)
+    let _ = UInt8?(30)
+    let _ = Point?(1)
     0
 }

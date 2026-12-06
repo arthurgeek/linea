@@ -3,7 +3,7 @@ fn remainder[T: Integer](a: T, b: T) -> T where carries() {
 }
 
 fn main() -> UInt8 {
-    let _ok = remainder(5, 2)
-    let _no = remainder(5.5, 2.0)
+    let _ = remainder(5, 2)
+    let _ = remainder(5.5, 2.0)
     0
 }

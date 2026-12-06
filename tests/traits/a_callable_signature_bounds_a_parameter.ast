@@ -1,9 +1,12 @@
 program decls=2
-  decl function "_accepts" tokens 2..32
+  decl pub function "accepts" tokens 2..38
     type param "F" : fn(read lhs: UInt8, read rhs: UInt8 = 2) -> UInt8
-    param read "_combine" : F
-    expr %1 block tokens 30..32
-  decl function "main" tokens 32..41
+    param read "combine" : F
+    expr %3 block tokens 31..38
+      stmt %0 let_decl tokens 32..37 "_"
+        expr %2 borrow tokens 35..37
+          expr %1 name_ref tokens 36..37 "combine"
+  decl function "main" tokens 38..47
     returns UInt8
-    expr %3 block tokens 38..41
-      expr %2 int_literal tokens 39..40 "0"
+    expr %5 block tokens 44..47
+      expr %4 int_literal tokens 45..46 "0"

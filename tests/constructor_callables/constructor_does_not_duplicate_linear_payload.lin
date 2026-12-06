@@ -10,7 +10,7 @@ fn main() -> UInt8 {
     let Ticket { code } = ticket
     match wrapped {
         Refused(owned) => {
-            let Ticket { code: _code } = owned
+            let Ticket { code: _ } = owned
         },
     }
     code

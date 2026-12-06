@@ -20,7 +20,7 @@ impl[T, N: Protocol] Protocol for TwiceBack[T, N] {
 }
 
 fn main() -> UInt8 {
-    let _twice: Twice[UInt8, session.End] = .{}
-    let _back: TwiceBack[UInt8, session.End] = .{}
+    let _: Twice[UInt8, session.End] = .{}
+    let _: TwiceBack[UInt8, session.End] = .{}
     0
 }

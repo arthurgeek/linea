@@ -1,0 +1,5 @@
+import common
+
+pub fn answer() -> UInt8 {
+    common.answer()
+}

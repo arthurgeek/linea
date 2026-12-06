@@ -11,7 +11,7 @@ pub fn ;Holder[UInt8].apply(self: Holder[UInt8], sink value: UInt8) -> UInt8 whe
     ;Holder[UInt8].invoke[closure$40;[Holder[T]].apply$230[]$3aimpl[UInt8]$3aHolder[UInt8]](self, value, |sink value| value)
 }
 
-fn ;Holder[UInt8].invoke[closure$40;[Holder[T]].apply$230[]$3aimpl[UInt8]$3aHolder[UInt8]](_self: Holder[UInt8], sink value: UInt8, f: closure@;[Holder[T]].apply#0[]:impl[UInt8]:Holder[UInt8]) -> UInt8 where carries(value, f) {
+fn ;Holder[UInt8].invoke[closure$40;[Holder[T]].apply$230[]$3aimpl[UInt8]$3aHolder[UInt8]](_: Holder[UInt8], sink value: UInt8, f: closure@;[Holder[T]].apply#0[]:impl[UInt8]:Holder[UInt8]) -> UInt8 where carries(value, f) {
     lambda$40;[Holder[T]].apply$230[Holder[UInt8]].impl[UInt8](value)
 }
 

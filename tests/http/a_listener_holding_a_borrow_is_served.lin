@@ -34,7 +34,8 @@ impl io.Pollable for Labelled {
     }
 }
 
-fn health[P: Allocator](inout _: (), request: http.Request[P], inout _body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn health[P: Allocator](inout _: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     http.text(request, "ok")
 }
 
@@ -48,7 +49,7 @@ fn main() -> UInt8 {
     let label = "the health listener"
     let listener = net.listen(net.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
-    let _sent = io.write_all(&client, "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n".as_bytes()).unwrap()
+    let _ = io.write_all(&client, "GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n".as_bytes()).unwrap()
     let labelled = Labelled { listener, label = borrow label }
     let limits = http.Limits { connections = .Some(1), ..http.Limits.default() }
     let served = http.serve(labelled, router, limits: limits, policy: .Threads(2))

@@ -5,7 +5,7 @@ fn main() -> UInt8 {
     let count = UInt64(3)
     let doubled = count.map(|sink value| value * 2)
     let written = Sequence.map(count, |sink value| value * 2)
-    let _unused = doubled
-    let _also = written
+    let _ = doubled
+    let _ = written
     0
 }

@@ -17,7 +17,7 @@ trait Doubling {
 
     test trap "doubling past the largest reading traps" {
         let meter = Meter { reading = largest_reading() }
-        let _doubled = meter.doubled()
+        let _ = meter.doubled()
     }
 }
 

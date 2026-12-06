@@ -1,8 +1,8 @@
-struct _Board { values: [UInt8; 2] }
+pub struct Board { values: [UInt8; 2] }
 
-impl Index[UInt64] for _Board via values
+impl Index[UInt64] for Board via values
 
-impl _Board {
+impl Board {
     trav first via values
     trav second via values
 }

@@ -97,7 +97,7 @@ pub fn analyzeWithLoop(retained: Allocator, scratch: Allocator, function: *const
         const terminal = function.terminatorOf(block);
         for (function.successorsOf(terminal)) |successor| if (successor) |next| {
             if (loop) |carried| if (block == carried.latch and next == carried.header) continue;
-            if (flow.rpo_index[next.index()] <= flow.rpo_index[block.index()])
+            if (flow.isBackwardEdge(block, next))
                 return .{ .refused = .{ .reason = .cyclic_control_flow, .instruction = terminal } };
         };
     };

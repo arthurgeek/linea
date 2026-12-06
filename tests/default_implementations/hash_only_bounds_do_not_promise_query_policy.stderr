@@ -1,5 +1,5 @@
 error[T-Bound]: `Queryable` requires `Self` to implement it, and `T` does not
-  --> tests/default_implementations/hash_only_bounds_do_not_promise_query_policy.lin:16:23
+  --> tests/default_implementations/hash_only_bounds_do_not_promise_query_policy.lin:17:23
    |
-16 |     Queryable.accepts(value)
+17 |     Queryable.accepts(value)
    |                       ^^^^^ add `Queryable` to `T`'s bounds, or reach the operation on one that does

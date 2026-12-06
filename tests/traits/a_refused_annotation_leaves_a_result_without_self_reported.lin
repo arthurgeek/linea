@@ -12,6 +12,6 @@ impl Count for Bool {
 }
 
 fn main() -> UInt8 {
-    let _counted: Missing = Count.count()
+    let _: Missing = Count.count()
     0
 }

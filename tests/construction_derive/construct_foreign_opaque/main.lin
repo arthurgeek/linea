@@ -21,6 +21,6 @@ template impl Build where reflect.target: struct {
 struct Holder { token: vault.Token }
 
 fn main() -> UInt8 {
-    let _holder: Holder = Build.build()
+    let _: Holder = Build.build()
     0
 }

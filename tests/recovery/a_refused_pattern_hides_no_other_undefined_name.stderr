@@ -4,10 +4,10 @@ error[S-Nesting]: this pattern nests too deeply
 11 |         let (first, (second, third)) = triple
    |                      ^^^^^^ the limit is 1000 levels
 error[N-Undefined]: undefined name `secnd`
-  --> tests/recovery/a_refused_pattern_hides_no_other_undefined_name.lin:13:22
+  --> tests/recovery/a_refused_pattern_hides_no_other_undefined_name.lin:13:17
    |
-13 |         let _spare = secnd
-   |                      ^^^^^ no binding with this name is in scope
+13 |         let _ = secnd
+   |                 ^^^^^ no binding with this name is in scope
 error[N-Undefined]: undefined name `third`
   --> tests/recovery/a_refused_pattern_hides_no_other_undefined_name.lin:16:13
    |

@@ -3,6 +3,6 @@ struct Ghost {
 }
 
 pub fn seven() -> UInt8 {
-    let _g: Ghost = .{ v = 7 }
+    let _: Ghost = .{ v = 7 }
     7
 }

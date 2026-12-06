@@ -1954,9 +1954,11 @@ module {
     %z4 = arith.constant 1 : i64
     %s4 = llvm.alloca %z4 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %z5 = arith.constant 1 : i64
-    %s5 = llvm.alloca %z5 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
+    %s5 = llvm.alloca %z5 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     %z6 = arith.constant 1 : i64
-    %s6 = llvm.alloca %z6 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
+    %s6 = llvm.alloca %z6 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
+    %z7 = arith.constant 1 : i64
+    %s7 = llvm.alloca %z7 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
     llvm.store %a0, %s0 : !llvm.ptr, !llvm.ptr
     llvm.store %a1, %s1 : i64, !llvm.ptr
     llvm.store %a2, %s2 : i64, !llvm.ptr
@@ -1967,19 +1969,25 @@ module {
     %v2 = llvm.load %s3 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
     %v3 = arith.constant 1 : i64 loc("std/mem/vec.lin":L:C)
     llvm.store %v3, %s4 : i64, !llvm.ptr loc("std/mem/vec.lin":L:C)
-    %v5 = llvm.load %s2 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    llvm.store %v5, %s5 : i64, !llvm.ptr loc("std/mem/vec.lin":L:C)
+    %v5 = llvm.load %s3 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %fa6 = func.constant @"lin.UInt8;std.release;Release.release" : (i64) -> i64 loc("std/mem/vec.lin":L:C)
+    %v6 = builtin.unrealized_conversion_cast %fa6 : (i64) -> i64 to !llvm.ptr loc("std/mem/vec.lin":L:C)
+    %v7 = arith.constant 1 : i1 loc("std/mem/vec.lin":L:C)
+    %sw8 = arith.extui %v7 : i1 to i8 loc("std/mem/vec.lin":L:C)
+    llvm.store %sw8, %s5 : i8, !llvm.ptr loc("std/mem/vec.lin":L:C)
+    %v9 = llvm.load %s2 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    llvm.store %v9, %s6 : i64, !llvm.ptr loc("std/mem/vec.lin":L:C)
     cf.br ^b1 loc("std/mem/vec.lin":L:C)
   ^b1:
-    %v8 = llvm.load %s5 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    %v9 = llvm.load %s1 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    %v10 = arith.cmpi ugt, %v8, %v9 : i64 loc("std/mem/vec.lin":L:C)
-    cf.cond_br %v10, ^b2, ^b3 loc("std/mem/vec.lin":L:C)
+    %v12 = llvm.load %s6 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %v13 = llvm.load %s1 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %v14 = arith.cmpi ugt, %v12, %v13 : i64 loc("std/mem/vec.lin":L:C)
+    cf.cond_br %v14, ^b2, ^b3 loc("std/mem/vec.lin":L:C)
   ^b2:
-    %v12 = llvm.load %s5 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    %v13 = arith.constant 1 : i64 loc("std/mem/vec.lin":L:C)
-    %v14 = arith.subi %v12, %v13 : i64 loc("std/mem/vec.lin":L:C)
-    %k1 = arith.cmpi ult, %v12, %v13 : i64 loc("std/mem/vec.lin":L:C)
+    %v16 = llvm.load %s6 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %v17 = arith.constant 1 : i64 loc("std/mem/vec.lin":L:C)
+    %v18 = arith.subi %v16, %v17 : i64 loc("std/mem/vec.lin":L:C)
+    %k1 = arith.cmpi ult, %v16, %v17 : i64 loc("std/mem/vec.lin":L:C)
     cf.cond_br %k1, ^t1, ^c1 loc("std/mem/vec.lin":L:C)
   ^t1:
     %tk1 = arith.constant 0 : i32 loc("std/mem/vec.lin":L:C)
@@ -1990,16 +1998,16 @@ module {
     func.call @linea_trap(%tk1, %tf1, %tl1, %tc1) : (i32, !llvm.ptr, i32, i32) -> () loc("std/mem/vec.lin":L:C)
     llvm.unreachable loc("std/mem/vec.lin":L:C)
   ^c1:
-    %p15 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
-    %v15 = arith.addi %v14, %p15 : i64 loc("std/mem/vec.lin":L:C)
-    llvm.store %v15, %s5 : i64, !llvm.ptr loc("std/mem/vec.lin":L:C)
-    %v17 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
-    %v18 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/mem/vec.lin":L:C)
-    %v19 = llvm.load %s5 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    %v20 = llvm.load %s4 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    %m21 = "llvm.intr.umul.with.overflow"(%v19, %v20) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
-    %v21 = llvm.extractvalue %m21[0] : !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
-    %k2 = llvm.extractvalue %m21[1] : !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
+    %p19 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
+    %v19 = arith.addi %v18, %p19 : i64 loc("std/mem/vec.lin":L:C)
+    llvm.store %v19, %s6 : i64, !llvm.ptr loc("std/mem/vec.lin":L:C)
+    %v21 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
+    %v22 = llvm.load %s0 : !llvm.ptr -> !llvm.ptr loc("std/mem/vec.lin":L:C)
+    %v23 = llvm.load %s6 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %v24 = llvm.load %s4 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %m25 = "llvm.intr.umul.with.overflow"(%v23, %v24) : (i64, i64) -> !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
+    %v25 = llvm.extractvalue %m25[0] : !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
+    %k2 = llvm.extractvalue %m25[1] : !llvm.struct<(i64, i1)> loc("std/mem/vec.lin":L:C)
     cf.cond_br %k2, ^t2, ^c2 loc("std/mem/vec.lin":L:C)
   ^t2:
     %tk2 = arith.constant 0 : i32 loc("std/mem/vec.lin":L:C)
@@ -2010,17 +2018,17 @@ module {
     func.call @linea_trap(%tk2, %tf2, %tl2, %tc2) : (i32, !llvm.ptr, i32, i32) -> () loc("std/mem/vec.lin":L:C)
     llvm.unreachable loc("std/mem/vec.lin":L:C)
   ^c2:
-    %p22 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
-    %v22 = arith.addi %v21, %p22 : i64 loc("std/mem/vec.lin":L:C)
-    %v23 = arith.constant 48 : i64 loc("std/mem/vec.lin":L:C)
-    %v24 = llvm.getelementptr %v18[%v23] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
-    %v25 = llvm.load %v24 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    %v26 = arith.constant 56 : i64 loc("std/mem/vec.lin":L:C)
-    %v27 = llvm.getelementptr %v18[%v26] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
-    %v28 = llvm.load %v27 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
-    %v29 = arith.constant 1 : i64 loc("std/mem/vec.lin":L:C)
-    %v30 = arith.addi %v22, %v29 : i64 loc("std/mem/vec.lin":L:C)
-    %k3 = arith.cmpi ult, %v30, %v22 : i64 loc("std/mem/vec.lin":L:C)
+    %p26 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
+    %v26 = arith.addi %v25, %p26 : i64 loc("std/mem/vec.lin":L:C)
+    %v27 = arith.constant 48 : i64 loc("std/mem/vec.lin":L:C)
+    %v28 = llvm.getelementptr %v22[%v27] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
+    %v29 = llvm.load %v28 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %v30 = arith.constant 56 : i64 loc("std/mem/vec.lin":L:C)
+    %v31 = llvm.getelementptr %v22[%v30] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
+    %v32 = llvm.load %v31 : !llvm.ptr -> i64 loc("std/mem/vec.lin":L:C)
+    %v33 = arith.constant 1 : i64 loc("std/mem/vec.lin":L:C)
+    %v34 = arith.addi %v26, %v33 : i64 loc("std/mem/vec.lin":L:C)
+    %k3 = arith.cmpi ult, %v34, %v26 : i64 loc("std/mem/vec.lin":L:C)
     cf.cond_br %k3, ^t3, ^c3 loc("std/mem/vec.lin":L:C)
   ^t3:
     %tk3 = arith.constant 0 : i32 loc("std/mem/vec.lin":L:C)
@@ -2031,11 +2039,11 @@ module {
     func.call @linea_trap(%tk3, %tf3, %tl3, %tc3) : (i32, !llvm.ptr, i32, i32) -> () loc("std/mem/vec.lin":L:C)
     llvm.unreachable loc("std/mem/vec.lin":L:C)
   ^c3:
-    %p31 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
-    %v31 = arith.addi %v30, %p31 : i64 loc("std/mem/vec.lin":L:C)
-    %v32 = arith.cmpi ule, %v30, %v28 : i64 loc("std/mem/vec.lin":L:C)
+    %p35 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
+    %v35 = arith.addi %v34, %p35 : i64 loc("std/mem/vec.lin":L:C)
+    %v36 = arith.cmpi ule, %v34, %v32 : i64 loc("std/mem/vec.lin":L:C)
     %k4z = arith.constant true loc("std/mem/vec.lin":L:C)
-    %k4 = arith.xori %v32, %k4z : i1 loc("std/mem/vec.lin":L:C)
+    %k4 = arith.xori %v36, %k4z : i1 loc("std/mem/vec.lin":L:C)
     cf.cond_br %k4, ^t4, ^c4 loc("std/mem/vec.lin":L:C)
   ^t4:
     %tk4 = arith.constant 6 : i32 loc("std/mem/vec.lin":L:C)
@@ -2046,21 +2054,31 @@ module {
     func.call @linea_trap(%tk4, %tf4, %tl4, %tc4) : (i32, !llvm.ptr, i32, i32) -> () loc("std/mem/vec.lin":L:C)
     llvm.unreachable loc("std/mem/vec.lin":L:C)
   ^c4:
-    %v33 = arith.ori %v32, %v32 : i1 loc("std/mem/vec.lin":L:C)
-    %v34 = arith.addi %v25, %v22 : i64 loc("std/mem/vec.lin":L:C)
-    %ib35 = llvm.inttoptr %v25 : i64 to !llvm.ptr loc("std/mem/vec.lin":L:C)
-    %v35 = llvm.getelementptr %ib35[%v22] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
-    %iw36 = llvm.load %v35 : !llvm.ptr -> i8 loc("std/mem/vec.lin":L:C)
-    %v36 = arith.extui %iw36 : i8 to i64 loc("std/mem/vec.lin":L:C)
-    %sw37 = arith.trunci %v36 : i64 to i8 loc("std/mem/vec.lin":L:C)
-    llvm.store %sw37, %s6 : i8, !llvm.ptr loc("std/mem/vec.lin":L:C)
-    %lw38 = llvm.load %s6 : !llvm.ptr -> i8 loc("std/mem/vec.lin":L:C)
-    %v38 = arith.extui %lw38 : i8 to i64 loc("std/mem/vec.lin":L:C)
-    %v39 = func.call @"lin.UInt8;std.release;Release.release"(%v38) : (i64) -> i64 loc("std/mem/vec.lin":L:C)
-    cf.br ^b1 loc("std/mem/vec.lin":L:C)
+    %v37 = arith.ori %v36, %v36 : i1 loc("std/mem/vec.lin":L:C)
+    %v38 = arith.addi %v29, %v26 : i64 loc("std/mem/vec.lin":L:C)
+    %ib39 = llvm.inttoptr %v29 : i64 to !llvm.ptr loc("std/mem/vec.lin":L:C)
+    %v39 = llvm.getelementptr %ib39[%v26] : (!llvm.ptr, i64) -> !llvm.ptr, i8 loc("std/mem/vec.lin":L:C)
+    %iw40 = llvm.load %v39 : !llvm.ptr -> i8 loc("std/mem/vec.lin":L:C)
+    %v40 = arith.extui %iw40 : i8 to i64 loc("std/mem/vec.lin":L:C)
+    %sw41 = arith.trunci %v40 : i64 to i8 loc("std/mem/vec.lin":L:C)
+    llvm.store %sw41, %s7 : i8, !llvm.ptr loc("std/mem/vec.lin":L:C)
+    %lw42 = llvm.load %s7 : !llvm.ptr -> i8 loc("std/mem/vec.lin":L:C)
+    %v42 = arith.extui %lw42 : i8 to i64 loc("std/mem/vec.lin":L:C)
+    %v43 = func.call @"lin.UInt8;std.release;Release.release"(%v42) : (i64) -> i64 loc("std/mem/vec.lin":L:C)
+    %lw44 = llvm.load %s5 : !llvm.ptr -> i8 loc("std/mem/vec.lin":L:C)
+    %lz44 = arith.constant 0 : i8 loc("std/mem/vec.lin":L:C)
+    %v44 = arith.cmpi ne, %lw44, %lz44 : i8 loc("std/mem/vec.lin":L:C)
+    cf.cond_br %v44, ^b4, ^b5 loc("std/mem/vec.lin":L:C)
   ^b3:
-    %v41 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
-    func.return %v41 : i64 loc("std/mem/vec.lin":L:C)
+    %v52 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
+    func.return %v52 : i64 loc("std/mem/vec.lin":L:C)
+  ^b4:
+    cf.br ^b3 loc("std/mem/vec.lin":L:C)
+  ^b5:
+    cf.br ^b6 loc("std/mem/vec.lin":L:C)
+  ^b6:
+    %v50 = arith.constant 0 : i64 loc("std/mem/vec.lin":L:C)
+    cf.br ^b1 loc("std/mem/vec.lin":L:C)
   }
   func.func private @"lin.std.mem;Storage[UInt8,std.mem.SystemAllocator].dispose"(%a0: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     %z0 = arith.constant 64 : i64
@@ -2985,12 +3003,15 @@ module {
   func.func private @"lin.UInt8;std.release;Release.release"(%a0: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     %z0 = arith.constant 1 : i64
     %s0 = llvm.alloca %z0 x i8 {alignment = 1 : i64} : (i64) -> !llvm.ptr
+    %z1 = arith.constant 1 : i64
+    %s1 = llvm.alloca %z1 x !llvm.ptr {alignment = 8 : i64} : (i64) -> !llvm.ptr
     %pw0 = arith.trunci %a0 : i64 to i8
     llvm.store %pw0, %s0 : i8, !llvm.ptr
     cf.br ^b0
   ^b0:
-    %v0 = arith.constant 0 : i64 loc("std/release/release.lin":L:C)
-    func.return %v0 : i64 loc("std/release/release.lin":L:C)
+    llvm.store %s0, %s1 : !llvm.ptr, !llvm.ptr loc("std/release/release.lin":L:C)
+    %v3 = arith.constant 0 : i64 loc("std/release/release.lin":L:C)
+    func.return %v3 : i64 loc("std/release/release.lin":L:C)
   }
   func.func private @"lin.std.option.Option[std.mem.Buffer[std.mem.SystemAllocator]];std.release;Release.release"(%a0: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     %z0 = arith.constant 40 : i64

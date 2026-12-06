@@ -5,7 +5,8 @@ struct Seen {
     last: Str,
 }
 
-fn note(inout seen: Seen, _a: String, b: String, flag: Bool) -> Str where borrows(_a) {
+fn note(inout seen: Seen, a: String, b: String, flag: Bool) -> Str where borrows(a) {
+    let _ = borrow a
     seen.last = b.view()
     if flag {
         return b.view()

@@ -43,7 +43,8 @@ test "a header error displays its reason" {
 // A refused header is the server's own mistake, so a handler that propagates
 // one with `?` answers 500.
 impl[P: Allocator] From[HeaderError] for Error[P] {
-    fn from(sink _source: HeaderError) -> Error[P] {
+    fn from(sink source: HeaderError) -> Error[P] {
+        let _ = borrow source
         Error.new(.InternalServerError)
     }
 }

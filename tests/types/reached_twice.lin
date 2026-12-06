@@ -15,6 +15,6 @@ fn shade(c: Colour) -> UInt8 {
 fn main() -> UInt8 {
     match Pair.Left(Colour.Green) {
         Left(c) => shade(c),
-        Right(_c) => 0,
+        Right(_) => 0,
     }
 }

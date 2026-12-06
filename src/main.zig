@@ -66,13 +66,17 @@ comptime {
     _ = @import("backend/lane_functions.zig");
     _ = @import("backend/lane_vector.zig");
     _ = @import("backend/floating.zig");
+    _ = @import("backend/address_bounds.zig");
     _ = @import("backend/state_transfer.zig");
     _ = @import("backend/lane_induction.zig");
     _ = @import("backend/bulk.zig");
     _ = @import("backend/dynamic.zig");
     _ = @import("backend/text.zig");
     _ = @import("backend/gpu.zig");
+    _ = @import("backend/gpu/arithmetic.zig");
+    _ = @import("backend/gpu/entry_ranges.zig");
     _ = @import("backend/gpu_ranges.zig");
+    _ = @import("backend/integer_intervals.zig");
     _ = @import("driver/toolchain.zig");
     _ = @import("driver/target_info.zig");
     _ = @import("driver/target_plan.zig");

@@ -5,7 +5,8 @@ trait Route {
 struct Box[T] { value: T }
 
 impl[T] Route for Box[T] where Box[Box[T]]: Route {
-    fn route(_self: Box[T]) -> UInt8 {
+    fn route(self: Box[T]) -> UInt8 {
+        let _ = borrow self
         1
     }
 }

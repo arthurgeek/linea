@@ -370,7 +370,7 @@ test "a generic call says what it instantiated to" {
 test "a length parameter read as a value says it is a UInt64, and a call says the length it settled" {
     const gpa = testing.allocator;
     const text =
-        \\fn count[let n: UInt64](_flags: [Bool; n]) -> UInt64 {
+        \\fn count[let n: UInt64](_: [Bool; n]) -> UInt64 {
         \\    n
         \\}
         \\
@@ -527,8 +527,8 @@ test "a type read through a subtrait bound says what the supertrait bound says" 
         \\    fn count(self: Self) -> UInt64
         \\}
         \\
-        \\fn _direct[I: Source](sink source: I) -> I.Item { Source.take(source) }
-        \\fn _inherited[I: Counted](sink source: I) -> I.Item { _direct(source) }
+        \\fn direct[I: Source](sink source: I) -> I.Item { Source.take(source) }
+        \\pub fn inherited[I: Counted](sink source: I) -> I.Item { direct(source) }
         \\
         \\fn main() -> UInt8 { 0 }
         \\
@@ -548,7 +548,7 @@ test "a projection in a function result shows the type its equality names" {
         \\    type Item
         \\    fn take(sink self: Self) -> Self.Item
         \\}
-        \\fn _byte[I: Source](sink source: I) -> I.Item where I.Item == UInt8 {
+        \\pub fn byte[I: Source](sink source: I) -> I.Item where I.Item == UInt8 {
         \\    Source.take(source)
         \\}
         \\fn main() -> UInt8 { 0 }

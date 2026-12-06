@@ -207,8 +207,8 @@ test "serve runs the handler once for each connection and returns" {
     let bound = listener.local_address().unwrap()
     let first = connect(bound).unwrap()
     let second = connect(bound).unwrap()
-    var handler = inout [sink served = UInt64(0)] |sink connection: Connection, _peer: Address| {
-        let _closed = connection.close()
+    var handler = inout [sink served = UInt64(0)] |sink connection: Connection, _: Address| {
+        match connection.close() { _ => {} }
         served += 1
     }
     let ended = serve(listener, &handler, connections: .Some(2))
@@ -236,7 +236,7 @@ test "the handler reads from each connection and names its peer" {
             Ok(None) => false,
             Err(_) => false,
         }
-        let _closed = reader.abandon().close()
+        match reader.abandon().close() { _ => {} }
     }
     let ended = serve(listener, &handler, connections: .Some(1))
     let { received, from_loopback } = handler.into_captures()
@@ -250,8 +250,8 @@ test "the handler reads from each connection and names its peer" {
 test "serving no connections returns at once and closes the listener" {
     let listener = listen(loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
-    var handler = inout [sink served = UInt64(0)] |sink connection: Connection, _peer: Address| {
-        let _closed = connection.close()
+    var handler = inout [sink served = UInt64(0)] |sink connection: Connection, _: Address| {
+        match connection.close() { _ => {} }
         served += 1
     }
     let ended = serve(listener, &handler, connections: .Some(0))
@@ -275,8 +275,8 @@ test "transient accept failures are retried until a connection is served" {
     let exhausted = io.IoError { operation = .Accept, category = .ResourceExhausted, code = .None, progress = 0 }
     let reset = io.IoError { operation = .Accept, category = .ConnectionReset, code = .None, progress = 0 }
     let scripted = scripted(listener, [.Some(.Io(exhausted)), .Some(.Io(reset)), .None, .None], .None)
-    var handler = inout [sink served = UInt64(0)] |sink connection: Connection, _peer: Address| {
-        let _closed = connection.close()
+    var handler = inout [sink served = UInt64(0)] |sink connection: Connection, _: Address| {
+        match connection.close() { _ => {} }
         served += 1
     }
     let ended = serve(scripted, &handler, connections: .Some(1))
@@ -292,8 +292,8 @@ test "a fatal accept failure ends serving and closes the listener" {
     let bound = listener.local_address().unwrap()
     let invalid = io.IoError { operation = .Accept, category = .InvalidDescriptor, code = .None, progress = 0 }
     let scripted = scripted(listener, [.Some(.Io(copy(invalid))), .None, .None, .None], .None)
-    var handler = |sink connection: Connection, _peer: Address| {
-        let _closed = connection.close()
+    var handler = |sink connection: Connection, _: Address| {
+        match connection.close() { _ => {} }
     }
     let ended = serve(scripted, &handler, connections: .Some(1))
     let refused = match connect(bound) {
@@ -312,8 +312,8 @@ test "a failed listener close ends serving with close" {
     let listener = listen(loopback(0)).unwrap()
     let failure = io.IoError { operation = .Close, category = .InvalidDescriptor, code = .None, progress = 0 }
     let scripted = scripted(listener, [.None, .None, .None, .None], .Some(copy(failure)))
-    var handler = |sink connection: Connection, _peer: Address| {
-        let _closed = connection.close()
+    var handler = |sink connection: Connection, _: Address| {
+        match connection.close() { _ => {} }
     }
     let ended = serve(scripted, &handler, connections: .Some(0))
     testing.assert_eq(ended, .Err(.Close(failure)), "a failed close was not reported")?
@@ -330,7 +330,7 @@ test "a failed listener close ends serving with close" {
 pub fn serve_workers[L: Acceptor + io.Close + Owned + Shareable + Isolated, H: Owned + Shareable + Copyable + fn(sink connection: Connection, peer: Address)](sink listener: L, handler: H, policy: task.Policy = .Threads(128), connections: Option[UInt64] = .None) -> Result[(), ServeError] where L.CloseError: Into[io.IoError] {
     let workers = policy.worker_limit()
     if workers == 0 {
-        let _closed = listener.close()
+        match listener.close() { _ => {} }
         return .Ok(())
     }
     if workers == 1 {
@@ -353,13 +353,13 @@ test "serve_workers handles connections concurrently" {
     let bound = listener.local_address().unwrap()
     let client1 = connect(bound).unwrap()
     let client2 = connect(bound).unwrap()
-    let handler = |sink connection: Connection, _peer: Address| {
+    let handler = |sink connection: Connection, _: Address| {
         var conn = connection
         match io.write_all(&conn, "pong\n".as_bytes()) {
             Ok(_) => {},
             Err(_) => {},
         }
-        let _closed = conn.close()
+        match conn.close() { _ => {} }
     }
     let ended = serve_workers(listener, handler, policy: .Threads(2), connections: .Some(2))
     var reader1 = io.BufferedReader.open(capacity: 16, reader: client1) else |_| {
@@ -412,8 +412,8 @@ test "a client that holds its task holds up no other" {
 test "zero workers closes the listener and returns" {
     let listener = listen(loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
-    let handler = |sink connection: Connection, _peer: Address| {
-        let _closed = connection.close()
+    let handler = |sink connection: Connection, _: Address| {
+        match connection.close() { _ => {} }
     }
     let res = serve_workers(listener, handler, policy: .Threads(0), connections: .Some(1))
     testing.assert_ok_eq(res, (), "zero workers should succeed immediately")?
@@ -426,13 +426,13 @@ test "serve_workers sequential policy" {
     let listener = listen(loopback(0)).unwrap()
     let bound = listener.local_address().unwrap()
     let client1 = connect(bound).unwrap()
-    let handler = |sink connection: Connection, _peer: Address| {
+    let handler = |sink connection: Connection, _: Address| {
         var conn = connection
         match io.write_all(&conn, "seq\n".as_bytes()) {
             Ok(_) => {},
             Err(_) => {},
         }
-        let _closed = conn.close()
+        match conn.close() { _ => {} }
     }
     let ended = serve_workers(listener, handler, policy: .Sequential, connections: .Some(1))
     var reader = io.BufferedReader.open(capacity: 16, reader: client1) else |_| {
@@ -451,7 +451,7 @@ test "serve_workers sequential policy" {
 
 // What two shares of `serve_workers`' tasks answered together: nothing, since
 // a worker reports each failure to its handler.
-fn both_served(sink _first: (), sink _second: ()) {}
+fn both_served(sink _: (), sink _: ()) {}
 
 // One worker of `serve_workers`: hand each connection the listener's owning
 // task gives out to `handler`, until it says to stop.
@@ -623,7 +623,7 @@ internal fn on_tasks[L: Acceptor + Owned + Shareable + Isolated, C: Shareable + 
 }
 
 // `take_ticket` numbers the tasks that call it, one to however many there are.
-fn take_ticket[L: Acceptor + Owned + Shareable + Isolated](_context: (), acceptor: task.Client[Accepting[L]]) -> UInt64 {
+fn take_ticket[L: Acceptor + Owned + Shareable + Isolated](_: (), acceptor: task.Client[Accepting[L]]) -> UInt64 {
     acceptor.call(
         |inout accepting: Accepting[L]| {
             accepting.served += 1
@@ -654,7 +654,7 @@ test "on_tasks answers what every task answered" {
 
 // One serving task: ask for a connection until it is handed one, told to
 // stop, or has asked 2000 times, and answer whether it was handed one.
-fn asked_until_served[L: Acceptor + Owned + Shareable + Isolated](_context: (), acceptor: task.Client[Accepting[L]]) -> Bool {
+fn asked_until_served[L: Acceptor + Owned + Shareable + Isolated](_: (), acceptor: task.Client[Accepting[L]]) -> Bool {
     var asked: UInt64 = 0
     while asked < 2000 {
         match acceptor.call(|inout accepting: Accepting[L]| told(&accepting.next())) {
@@ -694,7 +694,7 @@ test "tasks that cannot be made do not hold up the one that runs" {
 
 // `answer_a_line` waits for its client's line, then answers `ok`. A client
 // that sends nothing holds the task serving it until its read times out.
-fn answer_a_line(sink connection: Connection, _peer: Address) {
+fn answer_a_line(sink connection: Connection, _: Address) {
     var waiting = connection
     &waiting.set_timeouts(read_ms: 3000, write_ms: 3000)
     var reader = io.BufferedReader.open(capacity: 16, reader: waiting) else |_| {
@@ -706,9 +706,9 @@ fn answer_a_line(sink connection: Connection, _peer: Address) {
     }
     var answering = reader.abandon()
     if got_line {
-        let _answered = io.write_all(&answering, "ok\n".as_bytes())
+        match io.write_all(&answering, "ok\n".as_bytes()) { _ => {} }
     }
-    let _closed = answering.close()
+    match answering.close() { _ => {} }
 }
 
 // `asked` sends a line on `connection` and answers whether `ok` came back
@@ -717,7 +717,7 @@ fn asked(sink connection: Connection) -> Bool {
     var asking = connection
     &asking.set_timeouts(read_ms: 1000, write_ms: 1000)
     if io.write_all(&asking, "x\n".as_bytes()).is_err() {
-        let _closed = asking.close()
+        match asking.close() { _ => {} }
         return false
     }
     var reader = io.BufferedReader.open(capacity: 16, reader: asking) else |_| {
@@ -727,7 +727,7 @@ fn asked(sink connection: Connection) -> Bool {
         Ok(Some(text)) => text == "ok",
         _ => false,
     }
-    let _closed = reader.abandon().close()
+    match reader.abandon().close() { _ => {} }
     answered
 }
 

@@ -9,7 +9,7 @@ fn wrong_result(count: UInt8) -> UInt8 {
 }
 
 fn wrong_annotation(count: UInt8) -> UInt8 {
-    let _outer: UInt8 = || {
+    let _: UInt8 = || {
         let inner = || count + 2
         inner()
     }

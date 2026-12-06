@@ -29,55 +29,81 @@ pub trait Settle: Release {
 // Unit, the integers, Bool, the floats and Str own no resource, so releasing one
 // runs nothing.
 impl Release for () {
-    fn release(sink _self: ()) {}
+    fn release(sink self: ()) {
+        let _ = borrow self
+    }
 }
 
 impl Release for Int8 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for Int16 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for Int32 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for Int64 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for UInt8 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for UInt16 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for UInt32 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for UInt64 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for Bool {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for Float64 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for Float32 {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 impl Release for Str {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 test "str release preserves shared literal storage" {
@@ -104,7 +130,7 @@ test "never release is available to an uninhabited payload" {
 // Drop a value that may be dropped, running nothing. A derived `Release`
 // settles a component this way when the component is discardable and does not
 // implement `Release`.
-pub fn discard[T: Discardable](sink _value: T) {}
+pub fn discard[T: Discardable](sink _: T) {}
 
 test "discarding a copyable value runs nothing" {
     let octets = [UInt8(10), 0, 0, 1]
@@ -138,7 +164,9 @@ struct ObservedWithoutRelease {
 // Releasing an observation discards only the observation; the observed value
 // stays with its owner.
 impl[T] Release for borrow T {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 test "releasing an observation leaves its owner available" {

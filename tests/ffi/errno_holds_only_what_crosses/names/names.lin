@@ -15,8 +15,8 @@ type Session = UInt64
 extern fn session_open() -> ffi.Errno[Session]
 
 pub fn check() -> UInt8 {
-    let _session = session_open()
-    let _name = getlogin()
+    let _ = session_open()
+    let _ = getlogin()
     UInt8(reuse(reuse_seed()))
 }
 

@@ -25,7 +25,7 @@ fn settle(sink transfer: Transfer, approved: Bool) -> UInt64 {
 }
 
 fn main() -> UInt8 {
-    let _paid = settle(Transfer { cents = 100 }, true)
+    let _ = settle(Transfer { cents = 100 }, true)
     let transfer = Transfer { cents = 300 }
     transfer.release()
     0

@@ -1,4 +1,5 @@
 fn main() -> UInt8 {
-    let _value: Never = panic("stop")
+    let value: Never = panic("stop")
+    let _ = value
     0
 }

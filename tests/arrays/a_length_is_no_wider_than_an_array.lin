@@ -5,6 +5,6 @@
 let wide: Int64 = 5000000000
 
 fn main() -> UInt8 {
-    let _xs: [UInt8; wide] = [1]
+    let _: [UInt8; wide] = [1]
     0
 }

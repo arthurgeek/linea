@@ -273,7 +273,7 @@ struct FileSettings[A: Allocator] {
 fn scratch_file_with(text: Str) -> String {
     let owned = fs.scratch_path()
     let path = fs.Path.from_str(owned.view()).unwrap()
-    let _written = fs.write_file(path, text.as_bytes(), policy: .CreateNew).unwrap()
+    let _ = fs.write_file(path, text.as_bytes(), policy: .CreateNew).unwrap()
     owned
 }
 
@@ -281,7 +281,7 @@ fn scratch_file_with(text: Str) -> String {
 fn scratch_file_holding(bytes: mem.Slice[UInt8]) -> String {
     let owned = fs.scratch_path()
     let path = fs.Path.from_str(owned.view()).unwrap()
-    let _written = fs.write_file(path, bytes, policy: .CreateNew).unwrap()
+    let _ = fs.write_file(path, bytes, policy: .CreateNew).unwrap()
     owned
 }
 

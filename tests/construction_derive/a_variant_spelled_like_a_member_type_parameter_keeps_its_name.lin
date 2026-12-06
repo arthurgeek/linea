@@ -27,7 +27,7 @@ trait Repeat {
 
 template impl Repeat where reflect.target: struct, reflect.components: Zero {
     fn repeat[W: Copyable](times: W) -> Self {
-        let _kept: W = copy(times)
+        let _: W = copy(times)
         let on_west = match west() {
             W => true,
             E => false,

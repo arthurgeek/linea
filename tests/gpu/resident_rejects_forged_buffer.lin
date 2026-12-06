@@ -5,20 +5,23 @@ struct Forged { handle: UInt64 }
 
 // Matching the internal hook's spelling cannot supply its sealed contract.
 impl Forged {
-    pub fn _identity(self: Self, _permit: UInt8) -> UInt64 {
+    pub fn resident_identity(self: Self, permit: UInt8) -> UInt64 {
+        let _ = permit
         self.handle
     }
 
-    pub fn _length(_self: Self) -> UInt64 {
+    pub fn resident_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         1
     }
 
-    pub fn sized_like(self: Self, _bytes: UInt64) -> Result[Self, Int64] {
+    pub fn sized_like(self: Self, bytes: UInt64) -> Result[Self, Int64] {
+        let _ = bytes
         .Ok(copy(self))
     }
 }
 
 fn main() -> UInt8 {
-    let _forged: Option[gpu.Resident[Forged]] = .None
+    let _: Option[gpu.Resident[Forged]] = .None
     0
 }

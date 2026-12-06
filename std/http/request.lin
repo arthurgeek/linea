@@ -909,7 +909,7 @@ impl[P: Allocator] Request[P] {
             Ok(line) => line.is_none(),
             Err(_) => false,
         }
-        let _source = reader.abandon()
+        let _ = reader.abandon()
         testing.assert_ok_eq(sent.request().text(), "abc", "the body changed")?
         testing.assert_ok_eq(Str.from_bytes(rest.as_slice()), "def", "the bytes after the body left the reader")?
         testing.assert(ended, "the reader held more than the bytes after the body")?

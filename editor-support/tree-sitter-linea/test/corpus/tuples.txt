@@ -12,7 +12,7 @@ fn swap(pair: (UInt8, Str)) -> (Str, UInt8) {
 fn main() -> UInt8 {
     let pair: (UInt8, UInt8, Bool) = (1, 2, true)
     let read (first, _) = pair
-    let n = pair._0
+    let n = pair. 0
     0
 }
 
@@ -69,7 +69,7 @@ fn main() -> UInt8 {
         (identifier)
         (field_expression
           (identifier)
-          (identifier)))
+          (integer_literal)))
       (expression_statement
         (integer_literal)))))
 
@@ -238,7 +238,7 @@ An implementation may be written for a tuple
 ==================
 
 impl[A, B] Show for (A, B) {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
         1
     }
 }
@@ -355,3 +355,36 @@ fn main() -> UInt8 {
           (identifier)))
       (expression_statement
         (integer_literal)))))
+
+==================
+Malformed ordinal spellings stay in their field positions
+==================
+
+fn main() {
+    let _ = pair.0x1
+    let _ = pair.0e1
+    let _ = pair.01
+}
+
+---
+
+(source_file
+  (function_declaration
+    (identifier)
+    (parameter_list)
+    (block
+      (let_statement
+        (identifier)
+        (field_expression
+          (identifier)
+          (invalid_numeric_selector)))
+      (let_statement
+        (identifier)
+        (field_expression
+          (identifier)
+          (invalid_numeric_selector)))
+      (let_statement
+        (identifier)
+        (field_expression
+          (identifier)
+          (invalid_numeric_selector))))))

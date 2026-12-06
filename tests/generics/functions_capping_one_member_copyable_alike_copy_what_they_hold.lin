@@ -33,13 +33,13 @@ struct Desk[L: Ledger] {
 
 fn count_twice[L: Ledger](desk: Desk[L], count: UInt8) -> UInt8
 where L.Entry: Copyable {
-    let _kept = copy(desk)
+    let _ = copy(desk)
     count + 1
 }
 
 fn file_twice[K: Ledger](desk: Desk[K], count: UInt8) -> UInt8
 where K.Entry: Copyable {
-    let _kept = copy(desk)
+    let _ = copy(desk)
     count + 2
 }
 
@@ -49,6 +49,6 @@ fn desk(entry: UInt8) -> Desk[Shop] {
 
 fn main() -> UInt8 {
     let total = file_twice(desk(8), count_twice(desk(7), 0))
-    let _printed = io.println("desks copied: {total}")
+    match io.println("desks copied: {total}") { _ => {} }
     total
 }

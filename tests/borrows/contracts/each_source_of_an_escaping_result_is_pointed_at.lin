@@ -1,6 +1,7 @@
 // One arm returns a view of `local`, the other a view of `b`: both are
 // pointed at, each with what it is.
-fn pick(_a: String, b: String, flag: Bool) -> Str where borrows(_a) {
+fn pick(a: String, b: String, flag: Bool) -> Str where borrows(a) {
+    let _ = borrow a
     let local = String.new()
     defer local.release()
     if flag {

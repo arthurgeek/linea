@@ -23,7 +23,8 @@ impl Grow[UInt8] for Seed {
 }
 
 impl Shrink[Option[UInt8]] for Seed {
-    fn shrink(self: Self, _by: Option[UInt8]) -> UInt8 {
+    fn shrink(self: Self, by: Option[UInt8]) -> UInt8 {
+        let _ = borrow by
         self.size
     }
 }

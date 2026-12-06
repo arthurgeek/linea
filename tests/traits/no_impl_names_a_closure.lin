@@ -9,6 +9,6 @@ fn display[T: Show](x: T) -> Int64 {
 }
 
 fn main() -> UInt8 {
-    let _n = display(|y: Int64| y + 1)
+    let _ = display(|y: Int64| y + 1)
     0
 }

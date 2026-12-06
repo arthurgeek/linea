@@ -3,6 +3,6 @@ fn main() -> UInt8 {
     let first = borrow number
     let second = borrow first
     let once = copy(*second)
-    let _wrong: UInt8 = once
+    let _: UInt8 = once
     number
 }

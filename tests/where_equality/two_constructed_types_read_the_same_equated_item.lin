@@ -1,4 +1,4 @@
-fn _convert[I: Iterator, J: Iterator, K: Iterator, L: Iterator](_a: I, _b: J, _c: K, _d: L, sink v: I.Item) -> K.Item where
+pub fn convert[I: Iterator, J: Iterator, K: Iterator, L: Iterator](_: I, _: J, _: K, _: L, sink v: I.Item) -> K.Item where
     I.Item == Option[J.Item],
     K.Item == Option[L.Item],
     J.Item == L.Item,

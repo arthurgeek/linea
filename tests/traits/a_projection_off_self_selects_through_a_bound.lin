@@ -19,14 +19,15 @@ trait Outer {
 
 struct Leaf { n: UInt8 }
 
-struct Middle { _n: UInt8 }
+struct Middle { n: UInt8 }
 
-struct Top { _n: UInt8 }
+struct Top { n: UInt8 }
 
 impl Inner for Middle {
     type Item = Leaf
 
-    fn peek(sink _self: Middle) -> Self.Item {
+    fn peek(sink self: Middle) -> Self.Item {
+        let _ = borrow self
         .{ n = 9 }
     }
 }
@@ -34,8 +35,9 @@ impl Inner for Middle {
 impl Outer for Top {
     type Mid = Middle
 
-    fn mid(_self: Top) -> Self.Mid {
-        .{ _n = 2 }
+    fn mid(self: Top) -> Self.Mid {
+        let _ = borrow self
+        .{ n = 2 }
     }
 
     fn deep(self: Top) -> Self.Mid.Item {
@@ -44,7 +46,7 @@ impl Outer for Top {
 }
 
 fn main() -> UInt8 {
-    let t: Top = .{ _n = 1 }
+    let t: Top = .{ n = 1 }
     let l: Leaf = Outer.deep(t)
     l.n
 }

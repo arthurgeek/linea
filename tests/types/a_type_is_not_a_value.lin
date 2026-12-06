@@ -7,6 +7,6 @@ struct Coins {
 }
 
 fn main() -> UInt8 {
-    let _held = Coins
+    let _ = Coins
     0
 }

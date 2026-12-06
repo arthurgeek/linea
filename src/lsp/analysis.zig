@@ -23,7 +23,7 @@ const test_library = @import("../driver/test_library.zig");
 /// check replaces them.
 pub const Analysis = struct {
     arena: std.heap.ArenaAllocator,
-    /// Owned paths and text for reached input files; the library is static.
+    /// Owned input paths and text; the bundled library is static.
     source_arena: std.heap.ArenaAllocator,
     /// Every file the check read, with the source its spans index.
     table: FileTable,
@@ -35,7 +35,7 @@ pub const Analysis = struct {
     /// Which expressions reach each binding, and which binding each token
     /// declares.
     uses: uses_mod.Uses,
-    /// Which files the compilation loaded as the standard library, by file.
+    /// Which files came from the bundled standard library, by file.
     ///
     /// Read from what the loader recorded on each module, which is the only
     /// thing that decided it: a table worked out from the shape of a path
@@ -53,8 +53,9 @@ pub const Analysis = struct {
 
     /// The checked library the analysis resumed from, the entry and the
     /// module checked as the entry, the disk an embedded file is read from,
-    /// and the inputs that are no module's source: a manifest, an embedded
-    /// file. Copied into `source_arena`.
+    /// and the remaining inputs for a recheck: manifests, embedded files,
+    /// supplied buffers the check did not reach, and paths whose text is
+    /// still on disk. Copied into `source_arena`.
     pub const MadeFrom = struct {
         library: *const loader.CheckedLibrary,
         entry: []const u8,
@@ -120,10 +121,10 @@ pub const FileIdentities = struct {
 
 /// Loads and checks a module the editor is looking at.
 ///
-/// Reached sources are copied into their own arena, so what the caller
-/// supplied may be freed the moment this returns: a diagnostic's span indexes
-/// the bytes it was reported against, and an `Analysis` that pointed at a
-/// caller's buffer would answer about text the editor has since replaced.
+/// Input buffers are copied into their own arena, so what the caller
+/// supplied may be freed the moment this returns. A diagnostic's span indexes
+/// the bytes it was reported against, and a recheck may reach buffers the
+/// original check skipped.
 ///
 /// The library is checked once for a session and each module resumes from it,
 /// so an edit costs a check of the module rather than of the library as well.
@@ -186,15 +187,14 @@ fn analyze(
     // Loading through the checked library falls back to an ordinary load
     // where the program cannot resume from it, such as the library itself.
     // Copying what it reached means the library loads the module twice, once
-    // borrowed to decide whether it can resume and once copying: copying
-    // first would copy files the module never reaches.
+    // borrowed to decide whether it can resume and once copying.
     const z_load = tracy.beginZone(@src(), "load");
     const source_program = try a.create(Program);
     const ownership: loader.MemoryOwnership = if (embeds_from) |io|
         .{ .copy_reading_disk = .{ .allocator = source_arena.allocator(), .io = io } }
     else
         .{ .copy = source_arena.allocator() };
-    source_program.* = try library.loadModuleFromMemory(a, &table, &sink, &interner, entry, module, files, .program, ownership);
+    source_program.* = try library.loadModuleFromMemory(a, &table, &sink, &interner, entry, module, files, .program, ownership, .check_library);
     const program = source_program.*;
     z_load.end();
     const z_check = tracy.beginZone(@src(), "check");
@@ -227,14 +227,27 @@ fn analyze(
     const library_files = try a.alloc(bool, table.count());
     @memset(library_files, false);
     for (program.modules) |m| {
-        for (m.files) |f| library_files[f.index()] = m.library;
+        for (m.files) |f| library_files[f.index()] = m.root == .standard;
     }
+
+    // A recheck can reach additional files in any root. Reuse the text in
+    // the file table for sources it already holds and preserve the original
+    // inputs for the rest. Deferred sources still carry only their paths.
+    var reached: std.StringHashMapUnmanaged(void) = .empty;
+    defer reached.deinit(gpa);
+    var source_files = publish.files(&program);
+    while (source_files.next()) |file| try reached.put(gpa, table.get(file).path, {});
 
     const kept = source_arena.allocator();
     var extras: std.ArrayList(loader.InMemoryFile) = .empty;
     for (files) |f| {
-        if (std.mem.endsWith(u8, f.path, ".lin")) continue;
-        try extras.append(kept, .{ .path = try kept.dupe(u8, f.path), .text = try kept.dupe(u8, f.text), .identity = try kept.dupe(u8, f.identity), .deferred = f.deferred });
+        if (std.mem.endsWith(u8, f.path, ".lin") and reached.contains(f.path)) continue;
+        try extras.append(kept, .{
+            .path = try kept.dupe(u8, f.path),
+            .text = try kept.dupe(u8, f.text),
+            .identity = try kept.dupe(u8, f.identity),
+            .deferred = f.deferred,
+        });
     }
     // Allocate through `kept` before the result copies `source_arena`: an
     // allocation after the copy would grow only the local arena, which
@@ -263,49 +276,141 @@ fn analyze(
 }
 
 /// The analysis of `checked`'s program with each of its own sources as
-/// `sources` holds it: the same library, entry, module and other inputs, so
-/// what differs is what the sources changed. A source `sources` leaves out
-/// keeps the text it was checked with.
+/// `sources` holds it, using the same library, entry and module. An input
+/// `sources` leaves out keeps its retained text or its deferred disk lookup.
 pub fn rechecked(gpa: std.mem.Allocator, checked: *const Analysis, sources: []const loader.InMemoryFile) !Analysis {
     var inputs: std.ArrayList(loader.InMemoryFile) = .empty;
     defer inputs.deinit(gpa);
     try inputs.appendSlice(gpa, sources);
-    for (checked.program.modules) |m| {
-        if (m.library) continue;
-        for (m.files) |f| {
-            const held = checked.table.get(f);
-            const given = for (sources) |s| {
-                if (std.mem.eql(u8, s.path, held.path)) break true;
-            } else false;
-            if (!given) try inputs.append(gpa, .{ .path = held.path, .text = held.text });
-        }
+    var supplied: std.StringHashMapUnmanaged(void) = .empty;
+    defer supplied.deinit(gpa);
+    for (sources) |source| try supplied.put(gpa, source.path, {});
+
+    var source_files = publish.files(&checked.program);
+    while (source_files.next()) |file| {
+        const held = checked.table.get(file);
+        if (!supplied.contains(held.path)) try inputs.append(gpa, .{ .path = held.path, .text = held.text });
     }
-    try inputs.appendSlice(gpa, checked.made_from.extras);
+    for (checked.made_from.extras) |extra| {
+        if (!supplied.contains(extra.path)) try inputs.append(gpa, extra);
+    }
     const from = checked.made_from;
     return analyze(gpa, gpa, from.library, inputs.items, from.entry, from.module, from.embeds_from);
 }
 
-test "unrelated source payloads do not increase analysis allocation" {
+test "rechecking a partial root does not diagnose an internal name with an unloaded caller" {
+    const gpa = testing.allocator;
+    var checked = try of(gpa, gpa, test_library.get(), &.{
+        .{ .path = "app/main.lin", .text = "import common\nfn main() -> UInt8 { common.answer() }\n" },
+        .{ .path = "app/common/common.lin", .text = "pub fn answer() -> UInt8 { 0 }\ninternal fn status() -> UInt8 { 0 }\n" },
+        .{ .path = "app/diagnostics/diagnostics.lin", .text = "import common\npub fn report() -> UInt8 { common.status() }\n" },
+    }, "app");
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+
+    var after = try rechecked(gpa, &checked, &.{});
+    defer after.deinit();
+    try testing.expect(!after.sink.hasErrors());
+}
+
+test "rechecking a newly introduced import in a virtual project uses the supplied dependency" {
+    const gpa = testing.allocator;
+    const dep_path = "workspace/library/feature/feature.lin";
+    const dep_text = "pub fn answer() -> UInt8 { 7 }\n";
+    var inputs = std.heap.ArenaAllocator.init(gpa);
+    defer inputs.deinit();
+    const input = inputs.allocator();
+    var checked = try of(gpa, gpa, test_library.get(), &.{
+        .{ .path = "workspace/app/linea.json", .text = "{ \"dependencies\": { \"lib\": { \"path\": \"../library\" } } }" },
+        .{ .path = "workspace/app/main.lin", .text = "fn main() -> UInt8 { 0 }\n" },
+        .{ .path = "workspace/library/linea.json", .text = "{ \"kind\": \"library\", \"name\": \"lib\" }" },
+        .{ .path = try input.dupe(u8, dep_path), .text = try input.dupe(u8, dep_text) },
+    }, "workspace/app");
+    defer checked.deinit();
+    _ = inputs.reset(.free_all);
+    try testing.expect(!checked.sink.hasErrors());
+    try testing.expect(checked.program.primary_scope_complete);
+    try testing.expect(checked.fileNamed(dep_path) == null);
+
+    var after = try rechecked(gpa, &checked, &.{
+        .{ .path = "workspace/app/main.lin", .text = "import lib.feature\nfn main() -> UInt8 { feature.answer() }\n" },
+    });
+    defer after.deinit();
+    try testing.expect(!after.sink.hasErrors());
+    try testing.expectEqualStrings(dep_text, after.table.get(after.fileNamed(dep_path).?).text);
+}
+
+test "rechecking a newly introduced import uses the unsaved buffer and reads deferred sources" {
+    const gpa = testing.allocator;
+    var paths = std.heap.ArenaAllocator.init(gpa);
+    defer paths.deinit();
+    const path_allocator = paths.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const open_text = "pub fn unsaved() -> UInt8 { 7 }\n";
+    const disk_text = "pub fn saved() -> UInt8 { 3 }\n";
+    try tmp.dir.createDirPath(io, "overlay");
+    try tmp.dir.createDirPath(io, "closed");
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/overlay.lin", .data = "pub fn old() -> UInt8 { 0 }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "closed/closed.lin", .data = disk_text });
+    const root = try std.fmt.allocPrint(path_allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const main_path = try std.fs.path.join(path_allocator, &.{ root, "main.lin" });
+    const open_path = try std.fs.path.join(path_allocator, &.{ root, "overlay/overlay.lin" });
+    const disk_path = try std.fs.path.join(path_allocator, &.{ root, "closed/closed.lin" });
+    var checked = try onDisk(gpa, gpa, test_library.get(), &.{
+        .{ .path = main_path, .text = "fn main() -> UInt8 { 0 }\n" },
+        .{ .path = open_path, .text = open_text },
+        .{ .path = disk_path, .text = "", .deferred = true },
+    }, root, null, io);
+    defer checked.deinit();
+    try testing.expect(!checked.sink.hasErrors());
+    try testing.expect(checked.fileNamed(open_path) == null);
+    try testing.expect(checked.fileNamed(disk_path) == null);
+
+    var after = try rechecked(gpa, &checked, &.{
+        .{ .path = main_path, .text = "import overlay\nimport closed\nfn main() -> UInt8 { overlay.unsaved() + closed.saved() }\n" },
+    });
+    defer after.deinit();
+    try testing.expect(!after.sink.hasErrors());
+    try testing.expectEqualStrings(open_text, after.table.get(after.fileNamed(open_path).?).text);
+    try testing.expectEqualStrings(disk_text, after.table.get(after.fileNamed(disk_path).?).text);
+}
+
+test "unrelated source payloads left on disk do not increase analysis allocation" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "unrelated");
+    const root = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(root);
+    const main_path = try std.fs.path.join(gpa, &.{ root, "main.lin" });
+    defer gpa.free(main_path);
+    const unrelated_path = try std.fs.path.join(gpa, &.{ root, "unrelated/payload.lin" });
+    defer gpa.free(unrelated_path);
+
     const sizes = [_]usize{ 0, 64 << 10, 256 << 10, 1 << 20 };
     var allocated: [sizes.len]usize = undefined;
     const text = "fn main() -> UInt8 { 0 }\n";
     for (sizes, 0..) |size, i| {
-        const unrelated = try testing.allocator.alloc(u8, size);
-        defer testing.allocator.free(unrelated);
+        const unrelated = try gpa.alloc(u8, size);
+        defer gpa.free(unrelated);
         @memset(unrelated, 'x');
-        var counting = testing.FailingAllocator.init(testing.allocator, .{});
+        try tmp.dir.writeFile(io, .{ .sub_path = "unrelated/payload.lin", .data = unrelated });
+        var counting = testing.FailingAllocator.init(gpa, .{});
         var source_bytes: usize = 0;
         {
-            var checked = try of(counting.allocator(), counting.allocator(), test_library.get(), &.{
-                .{ .path = "app/main.lin", .text = text },
-                .{ .path = "app/unrelated/payload.lin", .text = unrelated },
-            }, "app");
+            var checked = try onDisk(counting.allocator(), counting.allocator(), test_library.get(), &.{
+                .{ .path = main_path, .text = text },
+                .{ .path = unrelated_path, .text = "", .deferred = true },
+            }, root, null, io);
             defer checked.deinit();
             try testing.expect(!checked.sink.hasErrors());
             for (0..checked.table.count()) |file| {
                 if (checked.library[file]) continue;
                 const source = checked.table.get(.from(file));
-                try testing.expectEqualStrings("app/main.lin", source.path);
+                try testing.expectEqualStrings(main_path, source.path);
                 source_bytes += source.text.len;
             }
             try testing.expectEqual(text.len, source_bytes);
@@ -324,7 +429,7 @@ test "analysis owns reached source and generated module metadata after input buf
         \\@derive(protocol.Mark)
         \\struct Item {}
         \\
-        \\pub fn value() -> UInt8 { let _item: Item = .{}; 0 }
+        \\pub fn value() -> UInt8 { let _: Item = .{}; 0 }
         },
         .{ .path = "app/protocol/item.lin", .text = "pub trait Mark {}\ntemplate impl Mark {}\n" },
         .{ .path = "app/unrelated/never.lin", .text = "not a parsed source" },
@@ -486,7 +591,7 @@ test "generated trait import aliases avoid every module name" {
         .{ .path = "app/protocol/protocol.lin", .text =
         \\pub trait Label { fn label(self: Self) -> UInt8 }
         \\pub fn seven() -> UInt8 { 7 }
-        \\template impl Label { fn label(_self: Self) -> UInt8 { seven() } }
+        \\template impl Label { fn label(self: Self) -> UInt8 { let _ = borrow self; seven() } }
         },
     }, "app");
     defer checked.deinit();
@@ -526,7 +631,8 @@ test "generated trait import aliases avoid copied local names" {
         \\pub trait Label { fn label(self: Self) -> UInt8 }
         \\pub fn seven() -> UInt8 { 7 }
         \\template impl Label {
-        \\    fn label(_self: Self) -> UInt8 {
+        \\    fn label(self: Self) -> UInt8 {
+        \\        let _ = borrow self
         \\        let _linea_trait_0: UInt8 = 0
         \\        _linea_trait_0 + seven()
         \\    }
@@ -562,7 +668,7 @@ test "generated trait import aliases skip one dense source prefix across modules
         \\@derive(protocol.First)
         \\struct A {}
         \\
-        \\pub fn value() -> UInt8 { let _a: A = .{}; 0 }
+        \\pub fn value() -> UInt8 { let _: A = .{}; 0 }
         },
         .{ .path = "app/b/b.lin", .text =
         \\import protocol
@@ -571,7 +677,7 @@ test "generated trait import aliases skip one dense source prefix across modules
         \\@derive(protocol.Second)
         \\struct B {}
         \\
-        \\pub fn value() -> UInt8 { let _b: B = .{}; 0 }
+        \\pub fn value() -> UInt8 { let _: B = .{}; 0 }
         },
         .{ .path = "app/protocol/protocol.lin", .text =
         \\pub trait First {}
@@ -605,7 +711,7 @@ test "grouped generated implementations rewrite every qualified bound independen
         \\struct Value {}
         \\impl first.Mark for Value {}
         \\impl second.Tag for Value {}
-        \\fn main() -> UInt8 { let _box: Box[Value] = .{ value = .{} }; 0 }
+        \\fn main() -> UInt8 { let _: Box[Value] = .{ value = .{} }; 0 }
         },
         .{ .path = "app/first/first.lin", .text = "pub trait Mark {}\n" },
         .{ .path = "app/second/second.lin", .text = "pub trait Tag {}\n" },
@@ -644,7 +750,8 @@ test "source uses exclude contextual callable values in generated bodies" {
         \\trait Label { fn label(self: Self) -> UInt8 }
         \\fn seven(number: UInt8) -> UInt8 { number }
         \\template impl Label {
-        \\    fn label(_self: Self) -> UInt8 {
+        \\    fn label(self: Self) -> UInt8 {
+        \\        let _ = borrow self
         \\        let held: fn(read number: UInt8) -> UInt8 = seven
         \\        held(number: 7)
         \\    }

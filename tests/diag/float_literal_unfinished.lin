@@ -1,5 +1,5 @@
 fn main() -> UInt8 {
-    let _a = 1.
-    let _b = 1.5e
+    let _ = 1.
+    let _ = 1.5e
     0
 }

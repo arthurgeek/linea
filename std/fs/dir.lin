@@ -12,7 +12,7 @@ let default_dir_mode: UInt64 = 511
 // scratch storage from `allocator`.
 pub fn create_dir_in[A: Allocator](allocator: A, path: Path) -> Result[(), FsFailure] where carries() {
     let target = prepare(allocator, path)?
-    let made = mem._make_dir_at(target.name, target.parent, default_dir_mode)
+    let made = mem.make_dir_at(target.name, target.parent, default_dir_mode)
     let failure = if made < 0 {
         FsFailure.new(.Io(io.IoError.from_os(.Create, Int32(-made))))
     } else {
@@ -57,7 +57,7 @@ test "creating a directory refuses an existing entry" {
 // `allocator`.
 pub fn remove_dir_in[A: Allocator](allocator: A, path: Path) -> Result[(), FsFailure] where carries() {
     let target = prepare(allocator, path)?
-    let removed = mem._remove_dir_at(target.name, target.parent)
+    let removed = mem.remove_dir_at(target.name, target.parent)
     let failure = if removed < 0 {
         FsFailure.new(.Io(io.IoError.from_os(.Remove, Int32(-removed))))
     } else {
@@ -88,7 +88,7 @@ test "removing a directory refuses one that holds a file and a missing one" {
     &inside.append("/kept").unwrap()
     defer let held = inside
     let file = Path.from_str(held.view()).unwrap()
-    let _written = write_file(file, "x".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(file, "x".as_bytes(), policy: .CreateNew).unwrap()
     let full = remove_dir(directory).is_err()
     remove_file(file).unwrap()
     testing.assert_ok_eq(remove_dir(directory), (), "an emptied directory was not removed")?
@@ -109,10 +109,10 @@ test "removing a directory refuses one that holds a file and a missing one" {
 // storage from `allocator`.
 pub fn create_symlink_in[A: Allocator](allocator: A, target: Path, link: Path) -> Result[(), FsFailure] where carries() {
     let place = prepare(allocator, link)?
-    let named = mem._terminated(allocator, target.as_bytes()) else |reason| {
+    let named = mem.terminated(allocator, target.as_bytes()) else |reason| {
         return complete(place, FsFailure.new(.Allocation(reason)))
     }
-    let made = mem._symlink_at(place.name, named, place.parent)
+    let made = mem.symlink_at(place.name, named, place.parent)
     named.release()
     let failure = if made < 0 {
         FsFailure.new(.Io(io.IoError.from_os(.Create, Int32(-made))))
@@ -150,7 +150,7 @@ test "a symbolic link names its target and refuses an existing name" {
     defer let owned = scratch_path()
     let file = Path.from_str(owned.view()).unwrap()
     defer remove_scratch(file)
-    let _written = write_file(file, "tea".as_bytes(), policy: .CreateNew).unwrap()
+    let _ = write_file(file, "tea".as_bytes(), policy: .CreateNew).unwrap()
     var named = owned.view().to_owned().unwrap()
     &named.append("-link").unwrap()
     defer let held = named

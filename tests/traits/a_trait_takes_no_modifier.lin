@@ -1,11 +1,11 @@
 // A trait declares signatures, not a representation or ownership policy.
 @opaque
-trait _Sealed {
+pub trait Sealed {
     fn of(x: Self) -> UInt8
 }
 
 @linear
-trait _Owed {
+pub trait Owed {
     fn of(x: Self) -> UInt8
 }
 

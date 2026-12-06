@@ -5,6 +5,6 @@
 import pct
 
 fn main() -> UInt8 {
-    let _v = pct.Thing
+    let _ = pct.Thing
     0
 }

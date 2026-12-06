@@ -8,7 +8,7 @@ use io.Reader
 fn reread[P: Allocator](inout _: (), request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
     let cached = &incoming.read_all(request)?
     var buffer = request.allocator().acquire(8)?
-    let _received = &incoming.read_some(&buffer, offset: 0, count: 8)?
+    let _ = &incoming.read_some(&buffer, offset: 0, count: 8)?
     http.text(request, Str.from_bytes(cached)?)
 }
 

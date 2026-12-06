@@ -1,0 +1,51 @@
+import std.mem
+import std.tensor
+
+@(opaque, copyable)
+struct Elementwise[phantom L: Element, phantom R: Element, phantom T: Element] {
+    kernel: mem.GpuKernel,
+}
+
+/// Select an admitted callable once and bind it to inputs on demand.
+pub fn elementwise[L: Element, R: Element, T: Element](body: fn(left: L, right: R) -> T where carries()) -> Result[Elementwise[L, R, T], GpuError] {
+    let kernel = mem.gpu_binary_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    .Ok(.{ kernel })
+}
+
+impl[L: Element, R: Element, T: Element] Elementwise[L, R, T] {
+    fn bind[B: mem.GpuResidentBuffer, let rank: UInt64](
+        self: Self,
+        left: borrow Resident[B, L],
+        right: borrow Resident[B, R],
+        shape: [UInt64; rank],
+        layout: ElementwiseLayout,
+    ) -> Pipeline[B, L, R, T, rank] where carries(.left: left), carries(.right: right) {
+        .{ left = copy(left), right = copy(right), shape = copy(shape), layout, kernel = copy(self.kernel) }
+    }
+
+    /// Bind a fresh pair of equal-shaped tensors for one completion.
+    pub fn prepare_zip[B: mem.GpuResidentBuffer, let rank: UInt64](
+        self: Self,
+        left: tensor.Tensor[L, rank, Resident[B, L]],
+        right: tensor.Tensor[R, rank, Resident[B, R]],
+    ) -> Result[Pipeline[B, L, R, T, rank], GpuError] where borrows(.Ok.left: left), borrows(.Ok.right: right) {
+        let shape = left.dimensions()
+        if shape != right.dimensions() {
+            return .Err(.Shape)
+        }
+        .Ok(self.bind(left.storage(), right.storage(), shape, .Zip))
+    }
+
+    /// Bind a fresh pair of coordinate axes for one Cartesian completion.
+    pub fn prepare_outer[B: mem.GpuResidentBuffer](
+        self: Self,
+        columns: tensor.Vector[L, Resident[B, L]],
+        rows: tensor.Vector[R, Resident[B, R]],
+    ) -> Result[Pipeline[B, L, R, T, 2], GpuError] where borrows(.Ok.left: columns), borrows(.Ok.right: rows) {
+        let shape = [rows.dimensions()[0], columns.dimensions()[0]]
+        .Ok(self.bind(columns.storage(), rows.storage(), shape, .Outer))
+    }
+}

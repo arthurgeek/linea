@@ -5,11 +5,11 @@ struct Crate[T = UInt16] {
     items: [T; 2147483648],
 }
 
-fn weigh(_given: borrow Crate) -> UInt8 {
+fn weigh(_: borrow Crate) -> UInt8 {
     0
 }
 
 fn main() -> UInt8 {
-    let _weigher = weigh
+    let _ = weigh
     0
 }

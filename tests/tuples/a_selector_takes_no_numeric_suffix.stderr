@@ -1,0 +1,10 @@
+error[S-Separator]: expected `;` or a newline
+ --> tests/tuples/a_selector_takes_no_numeric_suffix.lin:3:19
+  |
+3 |     let _ = pair.0x1
+  |                   ^^ this binding ends here
+error[S-Separator]: expected `;` or a newline
+ --> tests/tuples/a_selector_takes_no_numeric_suffix.lin:4:19
+  |
+4 |     let _ = pair.0e1
+  |                   ^^ this binding ends here

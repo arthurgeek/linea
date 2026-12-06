@@ -9,6 +9,6 @@ fn main() -> UInt8 {
 }
 // linea fmt: on
 
-fn _g() -> UInt8 {
+pub fn g() -> UInt8 {
     1
 }

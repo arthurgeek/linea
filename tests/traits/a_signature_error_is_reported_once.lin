@@ -7,14 +7,16 @@ trait Handler {
 struct Echo {}
 
 impl Handler for Echo {
-    fn handle(_self: Self, _count: [Int64; 3]) -> Str {
+    fn handle(self: Self, count: [Int64; 3]) -> Str {
+        let _ = borrow self
+        let _ = borrow count
         "echo"
     }
 }
 
 fn run[H: Handler](h: H) {
-    let _a = Handler.handle(h, [1, 2, 3])
-    let _b = Handler.handle(h, [1, 2, 3])
+    let _ = Handler.handle(h, [1, 2, 3])
+    let _ = Handler.handle(h, [1, 2, 3])
 }
 
 fn main() -> UInt8 {

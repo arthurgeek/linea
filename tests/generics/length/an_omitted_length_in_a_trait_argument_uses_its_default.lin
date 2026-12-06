@@ -11,13 +11,15 @@ trait Inspect[T] {
 struct Reader {}
 
 impl Inspect[Bytes[UInt8]] for Reader {
-    fn inspect(_self: Self, items: Bytes[UInt8]) -> UInt8 {
+    fn inspect(self: Self, items: Bytes[UInt8]) -> UInt8 {
+        let _ = borrow self
         items.items[1]
     }
 }
 
 impl Inspect[Bytes[UInt8, 2]] for Reader {
-    fn inspect(_self: Self, items: Bytes[UInt8, 2]) -> UInt8 {
+    fn inspect(self: Self, items: Bytes[UInt8, 2]) -> UInt8 {
+        let _ = borrow self
         items.items[1]
     }
 }

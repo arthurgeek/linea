@@ -9,9 +9,9 @@ fn bench_value() -> Float64 {
 }
 
 test "the test reaches its helper" {
-    let _value = test_value()
+    let _ = test_value()
 }
 
 bench "the benchmark reaches its helper" {
-    bench.iter(|_i: UInt64| bench_value())
+    bench.iter(|_: UInt64| bench_value())
 }

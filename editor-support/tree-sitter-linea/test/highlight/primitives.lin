@@ -51,8 +51,8 @@ fn main() -> Bool {
 //                              ^ type.builtin
 //                                                ^ operator
 //                                                 ^ variable.parameter
-    let _called = apply(direct, pointer(value: 1))
-//                                      ^ variable.parameter
+    let called = apply(direct, pointer(value: 1))
+//                                     ^ variable.parameter
     copy(h.n) == 3
 //  ^ keyword.operator
 }

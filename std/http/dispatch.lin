@@ -228,7 +228,7 @@ impl DispatchReadyQueue {
     // Make room for `capacity` connections.
     fn reserve(inout self: Self, capacity: UInt64) -> Result[(), mem.Oom] {
         &self.slots.reserve(capacity)?
-        for _index in 0..capacity {
+        for _ in 0..capacity {
             &self.slots.push(.None).unwrap()
         }
         .Ok(())
@@ -388,7 +388,7 @@ impl[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + Release, F]
     fn put_listener(inout self: Self, sink next: Option[L]) where retains(self: next) {
         match mem.exchange(&self.listener, next) {
             Some(previous) => {
-                let _closed = previous.close()
+                match previous.close() { _ => {} }
             },
             None => {},
         }
@@ -433,7 +433,7 @@ impl[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + Release, F]
         let entry = &self.idle.remove(ticket)?
         match read entry.timer {
             Some(timer) => {
-                let _withdrawn = &self.waiting.take(timer)
+                let _ = &self.waiting.take(timer)
             },
             None => {},
         }
@@ -492,7 +492,7 @@ impl[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + Release, F]
             let entry = copy(held.entry).unwrap()
             match &self.waiting.take_if_registered(entry.reader) {
                 Some(reader) => {
-                    let _entry = &self.forget_idle(.{ slot, number = entry.number })
+                    let _ = &self.forget_idle(.{ slot, number = entry.number })
                     dispatch_close_reader(reader)
                     self.open -= 1
                     return true
@@ -523,14 +523,14 @@ impl[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + Release, F]
             let entry = copy(held.entry).unwrap()
             match &self.waiting.take_if_registered(entry.reader) {
                 Some(reader) => {
-                    let _entry = &self.forget_idle(.{ slot, number = entry.number })
+                    let _ = &self.forget_idle(.{ slot, number = entry.number })
                     dispatch_close_reader(reader)
                     self.open -= 1
                 },
                 None => {
                     match &self.idle.take_timer(slot) {
                         Some(key) => {
-                            let _ticket = &self.waiting.take(key)
+                            let _ = &self.waiting.take(key)
                         },
                         None => {},
                     }
@@ -581,7 +581,7 @@ impl[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + Release, F]
 
     fn submit(inout self: Self, sink worker: DispatchFree[E, F], sink work: DispatchWork) where retains(self: worker, work) {
         let busy = worker.enter().choose_left().send(work)
-        let _key = &self.waiting.received(
+        let _ = &self.waiting.received(
             busy,
             |sink ready| -> DispatchWake[L, E, F] {
                 .Worker(ready)
@@ -632,7 +632,7 @@ fn dispatch_run[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + 
                 &state.waiting.after(
                     pause,
                     (),
-                    |sink _ready| -> DispatchWake[L, E, F] {
+                    |sink _| -> DispatchWake[L, E, F] {
                         .Resume
                     },
                 ),
@@ -666,7 +666,7 @@ fn dispatch_run[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + 
                             Some(config) => match tls.Stream.accept_later_in(mem.system(), *config, connection) {
                                 Ok(stream) => Link.secure(stream),
                                 Err(OpenFailure { transport, error: _ }) => {
-                                    let _closed = transport.close()
+                                    match transport.close() { _ => {} }
                                     continue
                                 },
                             },
@@ -692,7 +692,7 @@ fn dispatch_run[L: net.Acceptor + io.Close + io.Pollable, E: Owned + Isolated + 
                 }
             },
             Reader(ticket, reader) => {
-                let _entry = &state.forget_idle(ticket)
+                let _ = &state.forget_idle(ticket)
                 var reading = reader
                 let deadline = net.bound_after(limits.read_timeout_ms)
                 let configure = [limits, deadline] |inout connection: Link| {
@@ -795,7 +795,7 @@ fn dispatch_finish[L: io.Close, E: Owned + Isolated + Release, F](sink state { w
     workers.finish().unwrap()
     let DispatchIdleTable { slots: idle_slots, oldest: _, newest: _, free: _, count: _ } = idle
     var entries = idle_slots.drain()
-    for _entry in &entries {}
+    for _ in &entries {}
     entries.finish().unwrap()
     match listener {
         Some(listener) => {
@@ -837,7 +837,7 @@ fn dispatch_open[L, E, F](sink listener: L) -> Dispatch[L, E, F] where carries(l
 
 fn dispatch_sequential[L: net.Acceptor + io.Close + io.Pollable, P: Allocator, R: MadeHandler[P], M: fn() -> R](sink listener: L, parent: P, make_handler: M, limits: Limits, announce: Option[net.Address], shutdown: Shutdown, secure: Option[borrow tls.ServerConfig]) -> Result[(), ServeError[R.Error]] where L.CloseError: Into[io.IoError], R.Handler: Handler[(), P] + Observer + Release, R.Error: Owned + Isolated + Release {
     var state: Dispatch[L, R.Error, ()] = dispatch_open(listener)
-    let _reserved = &state.reserve_tables(limits) else |reason| {
+    let _ = &state.reserve_tables(limits) else |reason| {
         &state.fail(.Memory(reason))
         return dispatch_finish(state)
     }
@@ -895,7 +895,7 @@ fn dispatch_sequential[L: net.Acceptor + io.Close + io.Pollable, P: Allocator, R
 fn dispatch_serve[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Shareable, R: MadeHandler[P], M: Shareable + Copyable + fn() -> R](sink listener: L, parent: P, make_handler: M, limits: Limits, policy: task.Policy, announce: Option[net.Address], shutdown: Shutdown, on: io.Io, secure: Option[borrow tls.ServerConfig]) -> Result[(), ServeError[R.Error]] where L.CloseError: Into[io.IoError], R.Handler: Handler[(), P] + Observer + Release, R.Error: Owned + Isolated + Release {
     let metadata_bytes = smallest_arena(limits)
     if metadata_bytes == UInt64.max || limits.request_arena_bytes < metadata_bytes {
-        let _closed = listener.close()
+        match listener.close() { _ => {} }
         return .Err(.ArenaTooSmall)
     }
     if policy == .Sequential {
@@ -903,12 +903,12 @@ fn dispatch_serve[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Share
     }
     let count = policy.worker_limit()
     if count == 0 {
-        let _closed = listener.close()
+        match listener.close() { _ => {} }
         return .Err(.NoWorkers)
     }
     let owner = task.own(false, on) else |failure| {
         let Unowned { state: _, reason } = failure
-        let _closed = listener.close()
+        match listener.close() { _ => {} }
         return .Err(.Task(reason))
     }
     let stopping = owner.client()
@@ -917,8 +917,8 @@ fn dispatch_serve[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Share
     }
     let first = task.prepare(copy(body), on) else |unstarted| {
         let Unstarted { body: _, reason } = unstarted
-        let _stopped = owner.close()
-        let _closed = listener.close()
+        let _ = owner.close()
+        match listener.close() { _ => {} }
         return .Err(.Task(reason))
     }
     let (started, worker) = first.start().recv()
@@ -968,15 +968,15 @@ fn dispatch_serve[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Share
             }
             panic("threaded serving dispatched inline work")
         }
-        let _finished = dispatch_run(&state, &unreachable_local, limits, false, .Some(stopping), secure)
+        let _ = dispatch_run(&state, &unreachable_local, limits, false, .Some(stopping), secure)
     }
     let served = dispatch_finish(state)
-    let _stopped = owner.close()
+    let _ = owner.close()
     served
 }
 
 // The endpoint fixes the dispatcher's handle type; it is moved into the free pool next.
-fn dispatch_open_for[L, E, F](sink listener: L, _worker: DispatchFree[E, F]) -> Dispatch[L, E, F] where carries(listener) {
+fn dispatch_open_for[L, E, F](sink listener: L, _: DispatchFree[E, F]) -> Dispatch[L, E, F] where carries(listener) {
     dispatch_open(listener)
 }
 
@@ -1030,9 +1030,9 @@ test "more idle connections than workers can all make another request" {
     let first_answered = dispatch_read_known(&first, dispatch_keepalive_answer)
     let second_answered = dispatch_read_known(&second, dispatch_keepalive_answer)
     let third_answered = dispatch_read_known(&third, dispatch_keepalive_answer)
-    let _first = io.write_all(&first, health_request.as_bytes()).unwrap()
-    let _second = io.write_all(&second, health_request.as_bytes()).unwrap()
-    let _third = io.write_all(&third, health_request.as_bytes()).unwrap()
+    let _ = io.write_all(&first, health_request.as_bytes()).unwrap()
+    let _ = io.write_all(&second, health_request.as_bytes()).unwrap()
+    let _ = io.write_all(&third, health_request.as_bytes()).unwrap()
     defer let a = read_to_end(first)
     defer let b = read_to_end(second)
     defer let c = read_to_end(third)
@@ -1064,7 +1064,7 @@ test "a newcomer at capacity closes the connection idle longest and keeps the re
     let newcomer = send(address, health_request)
     defer let third = read_to_end(newcomer)
     defer let closed = read_to_end(oldest)
-    let _again = io.write_all(&kept, health_request.as_bytes()).unwrap()
+    let _ = io.write_all(&kept, health_request.as_bytes()).unwrap()
     defer let second = read_to_end(kept)
     let (served, done) = server.recv()
     done.close()

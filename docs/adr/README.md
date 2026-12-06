@@ -57,14 +57,16 @@ true of a different implementation.
 | # | Rule | Status |
 | --- | --- | --- |
 | [0013](0013-no-undefined-behaviour.md) | No operation has undefined behaviour | Accepted; extended by 0091, 0228 and 0249 |
-| [0014](0014-unused-declarations-are-errors.md) | An unused declaration is an error | Accepted |
+| [0014](0014-unused-declarations-are-errors.md) | An unused declaration is an error | Accepted; extended by 0331 |
+| [0331](0331-library-internal-exports-may-have-unloaded-callers.md) | Check internal declarations in their owning root | Accepted; extends 0014 |
 | [0189](0189-a-names-case-is-part-of-its-kind.md) | A name's case is part of its kind | Accepted; extended by 0190 and 0307 |
 | [0194](0194-an-alias-names-a-type-that-exists.md) | An alias names a type that exists | Accepted; extended by 0206 and 0215; path clause for a generic alias superseded by 0211 |
 | [0211](0211-a-generic-alias-heads-a-path-and-the-call-settles-its-parameters.md) | A generic alias heads a path, and the call settles its parameters | Accepted; supersedes the path clause of 0194; extends 0206 |
 | [0215](0215-a-type-parameter-may-default-its-argument.md) | A type parameter may default its argument | Accepted; supersedes 0206; extends 0098 and 0194; extended by 0217, 0219 and 0225 |
 | [0217](0217-a-call-leaves-an-undetermined-parameter-to-its-types-default.md) | A call leaves an undetermined parameter to its type's default | Accepted; extends 0215; extended by 0219 |
 | [0219](0219-a-function-type-parameter-and-its-parameter-may-default.md) | A function type parameter and its parameter may default | Accepted; extends 0077, 0215 and 0217; extended by 0225 |
-| [0199](0199-tuple-syntax-denotes-a-positional-aggregate-with-a-prelude-identity.md) | Tuple syntax denotes a positional aggregate whose identity is a prelude declaration | Accepted; builds on 0060, 0129, 0151, 0179 and 0188; extended by 0200 and 0313 |
+| [0199](0199-tuple-syntax-denotes-a-positional-aggregate-with-a-prelude-identity.md) | Tuple syntax denotes a positional aggregate whose identity is a prelude declaration | Accepted; builds on 0060, 0129, 0151, 0179 and 0188; extended by 0200 and 0313; field spelling superseded by 0330 |
+| [0330](0330-tuple-components-use-numeric-selectors.md) | Tuple components use numeric selectors | Accepted; supersedes the field spelling in 0199 |
 | [0200](0200-a-tuples-arity-is-a-readability-policy-the-parser-enforces.md) | A tuple's arity is a readability policy the parser enforces | Accepted; extends 0199; extended by 0313 |
 | [0201](0201-a-tuple-pattern-binds-by-position-and-does-not-nest.md) | A tuple pattern binds by position wherever a struct pattern binds by name, and does not nest | Accepted; extends 0129 and 0147; nesting clause and lending-walk place superseded by 0224; declaration-parameter clause superseded by 0242 |
 | [0224](0224-a-pattern-nests-wherever-a-binder-stands.md) | A pattern nests wherever a binder stands | Accepted; supersedes the nesting clause and lending-walk place of 0201; extends 0129, 0147 and 0167; extended by 0242 |
@@ -141,10 +143,14 @@ true of a different implementation.
 | [0082](0082-a-comparison-is-a-trait-call.md) | A comparison is a call on the trait it names | Accepted; extended by 0112 and 0138 |
 | [0083](0083-an-arrays-length-is-part-of-its-type-everywhere-it-is-written.md) | An array's length is part of its type, everywhere it is written | Accepted; extends 0061 and 0020; extended by 0149, 0172, 0198 and 0307 |
 | [0307](0307-a-length-may-be-a-parameter.md) | A length may be a parameter: `let n: UInt64` | Accepted; extends 0061, 0083, 0181 and 0189; supersedes the view rows of 0166 |
-| [0308](0308-device-tensors-run-ordinary-numerical-functions.md) | Device tensors run ordinary numerical functions | Library placement and result API superseded by 0309 |
-| [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310 and 0322 |
-| [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322 |
-| [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310 |
+| [0308](0308-device-tensors-run-ordinary-numerical-functions.md) | Device tensors run ordinary numerical functions | Library placement and result API superseded by 0309, shader arithmetic implementation by 0328 |
+| [0328](0328-device-float32-selects-qualified-native-operations.md) | Device Float32 selects qualified native operations | Accepted. Supersedes the shader arithmetic implementation in 0308 |
+| [0309](0309-tensors-separate-storage-from-numerical-operations.md) | Tensors separate storage from numerical operations | Accepted; supersedes the library placement and result API of 0308; extended by 0310, 0322 and 0329 |
+| [0310](0310-device-admission-is-sealed-from-public-callables.md) | Device admission is sealed from public callables | Accepted; extends 0309; extended by 0322 and 0329 |
+| [0322](0322-device-allocation-domains-retain-arena-observations.md) | Device allocation domains retain arena observations | Accepted; extends 0309 and 0310; extended by 0329 |
+| [0329](0329-device-tensors-preserve-their-element-type.md) | Device tensors preserve their element type | Accepted; extends 0309, 0310 and 0322; extended by 0332 and 0333 |
+| [0332](0332-deferred-device-pipelines-have-one-submission-boundary.md) | Deferred device pipelines have one submission boundary | Accepted; extends 0329 |
+| [0333](0333-device-tensors-admit-64-bit-integers.md) | Device tensors admit 64-bit integers | Accepted; extends 0329 |
 | [0323](0323-simd-qualifies-an-ordinary-array.md) | SIMD qualifies an ordinary array | Accepted; extended by 0327 |
 | [0327](0327-callers-request-a-general-simd-execution-domain.md) | Callers request a general SIMD execution domain | Accepted; extends 0323 |
 | [0324](0324-native-inspection-projects-production-optimized-output.md) | Native inspection projects production-optimized output | Accepted; extends 0090 and 0256 |

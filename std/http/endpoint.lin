@@ -27,14 +27,16 @@ pub trait Endpoint[S, P: Allocator] {
 
 // A stateless function with 0 extractors.
 impl[S, P: Allocator] Endpoint[S, P] for fn(request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
-    fn call(self: Self, inout _state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
         self(request, &body)
     }
 }
 
 // A stateless function with 1 extractor.
 impl[S, P: Allocator, A: Extract[P] + Release] Endpoint[S, P] for fn(a: A, request: Request[P]) -> Result[Response[P], Error[P]] where carries(request) {
-    fn call(self: Self, inout _state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
         let request = &body.materialize(request)?
         defer let a = A.extract(request)?
         self(a, request)
@@ -43,7 +45,8 @@ impl[S, P: Allocator, A: Extract[P] + Release] Endpoint[S, P] for fn(a: A, reque
 
 // A stateless function with 2 extractors.
 impl[S, P: Allocator, A: Extract[P] + Release, B: Extract[P] + Release] Endpoint[S, P] for fn(a: A, b: B, request: Request[P]) -> Result[Response[P], Error[P]] where carries(request) {
-    fn call(self: Self, inout _state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
         let request = &body.materialize(request)?
         defer let a = A.extract(request)?
         defer let b = B.extract(request)?
@@ -53,7 +56,8 @@ impl[S, P: Allocator, A: Extract[P] + Release, B: Extract[P] + Release] Endpoint
 
 // A stateless function with 3 extractors.
 impl[S, P: Allocator, A: Extract[P] + Release, B: Extract[P] + Release, C: Extract[P] + Release] Endpoint[S, P] for fn(a: A, b: B, c: C, request: Request[P]) -> Result[Response[P], Error[P]] where carries(request) {
-    fn call(self: Self, inout _state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
         let request = &body.materialize(request)?
         defer let a = A.extract(request)?
         defer let b = B.extract(request)?
@@ -64,7 +68,8 @@ impl[S, P: Allocator, A: Extract[P] + Release, B: Extract[P] + Release, C: Extra
 
 // A stateless function with 4 extractors.
 impl[S, P: Allocator, A: Extract[P] + Release, B: Extract[P] + Release, C: Extract[P] + Release, D: Extract[P] + Release] Endpoint[S, P] for fn(a: A, b: B, c: C, d: D, request: Request[P]) -> Result[Response[P], Error[P]] where carries(request) {
-    fn call(self: Self, inout _state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
         let request = &body.materialize(request)?
         defer let a = A.extract(request)?
         defer let b = B.extract(request)?
@@ -76,7 +81,8 @@ impl[S, P: Allocator, A: Extract[P] + Release, B: Extract[P] + Release, C: Extra
 
 // A stateless function with 5 extractors.
 impl[S, P: Allocator, A: Extract[P] + Release, B: Extract[P] + Release, C: Extract[P] + Release, D: Extract[P] + Release, E: Extract[P] + Release] Endpoint[S, P] for fn(a: A, b: B, c: C, d: D, e: E, request: Request[P]) -> Result[Response[P], Error[P]] where carries(request) {
-    fn call(self: Self, inout _state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
         let request = &body.materialize(request)?
         defer let a = A.extract(request)?
         defer let b = B.extract(request)?
@@ -89,7 +95,8 @@ impl[S, P: Allocator, A: Extract[P] + Release, B: Extract[P] + Release, C: Extra
 
 // A stateless function with 6 extractors.
 impl[S, P: Allocator, A: Extract[P] + Release, B: Extract[P] + Release, C: Extract[P] + Release, D: Extract[P] + Release, E: Extract[P] + Release, F: Extract[P] + Release] Endpoint[S, P] for fn(a: A, b: B, c: C, d: D, e: E, f: F, request: Request[P]) -> Result[Response[P], Error[P]] where carries(request) {
-    fn call(self: Self, inout _state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn call(self: Self, inout state: S, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
         let request = &body.materialize(request)?
         defer let a = A.extract(request)?
         defer let b = B.extract(request)?
@@ -230,7 +237,8 @@ fn served_headed[S](inout router: Router[S], inout state: S, target: Str, header
     described
 }
 
-fn stateless_0(request: ProbeRequest, inout _body: RequestBody) -> ProbeAnswer where carries(request), borrows(_body), retains(_body: _body) {
+fn stateless_0(request: ProbeRequest, inout body: RequestBody) -> ProbeAnswer where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     text(request, "0:")
 }
 
@@ -258,7 +266,8 @@ fn stateless_6(a: Word, b: Word, c: Word, d: Word, e: Word, f: Word, request: Pr
     text(request, "6:{a.text}{b.text}{c.text}{d.text}{e.text}{f.text}")
 }
 
-fn stateful_0(inout calls_seen: CallCount, request: ProbeRequest, inout _body: RequestBody) -> ProbeAnswer where carries(request), borrows(_body), retains(_body: _body) {
+fn stateful_0(inout calls_seen: CallCount, request: ProbeRequest, inout body: RequestBody) -> ProbeAnswer where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     calls_seen.calls += 1
     text(request, "0:{calls_seen.calls}")
 }
@@ -479,56 +488,56 @@ impl[P: Allocator] Extract[P] for Greedy {
     }
 }
 
-fn probed_s1(_p0: First, request: ProbeRequest) -> ProbeAnswer {
+fn probed_s1(_: First, request: ProbeRequest) -> ProbeAnswer {
     text(request, "called")
 }
 
-fn probed_s2(_p0: First, _p1: Second, request: ProbeRequest) -> ProbeAnswer {
+fn probed_s2(_: First, _: Second, request: ProbeRequest) -> ProbeAnswer {
     text(request, "called")
 }
 
-fn probed_s3(_p0: First, _p1: Second, _p2: Third, request: ProbeRequest) -> ProbeAnswer {
+fn probed_s3(_: First, _: Second, _: Third, request: ProbeRequest) -> ProbeAnswer {
     text(request, "called")
 }
 
-fn probed_s4(_p0: First, _p1: Second, _p2: Third, _p3: Fourth, request: ProbeRequest) -> ProbeAnswer {
+fn probed_s4(_: First, _: Second, _: Third, _: Fourth, request: ProbeRequest) -> ProbeAnswer {
     text(request, "called")
 }
 
-fn probed_s5(_p0: First, _p1: Second, _p2: Third, _p3: Fourth, _p4: Fifth, request: ProbeRequest) -> ProbeAnswer {
+fn probed_s5(_: First, _: Second, _: Third, _: Fourth, _: Fifth, request: ProbeRequest) -> ProbeAnswer {
     text(request, "called")
 }
 
-fn probed_s6(_p0: First, _p1: Second, _p2: Third, _p3: Fourth, _p4: Fifth, _p5: Sixth, request: ProbeRequest) -> ProbeAnswer {
+fn probed_s6(_: First, _: Second, _: Third, _: Fourth, _: Fifth, _: Sixth, request: ProbeRequest) -> ProbeAnswer {
     text(request, "called")
 }
 
-fn probed_t1(inout calls: CallCount, _p0: First, request: ProbeRequest) -> ProbeAnswer {
+fn probed_t1(inout calls: CallCount, _: First, request: ProbeRequest) -> ProbeAnswer {
     calls.calls += 1
     text(request, "called")
 }
 
-fn probed_t2(inout calls: CallCount, _p0: First, _p1: Second, request: ProbeRequest) -> ProbeAnswer {
+fn probed_t2(inout calls: CallCount, _: First, _: Second, request: ProbeRequest) -> ProbeAnswer {
     calls.calls += 1
     text(request, "called")
 }
 
-fn probed_t3(inout calls: CallCount, _p0: First, _p1: Second, _p2: Third, request: ProbeRequest) -> ProbeAnswer {
+fn probed_t3(inout calls: CallCount, _: First, _: Second, _: Third, request: ProbeRequest) -> ProbeAnswer {
     calls.calls += 1
     text(request, "called")
 }
 
-fn probed_t4(inout calls: CallCount, _p0: First, _p1: Second, _p2: Third, _p3: Fourth, request: ProbeRequest) -> ProbeAnswer {
+fn probed_t4(inout calls: CallCount, _: First, _: Second, _: Third, _: Fourth, request: ProbeRequest) -> ProbeAnswer {
     calls.calls += 1
     text(request, "called")
 }
 
-fn probed_t5(inout calls: CallCount, _p0: First, _p1: Second, _p2: Third, _p3: Fourth, _p4: Fifth, request: ProbeRequest) -> ProbeAnswer {
+fn probed_t5(inout calls: CallCount, _: First, _: Second, _: Third, _: Fourth, _: Fifth, request: ProbeRequest) -> ProbeAnswer {
     calls.calls += 1
     text(request, "called")
 }
 
-fn probed_t6(inout calls: CallCount, _p0: First, _p1: Second, _p2: Third, _p3: Fourth, _p4: Fifth, _p5: Sixth, request: ProbeRequest) -> ProbeAnswer {
+fn probed_t6(inout calls: CallCount, _: First, _: Second, _: Third, _: Fourth, _: Fifth, _: Sixth, request: ProbeRequest) -> ProbeAnswer {
     calls.calls += 1
     text(request, "called")
 }
@@ -626,7 +635,7 @@ test "every shape releases its extractors last first and stops at a refusal" {
     .Ok(())
 }
 
-fn greedy_after_a_probe(inout _calls: CallCount, _first: First, _greedy: Greedy, _third: Third, request: ProbeRequest) -> ProbeAnswer {
+fn greedy_after_a_probe(inout _: CallCount, _: First, _: Greedy, _: Third, request: ProbeRequest) -> ProbeAnswer {
     text(request, "called")
 }
 

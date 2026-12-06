@@ -3,7 +3,7 @@
 // count only because of that, so the length says nothing more.
 fn main() -> UInt8 {
     let count: UInt64 = true
-    let _divided: [UInt8; 10 / (count - 1)] = [1]
-    let _left_over: [UInt8; 10 % (count - 1)] = [1]
+    let _: [UInt8; 10 / (count - 1)] = [1]
+    let _: [UInt8; 10 % (count - 1)] = [1]
     0
 }

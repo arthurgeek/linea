@@ -11,16 +11,22 @@ program decls=7
     settles UInt8
   decl impl_ "Holder" tokens 18..43
     of trait Holds[fn(read value: UInt8 = 1 + 1) -> UInt8]
-  decl function "_reads" tokens 43..77
+  decl pub function "reads" tokens 43..88
     type param "H" : Holds[fn(read value: UInt8 = 2) -> UInt8]
-    param read "_holder" : H
-    param read "_item" : H.Item
-    expr %4 block tokens 75..77
-  decl function "main" tokens 77..97
+    param read "holder" : H
+    param read "item" : H.Item
+    expr %8 block tokens 76..88
+      stmt %0 let_decl tokens 77..82 "_"
+        expr %5 borrow tokens 80..82
+          expr %4 name_ref tokens 81..82 "holder"
+      stmt %1 let_decl tokens 82..87 "_"
+        expr %7 borrow tokens 85..87
+          expr %6 name_ref tokens 86..87 "item"
+  decl function "main" tokens 88..108
     returns UInt8
-    expr %9 block tokens 83..97
-      stmt %0 let_decl tokens 84..95 "_holder" : Holder
-        expr %7 struct_literal tokens 89..95
-          expr %5 name_ref tokens 91..92 "value"
-          expr %6 int_literal tokens 93..94 "0"
-      expr %8 int_literal tokens 95..96 "0"
+    expr %13 block tokens 94..108
+      stmt %2 let_decl tokens 95..106 "_" : Holder
+        expr %11 struct_literal tokens 100..106
+          expr %9 name_ref tokens 102..103 "value"
+          expr %10 int_literal tokens 104..105 "0"
+      expr %12 int_literal tokens 106..107 "0"

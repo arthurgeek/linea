@@ -3,6 +3,6 @@
 type Meters = UInt64
 
 fn main() -> UInt8 {
-    let _bad = Meters?(5)
+    let _ = Meters?(5)
     0
 }

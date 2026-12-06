@@ -4,7 +4,8 @@
 import std.http
 import std.io
 
-fn cached[P: Allocator](inout _: (), request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn cached[P: Allocator](inout _: (), request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     var response = http.text(request, "hello")?
     &response.set_header("Cache-Control", "no-store")?
     &response.add_header("Vary", "Accept")?
@@ -19,7 +20,7 @@ fn main() -> UInt8 {
     var nothing = {}
     let answered = match &sent.send_to(&router, &nothing) {
         Ok(response) => {
-            let _printed = io.println("{response.status().code()} {response.header("Vary").unwrap_or("")}")
+            match io.println("{response.status().code()} {response.header("Vary").unwrap_or("")}") { _ => {} }
             0
         },
         Err(_) => 1,

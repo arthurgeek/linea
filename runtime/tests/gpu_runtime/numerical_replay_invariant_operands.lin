@@ -1,0 +1,43 @@
+import std.gpu
+
+fn invariant(left: Float32, right: Float32) -> Float32 {
+    var value = Float32(0.0)
+    var round = Float32(0.0)
+    while round < 32.0 {
+        value = value + left
+        value = value - right
+        round += 1.0
+    }
+    value
+}
+
+fn varying(left: Float32, right: Float32) -> Float32 {
+    var offset = left
+    var value = Float32(0.0)
+    var round = Float32(0.0)
+    while round < 32.0 {
+        value = value + offset
+        value = value - right
+        offset *= 0.5
+        round += 1.0
+    }
+    value
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let xs = [Float32(1.0), -1.0, Float32.from_bits(1), Float32.from_bits(8388609), -0.0, Float32.from_bits(2139095040), Float32.from_bits(2143289345), Float32.from_bits(268435456)]
+    let ys = [Float32(0.75), -0.75, 0.0, Float32.from_bits(8388608), -0.0, Float32.from_bits(2139095040), -1.0, Float32.from_bits(1)]
+    defer let device = gpu.Device.open()?
+    defer let left = device.upload(xs.as_slice(), [UInt64(8)])?
+    defer let right = device.upload(ys.as_slice(), [UInt64(8)])?
+    defer let qualified = left.zip_with(right, invariant)?
+    defer let generic = left.zip_with(right, varying)?
+    defer let a = gpu.download(qualified)?
+    defer let b = gpu.download(generic)?
+    for i in UInt64(0)..8 {
+        if a[i].to_bits() != invariant(xs[i], ys[i]).to_bits() || b[i].to_bits() != varying(xs[i], ys[i]).to_bits() {
+            return .Ok(1)
+        }
+    }
+    .Ok(0)
+}

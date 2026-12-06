@@ -3,7 +3,7 @@ trait Countdown: Iterator {
     fn remaining(self: Self) -> UInt64
 }
 
-fn _size_of[I: Countdown](it: I) -> I.Size {
+pub fn size_of[I: Countdown](it: I) -> I.Size {
     it.remaining()
 }
 

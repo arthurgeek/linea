@@ -5,7 +5,7 @@
 trait Weighed {
     fn weight(self: Self) -> UInt8
 
-    fn total[U](self: Self, _tag: U, n: UInt8) -> UInt8 {
+    fn total[U](self: Self, _: U, n: UInt8) -> UInt8 {
         let scaled = [self] |m: UInt8| {
             let step = [self] |k: UInt8| self.weight() + k
             twice(step, m) + step(m)

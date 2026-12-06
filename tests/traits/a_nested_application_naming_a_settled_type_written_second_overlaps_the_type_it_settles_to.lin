@@ -19,13 +19,15 @@ impl Probe for S {
 }
 
 impl Tr for W[W[UInt8]] {
-    fn tr(_self: Self) -> UInt8 {
+    fn tr(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl Tr for W[W[S.Reading]] {
-    fn tr(_self: Self) -> UInt8 {
+    fn tr(self: Self) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

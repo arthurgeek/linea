@@ -44,7 +44,9 @@ trait Give[T] {
 struct Holder {}
 
 impl[T] Give[A30[T]] for Holder {
-    fn give(_self: Self, _x: A30[T]) -> UInt8 {
+    fn give(self: Self, x: A30[T]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow x
         0
     }
 }

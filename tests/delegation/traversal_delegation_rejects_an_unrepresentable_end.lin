@@ -1,10 +1,10 @@
-struct _Board {
+pub struct Board {
     values: [UInt8; 256],
 }
 
-impl Index[UInt8] for _Board via values
+impl Index[UInt8] for Board via values
 
-impl _Board {
+impl Board {
     trav positions via values
 }
 

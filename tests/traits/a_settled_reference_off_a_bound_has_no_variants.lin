@@ -19,7 +19,7 @@ impl Measure for Counter {
     }
 }
 
-fn _shapes[W: Measure](sink v: W.Item) -> UInt8 {
+pub fn shapes[W: Measure](sink v: W.Item) -> UInt8 {
     match v {
         Dark => 0,
         Light => 1,

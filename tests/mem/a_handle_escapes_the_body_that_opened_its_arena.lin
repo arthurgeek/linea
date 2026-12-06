@@ -14,6 +14,6 @@ fn allocator_of_nothing() -> Handle[SystemAllocator] {
 }
 
 fn main() -> UInt8 {
-    let _a = allocator_of_nothing()
+    let _ = allocator_of_nothing()
     0
 }

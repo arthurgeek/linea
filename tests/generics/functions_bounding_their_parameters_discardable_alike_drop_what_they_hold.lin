@@ -12,17 +12,19 @@ struct Crate[T] {
     tray: Tray[T],
 }
 
-fn ship[T: Discardable](sink _crate: Crate[T], shipped: UInt8) -> UInt8 {
+fn ship[T: Discardable](sink crate: Crate[T], shipped: UInt8) -> UInt8 {
+    let _ = borrow crate
     shipped + 1
 }
 
-fn scrap[U: Discardable](sink _crate: Crate[U], shipped: UInt8) -> UInt8 {
+fn scrap[U: Discardable](sink crate: Crate[U], shipped: UInt8) -> UInt8 {
+    let _ = borrow crate
     shipped + 2
 }
 
 fn main() -> UInt8 {
     let shipped = ship(Crate[UInt8] { tray = Tray[UInt8] { contents = 3 } }, 0)
     let total = scrap(Crate[Bool] { tray = Tray[Bool] { contents = true } }, shipped)
-    let _printed = io.println("crates handled: {total}")
+    match io.println("crates handled: {total}") { _ => {} }
     total
 }

@@ -29,7 +29,7 @@ fn same(text: Str) -> Str where carries(text) {
     copy(text)
 }
 
-fn fixed(_text: Str) -> Str where carries() {
+fn fixed(_: Str) -> Str where carries() {
     "fixed"
 }
 

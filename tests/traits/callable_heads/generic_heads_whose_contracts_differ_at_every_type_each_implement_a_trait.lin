@@ -7,13 +7,15 @@ trait Run {
 }
 
 impl[T] Run for fn(a: Str, b: T) -> Str where carries(a) {
-    fn go(_self: Self) -> UInt8 {
+    fn go(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl[U] Run for fn(a: Str, b: U) -> Str where carries() {
-    fn go(_self: Self) -> UInt8 {
+    fn go(self: Self) -> UInt8 {
+        let _ = borrow self
         2
     }
 }
@@ -22,11 +24,14 @@ fn ask[H: Run](h: H) -> UInt8 {
     h.go()
 }
 
-fn same(a: Str, _b: UInt8) -> Str where carries(a) {
+fn same(a: Str, b: UInt8) -> Str where carries(a) {
+    let _ = borrow b
     copy(a)
 }
 
-fn fixed(_a: Str, _b: UInt8) -> Str where carries() {
+fn fixed(a: Str, b: UInt8) -> Str where carries() {
+    let _ = borrow a
+    let _ = borrow b
     "k"
 }
 

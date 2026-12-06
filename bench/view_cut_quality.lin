@@ -1,0 +1,171 @@
+import std.io
+import std.mem
+import std.task
+
+fn larger(sink left: UInt64, sink right: UInt64) -> UInt64 {
+    if left > right {
+        left
+    } else {
+        right
+    }
+}
+
+fn even_peak(costs: mem.Slice[UInt64], workers: UInt64) -> UInt64 {
+    let units = costs.length()
+    var first = UInt64(0)
+    var peak = UInt64(0)
+    for lane in UInt64(0)..workers {
+        let extra = if lane < units % workers {
+            UInt64(1)
+        } else {
+            UInt64(0)
+        }
+        let end = first + units / workers + extra
+        var total = UInt64(0)
+        for index in first..end {
+            total += costs[index]
+        }
+        peak = larger(peak, total)
+        first = end
+    }
+    peak
+}
+
+// Enumerate every subset of boundaries for these small inputs.
+fn exact_peak(costs: mem.Slice[UInt64], workers: UInt64, minimum: UInt64) -> UInt64 {
+    let units = costs.length()
+    var configurations = UInt64(1)
+    for _ in UInt64(1)..units {
+        configurations *= 2
+    }
+    var best = UInt64.max
+    for configuration in UInt64(0)..configurations {
+        var pending = configuration
+        var count = UInt64(0)
+        var length = UInt64(0)
+        var cost = UInt64(0)
+        var peak = UInt64(0)
+        var legal = true
+        for index in UInt64(0)..units {
+            length += 1
+            cost += costs[index]
+            if pending % 2 != 0 || index + 1 == units {
+                legal = legal && length >= minimum
+                count += 1
+                peak = larger(peak, cost)
+                length = 0
+                cost = 0
+            }
+            pending /= 2
+        }
+        if legal && count == workers && peak < best {
+            best = peak
+        }
+    }
+    best
+}
+
+@copyable
+struct Trial {
+    units: UInt64,
+    workers: UInt64,
+    minimum: UInt64,
+    on: io.Io,
+}
+
+fn observed_peak(inout cells: mem.Vec[UInt64, mem.SystemAllocator], costs: mem.Slice[UInt64], trial: Trial) -> UInt64 {
+    var peak = UInt64(0)
+    var visit = inout [inout peak, read costs, read trial] |inout view: mem.View[UInt64], inout _: mem.View[UInt64]| {
+        let work = [read costs] |inout range: mem.View[UInt64], first: UInt64| -> UInt64 {
+            var total = UInt64(0)
+            for offset in UInt64(0)..range.length() {
+                let position = first + offset
+                range[offset] = first + 1
+                total += costs[position]
+            }
+            total
+        }
+        peak = task.reduce_view_costed(&view, 1, costs, work, larger, minimum_units_per_worker: trial.minimum, policy: .Threads(trial.workers), on: trial.on).unwrap()
+    }
+    &cells.split(trial.units, &visit)
+    peak
+}
+
+// Each callback marks its own range with its first position plus one.
+fn legal_ranges(cells: mem.Slice[UInt64], workers: UInt64, minimum: UInt64) -> Bool {
+    var first = UInt64(0)
+    var ranges = UInt64(1)
+    for index in UInt64(0)..cells.length() {
+        if cells[index] == first + 1 {
+            continue
+        }
+        if cells[index] != index + 1 || index - first < minimum {
+            return false
+        }
+        first = index
+        ranges += 1
+    }
+    ranges == workers && cells.length() - first >= minimum
+}
+
+fn qualify(units: UInt64, on: io.Io) -> Bool {
+    defer var costs = mem.Vec.filled(units, UInt64(0)).unwrap()
+    defer var cells = mem.Vec.filled(units, UInt64(0)).unwrap()
+    defer var scaled_costs = mem.Vec.filled(units, UInt64(0)).unwrap()
+    defer var scaled_cells = mem.Vec.filled(units, UInt64(0)).unwrap()
+    // Even the largest possible total (32) remains representable.
+    let scale = UInt64.max / 32
+    let values = [UInt64(0), 1, 4]
+    var inputs = UInt64(1)
+    for _ in UInt64(0)..units {
+        inputs *= 3
+    }
+    for workers in UInt64(2)..5 {
+        for minimum in UInt64(1)..(units / workers + 1) {
+            var misses = UInt64(0)
+            var largest_gap = UInt64(0)
+            let trial = Trial { units, workers, minimum, on = copy(on) }
+            for input in UInt64(0)..inputs {
+                var pending = input
+                for index in UInt64(0)..units {
+                    costs[index] = values[pending % 3]
+                    pending /= 3
+                    cells[index] = 0
+                    scaled_costs[index] = costs[index] * scale
+                    scaled_cells[index] = 0
+                }
+                let estimates = costs.as_slice()
+                let optimal = exact_peak(estimates, workers, minimum)
+                let actual = observed_peak(&cells, estimates, trial)
+                if actual < optimal || actual > even_peak(estimates, workers) {
+                    return false
+                }
+                if !legal_ranges(cells.as_slice(), workers, minimum) {
+                    return false
+                }
+                let scaled = observed_peak(&scaled_cells, scaled_costs.as_slice(), trial)
+                if scaled != actual * scale || scaled_cells.as_slice() != cells.as_slice() {
+                    io.println("scaling changed the split for units={units},workers={workers},minimum={minimum},input={input}").unwrap()
+                    return false
+                }
+                if actual > optimal {
+                    misses += 1
+                    largest_gap = larger(largest_gap, actual - optimal)
+                }
+            }
+            io.println("{units},{workers},{minimum},{inputs},{misses},{largest_gap}").unwrap()
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    let on = io.Loop.open(carriers: 4).unwrap()
+    io.println("units,workers,minimum,inputs,suboptimal,largest_gap").unwrap()
+    for units in UInt64(4)..9 {
+        if !qualify(units, on) {
+            return 1
+        }
+    }
+    0
+}

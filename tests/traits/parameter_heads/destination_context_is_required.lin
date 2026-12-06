@@ -15,12 +15,13 @@ impl[T, U: Build[T]] Deliver[U] for T {
 struct Output {}
 
 impl Build[UInt8] for Output {
-    fn build(_source: UInt8) -> Output {
+    fn build(source: UInt8) -> Output {
+        let _ = borrow source
         .{}
     }
 }
 
 fn main() -> UInt8 {
-    let _answer = UInt8(0).deliver()
+    let _ = UInt8(0).deliver()
     0
 }

@@ -17,7 +17,7 @@ impl Holder for Box {
 }
 
 // C carries no bound, so nothing declares what C.Item could name.
-fn first[C](_c: C) -> C.Item {
+fn first[C](_: C) -> C.Item {
     0
 }
 

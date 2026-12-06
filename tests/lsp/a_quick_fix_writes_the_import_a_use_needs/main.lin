@@ -7,6 +7,6 @@ fn waiting(file: fs.File) -> UInt64 {
 }
 
 fn main() -> UInt8 {
-    let _count = waiting
+    let _ = waiting
     0
 }

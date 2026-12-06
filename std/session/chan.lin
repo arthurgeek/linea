@@ -228,6 +228,15 @@ impl[T: Owned, N: Protocol, H] Chan[Recv[T, N], H] {
     }
 }
 
+impl[T: Owned, H] Chan[Recv[T, End], H] {
+    // The creator's end of a scoped worker. Wait for its final result and
+    // settle the task before exposing the value and releasing the body's lends.
+    internal fn join_result(sink self: Self) -> T {
+        let Chan { endpoint, body: _ } = self
+        mem.receive_payload(endpoint, join: true)
+    }
+}
+
 // TimedRecv is the outcome of `recv_until`: either the message arrived and the
 // session advanced to `N`, or timeout elapsed and this end remains at `Recv[T, N]`.
 pub enum TimedRecv[T: Owned, N: Protocol, H] {

@@ -2,7 +2,7 @@
 // another function at a larger type, reaches finitely many instances.
 struct Wrap[phantom T] {}
 
-fn width[T](_value: T) -> UInt8 {
+fn width[T](_: T) -> UInt8 {
     3
 }
 

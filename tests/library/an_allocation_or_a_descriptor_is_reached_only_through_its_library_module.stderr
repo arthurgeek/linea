@@ -29,7 +29,7 @@ error[T-RawAddress]: the runtime reads or writes values at this address, so it t
 19 |     linea_free(at, 16, 8)
    |                ^^ pass `address.raw(at)`, whose address names the type of the values kept there
 error[T-RawAddress]: the runtime reads or writes values at this address, so it takes only the number in a `mem.address.Address`
-  --> tests/library/an_allocation_or_a_descriptor_is_reached_only_through_its_library_module/main.lin:23:39
+  --> tests/library/an_allocation_or_a_descriptor_is_reached_only_through_its_library_module/main.lin:23:33
    |
-23 |     let _parsed = linea_float64_parse(4096, 8, &bits, &offset)
-   |                                       ^^^^ pass `address.raw(at)`, whose address names the type of the values kept there
+23 |     let _ = linea_float64_parse(4096, 8, &bits, &offset)
+   |                                 ^^^^ pass `address.raw(at)`, whose address names the type of the values kept there

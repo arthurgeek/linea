@@ -15,6 +15,6 @@ fn bad(session: Session, other: Str) -> Str {
 
 fn main() -> UInt8 {
     let session = Session { user = "ada" }
-    let _bad = bad(session, "other")
+    let _ = bad(session, "other")
     0
 }

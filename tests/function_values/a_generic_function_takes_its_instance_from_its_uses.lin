@@ -14,7 +14,7 @@ fn identity[T: Copyable](value: T) -> T {
     copy(value)
 }
 
-fn first[A: Copyable, B](value: A, _other: B) -> A where carries(value) {
+fn first[A: Copyable, B](value: A, _: B) -> A where carries(value) {
     copy(value)
 }
 

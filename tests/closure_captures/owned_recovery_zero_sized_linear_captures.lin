@@ -11,13 +11,19 @@ impl Token {
 }
 
 fn main() -> UInt8 {
-    let pair = [sink _first = Token {}, sink _second = Token {}] || {}
-    let { _first: first, _second: second } = pair.into_captures()
+    let pair = [sink captured_first = Token {}, sink captured_second = Token {}] || {
+        let _ = borrow captured_first
+        let _ = borrow captured_second
+    }
+    let { captured_first: first, captured_second: second } = pair.into_captures()
     first.settle()
     second.settle()
 
-    let held = [sink _count = UInt8(3), sink _token = Token {}] || {}
-    let { _count: count, _token: token } = held.into_captures()
+    let held = [sink captured_count = UInt8(3), sink captured_token = Token {}] || {
+        let _ = borrow captured_count
+        let _ = borrow captured_token
+    }
+    let { captured_count: count, captured_token: token } = held.into_captures()
     token.settle()
     count
 }

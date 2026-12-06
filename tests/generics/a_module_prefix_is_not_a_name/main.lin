@@ -18,7 +18,7 @@ struct X[T] {
     t: T,
 }
 
-fn g[A, B](_p: A, _q: B) -> UInt8 {
+fn g[A, B](_: A, _: B) -> UInt8 {
     1
 }
 

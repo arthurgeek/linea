@@ -307,7 +307,7 @@ impl[S: Sink, A: Allocator] Logger[S, A] {
 
     // `debug` writes a line at `Level.Debug`, and drops it if it cannot.
     pub fn debug[F: Fields](self: Self, message: Str, fields: F) where S.Error: Discardable {
-        let _dropped = self.log(.Debug, message, fields)
+        match self.log(.Debug, message, fields) { _ => {} }
     }
 
     test "debug writes a debug line" {
@@ -318,7 +318,7 @@ impl[S: Sink, A: Allocator] Logger[S, A] {
 
     // `info` writes a line at `Level.Info`, and drops it if it cannot.
     pub fn info[F: Fields](self: Self, message: Str, fields: F) where S.Error: Discardable {
-        let _dropped = self.log(.Info, message, fields)
+        match self.log(.Info, message, fields) { _ => {} }
     }
 
     test "info writes an info line" {
@@ -329,7 +329,7 @@ impl[S: Sink, A: Allocator] Logger[S, A] {
 
     // `warn` writes a line at `Level.Warn`, and drops it if it cannot.
     pub fn warn[F: Fields](self: Self, message: Str, fields: F) where S.Error: Discardable {
-        let _dropped = self.log(.Warn, message, fields)
+        match self.log(.Warn, message, fields) { _ => {} }
     }
 
     test "warn writes a warn line" {
@@ -340,7 +340,7 @@ impl[S: Sink, A: Allocator] Logger[S, A] {
 
     // `error` writes a line at `Level.Error`, and drops it if it cannot.
     pub fn error[F: Fields](self: Self, message: Str, fields: F) where S.Error: Discardable {
-        let _dropped = self.log(.Error, message, fields)
+        match self.log(.Error, message, fields) { _ => {} }
     }
 
     test "error writes an error line" {

@@ -13,6 +13,6 @@ struct Reader {}
 impl Inspect[Wrapper] for Reader {}
 
 fn main() -> UInt8 {
-    let _reader = Reader {}
+    let _ = Reader {}
     0
 }

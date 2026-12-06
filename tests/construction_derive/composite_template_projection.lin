@@ -9,11 +9,11 @@ impl[T] Source for Wrapper[T] {
 }
 
 trait Maker[A: Source] {
-    fn make(_value: A.Item) -> Self
+    fn make(_: A.Item) -> Self
 }
 
 template impl[A: Source] Maker[A] where reflect.target: struct {
-    fn make(_value: A.Item) -> Self {
+    fn make(_: A.Item) -> Self {
         .{}
     }
 }
@@ -21,7 +21,7 @@ template impl[A: Source] Maker[A] where reflect.target: struct {
 @derive[T](Maker[Wrapper[T]])
 struct Record {}
 
-fn accepts[T: Maker[Wrapper[UInt8]]](_value: T) -> UInt8 {
+fn accepts[T: Maker[Wrapper[UInt8]]](_: T) -> UInt8 {
     0
 }
 

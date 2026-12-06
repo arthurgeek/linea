@@ -1,2 +1,2 @@
-fn _same[A: Source, B: Source]() where A.Item == B.Item {}
-//                                            ^ operator
+fn same[A: Source, B: Source]() where A.Item == B.Item {}
+//                                           ^ operator

@@ -1073,6 +1073,14 @@ A fiber task's stack is mapped as `runtime/task.c` maps a thread's:
 The size is policy and may become configurable per loop; the stack never moves
 or grows.
 
+A native loop may keep up to one idle default-size mapping per carrier, capped
+at eight per loop (16.5 MiB of virtual address space including guards). It
+returns a mapping to that cache only after cancellation
+of an unstarted fiber or scheduler retirement of a finished fiber. Only the
+mapping is reused. The guard remains protected, and each new fiber gets its own
+record and freshly initialized context. Overflow mappings, other stack sizes,
+simulation stacks and AddressSanitizer stacks are unmapped at reclamation.
+
 **Switching is not migration.** Phase 4 builds fibers **pinned** to the carrier
 that started them: they switch, so thousands of tasks waiting on I/O share a
 few threads, and they never move. Migration and stealing are phase 6, after

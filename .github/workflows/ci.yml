@@ -347,7 +347,7 @@ jobs:
         # runtime linked, so the C the corpus reaches only through programs is
         # also driven directly: the task tests' threads, sessions and
         # concurrent allocation included.
-        run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend -Dsanitize=${{ matrix.sanitizer }}
+        run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}
 
       # The conformance suite's recorded outcomes live outside Zig's build
       # cache: their own key covers the emitted IR, runtime, commands and Nix
@@ -357,14 +357,13 @@ jobs:
         # compiler's coverage belongs to `check`, and this lane's subject is the
         # runtime and the generated code under the sanitizer.
         # Keep compiler builds and corpus walks apart, and bound both the
-        # corpus and transcript worker pools. The cold address walk finished
-        # its ordinary cases with more than 7 GB available, then reached the
-        # job limit during transcripts. Give it a third walker and keep the
-        # two-worker bound for thread instrumentation.
+        # corpus and transcript worker pools. The address runner shut down
+        # during transcripts with less than 1 GB available at three walkers.
+        # Use the existing two-walker limit for both sanitizers.
         run: |
           .github/scripts/resource-log.sh follow & follower=$!
           trap 'kill "$follower" 2>/dev/null || true' EXIT
-          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=${{ matrix.sanitizer == 'address' && 3 || 2 }} -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
+          nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dscratch="$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}" -Dsanitize=${{ matrix.sanitizer }}
 
       # A checked-library entry is one set of library modules, 19 to 45 MB
       # (about 21 MB on average). The corpus imports some fifty-five sets,

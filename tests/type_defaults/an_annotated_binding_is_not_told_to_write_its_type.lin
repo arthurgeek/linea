@@ -9,8 +9,8 @@ impl[T] Box[T] {
 }
 
 fn main() -> UInt8 {
-    let _b = Box.empty()
+    let _ = Box.empty()
     let c: Box[String] = Box.empty()
-    let _d: Box[UInt8] = c
+    let _: Box[UInt8] = c
     0
 }

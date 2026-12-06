@@ -3,15 +3,15 @@ trait Consume {
 }
 
 template impl Consume {
-    fn consume(sink _self: Self) -> UInt8 {
-        match _self {}
+    fn consume(sink self: Self) -> UInt8 {
+        match self {}
     }
 }
 
 @derive(Consume)
 enum Empty {}
 
-fn _holds(_empty: Empty) {}
+pub fn holds(_: Empty) {}
 
 fn main() -> UInt8 {
     0

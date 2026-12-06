@@ -8,13 +8,14 @@ trait Measure {
 }
 
 struct Scale {
-    _n: UInt8,
+    n: UInt8,
 }
 
 impl Measure for Scale {
     type Item = UInt8
 
-    fn of(_self: Scale) -> Self.Item {
+    fn of(self: Scale) -> Self.Item {
+        let _ = borrow self
         7
     }
 }
@@ -24,6 +25,6 @@ fn take[W: Measure](w: W) -> W.Item[UInt8] {
 }
 
 fn main() -> UInt8 {
-    let s: Scale = .{ _n = 1 }
+    let s: Scale = .{ n = 1 }
     take(s)
 }

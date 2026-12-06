@@ -10,7 +10,8 @@ struct Tokens {
 impl Iterator for Tokens {
     type Item = Token
 
-    fn next(inout _self: Tokens) -> Option[Token] {
+    fn next(inout self: Tokens) -> Option[Token] {
+        let _ = borrow self
         .None
     }
 }
@@ -18,6 +19,6 @@ impl Iterator for Tokens {
 fn main() -> UInt8 {
     let tokens: Tokens = .{ marker = 0 }
     let selected = tokens.filter(|item| match read item { One => true })
-    let _tokens = selected.into_inner()
+    let _ = selected.into_inner()
     0
 }

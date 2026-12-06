@@ -5,12 +5,12 @@ import std.io
 
 // Count the items of any sequence whose items may be dropped.
 fn count[S: Sequence](sink values: S) -> UInt64 where S.Iter: Discardable, S.Iter.Item: Discardable {
-    values.fold(0, |sink total, sink _item| total + 1)
+    values.fold(0, |sink total, sink _| total + 1)
 }
 
 // Count the items of any sequence, one mapped weight at a time.
 fn weigh[S: Sequence](sink values: S) -> UInt64 where S.Iter: Discardable, S.Iter.Item: Discardable {
-    values.map(|sink _item| UInt64(2)).fold(0, |sink sum, sink weight| sum + weight)
+    values.map(|sink _| UInt64(2)).fold(0, |sink sum, sink weight| sum + weight)
 }
 
 fn main() -> Result[UInt8, io.IoError] {

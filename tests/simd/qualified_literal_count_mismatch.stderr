@@ -1,10 +1,10 @@
 error[T-ArrayLength]: an array's length is part of its type, so a literal has as many elements as the type says
- --> tests/simd/qualified_literal_count_mismatch.lin:2:32
+ --> tests/simd/qualified_literal_count_mismatch.lin:2:27
   |
-2 |     let _plain: [Float32; 4] = [1.0, 2.0, 3.0, 4.0, 5.0]
-  |                                ^^^^^^^^^^^^^^^^^^^^^^^^^ this has 5, and the type says 4
+2 |     let _: [Float32; 4] = [1.0, 2.0, 3.0, 4.0, 5.0]
+  |                           ^^^^^^^^^^^^^^^^^^^^^^^^^ this has 5, and the type says 4
 error[T-ArrayLength]: an array's length is part of its type, so a literal has as many elements as the type says
- --> tests/simd/qualified_literal_count_mismatch.lin:3:42
+ --> tests/simd/qualified_literal_count_mismatch.lin:3:33
   |
-3 |     let _qualified: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0, 5.0]
-  |                                          ^^^^^^^^^^^^^^^^^^^^^^^^^ this has 5, and the type says 4
+3 |     let _: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0, 5.0]
+  |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^ this has 5, and the type says 4

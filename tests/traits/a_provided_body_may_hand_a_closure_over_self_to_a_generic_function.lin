@@ -28,7 +28,8 @@ impl Taxed for Shop {
 struct Stall {}
 
 impl Taxed for Stall {
-    fn rate(_self: Self) -> UInt8 {
+    fn rate(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }

@@ -7,7 +7,7 @@ trait Blank {
     fn zero() -> Self
 }
 
-fn _fresh[G: gauge.Gauge + Blank]() -> G {
+pub fn fresh[G: gauge.Gauge + Blank]() -> G {
     G.zero()
 }
 

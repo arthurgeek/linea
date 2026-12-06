@@ -4,8 +4,9 @@ fn known(sink value: UInt8) -> Wrap[UInt8, UInt64] {
     return .Value(value)
 }
 
-fn choose[T, U, F: fn(sink value: UInt8) -> Wrap[T, U], G: fn(sink value: UInt8) -> Wrap[T, U]](first: F, _second: G) -> Wrap[T, U]
-where carries(first, _second) {
+fn choose[T, U, F: fn(sink value: UInt8) -> Wrap[T, U], G: fn(sink value: UInt8) -> Wrap[T, U]](first: F, second: G) -> Wrap[T, U]
+where carries(first, second) {
+    let _ = borrow second
     return first(7)
 }
 

@@ -12,7 +12,7 @@ impl Lookup[(UInt8, Bool)] for Shelf {
     type Elem = UInt8
 }
 
-fn count[C: Lookup[(UInt8, Bool)] + Lookup[Tuple2[UInt8, Bool]]](_shelf: C) -> UInt8 {
+fn count[C: Lookup[(UInt8, Bool)] + Lookup[Tuple2[UInt8, Bool]]](_: C) -> UInt8 {
     7
 }
 

@@ -3,13 +3,15 @@ trait Selected {
 }
 
 default impl[T] Selected for T {
-    fn selected(_self: T) -> UInt8 {
+    fn selected(self: T) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl Selected for Bool {
-    fn selected(_self: Bool) -> UInt8 {
+    fn selected(self: Bool) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

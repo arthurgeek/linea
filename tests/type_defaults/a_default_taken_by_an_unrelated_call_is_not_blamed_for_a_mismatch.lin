@@ -8,12 +8,12 @@ impl[T] Box[T] {
     }
 }
 
-fn takes(_x: UInt8) -> UInt8 {
+fn takes(_: UInt8) -> UInt8 {
     0
 }
 
 fn main() -> UInt8 {
-    let _b = Box.empty()
+    let _ = Box.empty()
     let s = "hi"
     takes(s)
 }

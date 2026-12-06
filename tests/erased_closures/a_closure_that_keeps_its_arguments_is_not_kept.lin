@@ -6,7 +6,7 @@ fn main() -> Result[UInt8, mem.Oom] {
     let names: Vec[Str, mem.SystemAllocator] = Vec.new()
     var remember = mem.Closure.open(
         inout [sink names] |name: Str| -> UInt64 where retains(names: name) {
-            let _kept = &names.push(copy(name))
+            match &names.push(copy(name)) { _ => {} }
             names.length()
         },
     )?

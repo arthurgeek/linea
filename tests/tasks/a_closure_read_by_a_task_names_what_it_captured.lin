@@ -18,7 +18,7 @@ fn main() -> UInt8 {
         }
     }
     let body = sink [read grab] |sink me: Chan[End]| {
-        let _got = grab()
+        let _ = grab()
         me.close()
     }
     let slot = task.prepare(body).unwrap()

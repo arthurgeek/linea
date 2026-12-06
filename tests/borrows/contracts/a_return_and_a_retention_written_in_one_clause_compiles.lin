@@ -3,7 +3,8 @@ struct Seen {
     last: Str,
 }
 
-fn note(inout seen: Seen, _a: String, b: String, flag: Bool) -> Str where borrows(_a, b), retains(seen: borrow b) {
+fn note(inout seen: Seen, a: String, b: String, flag: Bool) -> Str where borrows(a, b), retains(seen: borrow b) {
+    let _ = borrow a
     seen.last = b.view()
     if flag {
         return b.view()

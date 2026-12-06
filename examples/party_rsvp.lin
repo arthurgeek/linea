@@ -39,7 +39,8 @@ let page_end: Str =
 // `/cgi-bin/party_rsvp/reply`, which reaches the program with `PATH_INFO` set
 // to `/reply`. The address is the web server's own setting; run without one,
 // the form posts to `/reply`.
-fn invitation(request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn invitation(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     let script = env.variable("SCRIPT_NAME").unwrap_or("")
     http.html(request, "{page_start}{script}/reply{page_end}")
 }

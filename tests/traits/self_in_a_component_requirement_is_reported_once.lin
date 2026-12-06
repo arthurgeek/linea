@@ -11,7 +11,7 @@ struct First {}
 struct Second {}
 
 fn main() -> UInt8 {
-    let _first: First = .{}
-    let _second: Second = .{}
+    let _: First = .{}
+    let _: Second = .{}
     0
 }

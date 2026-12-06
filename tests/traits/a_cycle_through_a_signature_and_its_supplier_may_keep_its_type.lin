@@ -17,7 +17,7 @@ impl Visit for Node {
     }
 }
 
-fn measure[U: Copyable](_value: U) -> UInt8 {
+fn measure[U: Copyable](_: U) -> UInt8 {
     1
 }
 

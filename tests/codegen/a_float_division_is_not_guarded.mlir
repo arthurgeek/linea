@@ -20,9 +20,9 @@ module {
     %s0 = llvm.alloca %z0 x f64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
-    %v0 = arith.constant 0x3FF8000000000000 : f64 loc("tests/codegen/a_float_division_is_not_guarded.lin":6:23)
-    %v1 = arith.constant 0x3FE0000000000000 : f64 loc("tests/codegen/a_float_division_is_not_guarded.lin":6:28)
-    %v2 = func.call @"lin.;quotient"(%v0, %v1) : (f64, f64) -> f64 loc("tests/codegen/a_float_division_is_not_guarded.lin":6:14)
+    %v0 = arith.constant 0x3FF8000000000000 : f64 loc("tests/codegen/a_float_division_is_not_guarded.lin":6:22)
+    %v1 = arith.constant 0x3FE0000000000000 : f64 loc("tests/codegen/a_float_division_is_not_guarded.lin":6:27)
+    %v2 = func.call @"lin.;quotient"(%v0, %v1) : (f64, f64) -> f64 loc("tests/codegen/a_float_division_is_not_guarded.lin":6:13)
     llvm.store %v2, %s0 : f64, !llvm.ptr loc("tests/codegen/a_float_division_is_not_guarded.lin":6:5)
     %v4 = arith.constant 0 : i64 loc("tests/codegen/a_float_division_is_not_guarded.lin":7:5)
     func.return %v4 : i64 loc("tests/codegen/a_float_division_is_not_guarded.lin":7:5)

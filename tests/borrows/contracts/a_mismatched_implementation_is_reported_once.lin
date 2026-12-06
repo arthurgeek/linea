@@ -10,12 +10,14 @@ struct Note {
 }
 
 impl Maker for Note {
-    fn make(self: Self, _text: Str) -> Str {
+    fn make(self: Self, text: Str) -> Str {
+        let _ = borrow text
         copy(self.body)
     }
 }
 
 fn main() -> UInt8 {
-    let _made = Note { body = "n" }.make("t")
+    let made = Note { body = "n" }.make("t")
+    let _ = borrow made
     0
 }

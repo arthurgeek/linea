@@ -16,7 +16,7 @@ struct E[U] {
     e: D[E[U]],
 }
 
-fn _keep[T](_d: D[T], _e: E[T]) -> UInt8 {
+pub fn keep[T](_: D[T], _: E[T]) -> UInt8 {
     1
 }
 

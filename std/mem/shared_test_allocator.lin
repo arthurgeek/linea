@@ -192,7 +192,7 @@ impl[H: Allocator] SharedTestAllocator[H] {
     test "a shared log counts a dropped arena buffer as outstanding" {
         defer let arena = Arena.open(system(), 1024)
         defer let log = SharedTestAllocator.open(arena.handle()).unwrap()
-        let _dropped = log.handle().acquire(8).unwrap()
+        let _ = log.handle().acquire(8).unwrap()
         testing.assert_eq(log.outstanding(), UInt64(1), "a dropped buffer was not counted as outstanding")?
     }
 
@@ -377,7 +377,7 @@ impl[H: Allocator] Release for SharedTestAllocator[H] {
 test "a shared test allocator over an arena is released with a dropped buffer" {
     defer let arena = Arena.open(system(), 1024)
     let log = SharedTestAllocator.open(arena.handle()).unwrap()
-    let _dropped = log.handle().acquire(8).unwrap()
+    let _ = log.handle().acquire(8).unwrap()
     let outstanding = log.outstanding()
     log.release()
     testing.assert_eq(outstanding, UInt64(1), "the dropped buffer was not counted")?

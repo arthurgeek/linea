@@ -11,7 +11,7 @@ impl Make for UInt16 {
 }
 
 fn main() -> UInt8 {
-    let _named = Make.make[UInt16](3)
-    let _annotated: UInt16 = Make.make(3)
+    let _ = Make.make[UInt16](3)
+    let _: UInt16 = Make.make(3)
     0
 }

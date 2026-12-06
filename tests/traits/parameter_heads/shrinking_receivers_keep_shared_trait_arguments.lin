@@ -11,7 +11,8 @@ impl[T: Measure[Box[Box[UInt8]]]] Measure[Box[Box[UInt8]]] for Box[T] {
 }
 
 impl Measure[Box[Box[UInt8]]] for UInt8 {
-    fn measure(self: UInt8, _original: Box[Box[UInt8]]) -> UInt8 {
+    fn measure(self: UInt8, original: Box[Box[UInt8]]) -> UInt8 {
+        let _ = borrow original
         self
     }
 }

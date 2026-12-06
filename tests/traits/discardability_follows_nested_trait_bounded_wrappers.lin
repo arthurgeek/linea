@@ -17,7 +17,8 @@ struct Ring[V: Discardable + Show] {
 }
 
 impl[V: Discardable + Show] Near for Ring[V] {
-    fn near(_self: Self) -> UInt8 {
+    fn near(self: Self) -> UInt8 {
+        let _ = borrow self
         2
     }
 }
@@ -27,7 +28,8 @@ struct Wrap[U] {
 }
 
 impl[T] Show for Wrap[T] {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
+        let _ = borrow self
         7
     }
 }

@@ -15,7 +15,7 @@ fn main() -> Result[UInt8, mem.Oom] {
             sum
         },
     )?
-    let _first = &total(20)
+    let _ = &total(20)
     let answer = &total(22)
     total.release()
     return .Ok(UInt8(answer))

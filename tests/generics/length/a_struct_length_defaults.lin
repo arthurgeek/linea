@@ -4,7 +4,7 @@ struct Ring[T, let n: UInt64 = 4] {
     items: [T; n],
 }
 
-fn slots[T, let n: UInt64](_ring: Ring[T, n]) -> UInt64 {
+fn slots[T, let n: UInt64](_: Ring[T, n]) -> UInt64 {
     n
 }
 

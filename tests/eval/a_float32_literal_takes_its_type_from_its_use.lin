@@ -14,7 +14,7 @@ fn main() -> UInt8 {
     let second: Float32 = samples[1]
     // A literal nothing settles is a Float64.
     let wide = 0.1
-    let _wide: Float64 = wide
+    let _: Float64 = wide
     let exact_third = Float64(third) == 0.3333333432674408
     let exact_gain = Float64(gain) == 0.10000000149011612
     let exact_second = Float64(second) == 0.10000000149011612

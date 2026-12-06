@@ -326,6 +326,7 @@ pub const RawAccesses = struct {
     environment_count: DeclId = .none,
     environment_entry: DeclId = .none,
     stride: DeclId = DeclId.none,
+    slot_release_is_empty: DeclId = .none,
     /// `mem.array_filled`, the `[T; n]` holding `n` copies of a copyable
     /// value, which lowering writes with a counted loop.
     array_filled: DeclId = DeclId.none,
@@ -361,7 +362,13 @@ pub const RawAccesses = struct {
     gpu_function: DeclId = .none,
     gpu_reduce_function: DeclId = .none,
     gpu_matmul_function: DeclId = .none,
-    gpu_download: DeclId = .none,
+    gpu_function_f64: DeclId = .none,
+    gpu_unary_typed: DeclId = .none,
+    gpu_binary_typed: DeclId = .none,
+    gpu_matmul_map_typed: DeclId = .none,
+    gpu_map_reduce_typed: DeclId = .none,
+    gpu_reduce_function_f64: DeclId = .none,
+    gpu_matmul_function_f64: DeclId = .none,
     /// `task.prepare`, `task.prepare_in`, `task.start` and `task.start_in`,
     /// whose `body` argument crosses into a task ([O-Cross]), and the two
     /// `start` forms, which drop a body a failed start could not keep and so
@@ -389,16 +396,16 @@ pub const RawAccesses = struct {
 
     /// The free functions of `mem` that `runtime_byte_callers` holds.
     const runtime_byte_functions = [_][]const u8{
-        "read_fd",            "write_slice_fd",     "read_fd_at",       "write_slice_fd_at",
-        "read_socket",        "write_slice_socket", "_random_bytes",    "_open_parent_fd",
-        "_open_at_fd",        "_mode_at_fd",        "_publish_at_fd",   "_unlink_at_fd",
-        "_make_dir_at",       "_remove_dir_at",     "_symlink_at",      "_open_dir",
-        "_open_dir_at",       "_read_dir",          "_reopen_dir",      "parse_float64_bits",
-        "parse_float32_bits", "_spawn",             "read_pipe",        "write_slice_pipe",
-        "_tls_client_config", "_tls_server_config", "_tls_client_open", "_tls_receive",
-        "_tls_transmit",      "_tls_decrypt",       "_tls_encrypt",     "_tls_alpn",
-        "resolve_name",       "_gpu_upload",        "_gpu_download",    "_gpu_copy_slice",
-        "_gpu_copy_rows",
+        "read_fd",             "write_slice_fd",     "read_fd_at",      "write_slice_fd_at",
+        "read_socket",         "write_slice_socket", "random_bytes",    "open_parent_fd",
+        "open_at_fd",          "mode_at_fd",         "publish_at_fd",   "unlink_at_fd",
+        "make_dir_at",         "remove_dir_at",      "symlink_at",      "open_dir",
+        "open_dir_at",         "read_dir",           "reopen_dir",      "parse_float64_bits",
+        "parse_float32_bits",  "spawn_process",      "read_pipe",       "write_slice_pipe",
+        "tls_client_config",   "tls_server_config",  "tls_client_open", "tls_receive",
+        "tls_transmit",        "tls_decrypt",        "tls_encrypt",     "tls_alpn",
+        "resolve_name",        "gpu_upload",         "gpu_copy_slice",  "gpu_copy_rows",
+        "submit_gpu_pipeline",
     };
 
     /// Identify private storage declarations before checking their generic signatures.
@@ -495,6 +502,7 @@ pub const RawAccesses = struct {
             .argument_span = rawAccessDecl(program, ast, "argument_span", 1),
             .environment_span = rawAccessDecl(program, ast, "environment_span", 1),
             .stride = rawAccessDecl(program, ast, "slot_stride", 1),
+            .slot_release_is_empty = rawAccessDecl(program, ast, "slot_release_is_empty", 2),
             .benchmark_barrier = privateExternIn(program, ast, "bench", "benchmark_barrier", 1),
             .array_filled = rawAccessDecl(program, ast, "array_filled", 1),
             .take = rawAccessDecl(program, ast, "slot_take", 2),
@@ -511,7 +519,13 @@ pub const RawAccesses = struct {
             .gpu_function = rawAccessDecl(program, ast, "linea_gpu_function", 1),
             .gpu_reduce_function = rawAccessDecl(program, ast, "linea_gpu_reduce_function", 1),
             .gpu_matmul_function = rawAccessDecl(program, ast, "linea_gpu_matmul_function", 0),
-            .gpu_download = moduleFunction(program, ast, "mem", "_gpu_download"),
+            .gpu_function_f64 = rawAccessDecl(program, ast, "linea_gpu_function_f64", 1),
+            .gpu_unary_typed = rawAccessDecl(program, ast, "linea_gpu_unary_typed", 1),
+            .gpu_binary_typed = rawAccessDecl(program, ast, "linea_gpu_binary_typed", 1),
+            .gpu_matmul_map_typed = rawAccessDecl(program, ast, "linea_gpu_matmul_map_typed", 1),
+            .gpu_map_reduce_typed = rawAccessDecl(program, ast, "linea_gpu_map_reduce_typed", 2),
+            .gpu_reduce_function_f64 = rawAccessDecl(program, ast, "linea_gpu_reduce_function_f64", 1),
+            .gpu_matmul_function_f64 = rawAccessDecl(program, ast, "linea_gpu_matmul_function_f64", 0),
             .task_unstarted = program.libraryDeclIn("task", "Unstarted") orelse .none,
             .task_slot_start = memberOf(program, ast, "task", "Slot", "start"),
             .foreign_bytes = program.libraryDeclIn("ffi", "Bytes") orelse .none,
@@ -681,8 +695,32 @@ pub const RawAccesses = struct {
         return d != DeclId.none and (d == self.closure_open_in or d == self.closure_open);
     }
 
+    pub fn gpuSelectorKind(self: RawAccesses, d: DeclId) ?types_mod.GpuSelectorKind {
+        if (d == .none) return null;
+        if (d == self.gpu_function) return .map;
+        if (d == self.gpu_reduce_function) return .reduce;
+        if (d == self.gpu_matmul_function) return .matmul;
+        if (d == self.gpu_function_f64) return .map_f64;
+        if (d == self.gpu_reduce_function_f64) return .reduce_f64;
+        if (d == self.gpu_matmul_function_f64) return .matmul_f64;
+        return null;
+    }
+
     pub fn selectsGpu(self: RawAccesses, d: DeclId) bool {
-        return d != .none and (d == self.gpu_function or d == self.gpu_reduce_function or d == self.gpu_matmul_function);
+        return self.gpuSelectorKind(d) != null or self.typedGpuArity(d) != null;
+    }
+
+    pub fn typedGpuKind(self: RawAccesses, d: DeclId) ?types_mod.GpuSelectorKind {
+        if (d == .none) return null;
+        if (d == self.gpu_unary_typed) return .map_typed;
+        if (d == self.gpu_binary_typed) return .zip_typed;
+        if (d == self.gpu_matmul_map_typed) return .matmul_map_typed;
+        if (d == self.gpu_map_reduce_typed) return .map_reduce_typed;
+        return null;
+    }
+
+    pub fn typedGpuArity(self: RawAccesses, d: DeclId) ?u32 {
+        return (self.typedGpuKind(d) orelse return null).arity();
     }
 
     pub fn contains(self: RawAccesses, d: DeclId) bool {
@@ -751,7 +789,7 @@ pub const RawAccesses = struct {
         .{ .decl = "slice" },
         .{ .decl = "view", .also = &.{"vec_split"} },
         .{ .decl = "closure" },
-        .{ .decl = "vec", .also = &.{ "vector_from_buffer", "vector_into_buffer", "gpu_download" } },
+        .{ .decl = "vec", .also = &.{ "vector_from_buffer", "vector_into_buffer" } },
         .{ .decl = "kept", .also = &.{ "keep_body", "task_slot_start" } },
         .{ .decl = "endpoint" },
         .{ .decl = "owner", .also = &.{ "client_call", "task_own" } },
@@ -787,7 +825,7 @@ pub const RawAccesses = struct {
     /// payload's send and receive, an owning task's call and request, the
     /// release of a vector's elements, the byte vector given back as a
     /// buffer, whose bytes need no settling, and an arena's table of chunks.
-    const slot_users = [_][]const u8{ "keep_value", "take_value", "keep_body", "take_kept_body", "release_kept_bytes", "closure_erase", "send_payload", "receive_payload", "receive_payload_until", "call_owner", "next_owner_request", "release_from", "vector_into_buffer", "arena_give_back", "arena_reserve", "gpu_download" };
+    const slot_users = [_][]const u8{ "keep_value", "take_value", "keep_body", "take_kept_body", "release_kept_bytes", "closure_erase", "send_payload", "receive_payload", "receive_payload_until", "call_owner", "next_owner_request", "release_from", "vector_into_buffer", "arena_give_back", "arena_reserve" };
 
     const slots_message = "a slot is taken, put, placed or given up only by `Storage` and `Vec` and the declarations the table names, each of which settles or hands on every value it puts";
     const task_help = "start the task with `task.prepare(body)` and `start()`";
@@ -810,6 +848,7 @@ pub const RawAccesses = struct {
         .{ .decls = &.{"release_kept_bytes"}, .allowed = &.{"task_slot_start"}, .message = "a kept task body's bytes are released only through `task.Slot.start`'s release callback", .help = task_help },
         .{ .decls = &.{"take_kept_body"}, .allowed = &.{"task_run_body"}, .message = "a kept task body is taken only by the task `task.Slot.start` starts", .help = task_help },
         .{ .decls = &.{"task_run_body"}, .allowed = &.{"task_slot_start"}, .message = "a task's entry is handed only to the task `task.Slot.start` starts, with the addresses `keep_body` answered", .help = task_help },
+        .{ .decls = &.{"slot_release_is_empty"}, .allowed = &.{"release_from"}, .message = "only the vector's release walk uses a proof about its selected element release", .help = "use the vector's release or truncate operation" },
         .{ .decls = &.{ "take", "put", "place", "span", "storage_dispose", "storage_into_buffer" }, .allowed = &slot_users, .types = &.{ "storage", "vec", "drain" }, .message = slots_message, .help = "use the vector's or the storage's own operations" },
         .{ .decls = &.{"address_advance"}, .allowed = &.{"view_split"}, .message = "`address.advance` advances a checked extent only where `View.split` lends its suffix", .help = "use the view's split operation" },
         .{ .decls = &.{"number_address"}, .allowed = &.{ "foreign_at", "record_release" }, .message = "`number_address` makes an address of any number, so only the declarations the table names, each reading memory C or a test log handed over, call it", .help = "reach bytes through an address made from what owns them" },
@@ -907,7 +946,7 @@ pub const RawAccesses = struct {
     };
 
     pub fn typed(self: RawAccesses, d: DeclId) bool {
-        return d != DeclId.none and (self.selectsGpu(d) or d == self.stride or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
+        return d != DeclId.none and (self.selectsGpu(d) or d == self.stride or d == self.slot_release_is_empty or d == self.array_filled or d == self.benchmark_barrier or d == self.take or d == self.put or d == self.place or d == self.span or d == self.buffer_span or d == self.subspan or d == self.slice_place or d == self.slice_flatten or d == self.view_place or d == self.address_in or d == self.owned_address_in or d == self.slice_address or d == self.number_address or self.processText(d) != null or self.erasure(d));
     }
 
     /// The runtime declarations a process-text span reads: how many entries

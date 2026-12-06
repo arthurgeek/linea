@@ -4,13 +4,13 @@
 fn main() -> UInt8 {
     let below: Range[UInt8] = 4..0
     var counted: UInt8 = 0
-    for _x in below {
+    for _ in below {
         counted += 1
     }
 
     let through: Range[UInt8] = 4..=0
     var counted_through: UInt8 = 0
-    for _y in through {
+    for _ in through {
         counted_through += 1
     }
 

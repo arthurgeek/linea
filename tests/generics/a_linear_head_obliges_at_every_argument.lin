@@ -9,7 +9,7 @@ struct Outer[T] {
     c: Cell[T],
 }
 
-fn look[T: Copyable](_o: Outer[T]) -> UInt8 {
+fn look[T: Copyable](_: Outer[T]) -> UInt8 {
     7
 }
 

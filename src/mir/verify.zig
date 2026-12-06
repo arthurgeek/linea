@@ -222,16 +222,30 @@ pub fn verify(
         if (!try v.verify()) ok = false;
     }
     if (!ok) return false;
-    for ([_]struct { id: FunctionId, arity: ?u32 }{
-        .{ .id = module.gpu_function, .arity = 1 },
-        .{ .id = module.gpu_reduce_function, .arity = 2 },
-        .{ .id = module.gpu_matmul_function, .arity = null },
-    }) |selector| {
-        if (selector.id == .none) continue;
+    for (module.functions, 0..) |*function, i| {
+        const id = FunctionId.at(@intCast(i));
+        const kind = module.typedGpuSelector(id) orelse continue;
+        const signature = module.types.get(function.signature).callable;
+        const valid = if (kind == .map_reduce_typed)
+            module.types.validMapReduceSelectorSignature(signature, null)
+        else
+            module.types.validTypedGpuSelectorSignature(signature, kind.arity().?, null);
+        if (!module.isExternal(id) or !valid) {
+            try sink.add(.{
+                .severity = .err,
+                .message = "compiler defect: typed GPU selector metadata does not name an external selector of the required shape",
+                .notes = &.{defect_note},
+            });
+            return false;
+        }
+    }
+    for (std.enums.values(@import("../sema/types.zig").GpuSelectorKind)) |kind| {
+        const selector = module.gpuSelector(kind);
+        if (selector == .none) continue;
         const valid = valid: {
-            if (selector.id.index() >= module.functions.len or !module.isExternal(selector.id)) break :valid false;
-            const signature = module.types.get(module.functionOf(selector.id).signature).callable;
-            break :valid module.types.validGpuSelectorSignature(signature, selector.arity);
+            if (selector.index() >= module.functions.len or !module.isExternal(selector)) break :valid false;
+            const signature = module.types.get(module.functionOf(selector).signature).callable;
+            break :valid module.types.validGpuSelectorSignature(signature, kind);
         };
         if (!valid) {
             try sink.add(.{
@@ -3130,7 +3144,7 @@ fn sameForeignEntry(types: *const types_mod.Typing, target: TypeId, declared: Ty
 
 test "GPU selector metadata names an external selector of the required shape" {
     const gpa = testing.allocator;
-    inline for (.{ "gpu_function", "gpu_reduce_function", "gpu_matmul_function" }) |field| {
+    inline for (.{ "gpu_function", "gpu_reduce_function", "gpu_matmul_function", "gpu_function_f64", "gpu_reduce_function_f64", "gpu_matmul_function_f64" }) |field| {
         for (0..3) |kind| {
             const functions = try gpa.dupe(Mir, &.{try pointerTarget(gpa, Harness.nullary_callable, null)});
             var h = try Harness.init(gpa, functions);

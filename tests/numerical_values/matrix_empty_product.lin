@@ -17,6 +17,6 @@ fn main() -> UInt8 {
     }
     let none: num.Matrix[Float32, 0, 2] = num.matrix(mem.filled[[Float32; 2], 0]([0.0, 0.0]))
     let scaled = none * 2.0
-    let _empty = -scaled
+    let _ = -scaled
     0
 }

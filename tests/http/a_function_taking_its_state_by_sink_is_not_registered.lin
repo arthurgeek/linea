@@ -7,7 +7,8 @@ struct Counter {
     count: UInt64,
 }
 
-fn consume(sink counter: Counter, request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn consume(sink counter: Counter, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     http.text(request, "{counter.count}")
 }
 

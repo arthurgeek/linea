@@ -1,13 +1,13 @@
 error[T-Bound]: `T` requires `Copyable`, and `Pair` does not have that capability
-  --> tests/generics/a_bound_refused_call_with_a_fixed_result_hides_nothing.lin:20:18
+  --> tests/generics/a_bound_refused_call_with_a_fixed_result_hides_nothing.lin:20:14
    |
-20 |     for _step in count(first) {}
-   |                  ^^^^^ mark `Pair` `@copyable`, or drop the bound
+20 |     for _ in count(first) {}
+   |              ^^^^^ mark `Pair` `@copyable`, or drop the bound
 error[T-For]: `UInt8` implements no `Sequence`
-  --> tests/generics/a_bound_refused_call_with_a_fixed_result_hides_nothing.lin:20:18
+  --> tests/generics/a_bound_refused_call_with_a_fixed_result_hides_nothing.lin:20:14
    |
-20 |     for _step in count(first) {}
-   |                  ^^^^^^^^^^^^ a `for` walks what a `Sequence` says how to walk
+20 |     for _ in count(first) {}
+   |              ^^^^^^^^^^^^ a `for` walks what a `Sequence` says how to walk
 error[T-Bound]: `T` requires `Copyable`, and `Pair` does not have that capability
   --> tests/generics/a_bound_refused_call_with_a_fixed_result_hides_nothing.lin:22:16
    |
@@ -24,10 +24,10 @@ error[T-Bound]: `T` requires `Copyable`, and `Pair` does not have that capabilit
 25 |     let total: UInt8 = count(third)
    |                        ^^^^^ mark `Pair` `@copyable`, or drop the bound
 error[T-For]: `UInt8` implements no `Sequence`
-  --> tests/generics/a_bound_refused_call_with_a_fixed_result_hides_nothing.lin:26:18
+  --> tests/generics/a_bound_refused_call_with_a_fixed_result_hides_nothing.lin:26:14
    |
-26 |     for _step in total {}
-   |                  ^^^^^ a `for` walks what a `Sequence` says how to walk
+26 |     for _ in total {}
+   |              ^^^^^ a `for` walks what a `Sequence` says how to walk
 error[T-Bound]: `T` requires `Copyable`, and `Pair` does not have that capability
   --> tests/generics/a_bound_refused_call_with_a_fixed_result_hides_nothing.lin:28:19
    |

@@ -16,7 +16,7 @@ pub struct Range[T] {
 }
 
 // Accept any Equivalent value, so a call proves its argument's type is one.
-fn range_test_accepts_equivalent[T: Equivalent](_value: T) -> Bool {
+fn range_test_accepts_equivalent[T: Equivalent](_: T) -> Bool {
     true
 }
 

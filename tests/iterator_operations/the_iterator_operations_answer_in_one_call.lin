@@ -13,7 +13,7 @@ fn main() -> UInt8 {
             sum += t
             sum
         },
-    ).take(3).reduce(|sink _earlier, sink t| t).unwrap()
+    ).take(3).reduce(|sink _, sink t| t).unwrap()
     let product = (Int64(1)..=4).product()
     var answers: UInt8 = 0
     if total == 104 {

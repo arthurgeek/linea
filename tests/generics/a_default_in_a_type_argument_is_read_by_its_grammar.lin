@@ -10,12 +10,12 @@ struct P {
 }
 
 fn greet(n: Str = "];x;[", p: P = P { a = 1, b = 2 }) -> UInt8 {
-    let _n = n.length()
+    let _ = n.length()
     p.a + p.b
 }
 
 fn hail(n: Str = "]", p: P = P { a = 1, b = 2 }) -> UInt8 {
-    let _n = n.length()
+    let _ = n.length()
     p.a + p.b
 }
 

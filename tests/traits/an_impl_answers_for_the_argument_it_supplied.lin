@@ -15,7 +15,8 @@ trait Holds[T] {
 }
 
 impl Holds[UInt8] for Coins {
-    fn held(x: Self, _t: Int64) -> UInt8 {
+    fn held(x: Self, t: Int64) -> UInt8 {
+        let _ = borrow t
         x.count
     }
 }

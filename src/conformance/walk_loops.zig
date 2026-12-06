@@ -4,7 +4,7 @@
 //! answer alike: accepted or refused by the same rules, and where accepted,
 //! running to the same answer. The walk goes through the checker's and the
 //! ownership pass's rules for `for`; the loop goes through the rules for
-//! `loop`, `match`, `let` and the `next` call a reader would write by hand. A
+//! `while`, `match`, `let` and the `next` call a reader would write by hand. A
 //! rule that answers a walk one way and its loop another is one rule with two
 //! implementations, and this is the rewrite that sets them side by side on
 //! every program the corpus holds.
@@ -33,10 +33,10 @@ const held = "_walked";
 
 /// Which loop a walk is written out as.
 const Form = union(enum) {
-    /// `for x in xs`: `var h = Sequence.iterate(xs)`, then a `loop` asking
+    /// `for x in xs`: `var h = Sequence.iterate(xs)`, then a loop asking
     /// `Iterator.next(&h)` for each element until it answers `None`.
     sequence,
-    /// `for x in &it`: a `loop` asking `Iterator.next(&it)` for each element,
+    /// `for x in &it`: a loop asking `Iterator.next(&it)` for each element,
     /// with the iterator left with its owner. Carries the binding the
     /// iterator's place is rooted in.
     lent: BindingId,
@@ -283,22 +283,23 @@ const Writer = struct {
         self.written += 1;
         const w = &self.out.writer;
         switch (site.form) {
-            .sequence => {
-                try w.print("var {s}{d} = Sequence.iterate(", .{ held, n });
-                try self.part(f.callee);
-                // A Unit walk remains a statement even as an implicit test's
-                // tail. Bind the expanded loop's Unit so the test's Result
-                // expectation cannot flow into its bare break.
-                try w.print(")\n    let {s}{d}_done = loop {{ match Iterator.next(&{s}{d}) {{ ", .{ held, n, held, n });
-                try self.arm(f.args[0], f.args[1], n);
-                try w.writeAll(", None => { break }, } }");
-            },
-            .lent => {
-                try w.print("let {s}{d}_done = loop {{ match Iterator.next(&", .{ held, n });
-                try self.part(self.semantics.ast.unaryOperand(f.callee));
+            .sequence, .lent => {
+                if (site.form == .sequence) {
+                    try w.print("var {s}{d} = Sequence.iterate(", .{ held, n });
+                    try self.part(f.callee);
+                    try w.writeAll(")\n    ");
+                }
+                // Exhaustion via the loop condition also works in a defer,
+                // where the source cannot introduce a break.
+                try w.print("var {s}{d}_more = true\n    while {s}{d}_more {{ match Iterator.next(&", .{ held, n, held, n });
+                if (site.form == .sequence) {
+                    try w.print("{s}{d}", .{ held, n });
+                } else {
+                    try self.part(self.semantics.ast.unaryOperand(f.callee));
+                }
                 try w.writeAll(") { ");
                 try self.arm(f.args[0], f.args[1], n);
-                try w.writeAll(", None => { break }, } }");
+                try w.print(", None => {{ {s}{d}_more = false }}, }} }}", .{ held, n });
             },
             .array => |count| {
                 try w.print("let {s}{d} = ", .{ held, n });
@@ -459,18 +460,18 @@ test "slow: expanded tail walks retain implicit test success" {
     const source =
         \\test "sequence tail" {
         \\    for value in UInt64(0)..3 {
-        \\        let _value = value
+        \\        let _ = value
         \\    }
         \\}
         \\test "lent tail" {
         \\    var pending = UInt64(0)..3
         \\    for value in &pending {
-        \\        let _value = value
+        \\        let _ = value
         \\    }
         \\}
         \\fn ordinary() {
         \\    for value in UInt64(0)..3 {
-        \\        let _value = value
+        \\        let _ = value
         \\    }
         \\}
         \\fn main() -> UInt8 {
@@ -500,9 +501,27 @@ test "a lent walk is written out as the loop that calls next through the lend" {
         \\
     )).?;
 
-    try testing.expect(std.mem.indexOf(u8, got, "loop { match Iterator.next(&pending) { Some(x) =>") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "while _walked0_more { match Iterator.next(&pending) { Some(x) =>") != null);
     try testing.expect(std.mem.indexOf(u8, got, "Sequence.iterate") == null);
     try testing.expect(try checks(gpa, got));
+}
+
+test "iterator walk rewrites can finish within a defer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source =
+        \\fn main() -> UInt8 {
+        \\    defer {
+        \\        for value in UInt8(0)..3 { let _ = value }
+        \\        var pending = UInt8(0)..3
+        \\        for value in &pending { let _ = value }
+        \\    }
+        \\    0
+        \\}
+    ;
+    const rewritten = (try writeOutText(gpa, source)).?;
+    try testing.expect(try checks(gpa, rewritten));
 }
 
 test "a walk with a tuple binder is written out as a loop that takes the element apart" {
@@ -555,7 +574,7 @@ test "a lent walk whose body names its iterator is left alone" {
         \\    var total: UInt8 = 0
         \\    for x in &pending {
         \\        total += x
-        \\        let _seen = copy(pending)
+        \\        let _ = copy(pending)
         \\    }
         \\    total
         \\}

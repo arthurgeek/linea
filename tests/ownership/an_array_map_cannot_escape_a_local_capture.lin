@@ -8,7 +8,7 @@ struct Item { value: UInt8 }
 fn escape(items: [borrow Item; 1]) -> [borrow Item; 1] where carries(items) {
     let owner = Item { value = 7 }
     let selected = borrow owner
-    items.map([sink selected] |_value| copy(selected))
+    items.map([sink selected] |_| copy(selected))
 }
 
 fn main() -> UInt8 {

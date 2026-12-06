@@ -7,6 +7,7 @@ const lanes = @import("lane_functions.zig");
 const local_values = @import("../mir/local_values.zig");
 const affine = @import("../support/affine_accesses.zig");
 const induction = @import("lane_induction.zig");
+const address_bounds = @import("address_bounds.zig");
 const Allocator = std.mem.Allocator;
 pub const Reason = enum { unsupported_induction, unsupported_access, unsupported_control, unsupported_operation, opaque_call, dependency, numerical, observation_effect };
 pub const Refusal = struct { reason: Reason, instruction: mir.InstId };
@@ -47,25 +48,12 @@ pub const Access = struct {
     /// checked against the same nonempty extent used by the address.
     pub fn checkedIndex(self: Access, f: *const mir.Mir) ?Indexed {
         const indexed = self.indexed orelse return null;
-        if (self.writes or self.borrowed != null or self.origin != .readonly_parameter or self.bytes == 0 or
-            self.bytes > self.extent or @rem(self.extent, self.bytes) != 0 or
-            indexed.index.index() >= f.insts.len or indexed.check.index() >= f.insts.len or
-            f.typeOf(indexed.index) != .u64 or f.tagOf(indexed.check) != .check or
-            f.typeOf(indexed.check) != .bool_ or f.tagOf(self.address) != .field_addr) return null;
-        if (indexed.block.index() >= f.blocks.len or indexed.position < 4) return null;
+        if (self.writes or self.borrowed != null or self.origin != .readonly_parameter or
+            indexed.block.index() >= f.blocks.len) return null;
         const instructions = f.instsOf(indexed.block);
-        if (indexed.position >= instructions.len or instructions[indexed.position] != self.instruction or
-            instructions[indexed.position - 1] != self.address or instructions[indexed.position - 4] != indexed.check) return null;
-        const check = f.checkOf(indexed.check);
-        if (check.kind != .index_out_of_bounds or f.tagOf(check.value) != .cmp_lt or f.typeOf(check.value) != .bool_) return null;
-        const comparison = f.binaryOf(check.value);
-        if (comparison.lhs != indexed.index or f.tagOf(comparison.rhs) != .constant or f.typeOf(comparison.rhs) != .u64 or
-            f.constantOf(comparison.rhs) != self.extent / self.bytes) return null;
-        const offset = f.fieldAddrOf(self.address).offset;
-        if (instructions[indexed.position - 2] != offset or f.tagOf(offset) != .mul or f.typeOf(offset) != .u64) return null;
-        const scale = f.binaryOf(offset);
-        if (scale.lhs != indexed.index or f.tagOf(scale.rhs) != .constant or f.typeOf(scale.rhs) != .u64 or
-            f.constantOf(scale.rhs) != self.bytes) return null;
+        if (indexed.position >= instructions.len or instructions[indexed.position] != self.instruction) return null;
+        const checked = lanes.checkedArrayIndex(f, instructions, indexed.position, self.address, self.bytes, self.extent) orelse return null;
+        if (checked.index != indexed.index or checked.check != indexed.check) return null;
         return indexed;
     }
 
@@ -711,7 +699,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     }
                     return refused(&report, .unsupported_control, f.terminatorOf(block));
                 }
-                if (next != header and inside[next.index()] and cfg.rpo_index[next.index()] <= cfg.rpo_index[block.index()]) return refused(&report, .unsupported_control, f.terminatorOf(block));
+                if (next != header and inside[next.index()] and cfg.isBackwardEdge(block, next)) return refused(&report, .unsupported_control, f.terminatorOf(block));
             };
         }
         for (f.instsOf(block)) |id| {
@@ -938,7 +926,7 @@ pub fn analyze(gpa: Allocator, module: *const mir.Module, owner: mir.FunctionId,
                     if (base_tag != .addr_of and base_tag != .load) return refused(&report, .unsupported_access, address);
                     const storage = f.localOf(projection.base);
                     const ty = f.locals[storage.index()];
-                    const origin: Access.Origin = if (base_tag == .addr_of and storage.index() >= f.param_count and f.slotRoleOf(storage) == .value)
+                    const origin: Access.Origin = if (address_bounds.privateValueSlot(f, projection.base) != null)
                         .fresh_local
                     else if (base_tag == .load and storage.index() < f.param_count and f.slotRoleOf(storage) == .managed_address and !writes)
                         .readonly_parameter

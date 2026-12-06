@@ -35,6 +35,12 @@ pub const Facts = struct {
     pub fn reachable(self: *const Facts, block: BlockId) bool {
         return block.index() < self.rpo_index.len and self.rpo_index[block.index()] != none;
     }
+    /// Reports whether a CFG edge points backward or to itself in the
+    /// reachable reverse postorder. Callers pass blocks belonging to this CFG.
+    pub fn isBackwardEdge(self: *const Facts, from: BlockId, to: BlockId) bool {
+        const source = self.rpo_index[from.index()];
+        return source != none and self.rpo_index[to.index()] <= source;
+    }
     pub fn immediateDominator(self: *const Facts, block: BlockId) ?BlockId {
         return if (self.reachable(block)) BlockId.at(self.idom[block.index()]) else null;
     }
@@ -60,6 +66,32 @@ pub const Facts = struct {
     /// Parallel edges are separate entries, in the original intrusive order.
     pub fn predecessors(self: *const Facts, block: BlockId) Predecessors {
         return .{ .next_edge = if (self.reachable(block)) self.pred_first[block.index()] else none, .links = self.pred_next, .blocks = self.pred_block };
+    }
+
+    /// Topological ranks of reachable strongly connected components, indexed
+    /// by block. A strictly earlier rank cannot be revisited from a later one.
+    /// Reverse postorder supplies the starting order for the transpose walk.
+    pub fn componentRanks(self: *const Facts, gpa: std.mem.Allocator) ![]u32 {
+        const ranks = try gpa.alloc(u32, self.rpo_index.len);
+        errdefer gpa.free(ranks);
+        @memset(ranks, none);
+        var pending: std.ArrayList(BlockId) = .empty;
+        defer pending.deinit(gpa);
+        for (self.order, 0..) |root, index| {
+            if (ranks[root.index()] != none) continue;
+            const rank: u32 = @intCast(index);
+            ranks[root.index()] = rank;
+            try pending.append(gpa, root);
+            while (pending.pop()) |block| {
+                var incoming = self.predecessors(block);
+                while (incoming.next()) |previous| {
+                    if (ranks[previous.index()] != none) continue;
+                    ranks[previous.index()] = rank;
+                    try pending.append(gpa, previous);
+                }
+            }
+        }
+        return ranks;
     }
 
     /// Marks the union of natural loops for all reachable backedges to the
@@ -178,10 +210,10 @@ pub const Facts = struct {
         for (order) |b| {
             var p = self.pred_first[b.index()];
             while (p != none) : (p = pred_next[p]) {
-                const pb = pred_block[p];
-                if (self.rpo_index[pb] >= self.rpo_index[b.index()]) {
-                    if (self.cycle_edge == null) self.cycle_edge = .{ .from = BlockId.at(pb), .to = b };
-                    if (!self.dominatesByChain(b.index(), pb)) self.irreducible = true;
+                const pb = BlockId.at(pred_block[p]);
+                if (self.isBackwardEdge(pb, b)) {
+                    if (self.cycle_edge == null) self.cycle_edge = .{ .from = pb, .to = b };
+                    if (!self.dominatesByChain(b.index(), pb.index())) self.irreducible = true;
                 }
             }
         }
@@ -413,6 +445,7 @@ test "shared control flow preserves duplicate predecessor edges and excludes dea
         try std.testing.expect(flow.acyclic());
         try std.testing.expect(!flow.irreducible);
         try std.testing.expect(!flow.reachable(.at(2)));
+        try std.testing.expect(!flow.isBackwardEdge(.at(2), .at(2)));
         try std.testing.expect(flow.immediateDominator(.at(2)) == null);
         // Dominance is defined only between reachable blocks, including self.
         try std.testing.expect(!flow.dominates(.at(2), .at(2)));
@@ -440,7 +473,8 @@ test "shared control flow distinguishes reducible cycles from multiple entry cyc
             found = true;
         };
         try std.testing.expect(found);
-        try std.testing.expect(flow.reachable(edge.from) and flow.reachable(edge.to));
+        try std.testing.expect(flow.isBackwardEdge(edge.from, edge.to));
+        if (edge.from != edge.to) try std.testing.expect(!flow.isBackwardEdge(edge.to, edge.from));
     }
 }
 

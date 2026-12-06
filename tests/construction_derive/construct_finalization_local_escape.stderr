@@ -1,8 +1,8 @@
 error[N-Undefined]: undefined name `value`
-  --> tests/construction_derive/construct_finalization_local_escape.lin:20:32
+  --> tests/construction_derive/construct_finalization_local_escape.lin:20:25
    |
-20 |                 let _escaped = value
-   |                                ^^^^^ no binding with this name is in scope
+20 |                 let _ = value
+   |                         ^^^^^ no binding with this name is in scope
 error[N-Undefined]: undefined name `value`
   --> tests/construction_derive/construct_finalization_local_escape.lin:26:9
    |

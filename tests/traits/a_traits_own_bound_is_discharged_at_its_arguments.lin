@@ -19,7 +19,8 @@ impl Lookup[UInt64] for Board {
 }
 
 impl Fancy for Board {
-    fn tag(_self: Board) -> UInt8 {
+    fn tag(self: Board) -> UInt8 {
+        let _ = borrow self
         7
     }
 }

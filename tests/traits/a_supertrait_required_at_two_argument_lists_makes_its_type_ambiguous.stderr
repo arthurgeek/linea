@@ -1,35 +1,35 @@
 error[N-Ambiguous]: `T`'s bounds require `Lookup` at two argument lists, and each settles its own `Elem`
-  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:20:46
+  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:20:49
    |
-20 | fn _either[T: Fancy + Lookup[UInt8]](sink v: T.Elem) -> T.Elem {
-   |                                              ^^^^^^ bound it by one of them
+20 | pub fn either[T: Fancy + Lookup[UInt8]](sink v: T.Elem) -> T.Elem {
+   |                                                 ^^^^^^ bound it by one of them
 error[N-Ambiguous]: `T`'s bounds require `Lookup` at two argument lists, and each settles its own `Elem`
-  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:24:48
+  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:24:51
    |
-24 | fn _reversed[T: Lookup[UInt8] + Fancy](sink v: T.Elem) -> T.Elem {
-   |                                                ^^^^^^ bound it by one of them
+24 | pub fn reversed[T: Lookup[UInt8] + Fancy](sink v: T.Elem) -> T.Elem {
+   |                                                   ^^^^^^ bound it by one of them
 error[N-Ambiguous]: `T`'s bounds require `Lookup` at two argument lists, and each settles its own `Elem`
-  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:28:30
+  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:28:33
    |
-28 | fn _written_apart[T](sink v: T.Elem) -> T.Elem where T: Lookup[UInt8], T: Fancy {
-   |                              ^^^^^^ bound it by one of them
+28 | pub fn written_apart[T](sink v: T.Elem) -> T.Elem where T: Lookup[UInt8], T: Fancy {
+   |                                 ^^^^^^ bound it by one of them
 error[N-Ambiguous]: `Self`'s bounds require `Lookup` at two argument lists, and each settles its own `Elem`
   --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:17:28
    |
 17 |     fn pick(self: Self) -> Self.Elem
    |                            ^^^^^^^^^ require it at one argument list among the trait's supertraits
 error[N-Ambiguous]: `T`'s bounds require `Lookup` at two argument lists, and each settles its own `Elem`
-  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:20:57
+  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:20:60
    |
-20 | fn _either[T: Fancy + Lookup[UInt8]](sink v: T.Elem) -> T.Elem {
-   |                                                         ^^^^^^ bound it by one of them
+20 | pub fn either[T: Fancy + Lookup[UInt8]](sink v: T.Elem) -> T.Elem {
+   |                                                            ^^^^^^ bound it by one of them
 error[N-Ambiguous]: `T`'s bounds require `Lookup` at two argument lists, and each settles its own `Elem`
-  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:24:59
+  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:24:62
    |
-24 | fn _reversed[T: Lookup[UInt8] + Fancy](sink v: T.Elem) -> T.Elem {
-   |                                                           ^^^^^^ bound it by one of them
+24 | pub fn reversed[T: Lookup[UInt8] + Fancy](sink v: T.Elem) -> T.Elem {
+   |                                                              ^^^^^^ bound it by one of them
 error[N-Ambiguous]: `T`'s bounds require `Lookup` at two argument lists, and each settles its own `Elem`
-  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:28:41
+  --> tests/traits/a_supertrait_required_at_two_argument_lists_makes_its_type_ambiguous.lin:28:44
    |
-28 | fn _written_apart[T](sink v: T.Elem) -> T.Elem where T: Lookup[UInt8], T: Fancy {
-   |                                         ^^^^^^ bound it by one of them
+28 | pub fn written_apart[T](sink v: T.Elem) -> T.Elem where T: Lookup[UInt8], T: Fancy {
+   |                                            ^^^^^^ bound it by one of them

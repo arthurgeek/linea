@@ -7,7 +7,10 @@ fn difference(left: Float32, right: Float32) -> Float32 { left - right }
 struct CpuBody {}
 impl tensor.MapBody for CpuBody {
     type Element = Float32
-    fn call(_self: Self, value: Float32) -> Float32 { value * 2.0 }
+    fn call(self: Self, value: Float32) -> Float32 {
+        let _ = borrow self
+        value * 2.0
+    }
 }
 
 fn main() -> UInt8 {
@@ -36,5 +39,28 @@ fn main() -> UInt8 {
         Err(reason) => reason == .UnsupportedFunction,
         Ok(output) => { output.release(); false },
     }
-    if refused { 0 } else { 4 }
+    if !refused {
+        return 4
+    }
+    let factor = Float32(-2.0)
+    let pending = gpu.submit_map(input, tensor.uniform(scale, factor)).unwrap()
+    let dependent = pending.then_map(tensor.uniform(scale, 0.5)).unwrap()
+    defer let output = dependent.wait().unwrap()
+    defer let actual = gpu.download(output).unwrap()
+    for index in UInt64(0)..7 {
+        if actual[index].to_bits() != scale(scale(values[index], factor), 0.5).to_bits() {
+            return 5
+        }
+    }
+    match gpu.submit_map(input, CpuBody {}) {
+        Err(reason) => if reason == .UnsupportedFunction {
+            0
+        } else {
+            6
+        },
+        Ok(output) => {
+            output.release()
+            6
+        },
+    }
 }

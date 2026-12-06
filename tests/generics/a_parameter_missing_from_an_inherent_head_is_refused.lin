@@ -6,13 +6,13 @@ struct Shelf[I] {
 }
 
 impl[T, U] Shelf[Option[T]] {
-    fn _loose() -> UInt8 {
+    pub fn loose() -> UInt8 {
         1
     }
 }
 
 impl[P: Protocol] Shelf[P.Dual] {
-    fn _mirrored() -> UInt8 {
+    pub fn mirrored() -> UInt8 {
         2
     }
 }

@@ -17,7 +17,7 @@ template impl Zero where reflect.target: struct, reflect.components: Zero {
                 value
             },
             {
-                let _escaped = value
+                let _ = value
             },
         )
     }

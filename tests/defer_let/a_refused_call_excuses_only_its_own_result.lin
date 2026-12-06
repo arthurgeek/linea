@@ -18,7 +18,7 @@ fn keep[T: Owned](sink value: T) -> Box[T] {
 
 fn main() -> UInt8 {
     defer let s = "held".to_owned().unwrap()
-    let _kept = keep(s.view())
+    let _ = keep(s.view())
     defer let b2 = Box[Str] { item = s.view() }
     UInt8(b2.item.length())
 }

@@ -7,7 +7,9 @@ trait Lookup {
 default impl[T: Copyable] Lookup for T {
     type Query = T
 
-    fn matches(_self: T, _query: T) -> Bool {
+    fn matches(self: T, query: T) -> Bool {
+        let _ = borrow self
+        let _ = borrow query
         true
     }
 }

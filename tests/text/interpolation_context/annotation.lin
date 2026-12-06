@@ -1,4 +1,4 @@
 fn main() -> UInt8 {
-    let _text: Str = "hello {1}"
+    let _: Str = "hello {1}"
     0
 }

@@ -1,0 +1,7 @@
+error[O-Escapes]: a closure cannot store an observation in a place lent to it `inout`
+  --> tests/closure_captures/a_recurring_join_observation_cannot_escape_through_a_helper.lin:18:13
+   |
+18 |             keep(&saved, borrow numbers[0])
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ this stores an observation in the lent place
+   |
+   = help: the observation could outlive what it observes; store a value that observes nothing

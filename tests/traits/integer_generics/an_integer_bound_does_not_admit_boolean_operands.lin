@@ -1,4 +1,4 @@
-fn _converted[T: Integer]() -> T {
+pub fn converted[T: Integer]() -> T {
     T(true)
 }
 

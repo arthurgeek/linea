@@ -22,3 +22,7 @@ pub fn of_bytes(bytes: mem.Slice[UInt8]) -> UInt64 {
 pub fn has_address(text: Str) -> Bool {
     checksum_has_address(ffi.bytes(text)) != 0
 }
+
+pub fn of_words(words: mem.Slice[UInt32]) -> UInt64 {
+    checksum_sum(ffi.bytes_of(words), words.length() * 4)
+}

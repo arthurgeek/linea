@@ -14,7 +14,8 @@ struct Board {
 impl Lookup[[UInt8; 4]] for Board {
     type Elem = UInt8
 
-    fn at(_self: Board, i: [UInt8; 4]) -> UInt8 {
+    fn at(self: Board, i: [UInt8; 4]) -> UInt8 {
+        let _ = borrow self
         i[0]
     }
 }

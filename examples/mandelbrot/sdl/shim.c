@@ -9,6 +9,7 @@
 #include <string.h>
 
 enum { ONCE = 1, HEADLESS = 2 };
+enum { RENDER_CPU, RENDER_GPU, RENDER_SIMD, RENDER_SEQUENTIAL };
 
 static bool present(SDL_Renderer *renderer, SDL_Texture *texture) {
     return SDL_RenderClear(renderer) &&
@@ -19,7 +20,12 @@ static bool present(SDL_Renderer *renderer, SDL_Texture *texture) {
 static bool matches_frame(const SDL_Surface *surface, const uint8_t *pixels, size_t pitch) {
     const uint8_t *rendered = surface->pixels;
     for (int y = 0; y < surface->h; y++) {
-        if (memcmp(rendered, pixels, pitch) != 0) return false;
+        for (size_t byte = 0; byte < pitch; byte += sizeof(uint32_t)) {
+            uint32_t word;
+            memcpy(&word, pixels + byte, sizeof(word));
+            for (unsigned channel = 0; channel < 4; ++channel)
+                if (rendered[byte + channel] != (uint8_t)(word >> (8 * channel))) return false;
+        }
         rendered += (size_t)surface->pitch;
         pixels += pitch;
     }
@@ -27,8 +33,8 @@ static bool matches_frame(const SDL_Surface *surface, const uint8_t *pixels, siz
 }
 
 int32_t mandelbrot_sdl_show_rgba(const uint8_t *pixels, uint64_t length, uint64_t width, uint64_t height, uint8_t presentation) {
-    if ((presentation != ONCE && presentation != HEADLESS) || !pixels || !width || !height || width > INT_MAX / 4 || height > INT_MAX ||
-        length != width * height * 4) return 2;
+    if ((presentation != ONCE && presentation != HEADLESS) || !pixels || !width || !height || width > INT_MAX / 4 ||
+        height > INT_MAX || length != width * height * 4) return 2;
 
     const bool headless = presentation == HEADLESS;
     if (!headless) {
@@ -57,7 +63,7 @@ int32_t mandelbrot_sdl_show_rgba(const uint8_t *pixels, uint64_t length, uint64_
     }
 
     if (ok) {
-        texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC,
+        texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC,
                                     (int)width, (int)height);
         ok = texture && SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE) &&
              SDL_UpdateTexture(texture, NULL, pixels, (int)(width * 4)) &&
@@ -193,7 +199,7 @@ int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t len
     const bool resized = !view->texture || width != view->texture_width || height != view->texture_height;
     uint64_t upload_started = SDL_GetTicksNS();
     if (resized) {
-        SDL_Texture *texture = SDL_CreateTexture(view->renderer, SDL_PIXELFORMAT_RGBA32,
+        SDL_Texture *texture = SDL_CreateTexture(view->renderer, SDL_PIXELFORMAT_ABGR8888,
                                                 SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
         if (!texture) return 2;
         if (!SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE) ||
@@ -212,7 +218,7 @@ int32_t mandelbrot_sdl_draw(uint64_t handle, const uint8_t *pixels, uint64_t len
 
     uint64_t upload_ns = SDL_GetTicksNS() - upload_started;
     char renderer[64];
-    if (mode == 1 || mode == 3) {
+    if (mode == RENDER_GPU || mode == RENDER_SEQUENTIAL) {
         SDL_snprintf(renderer, sizeof(renderer), "%s", modes[mode]);
     } else {
         SDL_snprintf(renderer, sizeof(renderer), "%s | up to %" PRIu64 " workers", modes[mode], worker_limit);

@@ -1,8 +1,8 @@
 error[T-Bound]: `Label` declares `T` as a type, and `3` is a length
- --> tests/generics/length/a_trait_argument_is_a_type.lin:8:19
+ --> tests/generics/length/a_trait_argument_is_a_type.lin:8:28
   |
-8 | fn _read[R: Label[3]](_reader: R) {}
-  |                   ^ this is a length
+8 | pub fn read_label[R: Label[3]](_: R) {}
+  |                            ^ this is a length
 error[T-Bound]: `Label` declares `T` as a type, and `2` is a length
  --> tests/generics/length/a_trait_argument_is_a_type.lin:6:12
   |

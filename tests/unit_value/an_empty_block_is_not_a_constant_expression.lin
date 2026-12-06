@@ -2,7 +2,7 @@
 // is run. The unit constant is written `()`.
 let nothing: () = {}
 
-fn settle(_value: () = nothing) -> UInt8 {
+fn settle(_: () = nothing) -> UInt8 {
     0
 }
 

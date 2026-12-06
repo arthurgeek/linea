@@ -25,7 +25,8 @@ impl Holds[UInt8] for Coins {
 impl Holds[Bool] for Coins {
     type Item = Bool
 
-    fn of(_x: Self, t: Bool) -> Self.Item {
+    fn of(x: Self, t: Bool) -> Self.Item {
+        let _ = borrow x
         t
     }
 }

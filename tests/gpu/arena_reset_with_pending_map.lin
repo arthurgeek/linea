@@ -1,0 +1,17 @@
+import std.gpu
+
+fn twice(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    defer var arena = gpu.Arena.open(device, 65536).unwrap()
+    let values = [Float32(1.0)]
+    let input = arena.handle().upload(values.as_slice(), [values.length()]).unwrap()
+    let first = gpu.submit_map(input, twice).unwrap()
+    let dependent = first.then_map(Float32.to_bits).unwrap()
+    &arena.reset().unwrap()
+    dependent.release()
+    0
+}

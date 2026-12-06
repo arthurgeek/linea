@@ -1,0 +1,117 @@
+import std.io
+import std.mem
+import std.task
+
+fn range_work(inout range: mem.View[UInt32], first: UInt64) -> (UInt64, UInt64) {
+    for i in UInt64(0)..range.length() {
+        range[i] += UInt32(first + i + 1)
+    }
+    (first + 1, 10)
+}
+
+fn combine(sink left: (UInt64, UInt64), sink right: (UInt64, UInt64)) -> (UInt64, UInt64) {
+    (left.0 * right.1 + right.0, left.1 * right.1)
+}
+
+fn evaluate[A: mem.Allocator + Shareable](allocator: A, costs: mem.Slice[UInt64], on: io.Io, minimum: UInt64 = 1) -> UInt64 {
+    defer var words = mem.Vec.filled(8, UInt32(0)).unwrap()
+    var answer = UInt64(0)
+    var call = inout [read allocator, read costs, on, minimum, inout answer] |inout full: mem.View[UInt32], inout _: mem.View[UInt32]| {
+        let (actual, _) = task.reduce_view_costed_in(allocator, &full, 1, costs, range_work, combine, minimum_units_per_worker: minimum, policy: .Threads(4), on: on).unwrap()
+        answer = actual
+    }
+    &words.split(8, &call)
+    if words.as_slice() != [UInt32(1), 2, 3, 4, 5, 6, 7, 8].as_slice() {
+        panic("view did not write each element exactly once")
+    }
+    answer
+}
+
+// Four leaves start at units 0, 1, 2 and 3. Combining a balanced pair
+// on each side yields 154, while a left fold would yield 1234.
+fn reduction_tree[A: mem.Allocator + Shareable](allocator: A, on: io.Io) -> UInt64 {
+    defer var words = mem.Vec.filled(8, UInt32(0)).unwrap()
+    let costs = [UInt64(8), 8, 8, 8, 1, 1, 1, 1]
+    var answer = UInt64(0)
+    var call = inout [read allocator, read costs, on, inout answer] |inout full: mem.View[UInt32], inout _: mem.View[UInt32]| {
+        let result = task.reduce_view_costed_in(
+            allocator,
+            &full,
+            1,
+            costs.as_slice(),
+            |inout range: mem.View[UInt32], first: UInt64| -> UInt64 {
+                let (start, _) = range_work(&range, first)
+                start
+            },
+            |sink left: UInt64, sink right: UInt64| left * 10 + right,
+            policy: .Threads(4),
+            on: on,
+        ).unwrap()
+        answer = result
+    }
+    &words.split(8, &call)
+    if words.as_slice() != [UInt32(1), 2, 3, 4, 5, 6, 7, 8].as_slice() {
+        panic("the reduction lost or repeated a range")
+    }
+    answer
+}
+
+fn main() -> UInt8 {
+    let on = io.Loop.open(carriers: 4).unwrap()
+    defer let log = mem.SharedTestAllocator.open(mem.system()).unwrap()
+    let hot = [UInt64(8), 8, 8, 8, 1, 1, 1, 1]
+    if evaluate(log.handle(), hot.as_slice(), on) != 1234 {
+        return 1
+    }
+    if log.attempts() != 4 || !log.all_disposed() {
+        return 2
+    }
+    log.fail_at(.Some(7))
+    if evaluate(log.handle(), hot.as_slice(), on) != 1234 || log.attempts() != 8 || !log.all_disposed() {
+        return 3
+    }
+    let zeroes = [UInt64(0), 0, 0, 0, 0, 0, 0, 0]
+    let flat = [UInt64.max, UInt64.max, UInt64.max, UInt64.max, UInt64.max, UInt64.max, UInt64.max, UInt64.max]
+    if evaluate(log.handle(), zeroes.as_slice(), on) != 1357 || evaluate(log.handle(), flat.as_slice(), on) != 1357 {
+        return 4
+    }
+    if log.attempts() != 14 || !log.all_disposed() {
+        return 5
+    }
+    if evaluate(mem.system(), hot.as_slice(), on, minimum: 2) != 1357 {
+        return 6
+    }
+    let maximum = [UInt64.max - 7, 1, 1, 1, 1, 1, 1, 1]
+    if evaluate(mem.system(), maximum.as_slice(), on) != 1234 {
+        return 7
+    }
+    let overflowing = [UInt64.max, 1, 0, 0, 0, 0, 0, 0]
+    if evaluate(mem.system(), overflowing.as_slice(), on) != 1357 {
+        return 8
+    }
+    defer let refused_plan = mem.SharedTestAllocator.open(mem.system(), fail_at: .Some(1)).unwrap()
+    if evaluate(refused_plan.handle(), hot.as_slice(), on) != 1357 {
+        return 9
+    }
+    if refused_plan.attempts() != 4 || !refused_plan.all_disposed() {
+        return 10
+    }
+    // Nearest-prefix cuts would leave the last worker four estimated
+    // units of work. The equally sized ranges leave at most three.
+    let late_cost = [UInt64(1), 1, 1, 1, 1, 2, 1, 1]
+    if evaluate(mem.system(), late_cost.as_slice(), on) != 1357 {
+        return 11
+    }
+    // The third target is 10.5: a prefix of 12 is closer than a prefix of 8.
+    let fractional = [UInt64(4), 4, 0, 4, 1, 1, 0, 0]
+    let scale = UInt64.max / 14
+    let scaled = [4 * scale, 4 * scale, 0, 4 * scale, scale, scale, 0, 0]
+    if evaluate(mem.system(), fractional.as_slice(), on) != 1235 || evaluate(mem.system(), scaled.as_slice(), on) != 1235 {
+        return 12
+    }
+    defer let refused_worker = mem.SharedTestAllocator.open(mem.system(), fail_at: .Some(2)).unwrap()
+    if reduction_tree(mem.system(), on) != 154 || reduction_tree(refused_worker.handle(), on) != 154 || !refused_worker.all_disposed() {
+        return 13
+    }
+    0
+}

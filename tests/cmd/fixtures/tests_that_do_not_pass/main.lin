@@ -42,32 +42,32 @@ fn runtime_zero() -> UInt64 {
 
 test trap "a conversion out of range is expected" -> Result[(), IoError] {
     io.eprintln("before the expected trap")
-    let _n = UInt8(runtime_zero() + 300)
+    let _ = UInt8(runtime_zero() + 300)
     return .Ok({})
 }
 
 test trap "an integer overflow is expected" -> Result[(), IoError] {
     let zero = UInt8(runtime_zero())
-    let _underflow = zero - 1
+    let _ = zero - 1
     return .Ok({})
 }
 
 test trap "division by a runtime zero is expected" -> Result[(), IoError] {
-    let _quotient = UInt64(10) / runtime_zero()
+    let _ = UInt64(10) / runtime_zero()
     return .Ok({})
 }
 
 test trap "an index out of bounds is expected" -> Result[(), IoError] {
     let values: [UInt8; 3] = [1, 2, 3]
     let index = UInt8(runtime_zero() + 3)
-    let _value = values[index]
+    let _ = values[index]
     return .Ok({})
 }
 
 test trap "a nan conversion is expected" -> Result[(), IoError] {
     let zero = Float64(runtime_zero())
     let nan = zero / zero
-    let _number = Int64(nan)
+    let _ = Int64(nan)
     return .Ok({})
 }
 

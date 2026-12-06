@@ -1,9 +1,9 @@
 trait Make[A] {
-    fn make(_input: A) -> Self where carries()
+    fn make(_: A) -> Self where carries()
 }
 
 impl[A] Make[A] for Bool {
-    fn make(_input: A) -> Bool where carries() {
+    fn make(_: A) -> Bool where carries() {
         true
     }
 }

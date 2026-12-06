@@ -9,7 +9,7 @@ use session.Send
 fn main() -> UInt8 {
     var simulation = io.Simulation.open(seed: 42).unwrap()
     let inherited = &simulation.run(
-        |inout _world| {
+        |inout _| {
             let body = sink [] |sink me: Chan[Send[io.Io, End]]| {
                 me.send(io.current()).close()
             }

@@ -1,4 +1,4 @@
-fn pair[A = UInt8, B = UInt16](_a: A = 1, _b: B = 2) -> UInt8 {
+fn pair[A = UInt8, B = UInt16](_: A = 1, _: B = 2) -> UInt8 {
     0
 }
 

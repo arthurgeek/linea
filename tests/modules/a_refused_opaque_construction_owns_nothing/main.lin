@@ -6,8 +6,8 @@ import box
 use box.Ticket
 
 fn main() -> UInt8 {
-    let _forged: Ticket = .{ seat = 3 }
-    let _written = Ticket { seat = 4 }
+    let _: Ticket = .{ seat = 3 }
+    let _ = Ticket { seat = 4 }
     let real = Ticket.issue(5)
     real.redeem()
 }

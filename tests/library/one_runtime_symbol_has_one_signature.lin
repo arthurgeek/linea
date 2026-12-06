@@ -6,7 +6,7 @@ import std.time
 extern fn linea_clock_sleep(nanoseconds: Int64) -> Int64
 
 fn main() -> UInt8 {
-    let _now = time.Instant.now()
-    let _slept = linea_clock_sleep(0)
+    let _ = time.Instant.now()
+    let _ = linea_clock_sleep(0)
     0
 }

@@ -51,7 +51,7 @@ fn main() -> UInt8 {
             testing.assert_eq(values.length(), UInt64(5), "token length changed")?
             defer var units: mem.Vec[(), testing.TestHandle[mem.SystemAllocator]] = mem.Vec.new_in(allocator)
             testing.allocated(&units.reserve(4), "unit reserve refused")?
-            for _index in UInt64(0)..5 {
+            for _ in UInt64(0)..5 {
                 match &units.push(()) {
                     Ok(_) => {},
                     Err(_) => return .Err(testing.refused("unit growth refused")),

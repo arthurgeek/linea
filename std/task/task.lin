@@ -76,7 +76,7 @@ test "a failed preparation settles to its reason" {
     // No address space maps a stack of four exbibytes.
     let reason = match prepare_in(mem.system(), body, stack: 4611686018427387904) {
         Ok(slot) => {
-            let _unrun = slot.cancel()
+            let _ = slot.cancel()
             PrepareError.Allocation
         },
         Err(failure) => release.Settle.settle(failure),
@@ -100,7 +100,7 @@ extern fn linea_task_start(task: UInt64, entry: fn(endpoint: UInt64, at: UInt64,
 
 // What a task runs: move the body out of the bytes at `at`, which
 // name its type, and call it with the task's end of the session.
-fn run_body[P: Protocol, F: sink fn(sink me: Chan[P])](endpoint: UInt64, at: Address[F], _len: UInt64) {
+fn run_body[P: Protocol, F: sink fn(sink me: Chan[P])](endpoint: UInt64, at: Address[F], _: UInt64) {
     let body: F = mem.take_kept_body(at)
     body(Chan.opened(endpoint))
 }
@@ -158,7 +158,7 @@ test "a refused allocation hands the body back" {
     // The body came back from a preparation through the log's allocator, so
     // it is dropped here, before the log; a body handed back runs again in
     // the test below.
-    let _returned = returned
+    let _ = returned
     log.release()
     testing.assert(refused, "a refused allocation was not reported as one")?
     testing.assert(settled, "a refused preparation kept an allocation")?
@@ -277,7 +277,7 @@ impl[P: Protocol, F: sink fn(sink me: Chan[P]), A: Allocator] Slot[P, F, A] {
         }
         let attempts = log.attempts()
         let settled = log.all_disposed()
-        let _returned = returned
+        let _ = returned
         log.release()
         testing.assert_eq(attempts, 1, "preparing did not acquire the body's bytes")?
         testing.assert(settled, "cancelling kept the body's bytes")?
@@ -310,6 +310,197 @@ impl Policy {
             Threads(max) => max,
         }
     }
+}
+
+@copyable
+struct ViewReduction {
+    unit_width: UInt64,
+    stack: UInt64,
+    on: core.Io,
+}
+
+trait ViewCuts {
+    fn left_length(self: Self, first_unit: UInt64, units: UInt64, workers: UInt64, left_workers: UInt64) -> UInt64
+
+    fn suffix(self: Self, left_workers: UInt64) -> Self where carries(self)
+}
+
+@copyable
+struct EvenViewCuts {}
+
+impl ViewCuts for EvenViewCuts {
+    fn left_length(self: Self, first_unit: UInt64, units: UInt64, workers: UInt64, left_workers: UInt64) -> UInt64 {
+        let _ = (copy(self), first_unit)
+        let extra = units % workers
+        let left_extra = if extra < left_workers {
+            extra
+        } else {
+            left_workers
+        }
+        (units / workers) * left_workers + left_extra
+    }
+
+    fn suffix(self: Self, left_workers: UInt64) -> Self {
+        let _ = left_workers
+        copy(self)
+    }
+}
+
+// Run work once per contiguous range of a mutable view. A logical unit is
+// unit_width elements, such as a row; work receives the first unit's index
+// and a view whose length is a whole number of units. Ranges have equal
+// numbers of units to within one, with extra units in the earlier ranges.
+// minimum_units_per_worker lets a caller require enough work for a task to
+// pay for its preparation. One range runs on the caller; at most one
+// worker is started for each other range. Automatic selection also
+// accounts for the carriers on the task's Io.
+//
+// Combine the owned answers in range order, with the left answer first at
+// each step. For the same answer at different worker limits, work and combine
+// must agree on how concatenating ranges combines their results.
+// A failed preparation runs its ranges on the caller, with the same
+// partition and reduction. Every task is joined before the view is returned.
+// Empty views call neither function and answer None. Zero widths, minimums,
+// or worker limits, and views with a partial last unit, are errors.
+pub fn reduce_view[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view: mem.View[T], first_unit: UInt64) -> R, J: Shareable + fn(sink left: R, sink right: R) -> R](inout view: mem.View[T], unit_width: UInt64, work: F, combine: J, minimum_units_per_worker: UInt64 = 1, policy: Policy = .Automatic, on: core.Io = core.inherited) -> Option[R] {
+    reduce_view_in(mem.system(), &view, unit_width, work, combine, minimum_units_per_worker, policy, on)
+}
+
+// Reduce a view as reduce_view does, taking worker bodies from allocator.
+// A subtree can prepare its worker while another subtree prepares its own.
+pub fn reduce_view_in[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view: mem.View[T], first_unit: UInt64) -> R, J: Shareable + fn(sink left: R, sink right: R) -> R, A: Allocator + Shareable](allocator: A, inout view: mem.View[T], unit_width: UInt64, work: F, combine: J, minimum_units_per_worker: UInt64 = 1, policy: Policy = .Automatic, on: core.Io = core.inherited) -> Option[R] {
+    let (units, workers) = view_reduction_size(view.length(), unit_width, minimum_units_per_worker, policy, on)
+    let plan = ViewReduction { unit_width, stack = default_stack_bytes, on = copy(on) }
+    reduce_view_even(allocator, &view, work, combine, plan, units, workers)
+}
+
+fn view_reduction_size(length: UInt64, unit_width: UInt64, minimum: UInt64, policy: Policy, on: core.Io) -> (UInt64, UInt64) {
+    let limit = policy.worker_limit()
+    if unit_width == 0 || minimum == 0 || limit == 0 {
+        panic("task.reduce_view: width, minimum units and worker limit must be positive")
+    }
+    if length % unit_width != 0 {
+        panic("task.reduce_view: the view has a partial logical unit")
+    }
+    let units = length / unit_width
+    let affordable = units / minimum
+    let lanes = if affordable > 1 && limit > 1 && policy == .Automatic {
+        on.traversal_lanes()
+    } else {
+        UInt64(0)
+    }
+    let max_workers = if lanes != 0 && lanes < limit {
+        lanes
+    } else {
+        limit
+    }
+    let workers = if affordable == 0 {
+        UInt64(1)
+    } else if affordable < max_workers {
+        affordable
+    } else {
+        max_workers
+    }
+    (units, workers)
+}
+
+fn reduce_view_even[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view: mem.View[T], first_unit: UInt64) -> R, J: Shareable + fn(sink left: R, sink right: R) -> R, A: Allocator + Shareable](allocator: A, inout view: mem.View[T], work: F, combine: J, plan: ViewReduction, units: UInt64, workers: UInt64) -> Option[R] {
+    if units == 0 {
+        return .None
+    }
+    .Some(reduce_view_parts(allocator, &view, work, combine, plan, EvenViewCuts {}, 0, units, workers, true))
+}
+
+fn reduce_view_parts[T: Owned + Shareable, R: Owned, F: Shareable + fn(inout view: mem.View[T], first_unit: UInt64) -> R, J: Shareable + fn(sink left: R, sink right: R) -> R, A: Allocator + Shareable, P: ViewCuts + Copyable + Shareable](allocator: A, inout view: mem.View[T], work: F, combine: J, plan: ViewReduction, cuts: P, first_unit: UInt64, units: UInt64, workers: UInt64, prepare_workers: Bool) -> R {
+    if workers == 1 {
+        return work(&view, first_unit)
+    }
+    let left_workers = workers / 2
+    let right_workers = workers - left_workers
+    let left_units = cuts.left_length(first_unit, units, workers, left_workers)
+    let right_units = units - left_units
+    let right_first = first_unit + left_units
+    var answer: Option[R] = .None
+    var split = inout [inout answer, read allocator, read work, read combine, plan, sink cuts = copy(cuts), first_unit, left_units, left_workers, right_first, right_units, right_workers, prepare_workers] |inout left: mem.View[T], inout right: mem.View[T]| {
+        let right_cuts = cuts.suffix(left_workers)
+        if prepare_workers {
+            let worker = start_in(
+                allocator,
+                sink [inout left, read allocator, read work, read combine, plan, sink cuts = copy(cuts), first_unit, left_units, left_workers] |sink me: Chan[Send[R, End]]| {
+                    me.send(reduce_view_parts[T, R, F, J, A, P](allocator, &left, work, combine, plan, cuts, first_unit, left_units, left_workers, true)).close()
+                },
+                stack: plan.stack,
+                on: plan.on,
+            )
+            match worker {
+                Ok(handle) => {
+                    let last = reduce_view_parts[T, R, F, J, A, P](allocator, &right, work, combine, plan, right_cuts, right_first, right_units, right_workers, true)
+                    let first = handle.join_result()
+                    put_back(&answer, combine(first, last))
+                    return
+                },
+                Err(_) => {},
+            }
+        }
+        let first = reduce_view_parts[T, R, F, J, A, P](allocator, &left, work, combine, plan, cuts, first_unit, left_units, left_workers, false)
+        let last = reduce_view_parts[T, R, F, J, A, P](allocator, &right, work, combine, plan, right_cuts, right_first, right_units, right_workers, false)
+        put_back(&answer, combine(first, last))
+    }
+    &view.split(left_units * plan.unit_width, &split)
+    match answer {
+        Some(result) => result,
+        None => panic("task.reduce_view: a range did not answer"),
+    }
+}
+
+test "a refused view worker preserves every planned range and its reduction order" {
+    defer var words = mem.Vec.filled(14, UInt32(0)).unwrap()
+    let plan = ViewReduction { unit_width = 2, stack = 4611686018427387904, on = core.inherited }
+    var order = UInt64(0)
+    var run = inout [inout order, plan] |inout view: mem.View[UInt32], inout _: mem.View[UInt32]| {
+        let work = |inout lane: mem.View[UInt32], first: UInt64| -> (UInt64, UInt64) {
+            for at in UInt64(0)..lane.length() {
+                lane[at] += UInt32(first * 2 + at + 1)
+            }
+            (first + 1, 10)
+        }
+        let combine = |sink left: (UInt64, UInt64), sink right: (UInt64, UInt64)| -> (UInt64, UInt64) {
+            (left.0 * right.1 + right.0, left.1 * right.1)
+        }
+        let (actual, _) = reduce_view_parts(mem.system(), &view, work, combine, plan, EvenViewCuts {}, 0, 7, 3, true)
+        order = actual
+    }
+    &words.split(14, &run)
+    testing.assert_eq(order, 146, "a preparation refusal changed the range order")?
+    let expected = [UInt32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    testing.assert(words.as_slice() == expected.as_slice(), "a refused worker lost or repeated work")?
+}
+
+@(linear, unshareable)
+struct ViewWorkerResult {
+    order: UInt64,
+}
+
+test "a view worker moves an unshareable result when it joins" {
+    defer var words = mem.Vec.filled(2, UInt32(0)).unwrap()
+    let on = core.Loop.open(carriers: 1).unwrap()
+    var order = UInt64(0)
+    var run = inout [inout order, on] |inout view: mem.View[UInt32], inout _: mem.View[UInt32]| {
+        let work = |inout lane: mem.View[UInt32], first: UInt64| -> ViewWorkerResult {
+            lane[0] = UInt32(first + 1)
+            .{ order = first + 1 }
+        }
+        let combine = |sink left: ViewWorkerResult, sink right: ViewWorkerResult| -> ViewWorkerResult {
+            let ViewWorkerResult { order: first } = left
+            let ViewWorkerResult { order: last } = right
+            .{ order = 10 * first + last }
+        }
+        let ViewWorkerResult { order: actual } = reduce_view(&view, 1, work, combine, policy: .Threads(2), on: on).unwrap()
+        order = actual
+    }
+    &words.split(2, &run)
+    testing.assert_eq(order, 12, "joining a worker changed the reduction order")?
+    testing.assert(words.as_slice() == [UInt32(1), 2].as_slice(), "joining a worker did not restore the split view")?
 }
 
 // Order says when a lazy map yields each result. `.Input` yields them in the
@@ -996,7 +1187,7 @@ where I.Item: Owned {
                             Err(_) => panic("the names of a lazy map's wait set slots could not grow"),
                         }
                     }
-                    let _free = mem.exchange(&me.waiting[watched], spot)
+                    let _ = mem.exchange(&me.waiting[watched], spot)
                 }
                 let entry: Busy[I, R, A] = .{ worker = waiting, chunk = number }
                 put_back(&me.busy[spot], entry)
@@ -1597,7 +1788,7 @@ fn count_reached(client: Client[UInt64], count: UInt64) -> Bool {
 fn with_errands[R: Owned, F: sink fn(sink errands: mem.Vec[Chan[Recv[UInt64, Send[(), End]]], mem.SystemAllocator]) -> R](waits: mem.Slice[UInt64], sink run: F) -> R {
     let counter = own(UInt64(0)).unwrap()
     let answer = relayed(counter.client(), waits, mem.Vec.new(), run)
-    let _ran = counter.close()
+    let _ = counter.close()
     answer
 }
 
@@ -1763,7 +1954,7 @@ test "a slow item fills the window and the places wrap" {
             }
             var left = UInt64(0)
             for errand in &rest {
-                let _number = run_errand(errand)
+                let _ = run_errand(errand)
                 left += 1
             }
             rest.finish().unwrap()

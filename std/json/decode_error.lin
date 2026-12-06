@@ -115,7 +115,8 @@ pub enum DecodeError[A: Allocator = mem.SystemAllocator] {
 
 // `?` turns a refused allocation into `DecodeError.Allocation`.
 impl[A: Allocator] From[mem.Oom] for DecodeError[A] {
-    fn from(sink _source: mem.Oom) -> DecodeError[A] {
+    fn from(sink source: mem.Oom) -> DecodeError[A] {
+        let _ = borrow source
         .Allocation
     }
 }

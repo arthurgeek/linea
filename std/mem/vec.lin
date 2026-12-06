@@ -101,7 +101,8 @@ struct VecTestAllocator {
 impl Allocator for VecTestAllocator {
     type Obligation = SystemAllocation
 
-    fn reclaims(_self: Self) -> Bool {
+    fn reclaims(self: Self) -> Bool {
+        let _ = borrow self
         true
     }
 
@@ -154,7 +155,7 @@ fn vec_generated_element(index: UInt64) -> VecGeneratedElement {
 }
 
 // Panic when called, for constructors that must not run their initializer.
-fn vec_initializer_must_not_run(_index: UInt64) -> UInt64 {
+fn vec_initializer_must_not_run(_: UInt64) -> UInt64 {
     panic("initializer ran without a nonempty allocation")
 }
 
@@ -217,7 +218,7 @@ impl core.Reader for VecTestSource {
 // Return allocated backing, including initialized bytes beyond Vec.len.
 // A vector that has never allocated has no buffer to return.
 internal fn vector_into_buffer[A: Allocator](sink bytes: Vec[UInt8, A]) -> Option[Buffer[A]] where carries(.Some: bytes) {
-    let Vec { storage, len: _length } = bytes
+    let Vec { storage, len: _ } = bytes
     storage.into_buffer()
 }
 
@@ -339,7 +340,7 @@ impl[T] Vec[T, SystemAllocator] {
         }
         match pending.finish() {
             Ok(_) => {},
-            Err(_returned) => panic("draining generated elements left some behind"),
+            Err(_) => panic("draining generated elements left some behind"),
         }
         testing.assert(intact, "generated linear elements were lost or reordered")?
     }
@@ -350,7 +351,7 @@ impl[T] Vec[T, SystemAllocator] {
             Vec.from_fn(
                 count: 3,
                 initializer: [source] |index| {
-                    let _position = index
+                    let _ = index
                     borrow source
                 },
             ).unwrap()
@@ -362,7 +363,7 @@ impl[T] Vec[T, SystemAllocator] {
         }
         match pending.finish() {
             Ok(_) => {},
-            Err(_returned) => panic("draining borrowed records left some behind"),
+            Err(_) => panic("draining borrowed records left some behind"),
         }
         let VecGeneratedElement { index } = source
         testing.assert(intact, "vector construction lost the record borrowed from its callback")?
@@ -552,7 +553,7 @@ impl[T, A: Allocator] Vec[T, A] {
         }
         match pending.finish() {
             Ok(_) => {},
-            Err(_returned) => panic("draining generated elements left some behind"),
+            Err(_) => panic("draining generated elements left some behind"),
         }
         let { seed: VecGeneratedElement { index: seed_index }, calls } = initializer.into_captures()
         testing.assert(intact, "mutable vector initializer lost state or changed index order")?
@@ -1238,7 +1239,7 @@ impl[T: Copyable] Vec[T, SystemAllocator] {
         }
         match pending.finish() {
             Ok(_) => {},
-            Err(_returned) => panic("draining repeated observations left some behind"),
+            Err(_) => panic("draining repeated observations left some behind"),
         }
         testing.assert(intact, "filled observation lost its referent")?
     }
@@ -1407,11 +1408,15 @@ test "vec release disposes backing once after its elements" {
 fn release_from[T: Release, A: Allocator](inout storage: Storage[T, A], kept: UInt64, length: UInt64) {
     let shape: SlotType[T] = .Type
     let stride = slot_stride(shape)
+    let empty = slot_release_is_empty(shape, Release.release)
     var remaining = length
     while remaining > kept {
         remaining = remaining - 1
         let element: T = slot_take(&storage, remaining * stride)
-        element.release()
+        Release.release(element)
+        if empty {
+            break
+        }
     }
 }
 

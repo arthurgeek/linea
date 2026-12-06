@@ -7,7 +7,7 @@ fn ;main() -> UInt8 {
     Crate;;Weighed.total[Bool](Crate { kilos = 1 }, true, 1)
 }
 
-fn Crate;;Weighed.total[Bool](self: Crate, _tag: Bool, n: UInt8) -> UInt8 {
+fn Crate;;Weighed.total[Bool](self: Crate, _: Bool, n: UInt8) -> UInt8 {
     let scaled = [self] |m: UInt8| {
         let step = [self] |k: UInt8| self.weight() + k
         twice(step, m) + step(m)

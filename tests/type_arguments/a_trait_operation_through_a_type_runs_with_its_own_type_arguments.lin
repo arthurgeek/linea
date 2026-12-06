@@ -2,7 +2,7 @@
 // operation's own type arguments, and the call runs the implementation for
 // the type before the dot: `Crate.packed[UInt8](7)` packs one crate.
 trait Pack {
-    fn packed[T](_item: T) -> Self
+    fn packed[T](_: T) -> Self
 }
 
 struct Crate {
@@ -10,7 +10,7 @@ struct Crate {
 }
 
 impl Pack for Crate {
-    fn packed[T](_item: T) -> Crate {
+    fn packed[T](_: T) -> Crate {
         .{ items = 1 }
     }
 }

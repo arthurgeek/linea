@@ -5,9 +5,9 @@ import std.http
 
 fn main() -> UInt8 {
     var router = http.Router.new()
-    let _registered = &router.route_raw(
+    let _ = &router.route_raw(
         "GET /hits",
-        inout [sink hits = UInt64(0)] |inout _, request, inout _incoming| {
+        inout [sink hits = UInt64(0)] |inout _, request, inout _| {
             hits += 1
             http.text(request, "{hits} hits")
         },

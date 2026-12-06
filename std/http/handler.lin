@@ -26,7 +26,8 @@ pub trait Handler[S, P: Allocator] {
 }
 
 impl[P: Allocator] Handler[(), P] for fn(request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
-    fn serve_http(inout self: Self, inout _state: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn serve_http(inout self: Self, inout state: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
         self(request, &body)
     }
 }
@@ -114,7 +115,8 @@ test "a handler is made as itself and a result as what it holds" {
     .Ok(())
 }
 
-fn greeting[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn greeting[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     text(request, "hello")
 }
 

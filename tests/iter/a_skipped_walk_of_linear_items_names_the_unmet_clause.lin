@@ -30,7 +30,7 @@ impl Iterator for Jobs {
     }
 }
 
-fn _total(inout remaining: iter.Skip[Jobs]) -> UInt8 {
+pub fn total(inout remaining: iter.Skip[Jobs]) -> UInt8 {
     var total: UInt8 = 0
     for job in &remaining {
         total += job.id

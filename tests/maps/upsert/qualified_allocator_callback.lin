@@ -5,7 +5,7 @@ fn call_factory[E, F: fn(query: UInt64, allocator: mem.SystemAllocator) -> Resul
 }
 
 fn main() -> UInt8 {
-    let factory = |query: UInt64, _allocator: mem.SystemAllocator| -> Result[UInt64, mem.Oom] where carries() {
+    let factory = |query: UInt64, _: mem.SystemAllocator| -> Result[UInt64, mem.Oom] where carries() {
         .Ok(query)
     }
     if call_factory(factory).unwrap() == 1 {

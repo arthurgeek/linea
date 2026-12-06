@@ -2,6 +2,6 @@
 // writes it.
 fn main() -> UInt8 {
     let pair: (UInt64, Str) = (1, "a")
-    let (_n, _s) = pair
+    let (_, _) = pair
     0
 }

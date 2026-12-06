@@ -1,7 +1,7 @@
 pub struct Equatable {}
 
 impl Equatable {
-    pub fn equals[T](_value: T) -> UInt8 {
+    pub fn equals[T](_: T) -> UInt8 {
         0
     }
 }

@@ -6,6 +6,6 @@ import std.hash
 
 fn main() -> UInt8 {
     let seat = UInt64(12)
-    let _hash = seat.hash
+    let _ = seat.hash
     UInt8(hash.Hash.hash(seat) % 2)
 }

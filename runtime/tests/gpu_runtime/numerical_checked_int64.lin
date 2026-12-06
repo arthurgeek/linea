@@ -1,0 +1,386 @@
+import std.gpu
+import std.mem
+import std.tensor
+
+fn signed_add(left: Int64, right: Int64) -> Int64 {
+    left / 2 + right / 2
+}
+
+fn signed_sub(left: Int64, right: Int64) -> Int64 {
+    left / 2 - (right / 2 + 1)
+}
+
+fn signed_mul(left: Int64, right: Int64) -> Int64 {
+    (left / 4294967296) * (right / 4294967296)
+}
+
+fn signed_div_positive(left: Int64, right: Int64) -> Int64 {
+    left / (right % 31 + 32)
+}
+
+fn signed_div_negative(left: Int64, right: Int64) -> Int64 {
+    left / (right % 31 - 32)
+}
+
+fn signed_rem_positive(left: Int64, right: Int64) -> Int64 {
+    left % (right % 31 + 32)
+}
+
+fn signed_rem_negative(left: Int64, right: Int64) -> Int64 {
+    left % (right % 31 - 32)
+}
+
+fn signed_div_wide(left: Int64, right: Int64) -> Int64 {
+    left / (right / 4 + 4611686018427387904)
+}
+
+fn signed_rem_wide(left: Int64, right: Int64) -> Int64 {
+    left % (right / 4 - 4611686018427387904)
+}
+
+fn signed_order(left: Int64, right: Int64) -> Int64 {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+fn unsigned_add(left: UInt64, right: UInt64) -> UInt64 {
+    left / 2 + right / 2 + 1
+}
+
+fn unsigned_sub(left: UInt64, right: UInt64) -> UInt64 {
+    left / 2 + 9223372036854775808 - right / 2
+}
+
+fn unsigned_mul(left: UInt64, right: UInt64) -> UInt64 {
+    (left / 4294967296) * (right / 4294967296)
+}
+
+fn unsigned_div(left: UInt64, right: UInt64) -> UInt64 {
+    left / (right / 2 + 1)
+}
+
+fn unsigned_rem(left: UInt64, right: UInt64) -> UInt64 {
+    left % (right / 2 + 1)
+}
+
+fn unsigned_order(left: UInt64, right: UInt64) -> UInt64 {
+    if left > right {
+        left
+    } else {
+        right
+    }
+}
+
+fn signed_narrow(value: Int64) -> Int32 {
+    Int32(value / 4294967296)
+}
+
+fn unsigned_narrow(value: UInt64) -> UInt32 {
+    UInt32(value / 4294967296)
+}
+
+let lookup: [UInt32; 5] = [11, 23, 47, 71, 97]
+
+fn bounded_index(value: UInt32) -> UInt32 {
+    lookup[UInt64(value) % 5]
+}
+
+fn bounded_wide_index(value: UInt64) -> UInt32 {
+    // Extract the high word before restricting it to the table's extent.
+    lookup[UInt64(unsigned_narrow(value)) % 5]
+}
+
+fn unchecked_signed_add(left: Int64, right: Int64) -> Int64 {
+    left + right
+}
+
+fn unchecked_signed_sub(left: Int64, right: Int64) -> Int64 {
+    left - right
+}
+
+fn unchecked_signed_mul(left: Int64, right: Int64) -> Int64 {
+    left * right
+}
+
+fn unchecked_signed_div(left: Int64, right: Int64) -> Int64 {
+    (left / 2) / right
+}
+
+fn unchecked_signed_rem(left: Int64, right: Int64) -> Int64 {
+    (left / 2) % right
+}
+
+fn unchecked_min_div(value: Int64) -> Int64 {
+    value / -1
+}
+
+fn unchecked_min_rem(value: Int64) -> Int64 {
+    value % -1
+}
+
+fn unchecked_unsigned_add(left: UInt64, right: UInt64) -> UInt64 {
+    left + right
+}
+
+fn unchecked_unsigned_sub(left: UInt64, right: UInt64) -> UInt64 {
+    left - right
+}
+
+fn unchecked_unsigned_mul(left: UInt64, right: UInt64) -> UInt64 {
+    left * right
+}
+
+fn unchecked_unsigned_div(left: UInt64, right: UInt64) -> UInt64 {
+    left / right
+}
+
+fn unchecked_unsigned_rem(left: UInt64, right: UInt64) -> UInt64 {
+    left % right
+}
+
+fn unchecked_signed_narrow(value: Int64) -> Int32 {
+    Int32(value)
+}
+
+fn unchecked_unsigned_narrow(value: UInt64) -> UInt32 {
+    UInt32(value)
+}
+
+fn unchecked_index(value: UInt64) -> UInt32 {
+    lookup[value]
+}
+
+fn unchecked_high_index(value: UInt64) -> UInt32 {
+    lookup[(value % 5) + 4294967296]
+}
+
+fn compare_grid[T: gpu.Element + Equatable](
+    input: tensor.Tensor[T, 1, gpu.Storage[T]],
+    values: mem.Slice[T],
+    body: fn(left: T, right: T) -> T where carries(),
+) -> Result[Bool, gpu.GpuError] {
+    defer let output = gpu.outer_map(input, input, body)?
+    defer let host = gpu.download(output)?
+    let count = values.length()
+    if host.length() != count * count {
+        return .Ok(false)
+    }
+    for row in UInt64(0)..count {
+        for column in UInt64(0)..count {
+            if host[row * count + column] != body(values[column], values[row]) {
+                return .Ok(false)
+            }
+        }
+    }
+    .Ok(true)
+}
+
+fn compare_map[I: gpu.Element, T: gpu.Element + Equatable](
+    input: tensor.Tensor[I, 1, gpu.Storage[I]],
+    values: mem.Slice[I],
+    body: fn(item: I) -> T where carries(),
+) -> Result[Bool, gpu.GpuError] {
+    defer let output = gpu.map(input, body)?
+    defer let host = gpu.download(output)?
+    if host.length() != values.length() {
+        return .Ok(false)
+    }
+    for i in UInt64(0)..values.length() {
+        if host[i] != body(values[i]) {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+fn refused[T: Release](sink answer: Result[T, gpu.GpuError]) -> Result[Bool, gpu.GpuError] {
+    match answer {
+        Err(UnsupportedFunction) => .Ok(true),
+        Err(error) => .Err(error),
+        Ok(value) => {
+            value.release()
+            .Ok(false)
+        },
+    }
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    // The outer maps generate both orders of every pair, including zero,
+    // neighboring extrema, and values that differ only in their high word.
+    let signed: [Int64; 21] = [
+        Int64.min,
+        Int64.min + 1,
+        -4294967297,
+        -4294967296,
+        -4294967295,
+        -2147483649,
+        -2147483648,
+        -33,
+        -30,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        30,
+        31,
+        2147483648,
+        4294967295,
+        4294967296,
+        Int64.max - 1,
+        Int64.max,
+    ]
+    let unsigned: [UInt64; 16] = [
+        0,
+        1,
+        2,
+        3,
+        31,
+        4294967295,
+        4294967296,
+        4294967297,
+        9223372036854775806,
+        9223372036854775807,
+        9223372036854775808,
+        9223372036854775809,
+        18446744069414584319,
+        18446744069414584320,
+        UInt64.max - 1,
+        UInt64.max,
+    ]
+    let indices = [UInt32(0), 1, 2, 3, 4, 5, UInt32.max - 1, UInt32.max]
+    defer let device = gpu.Device.open()?
+    defer let signed_input = device.upload(signed.as_slice(), [signed.length()])?
+    defer let unsigned_input = device.upload(unsigned.as_slice(), [unsigned.length()])?
+    defer let index_input = device.upload(indices.as_slice(), [indices.length()])?
+
+    if !compare_grid(signed_input, signed.as_slice(), signed_add)? {
+        return .Ok(1)
+    }
+    if !compare_grid(signed_input, signed.as_slice(), signed_sub)? {
+        return .Ok(2)
+    }
+    if !compare_grid(signed_input, signed.as_slice(), signed_mul)? {
+        return .Ok(3)
+    }
+    if !compare_grid(signed_input, signed.as_slice(), signed_div_positive)? {
+        return .Ok(4)
+    }
+    if !compare_grid(signed_input, signed.as_slice(), signed_div_negative)? {
+        return .Ok(5)
+    }
+    if !compare_grid(signed_input, signed.as_slice(), signed_rem_positive)? {
+        return .Ok(6)
+    }
+    if !compare_grid(signed_input, signed.as_slice(), signed_rem_negative)? {
+        return .Ok(7)
+    }
+    if !compare_grid(signed_input, signed.as_slice(), signed_order)? {
+        return .Ok(8)
+    }
+    if !compare_grid(unsigned_input, unsigned.as_slice(), unsigned_add)? {
+        return .Ok(9)
+    }
+    if !compare_grid(unsigned_input, unsigned.as_slice(), unsigned_sub)? {
+        return .Ok(10)
+    }
+    if !compare_grid(unsigned_input, unsigned.as_slice(), unsigned_mul)? {
+        return .Ok(11)
+    }
+    if !compare_grid(unsigned_input, unsigned.as_slice(), unsigned_div)? {
+        return .Ok(12)
+    }
+    if !compare_grid(unsigned_input, unsigned.as_slice(), unsigned_rem)? {
+        return .Ok(13)
+    }
+    if !compare_grid(unsigned_input, unsigned.as_slice(), unsigned_order)? {
+        return .Ok(14)
+    }
+    if !compare_map(signed_input, signed.as_slice(), signed_narrow)? {
+        return .Ok(15)
+    }
+    if !compare_map(unsigned_input, unsigned.as_slice(), unsigned_narrow)? {
+        return .Ok(16)
+    }
+    if !compare_map(index_input, indices.as_slice(), bounded_index)? {
+        return .Ok(17)
+    }
+
+    if !compare_grid(signed_input, signed.as_slice(), signed_div_wide)? {
+        return .Ok(18)
+    }
+    if !compare_grid(signed_input, signed.as_slice(), signed_rem_wide)? {
+        return .Ok(18)
+    }
+    if !compare_map(unsigned_input, unsigned.as_slice(), bounded_wide_index)? {
+        return .Ok(18)
+    }
+
+    // Anchor the scalar differential with independently chosen exact answers.
+    // Both 64-bit divisors keep high bits set. The reduction of 2^32 before
+    // indexing must keep its high word too, or it would select lookup[0].
+    defer let quotient = gpu.outer_map(signed_input, signed_input, signed_div_wide)?
+    defer let remainder = gpu.outer_map(signed_input, signed_input, signed_rem_wide)?
+    defer let index = gpu.map(unsigned_input, bounded_wide_index)?
+    defer let host_quotient = gpu.download(quotient)?
+    defer let host_remainder = gpu.download(remainder)?
+    defer let host_index = gpu.download(index)?
+    let signed_ok = host_quotient[0] == -4 && host_quotient[420] == -1 && host_remainder[0] == -2305843009213693952
+    let indexing_ok = host_index[6] == 23 && host_index[15] == 11
+    if !signed_ok || !indexing_ok {
+        return .Ok(19)
+    }
+
+    if !refused(gpu.outer_map(signed_input, signed_input, unchecked_signed_add))? {
+        return .Ok(21)
+    }
+    if !refused(gpu.outer_map(signed_input, signed_input, unchecked_signed_sub))? {
+        return .Ok(22)
+    }
+    if !refused(gpu.outer_map(signed_input, signed_input, unchecked_signed_mul))? {
+        return .Ok(23)
+    }
+    if !refused(gpu.outer_map(signed_input, signed_input, unchecked_signed_div))? {
+        return .Ok(24)
+    }
+    if !refused(gpu.outer_map(signed_input, signed_input, unchecked_signed_rem))? {
+        return .Ok(25)
+    }
+    if !refused(gpu.map(signed_input, unchecked_min_div))? {
+        return .Ok(26)
+    }
+    if !refused(gpu.map(signed_input, unchecked_min_rem))? {
+        return .Ok(27)
+    }
+    if !refused(gpu.outer_map(unsigned_input, unsigned_input, unchecked_unsigned_add))? {
+        return .Ok(28)
+    }
+    if !refused(gpu.outer_map(unsigned_input, unsigned_input, unchecked_unsigned_sub))? {
+        return .Ok(29)
+    }
+    if !refused(gpu.outer_map(unsigned_input, unsigned_input, unchecked_unsigned_mul))? {
+        return .Ok(30)
+    }
+    if !refused(gpu.outer_map(unsigned_input, unsigned_input, unchecked_unsigned_div))? {
+        return .Ok(31)
+    }
+    if !refused(gpu.outer_map(unsigned_input, unsigned_input, unchecked_unsigned_rem))? {
+        return .Ok(32)
+    }
+    if !refused(gpu.map(signed_input, unchecked_signed_narrow))? {
+        return .Ok(33)
+    }
+    if !refused(gpu.map(unsigned_input, unchecked_unsigned_narrow))? {
+        return .Ok(34)
+    }
+    if !refused(gpu.map(unsigned_input, unchecked_index))? {
+        return .Ok(35)
+    }
+    if !refused(gpu.map(unsigned_input, unchecked_high_index))? {
+        return .Ok(36)
+    }
+    .Ok(0)
+}

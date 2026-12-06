@@ -9,7 +9,8 @@ trait Pad {
 }
 
 impl Pad for UInt8 {
-    fn pad(s: UInt8, _width: UInt8) -> UInt8 {
+    fn pad(s: UInt8, width: UInt8) -> UInt8 {
+        let _ = borrow width
         s + 1
     }
 }

@@ -167,13 +167,14 @@ trait CgiOutput {
 struct StandardOutput {}
 
 impl CgiOutput for StandardOutput {
-    fn settle[P: Allocator](inout _self: Self, sink output: Output[P]) {
+    fn settle[P: Allocator](inout self: Self, sink output: Output[P]) {
+        let _ = borrow self
         match output {
             Standard(buffered) => {
-                let _standard = buffered.abort()
+                let _ = buffered.abort()
             },
             Borrowed(buffered) => {
-                let _writer = buffered.abort()
+                let _ = buffered.abort()
                 panic("a CGI answer borrowed a connection")
             },
             Recorded(_) => panic("a CGI answer was recorded"),
@@ -396,7 +397,7 @@ fn stored_target[A: Allocator](inout head: String[A], path_info: mem.Slice[UInt8
             // ASCII, which is UTF-8.
             if run < at {
                 let plain = Str.from_bytes(path.subspan(start: run, count: at - run).unwrap()).unwrap()
-                let _plain = stored_or_refused(&head, plain)?
+                let _ = stored_or_refused(&head, plain)?
             }
             if write_escape(byte, &head).is_err() {
                 return .Err(.Status(.InternalServerError))
@@ -406,11 +407,11 @@ fn stored_target[A: Allocator](inout head: String[A], path_info: mem.Slice[UInt8
     }
     if run < path.length() {
         let rest = Str.from_bytes(path.subspan(start: run, count: path.length() - run).unwrap()).unwrap()
-        let _rest = stored_or_refused(&head, rest)?
+        let _ = stored_or_refused(&head, rest)?
     }
     if query.length() > 0 {
-        let _mark = stored_or_refused(&head, "?")?
-        let _query = stored_or_refused(&head, query)?
+        let _ = stored_or_refused(&head, "?")?
+        let _ = stored_or_refused(&head, query)?
     }
     .Ok(.{ start, end = head.length() })
 }
@@ -542,7 +543,7 @@ fn answer_cgi[V: Iterator, R: io.Reader + Discardable, D: CgiOutput, H: Handler[
         return .Ok(())
     }
     let received = read_described(described, &reader, memory, limits)
-    let _input = reader.abandon()
+    let _ = reader.abandon()
     let message = received else |error| {
         refuse_unread(&unanswered, error, memory, &handler)
         &destination.settle(unanswered)
@@ -614,7 +615,7 @@ fn refuse_cgi[P: Allocator](inout output: Output[P], status: Status, memory: mem
     let headers: ResponseHeaders[mem.Handle[P]] = ResponseHeaders.new_in(memory)
     let wrote = write_head(&output, status, headers, .Cgi)
     headers.release()
-    let _head = wrote?
+    let _ = wrote?
     &output.flush()
 }
 
@@ -652,11 +653,11 @@ impl CgiOutput for Recording {
         match output {
             Recorded(bytes) => &self.text.append(Str.from_bytes(bytes.as_slice()).unwrap()).unwrap(),
             Standard(buffered) => {
-                let _standard = buffered.abort()
+                let _ = buffered.abort()
                 panic("a test's answer was written to standard output")
             },
             Borrowed(buffered) => {
-                let _writer = buffered.abort()
+                let _ = buffered.abort()
                 panic("a test's answer borrowed a connection")
             },
             Taken => panic("a test's answer was not put back"),
@@ -701,7 +702,8 @@ fn cgi_router() -> Router[()] {
     router
 }
 
-fn greet[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn greet[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let name = request.path_value("name").unwrap_or("nobody")
     let mood = match request.query_params() {
         Some(params) => params.get("mood").unwrap_or(.None).unwrap_or("well"),
@@ -710,12 +712,14 @@ fn greet[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBod
     text(request, "hello {name}, {mood}")
 }
 
-fn agent[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn agent[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let agent = request.header("user-agent").unwrap_or("unknown")
     text(request, agent)
 }
 
-fn post_note[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn post_note[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let note = match request.form_params() {
         Some(params) => params.get("note").unwrap_or(.None).unwrap_or(""),
         None => return .Err(error(request, .UnsupportedMediaType, "send the note as a form")),
@@ -725,13 +729,15 @@ fn post_note[P: Allocator](inout _: (), request: Request[P], inout _body: Reques
     .Ok(response)
 }
 
-fn echo[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn echo[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     text(request, request.path())
 }
 
 // `moved` tries to set the CGI status as a header, which only the answer's
 // status may set.
-fn moved[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn moved[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     var response = text(request, "moved")?
     &response.set_header("Status", "302 Found")?
     .Ok(response)

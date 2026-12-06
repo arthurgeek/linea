@@ -8,7 +8,7 @@ struct Pair {
 }
 
 fn f[A: Copyable, B](x: A, sink y: B) -> B where carries(y) {
-    let _u: A = copy(x)
+    let _: A = copy(x)
     if y == y {
         y
     } else {

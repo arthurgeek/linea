@@ -1,5 +1,8 @@
 fn main() -> UInt8 {
     let owner = UInt8(3)
-    let result = read [read _owner = owner] || 0
+    let result = read [read captured = owner] || {
+        let _ = borrow captured
+        0
+    }
     result()
 }

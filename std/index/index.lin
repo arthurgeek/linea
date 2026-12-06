@@ -25,7 +25,7 @@ impl Display for FromEnd {
 }
 
 // Accept any Equivalent value, so a call proves its argument's type is one.
-fn from_end_test_accepts_equivalent[T: Equivalent](_value: T) -> Bool {
+fn from_end_test_accepts_equivalent[T: Equivalent](_: T) -> Bool {
     true
 }
 

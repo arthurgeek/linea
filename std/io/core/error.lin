@@ -125,7 +125,7 @@ impl From[WriteFailure[IoError]] for IoError {
 }
 
 // Accept any Equivalent value, so a call proves its argument's type is one.
-fn io_error_test_accepts_equivalent[T: Equivalent](_value: T) -> Bool {
+fn io_error_test_accepts_equivalent[T: Equivalent](_: T) -> Bool {
     true
 }
 

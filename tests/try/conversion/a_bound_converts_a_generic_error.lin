@@ -14,13 +14,15 @@ enum SaveError {
 }
 
 impl From[ParseError] for LoadError {
-    fn from(sink _source: ParseError) -> LoadError {
+    fn from(sink source: ParseError) -> LoadError {
+        let _ = borrow source
         return .Parse
     }
 }
 
 impl From[ParseError] for SaveError {
-    fn from(sink _source: ParseError) -> SaveError {
+    fn from(sink source: ParseError) -> SaveError {
+        let _ = borrow source
         return .Unreadable
     }
 }

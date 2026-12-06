@@ -2,6 +2,6 @@
 // nowhere else.
 import ledger
 
-fn _twice() -> UInt8 {
+pub fn twice() -> UInt8 {
     ledger.size() + ledger.size()
 }

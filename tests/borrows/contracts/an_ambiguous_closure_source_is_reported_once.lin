@@ -8,6 +8,6 @@ fn main() -> UInt8 {
             copy(right)
         }
     }
-    let _picked = pick("a", "b")
+    let _ = pick("a", "b")
     0
 }

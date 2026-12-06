@@ -3,12 +3,12 @@ trait BaseValue {
 }
 
 template impl BaseValue {
-    fn value(_self: Self) -> UInt8 {
-        match read _self {
+    fn value(self: Self) -> UInt8 {
+        match read self {
             reflect.case => {
                 var total: UInt8 = 0
                 for component in reflect.components {
-                    total = total + component.of(_self)
+                    total = total + component.of(self)
                 }
                 total
             },

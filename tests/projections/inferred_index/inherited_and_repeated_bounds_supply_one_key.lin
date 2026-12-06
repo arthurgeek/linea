@@ -6,11 +6,11 @@ impl[I: Integer] Index[I] for Board[I] via values
 
 impl[I: Integer] Indexed[I] for Board[I] {}
 
-fn inspect_first[I: Integer, C: Indexed[I]](container: C, _key: I) {
-    let _first = borrow container[0]
+fn inspect_first[I: Integer, C: Indexed[I]](container: C, _: I) {
+    let _ = borrow container[0]
 }
 
-fn repeated[I: Integer, C: Indexed[I] + Index[I]](container: C, _key: I) -> borrow C.Elem where borrows(container) {
+fn repeated[I: Integer, C: Indexed[I] + Index[I]](container: C, _: I) -> borrow C.Elem where borrows(container) {
     borrow container[0]
 }
 

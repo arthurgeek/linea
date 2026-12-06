@@ -1,6 +1,6 @@
 # Numerical tensors on CPU and GPU
 
-`std.tensor` provides shaped Float32 computations on CPU or GPU storage. You choose
+`std.tensor` provides shaped computations on CPU or GPU storage. You choose
 a device, upload a shaped array, submit work and download when the CPU needs the
 result. The numerical functions are ordinary Linea functions; they need no GPU
 attributes or separate kernel language.
@@ -55,6 +55,55 @@ calling fiber through its existing executor. Independent device storage is linea
 `defer let` releases its allocation. CPU storage preserves its allocator's
 settlement and borrowing rules. There are no implicit transfers or CPU fallbacks.
 Use ordinary tasks when operations should run concurrently.
+
+## Produce a typed GPU result
+
+`gpu.map` applies an ordinary unary function to every element of a device
+tensor. `gpu.zip_with` applies a binary function to corresponding elements of
+two device tensors of the same shape. `gpu.outer_map` visits every pair
+from two device vectors, with one result row per element of its second
+input. Each operation infers the output element type from the callable.
+Device inputs and results can be Float32, Float64, Int32, UInt32, Int64 or
+UInt64. The compiler checks the callable's operations, including bounds for
+checked integer arithmetic. The typed GPU operations can change the result
+element type. The shared tensor methods preserve the input element type.
+Dispatch with Int64 or UInt64 elements requires shader Int64 support. Float64
+arithmetic requires a device that meets its numerical requirements.
+
+<!-- guide: check requires an available GPU device -->
+```linea
+import std.gpu
+
+fn difference(column: Float32, row: Float32) -> Float32 {
+    column - row
+}
+
+fn encode(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let columns = [Float32(2.0), 4.0]
+    let rows = [Float32(1.0), 2.0, 3.0]
+    defer let device = gpu.Device.open()?
+    defer let x = device.upload(columns.as_slice(), [columns.length()])?
+    defer let y = device.upload(rows.as_slice(), [rows.length()])?
+    let pipeline = gpu.prepare_outer(x, y, |column, row| encode(difference(column, row)))?
+    defer let resident = pipeline.complete()?
+    defer let bits = gpu.download(resident)?
+    .Ok(if resident.dimensions() == [UInt64(3), 2] && bits[2] == UInt32(0) { 0 } else { 1 })
+}
+```
+
+The captureless lambda calls two ordinary functions. Preparing the pipeline
+validates the whole call graph and retains the inputs. When `complete()` runs,
+one GPU dispatch calls both functions and stores the final UInt32 results.
+Use `gpu.outer_map` with the same callable for immediate completion.
+
+Use `gpu.elementwise(body)` to select a callable once for several pairs of
+inputs. Its `prepare_zip` and `prepare_outer` methods create independent
+plans. Each plan observes the inputs supplied to that call, through its own
+completion or discard.
 
 ## The same operations on the CPU
 
@@ -239,10 +288,15 @@ the device adapter admits ordinary numerical functions and the uniform adapter.
 
 ## Which functions run on the device?
 
-Map accepts `fn(value: Float32) -> Float32`, and reduce accepts
-`fn(left: Float32, right: Float32) -> Float32`. A body may use Float32 and Bool
-locals, arithmetic and comparisons, mutation, `if`, `while`, early returns and
-statically named numerical helpers. Recursion, heap allocation, host I/O,
+`gpu.map(input, body)` admits ordinary unary functions whose parameter and
+result are device element types. The shared `input.map(body)` and
+`input.reduce(initial, body)` keep the input element type and use the storage's
+callable adapters. A device body may use floating-point arithmetic, comparisons,
+Boolean locals, mutation, `if`, `while`, early returns and statically named
+numerical helpers. Int32 comparisons use signed order. Checked integer
+arithmetic and conversions require the compiler to prove that every possible
+operand is safe. Converting Int32 to Float32 rounds to nearest with ties to
+even. Converting Int32 to Float64 is exact. Recursion, heap allocation, host I/O,
 `inout`, indirect calls within the body and captured closures are outside the
 current profile.
 
@@ -252,9 +306,18 @@ the admitted device implementations ahead of time; an unsupported choice returns
 
 Float32 operations preserve the CPU rules: each arithmetic operation rounds to
 nearest with ties to even, subnormals survive and computed NaNs are canonical.
-Comparisons handle signed zero and NaNs the same way too. Reduction uses a
-specified parallel tree, so its result need not equal a sequential fold. The
-initial value is applied once, last; empty input returns its bits unchanged.
+Comparisons handle signed zero and NaNs the same way too. Float64 arithmetic
+requires a device profile that preserves the corresponding Float64 rules.
+Reduction uses a specified parallel tree, so its result need not equal a
+sequential fold. The initial value is applied once, last. Empty input returns
+its bits unchanged.
+
+Use `gpu.reduce_map(input, initial, map, combine)` to apply an ordinary
+function to every input of an ordered GPU reduction in one dispatch. Pass
+the same mapper and combiner you would use in the eager sequence. The GPU
+uses the ordered reduction's existing fold and tree, returning the initial
+value unchanged for empty input. The compiler selects the callable pair
+from reached direct calls.
 
 ## Keep a matrix product on the device
 
@@ -264,6 +327,13 @@ Storage is row-major. Each output starts at positive zero and visits the shared
 dimension in order, rounding each product and sum separately. A zero shared
 dimension produces positive zeros; zero output rows or columns produce an empty
 matrix.
+
+Use `gpu.matmul_map(left, right, body)` when every completed dot product
+immediately feeds the same ordinary unary function. Each dot product rounds
+as in `matmul` and then becomes the function's argument. The function's
+return type determines the output element type. The GPU stores the mapped
+elements directly without allocating a matrix for the intermediate dot
+products.
 
 The [complete matrix example](../../examples/gpu_matrix.lin) multiplies two
 matrices, maps over the resident product, and downloads once. Its CPU test
@@ -379,6 +449,63 @@ Task startup still uses `unwrap()` here; the preceding [tasks chapter](13-tasks-
 shows how to handle its preparation failure. Device allocation, upload,
 submission, completion and download errors all travel through the GPU Result.
 
+Use `gpu.submit_map(input, body)` when the caller can keep working before
+it needs the GPU result. The pending result owns its storage. Calling
+`pending.then_map(next_body)` takes that pending result and queues another
+ordinary numerical function on its output. Each of these calls infers the
+pending element type from the callable's return type, so a single chain can
+keep consecutive results in different representations.
+`pending.then_zip(right, body)` queues a binary operation with a second resident
+tensor of the same shape and carries any arena observation of that tensor
+through subsequent stages.
+`gpu.zip_pending(left, right, body)` joins two pending tensors of the same
+shape and device. It queues the binary operation on both results and
+retains their observations until completion. Its result uses the left
+allocation domain.
+For a pending matrix, `pending.then_matmul_map(right, body)` queues a matrix
+product with a resident right operand and maps each rounded result.
+If both matrices are pending, use `gpu.matmul_pending(left, right, body)`
+to queue the product without waiting for either input on the calling fiber.
+`pending.then_reduce_map(initial, map, combine)` uses the same ordered
+reduction as `gpu.reduce_map` and returns a
+pending scalar tensor. Each call still submits its operation and can report
+a submission error before returning its pending result.
+Call `wait()` on the final pending value to take the finished tensor in the
+original input's allocation domain. A failure in an earlier submission reaches
+the final result even when a later fence completes.
+
+Use `gpu.prepare_pipeline(input)` to describe a computation before submitting
+device work. It borrows the input and starts with an empty description.
+`plan.then_map(body)` appends a map.
+`plan.then_reduce_map(initial, map, combine)` appends an ordered reduction.
+It yields a scalar that another map can read. `plan.then_zip(right, body)`
+appends a binary map over matching shapes, and
+`plan.then_matmul_map(right, body)` appends a matrix product with a callable
+on each rounded output. Any of these operations can be the first stage.
+For a vector of columns, `plan.then_outer_map(rows, body)` pairs it with
+a resident row vector and yields a row-major matrix. Later stages can map,
+multiply or reduce that matrix in the same deferred plan.
+The plan borrows right tensors until submission or release.
+After at least one stage has been appended, `plan.submit()` takes the
+final plan and returns a pending result. The runtime can record multiple
+stages together and reuse private storage for intermediate tensors across
+recordings. It can measure different complete recordings, including using a
+separate parallel map for an ordered reduction or classifying a matrix for
+tiled execution. The result bits and accumulation order stay the same.
+The input remains borrowed until the plan is submitted or released.
+`gpu.prepare_map(input, body)` starts with one map. The `prepare_pipeline_in`
+and `prepare_map_in` forms take a host allocator for the descriptions.
+It can be reclaimed after `submit()` returns.
+
+`gpu.zip_deferred(left, right, body)` joins two nonempty deferred plans of
+the same shape. Use `gpu.matmul_deferred(left, right, body)` for a product of
+two deferred matrices. Its callable receives each rounded dot product.
+`gpu.outer_deferred(columns, rows, body)` forms a row-major matrix from two
+deferred vectors. Its callable receives the column element first. Append
+operations to the joined plan or use it as a branch of another join. One call to `submit()` queues the branches and their
+consumer in device order. Each branch can still use batched recording, and
+the joined output uses the left allocation domain.
+
 ## Errors and verification
 
 `GpuError.Shape` reports inconsistent dimensions or a host-side size overflow.
@@ -393,11 +520,16 @@ other tasks on its carrier can progress; it does not create a private I/O loop.
 The implemented hardware path is Vulkan, verified locally on an Apple GPU
 through MoltenVK. CUDA and NVIDIA execution have not been verified. To run the
 hardware checks, use `nix develop --command zig build test-gpu`. The
+`test-gpu-checked-int64` target requires a device with Int64 shader support
+and compares checked Int64 and UInt64 intermediate arithmetic against the
+host. The
 `test-gpu-compile` builds the same Linea programs and embeds their device images
 without executing them. The `test-gpu-shaders` and `test-gpu-runtime` targets
 also need no device;
 `test-gpu-language`, `test-gpu-float32` and `test-gpu-numerical` execute on
-hardware. The [language definition](../linea-semantics.md#device-tensors) gives
+hardware. Required-profile commands and the devices used to validate them
+are listed in [GPU qualification](../gpu-qualification.md#physical-profile-availability-on-m1-pro).
+The [language definition](../linea-semantics.md#device-tensors) gives
 the exact reduction order, and [ADR 0308](../adr/0308-device-tensors-run-ordinary-numerical-functions.md)
 records the device boundary. [ADR 0309](../adr/0309-tensors-separate-storage-from-numerical-operations.md)
 records shared storage and completed-value operations.

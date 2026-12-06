@@ -23,10 +23,14 @@ fn main() -> UInt8 {
     let many = gauge.raised(2, 3)
     let few = gauge.raised()
     let through = Gauge.raised(gauge, 2, 3)
-    let _owned = "Lisbon".to_owned(mem.system())
-    let _named = Str.to_owned("Lisbon", mem.system())
-    let _parsed = json.parse(mem.system(), "1")
-    let _logger = log.to_stderr(mem.system())
-    let _filled: Result[Vec[UInt8], mem.Oom] = Vec.filled(mem.system(), 2, UInt8(0))
+    let owned = "Lisbon".to_owned(mem.system())
+    let _ = borrow owned
+    let named = Str.to_owned("Lisbon", mem.system())
+    let _ = borrow named
+    let parsed = json.parse(mem.system(), "1")
+    let _ = borrow parsed
+    let logger = log.to_stderr(mem.system())
+    let _ = borrow logger
+    let _: Result[Vec[UInt8], mem.Oom] = Vec.filled(mem.system(), 2, UInt8(0))
     many + few + through
 }

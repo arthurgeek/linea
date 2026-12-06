@@ -1,6 +1,6 @@
 // [T-ArraySize]. A length argument is an array's count, and no array holds
 // more than 4294967295 elements.
-fn count[let n: UInt64](_flags: [Bool; n]) -> UInt64 {
+fn count[let n: UInt64](_: [Bool; n]) -> UInt64 {
     n
 }
 

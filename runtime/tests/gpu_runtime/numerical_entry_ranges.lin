@@ -1,0 +1,118 @@
+import std.gpu
+import std.mem
+
+fn scaled(value: Float32, gain: Float32) -> Float32 {
+    value * gain
+}
+
+fn above(value: Float32) -> Bool {
+    value > 0.75
+}
+
+fn bounded(initial: Float32, gain: Float32) -> Float32 {
+    var value = initial
+    var hits = Float32(0.0)
+    var step = Float32(0.0)
+    while step < 32.0 {
+        if above(scaled(value, gain)) {
+            hits += 1.0
+        }
+        value = value * 0.875 + 0.0625
+        step += 1.0
+    }
+    hits
+}
+
+fn unchecked_backedge(initial: Float32, gain: Float32) -> Float32 {
+    var value = initial
+    var step = Float32(0.0)
+    while step < 32.0 {
+        value = value * 0.875 + 0.0625
+        if value > 2.0 && value < 128.0 {
+            continue
+        }
+        step += 1.0
+    }
+    scaled(value, gain)
+}
+
+fn add_at_exit(initial: Float32, offset: Float32) -> Float32 {
+    var value = initial
+    var step = Float32(0.0)
+    while step < 16.0 {
+        value = value * 0.875 + 0.0625
+        step += 1.0
+    }
+    value + offset
+}
+
+// Interleave raw patterns, near-threshold values and subnormals with
+// normal inputs that qualify the entry lattice. Both signs are sampled.
+fn sample_bits(inout state: UInt64, sample: UInt64) -> Float32 {
+    state = (state * 1664525 + 1013904223) % 4294967296
+    let sign = (state / 16777216 % 2) * 2147483648
+    let fraction = state % 8388608
+    let magnitude = match sample % 8 {
+        0 => fraction,
+        1 => 8388608 + fraction,
+        2 => 1065353216 - fraction,
+        3 => 2139095040 + fraction,
+        4 => 1065353216 + fraction,
+        5 => 1065353216 + fraction,
+        6 => 2130706432 + fraction,
+        _ => state % 2147483648,
+    }
+    Float32.from_bits(UInt32(sign + magnitude))
+}
+
+fn compare_generated_pairs(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let count = UInt64(4099)
+    var xs: [Float32; 4099] = mem.filled(0.0)
+    var ys: [Float32; 4099] = mem.filled(0.0)
+    var state = UInt64(2530762269)
+    for i in UInt64(0)..count {
+        xs[i] = sample_bits(&state, i)
+        ys[i] = sample_bits(&state, i + 1)
+    }
+    defer let left = device.upload(xs.as_slice(), [count])?
+    defer let right = device.upload(ys.as_slice(), [count])?
+    defer let answers = left.zip_with(right, bounded)?
+    defer let tallies = gpu.download(answers)?
+    defer let sums = left.zip_with(right, add_at_exit)?
+    defer let additions = gpu.download(sums)?
+    for i in UInt64(0)..count {
+        if tallies[i].to_bits() != bounded(xs[i], ys[i]).to_bits() || additions[i].to_bits() != add_at_exit(xs[i], ys[i]).to_bits() {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let xs = [Float32(1.5), -1.25, -0.0, Float32.from_bits(1), Float32.from_bits(1065353215), Float32.from_bits(2139095040), Float32.from_bits(2139095041), 64.0]
+    let ys = [Float32(1.75), -1.5, 4.0, Float32.from_bits(2139095039), 0.5, Float32.from_bits(4286578688), 1.0, -2.0]
+    defer let device = gpu.Device.open()?
+    defer let first = device.upload(xs.as_slice(), [UInt64(xs.length())])?
+    defer let second = device.upload(ys.as_slice(), [UInt64(ys.length())])?
+    defer let answers = first.zip_with(second, bounded)?
+    defer let words = gpu.download(answers)?
+    defer let checks = first.zip_with(second, unchecked_backedge)?
+    defer let other = gpu.download(checks)?
+    defer let output = first.zip_with(second, add_at_exit)?
+    defer let additions = gpu.download(output)?
+    for i in UInt64(0)..xs.length() {
+        if words[i].to_bits() != bounded(xs[i], ys[i]).to_bits() {
+            return .Ok(1)
+        }
+        if other[i].to_bits() != unchecked_backedge(xs[i], ys[i]).to_bits() {
+            return .Ok(2)
+        }
+        if additions[i].to_bits() != add_at_exit(xs[i], ys[i]).to_bits() {
+            return .Ok(3)
+        }
+    }
+    if !compare_generated_pairs(device)? {
+        return .Ok(4)
+    }
+    .Ok(0)
+}

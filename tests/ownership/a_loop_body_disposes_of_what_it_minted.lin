@@ -26,7 +26,7 @@ fn main() -> UInt8 {
         }
 
         let key: Key = .Forged(countdown)
-        let _spent = burn(key)
+        let _ = burn(key)
 
         rounds = rounds + 1
         countdown = countdown - 1

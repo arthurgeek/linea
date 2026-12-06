@@ -5,7 +5,8 @@ trait Queryable {
 }
 
 default impl[T: Required] Queryable for T {
-    fn accepts(_self: T) -> Bool {
+    fn accepts(self: T) -> Bool {
+        let _ = borrow self
         true
     }
 }

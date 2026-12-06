@@ -4,12 +4,12 @@ error[M-Extern]: an `extern` is declared only in a module its root's manifest gr
 3 | extern fn foreign(value: UInt8) -> UInt8
   |           ^^^^^^^ list this module under "extern" in linea.json to trust it with C, or call a module that is granted
 error[N-NotAValue]: `foreign` is an `extern`, and an `extern` is not a value
- --> tests/decl/ineligible_functions_are_not_values.lin:6:51
+ --> tests/decl/ineligible_functions_are_not_values.lin:6:45
   |
-6 |     let _extern: fn(read value: UInt8) -> UInt8 = foreign
-  |                                                   ^^^^^^^ call it; its body is outside this program
+6 |     let _: fn(read value: UInt8) -> UInt8 = foreign
+  |                                             ^^^^^^^ call it; its body is outside this program
 error[N-NotAValue]: `at` is a projection, and a projection is not a value
- --> tests/decl/ineligible_functions_are_not_values.lin:7:23
+ --> tests/decl/ineligible_functions_are_not_values.lin:7:13
   |
-7 |     let _projection = Index.at
-  |                       ^^^^^^^^ reach the place it names through a bracket
+7 |     let _ = Index.at
+  |             ^^^^^^^^ reach the place it names through a bracket

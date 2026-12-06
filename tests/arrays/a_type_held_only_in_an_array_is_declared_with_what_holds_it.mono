@@ -12,6 +12,6 @@ fn ;main() -> UInt8 {
     ;width(filled)
 }
 
-fn ;width(_row: Row) -> UInt8 {
+fn ;width(_: Row) -> UInt8 {
     2
 }

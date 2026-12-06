@@ -3,7 +3,8 @@ trait Lift[T] {
 }
 
 template impl[S] Lift[S] where reflect.target: enum {
-    fn lift(sink _value: S) -> Self {
+    fn lift(sink value: S) -> Self {
+        let _ = borrow value
         reflect.wrap(UInt8(1))
     }
 }

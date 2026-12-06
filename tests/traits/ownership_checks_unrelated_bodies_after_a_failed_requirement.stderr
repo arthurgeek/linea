@@ -7,12 +7,12 @@ error[T-Derive]: `Box` cannot derive `Inspect` because component type `T` does n
    |         ^^^^^^^ this written constraint environment does not prove the requirement
 22 |     value: T,
    |     ----- this component has type `T`
-error[O-Leak]: `_key` (a linear `Key`) is still owned when this path leaves
+error[O-Leak]: `key` (a linear `Key`) is still owned when this path leaves
   --> tests/traits/ownership_checks_unrelated_bodies_after_a_failed_requirement.lin:31:9
    |
-31 |     let _key = Key.Forged(7)
-   |         ^^^^ never settled on the path that reaches the end of this block
-33 | }
+31 |     let key = Key.Forged(7)
+   |         ^^^ never settled on the path that reaches the end of this block
+34 | }
    | - the block ends here
    |
    = help: take it apart with a `match`, or give it to something that takes it

@@ -8,7 +8,7 @@ trait Pair {
     fn a(self: Self) -> Self.A
 }
 
-trait _Give[U] {
+trait Give[U] {
     fn give(self: Self, u: U) -> UInt8
 }
 
@@ -28,14 +28,18 @@ impl Pair for One {
     }
 }
 
-impl[T: Pair] _Give[T.A] for Holder[T] {
-    fn give(_self: Self, _u: T.A) -> UInt8 {
+impl[T: Pair] Give[T.A] for Holder[T] {
+    fn give(self: Self, u: T.A) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow u
         1
     }
 }
 
-impl[T: Pair] _Give[T.A] for Holder[T] {
-    fn give(_self: Self, _u: T.A) -> UInt8 {
+impl[T: Pair] Give[T.A] for Holder[T] {
+    fn give(self: Self, u: T.A) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow u
         2
     }
 }

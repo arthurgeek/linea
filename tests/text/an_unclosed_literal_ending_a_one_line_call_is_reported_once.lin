@@ -2,7 +2,7 @@
 // `)` after it, so the call is not held to how many arguments it takes, and
 // a line below that opens with a word only a statement begins with is a
 // statement.
-fn one(_text: Str) -> UInt8 {
+fn one(_: Str) -> UInt8 {
     1
 }
 

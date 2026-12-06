@@ -1,9 +1,13 @@
 //! Checks validated SPIR-V disassembly used by the GPU hardware regressions.
 const std = @import("std");
 
-fn check(gpa: std.mem.Allocator, text: []const u8, wanted_barriers: usize) !void {
+const Representation = enum { portable, native, int64 };
+
+fn check(gpa: std.mem.Allocator, text: []const u8, wanted_barriers: usize, representation: Representation) !void {
     var barriers: usize = 0;
     var integers: usize = 0;
+    var float32 = false;
+    var int64 = false;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         var words = std.mem.tokenizeAny(u8, line, " \t\r");
@@ -14,14 +18,23 @@ fn check(gpa: std.mem.Allocator, text: []const u8, wanted_barriers: usize) !void
                 return error.MalformedDisassembly;
             opcode = words.next() orelse return error.MalformedDisassembly;
         }
-        if (std.mem.eql(u8, opcode, "OpTypeFloat")) return error.FloatingPointType;
+        if (std.mem.eql(u8, opcode, "OpTypeFloat")) {
+            const width = words.next() orelse return error.MalformedDisassembly;
+            if (representation != .native or !std.mem.eql(u8, width, "32")) return error.FloatingPointType;
+            float32 = true;
+        }
+        if (std.mem.eql(u8, opcode, "OpFDiv")) return error.UnqualifiedDivision;
         if (std.mem.eql(u8, opcode, "OpTypeInt")) {
             const width = words.next() orelse return error.MalformedDisassembly;
-            if (!std.mem.eql(u8, width, "32")) return error.IntegerWidth;
+            if (std.mem.eql(u8, width, "64") and representation == .int64) {
+                int64 = true;
+            } else if (!std.mem.eql(u8, width, "32")) return error.IntegerWidth;
             integers += 1;
         }
         if (std.mem.eql(u8, opcode, "OpControlBarrier")) barriers += 1;
     }
+    if (representation == .int64 and !int64) return error.MissingInt64;
+    if (representation == .native and !float32) return error.MissingFloat32;
     if (integers == 0) return error.MissingIntegerType;
     if (barriers != wanted_barriers) return error.BarrierCount;
     try checkReachability(gpa, text);
@@ -30,13 +43,18 @@ fn check(gpa: std.mem.Allocator, text: []const u8, wanted_barriers: usize) !void
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.arena.allocator();
     const args = try init.minimal.args.toSlice(gpa);
-    if (args.len != 3) {
-        std.debug.print("usage: gpu-spirv-check <disassembly> <barrier count>\n", .{});
+    const representation: ?Representation = switch (args.len) {
+        3 => .portable,
+        4 => std.meta.stringToEnum(Representation, args[3]),
+        else => null,
+    };
+    if (representation == null) {
+        std.debug.print("usage: gpu-spirv-check <disassembly> <barrier count> [native|int64]\n", .{});
         return 2;
     }
     const wanted = try std.fmt.parseInt(usize, args[2], 10);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], gpa, .limited(64 << 20));
-    check(gpa, bytes, wanted) catch |err| {
+    check(gpa, bytes, wanted, representation.?) catch |err| {
         std.debug.print("{s}: GPU shader check failed: {s}\n", .{ args[1], @errorName(err) });
         return 1;
     };
@@ -50,11 +68,18 @@ test "integer-only shader checks type definitions and actual barrier instruction
         \\OpName %uint "OpTypeFloat"
         \\OpControlBarrier %workgroup %workgroup %memory
     ;
-    try check(std.testing.allocator, valid, 1);
-    try std.testing.expectError(error.BarrierCount, check(std.testing.allocator, valid, 7));
-    try std.testing.expectError(error.FloatingPointType, check(std.testing.allocator, "%float = OpTypeFloat 32\n", 0));
-    try std.testing.expectError(error.IntegerWidth, check(std.testing.allocator, "%wide = OpTypeInt 64 0\n", 0));
-    try std.testing.expectError(error.MissingIntegerType, check(std.testing.allocator, "; empty\n", 0));
+    try check(std.testing.allocator, valid, 1, .portable);
+    try std.testing.expectError(error.BarrierCount, check(std.testing.allocator, valid, 7, .portable));
+    try std.testing.expectError(error.FloatingPointType, check(std.testing.allocator, "%float = OpTypeFloat 32\n", 0, .portable));
+    try std.testing.expectError(error.IntegerWidth, check(std.testing.allocator, "%wide = OpTypeInt 64 0\n", 0, .portable));
+    try std.testing.expectError(error.MissingIntegerType, check(std.testing.allocator, "; empty\n", 0, .portable));
+}
+
+test "binary64 software arithmetic admits only integer representation" {
+    const gpa = std.testing.allocator;
+    try check(gpa, "%wide = OpTypeInt 64 0\n", 0, .int64);
+    try std.testing.expectError(error.MissingInt64, check(gpa, "%narrow = OpTypeInt 32 0\n", 0, .int64));
+    try std.testing.expectError(error.FloatingPointType, check(gpa, "%double = OpTypeFloat 64\n", 0, .int64));
 }
 
 // SPIR-V functions are reached only through entry points and direct calls.

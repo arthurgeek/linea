@@ -1,5 +1,5 @@
 error[T-Operands]: arithmetic operands `[UInt32; 2]` and `[UInt32; 3]` are incompatible
- --> tests/simd/vector_arithmetic_shape_mismatch.lin:4:24
+ --> tests/simd/vector_arithmetic_shape_mismatch.lin:4:18
   |
-4 |     let _result = left + right
-  |                        ^ both operands need the same scalar type; two array operands also need the same length
+4 |     let _ = left + right
+  |                  ^ both operands need the same scalar type; two array operands also need the same length

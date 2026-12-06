@@ -48,9 +48,8 @@ static void parent(unsigned long endpoint, unsigned long at, unsigned long len) 
     assert(prepared > 0);
     const unsigned long handle = linea_task_start((unsigned long)prepared, child, release_body, 0, 0, 0);
     unsigned long answer = 0;
-    linea_chan_recv(handle, (unsigned long)&answer, sizeof answer);
+    linea_task_join_result(handle, (unsigned long)&answer, sizeof answer);
     assert(answer == 42);
-    linea_chan_close(handle);
     linea_chan_send(endpoint, (unsigned long)&answer, sizeof answer);
     linea_chan_close(endpoint);
 }

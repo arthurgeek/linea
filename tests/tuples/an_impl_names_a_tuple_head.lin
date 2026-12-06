@@ -6,13 +6,15 @@ trait Show {
 }
 
 impl Show for (UInt8, Bool) {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
+        let _ = borrow self
         0
     }
 }
 
 impl (UInt8, Bool) {
-    fn _x(_self: Self) -> UInt8 {
+    pub fn x(self: Self) -> UInt8 {
+        let _ = borrow self
         0
     }
 }

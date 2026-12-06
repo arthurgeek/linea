@@ -2,14 +2,20 @@ program decls=4
   decl constant "fallback" tokens 2..8
     holds UInt8
     expr %0 int_literal tokens 7..8 "2"
-  decl function "_accepts" tokens 8..38
+  decl pub function "accepts" tokens 8..44
     type param "F" : fn(read lhs: UInt8, read rhs: UInt8 = fallback) -> UInt8
-    param read "_combine" : F
-    expr %2 block tokens 36..38
-  decl function "_keeps" tokens 38..57
-    param read "_f" : fn(read value: UInt8 = fallback) -> UInt8
-    expr %4 block tokens 55..57
-  decl function "main" tokens 57..66
+    param read "combine" : F
+    expr %4 block tokens 37..44
+      stmt %0 let_decl tokens 38..43 "_"
+        expr %3 borrow tokens 41..43
+          expr %2 name_ref tokens 42..43 "combine"
+  decl pub function "keeps" tokens 44..69
+    param read "body" : fn(read value: UInt8 = fallback) -> UInt8
+    expr %8 block tokens 62..69
+      stmt %1 let_decl tokens 63..68 "_"
+        expr %7 borrow tokens 66..68
+          expr %6 name_ref tokens 67..68 "body"
+  decl function "main" tokens 69..78
     returns UInt8
-    expr %6 block tokens 63..66
-      expr %5 int_literal tokens 64..65 "0"
+    expr %10 block tokens 75..78
+      expr %9 int_literal tokens 76..77 "0"

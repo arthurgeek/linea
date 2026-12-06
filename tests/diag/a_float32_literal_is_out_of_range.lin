@@ -3,6 +3,6 @@ fn main() -> UInt8 {
     let tiny: Float32 = 1e-50
     let late = 3.5e38
     let narrow: Float32 = late
-    let _unused = huge + tiny + narrow
+    let _ = huge + tiny + narrow
     0
 }

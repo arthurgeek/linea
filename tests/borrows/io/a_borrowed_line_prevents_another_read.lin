@@ -6,8 +6,10 @@ fn main() -> UInt8 {
         Err(_) => return 1,
     }
     let line = io.BufferedReader.read_line_borrowed(&reader, max_bytes: 64).unwrap().unwrap()
-    let _next = io.BufferedReader.read_line_borrowed(&reader, max_bytes: 64)
+    let next = io.BufferedReader.read_line_borrowed(&reader, max_bytes: 64)
+    let _ = borrow next
     let length = line.length()
-    let _input = reader.abandon()
+    let input = reader.abandon()
+    let _ = borrow input
     return UInt8(length)
 }

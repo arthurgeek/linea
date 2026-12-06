@@ -14,7 +14,7 @@ impl Lookup[UInt64] for Board {
     }
 }
 
-fn reach[C: Lookup[UInt64] + Lookup[Bool]](_c: C) -> UInt8 {
+fn reach[C: Lookup[UInt64] + Lookup[Bool]](_: C) -> UInt8 {
     3
 }
 

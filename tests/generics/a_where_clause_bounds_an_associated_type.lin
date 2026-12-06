@@ -5,12 +5,13 @@ struct Counter {
 impl Iterator for Counter {
     type Item = UInt8
 
-    fn next(inout _self: Counter) -> Option[UInt8] {
+    fn next(inout self: Counter) -> Option[UInt8] {
+        let _ = borrow self
         .None
     }
 }
 
-fn discard_item[I: Iterator](_iterator: I, sink _item: I.Item)
+fn discard_item[I: Iterator](_: I, sink _: I.Item)
 where I.Item: Discardable {}
 
 fn main() -> UInt8 {

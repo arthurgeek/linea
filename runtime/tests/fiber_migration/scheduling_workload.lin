@@ -41,7 +41,7 @@ fn work(index: UInt64, queued: time.Instant, locality: Bool, affinity: Bool) -> 
     var moves = UInt64(0)
     var yield_ns = UInt64(0)
     var maximum_ns = UInt64(0)
-    for _round in 0..8 {
+    for _ in 0..8 {
         for iteration in 0..32768 {
             value = (value * 1664525 + 1013904223) % 4294967296
             if locality {
@@ -74,7 +74,7 @@ fn skip_placement(execution: io.Io) {
         },
         on: execution,
     ).unwrap()
-    let _unrun = unused.cancel()
+    let _ = unused.cancel()
 }
 
 fn main() -> UInt8 {

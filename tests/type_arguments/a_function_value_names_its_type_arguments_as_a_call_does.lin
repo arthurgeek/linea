@@ -18,9 +18,9 @@ fn heaviest[W: Weighed](first: W, second: W) -> UInt32 {
 }
 
 fn main() -> UInt8 {
-    let _too_many = create[UInt8, Bool]
-    let _unweighed = heaviest[UInt8]
+    let _ = create[UInt8, Bool]
+    let _ = heaviest[UInt8]
     let values = [UInt8(1), 2]
-    let _indexed = values[UInt8, Bool]
+    let _ = values[UInt8, Bool]
     0
 }

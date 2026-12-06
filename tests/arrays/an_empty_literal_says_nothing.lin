@@ -2,6 +2,6 @@
 // has none to read -- so this is the one array literal that still needs to be
 // told what it builds.
 fn main() -> UInt8 {
-    let _xs = []
+    let _ = []
     0
 }

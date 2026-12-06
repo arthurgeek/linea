@@ -39,6 +39,6 @@ fn main() -> UInt8 {
     let settled = Tickets { issued = 0, last = 4 }
     let even_seats = settled.filter_map(even_seat).fold(0, |sink total, sink seat| total + seat)
     let dropped = Tickets { issued = 0, last = 4 }
-    let _refused = dropped.filter(|ticket| ticket.seat % 2 == 0)
+    let _ = dropped.filter(|ticket| ticket.seat % 2 == 0)
     even_seats
 }

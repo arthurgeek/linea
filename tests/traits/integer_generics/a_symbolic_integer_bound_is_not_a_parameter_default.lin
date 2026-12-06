@@ -1,4 +1,4 @@
-fn _minimum[T: Integer](value: T = T.min) -> Int64 {
+pub fn minimum[T: Integer](value: T = T.min) -> Int64 {
     Int64(value)
 }
 

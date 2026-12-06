@@ -57,7 +57,7 @@ alias SessionTestAsk = Send[UInt64, Offer[Recv[UInt64, End], End]]
 alias SessionTestAnswer = Recv[UInt64, Choose[Send[UInt64, End], End]]
 
 // Accept only the server's side of the request protocol.
-fn session_test_serves(_side: SessionTestAnswer) -> Bool {
+fn session_test_serves(_: SessionTestAnswer) -> Bool {
     true
 }
 
@@ -68,7 +68,7 @@ test "the dual of a protocol is what its peer does" {
 }
 
 // Accept only a protocol whose dual's dual is `SessionTestAsk`.
-fn session_test_asks(_side: SessionTestAsk) -> Bool {
+fn session_test_asks(_: SessionTestAsk) -> Bool {
     true
 }
 

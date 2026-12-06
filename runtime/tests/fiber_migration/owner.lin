@@ -40,7 +40,7 @@ fn main() -> UInt8 {
     // Creation, operation and settlement stay inside the system owner.
     // This restricted client cannot extract the resource or submit arbitrary jobs.
     let running = task.start(body, on: execution).unwrap()
-    let _sent = io.write_all(&peer, "x".as_bytes()).unwrap()
+    let _ = io.write_all(&peer, "x".as_bytes()).unwrap()
     running.close()
     peer.release()
     let (calls, lifecycle_on_system) = owner.close()

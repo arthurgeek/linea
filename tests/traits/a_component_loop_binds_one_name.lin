@@ -3,11 +3,11 @@ trait Count {
 }
 
 template impl Count {
-    fn count(_self: Self) -> UInt8 {
-        match read _self {
+    fn count(self: Self) -> UInt8 {
+        match read self {
             reflect.case => {
                 var total: UInt8 = 0
-                for (_first, _second) in reflect.components {
+                for (_, _) in reflect.components {
                     total += 1
                 }
                 total
@@ -23,6 +23,6 @@ struct Digits {
 }
 
 fn main() -> UInt8 {
-    let _digits: Digits = .{ tens = 2, ones = 5 }
+    let _: Digits = .{ tens = 2, ones = 5 }
     0
 }

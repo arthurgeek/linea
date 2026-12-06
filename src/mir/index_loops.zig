@@ -21,6 +21,15 @@ pub fn indexInstructions(gpa: std.mem.Allocator, mir: *const Mir) ![]Position {
     return positions;
 }
 
+/// A counter write must be the last instruction before an unconditional
+/// jump to its header. The verifier proves what the write does to the counter.
+pub fn entersHeaderAfterWrite(mir: *const Mir, from: BlockId, header: BlockId, write: InstId) bool {
+    const instructions = mir.instsOf(from);
+    if (instructions.len == 0 or instructions[instructions.len - 1] != write) return false;
+    const terminal = mir.terminatorOf(from);
+    return mir.tagOf(terminal) == .jump and mir.targetOf(terminal) == header;
+}
+
 pub const Result = union(enum) { valid: Facts, invalid: []const u8 };
 
 /// Function-sized indexes, rebuilt from an already structurally checked MIR.
@@ -125,14 +134,9 @@ pub const Facts = struct {
             const step_block = self.blockOf(loop.step);
             if (self.scope(initial_block) != loop.parent or self.scope(step_block) != id)
                 return "index loop counter writes lie outside their scopes";
-            for ([_]InstId{ loop.initialize, loop.step }) |store| {
-                const block = self.blockOf(store);
-                const instructions = mir.instsOf(block);
-                const last = mir.terminatorOf(block);
-                if (instructions.len == 0 or instructions[instructions.len - 1] != store or
-                    mir.tagOf(last) != .jump or mir.targetOf(last) != loop.header)
-                    return "index loop counter write does not enter its header";
-            }
+            if (!entersHeaderAfterWrite(mir, initial_block, loop.header, loop.initialize) or
+                !entersHeaderAfterWrite(mir, step_block, loop.header, loop.step))
+                return "index loop counter write does not enter its header";
         }
         for (0..mir.insts.len) |i| {
             const inst = InstId.at(@intCast(i));
@@ -269,6 +273,9 @@ test "counted index loop bounds distinguish header, body and empty iterations" {
         try testing.expect(result == .valid);
         defer result.valid.deinit(gpa);
         const loop = mir.index_loops[0];
+        try testing.expect(entersHeaderAfterWrite(&mir, result.valid.blockOf(loop.step), loop.header, loop.step));
+        try testing.expect(!entersHeaderAfterWrite(&mir, result.valid.blockOf(loop.step), loop.exit, loop.step));
+        try testing.expect(!entersHeaderAfterWrite(&mir, result.valid.blockOf(loop.initialize), loop.header, loop.step));
         const at_header = result.valid.counterBound(loop.position, loop.position).?;
         const inside = result.valid.counterBound(loop.position, loop.step).?;
         try testing.expectEqual(count, at_header.max);

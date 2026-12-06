@@ -9,7 +9,7 @@ impl Index[(UInt64, UInt64)] for Grid {
     type Elem = UInt8
 
     proj at(inout self: Self, i (row, column): (UInt64, UInt64)) -> UInt8 where carries(self) {
-        self.cells[i._0 * 2 + i._1]
+        self.cells[i.0 * 2 + i.1]
     }
 }
 

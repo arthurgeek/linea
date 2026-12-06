@@ -96,6 +96,15 @@ and stops the program (`linea: a session ended holding a value its receiver
 never took`) rather than freeing bytes a value owns, but an accepted program
 never reaches the check.
 
+A scoped worker whose creator receives one final owned result and then
+joins can wait for both the queued payload and the body's return in the
+same operation. Enqueuing the final value still completes the send. If
+the creator is already waiting for both and the body has not returned,
+the send skips waking the creator. Body completion supplies the wake.
+The join removes the queued value, then settles the body and its captures
+before returning the result. Other receives and wait-set registrations
+retain their own readiness rules.
+
 ### 4. A wait set's registration is still a reservation
 
 0265 §4.1 says a peer that made an endpoint ready keeps it ready until the

@@ -463,7 +463,7 @@ fn finish_frame[A: Allocator](sink frame: Frame[A]) -> Option[io.IoError] {
 
 impl[A: Allocator] Release for Frame[A] {
     fn release(sink self: Self) {
-        let _closed = finish_frame(self)
+        let _ = finish_frame(self)
     }
 }
 
@@ -740,10 +740,10 @@ impl[A: Allocator] Walk[A] {
     // 0 and 1 are taken as 2, the root and the current directory. Paths and
     // the walk's own storage come from `allocator`.
     pub fn open_in(allocator: A, root: Path, max_depth: UInt64 = UInt64.max, follow_symlinks: Bool = false, max_open: UInt64 = 16) -> Result[Walk[A], FsError] where carries(.Ok: allocator) {
-        let terminated = mem._terminated(allocator, root.as_bytes()) else |reason| {
+        let terminated = mem.terminated(allocator, root.as_bytes()) else |reason| {
             return .Err(.Allocation(reason))
         }
-        let opened = mem._open_dir(terminated, follow: true)
+        let opened = mem.open_dir(terminated, follow: true)
         terminated.release()
         let stream = match opened {
             Ok(stream) => stream,
@@ -956,7 +956,7 @@ impl[A: Allocator] Walk[A] {
         match read self.top {
             Some(frame) => match read frame.stream {
                 Some(stream) => {
-                    let name = mem._terminated(self.allocator, name_bytes) else |reason| {
+                    let name = mem.terminated(self.allocator, name_bytes) else |reason| {
                         return .Err(.Failed(.Allocation(reason)))
                     }
                     let answer = stream.open_at(name, self.follow)
@@ -1030,9 +1030,9 @@ impl[A: Allocator] Walk[A] {
             },
             None => {},
         }
-        let _end = put_name(&names, at, name)
+        let _ = put_name(&names, at, name)
         let answer = match read self.parents[anchor].stream {
-            Some(stream) => mem._reopen_dir(stream, names, identities, self.follow),
+            Some(stream) => mem.reopen_dir(stream, names, identities, self.follow),
             None => panic("a walk reopened below a closed directory"),
         }
         names.release()
@@ -1199,7 +1199,7 @@ impl[A: Allocator] Walk[A] {
         if !wanted {
             return
         }
-        let up = match mem._open_dir_up(child) {
+        let up = match mem.open_dir_up(child) {
             Ok(up) => up,
             Err(_) => return,
         }
@@ -1474,7 +1474,7 @@ impl Walk[mem.SystemAllocator] {
             create_dir(Path.from_str(path.view()).unwrap()).unwrap()
         }
         defer let secret = joined(outside.view(), "b/secret.txt")
-        let _written = write_file(Path.from_str(secret.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
+        let _ = write_file(Path.from_str(secret.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
         // With one open directory every directory below the root is read into
         // memory, and with sixteen each is held open; neither may be led out.
         for limit in [UInt64(1), 16] {
@@ -1485,7 +1485,7 @@ impl Walk[mem.SystemAllocator] {
                 create_dir(Path.from_str(path.view()).unwrap()).unwrap()
             }
             defer let file = joined(root.view(), "a/b/c/file.txt")
-            let _file = write_file(Path.from_str(file.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
+            let _ = write_file(Path.from_str(file.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
             var walk = Walk.open(Path.from_str(root.view()).unwrap(), max_open: limit).unwrap()
             var escaped = false
             var swapped = false
@@ -1547,8 +1547,8 @@ impl Walk[mem.SystemAllocator] {
             // or a different directory.
             defer let changed = joined(root.view(), "p/a")
             let place = prepare(mem.system(), Path.from_str(changed.view()).unwrap()).unwrap()
-            let moved_name = mem._terminated(mem.system(), "a_old".as_bytes()).unwrap()
-            let moved = mem._publish_at_fd(place.name, moved_name, place.parent, 0)
+            let moved_name = mem.terminated(mem.system(), "a_old".as_bytes()).unwrap()
+            let moved = mem.publish_at_fd(place.name, moved_name, place.parent, 0)
             moved_name.release()
             complete(place, FsFailure.empty()).unwrap()
             if moved != 0 {
@@ -1605,7 +1605,7 @@ impl Walk[mem.SystemAllocator] {
                 create_dir(Path.from_str(path.view()).unwrap()).unwrap()
             }
             defer let file = joined(root.view(), "p/b/f.txt")
-            let _written = write_file(Path.from_str(file.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
+            let _ = write_file(Path.from_str(file.view()).unwrap(), "x".as_bytes(), policy: .CreateNew).unwrap()
             var walk = walk_leaving_child(root.view(), wrong_birth)
             let recorded = match read walk.parents[1].birth {
                 Some(_) => true,
@@ -1735,7 +1735,7 @@ impl Walk[mem.SystemAllocator] {
         let place = root.view()
         var sim = io.Simulation.open(seed: 1).unwrap()
         let count = &sim.run(
-            [place] |inout _world| {
+            [place] |inout _| {
                 var walk = Walk.open(Path.from_str(place).unwrap()).unwrap()
                 var found_entries = UInt64(0)
                 for found in &walk {
@@ -1768,7 +1768,7 @@ impl[A: Allocator] Iterator for Walk[A] {
 impl[A: Allocator] Release for Walk[A] {
     // Close every directory the walk still holds, dropping a failed close.
     fn release(sink self: Self) {
-        let _closed = self.close()
+        match self.close() { _ => {} }
     }
 }
 
@@ -1805,7 +1805,7 @@ internal fn sample_tree() -> String {
     }
     for (name, contents) in [("a.txt", "tea"), ("docs/b.txt", "bread"), ("docs/deep/c.txt", "!")] {
         defer let path = joined(root.view(), name)
-        let _written = write_file(Path.from_str(path.view()).unwrap(), contents.as_bytes(), policy: .CreateNew).unwrap()
+        let _ = write_file(Path.from_str(path.view()).unwrap(), contents.as_bytes(), policy: .CreateNew).unwrap()
     }
     root
 }
@@ -1830,8 +1830,8 @@ internal fn remove_sample_tree(root: Str) {
 internal fn walk_inside_closed(root: Str) -> Walk[mem.SystemAllocator] {
     let system = mem.system()
     let root_path = Path.from_str(root).unwrap()
-    let terminated = mem._terminated(system, root_path.as_bytes()).unwrap()
-    let opened = mem._open_dir(terminated, follow: true)
+    let terminated = mem.terminated(system, root_path.as_bytes()).unwrap()
+    let opened = mem.open_dir(terminated, follow: true)
     terminated.release()
     let stream = opened.unwrap()
     let (root_device, root_inode, root_birth) = stream.lasting_identity().unwrap()
@@ -1868,8 +1868,8 @@ internal fn walk_inside_closed(root: Str) -> Walk[mem.SystemAllocator] {
 internal fn closed_frame(root: Str, below: Str, depth: UInt64) -> Frame[mem.SystemAllocator] {
     let system = mem.system()
     let whole = joined(root, below)
-    let terminated = mem._terminated(system, whole.view().as_bytes()).unwrap()
-    let opened = mem._open_dir(terminated, follow: false)
+    let terminated = mem.terminated(system, whole.view().as_bytes()).unwrap()
+    let opened = mem.open_dir(terminated, follow: false)
     terminated.release()
     let stream = opened.unwrap()
     let (device, inode, birth) = stream.lasting_identity().unwrap()
@@ -1945,8 +1945,8 @@ internal fn open_frame(root: Str, below: Str, depth: UInt64) -> Frame[mem.System
     } else {
         joined(root, below)
     }
-    let terminated = mem._terminated(system, whole.view().as_bytes()).unwrap()
-    let opened = mem._open_dir(terminated, follow: false)
+    let terminated = mem.terminated(system, whole.view().as_bytes()).unwrap()
+    let opened = mem.open_dir(terminated, follow: false)
     terminated.release()
     let stream = opened.unwrap()
     let (device, inode, birth) = stream.lasting_identity().unwrap()

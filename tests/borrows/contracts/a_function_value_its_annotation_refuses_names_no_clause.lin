@@ -1,7 +1,7 @@
 // The annotation refuses `second`, whose signature says nothing of `b`, and
 // still fixes the signature `second` must have. The escape in its body is
 // told what that signature permits, not a clause the annotation refuses.
-fn second(_a: String, b: String) -> Str {
+fn second(_: String, b: String) -> Str {
     b.view()
 }
 

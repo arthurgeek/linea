@@ -26,7 +26,8 @@ template impl Count where reflect.components: Weigh {
 struct Token {}
 
 impl Weigh for Token {
-    fn weigh(_self: Token) -> UInt64 {
+    fn weigh(self: Token) -> UInt64 {
+        let _ = borrow self
         1
     }
 }

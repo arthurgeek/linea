@@ -5,12 +5,12 @@ trait Total {
 }
 
 template impl Total where reflect.components: Value {
-    fn total(_self: Self) -> UInt8 {
+    fn total(self: Self) -> UInt8 {
         var sum: UInt8 = 0
-        match read _self {
+        match read self {
             reflect.case => {
                 for component in reflect.components {
-                    let _ = copy(component.of(_self))
+                    let _ = copy(component.of(self))
                     sum = sum + 1
                 }
             },

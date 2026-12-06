@@ -7,7 +7,8 @@ trait Prefixed {
 }
 
 template impl Prefixed {
-    fn prefixed(_self: Self, prefix: Str) -> Str {
+    fn prefixed(self: Self, prefix: Str) -> Str {
+        let _ = borrow self
         copy(prefix)
     }
 }
@@ -18,6 +19,6 @@ struct Point {
 }
 
 fn main() -> UInt8 {
-    let _printed = io.println(Point { x = 1 }.prefixed("point"))
+    match io.println(Point { x = 1 }.prefixed("point")) { _ => {} }
     0
 }

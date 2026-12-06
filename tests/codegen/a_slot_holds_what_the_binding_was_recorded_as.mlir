@@ -49,9 +49,9 @@ module {
     "llvm.intr.memcpy"(%s0, %a0, %pl0) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
     cf.br ^b0
   ^b0:
-    %rl1 = arith.constant 24 : i64 loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":14:19)
-    "llvm.intr.memcpy"(%sret, %s0, %rl1) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":14:19)
-    func.return loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":14:19)
+    %rl1 = arith.constant 24 : i64 loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":14:18)
+    "llvm.intr.memcpy"(%sret, %s0, %rl1) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> () loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":14:18)
+    func.return loc("tests/codegen/a_slot_holds_what_the_binding_was_recorded_as.lin":14:18)
   }
   func.func @main(%argc: i32, %argv: !llvm.ptr) -> i32 {
     func.call @linea_set_args(%argc, %argv) : (i32, !llvm.ptr) -> ()

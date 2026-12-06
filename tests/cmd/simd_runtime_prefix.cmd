@@ -23,7 +23,7 @@ An ordinary branch can establish the same bound on the path to the loop.
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 guarded.lin
   $ awk '/^where requires/ { print "{"; print "    if active >= 18 { return copy(values) }"; next } { print }' "$source" > early-return.lin
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 early-return.lin
-  $ sed 's/panic("invalid prefix")/let _seen = bench.black_box(active)/' guarded.lin > rejoined.lin
+  $ sed 's/panic("invalid prefix")/let _ = bench.black_box(active)/' guarded.lin > rejoined.lin
   $ linea dump-mlir rejoined.lin > rejoined.mlir 2> rejoined.stderr; test "$?" -eq 1
   $ grep -q 'T-SimdExecution' rejoined.stderr
 

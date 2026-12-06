@@ -7,6 +7,6 @@ struct Holder {}
 impl Select[fn(read mode: vault.Mode = .Preserve) -> UInt8] for Holder {}
 
 fn main() -> UInt8 {
-    let _holder = Holder {}
+    let _ = Holder {}
     0
 }

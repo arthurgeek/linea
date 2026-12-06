@@ -1103,7 +1103,7 @@ const trees = [_]Tree{
     },
     .{
         .dir = "build",
-        .roots = &.{ "source_test.zig", "guide_gate.zig", "example_tests.zig", "fiber_call_coverage.zig", "fiber_migration_metrics.zig", "fiber_scheduling_measurements.zig", "fiber_object_entry.zig", "runtime_imports.zig", "gpu_spirv_check.zig", "gpu_matrix_layout.zig" },
+        .roots = &.{ "source_test.zig", "guide_gate.zig", "example_tests.zig", "fiber_call_coverage.zig", "fiber_migration_metrics.zig", "fiber_scheduling_measurements.zig", "fiber_object_entry.zig", "runtime_imports.zig", "gpu_spirv_check.zig", "gpu_matrix_layout.zig", "gpu_fma_probe.zig" },
         .imported_by = "build.zig",
         .layered = false,
         .test_manifests = &.{ "source_test.zig", "fiber_call_coverage.zig", "fiber_migration_metrics.zig", "fiber_scheduling_measurements.zig", "fiber_object_entry.zig", "runtime_imports.zig", "gpu_spirv_check.zig" },
@@ -2600,7 +2600,7 @@ pub fn build(b: *std.Build) void {
     } else {
         const unavailable = &b.addFail("GPU tests require a GPU-enabled build; omit -Dgpu=false").step;
         gpu_tests.dependOn(unavailable);
-        for ([_][]const u8{ "gpu-runtime", "test-gpu-runtime", "test-gpu-kernels", "test-gpu-float32", "test-gpu-numerical", "test-gpu-shaders", "test-gpu-arena", "test-gpu-language", "test-gpu-compile", "bench-matrix-layout-gpu" }) |name|
+        for ([_][]const u8{ "gpu-runtime", "test-gpu-runtime", "test-gpu-reuse", "test-gpu-kernels", "test-gpu-float32", "test-gpu-float64-division", "test-gpu-float64-native", "test-gpu-float64-direct", "test-gpu-mixed-native", "test-gpu-checked-int64", "test-gpu-numerical", "test-gpu-shaders", "test-gpu-arena", "test-gpu-language", "test-gpu-compile", "bench-matrix-layout-gpu" }) |name|
             b.step(name, "Requires GPU support").dependOn(unavailable);
     }
     const cpu_only = b.step("test-cpu-only", "Execute CPU programs and verify unavailable GPU capability");
@@ -3739,6 +3739,8 @@ const rejected_by_the_compiler = [_][]const u8{
     "tests/newtypes/a_proven_value_has_nothing_to_decline.lin",
     "tests/newtypes/a_clause_the_file_ends_inside_is_refused.lin",
     "tests/modules/a_dangling_dot_off_a_qualified_type_is_one_mistake/main.lin",
+    "tests/tuples/a_float_after_a_dangling_selector_keeps_its_point.lin",
+    "tests/tuples/positional_components_are_not_named_initializers.lin",
     "tests/iter/a_for_names_what_it_walks.lin",
     "tests/arrays/inferred_length/missing_bracket_recovers.lin",
     "tests/arrays/inferred_length/missing_initializer_recovers.lin",

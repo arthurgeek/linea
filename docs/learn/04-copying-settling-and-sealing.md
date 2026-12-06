@@ -719,7 +719,7 @@ struct Chan[phantom P: Protocol] {
 }
 
 impl[T: Discardable, N: Protocol] Chan[Send[T, N]] {
-    fn send(sink self: Self, sink _value: T) -> Chan[N] {
+    fn send(sink self: Self, sink _: T) -> Chan[N] {
         let Chan { steps } = self
         .{ steps = steps + 1 }
     }
@@ -1728,13 +1728,13 @@ fn main() -> Result[UInt8, io.IoError] {
     // where the vector is made.
     var scores: Vec[UInt64] = Vec.new()
     defer scores.release()
-    let _first = &scores.push(90).settled()
+    match &scores.push(90).settled() { _ => () }
     io.println("best score {scores[0]}")?
 
     // `finish()` completes the vector: it answers `Ok` only when nothing is
     // left, and an `Err` hands the vector back to be settled.
     var queue: Vec[UInt64] = Vec.new()
-    let _queued = &queue.push(7).settled()
+    match &queue.push(7).settled() { _ => () }
     match queue.finish() {
         Ok(_) => io.println("the queue was empty")?,
         Err(left) => {

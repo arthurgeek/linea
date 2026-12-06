@@ -6,7 +6,8 @@ enum Ticket {
     Seat(UInt8),
 }
 
-fn show[T: Copyable](_shown: T) -> UInt8 {
+fn show[T: Copyable](shown: T) -> UInt8 {
+    let _ = borrow shown
     0
 }
 

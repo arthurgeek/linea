@@ -9,8 +9,8 @@ fn main() -> Result[UInt8, mem.Oom] {
             count
         },
     )?
-    let _first = &counter()
-    let _second = &counter()
+    let _ = &counter()
+    let _ = &counter()
     let third = &counter()
     counter.release()
     return .Ok(third)

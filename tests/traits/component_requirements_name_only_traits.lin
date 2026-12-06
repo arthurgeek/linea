@@ -12,6 +12,6 @@ struct Box {
 }
 
 fn main() -> UInt8 {
-    let _box: Box = .{ value = 0 }
+    let _: Box = .{ value = 0 }
     0
 }

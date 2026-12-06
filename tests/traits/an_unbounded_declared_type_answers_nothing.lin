@@ -12,7 +12,7 @@ trait Holder {
 
 struct Thing { n: UInt8 }
 
-struct Box { _n: UInt8 }
+struct Box { n_field: UInt8 }
 
 impl Elem for Thing {
     fn one(sink self: Thing) -> UInt8 {
@@ -23,7 +23,8 @@ impl Elem for Thing {
 impl Holder for Box {
     type Iter = Thing
 
-    fn get(_self: Box) -> Self.Iter {
+    fn get(self: Box) -> Self.Iter {
+        let _ = borrow self
         .{ n = 7 }
     }
 }
@@ -33,6 +34,6 @@ fn use_it[H: Holder](h: H) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let b: Box = .{ _n = 1 }
+    let b: Box = .{ n_field = 1 }
     use_it(b)
 }

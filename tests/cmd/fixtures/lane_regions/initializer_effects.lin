@@ -1,0 +1,47 @@
+import std.env
+
+fn looping(repeat: Bool) -> [Float32; 16] {
+    var value: Float32 = 0.0
+    while repeat {
+        value = 1.0
+    }
+    [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+fn marks(inout observed: Bool) -> [Float32; 16] {
+    observed = true
+    [Float32(0.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+fn overwrite_looping(values: [Float32; 16], repeat: Bool) -> [Float32; 16] {
+    var result = looping(repeat)
+    for index in UInt64(0)..16 {
+        result[index] = values[index] + 1.0
+    }
+    result
+}
+
+fn overwrite_marked(values: [Float32; 16], inout observed: Bool) -> [Float32; 16] {
+    var result = marks(&observed)
+    for index in UInt64(0)..16 {
+        result[index] = values[index] + 2.0
+    }
+    result
+}
+
+fn main() -> UInt8 {
+    let input: @simd [Float32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let repeat = env.args().at(1) == .Some("--repeat")
+    let first = overwrite_looping(input, repeat)
+    var observed = false
+    let second = overwrite_marked(input, &observed)
+    if !observed {
+        return 1
+    }
+    for index in UInt64(0)..16 {
+        if first[index] != 1.0 || second[index] != 2.0 {
+            return 2
+        }
+    }
+    0
+}

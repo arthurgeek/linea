@@ -9,11 +9,13 @@ struct Custom {}
 impl MapBody for Custom {
     type Element = Float32
 
-    fn call(_self: Self, value: Float32) -> Float32 {
+    fn call(self: Self, value: Float32) -> Float32 {
+        let _ = borrow self
         value * 2.0
     }
 
-    fn _device_kernel(_self: Self) -> mem.GpuKernel {
+    fn admit_map(self: Self) -> mem.GpuKernel {
+        let _ = borrow self
         mem.GpuKernel.none()
     }
 }
@@ -21,16 +23,18 @@ impl MapBody for Custom {
 impl BinaryBody for Custom {
     type Element = Float32
 
-    fn call(_self: Self, left: Float32, right: Float32) -> Float32 {
+    fn call(self: Self, left: Float32, right: Float32) -> Float32 {
+        let _ = borrow self
         left + right
     }
 
-    fn _device_kernel(_self: Self) -> mem.GpuKernel {
+    fn admit_binary(self: Self) -> mem.GpuKernel {
+        let _ = borrow self
         mem.GpuKernel.none()
     }
 }
 
 fn main() -> UInt8 {
-    let _custom = Custom {}
+    let _ = Custom {}
     0
 }
