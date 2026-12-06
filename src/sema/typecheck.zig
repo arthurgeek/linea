@@ -8932,7 +8932,13 @@ const Checker = struct {
         }
         // Preserve the local's type so place checking can qualify projections
         // while the diagnostic keeps the program out of lowering.
-        return if (layout != null) array else .poison;
+        if (layout == null) return .poison;
+        const field_count = self.builder.view().fieldCount(element);
+        for (0..field_count) |field| {
+            const field_type = self.builder.view().fieldType(element, @intCast(field));
+            _ = try self.builder.arrayOfLength(field_type, shape.length);
+        }
+        return array;
     }
 
     fn typeOfRefOf(

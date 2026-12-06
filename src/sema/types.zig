@@ -13533,6 +13533,10 @@ pub const Typing = struct {
             return self.arrayOfLength(element, try self.lengthOf(count));
         }
 
+        pub fn knownArray(self: *const Builder, element: TypeId, length: TypeId) ?TypeId {
+            return self.interned_arrays.get(.{ .element = element, .length = length });
+        }
+
         /// The array of `element` whose length is `length`: a `.length`
         /// entry, or a parameter standing for one.
         pub fn arrayOfLength(self: *Builder, element: TypeId, length: TypeId) !TypeId {

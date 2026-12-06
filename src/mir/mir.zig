@@ -717,24 +717,29 @@ pub const ColumnLayouts = struct {
     pub fn derive(gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!ColumnLayouts {
         var result: ColumnLayouts = .{};
         errdefer result.deinit(gpa);
-        for (functions) |*f| {
-            if (f.return_array == .columnar) try result.note(gpa, typing, f.return_type);
-            for (f.locals, f.slot_arrays) |ty, mode| {
-                if (mode == .columnar) try result.note(gpa, typing, ty);
-            }
-            for (f.insts.items(.ty), f.insts.items(.array_storage)) |ty, mode| {
-                if (mode == .columnar) try result.note(gpa, typing, ty);
-            }
-        }
+        try result.collect(gpa, typing, functions);
         return result;
     }
 
-    fn note(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, ty: TypeId) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
-        if (self.entries.contains(ty)) return;
+    pub fn collect(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
+        for (functions) |*f| {
+            if (f.return_array == .columnar) _ = try self.getOrNote(gpa, typing, f.return_type);
+            for (f.locals, f.slot_arrays) |ty, mode| {
+                if (mode == .columnar) _ = try self.getOrNote(gpa, typing, ty);
+            }
+            for (f.insts.items(.ty), f.insts.items(.array_storage)) |ty, mode| {
+                if (mode == .columnar) _ = try self.getOrNote(gpa, typing, ty);
+            }
+        }
+    }
+
+    pub fn getOrNote(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, ty: TypeId) (std.mem.Allocator.Error || error{InvalidColumnarType})!types_mod.ColumnarArrayLayout {
+        if (self.entries.get(ty)) |layout| return layout;
         if (ty.index() >= typing.pool.len) return error.InvalidColumnarType;
         const layout = try typing.columnarArrayLayout(gpa, ty) orelse return error.InvalidColumnarType;
         errdefer gpa.free(layout.columns);
         try self.entries.put(gpa, ty, layout);
+        return layout;
     }
 
     pub fn deinit(self: *ColumnLayouts, gpa: std.mem.Allocator) void {

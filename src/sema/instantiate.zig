@@ -5818,6 +5818,7 @@ const RequestBody = struct {
         var at = expression;
         const binding: BindingId = root: while (at != .none) switch (ast.exprTag(at)) {
             .field => {
+                if (flow.typing.placeProjection(at)) |projection| if (projection.column) return;
                 const selected = flow.typing.fieldSelection(ast.exprMain(at)) orelse return;
                 try path.append(flow.gpa, .{ .field = selected.field });
                 at = ast.unaryOperand(at);
@@ -6065,6 +6066,12 @@ const RequestBody = struct {
             },
             .field => {
                 const receiver = try self.expr(ast.unaryOperand(id));
+                if (flow.typing.placeProjection(id)) |projection| if (projection.column) {
+                    // A contiguous column starts with ordinary execution intent.
+                    // A record-field component selects a member of one row.
+                    flow.views.ordinary(result);
+                    return result;
+                };
                 if (flow.typing.fieldSelection(ast.exprMain(id))) |selection| {
                     flow.views.select(result, receiver, .{ .field = selection.field });
                     if (flow.values.by_fact.get(receiver)) |parent_value| {
