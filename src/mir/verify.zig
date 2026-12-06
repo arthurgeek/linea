@@ -219,12 +219,12 @@ pub fn verify(
             .id = FunctionId.at(@intCast(i)),
             .enum_parts = &enum_parts,
         };
-        if (!try v.verify()) {
-            ok = false;
-        } else if (f.return_array == .columnar or
+        const columnar = f.return_array == .columnar or
             std.mem.indexOfScalar(types_mod.ArrayStorage, f.slot_arrays, .columnar) != null or
-            std.mem.indexOfScalar(types_mod.ArrayStorage, f.insts.items(.array_storage), .columnar) != null)
-        {
+            std.mem.indexOfScalar(types_mod.ArrayStorage, f.insts.items(.array_storage), .columnar) != null;
+        if (!try v.verify(columnar)) {
+            ok = false;
+        } else if (columnar) {
             try v.reportFunction("columnar storage has no verified lowering", .{});
             ok = false;
         }
@@ -863,6 +863,9 @@ const Function = struct {
     /// The variant parts of each enum an access reached, indexed once for
     /// the whole module.
     enum_parts: *Members.EnumParts,
+    /// The body arena owns the checked descriptors. Each array's fields are
+    /// laid out once per body regardless of how often it projects a column.
+    column_layouts: std.AutoHashMapUnmanaged(TypeId, ?types_mod.ColumnarArrayLayout) = .empty,
 
     const Location = @import("index_loops.zig").Position;
 
@@ -910,8 +913,9 @@ const Function = struct {
         return self.verifySignature();
     }
 
-    fn verify(self: *Function) std.mem.Allocator.Error!bool {
+    fn verify(self: *Function, columnar: bool) std.mem.Allocator.Error!bool {
         if (!try self.references()) return false;
+        if (columnar and !try self.columnProjections()) return false;
         if (!try self.loopRequests()) return false;
         if (!try self.foreignEntriesReachOnlyC()) return false;
 
@@ -1691,6 +1695,129 @@ const Function = struct {
             types.erased(mir.typeOf(id)) == types.erased(types.variantFieldType(of, k, @intFromEnum(f.part)));
         if (named) return true;
         try self.reportInstruction(id, "%{d} names a variant payload the enum at its base does not hold there", .{id.index()});
+        return false;
+    }
+
+    const ColumnBound = struct { index: InstId, count: u32 };
+    const ColumnBounds = std.AutoHashMapUnmanaged(ColumnBound, void);
+
+    /// Follow each block in execution order. An earlier unsigned comparison
+    /// against this column's exact length is sufficient evidence for a
+    /// forward index. Facts expire at the end of the block.
+    fn columnProjections(self: *Function) std.mem.Allocator.Error!bool {
+        const mir = self.mir;
+        var bounds: ColumnBounds = .empty;
+        defer bounds.deinit(self.gpa);
+
+        for (0..mir.blockCount()) |block| {
+            bounds.clearRetainingCapacity();
+            for (mir.instsOf(BlockId.at(@intCast(block)))) |id| {
+                switch (mir.tagOf(id)) {
+                    .check => if (self.columnBound(id)) |bound| try bounds.put(self.gpa, bound, {}),
+                    .field_addr => if (!try self.columnProjection(id, &bounds)) return false,
+                    else => {},
+                }
+            }
+        }
+        return true;
+    }
+
+    fn columnBound(self: *const Function, id: InstId) ?ColumnBound {
+        const mir = self.mir;
+        const check = mir.checkOf(id);
+        if (check.kind != .index_out_of_bounds or mir.tagOf(check.value) != .cmp_lt) return null;
+        const comparison = mir.binaryOf(check.value);
+        const info = mir.typeOf(comparison.lhs).integerInfo() orelse return null;
+        if (info.signed or mir.tagOf(comparison.rhs) != .constant or mir.typeOf(comparison.rhs) != .u64) return null;
+        const count = std.math.cast(u32, mir.constantOf(comparison.rhs)) orelse return null;
+        return .{ .index = comparison.lhs, .count = count };
+    }
+
+    fn columnProjection(self: *Function, id: InstId, bounds: *const ColumnBounds) std.mem.Allocator.Error!bool {
+        const mir = self.mir;
+        const field = mir.fieldAddrOf(id);
+        if (mir.storageOf(field.base).array == .columnar) return self.columnAddress(id, field);
+
+        // A direct projection from a column uses that column's ordinary
+        // array stride. Compare its named element independently of the
+        // byte offset so an in-bounds address for another element is refused.
+        if (mir.tagOf(field.base) != .field_addr) return true;
+        const column = mir.fieldAddrOf(field.base);
+        if (!self.instInRange(column.base) or mir.storageOf(column.base).array != .columnar) return true;
+        const types = &self.module.types;
+        const of = mir.typeOf(field.base);
+        if (!self.covers(of)) return false;
+        const array = switch (types.get(of)) {
+            .array => |a| a,
+            else => return true, // The column's own verifier diagnoses this base.
+        };
+        const count = types.arrayCount(array.length);
+        if (field.variant != .none or mir.typeOf(id) != array.element or
+            mir.storageOf(id).array != .ordinary or count == null or
+            (field.part != .none and @intFromEnum(field.part) >= count.?))
+        {
+            try self.reportInstruction(id, "%{d} has no verified column element selection", .{id.index()});
+            return false;
+        }
+        const stride = types.strideOf(array.element);
+        if (field.part != .none) {
+            const ordinal = @intFromEnum(field.part);
+            if (mir.tagOf(field.offset) == .constant and mir.typeOf(field.offset) == .u64 and
+                mir.constantOf(field.offset) == @as(u64, ordinal) * stride)
+            {
+                return true;
+            }
+        } else if (mir.tagOf(field.offset) == .mul and mir.typeOf(field.offset) == .u64) {
+            const scale = mir.binaryOf(field.offset);
+            if (mir.tagOf(scale.rhs) == .constant and mir.typeOf(scale.rhs) == .u64 and
+                mir.constantOf(scale.rhs) == stride)
+            {
+                if (bounds.contains(.{ .index = scale.lhs, .count = count.? })) return true;
+                try self.reportInstruction(id, "%{d} has no preceding check for this column index", .{id.index()});
+                return false;
+            }
+        }
+        try self.reportInstruction(id, "%{d} uses a different column element stride from its layout", .{id.index()});
+        return false;
+    }
+
+    fn columnAddress(self: *Function, id: InstId, field: mir_mod.Inst.FieldAddr) std.mem.Allocator.Error!bool {
+        const mir = self.mir;
+        const types = &self.module.types;
+        const of = mir.typeOf(field.base);
+        const column_ty = mir.typeOf(id);
+        if (!self.covers(of) or !self.covers(column_ty)) return false;
+        const wanted = @intFromEnum(field.part);
+        const checked = checked: {
+            if (field.part == .none or field.variant != .none or mir.storageOf(id).array != .ordinary) break :checked null;
+            const array = switch (types.get(of)) {
+                .array => |a| a,
+                else => break :checked null,
+            };
+            const result = switch (types.get(column_ty)) {
+                .array => |a| a,
+                else => break :checked null,
+            };
+            if (!self.covers(array.element) or wanted >= types.fieldCount(array.element) or array.length != result.length)
+                break :checked null;
+            const storage = types.fieldStorage(array.element, wanted);
+            if (storage.ty != result.element or storage.array != .ordinary) break :checked null;
+
+            const entry = try self.column_layouts.getOrPut(self.gpa, of);
+            if (!entry.found_existing) entry.value_ptr.* = try types.columnarArrayLayout(self.gpa, of);
+            const layout = entry.value_ptr.* orelse break :checked null;
+            break :checked layout.columns[wanted];
+        };
+        const geometry = checked orelse {
+            try self.reportInstruction(id, "%{d} does not name a contiguous column of its base", .{id.index()});
+            return false;
+        };
+        if (mir.tagOf(field.offset) == .constant and mir.typeOf(field.offset) == .u64 and
+            mir.constantOf(field.offset) == geometry.offset)
+        {
+            return true;
+        }
+        try self.reportInstruction(id, "%{d} uses a different column offset from its layout", .{id.index()});
         return false;
     }
 
@@ -2973,6 +3100,9 @@ pub const Harness = struct {
 
     const zero: TypeId = @enumFromInt(TypeId.builtins.len + 27);
     pub const empty_floats: TypeId = @enumFromInt(TypeId.builtins.len + 28);
+    const plain_array: TypeId = @enumFromInt(TypeId.builtins.len + 29);
+    const word_array: TypeId = @enumFromInt(TypeId.builtins.len + 30);
+    const tokens_array: TypeId = @enumFromInt(TypeId.builtins.len + 31);
 
     /// What a synthesised signature says beyond what its slots imply: each
     /// parameter's convention, where the slot role's guess is not the one a
@@ -2998,7 +3128,7 @@ pub const Harness = struct {
                 missing_params += function.param_count;
             }
 
-            const fixed_type_count = TypeId.builtins.len + 29;
+            const fixed_type_count = TypeId.builtins.len + 32;
             const pool = try gpa.alloc(types_mod.Type, fixed_type_count + missing_signatures);
             errdefer gpa.free(pool);
             @memcpy(pool[0..TypeId.builtins.len], &TypeId.builtins);
@@ -3022,6 +3152,9 @@ pub const Harness = struct {
             pool[@intFromEnum(zero)] = .{ .length = .{ .value = 0, .name = "0" } };
             pool[@intFromEnum(empty_floats)] = .{ .array = .{ .name = "[Float32; 0]", .element = .f32, .length = zero } };
             pool[@intFromEnum(two)] = .{ .length = .{ .value = 2, .name = "2" } };
+            pool[@intFromEnum(plain_array)] = .{ .array = .{ .name = "[Plain; 2]", .element = plain, .length = two } };
+            pool[@intFromEnum(word_array)] = .{ .array = .{ .name = "[UInt64; 2]", .element = .u64, .length = two } };
+            pool[@intFromEnum(tokens_array)] = .{ .array = .{ .name = "[Tokens; 2]", .element = tokens, .length = two } };
             pool[@intFromEnum(big_borrow)] = .{ .borrow = .{ .referent = big, .name = "borrow Big" } };
             pool[@intFromEnum(pair_borrow)] = .{ .borrow = .{ .referent = pair, .name = "borrow Pair" } };
             pool[@intFromEnum(token)] = .{ .struct_ = .{ .name = "Token", .first_field = 0, .field_count = 0, .ownership_policy = .linear } };
@@ -5869,6 +6002,121 @@ test "the entry point returns a register, so a slot escaping it is reported" {
     const got = try h.run();
     try testing.expect(!got.ok);
     try expectSaid(got.said, "returns the address of a slot in this frame");
+}
+
+test "columnar projections reject a relocated column or a wrong element stride" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    const rows = Harness.plain_array;
+    const slot = try b.addStorageLocal(.{ .ty = rows, .array = .columnar }, .value);
+    const entry = try b.addBlock();
+    const base = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = rows, .array_storage = .columnar, .span = Span.empty, .data = .{ .local = slot } });
+    const column_offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 0 } });
+    const column = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.word_array, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = column_offset, .part = .at(0) } } });
+    const row_offset = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
+    _ = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .u64, .span = Span.empty, .data = .{ .field = .{ .base = column, .offset = row_offset, .part = .at(1) } } });
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const baseline = try h.run();
+    try testing.expect(!baseline.ok);
+    try expectSaid(baseline.said, "columnar storage has no verified lowering");
+
+    const data = h.module.functions[0].insts.items(.data);
+    data[column_offset.index()].constant = 8;
+    const relocated = try h.run();
+    try testing.expect(!relocated.ok);
+    try expectSaid(relocated.said, "uses a different column offset");
+
+    data[column_offset.index()].constant = 0;
+    data[row_offset.index()].constant = 4;
+    const wrong_stride = try h.run();
+    try testing.expect(!wrong_stride.ok);
+    try expectSaid(wrong_stride.said, "uses a different column element stride");
+}
+
+test "columnar projections reject a mutated dynamic stride or bounds check" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    const rows = Harness.plain_array;
+    const slot = try b.addStorageLocal(.{ .ty = rows, .array = .columnar }, .value);
+    const entry = try b.addBlock();
+    const base = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = rows, .array_storage = .columnar, .span = Span.empty, .data = .{ .local = slot } });
+    const zero = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 0 } });
+    const column = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.word_array, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = zero, .part = .at(0) } } });
+    const index = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 1 } });
+    const length = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 2 } });
+    const within = try b.addInst(entry, .{ .tag = .cmp_lt, .ty = .bool_, .span = Span.empty, .data = .{ .binary = .{ .lhs = index, .rhs = length } } });
+    const check = try b.addInst(entry, .{ .tag = .check, .ty = .bool_, .span = Span.empty, .data = .{ .check = .{ .value = within, .kind = .index_out_of_bounds } } });
+    const stride = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
+    const offset = try b.addInst(entry, .{ .tag = .mul, .ty = .u64, .span = Span.empty, .data = .{ .binary = .{ .lhs = index, .rhs = stride } } });
+    const row = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .u64, .span = Span.empty, .data = .{ .field = .{ .base = column, .offset = offset } } });
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const baseline = try h.run();
+    try testing.expect(!baseline.ok);
+    try expectSaid(baseline.said, "columnar storage has no verified lowering");
+
+    const data = h.module.functions[0].insts.items(.data);
+    data[stride.index()].constant = 4;
+    const bad_stride = try h.run();
+    try testing.expect(!bad_stride.ok);
+    try expectSaid(bad_stride.said, "uses a different column element stride");
+
+    data[stride.index()].constant = 8;
+    data[length.index()].constant = 3;
+    const bad_bounds = try h.run();
+    try testing.expect(!bad_bounds.ok);
+    try expectSaid(bad_bounds.said, "has no preceding check for this column index");
+
+    data[length.index()].constant = 2;
+    const instructions = @constCast(h.module.functions[0].instsOf(entry));
+    const check_position = std.mem.indexOfScalar(InstId, instructions, check).?;
+    const row_position = std.mem.indexOfScalar(InstId, instructions, row).?;
+    std.mem.rotate(InstId, instructions[check_position .. row_position + 1], 1);
+    const late_check = try h.run();
+    try testing.expect(!late_check.ok);
+    try expectSaid(late_check.said, "has no preceding check for this column index");
+}
+
+test "zero-byte columnar projections still require a field and an in-bounds row" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    const rows = Harness.tokens_array;
+    const slot = try b.addStorageLocal(.{ .ty = rows, .array = .columnar }, .value);
+    const entry = try b.addBlock();
+    const base = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = rows, .array_storage = .columnar, .span = Span.empty, .data = .{ .local = slot } });
+    const zero = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 0 } });
+    const column = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.token_array, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = zero, .part = .at(1) } } });
+    const row = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.token, .span = Span.empty, .data = .{ .field = .{ .base = column, .offset = zero, .part = .at(1) } } });
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const baseline = try h.run();
+    try testing.expect(!baseline.ok);
+    try expectSaid(baseline.said, "columnar storage has no verified lowering");
+
+    const data = h.module.functions[0].insts.items(.data);
+    data[column.index()].field.part = .at(2);
+    const bad_column = try h.run();
+    try testing.expect(!bad_column.ok);
+    try expectSaid(bad_column.said, "does not name a contiguous column");
+
+    data[column.index()].field.part = .at(1);
+    data[row.index()].field.part = .at(2);
+    const bad_row = try h.run();
+    try testing.expect(!bad_row.ok);
+    try expectSaid(bad_row.said, "has no verified column element selection");
 }
 
 test "a byte copy refuses unequal layouts for the same array type and size" {
