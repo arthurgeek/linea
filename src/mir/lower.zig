@@ -2599,7 +2599,8 @@ const Lowerer = struct {
 
         // The one blit that leaves its source owned: `copy_value` rather than
         // the `move_value` every other transfer of an aggregate is.
-        const slot = try self.b.addLocal(ty, .value);
+        const storage: types_mod.StorageType = .{ .ty = ty, .array = self.b.insts.items(.array_storage)[value.index()] };
+        const slot = try self.b.addStorageLocal(storage, .value);
         const dst = try self.emit(.addr_of, ty, span, .{ .local = slot });
         _ = try self.emit(.copy_value, ty, span, .{ .binary = .{ .lhs = dst, .rhs = value } });
         return self.loadLocal(slot, ty, span);
@@ -7471,6 +7472,46 @@ test "a columnar owning walk gathers the current row before an early return" {
         \\}
     , .gated_soa);
     defer module.deinit(gpa);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    if (sink.items().len != 1) for (sink.items()) |report|
+        std.debug.print("{s}\n", .{report.message});
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectStringEndsWith(sink.items()[0].message, "columnar storage has no verified lowering");
+}
+
+test "a whole columnar array copy transfers between columnar slots" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [
+        \\        .{ id = 1, mass = 7, kind = 2 },
+        \\        .{ id = 3, mass = 8, kind = 4 },
+        \\    ]
+        \\    let snapshot: @soa [Particle; 2] = copy(particles)
+        \\    particles[0].kind + snapshot[1].kind
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var copied = false;
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .copy_value) continue;
+        const pair = entry.binaryOf(.at(@intCast(ordinal)));
+        const source = entry.storageOf(pair.rhs);
+        if (source.array != .columnar) continue;
+        const target = entry.storageOf(pair.lhs);
+        try testing.expectEqual(source, target);
+        try testing.expectEqual(@as(u32, 32), module.layoutOfStorage(target).size);
+        try testing.expectEqual(@as(u32, 48), module.layoutOf(target.ty).size);
+        copied = true;
+    }
+    try testing.expect(copied);
 
     var sink = Sink.init(gpa);
     try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));

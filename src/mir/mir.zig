@@ -1437,6 +1437,13 @@ pub const Mir = struct {
         return .{ .ty = self.typeOf(i), .array = self.insts.items(.array_storage)[i.index()] };
     }
 
+    /// The layout used by a checked aggregate transfer. Verification requires
+    /// both columnar operands to agree with its logical type and layout.
+    pub fn transferStorageOf(self: *const Mir, i: InstId) types_mod.StorageType {
+        const pair = self.binaryOf(i);
+        return .{ .ty = self.typeOf(i), .array = self.storageOf(pair.lhs).array };
+    }
+
     pub fn slotStorageOf(self: *const Mir, local: LocalId) types_mod.StorageType {
         return .{ .ty = self.locals[local.index()], .array = self.slot_arrays[local.index()] };
     }

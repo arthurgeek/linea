@@ -404,7 +404,7 @@ const Place = union(enum) {
     static: TypedAt,
 
     const At = struct { local: LocalId, off: u32 };
-    const TypedAt = struct { ty: TypeId, off: u32 };
+    const TypedAt = struct { ty: TypeId, off: u32, array: types_mod.ArrayStorage = .ordinary };
 
     /// The same object, further in. Saturating, because a constant this pass
     /// found out of range is already reported and must not wrap into one that
@@ -414,9 +414,9 @@ const Place = union(enum) {
             .none => .none,
             .slot => |p| .{ .slot = .{ .local = p.local, .off = p.off +| by } },
             .lent => |p| .{ .lent = .{ .local = p.local, .off = p.off +| by } },
-            .returned => |p| .{ .returned = .{ .ty = p.ty, .off = p.off +| by } },
-            .heap => |p| .{ .heap = .{ .ty = p.ty, .off = p.off +| by } },
-            .static => |p| .{ .static = .{ .ty = p.ty, .off = p.off +| by } },
+            .returned => |p| .{ .returned = .{ .ty = p.ty, .off = p.off +| by, .array = p.array } },
+            .heap => |p| .{ .heap = .{ .ty = p.ty, .off = p.off +| by, .array = p.array } },
+            .static => |p| .{ .static = .{ .ty = p.ty, .off = p.off +| by, .array = p.array } },
         };
     }
 
@@ -530,8 +530,8 @@ pub fn attribute(module: *const Module, mir: *const Mir, out: []Address) void {
                     if (!coversType(module, within) or !coversType(module, mir.typeOf(id))) break :blk .{ .carrier = base.carrier };
                     const step: Step = .{
                         .at = base.inner,
-                        .extent = module.layoutOf(within).size,
-                        .elem = module.layoutOf(mir.typeOf(id)).size,
+                        .extent = module.layoutOfStorage(mir.storageOf(p.lhs)).size,
+                        .elem = module.layoutOfStorage(mir.storageOf(id)).size,
                     };
                     var stepped = base;
                     if (base.depth == 0) {
@@ -561,7 +561,8 @@ pub fn attribute(module: *const Module, mir: *const Mir, out: []Address) void {
                 // about.
                 if (!coversType(module, module.functionOf(c.func).return_type)) break :blk .{ .carrier = .{ .inst = id } };
                 if (!module.returnsIndirectly(c.func)) break :blk .{ .carrier = .{ .inst = id } };
-                break :blk .{ .origin = .{ .returned = .{ .ty = module.functionOf(c.func).return_type, .off = 0 } }, .carrier = .{ .inst = id } };
+                const result = module.functionOf(c.func).returnStorage();
+                break :blk .{ .origin = .{ .returned = .{ .ty = result.ty, .off = 0, .array = result.array } }, .carrier = .{ .inst = id } };
             },
             .call_indirect => blk: {
                 if (!module.indirectReturnsByAddress(mir, id)) break :blk .{ .carrier = .{ .inst = id } };
@@ -2454,7 +2455,8 @@ const Function = struct {
             .returned, .heap, .static => |p| blk: {
                 const t = p.ty;
                 if (!self.covers(t)) break :blk null;
-                break :blk Object{ .storage = .{ .ty = t, .array = .ordinary }, .extent = self.layoutOf(t).size };
+                const storage: types_mod.StorageType = .{ .ty = t, .array = p.array };
+                break :blk Object{ .storage = storage, .extent = self.module.layoutOfStorage(storage).size };
             },
         };
     }
@@ -2480,29 +2482,36 @@ const Function = struct {
 
                 .borrow, .address_bits, .benchmark_barrier => {
                     const address = mir.unaryOf(id);
-                    try self.through(id, places[address.index()], mir.typeOf(address), "observes");
+                    try self.through(id, places[address.index()], self.module.layoutOfStorage(mir.storageOf(address)).size, "observes");
                 },
                 .load_indirect => {
                     try self.moves(id, mir.typeOf(id), "reads");
                     const address = mir.unaryOf(id);
-                    try self.through(id, places[address.index()], mir.typeOf(id), "reads");
+                    try self.through(id, places[address.index()], self.layoutOf(mir.typeOf(id)).size, "reads");
                 },
                 .store_indirect => {
                     const p = mir.binaryOf(id);
                     try self.moves(id, mir.typeOf(id), "writes");
                     try self.writable(id, places[p.lhs.index()], "writes");
-                    try self.through(id, places[p.lhs.index()], mir.typeOf(id), "writes");
+                    try self.through(id, places[p.lhs.index()], self.layoutOf(mir.typeOf(id)).size, "writes");
                 },
                 .load_raw => try self.moves(id, mir.typeOf(id), "reads"),
                 .store_raw => try self.moves(id, mir.typeOf(id), "writes"),
                 .copy_value, .move_value => {
                     const p = mir.binaryOf(id);
-                    if (mir.storageOf(p.lhs).array != mir.storageOf(p.rhs).array) {
+                    const destination = mir.storageOf(p.lhs);
+                    const source = mir.storageOf(p.rhs);
+                    const ty = mir.typeOf(id);
+                    if (destination.array != source.array or
+                        (destination.array == .columnar and (destination.ty != ty or source.ty != ty)))
+                    {
                         try self.reportInstruction(id, "%{d} copies between incompatible physical layouts", .{id.index()});
+                        continue;
                     }
+                    const width = self.module.layoutOfStorage(mir.transferStorageOf(id)).size;
                     try self.writable(id, places[p.lhs.index()], "copies into");
-                    try self.through(id, places[p.lhs.index()], mir.typeOf(id), "copies into");
-                    try self.through(id, places[p.rhs.index()], mir.typeOf(id), "copies from");
+                    try self.through(id, places[p.lhs.index()], width, "copies into");
+                    try self.through(id, places[p.rhs.index()], width, "copies from");
                 },
 
                 // Every argument reaching an indirect parameter must name at
@@ -2605,7 +2614,7 @@ const Function = struct {
         self: *Function,
         id: InstId,
         place: Place,
-        ty: TypeId,
+        width: u32,
         how: []const u8,
     ) std.mem.Allocator.Error!void {
         // An address this pass cannot attribute is not checked and not
@@ -2618,7 +2627,6 @@ const Function = struct {
         // an address through memory; that is the widening this exemption
         // trades away, and it should be paid deliberately, not guessed at.
         const object = self.objectOf(place) orelse return;
-        const width = self.layoutOf(ty).size;
         const off = place.offset();
 
         if (@as(u64, off) + width > object.extent) {
@@ -2691,7 +2699,7 @@ const Function = struct {
 
             const wants = callee.locals[i];
             if (!self.covers(wants)) continue;
-            const needed = self.layoutOf(wants).size;
+            const needed = self.module.layoutOfStorage(callee.slotStorageOf(.at(@intCast(i)))).size;
 
             const place = places[a.index()];
             const object = self.objectOf(place) orelse continue;
