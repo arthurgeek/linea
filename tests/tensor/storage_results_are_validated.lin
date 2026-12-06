@@ -26,19 +26,28 @@ impl Storage[Float32] for Bad {
         self.values.length()
     }
 
-    fn map[B: tensor.MapBody](self: Self, _body: B) -> Result[Self, ShapeError] where B.Element == Float32 {
+    fn map[B: tensor.MapBody](self: Self, body: B) -> Result[Self, ShapeError] where B.Element == Float32 {
+        let _ = borrow body
         wrong(self.values.allocator())
     }
 
-    fn zip_with[B: tensor.BinaryBody](self: Self, _right: Self, _body: B) -> Result[Self, ShapeError] where B.Element == Float32 {
+    fn zip_with[B: tensor.BinaryBody](self: Self, right: Self, body: B) -> Result[Self, ShapeError] where B.Element == Float32 {
+        let _ = borrow right
+        let _ = borrow body
         wrong(self.values.allocator())
     }
 
-    fn reduce[B: tensor.BinaryBody](self: Self, _initial: Float32, _body: B) -> Result[Self, ShapeError] where B.Element == Float32 {
+    fn reduce[B: tensor.BinaryBody](self: Self, initial: Float32, body: B) -> Result[Self, ShapeError] where B.Element == Float32 {
+        let _ = borrow initial
+        let _ = borrow body
         wrong(self.values.allocator())
     }
 
-    fn matmul(self: Self, _right: Self, _rows: UInt64, _inner: UInt64, _columns: UInt64) -> Result[Self, ShapeError] {
+    fn matmul(self: Self, right: Self, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Self, ShapeError] {
+        let _ = borrow right
+        let _ = borrow rows
+        let _ = borrow inner
+        let _ = borrow columns
         wrong(self.values.allocator())
     }
 }
@@ -61,7 +70,8 @@ impl tensor.AllocationDomain for WrongLength {
         wrong(self.allocator)
     }
 
-    fn copy_rows[let rows: UInt64, let columns: UInt64](self: Self, _values: [[Float32; columns]; rows]) -> Result[Bad, ShapeError] where carries(.Ok: self) {
+    fn copy_rows[let rows: UInt64, let columns: UInt64](self: Self, values: [[Float32; columns]; rows]) -> Result[Bad, ShapeError] where carries(.Ok: self) {
+        let _ = borrow values
         wrong(self.allocator)
     }
 }

@@ -13,7 +13,7 @@ fn main() -> UInt8 {
     }
     let second: UInt8 = match b {
         None => 1,
-        Some(_n) => 0,
+        Some(_) => 0,
     }
     first + second
 }

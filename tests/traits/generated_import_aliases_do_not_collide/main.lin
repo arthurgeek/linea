@@ -13,6 +13,6 @@ struct Other {}
 
 fn main() -> UInt8 {
     let item: Item = .{}
-    let _other: Other = .{}
+    let _: Other = .{}
     protocol.Label.label(item) + _linea_trait_0.zero()
 }

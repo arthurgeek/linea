@@ -4,7 +4,7 @@
 // written as a word in scope.
 import pct
 
-fn widest(_p: pct.Pair) -> UInt8 {
+fn widest(_: pct.Pair) -> UInt8 {
     1
 }
 

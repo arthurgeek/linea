@@ -3,7 +3,7 @@
 // item's type is, with no `Display` asked of it.
 import std.iter
 
-fn _render[I: Iterator, A: Allocator, T, W: Writer](failure: iter.CollectFailure[I, A, T], inout writer: W) -> Result[(), W.Error] where carries(.Err: writer) {
+pub fn render[I: Iterator, A: Allocator, T, W: Writer](failure: iter.CollectFailure[I, A, T], inout writer: W) -> Result[(), W.Error] where carries(.Err: writer) {
     failure.fmt(&writer)
 }
 

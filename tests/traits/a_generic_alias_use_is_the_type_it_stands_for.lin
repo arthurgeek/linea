@@ -8,7 +8,7 @@ struct Pair[A, B] {
 alias Swap[A, B] = Pair[B, A]
 
 trait Give[T] {
-    fn give(_self: Self, x: T) -> UInt8
+    fn give(_: Self, x: T) -> UInt8
 }
 
 struct Holder {
@@ -16,13 +16,13 @@ struct Holder {
 }
 
 impl Give[Swap[UInt8, Bool]] for Holder {
-    fn give(_self: Self, x: Swap[UInt8, Bool]) -> UInt8 {
+    fn give(_: Self, x: Swap[UInt8, Bool]) -> UInt8 {
         x.second
     }
 }
 
 impl Give[Pair[Bool, UInt8]] for Holder {
-    fn give(_self: Self, x: Pair[Bool, UInt8]) -> UInt8 {
+    fn give(_: Self, x: Pair[Bool, UInt8]) -> UInt8 {
         x.second + 1
     }
 }

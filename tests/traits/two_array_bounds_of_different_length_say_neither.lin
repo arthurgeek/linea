@@ -15,7 +15,8 @@ struct Board {
 impl Lookup[[UInt8; 4]] for Board {
     type Elem = UInt8
 
-    fn at(_self: Board, i: [UInt8; 4]) -> UInt8 {
+    fn at(self: Board, i: [UInt8; 4]) -> UInt8 {
+        let _ = borrow self
         i[0]
     }
 }
@@ -23,12 +24,13 @@ impl Lookup[[UInt8; 4]] for Board {
 impl Lookup[[UInt8; 8]] for Board {
     type Elem = Bool
 
-    fn at(_self: Board, i: [UInt8; 8]) -> Bool {
+    fn at(self: Board, i: [UInt8; 8]) -> Bool {
+        let _ = borrow self
         i[0] > 0
     }
 }
 
-fn _either[C: Lookup[[UInt8; 4]] + Lookup[[UInt8; 8]]](sink v: C.Elem) -> C.Elem {
+pub fn either[C: Lookup[[UInt8; 4]] + Lookup[[UInt8; 8]]](sink v: C.Elem) -> C.Elem {
     v
 }
 

@@ -1,9 +1,9 @@
 trait Label {
-    fn label(_self: Self) -> UInt8
+    fn label(_: Self) -> UInt8
 }
 
 template impl Label where reflect.target: struct {
-    fn label(_self: Self) -> UInt8 {
+    fn label(_: Self) -> UInt8 {
         7
     }
 }

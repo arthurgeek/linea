@@ -1,12 +1,12 @@
 program decls=3
-  decl function "held" tokens 14..27
-    in _Holds
+  decl function "held" tokens 15..28
+    in Holds
     param read "x" : Self
     param read "t" : T
     returns UInt8
-  decl trait_ "_Holds" tokens 8..28
+  decl pub trait_ "Holds" tokens 8..29
     type param "T"
-  decl function "main" tokens 28..37
+  decl function "main" tokens 29..38
     returns UInt8
-    expr %1 block tokens 34..37
-      expr %0 int_literal tokens 35..36 "0"
+    expr %1 block tokens 35..38
+      expr %0 int_literal tokens 36..37 "0"

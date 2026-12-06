@@ -13,7 +13,7 @@ fn count_down(start: Float32) -> Float32 {
 
 fn counted(start: Float32, rounds: UInt64) -> Float32 {
     var result = start
-    for _round in UInt64(0)..rounds {
+    for _ in UInt64(0)..rounds {
         result += 1.0
     }
     result

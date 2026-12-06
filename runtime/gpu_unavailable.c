@@ -11,6 +11,11 @@ void linea_gpu_close(unsigned long device) {
     (void)device;
 }
 
+int linea_gpu_supports_int64(unsigned long device) {
+    (void)device;
+    return 0;
+}
+
 long linea_gpu_buffer_new(unsigned long device, unsigned long bytes) {
     (void)device;
     (void)bytes;
@@ -64,6 +69,12 @@ long linea_gpu_buffer_sized_like(unsigned long input, unsigned long bytes) {
     return -ENODEV;
 }
 
+long linea_gpu_result_buffer_sized_like(unsigned long input, unsigned long bytes) {
+    (void)input;
+    (void)bytes;
+    return -ENODEV;
+}
+
 long linea_gpu_upload(unsigned long buffer, unsigned long at, unsigned long bytes) {
     (void)buffer;
     (void)at;
@@ -71,7 +82,13 @@ long linea_gpu_upload(unsigned long buffer, unsigned long at, unsigned long byte
     return -ENODEV;
 }
 
-long linea_gpu_download(unsigned long buffer, unsigned long at, unsigned long bytes) {
+long linea_gpu_download_owned(unsigned long buffer, unsigned long bytes) {
+    (void)buffer;
+    (void)bytes;
+    return -ENODEV;
+}
+
+long linea_gpu_download_into(unsigned long buffer, unsigned long at, unsigned long bytes) {
     (void)buffer;
     (void)at;
     (void)bytes;
@@ -83,6 +100,32 @@ long linea_gpu_map(unsigned long input, unsigned long output, unsigned long kern
     (void)output;
     (void)kernel;
     (void)count;
+    return -ENODEV;
+}
+
+long linea_gpu_pipeline_batch(unsigned long predecessor, unsigned long input, unsigned long *output,
+                              unsigned long *output_bytes, unsigned long stages_at, unsigned long *offered,
+                              unsigned long count) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)output_bytes;
+    (void)stages_at;
+    (void)offered;
+    (void)count;
+    return -ENODEV;
+}
+
+long linea_gpu_map_after(unsigned long predecessor, unsigned long input, unsigned long output,
+                         unsigned long kernel, unsigned long count, unsigned long use_uniform,
+                         unsigned long uniform_bits) {
+    (void)predecessor;
+    (void)input;
+    (void)output;
+    (void)kernel;
+    (void)count;
+    (void)use_uniform;
+    (void)uniform_bits;
     return -ENODEV;
 }
 
@@ -106,6 +149,28 @@ long linea_gpu_matmul(unsigned long left, unsigned long right, unsigned long out
     return -ENODEV;
 }
 
+long linea_gpu_reduce_after(unsigned long predecessor, unsigned long input, unsigned long output,
+                            unsigned long kernel, unsigned long count, unsigned long initial_bits) {
+    (void)predecessor;
+    return linea_gpu_reduce(input, output, kernel, count, initial_bits);
+}
+
+long linea_gpu_matmul_after(unsigned long predecessor, unsigned long left, unsigned long right,
+                            unsigned long output, unsigned long kernel, unsigned long rows,
+                            unsigned long inner, unsigned long columns) {
+    (void)predecessor;
+    return linea_gpu_matmul(left, right, output, kernel, rows, inner, columns);
+}
+
+long linea_gpu_matmul_join(unsigned long left_pending, unsigned long right_pending,
+                           unsigned long left, unsigned long right, unsigned long output,
+                           unsigned long kernel, unsigned long rows, unsigned long inner,
+                           unsigned long columns) {
+    (void)left_pending;
+    (void)right_pending;
+    return linea_gpu_matmul(left, right, output, kernel, rows, inner, columns);
+}
+
 long linea_gpu_map_uniform(unsigned long input, unsigned long output, unsigned long kernel, unsigned long count, unsigned long uniform_bits) {
     (void)input;
     (void)output;
@@ -122,6 +187,39 @@ long linea_gpu_zip(unsigned long left, unsigned long right, unsigned long output
     (void)kernel;
     (void)count;
     return -ENODEV;
+}
+
+long linea_gpu_zip_after(unsigned long predecessor, unsigned long left, unsigned long right,
+                         unsigned long output, unsigned long kernel, unsigned long count) {
+    (void)predecessor;
+    return linea_gpu_zip(left, right, output, kernel, count);
+}
+
+long linea_gpu_zip_join(unsigned long left_pending, unsigned long right_pending,
+                        unsigned long left, unsigned long right, unsigned long output,
+                        unsigned long kernel, unsigned long count) {
+    (void)left_pending;
+    (void)right_pending;
+    return linea_gpu_zip(left, right, output, kernel, count);
+}
+
+long linea_gpu_outer_words(unsigned long columns, unsigned long rows, unsigned long output,
+                           unsigned long kernel, unsigned long width, unsigned long height) {
+    (void)columns;
+    (void)rows;
+    (void)output;
+    (void)kernel;
+    (void)width;
+    (void)height;
+    return -ENODEV;
+}
+
+long linea_gpu_outer_join(unsigned long column_pending, unsigned long row_pending,
+                          unsigned long columns, unsigned long rows, unsigned long output,
+                          unsigned long kernel, unsigned long width, unsigned long height) {
+    (void)column_pending;
+    (void)row_pending;
+    return linea_gpu_outer_words(columns, rows, output, kernel, width, height);
 }
 
 long linea_gpu_arena_new(unsigned long device, unsigned long limit) {

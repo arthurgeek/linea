@@ -10,19 +10,25 @@ trait Scale[T] {
 struct Ruler {}
 
 impl Scale[UInt16] for Ruler {
-    fn scale(_self: Self, _by: UInt16) -> UInt8 {
+    fn scale(self: Self, by: UInt16) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow by
         2
     }
 }
 
 impl Scale[Int8] for Ruler {
-    fn scale(_self: Self, _by: Int8) -> UInt8 {
+    fn scale(self: Self, by: Int8) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow by
         4
     }
 }
 
 impl Scale[Bool] for Ruler {
-    fn scale(_self: Self, _by: Bool) -> UInt8 {
+    fn scale(self: Self, by: Bool) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow by
         8
     }
 }
@@ -30,13 +36,17 @@ impl Scale[Bool] for Ruler {
 struct Gauge {}
 
 impl Scale[UInt8] for Gauge {
-    fn scale(_self: Self, _by: UInt8) -> UInt8 {
+    fn scale(self: Self, by: UInt8) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow by
         16
     }
 }
 
 impl Scale[Bool] for Gauge {
-    fn scale(_self: Self, _by: Bool) -> UInt8 {
+    fn scale(self: Self, by: Bool) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow by
         32
     }
 }

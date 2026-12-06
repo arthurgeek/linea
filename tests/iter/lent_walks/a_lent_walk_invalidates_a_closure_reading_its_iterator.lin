@@ -17,7 +17,7 @@ fn batch(n: UInt64) -> Vec[Payment, mem.SystemAllocator] {
     built.unwrap()
 }
 
-fn peek(_d: mem.Drain[Payment, mem.SystemAllocator]) -> UInt64 {
+fn peek(_: mem.Drain[Payment, mem.SystemAllocator]) -> UInt64 {
     1
 }
 

@@ -33,6 +33,7 @@ impl Greeter {
     // `self` is only lent to read, so a caller may still hold the name read
     // from it, and renaming through it is refused.
     pub fn rename(self: Self, name: Str) {
+        let _ = rename_twice
         let copied = ffi.CString.open(name) else |_| {
             return
         }
@@ -47,7 +48,7 @@ impl Greeter {
 }
 
 // Nor through a plain parameter of any function.
-fn _rename_twice(greeter: Handle, name: ffi.CText) {
+fn rename_twice(greeter: Handle, name: ffi.CText) {
     greeter_rename(greeter, name)
     greeter_rename(greeter, name)
 }

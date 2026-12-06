@@ -154,7 +154,7 @@ test "CI keeps native sanitizer tests in their matrix job before the corpus" {
     const corpus_at = std.mem.indexOf(u8, sanitize, "- name: Conformance suite under ${{ matrix.sanitizer }}") orelse return error.NoSanitizedCorpusStep;
     try testing.expect(native_at < corpus_at);
     try testing.expectEqualStrings(
-        "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend -Dsanitize=${{ matrix.sanitizer }}",
+        "run: nix develop --command zig build test-native-math test-native-io test-native-net test-native-process test-native-clock test-native-runtime test-native-task test-fiber-completion-backend test-gpu-reuse -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(sanitize, "zig build test-native-math "),
     );
 }
@@ -168,7 +168,7 @@ test "CI bounds sanitizer work and retains runner resource evidence" {
     const corpus = try stepText(sanitize, "Conformance suite under ${{ matrix.sanitizer }}");
     try testing.expect(std.mem.indexOf(u8, corpus, ".github/scripts/resource-log.sh follow") != null);
     try testing.expectEqualStrings(
-        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=${{ matrix.sanitizer == 'address' && 3 || 2 }} -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
+        "nice -n 10 nix develop --command zig build conformance --release=safe -j2 -Dsequential -Dwalkers=2 -Dscratch=\"$LINEA_SCRATCH-$GITHUB_JOB-${{ matrix.sanitizer }}\" -Dsanitize=${{ matrix.sanitizer }}",
         try onlyLineWith(corpus, "zig build conformance "),
     );
     const saved = try stepText(sanitize, "Keep the resource log");

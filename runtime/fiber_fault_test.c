@@ -49,7 +49,7 @@ static void body(unsigned long endpoint, unsigned long at, unsigned long len) {
     unsigned long high;
     linea_thread_guard_bounds(&fiber_guard, &high);
     assert(high - fiber_guard == 65536);
-    if (mode == 1) fault_on_guard();
+    if (mode == 1 || mode == 6) fault_on_guard();
     if (mode == 3) (void)recurse(0);
     if (mode == 2 || mode == 4) {
         linea_fiber_yield();
@@ -62,7 +62,14 @@ static void child_case(unsigned which) {
     mode = which;
     const long loop = linea_loop_open(1);
     assert(loop > 0);
-    const long task = linea_task_prepare_on(131072, (unsigned long)loop);
+    unsigned long bytes = 131072;
+    if (which == 6) {
+        bytes = 2097152;
+        const long prepared = linea_task_prepare_on(bytes, (unsigned long)loop);
+        assert(prepared > 0);
+        linea_task_cancel((unsigned long)prepared);
+    }
+    const long task = linea_task_prepare_on(bytes, (unsigned long)loop);
     assert(task > 0);
     linea_chan_close(linea_task_start((unsigned long)task, body, release_body, 0, 0, 0));
     _exit(3);
@@ -108,9 +115,9 @@ int main(int argc, char **argv) {
 #if !defined(LINEA_SANITIZED)
     if (argc == 2) child_case((unsigned)strtoul(argv[1], NULL, 10));
     (void)alarm(60);
-    for (unsigned which = 1; which <= 5; which += 1) reports_overflow(argv[0], which);
+    for (unsigned which = 1; which <= 6; which += 1) reports_overflow(argv[0], which);
     (void)alarm(0);
-    puts("native fiber faults: first frame, resumed frame, recursion, entering guard and teardown report overflow");
+    puts("native fiber faults: fresh and reused guards, resumed frame, recursion, entering guard and teardown report overflow");
 #else
     puts("native fiber faults: the selected sanitizer owns stack faults");
 #endif

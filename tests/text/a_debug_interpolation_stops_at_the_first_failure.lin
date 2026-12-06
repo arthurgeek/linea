@@ -32,7 +32,8 @@ impl Writer for Selective {
 struct DebugPiece {}
 
 impl Debug for DebugPiece {
-    fn debug[W: Writer](_self: DebugPiece, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+    fn debug[W: Writer](self: DebugPiece, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+        let _ = borrow self
         Writer.write_str(&w, "D")
     }
 }
@@ -41,7 +42,8 @@ impl Debug for DebugPiece {
 struct DisplayPiece {}
 
 impl Display for DisplayPiece {
-    fn fmt[W: Writer](_self: DisplayPiece, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+    fn fmt[W: Writer](self: DisplayPiece, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+        let _ = borrow self
         Writer.write_str(&w, "L")
     }
 }

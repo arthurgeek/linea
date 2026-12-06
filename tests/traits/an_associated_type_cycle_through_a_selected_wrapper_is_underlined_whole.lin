@@ -20,7 +20,7 @@ impl Paired for B {
 }
 
 fn main() -> UInt8 {
-    let _a: A = .{}
-    let _b: B = .{}
+    let _: A = .{}
+    let _: B = .{}
     0
 }

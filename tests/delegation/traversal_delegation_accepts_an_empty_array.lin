@@ -9,7 +9,7 @@ impl Board {
 fn main() -> UInt8 {
     let board: Board = .{ values = [] }
     var count: UInt8 = 0
-    for read _value in board {
+    for read _ in board {
         count += 1
     }
     return count

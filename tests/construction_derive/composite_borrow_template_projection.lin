@@ -7,11 +7,11 @@ impl[T] Source for borrow T {
 }
 
 trait Maker[A: Source] {
-    fn make(_value: A.Item) -> Self
+    fn make(_: A.Item) -> Self
 }
 
 template impl[A: Source] Maker[A] where reflect.target: struct {
-    fn make(_value: A.Item) -> Self {
+    fn make(_: A.Item) -> Self {
         .{}
     }
 }
@@ -19,7 +19,7 @@ template impl[A: Source] Maker[A] where reflect.target: struct {
 @derive[T](Maker[borrow T])
 struct Record {}
 
-fn accepts[T: Maker[borrow UInt8]](_value: T) -> UInt8 {
+fn accepts[T: Maker[borrow UInt8]](_: T) -> UInt8 {
     0
 }
 

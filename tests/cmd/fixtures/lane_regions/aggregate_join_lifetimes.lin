@@ -1,0 +1,179 @@
+fn low(value: UInt64) -> [UInt64; 3] {
+    [value, 2, 3]
+}
+
+fn high(value: UInt64) -> [UInt64; 3] {
+    [4, value, 6]
+}
+
+fn joined_after_loop(flag: Bool, value: UInt64) -> UInt64 {
+    var count = UInt64(0)
+    while count < value {
+        count += 1
+    }
+    let array = if flag {
+        low(count)
+    } else {
+        high(count)
+    }
+    array[0] + array[1] + array[2]
+}
+
+fn repeated(limit: UInt64) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 {
+            low(step)
+        } else {
+            high(step)
+        }
+        answer += array[0] + array[1] + array[2]
+        step += 1
+    }
+    answer
+}
+
+fn run_column[F: inout fn(index: UInt64)](inout body: F) {
+    &body(0)
+    &body(1)
+    &body(2)
+}
+
+fn repeated_closure(limit: UInt64) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 {
+            low(step)
+        } else {
+            high(step)
+        }
+        var visit = inout [inout answer, array] |index: UInt64| {
+            answer += array[index]
+        }
+        run_column(&visit)
+        step += 1
+    }
+    answer
+}
+
+fn branch_closure(limit: UInt64, use_all: Bool) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 {
+            low(step)
+        } else {
+            high(step)
+        }
+        var visit = inout [inout answer, array] |index: UInt64| {
+            answer += array[index]
+        }
+        if use_all {
+            run_column(&visit)
+        } else {
+            &visit(0)
+        }
+        step += 1
+    }
+    answer
+}
+
+fn hold(inout saved: borrow UInt64, value: borrow UInt64) where retains(saved: value) {
+    saved = copy(value)
+}
+
+fn scoped_retention(limit: UInt64) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 {
+            low(step)
+        } else {
+            high(step)
+        }
+        var visit = inout [inout answer, array] |index: UInt64| {
+            var saved = borrow array[index]
+            if index == 1 {
+                hold(&saved, borrow array[0])
+            }
+            answer += *saved
+        }
+        run_column(&visit)
+        step += 1
+    }
+    answer
+}
+
+fn nested(limit: UInt64, stop: UInt64) -> UInt64 {
+    var step = UInt64(0)
+    var answer = UInt64(0)
+    while step < limit {
+        let array = if step % 2 == 0 {
+            if step < 2 {
+                low(step)
+            } else {
+                high(step)
+            }
+        } else {
+            low(step)
+        }
+        if step == stop {
+            return answer + array[1]
+        }
+        answer += array[0] + array[1] + array[2]
+        step += 1
+    }
+    answer
+}
+
+fn main() -> UInt8 {
+    for count in UInt64(0)..32 {
+        let pairs = count / 2
+        let even = (count + 1) / 2
+        let sum = if count == 0 {
+            UInt64(0)
+        } else {
+            count * (count - 1) / 2
+        }
+        let sum_even = if even == 0 {
+            UInt64(0)
+        } else {
+            even * (even - 1)
+        }
+        let all = sum + 5 * even + 10 * pairs
+        if joined_after_loop(true, count) != count + 5 || joined_after_loop(false, count) != count + 10 {
+            return 1
+        }
+        if repeated(count) != all || repeated_closure(count) != all || branch_closure(count, true) != all {
+            return 2
+        }
+        if branch_closure(count, false) != sum_even + 4 * pairs || scoped_retention(count) != 2 * sum_even + 3 * even + 14 * pairs {
+            return 3
+        }
+        for stop in UInt64(0)..33 {
+            let prefix = if stop < count {
+                stop
+            } else {
+                count
+            }
+            let total = if prefix == 0 {
+                UInt64(0)
+            } else {
+                prefix * (prefix - 1) / 2 + 5 * prefix + 5 * ((prefix - 1) / 2)
+            }
+            let tail = if stop >= count {
+                UInt64(0)
+            } else if stop >= 2 && stop % 2 == 0 {
+                stop
+            } else {
+                UInt64(2)
+            }
+            if nested(count, stop) != total + tail {
+                return 4
+            }
+        }
+    }
+    0
+}

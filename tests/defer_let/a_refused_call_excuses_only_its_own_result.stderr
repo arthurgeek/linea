@@ -1,8 +1,8 @@
 error[T-Bound]: `T` requires `Owned`, and `Str` can carry a borrow: it holds a view of storage it does not own
-  --> tests/defer_let/a_refused_call_excuses_only_its_own_result.lin:21:17
+  --> tests/defer_let/a_refused_call_excuses_only_its_own_result.lin:21:13
    |
-21 |     let _kept = keep(s.view())
-   |                 ^^^^ `Str` is not `Owned`; pass a value whose type owns everything it holds, or drop the bound
+21 |     let _ = keep(s.view())
+   |             ^^^^ `Str` is not `Owned`; pass a value whose type owns everything it holds, or drop the bound
 error[T-DeferLet]: `Box[Str]` implements no `Release`, so it has no single ending `defer let` may choose
   --> tests/defer_let/a_refused_call_excuses_only_its_own_result.lin:22:5
    |

@@ -13,6 +13,6 @@ fn add(inout tally: Tally, value: Int32) -> Int32 {
 
 export fn visited() -> Int64 {
     var tally = Tally { total = 0 }
-    let _status = visit(add, &tally)
+    let _ = visit(add, &tally)
     tally.total
 }

@@ -157,11 +157,11 @@ fn write_report(tallies: Vec[Tally]) -> Result[(), ReportFailure] {
     }
     if write_summaries(&output, tallies).is_err() {
         // `abort` drops the lines not yet written and hands back stdout.
-        let _stdout = output.abort()
+        let _ = output.abort()
         return .Err(.Output)
     }
     // `settled()` drops what could not be written and keeps the reason.
-    let _stdout = output.finish().settled() else |_| {
+    let _ = output.finish().settled() else |_| {
         return .Err(.Output)
     }
     .Ok(())

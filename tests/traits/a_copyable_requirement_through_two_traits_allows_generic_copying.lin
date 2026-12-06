@@ -19,7 +19,8 @@ impl Duplicable for Loose {
 }
 
 impl Held for Loose {
-    fn held(_self: Loose) -> UInt8 {
+    fn held(self: Loose) -> UInt8 {
+        let _ = borrow self
         5
     }
 }

@@ -7,7 +7,9 @@ trait Selected {
 default impl[T] Selected for T {
     type Query = T
 
-    fn selected(_self: T, _query: T) -> Bool {
+    fn selected(self: T, query: T) -> Bool {
+        let _ = borrow self
+        let _ = borrow query
         true
     }
 }
@@ -19,7 +21,8 @@ struct Box[T] { value: T }
 impl[T: Permitted] Selected for Box[T] {
     type Query = UInt8
 
-    fn selected(_self: Box[T], query: UInt8) -> Bool {
+    fn selected(self: Box[T], query: UInt8) -> Bool {
+        let _ = borrow self
         query == 1
     }
 }

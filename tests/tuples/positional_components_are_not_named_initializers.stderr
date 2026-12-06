@@ -1,0 +1,30 @@
+error[S-Field]: expected a field name
+ --> tests/tuples/positional_components_are_not_named_initializers.lin:2:35
+  |
+2 |     let pair: (UInt8, UInt8) = .{ 0 = 4, 1 = 7 }
+  |                                   ^ a literal names every field it gives
+error[S-Field]: expected a field name
+ --> tests/tuples/positional_components_are_not_named_initializers.lin:2:42
+  |
+2 |     let pair: (UInt8, UInt8) = .{ 0 = 4, 1 = 7 }
+  |                                          ^ a literal names every field it gives
+error[S-Name]: expected a name
+ --> tests/tuples/positional_components_are_not_named_initializers.lin:2:35
+  |
+2 |     let pair: (UInt8, UInt8) = .{ 0 = 4, 1 = 7 }
+  |                                   ^ an assignment names the binding it writes to
+error[S-Name]: expected a name
+ --> tests/tuples/positional_components_are_not_named_initializers.lin:2:42
+  |
+2 |     let pair: (UInt8, UInt8) = .{ 0 = 4, 1 = 7 }
+  |                                          ^ an assignment names the binding it writes to
+error[T-MissingField]: `0` is not given a value
+ --> tests/tuples/positional_components_are_not_named_initializers.lin:2:32
+  |
+2 |     let pair: (UInt8, UInt8) = .{ 0 = 4, 1 = 7 }
+  |                                ^^^^^^^^^^^^^^^^^ every field is given one
+error[T-MissingField]: `1` is not given a value
+ --> tests/tuples/positional_components_are_not_named_initializers.lin:2:32
+  |
+2 |     let pair: (UInt8, UInt8) = .{ 0 = 4, 1 = 7 }
+  |                                ^^^^^^^^^^^^^^^^^ every field is given one

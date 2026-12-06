@@ -3,7 +3,7 @@ import std.mem
 
 use mem.Allocator
 
-fn _inside[B: Allocator](_allocator: B) -> UInt64 {
+pub fn inside[B: Allocator](_: B) -> UInt64 {
     rooms.reserve(8)
 }
 

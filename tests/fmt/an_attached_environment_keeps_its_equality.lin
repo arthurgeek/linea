@@ -9,11 +9,12 @@ impl Source for Provider {
 }
 
 trait Label {
-    fn label(_self: Self) -> UInt8
+    fn label(self: Self) -> UInt8
 }
 
 template impl Label where reflect.target: struct {
-    fn label(_self: Self) -> UInt8 {
+    fn label(self: Self) -> UInt8 {
+        let _ = borrow self
         7
     }
 }

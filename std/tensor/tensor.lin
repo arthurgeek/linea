@@ -21,13 +21,13 @@ pub trait Storage[T]: Release {
 
 // Numerical bodies describe only CPU computation. Their sealed supertraits
 // reserve device admission to this module, independently of user overrides.
-pub trait MapBody: _DeviceMapBody {
+pub trait MapBody: DeviceMapBody {
     type Element
 
     fn call(self: Self, value: Self.Element) -> Self.Element where carries(self, value)
 }
 
-default impl[F: fn(value: Float32) -> Float32 + _DeviceMapBody] MapBody for F {
+default impl[F: fn(value: Float32) -> Float32 + DeviceMapBody] MapBody for F {
     type Element = Float32
 
     fn call(self: Self, value: Float32) -> Float32 {
@@ -35,16 +35,32 @@ default impl[F: fn(value: Float32) -> Float32 + _DeviceMapBody] MapBody for F {
     }
 }
 
-pub trait BinaryBody: _DeviceBinaryBody {
+impl MapBody for fn(value: Float64) -> Float64 {
+    type Element = Float64
+
+    fn call(self: Self, value: Float64) -> Float64 {
+        self(value)
+    }
+}
+
+pub trait BinaryBody: DeviceBinaryBody {
     type Element
 
     fn call(self: Self, left: Self.Element, right: Self.Element) -> Self.Element where carries(self, left, right)
 }
 
-default impl[F: fn(left: Float32, right: Float32) -> Float32 + _DeviceBinaryBody] BinaryBody for F {
+default impl[F: fn(left: Float32, right: Float32) -> Float32 + DeviceBinaryBody] BinaryBody for F {
     type Element = Float32
 
     fn call(self: Self, left: Float32, right: Float32) -> Float32 {
+        self(left, right)
+    }
+}
+
+impl BinaryBody for fn(left: Float64, right: Float64) -> Float64 {
+    type Element = Float64
+
+    fn call(self: Self, left: Float64, right: Float64) -> Float64 {
         self(left, right)
     }
 }
@@ -72,7 +88,7 @@ impl MapBody for Uniform {
 // one. Consumers can neither implement the internal traits nor invoke their
 // admission methods with a fabricated witness, including a contextual literal.
 @opaque
-struct _Admission { seal: UInt8 }
+struct DeviceAdmission { seal: UInt8 }
 
 internal struct DeviceMap {
     kernel: mem.GpuKernel,
@@ -80,71 +96,92 @@ internal struct DeviceMap {
     uses_uniform: Bool,
 }
 
-internal trait _DeviceMapBody {
-    fn _admit_map(self: Self, permit: _Admission) -> DeviceMap
+internal trait DeviceMapBody {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap
 }
 
-default impl[B] _DeviceMapBody for B {
-    fn _admit_map(_self: Self, _permit: _Admission) -> DeviceMap {
+default impl[B] DeviceMapBody for B {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow self
+        let _ = borrow permit
         .{ kernel = mem.GpuKernel.none(), uniform = 0.0, uses_uniform = false }
     }
 }
 
-impl _DeviceMapBody for fn(value: Float32) -> Float32 {
-    fn _admit_map(self: Self, _permit: _Admission) -> DeviceMap {
-        .{ kernel = mem._gpu_kernel(self), uniform = 0.0, uses_uniform = false }
+impl DeviceMapBody for fn(value: Float32) -> Float32 {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
+        .{ kernel = mem.gpu_kernel(self), uniform = 0.0, uses_uniform = false }
     }
 }
 
-impl _DeviceMapBody for Uniform {
-    fn _admit_map(self: Self, _permit: _Admission) -> DeviceMap {
-        .{ kernel = mem._gpu_reducer(self.body), uniform = self.factor, uses_uniform = true }
+impl DeviceMapBody for fn(value: Float64) -> Float64 {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
+        .{ kernel = mem.gpu_kernel_f64(self), uniform = 0.0, uses_uniform = false }
     }
 }
 
-internal trait _DeviceBinaryBody {
-    fn _admit_binary(self: Self, permit: _Admission) -> mem.GpuKernel
+impl DeviceMapBody for Uniform {
+    fn admit_map(self: Self, permit: DeviceAdmission) -> DeviceMap {
+        let _ = borrow permit
+        .{ kernel = mem.gpu_reducer(self.body), uniform = self.factor, uses_uniform = true }
+    }
 }
 
-default impl[B] _DeviceBinaryBody for B {
-    fn _admit_binary(_self: Self, _permit: _Admission) -> mem.GpuKernel {
+internal trait DeviceBinaryBody {
+    fn admit_binary(self: Self, permit: DeviceAdmission) -> mem.GpuKernel
+}
+
+default impl[B] DeviceBinaryBody for B {
+    fn admit_binary(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow self
+        let _ = borrow permit
         mem.GpuKernel.none()
     }
 }
 
-impl _DeviceBinaryBody for fn(left: Float32, right: Float32) -> Float32 {
-    fn _admit_binary(self: Self, _permit: _Admission) -> mem.GpuKernel {
-        mem._gpu_reducer(self)
+impl DeviceBinaryBody for fn(left: Float32, right: Float32) -> Float32 {
+    fn admit_binary(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow permit
+        mem.gpu_reducer(self)
     }
 }
 
-internal fn _device_map[B: MapBody](body: B) -> DeviceMap {
-    _DeviceMapBody._admit_map(body, .{ seal = 0 })
+impl DeviceBinaryBody for fn(left: Float64, right: Float64) -> Float64 {
+    fn admit_binary(self: Self, permit: DeviceAdmission) -> mem.GpuKernel {
+        let _ = borrow permit
+        mem.gpu_reducer_f64(self)
+    }
 }
 
-internal fn _device_binary[B: BinaryBody](body: B) -> mem.GpuKernel {
-    _DeviceBinaryBody._admit_binary(body, .{ seal = 0 })
+internal fn device_map[B: MapBody](body: B) -> DeviceMap {
+    DeviceMapBody.admit_map(body, .{ seal = 0 })
+}
+
+internal fn device_binary[B: BinaryBody](body: B) -> mem.GpuKernel {
+    DeviceBinaryBody.admit_binary(body, .{ seal = 0 })
 }
 
 test "uniform binds a runtime value and CPU closures keep their captures" {
     let factor = Float32(3.0)
-    let bound = uniform(_scale, factor)
+    let bound = uniform(scale_element, factor)
     testing.assert_eq(bound.call(Float32(2.0)), Float32(6.0), "uniform lost its factor")?
-    testing.assert_eq(_device_map(bound).uniform, factor, "trusted uniform admission changed its parameter")?
-    testing.assert(_device_map(bound).uses_uniform, "trusted uniform admission lost its operation kind")?
+    testing.assert_eq(device_map(bound).uniform, factor, "trusted uniform admission changed its parameter")?
+    testing.assert(device_map(bound).uses_uniform, "trusted uniform admission lost its operation kind")?
     let closure = [factor] |value: Float32| value * factor
     testing.assert_eq(closure.call(Float32(2.0)), Float32(6.0), "CPU closure lost its capture")?
-    testing.assert(!_device_map(closure).kernel.is_available(), "captured CPU closure acquired a device descriptor")?
+    testing.assert(!device_map(closure).kernel.is_available(), "captured CPU closure acquired a device descriptor")?
     let binary = [factor] |left: Float32, right: Float32| left + right * factor
     testing.assert_eq(binary.call(Float32(2.0), Float32(4.0)), Float32(14.0), "binary CPU closure lost its capture")?
-    testing.assert(!_device_binary(binary).is_available(), "binary CPU closure acquired a device descriptor")?
+    testing.assert(!device_binary(binary).is_available(), "binary CPU closure acquired a device descriptor")?
 }
 
-fn _scale(value: Float32, factor: Float32) -> Float32 {
+fn scale_element(value: Float32, factor: Float32) -> Float32 {
     value * factor
 }
 
-fn _add(left: Float32, right: Float32) -> Float32 {
+fn add_elements(left: Float32, right: Float32) -> Float32 {
     left + right
 }
 
@@ -237,10 +274,10 @@ impl[T, S: Storage[T]] Tensor[T, 2, S] {
 test "tensor numerical operations share shapes and complete their values" {
     defer let left: Matrix[Float32, Cpu[mem.SystemAllocator]] = matrix([[Float32(1.0), 2.0], [Float32(3.0), 4.0]]).unwrap()
     defer let identity = matrix([[Float32(1.0), 0.0], [Float32(0.0), 1.0]]).unwrap()
-    defer let mapped = left.map(uniform(_scale, Float32(2.0))).unwrap()
-    defer let zipped = mapped.zip_with(left, _add).unwrap()
+    defer let mapped = left.map(uniform(scale_element, Float32(2.0))).unwrap()
+    defer let zipped = mapped.zip_with(left, add_elements).unwrap()
     defer let product = zipped.matmul(identity).unwrap()
-    defer let reduced: Scalar[Float32, Cpu[mem.SystemAllocator]] = product.reduce(Float32(1.0), _add).unwrap()
+    defer let reduced: Scalar[Float32, Cpu[mem.SystemAllocator]] = product.reduce(Float32(1.0), add_elements).unwrap()
     testing.assert_eq(product.values()[3], Float32(12.0), "matrix product lost a value")?
     testing.assert_eq(product.dimensions(), [UInt64(2), 2], "matrix product lost its shape")?
     testing.assert_eq(reduced.dimensions().length(), UInt64(0), "reduction did not produce a scalar")?

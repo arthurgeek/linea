@@ -1,6 +1,7 @@
 // The edit the report on `second` names, applied: the callable type it is
 // assigned to and its own signature both say the result may borrow `b`.
-fn second(_a: String, b: String) -> Str where borrows(_a, b) {
+fn second(a: String, b: String) -> Str where borrows(a, b) {
+    let _ = borrow a
     b.view()
 }
 

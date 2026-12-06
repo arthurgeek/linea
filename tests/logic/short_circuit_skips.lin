@@ -7,6 +7,6 @@ fn bump(inout n: UInt8) -> Bool {
 
 fn main() -> UInt8 {
     var n: UInt8 = 0
-    let _unused = false && bump(&n)
+    let _ = false && bump(&n)
     n
 }

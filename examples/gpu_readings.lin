@@ -61,7 +61,7 @@ test "unavailable opener never invokes GPU computation" {
     var calls = UInt64(0)
     let result = compute_with_device(
         || -> Result[gpu.Device, gpu.GpuError] { .Err(.Unavailable) },
-        inout [inout calls] |_device| -> Result[Float32, gpu.GpuError] {
+        inout [inout calls] |_| -> Result[Float32, gpu.GpuError] {
             calls += 1
             .Ok(0.0)
         },

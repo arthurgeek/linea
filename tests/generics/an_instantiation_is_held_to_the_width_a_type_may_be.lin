@@ -29,6 +29,6 @@ enum Wide {
 }
 
 fn main() -> UInt8 {
-    let _w: Wide = .Nothing
+    let _: Wide = .Nothing
     0
 }

@@ -16,6 +16,6 @@ fn pick(session: Session, name: Str) -> borrow Str {
 fn main() -> UInt8 {
     let session = Session { user = "ada" }
     let name = "grace"
-    let _picked = pick(session, name)
+    let _ = pick(session, name)
     0
 }

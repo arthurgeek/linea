@@ -17,8 +17,8 @@ error[T-Bound]: `T` requires `Copyable`, and `Pair` does not have that capabilit
 error[T-Mismatch]: expected `UInt8`, found `Str`
   --> tests/generics/a_bound_refused_call_keeps_its_declared_result.lin:22:22
    |
-14 | fn width(_text: UInt8) -> UInt8 {
-   |          ----- expected because of this parameter
+14 | fn width(_: UInt8) -> UInt8 {
+   |          - expected because of this parameter
 22 |     let wide = width(label(second))
    |                      ^^^^^^^^^^^^^ expected `UInt8`, found `Str`
 error[T-Bound]: `T` requires `Copyable`, and `Pair` does not have that capability

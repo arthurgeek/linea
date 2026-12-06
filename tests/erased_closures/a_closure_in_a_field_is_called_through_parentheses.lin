@@ -25,7 +25,7 @@ fn main() -> Result[UInt8, mem.Oom] {
             },
         )?,
     }
-    let _first = &(reminder.fire)(reminder.minutes)
+    let _ = &(reminder.fire)(reminder.minutes)
     let total = &(reminder.fire)(reminder.minutes)
     reminder.release()
     return .Ok(UInt8(total))

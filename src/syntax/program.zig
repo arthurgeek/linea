@@ -361,6 +361,9 @@ pub const Program = struct {
     /// that no import loaded, so a help can offer the import that loads one.
     /// Empty for a program assembled without the loader. Owned.
     unloaded_routes: []const []const u8 = &.{},
+    /// Whether the load covers every source in the primary root. A program
+    /// assembled without the loader describes its entire primary root.
+    primary_scope_complete: bool = true,
     /// Whether the entry is a module a named file selected rather than the
     /// root's own module. Such a module need declare no `main` to be
     /// checked; running it needs one.

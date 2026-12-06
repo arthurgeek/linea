@@ -13,7 +13,7 @@ fn main() -> UInt8 {
     let scales = bench.black_box([Float32(-1.0), 2.0])
     let active = bench.black_box(UInt64(5))
     defer var destination: mem.Vec[Float32] = mem.Vec.filled(18, Float32(-1.0)).unwrap()
-    var write = inout [values, scales, active] |inout _left: mem.View[Float32], inout right: mem.View[Float32]| {
+    var write = inout [values, scales, active] |inout _: mem.View[Float32], inout right: mem.View[Float32]| {
         let requested: @simd [Float32; 17] = copy(values)
         update(&right, requested, scales, active)
     }

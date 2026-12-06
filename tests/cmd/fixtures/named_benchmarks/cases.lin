@@ -19,7 +19,8 @@ struct OwnedProblem {
 }
 
 impl Display for OwnedProblem {
-    fn fmt[W: Writer](_self: Self, inout w: W) -> Result[(), W.Error] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        let _ = borrow self
         "owned workload error".fmt(&w)
     }
 }
@@ -34,7 +35,7 @@ impl Release for OwnedProblem {
 
 bench "owned failure" -> Result[bench.Measurement, bench.SampleError[OwnedProblem]] {
     bench.try_iter(
-        |_i: UInt64| -> Result[UInt8, OwnedProblem] {
+        |_: UInt64| -> Result[UInt8, OwnedProblem] {
             .Err(.{ items = mem.Vec.new() })
         },
     )

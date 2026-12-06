@@ -16,7 +16,8 @@ trait Repeat {
 }
 
 template impl Repeat where reflect.target: struct, reflect.components: Zero {
-    fn repeat[W: Copyable](_times: W) -> Self {
+    fn repeat[W: Copyable](times: W) -> Self {
+        let _ = borrow times
         reflect.construct(
             reflect.product,
             |component| {

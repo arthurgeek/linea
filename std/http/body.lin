@@ -142,7 +142,7 @@ impl[P: Allocator] RequestBody[P] {
     }
 
     // Read the complete remaining body, keeping its backing owner in place.
-    pub fn read_all(inout self: Self, _request: Request[P]) -> Result[mem.Slice[UInt8], Error[P]] where borrows(.Ok: self), retains(self: self) {
+    pub fn read_all(inout self: Self, _: Request[P]) -> Result[mem.Slice[UInt8], Error[P]] where borrows(.Ok: self), retains(self: self) {
         &self.prepare()?
         match read self.cache {
             Some(cache) => .Ok(cache.payload.as_slice()),
@@ -203,7 +203,7 @@ fn put_body_source(inout slot: BodySource, sink next: BodySource) where retains(
         Taken => {},
         Held(_) => panic("a body source was restored twice"),
         Reading(reader) => {
-            let _closed = reader.abandon().close()
+            match reader.abandon().close() { _ => {} }
             panic("a body source was restored twice")
         },
     }
@@ -272,7 +272,7 @@ impl[P: Allocator] Release for RequestBody[P] {
         let reader = self.into_reader()
         match reader {
             Some(reader) => {
-                let _closed = reader.abandon().close()
+                match reader.abandon().close() { _ => {} }
             },
             None => {},
         }
@@ -313,7 +313,7 @@ test "a socket body preserves the next requests read ahead" {
     defer let arena = mem.Arena.open(mem.system(), size: 4096)
     defer var listener = net.listen(net.loopback(0)).unwrap()
     defer var client = net.connect(listener.local_address().unwrap()).unwrap()
-    let _written = io.write_all(&client, "head\nbodytail\n".as_bytes()).unwrap()
+    let _ = io.write_all(&client, "head\nbodytail\n".as_bytes()).unwrap()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     var reader = io.BufferedReader.open(capacity: 32, reader: Link.plain(connection)).unwrap()
     let head = &reader.read_line_borrowed(max_bytes: 8).unwrap().unwrap() == "head"
@@ -335,7 +335,7 @@ test "a truncated socket body reports a sticky bad request" {
     defer let arena = mem.Arena.open(mem.system(), size: 4096)
     defer var listener = net.listen(net.loopback(0)).unwrap()
     defer var client = net.connect(listener.local_address().unwrap()).unwrap()
-    let _written = io.write_all(&client, "ab".as_bytes()).unwrap()
+    let _ = io.write_all(&client, "ab".as_bytes()).unwrap()
     &client.shutdown_write().unwrap()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     let reader = io.BufferedReader.open(capacity: 8, reader: Link.plain(connection)).unwrap()

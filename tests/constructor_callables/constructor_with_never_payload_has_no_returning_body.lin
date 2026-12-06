@@ -1,6 +1,6 @@
 enum Empty { Value(Never) }
 
-fn accept[F: fn(sink value: Never) -> Empty](_make: F) -> UInt8 {
+fn accept[F: fn(sink value: Never) -> Empty](_: F) -> UInt8 {
     0
 }
 

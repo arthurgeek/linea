@@ -12,7 +12,10 @@ fn produce[P: Allocator](inout body: http.BodyWriter[P]) -> Result[(), http.Erro
 }
 
 impl[P: Allocator] http.Handler[(), P] for Handler {
-    fn serve_http(inout _self: Self, inout _state: (), request: http.Request[P], inout _body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] {
+    fn serve_http(inout self: Self, inout state: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] {
+        let _ = borrow self
+        let _ = borrow state
+        let _ = borrow body
         http.stream(request, produce)
     }
 }
@@ -25,7 +28,7 @@ fn main() -> UInt8 {
     let listener = net.listen(net.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
     let wire = "HEAD / HTTP/1.1\r\nHost: loopback\r\n\r\nGET / HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n"
-    let _sent = io.write_all(&client, wire.as_bytes()).unwrap()
+    let _ = io.write_all(&client, wire.as_bytes()).unwrap()
     let limits = http.Limits { connections = .Some(1), ..http.Limits.default() }
     http.serve(listener, handler, limits, policy: .Sequential, shutdown: .Manual).unwrap()
     defer let text = io.read_text(&client, max_bytes: 4096).unwrap()

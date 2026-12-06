@@ -28,7 +28,7 @@ struct Empty {}
 struct Record[T] { value: T }
 
 fn main() -> UInt8 {
-    let _empty: Empty = Zero.zero()
+    let _: Empty = Zero.zero()
     let record: Record[UInt64] = Zero.zero()
     if record.value == 0 {
         0

@@ -12,7 +12,7 @@ alias Meters = UInt64
 type Count = UInt8
 
 fn main() -> UInt8 {
-    let _distance: Meters = 0
-    let _count = Count(0)
+    let _: Meters = 0
+    let _ = Count(0)
     describe()
 }

@@ -20,10 +20,10 @@ fn ident[T](sink v: T) -> T {
 
 fn main() -> UInt8 {
     let n: UInt8 = 3
-    let _missing = Option.Some(n.bogus())
-    let _rendered = Option.Some(ident("x{n}".fmt_text()))
-    let _boxed = Option.Some(Box { v = "x{n}" })
-    let _result = Result.Ok(nope)
-    let _flipped = Flipped.Good(nope)
+    let _ = Option.Some(n.bogus())
+    let _ = Option.Some(ident("x{n}".fmt_text()))
+    let _ = Option.Some(Box { v = "x{n}" })
+    let _ = Result.Ok(nope)
+    let _ = Flipped.Good(nope)
     return 0
 }

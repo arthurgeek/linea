@@ -9,7 +9,8 @@ use io.println
 struct DisplayOnly {}
 
 impl Display for DisplayOnly {
-    fn fmt[W: Writer](_self: DisplayOnly, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+    fn fmt[W: Writer](self: DisplayOnly, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+        let _ = borrow self
         Writer.write_str(&w, "display-only")
     }
 }

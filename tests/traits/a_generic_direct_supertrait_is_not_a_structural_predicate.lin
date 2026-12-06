@@ -8,6 +8,6 @@ template impl Child where reflect.supertraits: derived {}
 struct Item {}
 
 fn main() -> UInt8 {
-    let _item: Item = .{}
+    let _: Item = .{}
     0
 }

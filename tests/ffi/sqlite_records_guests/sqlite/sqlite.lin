@@ -99,7 +99,7 @@ impl Database {
         let code = sqlite3_prepare_v2(self.handle, ffi.bytes(sql), Int32(sql.length()), &address, 0)
         if code != ok {
             if address != 0 {
-                let _finalized = sqlite3_finalize(StatementHandle(address))
+                let _ = sqlite3_finalize(StatementHandle(address))
             }
             return .Err(.{ code = code })
         }
@@ -109,13 +109,14 @@ impl Database {
     // Run one statement that answers no rows.
     pub fn execute(inout self: Self, sql: Str) -> Result[(), Error] {
         defer var statement = &self.prepare(sql)?
-        let _row = &statement.step()?
+        let _ = &statement.step()?
         .Ok(())
     }
 
     pub fn close(sink self: Self) {
         let Database { handle: handle } = self
-        let _closed = sqlite3_close_v2(handle)
+        let closed = sqlite3_close_v2(handle)
+        let _ = borrow closed
     }
 }
 
@@ -165,7 +166,7 @@ impl Statement {
 
     pub fn finish(sink self: Self) {
         let Statement { handle: handle } = self
-        let _finalized = sqlite3_finalize(handle)
+        let _ = sqlite3_finalize(handle)
     }
 }
 

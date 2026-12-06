@@ -18,7 +18,8 @@ trait Weighs[U] {
 struct Scale {}
 
 impl[T] Weighs[Probe.Reading] for Scale {
-    fn weigh(_self: Self, value: Probe.Reading) -> UInt8 {
+    fn weigh(self: Self, value: Probe.Reading) -> UInt8 {
+        let _ = borrow self
         value
     }
 }

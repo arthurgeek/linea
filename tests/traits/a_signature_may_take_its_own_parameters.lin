@@ -12,7 +12,8 @@ trait Measure {
 }
 
 impl Measure for Coins {
-    fn of[U](x: Self, _u: U) -> UInt8 {
+    fn of[U](x: Self, u: U) -> UInt8 {
+        let _ = borrow u
         x.count
     }
 }

@@ -1,0 +1,266 @@
+import std.gpu
+import std.io
+import std.mem
+import std.tensor
+
+fn bits(left: Float32, right: Float32) -> UInt32 {
+    (left + right).to_bits()
+}
+
+fn pair_value(column: Float32, row: Float32) -> Float32 {
+    column - row
+}
+
+fn pair_bits(column: Float32, row: Float32) -> UInt32 {
+    pair_value(column, row).to_bits()
+}
+
+fn transform(value: Float32) -> UInt32 {
+    (value * 0.5 + 0.25).to_bits()
+}
+
+fn negative_bits(value: UInt32) -> UInt32 {
+    if value >= 2147483648 {
+        value
+    } else {
+        0
+    }
+}
+
+fn composed(column: Float32, row: Float32) -> UInt32 {
+    negative_bits(transform(pair_value(column, row)))
+}
+
+fn check_outer(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let cols = [-0.0, 2.0, Float32.from_bits(1)]
+    let rows = [0.0, Float32.from_bits(1), 2.0]
+    defer let x = device.upload(cols.as_slice(), [cols.length()])?
+    defer let y = device.upload(rows.as_slice(), [rows.length()])?
+    defer let grid: tensor.Matrix[UInt32, gpu.Storage[UInt32]] = gpu.outer_map(x, y, pair_bits)?
+    defer let result = gpu.download(grid)?
+    defer let floats: tensor.Matrix[Float32, gpu.Storage] = gpu.outer_map(x, y, pair_value)?
+    defer let float_results = gpu.download(floats)?
+    if grid.dimensions() != [rows.length(), cols.length()] || result.length() != rows.length() * cols.length() {
+        return .Ok(false)
+    }
+    for row in UInt64(0)..rows.length() {
+        for column in UInt64(0)..cols.length() {
+            let index = row * cols.length() + column
+            let expected = pair_bits(cols[column], rows[row])
+            if result[index] != expected || float_results[index].to_bits() != expected {
+                return .Ok(false)
+            }
+        }
+    }
+    match gpu.prepare_outer(x, y, |column, row| host_only(column, row)) {
+        Ok(_) => return .Ok(false),
+        Err(error) => if error != .UnsupportedFunction {
+            return .Ok(false)
+        },
+    }
+    let plan = gpu.prepare_outer(x, y, |column, row| negative_bits(transform(pair_value(column, row))))?
+    defer let fused = plan.complete()?
+    defer let fused_values = gpu.download(fused)?
+    for row in UInt64(0)..rows.length() {
+        for column in UInt64(0)..cols.length() {
+            if fused_values[row * cols.length() + column] != composed(cols[column], rows[row]) {
+                return .Ok(false)
+            }
+        }
+    }
+    defer let paired = gpu.zip_with(x, x, pair_bits)?
+    defer let paired_result = gpu.download(paired)?
+    if paired_result.length() != cols.length() || paired_result[2] != pair_bits(cols[2], cols[2]) {
+        return .Ok(false)
+    }
+    var tall: [Float32; 65537] = mem.filled(0.5)
+    tall[65536] = -1.0
+    defer let tall_axis = device.upload(tall.as_slice(), [tall.length()])?
+    defer let tall_grid = gpu.outer_map(x, tall_axis, pair_bits)?
+    defer let tall_result = gpu.download(tall_grid)?
+    if tall_grid.dimensions() != [tall.length(), cols.length()] || tall_result.length() != tall.length() * cols.length() || tall_result[tall_result.length() - 1] != pair_bits(cols[2], tall[65536]) {
+        return .Ok(false)
+    }
+    let none: [Float32; 0] = []
+    defer let empty = device.upload(none.as_slice(), [UInt64(0)])?
+    defer let empty_grid = gpu.outer_map(x, empty, pair_bits)?
+    defer let empty_result = gpu.download(empty_grid)?
+    .Ok(empty_grid.dimensions() == [UInt64(0), cols.length()] && empty_result.length() == 0)
+}
+
+fn loop_bits(left: Float32, right: Float32) -> UInt32 {
+    var value = left
+    var step = Float32(0.0)
+    while step < 8.0 {
+        value = value * 0.875 + right
+        step += 1.0
+    }
+    if value < 0.0 {
+        return UInt32.max
+    }
+    value.to_bits()
+}
+
+fn host_only(left: Float32, right: Float32) -> UInt32 {
+    io.println("host-only computation").unwrap()
+    bits(left, right)
+}
+
+fn bucket_table(seed: UInt32) -> [UInt32; 4] {
+    [seed, 2147483648, 4278190080, UInt32.max]
+}
+
+fn read_bucket(table: [UInt32; 4], bits: UInt32) -> UInt32 {
+    table[UInt64(bits) % 4]
+}
+
+fn bucket(left: Float32, right: Float32) -> UInt32 {
+    read_bucket(bucket_table((right + right).to_bits()), left.to_bits())
+}
+
+fn unbounded_bucket(left: Float32, right: Float32) -> UInt32 {
+    let table = bucket_table(right.to_bits())
+    table[UInt64(left.to_bits())]
+}
+
+fn typed_transfers_and_pipeline(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let words = [UInt32(0), UInt32.max, 2147483648]
+    defer let tensor_words = device.upload(words.as_slice(), [words.length()])?
+    defer let downloaded = gpu.download(tensor_words)?
+    if downloaded.as_slice() != words.as_slice() {
+        return .Ok(false)
+    }
+
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let arena_words = right_arena.handle().upload(words.as_slice(), [words.length()])?
+    defer let arena_download = gpu.download(arena_words)?
+    if arena_download.as_slice() != words.as_slice() {
+        return .Ok(false)
+    }
+
+    let left_values = [Float32(0.0), Float32.from_bits(1), -0.0]
+    let right_values = [Float32(1.0), -0.0, Float32.from_bits(1)]
+    let left = left_arena.handle().upload(left_values.as_slice(), [left_values.length()])?
+    let right = right_arena.handle().upload(right_values.as_slice(), [right_values.length()])?
+    let plan = gpu.prepare_zip(left, right, |column, row| negative_bits(transform(pair_value(column, row))))?
+    let result = plan.complete()?
+    &right_arena.reset()?
+    defer let snapshot = gpu.download(result)?
+    &left_arena.reset()?
+    for index in UInt64(0)..left_values.length() {
+        if snapshot[index] != composed(left_values[index], right_values[index]) {
+            return .Ok(false)
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let lhs = [Float32.from_bits(1), -0.0, Float32.from_bits(2139095040), -1.5]
+    let rhs = [Float32.from_bits(1), -0.0, Float32.from_bits(4286578688), -0.125]
+    defer let device = gpu.Device.open()?
+    if !typed_transfers_and_pipeline(device)? {
+        return .Ok(16)
+    }
+    if !check_outer(device)? {
+        return .Ok(15)
+    }
+    defer let left = device.upload(lhs.as_slice(), [UInt64(2), 2])?
+    defer let right = device.upload(rhs.as_slice(), [UInt64(2), 2])?
+    defer let image = gpu.zip_with(left, right, bits)?
+    if image.dimensions() != [UInt64(2), 2] {
+        return .Ok(1)
+    }
+    defer let result = gpu.download(image)?
+    defer var reused: mem.Vec[UInt8] = mem.Vec.new()
+    gpu.download_bytes_into(image, &reused)?
+    defer let expected_bytes = gpu.download_bytes(image)?
+    if reused.as_slice() != expected_bytes.as_slice() {
+        return .Ok(13)
+    }
+    for i in UInt64(0)..lhs.length() {
+        if result[i] != bits(lhs[i], rhs[i]) {
+            return .Ok(2)
+        }
+    }
+    defer let loop_image = gpu.zip_with(left, right, loop_bits)?
+    defer let loop_result = gpu.download(loop_image)?
+    for i in UInt64(0)..lhs.length() {
+        if loop_result[i] != loop_bits(lhs[i], rhs[i]) {
+            return .Ok(7)
+        }
+    }
+    let indices = [Float32.from_bits(0), Float32.from_bits(1), Float32.from_bits(2), Float32.from_bits(4294967295)]
+    defer let index = device.upload(indices.as_slice(), [UInt64(2), 2])?
+    defer let bucket_image = gpu.zip_with(index, right, bucket)?
+    defer let bucket_result = gpu.download(bucket_image)?
+    for i in UInt64(0)..indices.length() {
+        if bucket_result[i] != bucket(indices[i], rhs[i]) {
+            return .Ok(10)
+        }
+    }
+    match gpu.zip_with(index, right, unbounded_bucket) {
+        Ok(unexpected) => {
+            unexpected.release()
+            return .Ok(11)
+        },
+        Err(error) => if error != .UnsupportedFunction {
+            return .Ok(12)
+        },
+    }
+    defer var arena = gpu.Arena.open(device, 1048576)?
+    defer let snapshot: mem.Vec[UInt32] = {
+        let source = tensor.from_slice_in(arena.handle(), lhs.as_slice(), [UInt64(4)])?
+        let paired = tensor.from_slice_in(arena.handle(), rhs.as_slice(), [UInt64(4)])?
+        let words = gpu.zip_with(source, paired, bits)?
+        gpu.download(words)?
+    }
+    &arena.reset()?
+    for i in UInt64(0)..lhs.length() {
+        if snapshot[i] != bits(lhs[i], rhs[i]) {
+            return .Ok(8)
+        }
+    }
+    defer let reshaped = device.upload(rhs.as_slice(), [UInt64(4), 1])?
+    match gpu.zip_with(left, reshaped, bits) {
+        Ok(unexpected) => {
+            unexpected.release()
+            return .Ok(3)
+        },
+        Err(error) => if error != .Shape {
+            return .Ok(4)
+        },
+    }
+    match gpu.zip_with(left, right, host_only) {
+        Ok(unexpected) => {
+            unexpected.release()
+            return .Ok(5)
+        },
+        Err(error) => if error != .UnsupportedFunction {
+            return .Ok(6)
+        },
+    }
+    let no_values: [Float32; 0] = []
+    let empty_shape = [UInt64.max, UInt64(2), UInt64(0)]
+    defer let empty = device.upload(no_values.as_slice(), empty_shape)?
+    defer let no_words = gpu.zip_with(empty, empty, bits)?
+    defer let empty_snapshot = gpu.download(no_words)?
+    if no_words.dimensions() != empty_shape || empty_snapshot.length() != 0 {
+        return .Ok(9)
+    }
+    gpu.download_bytes_into(no_words, &reused)?
+    if reused.length() != 0 {
+        return .Ok(14)
+    }
+    gpu.download_bytes_into(left, &reused)?
+    defer let input_bytes = gpu.download_bytes(left)?
+    if reused.as_slice() != input_bytes.as_slice() {
+        return .Ok(15)
+    }
+    gpu.download_bytes_into(image, &reused)?
+    if reused.as_slice() != expected_bytes.as_slice() {
+        return .Ok(16)
+    }
+    .Ok(0)
+}

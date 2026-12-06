@@ -7,11 +7,13 @@ fn parse() -> Result[UInt8, Bad] {
 // linea fmt: off
 fn pick() // picks one
 {
-    let _n = parse()?
+    let n = parse()?
+    let _ = borrow n
 }
 // linea fmt: on
 
 fn main() -> UInt8 {
-    let _r = pick()
+    let r = pick()
+    let _ = borrow r
     0
 }

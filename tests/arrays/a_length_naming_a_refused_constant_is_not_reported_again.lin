@@ -11,7 +11,7 @@ enum Choice {
 }
 
 fn main() -> UInt8 {
-    let _held: [UInt8; n] = [1]
+    let _: [UInt8; n] = [1]
     match Choice.Unknown {
         Only(code) => code,
         Unknown => 0,

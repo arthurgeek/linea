@@ -1,2 +1,2 @@
 trap
-linea: division by zero at tests/simd/vector_scalar_divisor_zero.lin:5:25
+linea: division by zero at tests/simd/vector_scalar_divisor_zero.lin:5:19

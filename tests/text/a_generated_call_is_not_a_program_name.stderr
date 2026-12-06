@@ -1,23 +1,23 @@
 error[N-Undefined]: undefined name `report`
-  --> tests/text/a_generated_call_is_not_a_program_name.lin:28:24
+  --> tests/text/a_generated_call_is_not_a_program_name.lin:28:13
    |
-28 |     let _unqualified = report(1)
-   |                        ^^^^^^ no binding with this name is in scope
+28 |     let _ = report(1)
+   |             ^^^^^^ no binding with this name is in scope
 error[M-Vis]: `ran` is private to `core`
-  --> tests/text/a_generated_call_is_not_a_program_name.lin:29:21
+  --> tests/text/a_generated_call_is_not_a_program_name.lin:29:18
    |
-29 |     let _ran = core.ran(io.println("a"))
-   |                     ^^^ declare it `pub` in its own module, or do not name it here
+29 |     let _ = core.ran(io.println("a"))
+   |                  ^^^ declare it `pub` in its own module, or do not name it here
 error[M-Vis]: `selected` is private to `testing`
-  --> tests/text/a_generated_call_is_not_a_program_name.lin:30:29
+  --> tests/text/a_generated_call_is_not_a_program_name.lin:30:21
    |
-30 |     let _selected = testing.selected("a")
-   |                             ^^^^^^^^ declare it `pub` in its own module, or do not name it here
+30 |     let _ = testing.selected("a")
+   |                     ^^^^^^^^ declare it `pub` in its own module, or do not name it here
 error[M-Vis]: `no_such_test` is private to `testing`
-  --> tests/text/a_generated_call_is_not_a_program_name.lin:31:28
+  --> tests/text/a_generated_call_is_not_a_program_name.lin:31:21
    |
-31 |     let _no_such = testing.no_such_test()
-   |                            ^^^^^^^^^^^^ declare it `pub` in its own module, or do not name it here
+31 |     let _ = testing.no_such_test()
+   |                     ^^^^^^^^^^^^ declare it `pub` in its own module, or do not name it here
 error[M-Vis]: `report` is private to `core`
   --> tests/text/a_generated_call_is_not_a_program_name.lin:32:10
    |

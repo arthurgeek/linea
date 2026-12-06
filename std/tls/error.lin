@@ -40,7 +40,7 @@ pub struct Refusal {
 
 // Classify the negated code the runtime answered for `operation`.
 fn refusal(operation: io.IoOperation, answer: Int64) -> Refusal {
-    let reason: Reason = match mem._tls_reason(answer) {
+    let reason: Reason = match mem.tls_reason(answer) {
         1 => .Expired,
         2 => .UnknownIssuer,
         3 => .WrongName,

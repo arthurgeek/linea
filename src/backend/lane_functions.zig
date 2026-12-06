@@ -4,6 +4,7 @@
 const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const control_flow = @import("../mir/control_flow.zig");
+const address_bounds = @import("address_bounds.zig");
 const local_values = @import("../mir/local_values.zig");
 const induction = @import("lane_induction.zig");
 const transfer = @import("state_transfer.zig");
@@ -76,6 +77,47 @@ pub const CountedLoop = struct {
     payloads: []const mir.InstId,
     omitted: []const bool,
 };
+pub const CheckedArrayIndex = struct {
+    index: mir.InstId,
+    check: mir.InstId,
+};
+
+/// Recover one index checked against precisely the same immutable extent
+/// from which the load reads. The check must execute before the byte address
+/// and use the same unscaled ordinal as the address calculation.
+pub fn checkedArrayIndex(f: *const mir.Mir, instructions: []const mir.InstId, position: usize, address: mir.InstId, bytes: u64, extent: u64) ?CheckedArrayIndex {
+    if (position == 0 or position >= instructions.len or instructions[position - 1] != address) return null;
+    return checkedArrayAddress(f, instructions, position - 1, address, bytes, extent);
+}
+
+fn checkedArrayAddress(f: *const mir.Mir, instructions: []const mir.InstId, position: usize, address: mir.InstId, bytes: u64, extent: u64) ?CheckedArrayIndex {
+    if (position < 3 or bytes == 0 or !address_bounds.fitsByteInterval(0, bytes, extent) or
+        @rem(extent, bytes) != 0 or f.tagOf(address) != .field_addr) return null;
+    const check_id = instructions[position - 3];
+    if (!boundsCheck(f, check_id)) return null;
+    const comparison = address_bounds.UnsignedLimit.fromComparison(f, f.checkOf(check_id).value) orelse return null;
+    if (comparison.exclusive != extent / bytes) return null;
+    const offset = f.fieldAddrOf(address).offset;
+    if (instructions[position - 1] != offset or f.tagOf(offset) != .mul or f.typeOf(offset) != .u64) return null;
+    const scale = f.binaryOf(offset);
+    if (scale.lhs != comparison.operand or f.tagOf(scale.rhs) != .constant or f.typeOf(scale.rhs) != .u64 or
+        f.constantOf(scale.rhs) != bytes) return null;
+    return .{ .index = comparison.operand, .check = check_id };
+}
+
+pub fn boundsCheck(f: *const mir.Mir, id: mir.InstId) bool {
+    if (f.tagOf(id) != .check or f.typeOf(id) != .bool_) return false;
+    const check = f.checkOf(id);
+    return check.kind == .index_out_of_bounds and f.typeOf(check.value) == .bool_;
+}
+
+pub const StaticRead = struct {
+    checked: CheckedArrayIndex,
+    table: u32,
+    bytes: u64,
+    offset_bits: u8,
+};
+
 pub const FunctionPlan = struct {
     function: mir.FunctionId,
     /// Reachable blocks in emission order, with the certified backedge cut.
@@ -91,6 +133,8 @@ pub const FunctionPlan = struct {
     join_offsets: []const u32,
     block_joins: []const JoinId,
     selected_calls: []const CallSite,
+    static_reads: []const ?StaticRead = &.{},
+    static_addresses: []const bool = &.{},
     targets: []const mir.FunctionId,
     counted: ?CountedLoop = null,
     divergent: ?local_values.Loop = null,
@@ -98,7 +142,13 @@ pub const FunctionPlan = struct {
     may_iterate: bool = false,
 
     pub fn omits(self: *const FunctionPlan, instruction: mir.InstId) bool {
+        if (self.static_addresses.len != 0 and self.static_addresses[instruction.index()]) return true;
         return if (self.counted) |loop| loop.omitted[instruction.index()] else false;
+    }
+
+    pub fn staticRead(self: *const FunctionPlan, instruction: mir.InstId) ?StaticRead {
+        if (self.static_reads.len == 0) return null;
+        return self.static_reads[instruction.index()];
     }
 };
 
@@ -125,11 +175,7 @@ pub fn selectedFloatLiteral(module: *const mir.Module, plan: *const FunctionPlan
     return floatLiteral(callee, .{ .instruction = callee.unaryOf(ret) });
 }
 
-pub fn exactCount(value: f64) ?u32 {
-    // Both Float32 and Float64 represent every integer in this range.
-    if (!(value >= 0 and value <= 0x1p24) or @trunc(value) != value) return null;
-    return @intFromFloat(value);
-}
+pub const exactCount = @import("floating.zig").exactCount;
 
 /// Bound the emitted divergent steps, including the final visit to the
 /// header which records a lane's exit. Every taken backedge must increment
@@ -180,7 +226,10 @@ pub fn divergentInduction(module: *const mir.Module, plan: *const FunctionPlan, 
         .guard = branch.cond,
         .limit = end,
         .steps = (end -| first) + 1,
-        .count_result = if (@as(u64, @bitCast(initial_float)) >> 63 == 0) countResult(f, plan, loop.header, branch.else_block, counter.join, back.value.instruction, first) else null,
+        .count_result = if (@import("floating.zig").exactStoredCount(initial_float)) |stored|
+            countResult(f, plan, loop.header, branch.else_block, counter.join, back.value.instruction, stored)
+        else
+            null,
     };
 }
 
@@ -421,6 +470,11 @@ pub fn redundantDivisionCheck(f: *const mir.Mir, id: mir.InstId) bool {
     return check.kind == .overflow and (tag == .div or tag == .rem) and packetCheck(f, id);
 }
 
+pub fn packetMayFail(f: *const mir.Mir, id: mir.InstId) bool {
+    return f.tagOf(id) == .float_to_int or
+        (f.tagOf(id) == .check and !redundantConversionCheck(f, id)) or checkedDivision(f, id);
+}
+
 fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId) ?Reason {
     const ty = f.typeOf(id);
     return switch (f.tagOf(id)) {
@@ -440,13 +494,8 @@ fn operationReason(module: *const mir.Module, f: *const mir.Mir, id: mir.InstId)
 const Prepared = union(enum) { plan: FunctionPlan, refused: Refusal };
 
 fn privateAddress(module: *const mir.Module, f: *const mir.Mir, start: mir.InstId) bool {
-    var id = start;
-    // Follow inline field projections. Loading an address from a private
-    // field gives no provenance for the storage reached through that address.
-    while (f.tagOf(id) == .field_addr) id = f.fieldAddrOf(id).base;
-    if (f.tagOf(id) != .addr_of) return false;
-    const slot = f.localOf(id);
-    return slot.index() >= f.param_count and f.slotRoleOf(slot) == .value and module.layoutOf(f.locals[slot.index()]).isAggregate();
+    const slot = address_bounds.privateProjectedValueSlot(f, start) orelse return false;
+    return module.layoutOf(f.locals[slot.index()]).isAggregate();
 }
 
 pub const ObservationFailure = struct {
@@ -540,12 +589,7 @@ fn removableSetup(scratch: Allocator, module: *const mir.Module, owner: mir.Func
     return switch (f.tagOf(id)) {
         .addr_of, .field_addr => privateAddress(module, f, id),
         .store_indirect, .copy_value, .move_value => privateAddress(module, f, f.binaryOf(id).lhs),
-        .check => blk: {
-            const operand = f.checkOf(id).value;
-            if (f.tagOf(operand) != .constant) break :blk false;
-            const value = f.constantOf(operand);
-            break :blk @import("state_intervals.zig").safeCheck(f, id, .{ .min = value, .max = value });
-        },
+        .check => @import("state_intervals.zig").safeConstantCheck(f, id),
         .call => blk: {
             if (!module.layoutOf(f.typeOf(id)).isAggregate()) break :blk false;
             var report = try transfer.analyze(scratch, module, .{ .caller = owner, .call = id });
@@ -583,7 +627,7 @@ fn countedLoop(gpa: Allocator, scratch: Allocator, module: *const mir.Module, ow
         } else {
             if (f.tagOf(terminator) != .jump) return null;
             const next = f.targetOf(terminator);
-            if (flow.rpo_index[next.index()] <= flow.rpo_index[exit.index()]) return null;
+            if (flow.isBackwardEdge(exit, next)) return null;
             exit = next;
         }
     }
@@ -696,6 +740,107 @@ const Targets = struct {
     }
 };
 
+const StaticReads = struct {
+    loads: []?StaticRead = &.{},
+    addresses: []bool = &.{},
+    guards: []bool = &.{},
+};
+
+fn proveStaticReads(gpa: Allocator, scratch: Allocator, module: *const mir.Module, f: *const mir.Mir, order: []const mir.BlockId, flow: *const control_flow.Facts) !StaticReads {
+    const Source = struct {
+        read: StaticRead,
+        block: mir.BlockId,
+        position: usize,
+    };
+    var result: StaticReads = .{};
+    var sources: []?Source = &.{};
+    for (order) |block| {
+        const instructions = f.instsOf(block);
+        for (instructions, 0..) |address, position| {
+            if (f.tagOf(address) != .field_addr) continue;
+            const ty = f.typeOf(address);
+            if (ty.integerInfo() == null and !ty.isFloat()) continue;
+            const base = f.fieldAddrOf(address).base;
+            const table = address_bounds.staticObject(module, f, base) orelse continue;
+            const array = module.types.get(table.ty);
+            if (array != .array or array.array.element != ty) continue;
+            const bytes = module.layoutOf(ty).size;
+            const extent = module.layoutOf(table.ty).size;
+            const checked = checkedArrayAddress(f, instructions, position, address, bytes, extent) orelse continue;
+            if (extent - bytes > std.math.maxInt(i64)) continue;
+            if (sources.len == 0) {
+                sources = try scratch.alloc(?Source, f.insts.len);
+                @memset(sources, null);
+            }
+            sources[address.index()] = .{
+                .read = .{
+                    .checked = checked,
+                    .table = table.index,
+                    .bytes = bytes,
+                    .offset_bits = if (extent - bytes <= std.math.maxInt(i32)) 32 else 64,
+                },
+                .block = block,
+                .position = position,
+            };
+        }
+    }
+    if (sources.len == 0) return result;
+    for (order) |block| for (f.instsOf(block), 0..) |id, position| {
+        if (f.tagOf(id) != .load_indirect) continue;
+        const address = f.unaryOf(id);
+        const source = sources[address.index()] orelse continue;
+        if (f.typeOf(id) != f.typeOf(address)) continue;
+        // The check precedes the address in its defining block. Require
+        // that definition to dominate this read, including across blocks.
+        if (source.block == block) {
+            if (position <= source.position) continue;
+        } else if (!flow.dominates(source.block, block)) continue;
+        if (result.loads.len == 0) {
+            result.loads = try gpa.alloc(?StaticRead, f.insts.len);
+            @memset(result.loads, null);
+            result.addresses = try gpa.alloc(bool, f.insts.len);
+            @memset(result.addresses, false);
+            result.guards = try scratch.alloc(bool, f.insts.len);
+            @memset(result.guards, false);
+        }
+        result.loads[id.index()] = source.read;
+        const field = f.fieldAddrOf(address);
+        result.addresses[field.base.index()] = true;
+        result.addresses[address.index()] = true;
+        result.addresses[field.offset.index()] = true;
+        result.guards[source.read.checked.check.index()] = true;
+    };
+    if (result.loads.len == 0) return result;
+
+    // A gather replaces the load's raw address use. Every other operand
+    // use keeps its definition, including calls and terminators. Each
+    // retained address operand then keeps its own dependency chain. An
+    // omission bit is cleared once, which bounds the walk by operand uses.
+    var live: std.ArrayList(mir.InstId) = .empty;
+    defer live.deinit(scratch);
+    for (order) |block| {
+        for (f.instsOf(block)) |id| {
+            if (!result.addresses[id.index()] and result.loads[id.index()] == null)
+                try keepAddressOperands(f, id, result.addresses, &live, scratch);
+        }
+        try keepAddressOperands(f, f.terminatorOf(block), result.addresses, &live, scratch);
+    }
+    while (live.pop()) |id| try keepAddressOperands(f, id, result.addresses, &live, scratch);
+    return result;
+}
+
+fn keepAddressOperands(f: *const mir.Mir, id: mir.InstId, omitted: []bool, live: *std.ArrayList(mir.InstId), scratch: Allocator) !void {
+    var storage: [6]mir.InstId = undefined;
+    const refs = f.operandRefs(id, &storage);
+    for ([_][]const mir.InstId{ refs.fixed, refs.args }) |operands| {
+        for (operands) |operand| {
+            if (operand == .none or !omitted[operand.index()]) continue;
+            omitted[operand.index()] = false;
+            try live.append(scratch, operand);
+        }
+    }
+}
+
 fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module, function: mir.FunctionId, known: KnownCalls, stats: *Stats) !Prepared {
     const f = module.functionOf(function);
     if (module.external[function.index()]) return .{ .refused = refusal(.opaque_call, function, .none) };
@@ -717,6 +862,7 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
             divergent = divergentLoop(f, &flow) orelse return .{ .refused = refusal(.cyclic_control_flow, function, f.terminatorOf(flow.cycle_edge.?.from)) };
         }
     }
+    const statics = try proveStaticReads(gpa, scratch, module, f, order, &flow);
     // Classify effects before scalar reaching queries; address-based valid
     // MIR is outside this proof rather than an undefined scalar definition.
     // Divergent work needs a bounded packet even if its arithmetic cannot
@@ -725,9 +871,12 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
     for (order) |block| {
         for (f.instsOf(block)) |id| {
             if (counted) |loop| if (loop.omitted[id.index()]) continue;
-            if (operationReason(module, f, id)) |reason| return .{ .refused = refusal(reason, function, id) };
-            may_fail = may_fail or f.tagOf(id) == .float_to_int or
-                (f.tagOf(id) == .check and !redundantConversionCheck(f, id)) or checkedDivision(f, id);
+            if (statics.addresses.len != 0 and statics.addresses[id.index()]) continue;
+            if (statics.loads.len != 0 and statics.loads[id.index()] != null) continue;
+            if (statics.guards.len == 0 or !statics.guards[id.index()]) {
+                if (operationReason(module, f, id)) |reason| return .{ .refused = refusal(reason, function, id) };
+            }
+            may_fail = may_fail or packetMayFail(f, id);
         }
         const terminator = f.terminatorOf(block);
         if (operationReason(module, f, terminator)) |reason| return .{ .refused = refusal(reason, function, terminator) };
@@ -764,7 +913,7 @@ fn prepare(gpa: Allocator, scratch_parent: Allocator, module: *const mir.Module,
         try calls.append(gpa, .{ .function = function, .instruction = id, .target = target });
     };
     stats.functions += 1;
-    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .targets = targets, .counted = counted, .divergent = divergent, .may_fail = may_fail, .may_iterate = cut != null } };
+    return .{ .plan = .{ .function = function, .blocks = order, .flow = flow, .snapshots = snapshots, .loads = loads, .joins = snapshots.joins, .incoming = snapshots.incoming, .join_offsets = snapshots.join_offsets, .block_joins = snapshots.block_joins, .selected_calls = try calls.toOwnedSlice(gpa), .static_reads = statics.loads, .static_addresses = statics.addresses, .targets = targets, .counted = counted, .divergent = divergent, .may_fail = may_fail, .may_iterate = cut != null } };
 }
 
 /// Entry supplies the initial state; one dominated latch supplies the next
@@ -1017,6 +1166,7 @@ const Contexts = struct {
                         },
                         .neg, .float_extend, .float_truncate, .int_to_float, .float_to_int, .bit_cast => row.instructions[f.unaryOf(inst).index()],
                         .check => row.instructions[f.checkOf(inst).value.index()],
+                        .load_indirect => .varying,
                         else => unreachable,
                     };
                 }
@@ -1082,4 +1232,81 @@ pub fn analyzeMany(parent: Allocator, module: *const mir.Module, requests: []con
 }
 pub fn analyze(parent: Allocator, module: *const mir.Module, function: mir.FunctionId, parameters: []const Role, known: KnownCalls) !Report {
     return analyzeMany(parent, module, &.{.{ .function = function, .parameters = parameters }}, known);
+}
+
+test "a static gather omits only its private byte scale" {
+    const Harness = @import("../mir/verify.zig").Harness;
+    const span = @import("../support/span.zig").Span.empty;
+    const Consumer = enum { address_only, shared_load, successor_load, sibling_load, second_address, address_argument, arithmetic, terminator };
+    for (std.enums.values(Consumer)) |consumer| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var builder = mir.Mir.Builder.init(gpa);
+        defer builder.deinit();
+        builder.return_type = if (consumer == .terminator) .u64 else .f32;
+        builder.param_count = 1;
+        const entry = try builder.addBlock();
+        const block = if (consumer == .sibling_load) try builder.addBlock() else entry;
+        const parameter = try builder.addLocal(.u64, .value);
+        const index = try builder.addInst(block, .{ .tag = .load, .ty = .u64, .span = span, .data = .{ .local = parameter } });
+        const base = try builder.addInst(block, .{ .tag = .static_addr, .ty = Harness.float_pair, .result_role = .managed_address, .span = span, .data = .{ .static = 0 } });
+        const count = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = span, .data = .{ .constant = 2 } });
+        const within = try builder.addInst(block, .{ .tag = .cmp_lt, .ty = .bool_, .span = span, .data = .{ .binary = .{ .lhs = index, .rhs = count } } });
+        _ = try builder.addInst(block, .{ .tag = .check, .ty = .bool_, .span = span, .data = .{ .check = .{ .kind = .index_out_of_bounds, .value = within } } });
+        const width = try builder.addInst(block, .{ .tag = .constant, .ty = .u64, .span = span, .data = .{ .constant = 4 } });
+        const scale = try builder.addInst(block, .{ .tag = .mul, .ty = .u64, .span = span, .data = .{ .binary = .{ .lhs = index, .rhs = width } } });
+        const address = try builder.addInst(block, .{ .tag = .field_addr, .ty = .f32, .result_role = .managed_address, .span = span, .data = .{ .field = .{ .base = base, .offset = scale } } });
+        const element = try builder.addInst(block, .{ .tag = .load_indirect, .ty = .f32, .span = span, .data = .{ .unary = address } });
+        const consumer_block = if (consumer == .successor_load) blk: {
+            const next = try builder.addBlock();
+            _ = try builder.setTerminator(block, .{ .tag = .jump, .ty = .unit, .span = span, .data = .{ .target = next } });
+            break :blk next;
+        } else if (consumer == .sibling_load) blk: {
+            const sibling = try builder.addBlock();
+            const condition = try builder.addInst(entry, .{ .tag = .constant, .ty = .bool_, .span = span, .data = .{ .constant = 1 } });
+            _ = try builder.setTerminator(entry, .{ .tag = .branch, .ty = .unit, .span = span, .data = .{ .branch = .{ .cond = condition, .then_block = block, .else_block = sibling } } });
+            _ = try builder.setTerminator(block, .{ .tag = .ret, .ty = .unit, .span = span, .data = .{ .unary = element } });
+            break :blk sibling;
+        } else block;
+        var shared: ?mir.InstId = null;
+        const result = switch (consumer) {
+            .address_only => element,
+            .shared_load, .successor_load, .sibling_load => blk: {
+                const second = try builder.addInst(consumer_block, .{ .tag = .load_indirect, .ty = .f32, .span = span, .data = .{ .unary = address } });
+                shared = second;
+                if (consumer == .sibling_load) break :blk second;
+                break :blk try builder.addInst(consumer_block, .{ .tag = .add, .ty = .f32, .span = span, .data = .{ .binary = .{ .lhs = element, .rhs = second } } });
+            },
+            .address_argument => blk: {
+                _ = try builder.addCall(consumer_block, .value, .f32, span, .at(0), &.{address});
+                break :blk element;
+            },
+            .terminator => scale,
+            .second_address => blk: {
+                const other = try builder.addInst(block, .{ .tag = .field_addr, .ty = .f32, .result_role = .managed_address, .span = span, .data = .{ .field = .{ .base = base, .offset = scale } } });
+                const second = try builder.addInst(block, .{ .tag = .load_indirect, .ty = .f32, .span = span, .data = .{ .unary = other } });
+                break :blk try builder.addInst(block, .{ .tag = .add, .ty = .f32, .span = span, .data = .{ .binary = .{ .lhs = element, .rhs = second } } });
+            },
+            .arithmetic => blk: {
+                const converted = try builder.addInst(block, .{ .tag = .int_to_float, .ty = .f32, .span = span, .data = .{ .unary = scale } });
+                break :blk try builder.addInst(block, .{ .tag = .add, .ty = .f32, .span = span, .data = .{ .binary = .{ .lhs = element, .rhs = converted } } });
+            },
+        };
+        _ = try builder.setTerminator(consumer_block, .{ .tag = .ret, .ty = .unit, .span = span, .data = .{ .unary = result } });
+        const functions = try gpa.alloc(mir.Mir, 1);
+        functions[0] = try builder.finish(entry, .none);
+        var harness = try Harness.initShaped(gpa, functions, &.{});
+        defer harness.deinit();
+        harness.module.statics = try gpa.dupe(mir.Static, &.{.{ .ty = Harness.float_pair, .parts = &.{} }});
+        var flow = try control_flow.analyze(gpa, &functions[0]);
+        defer flow.deinit(gpa);
+        const proof = try proveStaticReads(gpa, gpa, &harness.module, &functions[0], flow.reversePostorder(), &flow);
+        const raw_address = consumer == .address_argument or consumer == .sibling_load;
+        try std.testing.expect(proof.loads[element.index()] != null);
+        if (shared) |second| try std.testing.expectEqual(!raw_address, proof.loads[second.index()] != null);
+        try std.testing.expectEqual(!raw_address, proof.addresses[address.index()]);
+        try std.testing.expectEqual(!raw_address and consumer != .second_address, proof.addresses[base.index()]);
+        try std.testing.expectEqual(!raw_address and (consumer == .address_only or shared != null), proof.addresses[scale.index()]);
+    }
 }

@@ -12,7 +12,7 @@ struct Box {
 // compiler calls a test. Refused there, it is refused once.
 impl Marker for Box {
     test "a thing holds" -> Result[(), IoError] {
-        let _box: Self = Box { x = 0 }
+        let _: Self = Box { x = 0 }
         return .Ok({})
     }
 }

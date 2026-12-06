@@ -1234,7 +1234,12 @@ refers to nothing, and the report shows the pattern that holds its parts.
 declarations. A name beginning with `_` declares the value deliberately unused;
 the prefix marks intent only, so such a name may still be referred to
 ([ADR 0014](adr/0014-unused-declarations-are-errors.md)). `main` is exempt,
-because the runtime calls it.
+because the runtime calls it. Public declarations and members are exempt.
+An internal declaration or member must be referred to when its owning root
+is the primary root and all of that root's sources were loaded. Checking a
+library by its root directory loads all of its own modules. Checking an
+individual module or a consumer can leave sibling callers unloaded
+([ADR 0331](adr/0331-library-internal-exports-may-have-unloaded-callers.md)).
 
 A declaration determines whether a name refers to a local, a parameter, a
 constant or a function; the syntax represents these uses uniformly
@@ -2224,8 +2229,9 @@ A module name is visible only as a qualifier, never as a value. Using a bare
 module name as a value violates [N-NotAValue].
 
 A `pub` or `opaque` declaration satisfies [N-Unused] because an unloaded root
-may access it. Private and internal declarations must satisfy [N-Unused]
-through use in the loaded modules, which include all their possible callers.
+may access it. Private declarations must satisfy [N-Unused] in their own
+module. Internal declarations must satisfy it when their owning root is
+checked with all of its sources.
 
 ### §3.9 Opaque types
 
@@ -2276,7 +2282,9 @@ owns text with a NUL after it. A `Bytes`, `CText` or `CTextList` is a copyable
 newtype over the address whose dependencies originate at the value, as a
 `mem.Slice`'s do, so a contract ties it to what it views: `ffi.bytes(text)`
 carries `text`, and an `extern` answering a pointer into a handle declares
-`borrows(handle)`. Their operations trust what C supplied, such as a length,
+`borrows(handle)`. `ffi.bytes_of(view)` lends the native representation of
+initialized `UInt8` or `UInt32` slice elements and carries `view`. Their
+operations trust what C supplied, such as a length,
 which is why they stay inside the module the grant names
 ([ADR 0228](adr/0228-a-granted-module-calls-c.md)).
 
@@ -4793,18 +4801,22 @@ supplies a value, the loop has type `Option[E]`: exhaustion produces `None`, and
 loop rule. The body is evaluated for its effect under [T-Discard].
 
 **[T-Tuple]** `(A, B)` is a positional aggregate whose identity is the
-prelude's `Tuple2[A, B]`, a `@copyable` struct whose fields are `_0: A` and
-`_1: B`, and likewise through `Tuple8`; `(A, B)` is the canonical spelling. Two
+prelude's `Tuple2[A, B]`, likewise through `Tuple8`. The canonical type
+spelling is `(A, B)` and its values are built with positional literals
+such as `(a, b)`. Two
 tuple types are one type exactly when their components are, in order. A
 literal's components take the expected tuple's component types where one is
 expected, and otherwise their own. A tuple's copyability, discardability and
 settlement are those of its components under [O-Universe]: copyable where every
-component is, linear where any is. A component is selected by its field name,
-`t._0`, and follows every rule a field follows. A tuple pattern binds each
-component by position to a name or `_`, must name exactly as many as the tuple
+component is, linear where any is. Select a component with its decimal
+position after a dot, such as `t.0` or `t.1`. Indices start at zero, have no
+leading zeros, and stay on the same line as their dot. A component follows
+the same place and ownership rules as a field, and a contract can name it
+with the same selector. A tuple pattern binds each component by position to a
+name or `_`, must name exactly as many as the tuple
 has ([T-Arity]), and consumes or lends the whole value as a struct pattern does;
 a component bound to `_` is not settled by the pattern, so a linear one is
-[O-Leak], reported by its component name; in a `match` the pattern is one
+[O-Leak], reported by its position or field name; in a `match` the pattern is one
 irrefutable arm. A tuple implements `Equatable`, `Equivalent`, `Comparable`,
 `Ordered`, `Hash`, `Default` and `Release` wherever every component does,
 through the standard library's derives, comparing, hashing and defaulting
@@ -5458,11 +5470,19 @@ from the storage it is given, whose address names the element type, so a
 value kept in bytes is always held by a type that names its own
 ([ADR 0255](adr/0255-an-erased-value-is-reached-through-an-address-that-names-its-type.md)).
 
+The private `std.mem` primitive `slot_release_is_empty` takes the element
+shape and a consuming function value. The compiler answers whether the
+function directly names an empty body and the slot stride is aligned for
+that element. Only the vector's internal release walk may call it. An
+explicit release runs its selected operation.
+
 The private `std.mem` selectors `linea_gpu_function`,
-`linea_gpu_reduce_function` and `linea_gpu_matmul_function` are also checked
-compiler primitives, not foreign callbacks or runtime calls. They return
-`UInt64`; the first takes `fn(value: Float32) -> Float32`, the second takes
-`fn(left: Float32, right: Float32) -> Float32`, and the third takes no arguments.
+`linea_gpu_reduce_function`, `linea_gpu_zip_words_function` and
+`linea_gpu_matmul_function` are checked compiler primitives. They
+return `UInt64`. The first takes `fn(value: Float32) -> Float32`,
+the second takes `fn(left: Float32, right: Float32) -> Float32`,
+the third takes `fn(left: Float32, right: Float32) -> UInt32`, and
+the fourth takes no arguments.
 Their private, nongeneric signatures, read conventions and absence of defaults
 or contracts are certified under [T-Extern]. A malformed declaration is refused
 by that existing rule. Their result selects an immutable compiled device image;
@@ -6523,7 +6543,7 @@ is allowed.
 The overlap relation is the same as [N-Aliased]. That rule compares places passed
 to one call; [O-Lent] compares an operation's place with places lent by enclosing
 constructs. A `match read` binder names the part selected by its pattern,
-allowing writes to disjoint parts: `pair._1 = 7` beside a binder of
+allowing writes to disjoint parts: `pair.1 = 7` beside a binder of
 `(Some(first), _)` writes a part the binder does not name. A walk's element is a
 position not known statically, so the check conservatively treats it as every
 position in the container, and any write to those positions overlaps it; a
@@ -7454,8 +7474,13 @@ renumbered, including around these reserved entries.
 `std.tensor` supplies `Tensor[T, rank, S]`, where rank is a type-level length
 and `S: tensor.Storage[T]` determines storage and its error type. Sequential
 `tensor.Cpu[A]` stores Float32 elements in an allocator-backed Vec;
-`gpu.Storage` stores them on a device
-([ADR 0308](adr/0308-device-tensors-run-ordinary-numerical-functions.md)).
+`gpu.Storage[T]` stores admitted elements on a device
+([ADR 0329](adr/0329-device-tensors-preserve-their-element-type.md)).
+Omitting the element type in `gpu.Storage` or `gpu.ArenaStorage` selects
+Float32. The device storage types admit Float32, Float64, Int32, UInt32,
+Int64 and UInt64. A dispatch that reads or writes a 64-bit integer element
+requires shader Int64 support
+([ADR 0333](adr/0333-device-tensors-admit-64-bit-integers.md)).
 Tensor ownership and borrowed dependencies follow its storage: system and device
 allocations require settlement, while arena-backed storage keeps the arena's
 borrowing and affine rules. Rank fixes the length of `dimensions()`' runtime
@@ -7494,23 +7519,26 @@ as other tensor operations. `device.upload(values, shape)` and
 Slice construction checks that the entire shape's element count equals the
 slice length and that its byte extent is representable. Any zero dimension
 makes the count zero, including `[UInt64.max, 2, 0]`; rank zero has one element.
-The nested-array `tensor.matrix[_in]` and `device.matrix` constructors infer both
-dimensions and their Float32 element type. `gpu.download(tensor)` returns a
-separate host Vec. Transfers retain no borrow of the source data and preserve
-every Float32 bit pattern. CPU tensor `values()` borrows its resident host data;
-there is no implicit host access to GPU storage.
+The nested-array constructors infer both dimensions. `tensor.matrix`
+and `tensor.matrix_in` take Float32 arrays. `Device.matrix` and
+`ArenaHandle.matrix` infer the admitted element type from the nested array.
+Transfers preserve every source element's bits, and each completed copy
+is independent of the source data. CPU tensor `values()` borrows its
+resident host data. GPU storage is accessed on the host through the
+explicit download operations described below.
 
-`map` accepts an ordinary unary Float32 function or a supported callable adapter
-and produces a fresh tensor of the same shape. `tensor.uniform(body, value)`
-supplies a runtime Float32 argument to a binary function for every map element.
-`zip_with` applies a binary body to corresponding elements of two identically
-shaped tensors. It performs no broadcasting. `reduce` takes an initial Float32
-and a binary body and produces a fresh rank-zero tensor. `matmul` takes rank-two
-`[M, K]` and `[K, N]` tensors and produces a fresh `[M, N]` tensor. These numerical
-operations do not modify their inputs. CPU callables may use host facilities
-and captured closures outside the device profile.
+The tensor methods use the input element type for the callable arguments
+and results. `map` applies a unary body and produces a fresh tensor of the
+same shape. `tensor.uniform(body, value)` supplies a runtime Float32
+argument to a binary function for each map element. `zip_with` applies a
+binary body to corresponding elements of two identically shaped tensors.
+It performs no broadcasting. `reduce` takes an initial element and a
+binary body, then produces a fresh rank-zero tensor. `matmul` takes
+rank-two `[M, K]` and `[K, N]` tensors and produces a fresh `[M, N]`
+tensor. These operations leave their inputs intact. CPU callables may use
+host facilities and captured closures outside the device profile.
 
-Operations return `Result[Output, S.Error]` after completion, with Output the
+Completed tensor operations return `Result[Output, S.Error]`, with Output the
 operation's tensor type. GPU waiting uses the calling task's existing park:
 a native thread waits, and a fiber releases its carrier until completion.
 Callers introduce concurrency through ordinary tasks and their execution context;
@@ -7556,17 +7584,163 @@ but opening a device reports unavailable capability. It compiles CPU code and
 CPU tensors without Vulkan headers, a loader or SPIR-V tools, and does not
 prepare device images. The default build keeps GPU support enabled.
 
-Device bodies are ordinary source functions over by-value Float32 and Bool
-values. The current profile admits Float32 arithmetic and comparisons, Boolean
-operations, local loads and stores, conditionals, loops, early returns and
-statically named calls whose complete reachable call graph is admitted. Internal
-helpers may accept fixed Float32 arrays or fixed matrices by read or sink and
-return them by value. Arguments are independent copies; results use caller-owned
-storage. Parameters that require a stable address remain outside admission
+Device bodies are ordinary source functions. `Device.upload` and
+`ArenaHandle.upload` infer the device element type from a host slice.
+Homogeneous numerical operations admit supported bodies for their storage element.
+A Float64 submission requires the corresponding qualified device capability.
+`gpu.map(value, body)` applies a unary callable to each device element.
+The result preserves the input shape and allocation domain and has the
+callable's result element type.
+`gpu.zip_with(left, right, body)` takes two tensors of the same shape on
+one device. The callable's parameters match the two input element types.
+The completed tensor inhabits the left input's allocation domain.
+`gpu.outer_map(columns, rows, body)` takes two rank-one tensors with admitted
+element types on the same device. Its result has dimensions `[rows.length, columns.length]`
+in row-major order. The element at row `y` and column `x` is
+`body(columns[x], rows[y])`. The result inhabits the columns' allocation
+domain. Both operations infer their element type from the callable result.
+An empty axis produces an empty result with the corresponding shape. The
+axis lengths and their product must fit UInt32, and the device's storage
+and launch limits apply.
+
+`gpu.prepare_zip` and `gpu.prepare_outer` select the callable and retain
+observations of the inputs. Preparation may report a shape or admission
+error. It allocates no output and submits no work. `complete()` consumes
+the pipeline, dispatches the prepared callable and returns a completed
+tensor or a device error. A named function or captureless lambda can compose
+ordinary functions inside the device invocation. Admission checks its entire
+reachable call graph. Each invocation stores only the final result in the
+output tensor.
+
+`gpu.elementwise(body)` selects an admitted callable without borrowing a
+tensor or device. Its `prepare_zip` and `prepare_outer` methods can bind the
+callable independently to successive or concurrent sets of inputs. Each
+binding retains only its own observations and follows the same preparation
+and completion rules.
+
+`gpu.matmul_map(left, right, body)` checks the ordinary matrix shape rules
+for two Float32 or two Float64 inputs on the same device. A unary callable
+receives each completed dot product, including its separate rounding and
+canonical NaN representation. Only the mapped values are written to the
+result tensor. Its element type is the callable result, and its storage
+uses the left input's allocation domain. Eager matrix multiplication and
+map each retain their own completion boundary.
+
+`gpu.reduce_map(value, initial, map, combine)` returns a scalar in the
+input's allocation domain. Each element passed to the ordered device
+reduction is the result of applying `map` to the corresponding input.
+The combine order and empty input result follow ordinary device reduction.
+The seed has the mapper's result type and is passed directly to the reduction.
+Both ordinary callables must form a pair the compiler can establish at a
+reached direct call to `gpu.reduce_map` or `then_reduce_map`. A pair for which
+no admitted image exists returns `.UnsupportedFunction`.
+
+`gpu.submit_map(input, body)` queues a map and returns a pending result with
+the input shape and the callable's result element type.
+`then_map(body)`, `then_zip(right, body)`, `then_matmul_map(right, body)` and
+`then_reduce_map(initial, map, combine)` consume a pending result and queue
+a dependent operation. Each infers the next pending element type from
+the callable's result and sizes its output in the original allocation domain.
+The binary operations check shape and device compatibility and carry the
+right input's arena observation until the chain settles. A mapped reduction
+produces a rank-zero pending tensor and preserves the ordinary reduction's
+combine order and empty input result. A matrix product takes a rank-two
+pending tensor and applies the callable to each completed dot product.
+Each operation retains its own queue-acceptance boundary.
+`gpu.zip_pending(left, right, body)` consumes two pending tensors of
+matching shape and queues a binary map on their results.
+`gpu.matmul_pending(left, right, body)` consumes two pending matrices of
+compatible dimensions and applies the callable to each completed dot
+product. Both operations require the inputs to use the same device.
+The successor retains both dependencies through settlement and uses the
+left allocation domain. If its own dispatch succeeds, a failure in either
+input still prevents publication.
+`wait()` consumes the pending chain and returns its completed tensor or
+failure. The completed tensor carries the allocation domain of the
+original input, so an independent right arena can reset after the wait.
+Releasing a pending chain settles its queued operations and releases its
+result.
+
+`gpu.prepare_pipeline(input)` creates a deferred plan with an input
+observation and no operations. `gpu.prepare_map(input, body)` starts with
+one map. `prepare_pipeline_in` and `prepare_map_in` take the host allocator
+for the description. `plan.then_map(body)` and
+`plan.then_reduce_map(initial, map, combine)` consume the old description
+and append an operation. `plan.then_zip(right, body)` appends a binary map
+over matching shapes. `plan.then_matmul_map(right, body)` appends a matrix
+product and applies the callable to each rounded dot product. Both retain
+an observation of the right tensor through submission.
+`plan.then_outer_map(rows, body)` takes a rank-one column result, observes
+the resident row vector through submission, and produces a rank-two result
+with one row per element of the row vector and one column per element of
+the column result. The body takes the column element first. Maps retain the
+current shape. A mapped reduction produces a scalar, and a later map reads
+that single result. Preparation can report a shape, allocation or admission
+failure and submits no device work. Each stage can start a plan. A plan with
+no operations can be released or extended and has no `submit` operation.
+`gpu.zip_deferred(left, right, body)` consumes two nonempty descriptions
+of matching shapes and makes a deferred binary map of their results.
+`gpu.matmul_deferred(left, right, body)` takes two nonempty descriptions
+of matrices with compatible dimensions and applies the callable to each
+rounded dot product. `gpu.outer_deferred(columns, rows, body)` joins two
+nonempty vector descriptions into a rank-two Cartesian map. The body takes
+the column element first. Each join keeps its operands deferred. The
+resulting description can take further stages or become either branch of
+another deferred join.
+At submission, the left description is queued before the right. The consumer
+reads both pending results on the device and uses the left allocation domain.
+`plan.submit()` consumes a nonempty description and returns a pending final tensor
+in the original input's allocation domain. It may queue several recordings
+for one plan. Each recording pins the right operands it uses through
+settlement. Earlier accepted recordings settle if a later recording fails.
+An admitted fused or materialized reduction uses the same mapper result bits,
+ordered combine and empty input result. A classified tiled matrix stage
+produces the same rounded dot products and callable results as the ordered
+matrix stage. Releasing a plan before submission releases its description
+and its observation.
+
+`gpu.download` copies a resident tensor's elements to an independently owned
+host vector of their original type. `gpu.download_into` replaces an exclusively
+lent typed vector with the same snapshot and reuses sufficient capacity.
+`gpu.download_bytes` and `gpu.download_bytes_into` expose the same
+representations as UInt8 elements in native byte order. Each `_into`
+operation updates the destination contents and length only on success.
+The current profile admits
+Float32 arithmetic and comparisons, Boolean operations, local loads and stores, conditionals, loops,
+early returns and statically named calls whose complete reachable call graph
+is admitted. Float32 and UInt32 bit reinterpretations preserve every bit.
+Internal helpers can pass, return and compare Int32 and UInt32 values.
+Device Int32 comparisons use signed order. Admission permits Int32 addition,
+subtraction, multiplication, negation, division and remainder only when all
+possible operands satisfy the ordinary checked operation. Division and remainder
+require a nonzero divisor and exclude the minimum Int32 divided by minus one.
+Conversions between Int32 and device-representable unsigned integers require
+a range proof that every operand fits the destination. Conversion from Int32
+to Float32 rounds to nearest with ties to even, and conversion from Int32 to
+Float64 is exact on a device that supports strict Float64. A literal used in an
+explicit checked integer conversion may use a single word when the literal
+fits both the destination and its device representation. On a device with
+Int64 shader support, typed callables may use Int64 and UInt64 scalar
+intermediates in checked integer arithmetic and integer-to-integer conversions
+when each operation is proved in its declared type. Each address still
+requires an independent device index proof.
+Internal helpers may accept fixed Float32, Int32 or UInt32 arrays and fixed Float32
+matrices by read or sink and return them by value. Each argument is an
+independent copy. Results use caller-owned storage. Parameters that require
+a stable address remain outside admission
 ([ADR 0316](adr/0316-device-aggregate-calls-use-independent-caller-storage.md)).
-Local fixed Float32 arrays admit scalar operations and copies when device
-admission proves word alignment and containment within their originating
-allocation. Compiler-generated counted index loops retain independently checked
+Local fixed Float32, Int32 and UInt32 arrays admit loads, stores and copies when
+device admission proves word alignment, matching element storage and
+containment within the originating allocation. A UInt32 index converted to
+UInt64 retains its exact value in a single device word. Later arithmetic and
+index checks still require independent range proofs. A nonempty fixed UInt32
+array constant can be indexed from read-only device storage under the same
+proof. Reading an array or subarray by value makes an independent copy.
+Numeric conversion from Float32 to UInt32 or UInt64 is admitted when an exact
+count proof bounds every possible value of the operand. The proof can follow
+the result through statically named calls and joins the range at every
+reachable return.
+Compiler-generated counted index loops retain independently checked
 MIR witnesses; their UInt64 values use a narrower device representation only
 where exact ranges prove it preserves the value. Unproved indexes, narrowing
 overflow and unresolved copy overlap refuse admission

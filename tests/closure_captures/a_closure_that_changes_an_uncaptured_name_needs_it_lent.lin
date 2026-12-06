@@ -10,7 +10,7 @@ fn main() -> UInt8 {
     var names: Vec[UInt8, mem.SystemAllocator] = Vec.new()
     let add = [count] || &names.push(count)
     tick()
-    let _added = add()
+    let _ = add()
     names.release()
     count
 }

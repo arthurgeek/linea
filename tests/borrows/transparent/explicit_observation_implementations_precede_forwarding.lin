@@ -17,11 +17,14 @@ impl Counter for State {
 }
 
 impl Counter for borrow State {
-    fn count(_self: Self) -> UInt8 {
+    fn count(self: Self) -> UInt8 {
+        let _ = borrow self
         9
     }
 
-    fn advance(inout _self: Self) {}
+    fn advance(inout self: Self) {
+        let _ = borrow self
+    }
 }
 
 fn main() -> UInt8 {

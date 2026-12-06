@@ -9,7 +9,8 @@ struct Reader {
     cursor: Cursor,
 }
 
-fn share[T: Shareable](_value: T) -> UInt64 {
+fn share[T: Shareable](value: T) -> UInt64 {
+    let _ = borrow value
     1
 }
 

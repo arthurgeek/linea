@@ -94,6 +94,68 @@ pub const max_answer_links: u32 = Limit.answer_links.most();
 /// them — adding a compound type later fills the tail without moving anything.
 /// A `TypeId` means the same thing in every pass that holds it, because the
 /// pool is interned and immutable once the checker returns it.
+pub const GpuSelectorKind = enum(u64) {
+    map,
+    reduce,
+    matmul,
+    zip_words,
+    map_f64 = 64,
+    reduce_f64 = 65,
+    matmul_f64 = 66,
+    map_typed = 256,
+    zip_typed,
+    matmul_map_typed,
+    map_reduce_typed,
+
+    pub fn isTyped(self: GpuSelectorKind) bool {
+        return self == .map_typed or self == .zip_typed or self == .matmul_map_typed or self == .map_reduce_typed;
+    }
+
+    pub fn imageSuffix(self: GpuSelectorKind) []const u8 {
+        return switch (self) {
+            .map_typed => "_map",
+            .zip_typed => "_zip",
+            .matmul_map_typed => "_matmul_map",
+            .map_reduce_typed => "_map_reduce",
+            else => "",
+        };
+    }
+
+    pub fn acceptsImageOf(self: GpuSelectorKind, actual: GpuSelectorKind) bool {
+        return self == actual or switch (self) {
+            .map_typed => actual == .map,
+            .zip_typed => actual == .reduce,
+            else => false,
+        };
+    }
+
+    pub fn base(self: GpuSelectorKind) GpuSelectorKind {
+        return switch (self) {
+            .map_f64, .map_typed => .map,
+            .reduce_f64, .map_reduce_typed => .reduce,
+            .matmul_f64, .matmul_map_typed => .matmul,
+            .zip_typed => .zip_words,
+            else => self,
+        };
+    }
+
+    pub fn inputType(self: GpuSelectorKind) TypeId {
+        return if (self == self.base() or self.isTyped()) .f32 else .f64;
+    }
+
+    pub fn arity(self: GpuSelectorKind) ?u32 {
+        return switch (self) {
+            .map, .map_f64, .map_typed, .matmul_map_typed => 1,
+            .reduce, .zip_words, .reduce_f64, .zip_typed, .map_reduce_typed => 2,
+            .matmul, .matmul_f64 => null,
+        };
+    }
+
+    pub fn bodyResult(self: GpuSelectorKind) TypeId {
+        return if (self == .zip_words) .u32 else self.inputType();
+    }
+};
+
 pub const TypeId = enum(u32) {
     i8,
     i16,
@@ -7754,12 +7816,17 @@ pub const Typing = struct {
     }
 
     pub fn isIntegerWithin(self: *const Typing, owner: DeclId, t: TypeId) bool {
+        return isIntegerIn(self.pool, &self.contextual_constraints, owner, t);
+    }
+
+    fn isIntegerIn(pool: []const Type, constraints: *const ContextualConstraints, owner: DeclId, t: TypeId) bool {
         if (t.integerInfo() != null) return true;
         // An integer literal whose type no use has settled yet is an integer
         // whichever type it settles on.
-        if (self.get(t) == .open_integer) return true;
-        if (self.get(t) == .parameter and self.get(t).parameter.integer) return true;
-        return self.contextual_constraints.requiresInteger(owner, t);
+        const descriptor = pool[@intFromEnum(t)];
+        if (descriptor == .open_integer) return true;
+        if (descriptor == .parameter and descriptor.parameter.integer) return true;
+        return constraints.requiresInteger(owner, t);
     }
 
     pub fn representationSourceOwners(self: *const Typing) ?*const RepresentationSourceOwners {
@@ -8024,19 +8091,76 @@ pub const Typing = struct {
 
     /// The structural signature certified for a GPU image selector. Both
     /// declaration checking and MIR metadata verification read this answer.
-    /// A null arity selects matrix multiplication, which takes no body.
-    pub fn validGpuSelectorSignature(self: *const Typing, signature: CallableSignature, arity: ?u32) bool {
+    pub fn validGpuSelectorSignature(self: *const Typing, signature: CallableSignature, kind: GpuSelectorKind) bool {
         if (signature.result != .u64 or signature.invocation != .read or signature.contracts.len != 0) return false;
         const params = self.callableParams(signature);
-        const count = arity orelse return params.len == 0;
+        const count = kind.arity() orelse return params.len == 0;
         if (params.len != 1 or params[0].convention != .read or params[0].stable_address or params[0].default != .absent) return false;
         const body = switch (self.get(params[0].ty)) {
             .callable => |body| body,
             else => return false,
         };
-        if (body.result != .f32 or body.invocation != .read or body.contracts.len != 0 or body.param_count != count) return false;
+        if (body.result != kind.bodyResult() or body.invocation != .read or body.contracts.len != 0 or body.param_count != count) return false;
         for (self.callableParams(body)) |param| {
-            if (param.ty != .f32 or param.convention != .read or param.stable_address or param.default != .absent) return false;
+            if (param.ty != kind.inputType() or param.convention != .read or param.stable_address or param.default != .absent) return false;
+        }
+        return true;
+    }
+
+    pub fn gpuElementType(ty: TypeId) bool {
+        return switch (ty) {
+            .f32, .f64, .i32, .u32, .i64, .u64 => true,
+            else => false,
+        };
+    }
+
+    fn gpuTypedParameter(self: *const Typing, ty: TypeId, ordinal: u32, declaration: ?DeclId) bool {
+        if (declaration) |decl| return switch (self.get(ty)) {
+            .parameter => |p| !p.length and p.owner == decl.index() and p.index == ordinal,
+            else => false,
+        };
+        return gpuElementType(ty);
+    }
+
+    pub fn validTypedGpuSelectorSignature(self: *const Typing, signature: CallableSignature, arity: u32, declaration: ?DeclId) bool {
+        if (signature.result != .u64 or signature.invocation != .read or signature.contracts.len != 0) return false;
+        const parameters = self.callableParams(signature);
+        if (parameters.len != 1) return false;
+        const callable = parameters[0];
+        if (callable.convention != .read or callable.stable_address or callable.default != .absent) return false;
+        const body = switch (self.get(callable.ty)) {
+            .callable => |body| body,
+            else => return false,
+        };
+        if (body.invocation != .read or body.contracts.len != 0 or body.param_count != arity or
+            !self.gpuTypedParameter(body.result, arity, declaration)) return false;
+        for (self.callableParams(body), 0..) |input, i| {
+            if (input.convention != .read or input.stable_address or input.default != .absent or
+                !self.gpuTypedParameter(input.ty, @intCast(i), declaration)) return false;
+        }
+        return true;
+    }
+
+    pub fn validMapReduceSelectorSignature(self: *const Typing, signature: CallableSignature, declaration: ?DeclId) bool {
+        if (signature.result != .u64 or signature.invocation != .read or signature.contracts.len != 0) return false;
+        const parameters = self.callableParams(signature);
+        if (parameters.len != 2) return false;
+        var result: TypeId = .unit;
+        for (parameters, 0..) |callable, position| {
+            if (callable.convention != .read or callable.stable_address or callable.default != .absent) return false;
+            const body = switch (self.get(callable.ty)) {
+                .callable => |body| body,
+                else => return false,
+            };
+            if (body.invocation != .read or body.contracts.len != 0 or body.param_count != position + 1 or
+                !self.gpuTypedParameter(body.result, 1, declaration)) return false;
+            if (position == 0) result = body.result;
+            if (result != body.result) return false;
+            for (self.callableParams(body)) |input| {
+                if (input.convention != .read or input.stable_address or input.default != .absent or
+                    !self.gpuTypedParameter(input.ty, @intCast(position), declaration)) return false;
+                if (position == 1 and input.ty != result) return false;
+            }
         }
         return true;
     }
@@ -10011,7 +10135,11 @@ pub const Typing = struct {
     /// covers both `Int64`'s minimum and `UInt64`'s maximum, which is why the
     /// checker folds constants into `i128` rather than the operand type.
     pub fn holds(self: *const Typing, t: TypeId, value: i128) bool {
-        return switch (self.get(t)) {
+        return holdsIn(self.pool, t, value);
+    }
+
+    fn holdsIn(pool: []const Type, t: TypeId, value: i128) bool {
+        return switch (pool[@intFromEnum(t)]) {
             .integer => |i| blk: {
                 const b = TypeId.boundsOf(i.signed, i.bits);
                 break :blk value >= b.min and value <= b.max;
@@ -10033,7 +10161,7 @@ pub const Typing = struct {
             // A refined newtype's domain is its own bounds, not its base's --
             // that is what the clause narrows. An unrefined one admits
             // exactly what its base does, which is what "unrefined" means.
-            .newtype => |n| if (n.refined) value >= n.lo and value <= n.hi else self.holds(n.base, value),
+            .newtype => |n| if (n.refined) value >= n.lo and value <= n.hi else holdsIn(pool, n.base, value),
         };
     }
 
@@ -13715,7 +13843,7 @@ pub const Typing = struct {
         /// checker needs this mid-build, and going through here keeps it from
         /// knowing how the pool is stored.
         pub fn holds(self: *const Builder, t: TypeId, value: i128) bool {
-            return self.view().holds(t, value);
+            return holdsIn(self.pool.items, t, value);
         }
 
         /// The pool as it stands, for the structural questions a `Typing`
@@ -15307,7 +15435,7 @@ pub const Typing = struct {
         }
 
         pub fn isIntegerWithin(self: *const Builder, owner: DeclId, t: TypeId) bool {
-            return self.view().isIntegerWithin(owner, t);
+            return isIntegerIn(self.pool.items, &self.contextual_constraints, owner, t);
         }
 
         pub fn meetsCapabilityWithin(self: *Builder, owner: DeclId, t: TypeId, requirement: CapabilityRequirement) std.mem.Allocator.Error!bool {
@@ -17537,16 +17665,18 @@ test "callable parameter names do not separate types, and conversion keeps posit
 test "GPU selector signatures retain every metadata constraint" {
     var builder = try Typing.Builder.init(testing.allocator);
     defer builder.deinit();
-    const scalar: CallableParam = .{ .spelling = "value", .convention = .read, .ty = .f32, .default = .absent };
     const contract = [_]CallableContract{.{ .kind = .carries, .source = .{ .root = .{ .parameter = 0 } } }};
-    for ([_]?u32{ 1, 2, null }) |arity| {
+    for (std.enums.values(GpuSelectorKind)) |kind| {
+        if (kind.isTyped()) continue;
+        const arity = kind.arity();
+        const scalar: CallableParam = .{ .spelling = "value", .convention = .read, .ty = kind.inputType(), .default = .absent };
         const body_params = [_]CallableParam{ scalar, scalar };
-        const body = try builder.internCallable(body_params[0 .. arity orelse 0], .f32, &.{}, .read);
+        const body = try builder.internCallable(body_params[0 .. arity orelse 0], kind.bodyResult(), &.{}, .read);
         const body_param: CallableParam = .{ .spelling = "body", .convention = .read, .ty = body, .default = .absent };
         const params: []const CallableParam = if (arity != null) &.{body_param} else &.{};
         const selector = try builder.internCallable(params, .u64, &.{}, .read);
         const signature = builder.get(selector).callable;
-        try testing.expect(builder.view().validGpuSelectorSignature(signature, arity));
+        try testing.expect(builder.view().validGpuSelectorSignature(signature, kind));
         for (0..3) |change| {
             var bad = signature;
             switch (change) {
@@ -17555,11 +17685,11 @@ test "GPU selector signatures retain every metadata constraint" {
                 2 => bad.contracts = &contract,
                 else => unreachable,
             }
-            try testing.expect(!builder.view().validGpuSelectorSignature(bad, arity));
+            try testing.expect(!builder.view().validGpuSelectorSignature(bad, kind));
         }
         if (arity == null) {
             const bad = try builder.internCallable(&.{body_param}, .u64, &.{}, .read);
-            try testing.expect(!builder.view().validGpuSelectorSignature(builder.get(bad).callable, arity));
+            try testing.expect(!builder.view().validGpuSelectorSignature(builder.get(bad).callable, kind));
             continue;
         }
         for (0..5) |change| {
@@ -17573,18 +17703,18 @@ test "GPU selector signatures retain every metadata constraint" {
                 else => unreachable,
             }
             const changed = try builder.internCallable(&.{bad}, .u64, &.{}, .read);
-            try testing.expect(!builder.view().validGpuSelectorSignature(builder.get(changed).callable, arity));
+            try testing.expect(!builder.view().validGpuSelectorSignature(builder.get(changed).callable, kind));
         }
         for (0..arity.?) |position| for (0..6) |change| {
             var changed_params = body_params;
-            var result: TypeId = .f32;
+            var result = kind.bodyResult();
             var invocation: Convention = .read;
             switch (change) {
                 0 => changed_params[position].convention = .inout,
                 1 => changed_params[position].stable_address = true,
                 2 => changed_params[position].default = .call_site,
-                3 => changed_params[position].ty = .f64,
-                4 => result = .f64,
+                3 => changed_params[position].ty = if (kind.inputType() == .f64) .f32 else .f64,
+                4 => result = if (kind == .zip_words) .f32 else .u32,
                 5 => invocation = .sink,
                 else => unreachable,
             }
@@ -17592,7 +17722,7 @@ test "GPU selector signatures retain every metadata constraint" {
             var changed_param = body_param;
             changed_param.ty = changed_body;
             const changed = try builder.internCallable(&.{changed_param}, .u64, &.{}, .read);
-            try testing.expect(!builder.view().validGpuSelectorSignature(builder.get(changed).callable, arity));
+            try testing.expect(!builder.view().validGpuSelectorSignature(builder.get(changed).callable, kind));
         };
         // Callable interning removes dependency-free scalar contracts.
         // Inject malformed metadata directly to exercise the invariant that
@@ -17603,8 +17733,8 @@ test "GPU selector signatures retain every metadata constraint" {
         var contracted_param = body_param;
         contracted_param.ty = contracted_body;
         const contracted_selector = try builder.internCallable(&.{contracted_param}, .u64, &.{}, .read);
-        try testing.expect(!builder.view().validGpuSelectorSignature(builder.get(contracted_selector).callable, arity));
-        try testing.expect(!builder.view().validGpuSelectorSignature(signature, if (arity.? == 1) 2 else 1));
+        try testing.expect(!builder.view().validGpuSelectorSignature(builder.get(contracted_selector).callable, kind));
+        try testing.expect(!builder.view().validGpuSelectorSignature(signature, if (kind == .map) .reduce else .map));
     }
 }
 

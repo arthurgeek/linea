@@ -49,11 +49,11 @@ alias Twice38[T] = Pair[Twice37[T], Twice37[T]]
 alias Twice39[T] = Pair[Twice38[T], Twice38[T]]
 alias Twice40[T] = Pair[Twice39[T], Twice39[T]]
 
-fn weigh(_given: borrow Twice40[()]) -> UInt8 {
+fn weigh(_: borrow Twice40[()]) -> UInt8 {
     0
 }
 
 fn main() -> UInt8 {
-    let _weigher = weigh
+    let _ = weigh
     0
 }

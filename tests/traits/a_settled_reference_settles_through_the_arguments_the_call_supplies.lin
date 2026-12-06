@@ -19,7 +19,9 @@ impl Holds[UInt8] for Coins {
         x.count + a
     }
 
-    fn score(_x: Self, _a: UInt8, sink v: Self.Item) -> UInt8 {
+    fn score(x: Self, a: UInt8, sink v: Self.Item) -> UInt8 {
+        let _ = borrow x
+        let _ = borrow a
         v
     }
 }
@@ -27,11 +29,14 @@ impl Holds[UInt8] for Coins {
 impl Holds[Bool] for Coins {
     type Item = Bool
 
-    fn of(_x: Self, a: Bool) -> Self.Item where carries() {
+    fn of(x: Self, a: Bool) -> Self.Item where carries() {
+        let _ = borrow x
         a
     }
 
-    fn score(_x: Self, _a: Bool, sink v: Self.Item) -> UInt8 {
+    fn score(x: Self, a: Bool, sink v: Self.Item) -> UInt8 {
+        let _ = borrow x
+        let _ = borrow a
         if v {
             4
         } else {

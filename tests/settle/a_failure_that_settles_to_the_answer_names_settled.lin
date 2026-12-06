@@ -13,7 +13,8 @@ enum Hour {
 }
 
 impl From[mem.Oom] for Hour {
-    fn from(sink _source: mem.Oom) -> Hour {
+    fn from(sink source: mem.Oom) -> Hour {
+        let _ = borrow source
         .Refused
     }
 }

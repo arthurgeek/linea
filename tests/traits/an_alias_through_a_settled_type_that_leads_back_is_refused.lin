@@ -22,6 +22,6 @@ struct Sample {
 }
 
 fn main() -> UInt8 {
-    let _sample = Sample { reading = .{ first = .None, second = .None } }
+    let _ = Sample { reading = .{ first = .None, second = .None } }
     0
 }

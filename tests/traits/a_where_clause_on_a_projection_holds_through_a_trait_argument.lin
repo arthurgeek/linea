@@ -32,16 +32,20 @@ struct Tap {}
 impl[X] Source[X] for Tap {
     type Item = Wrap[Wrap[X]]
 
-    fn feed(_self: Self, _x: X) -> UInt8 {
+    fn feed(self: Self, x: X) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow x
         1
     }
 }
 
-fn run[X, S: Source[X]](_s: S) -> UInt8 where S.Item: Walk {
+fn run[X, S: Source[X]](s: S) -> UInt8 where S.Item: Walk {
+    let _ = borrow s
     2
 }
 
-fn outer[X: Walk](_x: X) -> UInt8 {
+fn outer[X: Walk](x: X) -> UInt8 {
+    let _ = borrow x
     run[X, Tap](Tap {})
 }
 

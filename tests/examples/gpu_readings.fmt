@@ -69,7 +69,7 @@ test "unavailable opener never invokes GPU computation" {
         || -> Result[gpu.Device, gpu.GpuError] {
             .Err(.Unavailable)
         },
-        inout [inout calls] |_device| -> Result[Float32, gpu.GpuError] {
+        inout [inout calls] |_| -> Result[Float32, gpu.GpuError] {
             calls += 1
             .Ok(0.0)
         },

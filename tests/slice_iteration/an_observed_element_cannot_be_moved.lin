@@ -9,7 +9,7 @@ fn main() -> UInt8 {
     let item = Iterator.next(&iterator).unwrap()
     let moved = *item
     iterator.release()
-    let _removed = Vec.remove(&values, 0).unwrap()
+    let _ = Vec.remove(&values, 0).unwrap()
     Vec.finish(values).unwrap()
     UInt8(moved.number)
 }

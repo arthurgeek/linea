@@ -23,7 +23,7 @@ impl Iterator for Tokens {
 fn main() -> UInt8 {
     var tokens: Tokens = .{ done = false }
     let report = &tokens.find_counted(|item| match read item { One => true })
-    let { found, inspected: _inspected } = report
+    let { found, inspected: _ } = report
     match found {
         Some(item) => match item { One => {} },
         None => {},

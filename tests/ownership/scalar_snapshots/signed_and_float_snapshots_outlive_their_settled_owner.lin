@@ -2,7 +2,7 @@
 struct Owner { signed: Int64, fraction: Float64 }
 
 fn close(sink owner: Owner) {
-    let Owner { signed: _signed, fraction: _fraction } = owner
+    let Owner { signed: _, fraction: _ } = owner
 }
 
 fn main() -> UInt8 {

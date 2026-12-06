@@ -11,6 +11,6 @@ fn add_square(inout tally: Tally, square: Int32) -> Int32 {
 
 pub fn sum(count: Int32) -> Int64 {
     var tally = Tally { total = 0 }
-    let _visited = squares_visit(count, add_square, &tally)
+    let _ = squares_visit(count, add_square, &tally)
     tally.total
 }

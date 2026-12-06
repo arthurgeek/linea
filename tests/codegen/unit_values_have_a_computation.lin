@@ -1,4 +1,6 @@
-fn consume[T](_value: T) {}
+fn consume[T](value: T) {
+    let _ = borrow value
+}
 
 fn empty() {}
 

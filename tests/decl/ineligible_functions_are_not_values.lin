@@ -3,7 +3,7 @@
 extern fn foreign(value: UInt8) -> UInt8
 
 fn main() -> UInt8 {
-    let _extern: fn(read value: UInt8) -> UInt8 = foreign
-    let _projection = Index.at
+    let _: fn(read value: UInt8) -> UInt8 = foreign
+    let _ = Index.at
     0
 }

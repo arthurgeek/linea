@@ -11,7 +11,8 @@ impl[T, U] Route[Box[U]] for T where T: Route[U] {
 }
 
 impl[T] Route[UInt8] for T {
-    fn route(_self: T, target: UInt8) -> UInt8 {
+    fn route(self: T, target: UInt8) -> UInt8 {
+        let _ = borrow self
         target
     }
 }

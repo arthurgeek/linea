@@ -16,11 +16,11 @@ fn main() -> UInt8 {
     &tally.add(3)
     let worker = task.prepare(
         sink [read tally] |sink me: Chan[End]| {
-            let _seen = tally.total()
+            let _ = tally.total()
             me.close()
         },
     ).unwrap().start()
-    let _mine = tally.total()
+    let _ = tally.total()
     worker.close()
     tally.close()
     0

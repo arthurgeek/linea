@@ -40,7 +40,7 @@ fn main() -> UInt8 {
     match inspector(&inspected) {
         Ok(next) => {
             var pull = next
-            let _first = &pull()
+            let _ = &pull()
             pull.release()
         },
         Err(_) => {},

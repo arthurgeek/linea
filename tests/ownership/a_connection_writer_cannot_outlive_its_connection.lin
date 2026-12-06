@@ -9,6 +9,6 @@ fn main() -> UInt8 {
     let writer = connection.writer()
     connection.close().unwrap()
     var output = writer
-    let _written = io.write_all(&output, "hello".as_bytes()).unwrap()
+    let _ = io.write_all(&output, "hello".as_bytes()).unwrap()
     0
 }

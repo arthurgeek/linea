@@ -1,5 +1,5 @@
 error[T-Bound]: `DisplayOnly` uses `:?` in text, so it implements `Debug`
-  --> tests/text/a_debug_interpolation_requires_debug.lin:19:15
+  --> tests/text/a_debug_interpolation_requires_debug.lin:20:15
    |
-19 |     println("{value:?}")?
+20 |     println("{value:?}")?
    |               ^^^^^ it does not

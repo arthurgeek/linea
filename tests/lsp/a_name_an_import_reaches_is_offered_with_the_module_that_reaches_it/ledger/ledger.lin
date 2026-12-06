@@ -1,9 +1,9 @@
 pub let limit: UInt8 = 9
 
 pub fn size() -> UInt8 {
-    7
+    private_size() + 6
 }
 
-fn _private() -> UInt8 {
+fn private_size() -> UInt8 {
     1
 }

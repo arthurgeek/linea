@@ -302,10 +302,9 @@ pub const Tag = enum(u8) {
 
     /// Whether a line opening with this token, followed by `next` spelled
     /// `next_text`, continues the expression on the line above rather than
-    /// beginning a statement: a `.` before a lowercase name, which selects an
-    /// operation or a field of the value above. An operation and a field start
-    /// with a lowercase letter, and no statement does, so such a line can mean
-    /// nothing else: `numbers` / `.filter(p)` / `.fold(0, add)` is one chain.
+    /// beginning a statement: a `.` before a lowercase name or a decimal
+    /// ordinal selects an operation, a field or a tuple component of the value
+    /// above. `numbers` / `.filter(p)` / `.fold(0, add)` is one chain.
     /// A `.` before a capitalised name or `{` names a variant or builds a
     /// literal, and begins a statement. A name with no case, `._1`, could be
     /// either, and begins a statement.
@@ -314,7 +313,7 @@ pub const Tag = enum(u8) {
     /// formatter to keep a chain the author broke across lines as one; the two
     /// must agree, so the rule is here rather than in either of them.
     pub fn continuesTheLine(self: Tag, next: Tag, next_text: []const u8) bool {
-        return self == .dot and next == .identifier and name_case.of(next_text) == .lower;
+        return self == .dot and (next == .int_literal or (next == .identifier and name_case.of(next_text) == .lower));
     }
 
     /// Whether a line break between a line whose last token is `last` and a

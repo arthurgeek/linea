@@ -2,20 +2,23 @@
 // shareable where its fields are, an unsealed newtype names no C object, and
 // `unshareable` says the opposite.
 @shareable
-struct _Pair {
+pub struct Pair {
     first: UInt64,
     second: UInt64,
 }
 
 @(linear, shareable)
-type _Unsealed = UInt64
+pub type Unsealed = UInt64
 
 @(opaque, linear, shareable, unshareable)
-type _Both = UInt64
+type Both = UInt64
 
 @(opaque, linear, shareable, shareable)
-type _Twice = UInt64
+type Twice = UInt64
+
+fn keep(_: borrow Both, _: borrow Twice) {}
 
 fn main() -> UInt8 {
+    let _ = keep
     0
 }

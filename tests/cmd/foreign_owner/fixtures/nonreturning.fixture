@@ -13,7 +13,7 @@ fn main() -> UInt8 {
     let execution = io.Loop.open(carriers: 1).unwrap()
     let waiting = task.prepare(
         sink [sink client = active.client()] |sink me: Chan[End]| {
-            let _answer = client.value()
+            let _ = client.value()
             me.close()
         },
         on: execution,

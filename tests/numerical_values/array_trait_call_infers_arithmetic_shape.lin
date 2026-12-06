@@ -11,11 +11,11 @@ impl Echo for Int16 {
 struct Gauge {}
 
 trait Adjust[T] {
-    fn adjust(_gauge: Self, value: T) -> T where carries(value)
+    fn adjust(_: Self, value: T) -> T where carries(value)
 }
 
 impl Adjust[Int16] for Gauge {
-    fn adjust(_gauge: Self, value: Int16) -> Int16 {
+    fn adjust(_: Self, value: Int16) -> Int16 {
         value + 1
     }
 }

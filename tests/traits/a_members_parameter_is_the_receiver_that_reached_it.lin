@@ -27,7 +27,8 @@ impl Show for UInt8 {
 }
 
 impl Show for UInt64 {
-    fn show(_self: UInt64) -> UInt8 {
+    fn show(self: UInt64) -> UInt8 {
+        let _ = borrow self
         1
     }
 }

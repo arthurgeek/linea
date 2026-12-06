@@ -11,7 +11,8 @@ struct Station {
 }
 
 impl Pick for Station {
-    fn pick(_self: Self, other: String) -> Str where borrows(_self) {
+    fn pick(self: Self, other: String) -> Str where borrows(self) {
+        let _ = borrow self
         other.view()
     }
 }

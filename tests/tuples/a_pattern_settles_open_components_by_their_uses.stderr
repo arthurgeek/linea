@@ -5,14 +5,14 @@ error[T-Mismatch]: expected `UInt8`, found `Str`
    |            ----- expected because of this annotation
    |                    ^ expected `UInt8`, found `Str`
 error[T-Mismatch]: expected `UInt8`, found `Str`
-  --> tests/tuples/a_pattern_settles_open_components_by_their_uses.lin:15:29
+  --> tests/tuples/a_pattern_settles_open_components_by_their_uses.lin:15:28
    |
-15 |     let _p: (UInt8, Str) = ("x", 1)
-   |             ------------ expected because of this annotation
-   |                             ^^^ expected `UInt8`, found `Str`
+15 |     let _: (UInt8, Str) = ("x", 1)
+   |            ------------ expected because of this annotation
+   |                            ^^^ expected `UInt8`, found `Str`
 error[T-Mismatch]: expected `Str`, found `Int64`
-  --> tests/tuples/a_pattern_settles_open_components_by_their_uses.lin:15:34
+  --> tests/tuples/a_pattern_settles_open_components_by_their_uses.lin:15:33
    |
-15 |     let _p: (UInt8, Str) = ("x", 1)
-   |             ------------ expected because of this annotation
-   |                                  ^ expected `Str`, found `Int64`
+15 |     let _: (UInt8, Str) = ("x", 1)
+   |            ------------ expected because of this annotation
+   |                                 ^ expected `Str`, found `Int64`

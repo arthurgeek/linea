@@ -41,7 +41,7 @@ fn main() -> UInt8 {
     }
     let running = task.prepare(body, on: execution).unwrap().start()
     var peer = net.connect(address).unwrap()
-    let _sent = io.write_all(&peer, "x".as_bytes()).unwrap()
+    let _ = io.write_all(&peer, "x".as_bytes()).unwrap()
     running.close()
     peer.release()
     if passed {

@@ -29,7 +29,8 @@ struct Reply {
 // A handler is a function from a request to an answer. `http.Request` and
 // `http.Response` take their memory from the system allocator, so a handler
 // needs no type parameter for it.
-fn health(request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     // The handler takes the request because every answer is built in the
     // memory the request came with: `http.text` puts the body there.
     http.text(request, "ok")

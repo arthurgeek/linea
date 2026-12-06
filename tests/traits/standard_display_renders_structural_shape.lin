@@ -7,7 +7,8 @@ use io.println
 struct Word {}
 
 impl Display for Word {
-    fn fmt[W: Writer](_self: Word, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+    fn fmt[W: Writer](self: Word, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+        let _ = borrow self
         Writer.write_str(&w, "raw")
     }
 }

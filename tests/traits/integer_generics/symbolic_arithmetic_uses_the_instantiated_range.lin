@@ -1,4 +1,4 @@
-fn sum[T: Integer](_witness: T) -> T {
+fn sum[T: Integer](_: T) -> T {
     T(127) + T(1)
 }
 

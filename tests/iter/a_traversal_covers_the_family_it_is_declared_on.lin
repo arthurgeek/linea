@@ -4,15 +4,14 @@
 // head and by nothing else -- the same refusal a function written in that
 // implementation already gets.
 struct Pair[T] {
-    a: T,
-    b: T,
+    elements: [T; 2],
 }
 
 impl[T] Index[Int64] for Pair[T] {
     type Elem = T
 
-    proj at(inout self: Pair[T], _i: Int64) -> T {
-        self.a
+    proj at(inout self: Pair[T], i: Int64) -> T {
+        self.elements[i]
     }
 }
 
@@ -21,7 +20,7 @@ impl Pair[UInt8] {
 }
 
 fn main() -> UInt8 {
-    let p: Pair[Int64] = .{ a = 21, b = 21 }
+    let p: Pair[Int64] = .{ elements = [21, 21] }
     var total: Int64 = 0
     for read x in p {
         total += x

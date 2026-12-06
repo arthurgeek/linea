@@ -13,7 +13,7 @@ program decls=3
           expr %0 name_ref tokens 34..35 "Wrapper"
         expr %4 call tokens 38..42
           expr %2 name_ref tokens 38..39 "Has"
-          expr %3 name_ref tokens 40..41 "_p"
+          expr %3 name_ref tokens 40..41 "_"
         expr %5 int_literal tokens 43..44 "0"
         expr %6 name_ref tokens 45..46 "None"
         expr %7 int_literal tokens 47..48 "7"

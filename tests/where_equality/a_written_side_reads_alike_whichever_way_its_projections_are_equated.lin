@@ -1,14 +1,14 @@
 // `Option[J.Item]` is a written side, and `J.Item` is equated with `K.Item`
 // in one function and `K.Item` with `J.Item` in the other: both read an
 // `I.Item` as an `Option[K.Item]` alike.
-fn first_inner[I: Iterator, J: Iterator, K: Iterator](inout i: I, _j: J, _k: K) -> Option[K.Item] where I.Item == Option[J.Item], J.Item == K.Item, carries(.Some: i) {
+fn first_inner[I: Iterator, J: Iterator, K: Iterator](inout i: I, _: J, _: K) -> Option[K.Item] where I.Item == Option[J.Item], J.Item == K.Item, carries(.Some: i) {
     match &i.next() {
         Some(inner) => inner,
         None => .None,
     }
 }
 
-fn first_inner_reversed[I: Iterator, J: Iterator, K: Iterator](inout i: I, _j: J, _k: K) -> Option[K.Item] where I.Item == Option[J.Item], K.Item == J.Item, carries(.Some: i) {
+fn first_inner_reversed[I: Iterator, J: Iterator, K: Iterator](inout i: I, _: J, _: K) -> Option[K.Item] where I.Item == Option[J.Item], K.Item == J.Item, carries(.Some: i) {
     match &i.next() {
         Some(inner) => inner,
         None => .None,

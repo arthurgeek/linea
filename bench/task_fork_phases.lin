@@ -1,0 +1,79 @@
+import std.io
+import std.session
+import std.task
+import std.time
+
+fn send(value: UInt64, on: io.Io) -> (UInt64, UInt64, UInt64, UInt64) {
+    let start = time.Instant.now()
+    let ready = task.prepare(
+        sink [value] |sink me: session.Chan[session.Send[UInt64, session.End]]| {
+            me.send(value + 1).close()
+        },
+        on: on,
+    ).unwrap()
+    let prepared = start.elapsed().nanoseconds()
+    let handle = ready.start()
+    let started = start.elapsed().nanoseconds()
+    let (answer, end) = handle.recv()
+    end.close()
+    (answer, prepared, started, start.elapsed().nanoseconds())
+}
+
+fn lend(value: UInt64, on: io.Io) -> (UInt64, UInt64, UInt64, UInt64) {
+    var answer = UInt64(0)
+    let start = time.Instant.now()
+    let ready = task.prepare(
+        sink [value, inout answer] |sink me: session.Chan[session.End]| {
+            answer = value + 1
+            me.close()
+        },
+        on: on,
+    ).unwrap()
+    let prepared = start.elapsed().nanoseconds()
+    let end = ready.start()
+    let started = start.elapsed().nanoseconds()
+    end.close()
+    (answer, prepared, started, start.elapsed().nanoseconds())
+}
+
+fn samples(on: io.Io, carriers: UInt64, inside: Bool, offset: UInt64) -> Bool {
+    for sample in UInt64(0)..320 {
+        for variant in UInt64(0)..2 {
+            let index = (variant + sample + offset) % 2
+            let (answer, prepared, started, joined) = if index == 0 {
+                send(sample, on)
+            } else {
+                lend(sample, on)
+            }
+            if answer != sample + 1 {
+                return false
+            }
+            if sample >= 64 {
+                io.println("{carriers},{inside},{index},{prepared},{started},{joined}").unwrap()
+            }
+        }
+    }
+    true
+}
+
+fn main() -> UInt8 {
+    io.println("carriers,inside,variant,prepare,started,joined").unwrap()
+    for carriers in [UInt64(1), 2, 4] {
+        let on = io.Loop.open(carriers: carriers).unwrap()
+        if !samples(on, carriers, false, 0) {
+            return 1
+        }
+        let body = task.start(
+            sink [carriers] |sink me: session.Chan[session.Send[Bool, session.End]]| {
+                me.send(samples(io.inherited, carriers, true, 1)).close()
+            },
+            on: on,
+        ).unwrap()
+        let (correct, end) = body.recv()
+        end.close()
+        if !correct {
+            return 2
+        }
+    }
+    0
+}

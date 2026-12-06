@@ -1,20 +1,20 @@
 error[T-Bound]: `create` takes 1 type argument(s), and was given 2
-  --> tests/type_arguments/a_function_value_names_its_type_arguments_as_a_call_does.lin:21:27
+  --> tests/type_arguments/a_function_value_names_its_type_arguments_as_a_call_does.lin:21:19
    |
-21 |     let _too_many = create[UInt8, Bool]
-   |                           ^^^^^^^^^^^^^ it declares only `P`
+21 |     let _ = create[UInt8, Bool]
+   |                   ^^^^^^^^^^^^^ it declares only `P`
 error[T-Bound]: `W` requires `Weighed`, and `UInt8` does not implement it
-  --> tests/type_arguments/a_function_value_names_its_type_arguments_as_a_call_does.lin:22:31
+  --> tests/type_arguments/a_function_value_names_its_type_arguments_as_a_call_does.lin:22:22
    |
-22 |     let _unweighed = heaviest[UInt8]
-   |                               ^^^^^ implement it for that type, or drop the bound
+22 |     let _ = heaviest[UInt8]
+   |                      ^^^^^ implement it for that type, or drop the bound
 error[N-NotAValue]: `UInt8` is a type, and a type is not a value
+  --> tests/type_arguments/a_function_value_names_its_type_arguments_as_a_call_does.lin:24:20
+   |
+24 |     let _ = values[UInt8, Bool]
+   |                    ^^^^^ name a value of that type
+error[N-NotAValue]: `Bool` is a type, and a type is not a value
   --> tests/type_arguments/a_function_value_names_its_type_arguments_as_a_call_does.lin:24:27
    |
-24 |     let _indexed = values[UInt8, Bool]
-   |                           ^^^^^ name a value of that type
-error[N-NotAValue]: `Bool` is a type, and a type is not a value
-  --> tests/type_arguments/a_function_value_names_its_type_arguments_as_a_call_does.lin:24:34
-   |
-24 |     let _indexed = values[UInt8, Bool]
-   |                                  ^^^^ name a value of that type
+24 |     let _ = values[UInt8, Bool]
+   |                           ^^^^ name a value of that type

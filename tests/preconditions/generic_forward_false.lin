@@ -1,4 +1,4 @@
-fn limited[let lanes: UInt64](_values: [UInt8; lanes]) -> UInt64
+fn limited[let lanes: UInt64](_: [UInt8; lanes]) -> UInt64
 where requires(lanes <= 3) {
     lanes
 }

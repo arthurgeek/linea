@@ -15,6 +15,6 @@ impl Selected[fn(read config: Config = defaults) -> UInt8] for Holder {}
 impl Selected[fn(read config: Config = .{ width = 7, enabled = true }) -> UInt8] for Holder {}
 
 fn main() -> UInt8 {
-    let _holder: Holder = .{}
+    let _: Holder = .{}
     0
 }

@@ -9,7 +9,8 @@ impl Number for UInt8 {
 }
 
 impl Number for borrow UInt8 {
-    fn number(_self: Self) -> UInt8 {
+    fn number(self: Self) -> UInt8 {
+        let _ = borrow self
         9
     }
 }

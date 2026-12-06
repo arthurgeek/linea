@@ -23,7 +23,7 @@ impl Make for Coins {
 fn main() -> UInt8 {
     let made: Result[Coins, UInt8] = Make.some()
     match made {
-        Err(_e) => 0,
+        Err(_) => 0,
         Ok(c) => c.count,
     }
 }

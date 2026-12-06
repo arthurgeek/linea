@@ -16,7 +16,9 @@ use session.Send
 struct Handler {}
 
 impl[P: Allocator] http.Handler[(), P] for Handler {
-    fn serve_http(inout _self: Self, inout _state: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] {
+    fn serve_http(inout self: Self, inout state: (), request: http.Request[P], inout body: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] {
+        let _ = borrow self
+        let _ = borrow state
         io.println("entered {request.path()}").unwrap()
         if request.path() == "/hold" {
             var byte = request.allocator().acquire(1)?
@@ -39,7 +41,8 @@ fn handler() -> Handler {
 fn with_own_signal(sink listener: net.Listener, limits: http.Limits) -> UInt8 {
     let worker = sink [] |sink me: Chan[Send[(), Send[Bool, End]]]| {
         var waiting: task.WaitSet[io.SignalShare] = task.WaitSet.open()
-        let _stop = &waiting.signal(.Terminate, |sink share| share).unwrap()
+        let stop = &waiting.signal(.Terminate, |sink share| share).unwrap()
+        let _ = borrow stop
         let answering = me.send(())
         let share = &waiting.next().unwrap()
         let observed = share.delivered()
@@ -48,7 +51,7 @@ fn with_own_signal(sink listener: net.Listener, limits: http.Limits) -> UInt8 {
         answering.send(observed).close()
     }
     let slot = task.prepare(worker).unwrap()
-    let (_ready, report) = slot.start().recv()
+    let (_, report) = slot.start().recv()
     http.serve(listener, handler, limits: limits, policy: .Threads(2)).unwrap()
     let (observed, done) = report.recv()
     done.close()

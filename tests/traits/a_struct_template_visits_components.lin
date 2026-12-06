@@ -3,12 +3,12 @@ trait ReverseDigits {
 }
 
 template impl ReverseDigits {
-    fn reverse(_self: Self) -> UInt8 {
-        match read _self {
+    fn reverse(self: Self) -> UInt8 {
+        match read self {
             reflect.case => {
                 var total: UInt8 = 0
                 for component in reflect.components.reversed {
-                    total = total * 10 + component.of(_self)
+                    total = total * 10 + component.of(self)
                 }
                 total
             },

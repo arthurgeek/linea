@@ -8,7 +8,7 @@ impl Select[fn(read mode: Mode = .Preserve) -> UInt8] for Holder {}
 
 impl Select[fn(read mode: Mode = Mode.Replace) -> UInt8] for Holder {}
 
-fn require[T: Select[fn(read mode: Mode = Mode.Preserve) -> UInt8] + Select[fn(read mode: Mode = .Replace) -> UInt8]](_value: T) -> UInt8 {
+fn require[T: Select[fn(read mode: Mode = Mode.Preserve) -> UInt8] + Select[fn(read mode: Mode = .Replace) -> UInt8]](_: T) -> UInt8 {
     0
 }
 

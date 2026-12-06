@@ -2,7 +2,7 @@ import std.mem
 import std.session
 import std.text
 
-fn keep_apart[T: Isolated](_value: T) -> UInt64 {
+fn keep_apart[T: Isolated](_: T) -> UInt64 {
     1
 }
 

@@ -1,4 +1,4 @@
-fn _maximum() -> Float64 {
+pub fn maximum() -> Float64 {
     Float64.max
 }
 

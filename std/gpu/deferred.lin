@@ -1,0 +1,400 @@
+import std.mem
+import std.tensor
+
+use mem.PushFailure
+
+struct NoStages {}
+
+internal trait DeferredRoot[B: mem.GpuResidentBuffer]: Release {
+    fn queue(sink self: Self, input: B, stages: mem.Slice[mem.GpuStage[B]]) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: input)
+}
+
+impl[B: mem.GpuResidentBuffer] DeferredRoot[B] for () {
+    fn queue(sink self: (), input: B, stages: mem.Slice[mem.GpuStage[B]]) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: input) {
+        let _ = self
+        let (first, length) = start_batch(input, stages.subspan(0, batch_length(stages.length())).unwrap())?
+        next_batches(first, stages, length)
+    }
+}
+
+struct JoinedProduct {
+    rows: UInt64,
+    inner: UInt64,
+    columns: UInt64,
+    output_bytes: UInt64,
+}
+
+struct JoinedOuter {
+    width: UInt64,
+    height: UInt64,
+    output_bytes: UInt64,
+}
+
+enum JoinedOperation {
+    Zip([UInt64; 3]),
+    Product(JoinedProduct),
+    Outer(JoinedOuter),
+}
+
+// The left source stays outside the root so the queue contract names the
+// allocation domain independently of all observations in the description.
+struct JoinedBranches[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]] {
+    left_root: Left,
+    left_stages: mem.Vec[mem.GpuStage[B], A],
+    right_source: borrow B,
+    right_root: Right,
+    right_stages: mem.Vec[mem.GpuStage[B], C],
+    kernel: mem.GpuKernel,
+    operation: JoinedOperation,
+}
+
+// Store the node indirectly so joining a tree moves a descriptor of fixed
+// size instead of the inline representation of the entire tree.
+struct JoinedRoot[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]] {
+    node: mem.Vec[JoinedBranches[B, A, C, Left, Right], A],
+}
+
+impl[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]] Release for JoinedBranches[B, A, C, Left, Right] {
+    fn release(sink self: Self) {
+        let JoinedBranches { left_root, left_stages, right_source: _, right_root, right_stages, kernel: _, operation: _ } = self
+        right_stages.release()
+        right_root.release()
+        left_stages.release()
+        left_root.release()
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]] Release for JoinedRoot[B, A, C, Left, Right] {
+    fn release(sink self: Self) {
+        let JoinedRoot { node } = self
+        node.release()
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]] DeferredRoot[B] for JoinedRoot[B, A, C, Left, Right] {
+    fn queue(sink self: Self, input: B, stages: mem.Slice[mem.GpuStage[B]]) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: input) {
+        let JoinedRoot { node } = self
+        defer var description = node
+        let JoinedBranches { left_root, left_stages, right_source, right_root, right_stages, kernel, operation } = (&description.pop()).unwrap()
+        defer let first_stages = left_stages
+        defer let second_stages = right_stages
+        defer let second_root = right_root
+        defer let first = left_root.queue(input, first_stages.as_slice())?
+        let second = second_root.queue(*right_source, second_stages.as_slice())?
+        let submitted = match operation {
+            Zip(widths) => first.zip_join(second, kernel, widths[0], widths[1], widths[2]),
+            Product(matrix) => first.matmul_join(second, kernel, matrix.rows, matrix.inner, matrix.columns, matrix.output_bytes),
+            Outer(grid) => first.outer_join(second, kernel, grid.width, grid.height, grid.output_bytes),
+        }
+        let joined = match submitted {
+            Ok(value) => value,
+            Err(code) => return .Err(runtime_error(code)),
+        }
+        next_batches(joined, stages, 0)
+    }
+}
+
+/// An ordered sequence of admitted stages that has not submitted device work.
+@(opaque, linear)
+struct Deferred[B: mem.GpuResidentBuffer, phantom T: Element, let rank: UInt64, A: Allocator = mem.SystemAllocator, phantom StageState = (), Root: DeferredRoot[B] = ()] {
+    source: borrow B,
+    shape: [UInt64; rank],
+    stages: mem.Vec[mem.GpuStage[B], A],
+    root: Root,
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, StageState, Root: DeferredRoot[B]] Deferred[B, T, rank, A, StageState, Root] {
+    /// Append a map while preserving the shape and any input observation.
+    pub fn then_map[F: PendingMapBody](
+        sink self: Self,
+        body: F,
+    ) -> Result[Deferred[B, F.Output, rank, A, (), Root], GpuError] where F.Input == T, F.Output: Element, carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root) {
+        let Deferred { source, shape, stages, root } = self
+        defer let retained_root = root
+        let stage = deferred_map[B, F](body) else |error| {
+            stages.release()
+            return .Err(error)
+        }
+        .Ok(.{ source, shape, stages = append_piece(stages, stage)?, root = retained_root })
+    }
+
+    /// Append a binary map with a resident tensor of the current shape.
+    pub fn then_zip[U: Element, V: Element](
+        sink self: Self,
+        right: tensor.Tensor[U, rank, Resident[B, U]],
+        body: fn(left: T, right: U) -> V where carries(),
+    ) -> Result[Deferred[B, V, rank, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        let Deferred { source, shape, stages, root } = self
+        defer let retained_root = root
+        if shape != right.dimensions() {
+            stages.release()
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_binary_typed(body)
+        if !kernel.is_available() {
+            stages.release()
+            return .Err(.UnsupportedFunction)
+        }
+        let stage: mem.GpuStage[B] = mem.GpuStage.zip(kernel, borrow (*right.storage()).buffer, mem.gpu_size[T]())
+        .Ok(.{ source, shape, stages = append_piece(stages, stage)?, root = retained_root })
+    }
+
+    /// Add an ordered mapped reduction whose result is a scalar tensor.
+    pub fn then_reduce_map[V: Element + Owned](
+        sink self: Self,
+        initial: V,
+        map: fn(value: T) -> V where carries(),
+        combine: fn(left: V, right: V) -> V where carries(),
+    ) -> Result[Deferred[B, V, 0, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root) {
+        let Deferred { source, shape: _, stages, root } = self
+        defer let retained_root = root
+        let kernel = mem.gpu_map_reduce_typed(map, combine)
+        let mapper = mem.gpu_unary_typed(map)
+        let reducer = mem.gpu_map_reduce_typed(reduction_identity[V], combine)
+        if !kernel.is_available() && (!mapper.is_available() || !reducer.is_available()) {
+            stages.release()
+            return .Err(.UnsupportedFunction)
+        }
+        let stage: mem.GpuStage[B] = mem.GpuStage.reduce(kernel, mapper, reducer, mem.gpu_bits(initial), mem.gpu_size[T]())
+        .Ok(.{ source, shape = [], stages = append_piece(stages, stage)?, root = retained_root })
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, Root: DeferredRoot[B]] Deferred[B, T, rank, A, (), Root] {
+    /// Submit the described computation and take its pending final result.
+    pub fn submit(sink self: Self) -> Result[Pending[B, T, rank], GpuError] where carries(.Ok.job: self.source) {
+        let Deferred { source, shape, stages: described, root } = self
+        defer let stages = described
+        let job = root.queue(*source, stages.as_slice())?
+        .Ok(.{ job, shape, inputs = .{} })
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator, StageState, Root: DeferredRoot[B]] Deferred[B, T, 2, A, StageState, Root] {
+    /// Append a matrix product, applying a callable to each rounded result.
+    pub fn then_matmul_map[V: Element](
+        sink self: Self,
+        right: tensor.Matrix[T, Resident[B, T]],
+        body: fn(value: T) -> V where carries(),
+    ) -> Result[Deferred[B, V, 2, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: right) {
+        let Deferred { source, shape: left_shape, stages, root } = self
+        defer let retained_root = root
+        let shape = product_shape[V](left_shape, right.dimensions()) else {
+            stages.release()
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_matmul_map_typed(body)
+        if !kernel.is_available() {
+            stages.release()
+            return .Err(.UnsupportedFunction)
+        }
+        let stage: mem.GpuStage[B] = mem.GpuStage.matrix(kernel, borrow (*right.storage()).buffer, [shape[0], left_shape[1], shape[1]], mem.gpu_size[T]())
+        .Ok(.{ source, shape, stages = append_piece(stages, stage)?, root = retained_root })
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element, A: Allocator, StageState, Root: DeferredRoot[B]] Deferred[B, T, 1, A, StageState, Root] {
+    /// Form a row-major matrix from this vector of columns and a resident vector of rows.
+    pub fn then_outer_map[U: Element, V: Element](
+        sink self: Self,
+        rows: tensor.Vector[U, Resident[B, U]],
+        body: fn(column: T, row: U) -> V where carries(),
+    ) -> Result[Deferred[B, V, 2, A, (), Root], GpuError] where carries(.Ok.source: self.source), carries(.Ok.stages: self.stages), carries(.Ok.root: self.root), borrows(.Ok.stages: rows) {
+        let Deferred { source, shape: columns, stages, root } = self
+        defer let retained_root = root
+        let width = columns[0]
+        let height = rows.dimensions()[0]
+        let shape = [height, width]
+        if element_count[V, 2](shape).is_none() {
+            stages.release()
+            return .Err(.Shape)
+        }
+        let kernel = mem.gpu_binary_typed(body)
+        if !kernel.is_available() {
+            stages.release()
+            return .Err(.UnsupportedFunction)
+        }
+        let stage: mem.GpuStage[B] = mem.GpuStage.outer(kernel, borrow (*rows.storage()).buffer, width, height, mem.gpu_size[T]())
+        .Ok(.{ source, shape, stages = append_piece(stages, stage)?, root = retained_root })
+    }
+}
+
+impl[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, A: Allocator, StageState, Root: DeferredRoot[B]] Release for Deferred[B, T, rank, A, StageState, Root] {
+    fn release(sink self: Self) {
+        let Deferred { source: _, shape: _, stages, root } = self
+        stages.release()
+        root.release()
+    }
+}
+
+/// Join two deferred plans without queuing either plan. Later stages use the joined shape.
+pub fn zip_deferred[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let rank: UInt64, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, L, rank, A, (), Left],
+    sink right: Deferred[B, R, rank, C, (), Right],
+    body: fn(left: L, right: R) -> T where carries(),
+) -> Result[Deferred[B, T, rank, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    defer let first = left
+    defer let second = right
+    if first.shape != second.shape {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_binary_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let shape = copy(first.shape)
+    join_deferred[B, L, R, T, rank, rank, A, C, Left, Right](first, second, shape, kernel, .Zip([mem.gpu_size[L](), mem.gpu_size[R](), mem.gpu_size[T]()]))
+}
+
+/// Queue neither input until submission, then form the product and map each rounded result.
+pub fn matmul_deferred[B: mem.GpuResidentBuffer, T: Element, V: Element, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, T, 2, A, (), Left],
+    sink right: Deferred[B, T, 2, C, (), Right],
+    body: fn(value: T) -> V where carries(),
+) -> Result[Deferred[B, V, 2, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    defer let first = left
+    defer let second = right
+    let shape = product_shape[V](first.shape, second.shape) else {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_matmul_map_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let operation: JoinedOperation = .Product(.{ rows = shape[0], inner = first.shape[1], columns = shape[1], output_bytes = mem.gpu_size[V]() })
+    join_deferred[B, T, T, V, 2, 2, A, C, Left, Right](first, second, shape, kernel, operation)
+}
+
+/// Form a row-major matrix from two deferred axes, evaluating both on the device.
+pub fn outer_deferred[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink columns: Deferred[B, L, 1, A, (), Left],
+    sink rows: Deferred[B, R, 1, C, (), Right],
+    body: fn(column: L, row: R) -> T where carries(),
+) -> Result[Deferred[B, T, 2, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: columns.source), carries(.Ok.stages: columns.stages), carries(.Ok.root: columns.root, columns.stages, rows) {
+    defer let first = columns
+    defer let second = rows
+    let width = first.shape[0]
+    let height = second.shape[0]
+    let shape = [height, width]
+    if element_count[T, 2](shape).is_none() {
+        return .Err(.Shape)
+    }
+    let kernel = mem.gpu_binary_typed(body)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    let operation: JoinedOperation = .Outer(.{ width, height, output_bytes = mem.gpu_size[T]() })
+    join_deferred[B, L, R, T, 1, 2, A, C, Left, Right](first, second, shape, kernel, operation)
+}
+
+fn join_deferred[B: mem.GpuResidentBuffer, L: Element, R: Element, T: Element, let input_rank: UInt64, let output_rank: UInt64, A: Allocator, C: Allocator, Left: DeferredRoot[B], Right: DeferredRoot[B]](
+    sink left: Deferred[B, L, input_rank, A, (), Left],
+    sink right: Deferred[B, R, input_rank, C, (), Right],
+    sink shape: [UInt64; output_rank],
+    sink kernel: mem.GpuKernel,
+    sink operation: JoinedOperation,
+) -> Result[Deferred[B, T, output_rank, A, (), JoinedRoot[B, A, C, Left, Right]], GpuError] where carries(.Ok.source: left.source), carries(.Ok.stages: left.stages), carries(.Ok.root: left.root, left.stages, right) {
+    let Deferred { source, shape: _, stages: left_stages, root: left_root } = left
+    let Deferred { source: right_source, shape: _, stages: right_stages, root: right_root } = right
+    let allocator = left_stages.allocator()
+    let branches = JoinedBranches[B, A, C, Left, Right] {
+        left_root,
+        left_stages,
+        right_source,
+        right_root,
+        right_stages,
+        kernel,
+        operation,
+    }
+    let node: mem.Vec[JoinedBranches[B, A, C, Left, Right], A] = mem.Vec.new_in(allocator)
+    let root: JoinedRoot[B, A, C, Left, Right] = .{ node = append_piece(node, branches)? }
+    .Ok(.{ source, shape, stages = mem.Vec.new_in(allocator), root })
+}
+
+/// Observe the input to a deferred pipeline. Append an operation before submitting it.
+pub fn prepare_pipeline[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
+    input: tensor.Tensor[T, rank, Resident[B, T]],
+) -> Deferred[B, T, rank, mem.SystemAllocator, NoStages] where borrows(.source: input) {
+    prepare_pipeline_in(mem.system(), input)
+}
+
+/// Take descriptions for a deferred pipeline from an explicit host allocator.
+pub fn prepare_pipeline_in[A: Allocator, B: mem.GpuResidentBuffer, T: Element, let rank: UInt64](
+    allocator: A,
+    input: tensor.Tensor[T, rank, Resident[B, T]],
+) -> Deferred[B, T, rank, A, NoStages] where borrows(.source: input), carries(.stages: allocator) {
+    .{ source = borrow (*input.storage()).buffer, shape = input.dimensions(), stages = mem.Vec.new_in(allocator), root = () }
+}
+
+/// Describe a device map without allocating result storage or submitting it.
+pub fn prepare_map[B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, F: PendingMapBody](
+    input: tensor.Tensor[T, rank, Resident[B, T]],
+    body: F,
+) -> Result[Deferred[B, F.Output, rank, mem.SystemAllocator], GpuError] where F.Input == T, F.Output: Element, borrows(.Ok.source: input) {
+    prepare_map_in(mem.system(), input, body)
+}
+
+/// Use an explicit host allocator for the deferred stage descriptions.
+pub fn prepare_map_in[A: Allocator, B: mem.GpuResidentBuffer, T: Element, let rank: UInt64, F: PendingMapBody](
+    allocator: A,
+    input: tensor.Tensor[T, rank, Resident[B, T]],
+    body: F,
+) -> Result[Deferred[B, F.Output, rank, A], GpuError] where F.Input == T, F.Output: Element, borrows(.Ok.source: input), carries(.Ok.stages: allocator) {
+    prepare_pipeline_in(allocator, input).then_map(body)
+}
+
+fn append_piece[T: Release, A: Allocator](sink pieces: mem.Vec[T, A], sink piece: T) -> Result[mem.Vec[T, A], GpuError] where carries(.Ok: pieces, piece) {
+    defer var result = pieces
+    let _ = &result.push(piece) else |failure| {
+        let PushFailure { reason: _, value } = failure
+        value.release()
+        return .Err(.Allocation)
+    }
+    .Ok(result)
+}
+
+fn deferred_map[B: mem.GpuResidentBuffer, F: PendingMapBody](body: F) -> Result[mem.GpuStage[B], GpuError] where F.Input: Element, F.Output: Element, carries() {
+    let selected = body.select_pending_map()
+    let kernel = copy(selected.kernel)
+    if !kernel.is_available() {
+        return .Err(.UnsupportedFunction)
+    }
+    .Ok(mem.GpuStage.map(kernel, selected.uses_uniform, selected.uniform, mem.gpu_size[F.Input]()))
+}
+
+fn reduction_identity[T: Element + Owned](value: T) -> T where carries() {
+    copy(value)
+}
+
+fn batch_length(remaining: UInt64) -> UInt64 {
+    if remaining < mem.gpu_pipeline_batch_limit {
+        remaining
+    } else {
+        mem.gpu_pipeline_batch_limit
+    }
+}
+
+fn start_batch[B: mem.GpuResidentBuffer](source: B, stages: mem.Slice[mem.GpuStage[B]]) -> Result[(mem.GpuJob[B], UInt64), GpuError] where carries(.Ok: source) {
+    match mem.GpuJob.start_pipeline(source, stages) {
+        Ok(batch) => .Ok(batch),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+fn batch_result(sink result: Result[UInt64, Int64]) -> Result[UInt64, GpuError] {
+    match result {
+        Ok(accepted) => .Ok(accepted),
+        Err(code) => .Err(runtime_error(code)),
+    }
+}
+
+fn next_batches[B: mem.GpuResidentBuffer](sink first: mem.GpuJob[B], stages: mem.Slice[mem.GpuStage[B]], accepted: UInt64) -> Result[mem.GpuJob[B], GpuError] where carries(.Ok: first) {
+    defer var job = first
+    var offset = accepted
+    while offset < stages.length() {
+        let count = batch_length(stages.length() - offset)
+        let length = batch_result(&job.next_pipeline(stages.subspan(start: offset, count: count).unwrap()))?
+        offset += length
+    }
+    .Ok(job)
+}

@@ -70,7 +70,7 @@ fn main() -> UInt8 {
     }
     // abandon releases buffered storage without closing the borrowed stdin handle.
     defer {
-        let _stdin = input.abandon()
+        let _ = input.abandon()
     }
     var output = io.BufferedWriter.open(capacity: stream_capacity, writer: io.stdout()) else |_| {
         io.eprintln("could not allocate the output buffer")
@@ -82,13 +82,13 @@ fn main() -> UInt8 {
         _ => false,
     }
     if output_failed {
-        let _stdout = output.abort()
+        let _ = output.abort()
         return 1
     }
     // Input and recovery failures still deliver the records already accepted.
     // finish drains and flushes. When it fails, `settled()` abandons the unsent
     // suffix and keeps only the write failure.
-    let _stdout = output.finish().settled() else |failure| {
+    let _ = output.finish().settled() else |failure| {
         io.eprintln("log output failed: {failure:?}")
         return 1
     }

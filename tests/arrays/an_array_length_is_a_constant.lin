@@ -8,7 +8,7 @@
 // settle, which is why an index it settles costs nothing when the program runs.
 fn sized(k: UInt8) -> UInt8 {
     let n: UInt8 = k
-    let _xs: [UInt8; n] = [1, 2, 3]
+    let _: [UInt8; n] = [1, 2, 3]
     n
 }
 

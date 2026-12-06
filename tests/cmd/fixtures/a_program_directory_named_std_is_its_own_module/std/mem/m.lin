@@ -7,7 +7,7 @@ pub fn system() -> UInt8 {
 }
 
 test "its own system answers seven" -> Result[(), UInt8] {
-    let _allocator = mem.system()
+    let _ = mem.system()
     if system() != 7 {
         return .Err(1)
     }

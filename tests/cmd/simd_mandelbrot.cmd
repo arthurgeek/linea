@@ -25,8 +25,8 @@ short row with a tail, a complete frame and the CPU SDL path.
   > done
   $ linea run -O3 "$example" -- --headless
 
-The sequential and parallel CPU benchmarks reach the ordinary recurrence.
-The SIMD benchmark reaches the packed recurrence.
+All three CPU benchmarks reach the shared color and escape functions.
+The SIMD benchmark also reaches the packed implementation.
 
   $ linea dump-mlir --benchmarks --scope=all "$example" > bench.mlir
   $ awk -f "$fixtures/mandelbrot_benchmarks.awk" bench.mlir

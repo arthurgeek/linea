@@ -220,7 +220,7 @@ fn Int64;std.fmt;Display.fmt[Counting](self: Int64, inout w: Counting) -> std.re
 }
 
 fn std.io.core.Descriptor;std.io.core;Writer.write_str(inout self: std.io.core.Descriptor, s: std.text.Str) -> std.result.Result[(),std.io.core.IoError] where carries() {
-    let _written = std.io.core;write_all[std.io.core.Descriptor](&self, std.text;Str.as_bytes(s))?
+    let _ = std.io.core;write_all[std.io.core.Descriptor](&self, std.text;Str.as_bytes(s))?
     .Ok(())
 }
 

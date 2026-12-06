@@ -28,7 +28,7 @@ impl Index[UInt64] for Holder {
     }
 }
 
-fn release(sink _holder: Holder) -> UInt8 {
+fn release(sink _: Holder) -> UInt8 {
     0
 }
 

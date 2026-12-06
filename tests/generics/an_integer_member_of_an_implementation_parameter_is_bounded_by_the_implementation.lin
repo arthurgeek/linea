@@ -18,7 +18,7 @@ struct Recorder[phantom S: Source] {
 }
 
 impl[S: Source] Recorder[S] {
-    fn record[A: mem.Allocator](_self: Recorder[S], inout entries: Vec[Held[S], A], sink value: Held[S]) where S.Item: Integer {
+    fn record[A: mem.Allocator](_: Recorder[S], inout entries: Vec[Held[S], A], sink value: Held[S]) where S.Item: Integer {
         match &entries.push(value) {
             Ok(_) => {},
             Err(_) => panic("full"),

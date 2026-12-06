@@ -8,6 +8,8 @@ extern fn linea_io_current() -> UInt64
 
 extern fn linea_io_is_simulated(identity: UInt64) -> UInt8
 
+extern fn linea_io_traversal_lanes(identity: UInt64) -> UInt64
+
 // An Io names what a task's waits run on: the system, where each operation
 // waits on the kernel, a fiber loop, or a simulation with a virtual
 // clock and network. A concrete Io can be copied anywhere; using it checks
@@ -78,6 +80,11 @@ impl Io {
 
     test "the system runtime_identity is zero" {
         testing.assert_eq(system().runtime_identity(), UInt64(0), "the system identity changed")?
+    }
+
+    // Zero selects the system processor bound.
+    internal fn traversal_lanes(self: Self) -> UInt64 {
+        linea_io_traversal_lanes(self.runtime_identity())
     }
 
     // Whether this Io is a simulation. Asking about the Io of a simulation

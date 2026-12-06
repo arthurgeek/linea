@@ -3,7 +3,7 @@
 // signature `F` names, and `Wrap[F]` lacks `Shout` for exactly that
 // signature, so the operation it would have supplied is not reported again.
 trait Shout {
-    fn shout(_self: Self) -> UInt8
+    fn shout(_: Self) -> UInt8
 }
 
 struct Wrap[F] {
@@ -11,7 +11,7 @@ struct Wrap[F] {
 }
 
 impl[F: fn(value: UInt8) -> Bool] Shout for Wrap[F] {
-    fn shout(_self: Self) -> UInt8 {
+    fn shout(_: Self) -> UInt8 {
         1
     }
 }

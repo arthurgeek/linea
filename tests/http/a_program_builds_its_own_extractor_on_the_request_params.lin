@@ -34,7 +34,8 @@ impl[P: Allocator] http.Extract[P] for Paging {
     }
 }
 
-fn list[P: Allocator](inout _: (), request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn list[P: Allocator](inout _: (), request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     let Paging { page, per_page } = request.extract[Paging]()?
     http.text(request, "page {page}, {per_page} a page")
 }

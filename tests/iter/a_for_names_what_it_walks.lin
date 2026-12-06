@@ -3,7 +3,7 @@
 fn main() -> UInt8 {
     let xs: Range[UInt8] = 0..5
     for x xs {
-        let _y = x
+        let _ = x
     }
     0
 }

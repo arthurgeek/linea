@@ -26,7 +26,7 @@ impl Weigh for Counter {
     }
 }
 
-fn _either[W: Measure + Weigh](sink v: W.Item) -> UInt8 {
+pub fn either[W: Measure + Weigh](sink v: W.Item) -> UInt8 {
     Measure.of(v)
 }
 

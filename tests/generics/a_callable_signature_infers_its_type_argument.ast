@@ -1,16 +1,16 @@
 program decls=3
-  decl function "_needs" tokens 0..20
+  decl function "needs" tokens 0..20
     type param "T"
-    param read "_callback" : fn(read value: T) -> T
+    param read "_" : fn(read value: T) -> T
     expr %0 block tokens 18..20
-  decl function "_forwards" tokens 20..44
+  decl pub function "forwards" tokens 20..45
     type param "U"
     param read "callback" : fn(read value: U) -> U
-    expr %4 block tokens 38..44
-      expr %3 call tokens 39..43
-        expr %1 name_ref tokens 39..40 "_needs"
-        expr %2 name_ref tokens 41..42 "callback"
-  decl function "main" tokens 44..53
+    expr %4 block tokens 39..45
+      expr %3 call tokens 40..44
+        expr %1 name_ref tokens 40..41 "needs"
+        expr %2 name_ref tokens 42..43 "callback"
+  decl function "main" tokens 45..54
     returns UInt8
-    expr %6 block tokens 50..53
-      expr %5 int_literal tokens 51..52 "0"
+    expr %6 block tokens 51..54
+      expr %5 int_literal tokens 52..53 "0"

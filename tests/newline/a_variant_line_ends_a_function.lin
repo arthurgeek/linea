@@ -13,7 +13,7 @@ fn half(n: UInt8) -> Result[UInt8, UInt8] {
 }
 
 fn nothing(on: Bool) -> Option[UInt8] {
-    let _seen = on
+    let _ = on
     .None
 }
 

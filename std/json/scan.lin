@@ -148,7 +148,7 @@ fn decoded_scalar[A: Allocator](inout bytes: Vec[UInt8, A], scalar: UInt32, sour
 // Read the four hexadecimal digits of a \u escape as one UTF-16 code unit.
 fn unicode_unit(input: Str, inout at: UInt64) -> Result[UInt32, ParseError] where carries() {
     var unit: UInt32 = 0
-    for _digit in UInt64(0)..4 {
+    for _ in UInt64(0)..4 {
         let byte = input.byte(at) else {
             return .Err(.{ kind = .InvalidEscape, offset = input.length() })
         }

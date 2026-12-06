@@ -13,7 +13,7 @@ fn main() -> UInt8 {
     var arena = gpu.Arena.open(device, 65536).unwrap()
     device.release()
     let value = tensor.matrix_in(arena.handle(), [[Float32(1.0)]]).unwrap()
-    let _dimensions = value.dimensions()
+    let _ = value.dimensions()
     &arena.reset().unwrap()
     arena.release()
     0

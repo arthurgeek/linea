@@ -9,13 +9,13 @@ fn get() -> UInt64 {
 fn main() -> UInt8 {
     let count: UInt64 = true
     let through_a_call = get() + count
-    let _first: [UInt8; through_a_call] = [1]
+    let _: [UInt8; through_a_call] = [1]
     let through_a_block = {
-        let _unused = count
+        let _ = count
         2
     }
-    let _second: [UInt8; through_a_block] = [1, 2]
+    let _: [UInt8; through_a_block] = [1, 2]
     let twice = count + count
-    let _third: [UInt8; twice] = [1]
+    let _: [UInt8; twice] = [1]
     0
 }

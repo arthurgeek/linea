@@ -13,7 +13,7 @@ struct Shelf {
 
 impl Shelf {
     fn empty[T](self: Shelf) -> Slot[T] {
-        let _rows = self.rows
+        let _ = self.rows
         .Empty
     }
 }
@@ -21,6 +21,6 @@ impl Shelf {
 fn main() -> UInt8 {
     let shelf = Shelf { rows = 1 }
     let n: UInt8 = 2
-    let _b = shelf.empty[Slot[[UInt8; (|q| q)(n)]]]()
+    let _ = shelf.empty[Slot[[UInt8; (|q| q)(n)]]]()
     0
 }

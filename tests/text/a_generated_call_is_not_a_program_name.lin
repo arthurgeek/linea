@@ -25,9 +25,9 @@ import std.io
 import std.io.core
 
 fn main() -> UInt8 {
-    let _unqualified = report(1)
-    let _ran = core.ran(io.println("a"))
-    let _selected = testing.selected("a")
-    let _no_such = testing.no_such_test()
+    let _ = report(1)
+    let _ = core.ran(io.println("a"))
+    let _ = testing.selected("a")
+    let _ = testing.no_such_test()
     core.report(1)
 }

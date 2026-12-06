@@ -1,8 +1,8 @@
 error[N-Case]: type parameters start with a capital letter
-  --> tests/modules/the_shadow_note_names_the_binding_and_the_import/main.lin:15:10
+  --> tests/modules/the_shadow_note_names_the_binding_and_the_import/main.lin:15:13
    |
-15 | fn _pick[sh: Carry](held: sh) -> UInt8 {
-   |          ^^ rename it `Sh`
+15 | pub fn pick[sh: Carry](held: sh) -> UInt8 {
+   |             ^^ rename it `Sh`
 error[T-UnknownOperation]: `make` is a function, not an operation of `Str`
   --> tests/modules/the_shadow_note_names_the_binding_and_the_import/main.lin:12:5
    |
@@ -15,8 +15,8 @@ error[T-UnknownOperation]: `make` is a function, not an operation of `Str`
 error[T-UnknownField]: type parameter `sh` has no member `make`
   --> tests/modules/the_shadow_note_names_the_binding_and_the_import/main.lin:16:5
    |
-15 | fn _pick[sh: Carry](held: sh) -> UInt8 {
-   |          -- this type parameter `sh` shadows `sh`, the import of `shapes`
+15 | pub fn pick[sh: Carry](held: sh) -> UInt8 {
+   |             -- this type parameter `sh` shadows `sh`, the import of `shapes`
 16 |     sh.make().size + Carry.get(held)
    |     ^^^^^^^ the declared constraints do not provide this member
    |

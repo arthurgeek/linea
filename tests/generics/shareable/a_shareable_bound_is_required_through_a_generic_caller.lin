@@ -1,4 +1,4 @@
-fn share[T: Shareable](_value: T) -> UInt64 {
+fn share[T: Shareable](_: T) -> UInt64 {
     1
 }
 

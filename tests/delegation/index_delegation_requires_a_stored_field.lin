@@ -1,8 +1,8 @@
-struct _Board {
+pub struct Board {
     values: [UInt8; 2],
 }
 
-impl Index[UInt64] for _Board via absent
+impl Index[UInt64] for Board via absent
 
 fn main() -> UInt8 {
     0

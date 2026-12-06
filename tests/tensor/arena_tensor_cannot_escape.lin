@@ -9,6 +9,6 @@ fn escape() -> tensor.Tensor[Float32, 2, tensor.Cpu[mem.Handle[mem.SystemAllocat
 }
 
 fn main() -> UInt8 {
-    let _escaped = escape()
+    let _ = escape()
     0
 }

@@ -6,7 +6,7 @@ fn none() -> Option[UInt8] {
 }
 
 fn go() -> Option[UInt8] {
-    let _n = none()?
+    let _ = none()?
     Option.Some(9)
 }
 

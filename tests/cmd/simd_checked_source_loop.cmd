@@ -21,7 +21,7 @@ the earliest failure in source order.
 An unused result still checks for failure. The first five iterations succeed
 before overflow occurs.
 
-  $ awk '/let shifted =/{print "        let _discarded = values[index] + 2147483642"} {print}' "$LINEA_ROOT/tests/codegen/simd_checked_source_loop.lin" > unused.lin
+  $ awk '/let shifted =/{print "        let _ = values[index] + 2147483642"} {print}' "$LINEA_ROOT/tests/codegen/simd_checked_source_loop.lin" > unused.lin
   $ sed 's/@simd //' unused.lin > ordinary.lin
   $ if PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O0 unused.lin > unused.out 2> unused.err; exit "$?"' 2>/dev/null; then echo 'unused overflow was accepted'; exit 1; fi
   $ if PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O0 ordinary.lin > ordinary.out 2> ordinary.err; exit "$?"' 2>/dev/null; then echo 'unused overflow was accepted'; exit 1; fi

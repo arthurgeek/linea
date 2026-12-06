@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const floating = @import("floating.zig");
+const address_bounds = @import("address_bounds.zig");
 const gpu = @import("gpu.zig");
 const tracy = @import("../support/tracy.zig");
 const testing = std.testing;
@@ -220,6 +221,7 @@ pub fn emit(
         try sink.add(.{ .severity = .err, .message = try std.fmt.allocPrint(sink.arena, "compiler defect: invalid vector emission selection {d}: {s}", .{ failure.row, @tagName(failure.reason) }) });
         return false;
     }
+    try region_index.planReturnedArrays(gpa, module);
     var options = requested_options;
     options.region_index = &region_index;
     options.bulk_plans = &bulk_plans;
@@ -438,7 +440,7 @@ pub fn emit(
     // Inspection leaves device lookup symbolic: a fabricated no-image body
     // would describe a fallback rather than the production lookup, and images
     // belong only to the exact backend artifact.
-    if (options.definitions == null and (module.gpu_function != .none or module.gpu_reduce_function != .none or module.gpu_matmul_function != .none)) try writeGpuSelector(w, module, options.gpu_images, link_symbols);
+    if (options.definitions == null and module.hasGpuSelectors()) try writeGpuSelector(w, module, options.gpu_images, link_symbols);
 
     if (references) |r| {
         for (module.functions, 0..) |*f, i| {
@@ -1708,10 +1710,27 @@ fn emitFunctionBody(
     // owns, handed in as a leading pointer. Asked of the module because the
     // call sites ask the same routine, so the two sides cannot disagree.
     const indirect = module.returnsIndirectly(id);
-    var structured = try @import("structured.zig").Plan.of(gpa, mir);
+    const array_destination = if (indirect and helper == null)
+        if (options.region_index) |index| index.returned_arrays.get(id) else null
+    else
+        null;
+    const returned_array = if (array_destination) |array| array.slot else null;
+    const dead_initializer = if (array_destination) |array| array.initializer else null;
+    const aggregate_slots = if (helper == null and returned_array == null)
+        try @import("aggregate_slots.zig").analyze(gpa, module, mir)
+    else
+        null;
+    defer if (aggregate_slots) |plan| plan.deinit(gpa);
+    const borrowed_copy = if (helper == null and options.region_index != null)
+        try @import("lane_region_vector.zig").borrowedCopy(gpa, module, id, options.region_index.?)
+    else
+        null;
+    var structured = if (borrowed_copy == null) try @import("structured.zig").Plan.of(gpa, mir) else null;
     defer if (structured) |*plan| plan.deinit(gpa);
     const runtime_callbacks = try runtimeCallbacks(gpa, module, mir);
     defer gpa.free(runtime_callbacks);
+    const float_observations = try @import("float_observations.zig").analyzeLocal(gpa, mir);
+    defer if (float_observations) |observations| gpa.free(observations);
     var requested_calls: std.AutoHashMapUnmanaged(InstId, void) = .empty;
     defer requested_calls.deinit(gpa);
     for (mir.loop_calls) |member| try requested_calls.put(gpa, member.call, {});
@@ -1724,13 +1743,14 @@ fn emitFunctionBody(
         .sources = sources,
         .module = module,
         .indirect = indirect,
+        .returned_array = returned_array,
         .link_symbols = link_symbols,
         .runtime_callbacks = runtime_callbacks,
+        .float_observations = float_observations,
         .requested_calls = requested_calls,
         .options = options,
         .dynamic_plan = if (options.region_index != null and options.region_index.?.first.contains(id)) null else if (options.bulk_plans) |plans| plans.getDynamic(id) else null,
     };
-
     try writeInternalSignatureAs(w, module, mir, id, true, options.display_names, helper);
     // Internal to LLVM, not only private to MLIR: `private` hides the symbol
     // from other modules' lookups but translates to external linkage, under
@@ -1763,6 +1783,12 @@ fn emitFunctionBody(
     // earning nothing.
     for (0..mir.locals.len) |i| {
         const local = mir_mod.LocalId.at(@intCast(i));
+        if (aggregate_slots) |plan| if (plan.aliases[i] != null) continue;
+        if (returned_array == local) {
+            try w.print("    %z{d} = arith.constant 0 : i64\n", .{i});
+            try w.print("    %s{d} = llvm.getelementptr %sret[%z{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ i, i });
+            continue;
+        }
         const representation = module.slotRepresentationOf(mir, local);
         const extent = module.slotExtentOf(mir, local);
         const alignment = module.slotAlignmentOf(mir, local);
@@ -1786,6 +1812,12 @@ fn emitFunctionBody(
             .{ i, i, element, alignment },
         );
     }
+    if (aggregate_slots) |plan| for (plan.aliases, 0..) |destination, source| {
+        if (destination) |target| {
+            try w.print("    %z{d} = arith.constant 0 : i64\n", .{source});
+            try w.print("    %s{d} = llvm.getelementptr %s{d}[%z{d}] : (!llvm.ptr, i64) -> !llvm.ptr, i8\n", .{ source, target.index(), source });
+        }
+    };
     // A parameter arrives in a register and is written to its slot, so the
     // body reads it exactly as it reads any other binding. One arriving as an
     // address stores the address itself -- writing back through it is what the
@@ -1882,14 +1914,31 @@ fn emitFunctionBody(
         const overwritten = if (lanes_at_entry) |selection| @import("lane_region_vector.zig").overwrittenEntryStore(mir, selection, b) else null;
         const instructions = mir.instsOf(b);
         for (instructions, 0..) |inst_id, position| {
+            if (borrowed_copy) |plan| if (plan.direct and inst_id == plan.producer) {
+                e.call_destination = try @import("lane_region_vector.zig").emitBorrowedDestination(gpa, &e, plan);
+                try e.call(inst_id, false);
+                e.call_destination = null;
+                try w.print("    cf.br ^b{d}\n  ^private_result:\n", .{plan.exit.index()});
+            };
+            if (dead_initializer) |initializer| if (inst_id == initializer.call or inst_id == initializer.transfer) continue;
             if (overwritten == inst_id or redundantScaledCheck(mir, instructions, position)) continue;
+            if (aggregate_slots) |plan| if (plan.transfers[inst_id.index()]) continue;
             if (e.dynamic_plan) |plan| {
                 if (inst_id == plan.candidate.walk.callback) {
                     try e.dynamicCallback(plan);
                     continue;
                 }
             }
-            try e.inst(inst_id);
+            if (scaledEndGuard(mir, instructions, position)) |guard| {
+                const span = e.sourceAt(inst_id);
+                if (guard.first == inst_id) {
+                    if (guard.storage) |storage|
+                        try e.checkScaledStorage(guard, storage, span)
+                    else
+                        try e.checkScaledEnd(guard.index, guard.maximum_index, span);
+                }
+                try e.checkedIdentity(inst_id, mir.checkOf(inst_id).value, span);
+            } else try e.inst(inst_id);
             if (tail) |returned| if (returned.call == inst_id) break;
         }
         if (structured) |plan| {
@@ -1905,6 +1954,10 @@ fn emitFunctionBody(
             continue;
         }
         if (e.dynamic_plan) |plan| if (b == plan.candidate.walk.entry_predecessor) try e.dynamicGuard(plan);
+        if (borrowed_copy) |plan| if (plan.entry == b) {
+            try @import("lane_region_vector.zig").emitBorrowedCopy(gpa, w, plan);
+            continue;
+        };
         if (lanes_at_entry) |selection| try @import("lane_region_vector.zig").emitEntry(gpa, &e, selection, b);
         // Every block has one: `Mir.Builder.finish` refuses to produce a
         // function where one does not.
@@ -1944,8 +1997,7 @@ fn redundantScaledCheck(mir: *const Mir, instructions: []const InstId, position:
         if (witness.kind != kind or witness.value != run[guard - 1] or
             mir.typeOf(run[guard]) != ty or mir.typeOf(witness.value) != ty) return false;
     }
-    const index = mir.binaryOf(run[0]);
-    if (mir.typeOf(index.lhs) != .u64 or mir.typeOf(index.rhs) != .u64) return false;
+    const index = address_bounds.unsignedLessOperands(mir, run[0]) orelse return false;
     const extent = mir.binaryOf(run[2]);
     const offset = mir.binaryOf(run[4]);
     if (extent.lhs != index.rhs or offset.lhs != index.lhs or extent.rhs != offset.rhs or
@@ -1954,6 +2006,70 @@ fn redundantScaledCheck(mir: *const Mir, instructions: []const InstId, position:
     const end = mir.binaryOf(run[7]);
     const fits = mir.binaryOf(run[9]);
     return end.lhs == run[4] and end.rhs == run[6] and fits.lhs == run[7] and fits.rhs == run[2];
+}
+
+/// A checked unsigned index * stride + width fits exactly when the index
+/// is at most (max - width) / stride. The two original traps can share that
+/// test when they have the same location and only pure operations intervene.
+const ScaledEndGuard = struct {
+    first: InstId,
+    index: InstId,
+    maximum_index: u64,
+    storage: ?Storage = null,
+
+    const Storage = struct { length: InstId, shift: u6 };
+};
+
+fn scaledEndGuard(mir: *const Mir, instructions: []const InstId, position: usize) ?ScaledEndGuard {
+    const id = instructions[position];
+    if (mir.tagOf(id) != .check) return null;
+    const check = mir.checkOf(id);
+    const distance: usize = switch (check.kind) {
+        .overflow => switch (mir.tagOf(check.value)) {
+            .mul => 0,
+            .add => 3,
+            else => return null,
+        },
+        .index_out_of_bounds => 5,
+        else => return null,
+    };
+    if (position < distance or instructions.len - (position - distance) < 4) return null;
+    const run = instructions[position - distance ..];
+    const first, const width, const end, const last = run[0..4].*;
+    if (mir.tagOf(first) != .check or mir.typeOf(first) != .u64 or
+        mir.tagOf(width) != .constant or mir.typeOf(width) != .u64 or
+        mir.tagOf(end) != .add or mir.typeOf(end) != .u64 or
+        mir.tagOf(last) != .check or mir.typeOf(last) != .u64) return null;
+    const product = mir.checkOf(first);
+    const end_check = mir.checkOf(last);
+    if (product.kind != .overflow or mir.tagOf(product.value) != .mul or mir.typeOf(product.value) != .u64 or
+        end_check.kind != .overflow or end_check.value != end) return null;
+    const sum = mir.binaryOf(end);
+    if ((sum.lhs != product.value and sum.lhs != first) or sum.rhs != width) return null;
+    const scale = mir.binaryOf(product.value);
+    if (mir.typeOf(scale.lhs) != .u64 or mir.tagOf(scale.rhs) != .constant or mir.typeOf(scale.rhs) != .u64) return null;
+    const stride = std.math.cast(u64, mir.constantOf(scale.rhs)) orelse return null;
+    const size = std.math.cast(u64, mir.constantOf(width)) orelse return null;
+    if (stride == 0 or !std.meta.eql(mir.instructionLocation(first), mir.instructionLocation(last))) return null;
+    const storage = if (size == stride and std.math.isPowerOfTwo(stride)) scaledStorageBound(mir, run, @intCast(@ctz(stride))) else null;
+    if (distance == 5 and storage == null) return null;
+    return .{ .first = first, .index = scale.lhs, .maximum_index = (std.math.maxInt(u64) - size) / stride, .storage = storage };
+}
+
+fn scaledStorageBound(mir: *const Mir, run: []const InstId, shift: u6) ?ScaledEndGuard.Storage {
+    if (run.len < 6) return null;
+    const fits, const bounds = run[4..6].*;
+    if (mir.tagOf(fits) != .cmp_le or mir.typeOf(fits) != .bool_ or
+        mir.tagOf(bounds) != .check or mir.typeOf(bounds) != .bool_) return null;
+    const check = mir.checkOf(bounds);
+    if (check.kind != .index_out_of_bounds or check.value != fits or
+        !std.meta.eql(mir.instructionLocation(run[0]), mir.instructionLocation(bounds))) return null;
+    const compare = mir.binaryOf(fits);
+    if ((compare.lhs != run[2] and compare.lhs != run[3]) or mir.typeOf(compare.rhs) != .u64) return null;
+    // The length must already be defined when the earlier check is emitted.
+    // MIR verifies that all other operands of the comparison precede it.
+    for (run[0..4]) |later| if (compare.rhs == later) return null;
+    return .{ .length = compare.rhs, .shift = shift };
 }
 
 /// Per-function emission state, named for the function because a module holds
@@ -2193,6 +2309,7 @@ const FunctionEmitter = struct {
     /// Which of this function's callback addresses the runtime alone
     /// receives, from `runtimeCallbacks`.
     runtime_callbacks: []const bool = &.{},
+    float_observations: ?[]const floating.Observation = null,
     /// Borrowed function-local index, allocated only for retained loop calls.
     /// Exact producer-selected unary value calls; never a callee attribute.
     requested_calls: std.AutoHashMapUnmanaged(InstId, void) = .empty,
@@ -2201,6 +2318,8 @@ const FunctionEmitter = struct {
     metering: bool = false,
     /// The terminal call writes directly to this function's caller-owned result.
     return_call: InstId = .none,
+    returned_array: ?mir_mod.LocalId = null,
+    call_destination: ?[]const u8 = null,
     /// Names the temporaries a check expands into, and the trap blocks it
     /// branches to. Per function, so two functions' checks cannot collide.
     next: u32 = 0,
@@ -2631,7 +2750,9 @@ const FunctionEmitter = struct {
             // narrowing rounds to nearest with ties to even.
             .float_extend, .float_truncate => {
                 const v = mir.unaryOf(id);
-                try self.w.print("    %nr{d} = arith.{s} %v{d} : {s} to {s}", .{
+                const canonicalize = self.canonicalizesArithmetic(id);
+                try self.w.print("    %{s}{d} = arith.{s} %v{d} : {s} to {s}", .{
+                    if (canonicalize) "nr" else "v",
                     id.index(),
                     if (mir.tagOf(id) == .float_extend) "extf" else "truncf",
                     v.index(),
@@ -2639,7 +2760,7 @@ const FunctionEmitter = struct {
                     computationType(self.computationOf(id)),
                 });
                 try self.here(span);
-                try self.canonicalNan(id, floatBitsOf(self.computationOf(id)).?, span);
+                if (canonicalize) try self.canonicalNan(id, floatBitsOf(self.computationOf(id)).?, span);
             },
             // Every bit is kept: a bit cast is not arithmetic, so it neither
             // quiets nor canonicalises a NaN. An integer is computed in the
@@ -2683,6 +2804,11 @@ const FunctionEmitter = struct {
             .ret => {
                 const v = mir.unaryOf(id);
                 if (self.indirect) {
+                    if (self.returned_array != null and mir.tagOf(v) == .addr_of and mir.localOf(v) == self.returned_array.?) {
+                        try self.w.writeAll("    func.return");
+                        try self.here(span);
+                        return;
+                    }
                     // The value lives at an address, and the caller's storage
                     // is where it must end up: returning the address of a slot
                     // in this frame would hand the caller storage that ends
@@ -2924,7 +3050,9 @@ const FunctionEmitter = struct {
         } else try writeDisplayedCallee(w, module, self.link_symbols, c.func, self.options.display_names);
         try w.writeAll("(");
         if (indirect) {
-            if (id == self.return_call) try w.writeAll("%sret") else if (self.initializedSlot(id)) |slot| {
+            if (self.call_destination) |destination| {
+                try w.writeAll(destination);
+            } else if (id == self.return_call) try w.writeAll("%sret") else if (self.initializedSlot(id)) |slot| {
                 try w.print("%s{d}", .{slot.index()});
             } else try w.print("%rs{d}", .{n});
         }
@@ -3173,8 +3301,9 @@ const FunctionEmitter = struct {
             }),
         };
         const float = floatBitsOf(computation);
+        const canonicalize = float != null and self.canonicalizesArithmetic(id);
         try self.w.print("    %{s}{d} = arith.{s} %v{d}, %v{d} : {s}", .{
-            if (float != null) "nr" else "v",
+            if (canonicalize) "nr" else "v",
             id.index(),
             op,
             p.lhs.index(),
@@ -3182,7 +3311,13 @@ const FunctionEmitter = struct {
             computationType(computation),
         });
         try self.here(self.sourceAt(id));
-        if (float) |bits| try self.canonicalNan(id, bits, self.mir.spanOf(id));
+        if (canonicalize) try self.canonicalNan(id, float.?, self.mir.spanOf(id));
+    }
+
+    fn canonicalizesArithmetic(self: *const FunctionEmitter, id: InstId) bool {
+        if (!self.mir.typeOf(id).isFloat()) return true;
+        const observations = self.float_observations orelse return true;
+        return observations[id.index()] == .all;
     }
 
     /// Defines `%v{id}` from the float result `%nr{id}`, with every NaN made
@@ -3243,11 +3378,12 @@ const FunctionEmitter = struct {
         const computation = self.computationOf(id);
 
         if (floatBitsOf(computation)) |bits| {
-            try self.w.print("    %nr{d} = arith.{s} %v{d}, %v{d} : {s}", .{
-                n, if (is_rem) "remf" else "divf", p.lhs.index(), p.rhs.index(), floatType(bits),
+            const canonicalize = self.canonicalizesArithmetic(id);
+            try self.w.print("    %{s}{d} = arith.{s} %v{d}, %v{d} : {s}", .{
+                if (canonicalize) "nr" else "v", n, if (is_rem) "remf" else "divf", p.lhs.index(), p.rhs.index(), floatType(bits),
             });
             try self.here(span);
-            try self.canonicalNan(id, bits, span);
+            if (canonicalize) try self.canonicalNan(id, bits, span);
             return;
         }
 
@@ -3401,19 +3537,48 @@ const FunctionEmitter = struct {
             ),
         }
 
+        try self.checkedIdentity(id, c.value, span);
+    }
+
+    fn checkScaledEnd(self: *FunctionEmitter, index: InstId, maximum_index: u64, span: Span) std.Io.Writer.Error!void {
+        const t = self.fresh();
+        try self.w.print("    %k{d}m = arith.constant {d} : {s}", .{ t, maximum_index, int_type });
+        try self.here(span);
+        try self.w.print("    %k{d} = arith.cmpi ugt, %v{d}, %k{d}m : {s}", .{ t, index.index(), t, int_type });
+        try self.here(span);
+        try self.trapIf(t, .overflow, span);
+    }
+
+    fn checkScaledStorage(self: *FunctionEmitter, guard: ScaledEndGuard, storage: ScaledEndGuard.Storage, span: Span) std.Io.Writer.Error!void {
+        const t = self.fresh();
+        try self.w.print("    %k{d}s = arith.constant {d} : {s}", .{ t, storage.shift, int_type });
+        try self.here(span);
+        try self.w.print("    %k{d}n = arith.shrui %v{d}, %k{d}s : {s}", .{ t, storage.length.index(), t, int_type });
+        try self.here(span);
+        try self.w.print("    %k{d} = arith.cmpi ult, %v{d}, %k{d}n : {s}", .{ t, guard.index.index(), t, int_type });
+        try self.here(span);
+        try self.w.print("    cf.cond_br %k{d}, ^c{d}, ^t{d}", .{ t, t, t });
+        try self.here(span);
+        try self.w.print("  ^t{d}:\n", .{t});
+        try self.checkScaledEnd(guard.index, guard.maximum_index, span);
+        try self.trapAndStop(t, .index_out_of_bounds, span);
+        try self.w.print("  ^c{d}:\n", .{t});
+    }
+
+    fn checkedIdentity(self: *FunctionEmitter, id: InstId, value: InstId, span: Span) std.Io.Writer.Error!void {
         // The checked value carries on under this instruction's name, so
         // everything downstream refers to the check rather than to what
         // produced it. SSA spells no copy, so use the representation's identity.
-        if (self.module.representationOf(target).computation == .boolean) {
+        if (self.module.representationOf(self.mir.typeOf(id)).computation == .boolean) {
             try self.w.print("    %v{d} = arith.ori %v{d}, %v{d} : i1", .{
-                id.index(), c.value.index(), c.value.index(),
+                id.index(), value.index(), value.index(),
             });
             try self.here(span);
         } else {
             try self.w.print("    %p{d} = arith.constant 0 : {s}", .{ id.index(), int_type });
             try self.here(span);
             try self.w.print("    %v{d} = arith.addi %v{d}, %p{d} : {s}", .{
-                id.index(), c.value.index(), id.index(), int_type,
+                id.index(), value.index(), id.index(), int_type,
             });
             try self.here(span);
         }
@@ -3597,9 +3762,8 @@ const FunctionEmitter = struct {
         }
     }
 
-    /// A `Float64` becoming the integer its instruction names, with the guards
-    /// that are the conversion's own meaning: a NaN is no number, and a value
-    /// whose truncation the target cannot hold has no honest result.
+    /// Convert a float to the integer type named by the instruction, trapping
+    /// if the value is NaN or its truncation does not fit.
     ///
     /// The bounds are values of the source float type, tested exclusively --
     /// `v >= max + 1` and `v <= min - 1` -- so a fractional value whose
@@ -3626,24 +3790,32 @@ const FunctionEmitter = struct {
         const signed = info.signedness == .signed;
         const bounds = floating.FloatToIntBounds.of(signed, info.bits, width);
 
-        const nan = self.fresh();
-        try w.print("    %k{d} = arith.cmpf une, %v{d}, %v{d} : {s}", .{ nan, v, v, float_type });
-        try self.here(span);
-        try self.trapIf(nan, .not_a_number, span);
-
         const hi = self.fresh();
         try w.print("    %k{d}c = arith.constant 0x{X} : {s}", .{ hi, floatConstantBits(bounds.upper, width), float_type });
         try self.here(span);
-        try w.print("    %k{d} = arith.cmpf oge, %v{d}, %k{d}c : {s}", .{ hi, v, hi, float_type });
+        try w.print("    %k{d} = arith.cmpf olt, %v{d}, %k{d}c : {s}", .{ hi, v, hi, float_type });
         try self.here(span);
-        try self.trapIf(hi, .conversion_out_of_range, span);
 
         const lo = self.fresh();
         try w.print("    %k{d}c = arith.constant 0x{X} : {s}", .{ lo, floatConstantBits(bounds.lower, width), float_type });
         try self.here(span);
-        try w.print("    %k{d} = arith.cmpf {s}, %v{d}, %k{d}c : {s}", .{ lo, if (bounds.lower_inclusive) "olt" else "ole", v, lo, float_type });
+        try w.print("    %k{d} = arith.cmpf {s}, %v{d}, %k{d}c : {s}", .{ lo, if (bounds.lower_inclusive) "oge" else "ogt", v, lo, float_type });
         try self.here(span);
-        try self.trapIf(lo, .conversion_out_of_range, span);
+
+        // An unordered operand fails the ordered range gate. Classify it only
+        // on the failure path to preserve the NaN-specific diagnostic.
+        const fits = self.fresh();
+        try w.print("    %k{d} = arith.andi %k{d}, %k{d} : i1", .{ fits, lo, hi });
+        try self.here(span);
+        try w.print("    cf.cond_br %k{d}, ^c{d}, ^t{d}", .{ fits, fits, fits });
+        try self.here(span);
+        try w.print("  ^t{d}:\n", .{fits});
+        const nan = self.fresh();
+        try w.print("    %k{d} = arith.cmpf uno, %v{d}, %v{d} : {s}", .{ nan, v, v, float_type });
+        try self.here(span);
+        try self.trapIf(nan, .not_a_number, span);
+        try self.trapAndStop(fits, .conversion_out_of_range, span);
+        try w.print("  ^c{d}:\n", .{fits});
 
         try w.print("    %v{d} = arith.{s} %v{d} : {s} to {s}", .{
             id.index(), if (signed) "fptosi" else "fptoui", v, float_type, int_type,
@@ -4974,52 +5146,106 @@ test "foreign frame guards balance calls and C entries while runtime callbacks s
 fn writeGpuSelector(w: *std.Io.Writer, module: *const Module, images: []const gpu.Image, link_symbols: []const []const u8) !void {
     for (images) |image| {
         const n = image.function.index();
-        try w.print("  llvm.mlir.global internal constant @linea_gpu_image{d}(\"", .{n});
-        try writeMlirString(w, image.bytes);
-        try w.print("\") {{alignment = 4 : i64}} : !llvm.array<{d} x i8>\n", .{image.bytes.len});
-        try w.print("  llvm.mlir.global internal constant @linea_gpu_kernel{d}() {{alignment = 8 : i64}} : !llvm.struct<(ptr, i64, i64)> {{\n", .{n});
-        try w.print("    %image = llvm.mlir.addressof @linea_gpu_image{d} : !llvm.ptr\n", .{n});
-        try w.print("    %length = llvm.mlir.constant({d} : i64) : i64\n", .{image.bytes.len});
-        try w.writeAll("    %empty = llvm.mlir.undef : !llvm.struct<(ptr, i64, i64)>\n");
-        try w.writeAll("    %at = llvm.insertvalue %image, %empty[0] : !llvm.struct<(ptr, i64, i64)>\n");
-        try w.writeAll("    %full = llvm.insertvalue %length, %at[1] : !llvm.struct<(ptr, i64, i64)>\n");
-        try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n", .{@intFromEnum(image.kind)});
-        try w.writeAll("    %tagged = llvm.insertvalue %kind, %full[2] : !llvm.struct<(ptr, i64, i64)>\n");
-        try w.writeAll("    llvm.return %tagged : !llvm.struct<(ptr, i64, i64)>\n  }\n");
+        var suffix: [32]u8 = undefined;
+        const identity: gpu.ImageIdentity = .{ .function = image.function, .kind = image.kind, .other = image.other };
+        const mode = identity.suffix(&suffix);
+        const variants = image.guarded != null;
+        std.debug.assert(variants == (image.preserve != null));
+        const fma_variants = image.guarded_fma != null or image.preserve_fma != null;
+        std.debug.assert(!fma_variants or variants);
+        const parts = [_]?[]const u8{ image.bytes, image.guarded, image.preserve, image.guarded_fma, image.preserve_fma };
+        const descriptor = if (fma_variants)
+            "!llvm.struct<(ptr, i64, i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64)>"
+        else if (variants)
+            "!llvm.struct<(ptr, i64, i64, ptr, i64, ptr, i64)>"
+        else
+            "!llvm.struct<(ptr, i64, i64)>";
+        for (parts, 0..) |part, i| {
+            const bytes = part orelse continue;
+            try w.print("  llvm.mlir.global internal constant @linea_gpu_image{d}{s}_{d}(\"", .{ n, mode, i });
+            try writeMlirString(w, bytes);
+            try w.print("\") {{alignment = 4 : i64}} : !llvm.array<{d} x i8>\n", .{bytes.len});
+        }
+        try w.print("  llvm.mlir.global internal constant @linea_gpu_kernel{d}{s}() {{alignment = 8 : i64}} : {s} {{\n", .{ n, mode, descriptor });
+        try w.print("    %empty = llvm.mlir.zero : {s}\n", .{descriptor});
+        const matrix_tag = if (image.classifiedMatrix())
+            32 | (@as(u64, @import("gpu/matmul.zig").classification_minimum) << 32)
+        else
+            0;
+        const abi_kind = if (image.kind.isTyped()) image.kind.base() else image.kind;
+        const workgroup_tag: u64 = if (image.kind.base() == .matmul or image.other != .none) 0 else 1024;
+        const tag = @as(u64, @intFromEnum(abi_kind)) | 16 | @as(u64, if (variants) 4 else 0) |
+            @as(u64, if (fma_variants) 8 else 0) | matrix_tag | workgroup_tag | gpu.bindingTag(module, image);
+        try w.print("    %kind = llvm.mlir.constant({d} : i64) : i64\n    %field0 = llvm.insertvalue %kind, %empty[2] : {s}\n", .{ tag, descriptor });
+        var last: usize = 0;
+        for (parts, 0..) |part, i| {
+            const bytes = part orelse continue;
+            const slot = if (i == 0) 0 else 2 * i + 1;
+            try w.print("    %image{d} = llvm.mlir.addressof @linea_gpu_image{d}{s}_{d} : !llvm.ptr\n", .{ i, n, mode, i });
+            try w.print("    %size{d} = llvm.mlir.constant({d} : i64) : i64\n", .{ i, bytes.len });
+            try w.print("    %field{d} = llvm.insertvalue %image{d}, %field{d}[{d}] : {s}\n", .{ last + 1, i, last, slot, descriptor });
+            try w.print("    %field{d} = llvm.insertvalue %size{d}, %field{d}[{d}] : {s}\n", .{ last + 2, i, last + 1, slot + 1, descriptor });
+            last += 2;
+        }
+        try w.print("    llvm.return %field{d} : {s}\n  }}\n", .{ last, descriptor });
     }
-    const selectors = [_]struct { id: FunctionId, kind: gpu.Kind }{
-        .{ .id = module.gpu_function, .kind = .map },
-        .{ .id = module.gpu_reduce_function, .kind = .reduce },
-        .{ .id = module.gpu_matmul_function, .kind = .matmul },
-    };
-    for (selectors) |selector| {
-        if (selector.id != .none) try writeGpuLookup(w, module, selector.id, selector.kind, images, link_symbols);
+    for (std.enums.values(gpu.Kind)) |kind| {
+        const selector = module.gpuSelector(kind);
+        if (selector != .none) try writeGpuLookup(w, module, selector, kind, images, link_symbols);
+    }
+    for (0..module.functions.len) |i| {
+        const id = FunctionId.at(@intCast(i));
+        if (module.typedGpuSelector(id)) |kind| try writeGpuLookup(w, module, id, kind, images, link_symbols);
     }
 }
 
 fn gpuSelector(module: *const Module, id: FunctionId) bool {
-    return id == module.gpu_function or id == module.gpu_reduce_function or id == module.gpu_matmul_function;
+    if (module.typedGpuSelector(id) != null) return true;
+    for (std.enums.values(gpu.Kind)) |kind| {
+        if (id == module.gpuSelector(kind)) return true;
+    }
+    return false;
 }
 
 fn writeGpuLookup(w: *std.Io.Writer, module: *const Module, selector: FunctionId, kind: gpu.Kind, images: []const gpu.Image, link_symbols: []const []const u8) !void {
     try w.writeAll("  func.func private @");
     try writeCallee(w, module, link_symbols, selector);
-    try w.writeAll(if (kind == .matmul) "() -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
-    const signature = if (kind == .reduce) "(f32, f32) -> f32" else "(f32) -> f32";
+    const matrix = kind.arity() == null;
+    const pair = kind == .map_reduce_typed;
+    try w.writeAll(if (matrix) "() -> i64 {\n" else if (pair) "(%function: !llvm.ptr, %combine: !llvm.ptr) -> i64 {\n" else "(%function: !llvm.ptr) -> i64 {\n");
     for (images, 0..) |image, i| {
-        if (image.kind != kind) continue;
-        if (kind != .matmul) {
+        if (kind.isTyped()) {
+            if (!kind.acceptsImageOf(image.kind) or
+                !gpu.typedSelectorMatches(module, selector, image.function)) continue;
+        } else if (image.kind != kind) continue;
+        if (!matrix) {
             try w.print("    %function{d} = func.constant @", .{i});
             try writeCallee(w, module, link_symbols, image.function);
-            try w.print(" : {s}\n", .{signature});
-            try w.print("    %pointer{d} = builtin.unrealized_conversion_cast %function{d} : {s} to !llvm.ptr\n", .{ i, i, signature });
+            try w.writeAll(" : ");
+            try writeOrdinaryFunctionType(w, module, image.function);
+            try w.print("\n    %pointer{d} = builtin.unrealized_conversion_cast %function{d} : ", .{ i, i });
+            try writeOrdinaryFunctionType(w, module, image.function);
+            try w.writeAll(" to !llvm.ptr\n");
             try w.print("    %matches{d} = llvm.icmp \"eq\" %function, %pointer{d} : !llvm.ptr\n", .{ i, i });
-            try w.print("    cf.cond_br %matches{d}, ^found{d}, ^next{d}\n  ^found{d}:\n", .{ i, i, i, i });
+            if (pair) {
+                try w.print("    %combiner{d} = func.constant @", .{i});
+                try writeCallee(w, module, link_symbols, image.other);
+                try w.writeAll(" : ");
+                try writeOrdinaryFunctionType(w, module, image.other);
+                try w.print("\n    %combine_pointer{d} = builtin.unrealized_conversion_cast %combiner{d} : ", .{ i, i });
+                try writeOrdinaryFunctionType(w, module, image.other);
+                try w.writeAll(" to !llvm.ptr\n");
+                try w.print("    %combine_matches{d} = llvm.icmp \"eq\" %combine, %combine_pointer{d} : !llvm.ptr\n", .{ i, i });
+                try w.print("    %pair_matches{d} = arith.andi %matches{d}, %combine_matches{d} : i1\n", .{ i, i, i });
+            }
+            try w.print("    cf.cond_br %{s}{d}, ^found{d}, ^next{d}\n  ^found{d}:\n", .{ if (pair) "pair_matches" else "matches", i, i, i, i });
         }
-        try w.print("    %kernel{d} = llvm.mlir.addressof @linea_gpu_kernel{d} : !llvm.ptr\n", .{ i, image.function.index() });
+        var suffix: [32]u8 = undefined;
+        const identity: gpu.ImageIdentity = .{ .function = image.function, .kind = image.kind, .other = image.other };
+        try w.print("    %kernel{d} = llvm.mlir.addressof @linea_gpu_kernel{d}{s} : !llvm.ptr\n", .{ i, image.function.index(), identity.suffix(&suffix) });
         try w.print("    %handle{d} = llvm.ptrtoint %kernel{d} : !llvm.ptr to i64\n", .{ i, i });
         try w.print("    func.return %handle{d} : i64\n", .{i});
-        if (kind == .matmul) {
+        if (matrix) {
             try w.writeAll("  }\n");
             return;
         }

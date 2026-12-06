@@ -7,7 +7,7 @@ trait Structural {
 }
 
 template impl Structural {
-    fn value[T: Second](_self: Self, _value: T) -> UInt8 {
+    fn value[T: Second](_: Self, _: T) -> UInt8 {
         7
     }
 }

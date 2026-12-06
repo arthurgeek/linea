@@ -15,6 +15,6 @@ impl[T, let rows: UInt64, let columns: UInt64] Index[(UInt64, UInt64)] for Matri
     type Elem = T
 
     proj at(inout self: Self, i: (UInt64, UInt64)) -> T where carries(self) {
-        self.data[i._0][i._1]
+        self.data[i.0][i.1]
     }
 }

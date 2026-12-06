@@ -7,7 +7,7 @@ fn main() -> UInt8 {
     var total: UInt64 = 0
     for inout list in held {
         // A push that fails leaves the list as it was, which the sum shows.
-        let _pushed = &list.push(1)
+        match &list.push(1) { _ => {} }
         total += list.as_slice().length()
     }
     for list in held {

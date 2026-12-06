@@ -4,6 +4,8 @@ const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const regions = @import("../backend/lane_regions.zig");
 const vectors = @import("../backend/lane_region_vector.zig");
+const lanes = @import("../backend/lane_functions.zig");
+const lane_vector = @import("../backend/lane_vector.zig");
 const target = @import("target_plan.zig");
 const tools = @import("toolchain.zig");
 const Sink = @import("../diagnostics/sink.zig").Sink;
@@ -76,7 +78,7 @@ const Costs = struct {
                 if (operand.floatBits()) |bits| {
                     try self.add(@tagName(tag)[4..], .float, bits, null, null);
                 } else if (operand == .bool_ or operand.integerInfo() != null) {
-                    const name = @import("../backend/lane_vector.zig").integerPredicate(tag, operand);
+                    const name = lane_vector.integerPredicate(tag, operand);
                     try self.add(name, .integer, if (operand == .bool_) 1 else 64, null, null);
                 }
             },
@@ -102,6 +104,50 @@ const Costs = struct {
     }
 };
 
+const CostsForSelection = struct {
+    ordinary: target.RegionId,
+    paired: ?target.RegionId = null,
+};
+
+fn appendCost(regions_cost: *std.ArrayList(target.Region), cost: *Costs, count: u64) !target.RegionId {
+    const id: target.RegionId = @enumFromInt(regions_cost.items.len);
+    try regions_cost.append(cost.gpa, .{ .id = id, .count = count, .operations = try cost.operations.toOwnedSlice(cost.gpa) });
+    return id;
+}
+
+fn addLiftedCost(cost: *Costs, plan: *const lanes.FunctionPlan, f: *const mir.Mir, id: mir.InstId) !void {
+    if (plan.staticRead(id)) |access| {
+        const kind: target.NumericKind = if (f.typeOf(id).isFloat()) .float else .integer;
+        try cost.add("gather", kind, @intCast(access.bytes * 8), @intCast(access.bytes), null);
+        try cost.add("mul", .integer, access.offset_bits, null, null);
+        try cost.add("and", .integer, 1, null, null);
+    } else {
+        try cost.instruction(f, id, false);
+    }
+}
+
+fn selectPaired(module: *const mir.Module, selection: *vectors.Selection, plan: target.Plan) bool {
+    if (!vectors.canInterleaveDivergent(module, selection.*)) return false;
+    for (plan.candidates) |candidate| {
+        if (candidate.vf != selection.width or candidate.max_interleave < 2) continue;
+        selection.interleave_divergent = true;
+        const functions = &selection.report.functions.?;
+        if (candidate.max_interleave >= 4 and lane_vector.boundedPair(module, functions, functions.roots[0])) {
+            // The certified integer-count leaf needs no budget check. LLVM
+            // can legalize each wider value into two target packets.
+            var wider = selection.*;
+            wider.width *= 2;
+            if (vectors.canInterleaveDivergent(module, wider)) selection.width = wider.width;
+        }
+        selection.paired_reduction = .{
+            .prefer_umax_i32 = candidate.prefer_umax_i32,
+            .prefer_umax_i64 = candidate.prefer_umax_i64,
+        };
+        return true;
+    }
+    return false;
+}
+
 /// Every requested loop is admitted before target selection. A refused request
 /// cannot become a scalar vectorization hint or disappear during inspection.
 pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, temporary_directory: []const u8, module: *const mir.Module, table: *const @import("../support/source.zig").FileTable, sink: *Sink) !Preparation {
@@ -109,6 +155,7 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
     errdefer result.deinit(gpa);
     const retained = result.arena.allocator();
     var costs: std.ArrayList(target.Region) = .empty;
+    var alternatives: std.ArrayList(CostsForSelection) = .empty;
     var selections: std.ArrayList(vectors.Selection) = .empty;
     const has_requests = for (module.functions) |function| {
         if (function.loop_requests.len != 0) break true;
@@ -197,14 +244,28 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 try body.add(if (signed) "sgt" else "ugt", .integer, 64, null, null);
                 if (signed) try body.add("slt", .integer, 64, null, null);
             }
-            if (report.functions) |functions| for (functions.recipes) |recipe| {
+            var paired: Costs = .{ .gpa = retained };
+            const epilogues = if (vectors.supportsInterleaving(module, selection)) blk: {
+                const functions = &report.functions.?;
+                break :blk try lane_vector.pairedCostEpilogues(retained, module, functions, functions.roots[0]);
+            } else &.{};
+            if (epilogues.len != 0) try paired.operations.appendSlice(retained, body.operations.items);
+            if (report.functions) |functions| for (functions.recipes, 0..) |recipe, i| {
                 const callee = module.functionOf(recipe.function);
                 const plan = &functions.plans[recipe.plan.index()];
                 for (plan.blocks) |block| for (callee.instsOf(block)) |id| {
-                    if (!plan.omits(id)) try body.instruction(callee, id, false);
+                    if (plan.omits(id)) continue;
+                    try addLiftedCost(&body, plan, callee, id);
+                    if (epilogues.len != 0) {
+                        const omit = if (epilogues[i]) |proof| proof.removes(callee, id) else false;
+                        if (!omit) try addLiftedCost(&paired, plan, callee, id);
+                    }
                 };
             };
-            try costs.append(retained, .{ .id = @enumFromInt(costs.items.len), .count = region.count, .operations = try body.operations.toOwnedSlice(retained) });
+            try alternatives.append(retained, .{
+                .ordinary = try appendCost(&costs, &body, region.count),
+                .paired = if (epilogues.len != 0) try appendCost(&costs, &paired, region.count) else null,
+            });
             try selections.append(retained, selection);
         }
     }
@@ -251,7 +312,22 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
             defer reply.deinit();
             var chains: ?[]?@import("../backend/bulk.zig").Chain = null;
             defer if (chains) |summaries| gpa.free(summaries);
-            for (costs.items, selections.items) |cost, *selection| {
+            for (alternatives.items, selections.items) |choice, *selection| {
+                if (selection.report.functions != null and chains == null)
+                    chains = try @import("../backend/bulk.zig").chains(gpa, module);
+                if (choice.paired) |paired_id| {
+                    const paired = reply.value.ready.get(paired_id).?.outcome;
+                    if (paired == .plan) {
+                        var proposal = selection.*;
+                        proposal.width = paired.plan.vf;
+                        proposal.stages = vectors.Stages.plan(module, proposal, chains.?);
+                        if (selectPaired(module, &proposal, paired.plan)) {
+                            selection.* = proposal;
+                            continue;
+                        }
+                    }
+                }
+                const cost = costs.items[@intFromEnum(choice.ordinary)];
                 const answer = reply.value.ready.get(cost.id).?;
                 if (answer.outcome == .refused) {
                     const reason = answer.outcome.refused;
@@ -280,25 +356,8 @@ pub fn prepare(gpa: Allocator, io: std.Io, environ: std.process.Environ, tempora
                 } else {
                     selection.width = answer.outcome.plan.vf;
                     if (selection.report.functions == null) continue;
-                    if (chains == null) chains = try @import("../backend/bulk.zig").chains(gpa, module);
                     selection.stages = vectors.Stages.plan(module, selection.*, chains.?);
-                    for (answer.outcome.plan.candidates) |candidate| {
-                        if (candidate.vf != selection.width or candidate.max_interleave < 2) continue;
-                        selection.interleave_divergent = vectors.canInterleaveDivergent(module, selection.*);
-                        if (selection.interleave_divergent and selection.exact_count != null and candidate.max_interleave >= 4) {
-                            // The exact count removes the helper's budget
-                            // check. LLVM can legalize each of
-                            // the two wider values into two target packets.
-                            var wider = selection.*;
-                            wider.width *= 2;
-                            if (vectors.canInterleaveDivergent(module, wider)) selection.width = wider.width;
-                        }
-                        selection.paired_reduction = .{
-                            .prefer_umax_i32 = candidate.prefer_umax_i32,
-                            .prefer_umax_i64 = candidate.prefer_umax_i64,
-                        };
-                        break;
-                    }
+                    _ = selectPaired(module, selection, answer.outcome.plan);
                 }
             }
         },

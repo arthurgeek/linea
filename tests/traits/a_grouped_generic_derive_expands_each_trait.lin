@@ -12,11 +12,11 @@ struct Pair[T] {
     right: T,
 }
 
-fn accepts_first[T: First](_value: T) -> UInt8 {
+fn accepts_first[T: First](_: T) -> UInt8 {
     3
 }
 
-fn accepts_second[T: Second](_value: T) -> UInt8 {
+fn accepts_second[T: Second](_: T) -> UInt8 {
     4
 }
 

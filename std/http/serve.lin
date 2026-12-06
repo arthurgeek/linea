@@ -328,7 +328,7 @@ test "a client reset before accept never stops serving and the next is served" {
     let extra = send(bound, health_request)
     let served = serve(listener, health_router, limits: serving(2), policy: .Sequential)
     defer let answered = read_to_end(valid)
-    let _extra_closed = extra.close()
+    match extra.close() { _ => {} }
     testing.assert_ok_eq(served, (), "serving failed")?
     testing.assert_eq(answered.view(), health_answer, "the next request was not answered")?
     .Ok(())
@@ -340,7 +340,7 @@ test "a refused body left unread does not lose the answer" {
     // 200 writes of 100 bytes send the whole 20000-byte body.
     let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     for _ in 0..200 {
-        let _sent = io.write_all(&client, chunk.as_bytes()).unwrap()
+        let _ = io.write_all(&client, chunk.as_bytes()).unwrap()
     }
     let limits = Limits { max_body_bytes = 16, ..serving(1) }
     let served = serve(listener, health_router, limits: limits, policy: .Sequential)
@@ -362,7 +362,7 @@ test "a body cut short after the answer is observed as unread" {
     let made = [sink recorder] || -> Reporter where carries(recorder) Reporter { recorded = copy(recorder) }
     let served = serve(listener, made, limits: serving(1), policy: .Sequential)
     let recorded = owner.close()
-    defer let _received = read_to_end(client)
+    read_to_end(client).release()
     testing.assert(shut, "the client could not end its side")?
     testing.assert_ok_eq(served, (), "serving failed")?
     testing.assert_eq(recorded.exchanges, UInt64(1), "the exchange was not observed")?
@@ -713,12 +713,12 @@ test "a parent that refuses the discard buffer ends serving before accepting" {
 // The caller owns the dispatcher; idle connections occupy registrations, not tasks.
 fn serve_made[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Shareable, R: MadeHandler[P], M: Shareable + Copyable + fn() -> R](sink listener: L, parent: P, make_handler: M, limits: Limits, policy: task.Policy, announce: Option[net.Address], shutdown: Shutdown = .OnSignals, on: io.Io = io.inherited, secure: Option[borrow tls.ServerConfig] = .None) -> Result[(), ServeError[R.Error]] where L.CloseError: Into[io.IoError], R.Handler: Handler[(), P] + Observer + Release, R.Error: Owned + Isolated + Release {
     if limits.open_connections == 0 {
-        let _closed = listener.close()
+        match listener.close() { _ => {} }
         return .Err(.NoConnections)
     }
     let needed = smallest_arena(limits)
     if needed == UInt64.max || limits.request_arena_bytes < needed {
-        let _closed = listener.close()
+        match listener.close() { _ => {} }
         return .Err(.ArenaTooSmall)
     }
     dispatch_serve(listener, parent, make_handler, limits, policy, announce, shutdown, on, secure)
@@ -751,7 +751,7 @@ fn served_refusing_discard_buffers(first: UInt64, from: UInt64) -> Result[(), te
     let routes = tables.handle()
     let made = [sink routes] || -> LoggedRouter where carries(routes) exchanges_router(routes)
     let served = serve_in(parent.handle(), listener, made, limits: serving(1), policy: .Threads(8))
-    defer let _answer = read_or_reset(client)
+    read_or_reset(client).release()
     testing.assert_eq(served, .Err(.Memory(.Exhausted)), "a serving task's refused discard buffer did not end serving")?
     testing.assert(parent.all_disposed(), "serving kept an allocation from the parent")?
     testing.assert(tables.all_disposed(), "a handler kept an allocation after its release")?
@@ -782,7 +782,8 @@ fn no_database() -> Result[Router[()], Unopened] {
 // `meet` counts its request in the shared tally, then waits until the other
 // request has been counted too: two requests are answered only when they are
 // served at once.
-fn meet[P: Allocator](inout tally: task.Client[Tally], request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn meet[P: Allocator](inout tally: task.Client[Tally], request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     tally.call(|inout t: Tally| t.visits += 1)
     var waited: UInt64 = 0
     while tally.call(|inout t: Tally| t.visits) < 2 && waited < 5000 {
@@ -802,7 +803,8 @@ fn meeting_router() -> Router[task.Client[Tally]] {
     router
 }
 
-fn item_route[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn item_route[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let id = request.path_value("id").unwrap_or("none")
     text(request, id)
 }
@@ -822,7 +824,7 @@ test "each allocation failure covers every acquisition from the parent" {
     let attempts = served_refusing_arenas(.None)?
     testing.assert_eq(attempts, UInt64(3), "serving took more from the parent than its discard buffer and two arenas")?
     for refused in UInt64(1)..attempts + 1 {
-        let _attempted = served_refusing_arenas(.Some(refused))?
+        let _ = served_refusing_arenas(.Some(refused))?
     }
 }
 
@@ -914,7 +916,7 @@ fn exchanged_in_small_arena(headers: UInt64, length: UInt64, arena_bytes: UInt64
     for _ in 0..8192 {
         &request.append("b").unwrap()
     }
-    let _sent = io.write_all(&client, request.as_bytes()).unwrap()
+    let _ = io.write_all(&client, request.as_bytes()).unwrap()
     request.release()
     let Accepted { connection, address: _ } = &listener.accept().unwrap()
     var router = exchanges_router(mem.system())
@@ -998,7 +1000,7 @@ test "a listening server whose handler cannot be made asks its factory once" {
     let owner = task.own(Tally { visits = 0 }).unwrap()
     let counter = owner.client()
     let made = [sink counter] || -> Result[Router[()], Unopened] where carries(counter) {
-        let _asked = counted(counter)
+        let _ = counted(counter)
         .Err(.NoDatabase)
     }
     let served = listen_and_serve(net.loopback(0), made)
@@ -1015,7 +1017,7 @@ test "a listening server makes one handler per serving task and announces once" 
     let owner = task.own(Tally { visits = 0 }).unwrap()
     let counter = owner.client()
     let made = [file, sink counter] || -> Announcer where carries(file, counter) {
-        let _asked = counted(counter)
+        let _ = counted(counter)
         Announcer { report = file.logger(minimum: .Info) }
     }
     let served = listen_and_serve(net.loopback(0), made, limits: serving(0), policy: .Threads(2))
@@ -1159,7 +1161,7 @@ test "the state comes back when serving with it ends" {
 // failure to close it is dropped in favour of the reported one.
 fn serve_opened[L: net.Acceptor + io.Close + io.Pollable, P: Allocator + Shareable, R: MadeHandler[P], M: Shareable + Copyable + fn() -> R](sink listener: L, sink bound: Result[net.Address, net.NetError], parent: P, make_handler: M, limits: Limits, policy: task.Policy = .Threads(128), shutdown: Shutdown = .OnSignals, on: io.Io = io.inherited, secure: Option[borrow tls.ServerConfig] = .None) -> Result[(), ListenAndServeError[R.Error]] where L.CloseError: Into[io.IoError], R.Handler: Handler[(), P] + Observer + Release, R.Error: Owned + Isolated + Release {
     let address = bound else |error| {
-        let _closed = listener.close()
+        match listener.close() { _ => {} }
         return .Err(.Listen(error))
     }
     match serve_made(listener, parent, make_handler, limits, policy, .Some(address), shutdown, on, secure) {
@@ -1414,7 +1416,7 @@ fn served_form_at_limits(sink limits: Limits, pair_part: Str) -> String {
     "POST /health HTTP/1.1\r\nHost: loopback\r\nContent-Type: application/x-www-form-urlencoded\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n".fmt(&request).unwrap()
     &request.append(body.view()).unwrap()
     body.release()
-    let _sent = io.write_all(&client, request.as_bytes()).unwrap()
+    let _ = io.write_all(&client, request.as_bytes()).unwrap()
     request.release()
     let smallest = smallest_arena(limits)
     serve(listener, form_health_router, limits: Limits { request_arena_bytes = smallest, ..limits }, policy: .Sequential).unwrap()
@@ -1459,7 +1461,7 @@ fn served_at_limits(sink limits: Limits, header_lines: UInt64, line_length: UInt
     for _ in 0..body {
         &request.append("b").unwrap()
     }
-    let _sent = io.write_all(&client, request.as_bytes()).unwrap()
+    let _ = io.write_all(&client, request.as_bytes()).unwrap()
     request.release()
     let smallest = smallest_arena(limits)
     serve(listener, system_exchanges_router, limits: Limits { request_arena_bytes = smallest, ..limits }, policy: .Sequential).unwrap()
@@ -1637,7 +1639,7 @@ fn refuse[A: Allocator](inout connection: Link, status: Status, allocator: A) ->
     let headers = ResponseHeaders.new_in(allocator)
     let wrote = write_head(&connection, status, headers, .Http)
     headers.release()
-    let _written = wrote?
+    let _ = wrote?
     .Ok(())
 }
 
@@ -1684,13 +1686,13 @@ test "a linger read waits no longer than the read timeout" {
 // way, and the response has already been delivered or lost, so a server has
 // nothing to do about it.
 fn close_connection(sink connection: Link) {
-    let _closed = connection.close()
+    match connection.close() { _ => {} }
 }
 
 // Reset `connection`, so the client reads an error rather than the end of a
 // response, and ignore a failure: the descriptor is released either way.
 fn reset_connection(sink connection: Link) {
-    let _reset = connection.reset()
+    match connection.reset() { _ => {} }
 }
 
 // A test sends this GET of `/health` and nothing else.
@@ -1703,7 +1705,8 @@ let health_answer: Str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: 
 let unavailable_answer: Str = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
 
 // Answer every request with "ok".
-fn health[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn health[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     text(request, "ok")
 }
 
@@ -1715,7 +1718,8 @@ fn health_router() -> Router[()] {
 }
 
 // `visit` counts a visit in the state an owning task keeps, and answers "ok".
-fn count_visit[P: Allocator](inout tally: task.Client[Tally], request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn count_visit[P: Allocator](inout tally: task.Client[Tally], request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     tally.call(|inout t: Tally| t.visits += 1)
     text(request, "ok")
 }
@@ -1744,7 +1748,7 @@ fn fetched_over_tls(address: net.Address, request: Str) -> String {
     let opened = tls.Stream.connect(client, net.connect(address).unwrap(), "localhost")
     client.close()
     var stream = opened.unwrap()
-    let _sent = io.write_all(&stream, request.as_bytes()).unwrap()
+    let _ = io.write_all(&stream, request.as_bytes()).unwrap()
     let bytes = io.read_all(&stream, max_bytes: 65536).unwrap()
     stream.close().unwrap()
     let text = Str.from_bytes(bytes.as_slice()).unwrap().to_owned().unwrap()
@@ -1755,7 +1759,7 @@ fn fetched_over_tls(address: net.Address, request: Str) -> String {
 // Connect to `address` and send `request`, leaving the connection open.
 fn send(address: net.Address, request: Str) -> net.Connection {
     var client = net.connect(address).unwrap()
-    let _sent = io.write_all(&client, request.as_bytes()).unwrap()
+    let _ = io.write_all(&client, request.as_bytes()).unwrap()
     client
 }
 
@@ -1764,7 +1768,11 @@ fn send(address: net.Address, request: Str) -> net.Connection {
 struct Unprocessable {}
 
 impl[P: Allocator] Handler[(), P] for Unprocessable {
-    fn serve_http(inout _self: Self, inout _state: (), _request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn serve_http(inout self: Self, inout state: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow self
+        let _ = borrow state
+        let _ = borrow request
+        let _ = borrow body
         .Err(Error.new(.Other(Code(422))))
     }
 }
@@ -1775,7 +1783,8 @@ fn unprocessable() -> Unprocessable {
 }
 
 // Fill the arena eight bytes at a time until it refuses, which answers 500.
-fn fill_the_arena[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn fill_the_arena[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     var filled = String.new_in(request.allocator())
     loop {
         &filled.append("abcdefgh")?
@@ -1783,12 +1792,14 @@ fn fill_the_arena[P: Allocator](inout _: (), request: Request[P], inout _body: R
 }
 
 // Stream the numbers 1 to 3, one per line.
-fn count[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn count[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     stream(request, count_to_three)
 }
 
 // Stream one line, then fail.
-fn broken_stream[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn broken_stream[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     stream(request, fail_after_one)
 }
 
@@ -1810,7 +1821,8 @@ fn exchanges_router[A: Allocator](allocator: A) -> Router[(), A] where carries(a
 // `budget` answers "within" when the request's deadline is at most two
 // seconds away, the read timeout the exchange tests give, and "outside"
 // otherwise.
-fn budget[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn budget[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let answer = match request.deadline().remaining() {
         Some(left) => if left <= time.Duration.from_seconds(2) {
             "within"
@@ -1908,7 +1920,10 @@ fn timed_out_reading[P: Allocator](exchange: Exchange[P]) -> Bool {
 }
 
 impl[P: Allocator] Handler[(), P] for Recorded {
-    fn serve_http(inout _self: Self, inout _state: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+    fn serve_http(inout self: Self, inout state: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+        let _ = borrow self
+        let _ = borrow state
+        let _ = borrow body
         text(request, "ok")
     }
 }
@@ -1932,7 +1947,10 @@ struct Reporter {
 }
 
 impl[P: Allocator] Handler[(), P] for Reporter {
-    fn serve_http(inout _self: Self, inout _state: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+    fn serve_http(inout self: Self, inout state: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+        let _ = borrow self
+        let _ = borrow state
+        let _ = borrow body
         text(request, "ok")
     }
 }
@@ -1963,7 +1981,10 @@ struct Announcer {
 }
 
 impl[P: Allocator] Handler[(), P] for Announcer {
-    fn serve_http(inout _self: Self, inout _state: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+    fn serve_http(inout self: Self, inout state: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+        let _ = borrow self
+        let _ = borrow state
+        let _ = borrow body
         text(request, "ok")
     }
 }

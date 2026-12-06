@@ -20,10 +20,10 @@ use io.Descriptor
 
 fn main() -> UInt8 {
     let out: io.Descriptor = io.stdout()
-    let Descriptor(_number) = out
+    let Descriptor(_) = out
 
     let said: testing.Failure = .{ said = "built by hand" }
-    let _read = copy(said.said)
+    let _ = copy(said.said)
 
     0
 }

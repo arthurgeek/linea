@@ -38,7 +38,7 @@ fn double_precision(value: Float64, factor: Float64) -> Float64 {
     result
 }
 
-fn varying_join(value: Float32, _factor: Float32) -> Float32 {
+fn varying_join(value: Float32, _: Float32) -> Float32 {
     var result = Float32(0)
     if value < 0.0 {
         result = 1.0

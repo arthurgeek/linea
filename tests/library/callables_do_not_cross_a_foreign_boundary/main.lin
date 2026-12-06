@@ -1,5 +1,5 @@
 // C would hand an export a C function pointer, which follows C's convention
 // rather than the one Linea calls through, so an export takes no callable.
-export fn sends(_f: fn(read value: UInt8) -> UInt8) -> UInt8 {
+export fn sends(_: fn(read value: UInt8) -> UInt8) -> UInt8 {
     0
 }

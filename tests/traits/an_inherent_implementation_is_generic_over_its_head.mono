@@ -12,10 +12,10 @@ fn ;main() -> UInt8 {
     ;Holder[UInt8].one(a) + ;Holder[Bool].two(b)
 }
 
-pub fn ;Holder[UInt8].one(_self: Holder[UInt8]) -> UInt8 {
+pub fn ;Holder[UInt8].one(_: Holder[UInt8]) -> UInt8 {
     1
 }
 
-pub fn ;Holder[Bool].two(_self: Holder[Bool]) -> UInt8 {
+pub fn ;Holder[Bool].two(_: Holder[Bool]) -> UInt8 {
     2
 }

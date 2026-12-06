@@ -6,6 +6,6 @@ fn main() -> UInt8 {
         }
         70000
     }
-    let _x = f(false)
+    let _ = f(false)
     0
 }

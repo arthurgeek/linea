@@ -1,7 +1,7 @@
 error[O-Move]: `values` has already been moved
-  --> tests/vec/a_consumed_vector_cannot_be_read.lin:17:19
+  --> tests/vec/a_consumed_vector_cannot_be_read.lin:17:13
    |
 16 |     values.release()
    |     ------ it was taken here
-17 |     let _length = values.length()
-   |                   ^^^^^^ it was already taken, and a value is taken once
+17 |     let _ = values.length()
+   |             ^^^^^^ it was already taken, and a value is taken once

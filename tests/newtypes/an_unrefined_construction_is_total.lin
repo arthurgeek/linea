@@ -2,7 +2,7 @@
 // total: nothing about the value could make it fail, however large.
 type Meters = UInt64
 
-fn wants(_m: Meters) -> UInt8 {
+fn wants(_: Meters) -> UInt8 {
     7
 }
 

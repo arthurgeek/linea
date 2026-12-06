@@ -1,0 +1,76 @@
+import std.env
+import std.io
+import std.mem
+import std.session
+import std.task
+
+fn visit(inout view: mem.View[UInt32], first_unit: UInt64) -> UInt64 {
+    for i in UInt64(0)..view.length() {
+        view[i] += UInt32(first_unit + i + 1)
+    }
+    1
+}
+
+fn add(sink left: UInt64, sink right: UInt64) -> UInt64 {
+    left + right
+}
+
+fn ranges(on: io.Io, policy: task.Policy, costed: Bool) -> UInt64 {
+    defer var words = mem.Vec.filled(8, UInt32(0)).unwrap()
+    var count = UInt64(0)
+    var run = inout [on, policy, costed, inout count] |inout view: mem.View[UInt32], inout _: mem.View[UInt32]| {
+        if costed {
+            let estimates = [UInt64(1), 1, 2, 1, 1, 1, 2, 1]
+            count = task.reduce_view_costed(&view, 1, estimates.as_slice(), visit, add, policy: policy, on: on).unwrap()
+        } else {
+            count = task.reduce_view(&view, 1, visit, add, policy: policy, on: on).unwrap()
+        }
+    }
+    &words.split(8, &run)
+    if words.as_slice() != [UInt32(1), 2, 3, 4, 5, 6, 7, 8].as_slice() {
+        return 0
+    }
+    count
+}
+
+fn main() -> UInt8 {
+    let on = io.Loop.open(carriers: 1).unwrap()
+    let processors = env.available_parallelism()
+    let outside = if processors > 1 {
+        UInt64(2)
+    } else {
+        UInt64(1)
+    }
+    if ranges(on, .Automatic, false) != outside || ranges(on, .Automatic, true) != outside {
+        return 1
+    }
+    let started = task.start(
+        sink [] |sink me: session.Chan[session.Send[Bool, session.End]]| {
+            let correct = ranges(io.inherited, .Automatic, false) == 1 && ranges(io.inherited, .Automatic, true) == 1 && ranges(io.inherited, .Threads(4), false) == 4
+            me.send(correct).close()
+        },
+        on: on,
+    ).unwrap()
+    let (correct, done) = started.recv()
+    done.close()
+    if !correct {
+        return 2
+    }
+    var simulation = io.Simulation.open(seed: 1).unwrap()
+    let simulated = &simulation.run(
+        |inout _| ranges(io.inherited, .Automatic, false) == 1 && ranges(io.inherited, .Automatic, true) == 1,
+    )
+    simulation.close()
+    if !simulated {
+        return 3
+    }
+    let system_ranges = if processors < 8 {
+        processors
+    } else {
+        UInt64(8)
+    }
+    if ranges(io.system(), .Automatic, false) != system_ranges {
+        return 4
+    }
+    0
+}

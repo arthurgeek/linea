@@ -11,7 +11,7 @@ struct Key {
 }
 
 fn take(sink k: Key, inout freed: UInt8) {
-    let Key { n: _n } = k
+    let Key { n: _ } = k
     freed = freed + 1
 }
 
@@ -56,7 +56,7 @@ fn go(c: Bool, inout freed: UInt8) -> Option[UInt8] {
 fn main() -> UInt8 {
     var freed: UInt8 = 0
     let ok = go(true, &freed)
-    let _bad = go(false, &freed)
+    let _ = go(false, &freed)
     match ok {
         Some(v) => v + freed,
         None => 0,

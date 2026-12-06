@@ -8,7 +8,7 @@ use session.End
 use session.Send
 
 // The virtual time one body measures across ten sleeps of a millisecond.
-fn measured(inout _world: io.World) -> UInt64 {
+fn measured(inout _: io.World) -> UInt64 {
     let before = time.Instant.now()
     for _ in 0..10 {
         time.sleep(time.Duration.from_milliseconds(1))

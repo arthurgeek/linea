@@ -16,6 +16,6 @@ impl Greeter {
 
 fn main() -> UInt8 {
     let greeter = Greeter { motd = "hi" }
-    let _greeting = greeter.greet("world")
+    let _ = greeter.greet("world")
     0
 }

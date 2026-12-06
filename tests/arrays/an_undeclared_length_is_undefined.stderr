@@ -1,5 +1,5 @@
 error[N-Undefined]: undefined name `Q`
- --> tests/arrays/an_undeclared_length_is_undefined.lin:5:22
+ --> tests/arrays/an_undeclared_length_is_undefined.lin:5:20
   |
-5 |     let _xs: [UInt8; Q] = [1, 2, 3]
-  |                      ^ no binding with this name is in scope
+5 |     let _: [UInt8; Q] = [1, 2, 3]
+  |                    ^ no binding with this name is in scope

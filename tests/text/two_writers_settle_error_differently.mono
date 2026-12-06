@@ -273,7 +273,8 @@ fn ;main() -> std.result.Result[UInt8,std.io.core.IoError] {
     return .Ok(0)
 }
 
-fn Refuses;std.io.core;Writer.write_str(inout self: Refuses, _s: std.text.Str) -> std.result.Result[(),Closed] {
+fn Refuses;std.io.core;Writer.write_str(inout self: Refuses, s: std.text.Str) -> std.result.Result[(),Closed] {
+    let _ = borrow s
     self.seen += 1
     return .Err(.{ at = self.seen })
 }
@@ -283,7 +284,7 @@ pub fn std.io.core;stdout() -> std.io.core.Descriptor {
 }
 
 fn std.io.core.Descriptor;std.io.core;Writer.write_str(inout self: std.io.core.Descriptor, s: std.text.Str) -> std.result.Result[(),std.io.core.IoError] where carries() {
-    let _written = std.io.core;write_all[std.io.core.Descriptor](&self, std.text;Str.as_bytes(s))?
+    let _ = std.io.core;write_all[std.io.core.Descriptor](&self, std.text;Str.as_bytes(s))?
     .Ok(())
 }
 
@@ -522,11 +523,15 @@ fn std.io.core.WriteFailure[std.io.core.IoError];std.convert;Into[std.io.core.Io
 fn std.mem;release_from[UInt8,std.mem.SystemAllocator](inout storage: std.mem.Storage[UInt8,std.mem.SystemAllocator], kept: UInt64, length: UInt64) {
     let shape: std.mem.SlotType[UInt8] = .Type
     let stride = slot_stride(shape)
+    let empty = slot_release_is_empty(shape, Release.release)
     var remaining = length
     while remaining > kept {
         remaining = remaining - 1
         let element: UInt8 = slot_take(&storage, remaining * stride)
         UInt8;std.release;Release.release(element)
+        if empty {
+            break
+        }
     }
 }
 
@@ -566,17 +571,19 @@ pub fn std.mem;Vec[UInt8,std.mem.SystemAllocator].truncate(inout self: std.mem.V
     self.len = length
 }
 
-fn UInt8;std.release;Release.release(sink _self: UInt8) {}
+fn UInt8;std.release;Release.release(sink self: UInt8) {
+    let _ = borrow self
+}
 
 fn std.option.Option[std.mem.Buffer[std.mem.SystemAllocator]];std.release;Release.release(sink self: std.option.Option[std.mem.Buffer[std.mem.SystemAllocator]]) {
     match self {
         None => {
             {}
         },
-        Some(_linea_derive_3164_1_0_0) => {
+        Some(_linea_derive_3294_1_0_0) => {
             {
                 {
-                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3164_1_0_0)
+                    std.mem.Buffer[std.mem.SystemAllocator];std.release;Release.release(_linea_derive_3294_1_0_0)
                 }
             }
         },
@@ -1033,7 +1040,7 @@ fn std.mem.SystemAllocator;std.mem;Allocator.dispose(sink b: std.mem.Buffer[std.
     // which borrows it, so the buffer is taken apart only after the call.
     let at: std.mem.address.Address[UInt8] = address_in(b, 0)
     linea_free(std.mem.address;raw[UInt8](at), b.allocated, Buffer.alignment)
-    let Buffer { at: _, len: _length, allocated: _allocated, allocator: System, obligation: SystemAllocation {} } = b
+    let Buffer { at: _, len: _, allocated: _, allocator: System, obligation: SystemAllocation {} } = b
 }
 
 fn std.fmt;scale(n: Int64) -> Int64 {

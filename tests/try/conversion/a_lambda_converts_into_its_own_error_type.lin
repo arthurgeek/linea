@@ -9,7 +9,8 @@ enum FieldError {
 }
 
 impl From[ParseError] for FieldError {
-    fn from(sink _source: ParseError) -> FieldError {
+    fn from(sink source: ParseError) -> FieldError {
+        let _ = borrow source
         return .Unreadable(7)
     }
 }

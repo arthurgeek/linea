@@ -1,0 +1,223 @@
+import std.env
+import std.gpu
+import std.io
+import std.mem
+import std.tensor
+import std.time
+
+let warmups = UInt64(8)
+
+let samples = UInt64(31)
+
+fn combine(left: Float32, right: Float32) -> Float32 {
+    left * 0.5 + right
+}
+
+fn ordered_reference(values: mem.Slice[Float32], initial: Float32) -> Float32 {
+    if values.length() == 0 {
+        return initial
+    }
+    var partial = mem.filled[Float32, 64](0.0)
+    for lane in UInt64(0)..64 {
+        if lane < values.length() {
+            var at = lane
+            var acc = values[at]
+            at += 64
+            while at < values.length() {
+                acc = combine(acc, values[at])
+                at += 64
+            }
+            partial[lane] = acc
+        }
+    }
+    var width = UInt64(32)
+    while width > 0 {
+        for lane in UInt64(0)..width {
+            if lane + width < values.length() {
+                partial[lane] = combine(partial[lane], partial[lane + width])
+            }
+        }
+        width /= 2
+    }
+    combine(initial, partial[0])
+}
+
+fn input(i: UInt64) -> Float32 {
+    match i % 13 {
+        0 => Float32.from_bits(2147483648),
+        1 => Float32.from_bits(1),
+        2 => Float32.from_bits(8388607),
+        3 => Float32.from_bits(2147483649),
+        4 => Float32(16777216.0),
+        5 => Float32(-16777216.0),
+        _ => (Float32((i * 37 + i / 64) % 31) - 15.0) / 16.0,
+    }
+}
+
+fn combine_bits(left: Float32, right: Float32) -> UInt32 {
+    combine(left, right).to_bits()
+}
+
+fn raw_word(word: UInt32) -> UInt32 {
+    word
+}
+
+fn float_word(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn qualify[T: gpu.Element, let rank: UInt64, Launch: fn() -> tensor.Tensor[T, rank, gpu.Storage[T]]](
+    operation: Str,
+    width: UInt64,
+    height: UInt64,
+    shape: [UInt64; rank],
+    expected: mem.Slice[UInt32],
+    profile: Bool,
+    launch: Launch,
+    word: fn(value: T) -> UInt32,
+) -> Bool {
+    let attempts = if profile {
+        warmups + samples
+    } else {
+        1
+    }
+    var completions: [UInt64; samples] = mem.filled(0)
+    var downloads: [UInt64; samples] = mem.filled(0)
+    for sample in UInt64(0)..attempts {
+        let started = time.Instant.now()
+        defer let output = launch()
+        let complete = time.Instant.now()
+        defer let host = gpu.download(output).unwrap()
+        let downloaded = time.Instant.now()
+        if output.dimensions() != shape || host.length() != expected.length() {
+            io.eprintln("{operation} {width} by {height} returned the wrong shape or length")
+            return false
+        }
+        if sample == 0 || sample + 1 == attempts {
+            for i in UInt64(0)..host.length() {
+                let actual = word(host[i])
+                let reference = expected[i]
+                if actual != reference {
+                    io.eprintln("{operation} {width} by {height} differs at word {i}, got {actual}, expected {reference}")
+                    return false
+                }
+            }
+        }
+        if profile && sample >= warmups {
+            completions[sample - warmups] = complete.since(started).nanoseconds()
+            downloads[sample - warmups] = downloaded.since(complete).nanoseconds()
+        }
+    }
+    if profile {
+        for sample in UInt64(0)..samples {
+            let completion_ns = completions[sample]
+            let readback_ns = downloads[sample]
+            io.println("{operation},{width},{height},{sample},{completion_ns},{readback_ns}").unwrap()
+        }
+    }
+    true
+}
+
+fn zip_case(device: gpu.Device, width: UInt64, height: UInt64, profile: Bool) -> Bool {
+    let count = width * height
+    let shape = [height, width]
+    defer let lhs = mem.Vec.from_fn(
+        count,
+        |i| {
+            input(i)
+        },
+    ).unwrap()
+    defer let rhs = mem.Vec.from_fn(
+        count,
+        |i| {
+            input(i + 5)
+        },
+    ).unwrap()
+    defer let left = device.upload(lhs.as_slice(), shape).unwrap()
+    defer let right = device.upload(rhs.as_slice(), shape).unwrap()
+    defer let expected = mem.Vec.from_fn(
+        count,
+        [read lhs, read rhs] |i| {
+            combine_bits(lhs[i], rhs[i])
+        },
+    ).unwrap()
+    let launch = [read left, read right] || -> tensor.Matrix[UInt32, gpu.Storage[UInt32]] {
+        gpu.zip_with(left, right, combine_bits).unwrap()
+    }
+    qualify("zip", width, height, shape, expected.as_slice(), profile, launch, raw_word)
+}
+
+fn outer_case(device: gpu.Device, width: UInt64, height: UInt64, profile: Bool) -> Bool {
+    let shape = [height, width]
+    defer let column_values = mem.Vec.from_fn(
+        width,
+        |i| {
+            input(i)
+        },
+    ).unwrap()
+    defer let row_values = mem.Vec.from_fn(
+        height,
+        |i| {
+            input(i + 5)
+        },
+    ).unwrap()
+    defer let columns = device.upload(column_values.as_slice(), [width]).unwrap()
+    defer let rows = device.upload(row_values.as_slice(), [height]).unwrap()
+    defer let expected = mem.Vec.from_fn(
+        width * height,
+        [read column_values, read row_values, width] |i| {
+            combine_bits(column_values[i % width], row_values[i / width])
+        },
+    ).unwrap()
+    let launch = [read columns, read rows] || -> tensor.Matrix[UInt32, gpu.Storage[UInt32]] {
+        gpu.outer_map(columns, rows, combine_bits).unwrap()
+    }
+    qualify("outer", width, height, shape, expected.as_slice(), profile, launch, raw_word)
+}
+
+fn reduce_case(device: gpu.Device, count: UInt64, profile: Bool) -> Bool {
+    defer let values = mem.Vec.from_fn(
+        count,
+        |i| {
+            input(i)
+        },
+    ).unwrap()
+    let initial = if count == 0 {
+        Float32.from_bits(2139095041)
+    } else {
+        Float32(0.5)
+    }
+    defer let resident = device.upload(values.as_slice(), [count]).unwrap()
+    let reference = [ordered_reference(values.as_slice(), initial).to_bits()]
+    let shape: [UInt64; 0] = []
+    let launch = [read resident, initial] || -> tensor.Tensor[Float32, 0, gpu.Storage] {
+        resident.reduce(initial, combine).unwrap()
+    }
+    qualify("reduce", count, 1, shape, reference.as_slice(), profile, launch, float_word)
+}
+
+fn main() -> UInt8 {
+    let profile = env.args().at(1).unwrap_or("") == "--profile"
+    if profile {
+        io.println("operation,width,height,sample,completion_ns,readback_ns").unwrap()
+    }
+    defer let device = gpu.Device.open().unwrap()
+    let shapes = [[UInt64(0), 7], [7, 0], [1, 1], [63, 1], [64, 1], [65, 1], [17, 19], [65, 3], [5, 257]]
+    for shape in shapes.as_slice() {
+        let width = (*shape)[0]
+        let height = (*shape)[1]
+        if !zip_case(device, width, height, profile) || !outer_case(device, width, height, profile) {
+            return 1
+        }
+    }
+    if !outer_case(device, 3, 65537, profile) {
+        return 2
+    }
+    let counts = [UInt64(0), 1, 3, 4, 63, 64, 65, 255, 256, 257, 319, 320, 321, 1027, 4099, 65539]
+    for count in counts.as_slice() {
+        if !reduce_case(device, *count, profile) {
+            return 3
+        }
+    }
+    0
+}

@@ -9,7 +9,7 @@ fn main() -> UInt8 {
     Release.release(arena)
     match Vec.finish(values) {
         Ok(_) => {},
-        Err(_held) => panic("the vector was not empty"),
+        Err(_) => panic("the vector was not empty"),
     }
     0
 }

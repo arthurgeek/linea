@@ -18,33 +18,36 @@ module {
   func.func private @"lin.;main"() -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     cf.br ^b0
   ^b0:
-    %v0 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":10:13)
-    %v1 = func.call @"lin.;consume[$28$29]"(%v0) : (i64) -> i64 loc("tests/codegen/unit_values_have_a_computation.lin":10:5)
-    %v2 = func.call @"lin.;empty"() : () -> i64 loc("tests/codegen/unit_values_have_a_computation.lin":11:5)
-    %v3 = func.call @"lin.;bare"() : () -> i64 loc("tests/codegen/unit_values_have_a_computation.lin":12:5)
-    %v4 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":13:5)
-    func.return %v4 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":13:5)
+    %v0 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":12:13)
+    %v1 = func.call @"lin.;consume[$28$29]"(%v0) : (i64) -> i64 loc("tests/codegen/unit_values_have_a_computation.lin":12:5)
+    %v2 = func.call @"lin.;empty"() : () -> i64 loc("tests/codegen/unit_values_have_a_computation.lin":13:5)
+    %v3 = func.call @"lin.;bare"() : () -> i64 loc("tests/codegen/unit_values_have_a_computation.lin":14:5)
+    %v4 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":15:5)
+    func.return %v4 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":15:5)
   }
   func.func private @"lin.;consume[$28$29]"(%a0: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     %z0 = arith.constant 1 : i64
     %s0 = llvm.alloca %z0 x i64 {alignment = 8 : i64} : (i64) -> !llvm.ptr
+    %z1 = arith.constant 1 : i64
+    %s1 = llvm.alloca %z1 x !llvm.ptr {alignment = 8 : i64} : (i64) -> !llvm.ptr
     llvm.store %a0, %s0 : i64, !llvm.ptr
     cf.br ^b0
   ^b0:
-    %v0 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":1:26)
-    func.return %v0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":1:26)
+    llvm.store %s0, %s1 : !llvm.ptr, !llvm.ptr loc("tests/codegen/unit_values_have_a_computation.lin":2:5)
+    %v3 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":1:25)
+    func.return %v3 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":1:25)
   }
   func.func private @"lin.;empty"() -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     cf.br ^b0
   ^b0:
-    %v0 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":3:12)
-    func.return %v0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":3:12)
+    %v0 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":5:12)
+    func.return %v0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":5:12)
   }
   func.func private @"lin.;bare"() -> i64 attributes {llvm.linkage = #llvm.linkage<internal>, passthrough = [["probe-stack", "inline-asm"]]} {
     cf.br ^b0
   ^b0:
-    %v0 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":6:5)
-    func.return %v0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":6:5)
+    %v0 = arith.constant 0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":8:5)
+    func.return %v0 : i64 loc("tests/codegen/unit_values_have_a_computation.lin":8:5)
   }
   func.func @main(%argc: i32, %argv: !llvm.ptr) -> i32 {
     func.call @linea_set_args(%argc, %argv) : (i32, !llvm.ptr) -> ()

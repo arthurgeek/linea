@@ -1,7 +1,7 @@
 error[O-Escapes]: this boundary carries an observation from an owner its signature does not permit
-  --> tests/borrows/contracts/a_written_clause_binds_its_implementation.lin:15:9
+  --> tests/borrows/contracts/a_written_clause_binds_its_implementation.lin:16:9
    |
-15 |         copy(request.name)
+16 |         copy(request.name)
    |         ^^^^^^^^^^^^^^^^^^ escape observations only from the signature's declared sources
    |
    = help: the value comes from `request`; write `where carries(request)` to say so

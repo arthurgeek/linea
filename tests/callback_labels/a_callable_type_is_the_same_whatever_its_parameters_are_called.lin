@@ -20,11 +20,11 @@ impl Give[fn(first: Str, second: Str) -> Str where borrows(second)] for Keeper {
     type Item = UInt8
 }
 
-fn renamed[T: Give[fn(read a: UInt8) -> UInt8] + Give[fn(read b: UInt8) -> UInt8]](_giver: T, sink item: T.Item) -> T.Item where carries(item) {
+fn renamed[T: Give[fn(read a: UInt8) -> UInt8] + Give[fn(read b: UInt8) -> UInt8]](_: T, sink item: T.Item) -> T.Item where carries(item) {
     item
 }
 
-fn kept[T: Give[fn(x: Str, y: Str) -> Str where borrows(y)] + Give[fn(left: Str, right: Str) -> Str where borrows(right)]](_giver: T, sink item: T.Item) -> T.Item where carries(item) {
+fn kept[T: Give[fn(x: Str, y: Str) -> Str where borrows(y)] + Give[fn(left: Str, right: Str) -> Str where borrows(right)]](_: T, sink item: T.Item) -> T.Item where carries(item) {
     item
 }
 

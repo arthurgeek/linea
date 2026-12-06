@@ -8,7 +8,7 @@ fn double_and_observe(inout values: [Float32; 4]) -> borrow [Float32; 4] where b
 
 fn discard_rows(sink rows: mem.Vec[[Float32; 4]]) {
     var pending = rows.drain()
-    for _row in &pending {}
+    for _ in &pending {}
     pending.finish().unwrap()
 }
 

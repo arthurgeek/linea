@@ -144,12 +144,14 @@ struct Month {
     month: UInt8,
 }
 
-fn month_of[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn month_of[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let span = request.extract[Path[Month]]()?
     text(request, "{span.year}-{span.month:02}")
 }
 
-fn order_of[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn order_of[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let id = request.extract[Path[UInt64]]()?
     text(request, "order {id}")
 }
@@ -237,7 +239,8 @@ struct Listing {
     sort: Option[Str],
 }
 
-fn listing_of[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn listing_of[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let Listing { page, limit, sort } = request.extract[Query[Listing]]()?
     let shown = limit.unwrap_or(10)
     let order = sort.unwrap_or("newest")
@@ -262,7 +265,8 @@ test "a query reads its fields by name" {
     .Ok(())
 }
 
-fn days_of[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn days_of[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     let span = request.extract[Query[DayRange]]()?
     text(request, "days {span.from} to {span.to}")
 }

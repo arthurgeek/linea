@@ -1,6 +1,6 @@
 error[T-Operands]: expected `Float32`, found `Float64`
- --> tests/simd/vector_scalar_type_mismatch.lin:3:27
+ --> tests/simd/vector_scalar_type_mismatch.lin:3:21
   |
-3 |     let _result = input + Float64(3.0)
-  |                   ----- expected because of this operand
-  |                           ^^^^^^^^^^^^ expected `Float32`, found `Float64`
+3 |     let _ = input + Float64(3.0)
+  |             ----- expected because of this operand
+  |                     ^^^^^^^^^^^^ expected `Float32`, found `Float64`

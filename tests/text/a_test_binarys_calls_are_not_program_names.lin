@@ -5,8 +5,8 @@
 // which keeps the library's public surface a decision rather than a consequence
 // of how the compiler happens to find things.
 fn main() -> UInt8 {
-    let _chosen = selected("a.name")
-    let _status = ran(0)
-    let _usage = no_such_test()
+    let _ = selected("a.name")
+    let _ = ran(0)
+    let _ = no_such_test()
     0
 }

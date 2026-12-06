@@ -34,5 +34,10 @@ pub fn add(
     const run = std.Build.Step.Run.create(b, "run production GPU failure and carrier tests");
     run.addFileArg(binary);
     step.dependOn(&run.step);
+    const stress = b.step("test-gpu-reuse", "Stress production GPU resource reuse without hardware or fibers");
+    const run_stress = std.Build.Step.Run.create(b, "run production GPU recording and worker reuse stress");
+    run_stress.addFileArg(binary);
+    run_stress.addArg("--reuse-stress");
+    stress.dependOn(&run_stress.step);
     return step;
 }

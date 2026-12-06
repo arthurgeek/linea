@@ -9,7 +9,7 @@ struct Key {
 }
 
 fn take(sink k: Key) {
-    let Key { n: _n } = k
+    let Key { n: _ } = k
 }
 
 fn go() -> UInt8 {

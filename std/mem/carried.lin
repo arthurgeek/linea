@@ -42,7 +42,7 @@ test "a carried field keeps a lend until its holders last use" {
 }
 
 // Accept only a value that can carry no dependency.
-fn carried_test_owns_everything[T: Owned](_value: T) -> Bool {
+fn carried_test_owns_everything[T: Owned](_: T) -> Bool {
     true
 }
 

@@ -20,7 +20,9 @@ trait Gives[U] {
 struct Scale {}
 
 impl[T] Gives[Wrap[T].Element] for Scale {
-    fn give(_self: Self, _given: T) -> UInt8 {
+    fn give(self: Self, given: T) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow given
         5
     }
 }

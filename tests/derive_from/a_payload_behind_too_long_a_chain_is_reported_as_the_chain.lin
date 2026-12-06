@@ -1010,6 +1010,6 @@ enum Deep {
 }
 
 fn main() -> UInt8 {
-    let _deep: Deep = .Wrong(1)
+    let _: Deep = .Wrong(1)
     0
 }

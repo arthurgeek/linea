@@ -5,7 +5,7 @@ fn quiet(c: UInt8) -> UInt8 {
         0 => undefined_name,
         _ => .None,
     }
-    let _w = v
+    let _ = v
     0
 }
 
@@ -16,7 +16,7 @@ fn matched(c: UInt8) -> UInt8 {
         1 => true,
         _ => 4,
     }
-    let _v = v
+    let _ = v
     0
 }
 
@@ -28,7 +28,7 @@ fn chained(c: UInt8) -> UInt8 {
     } else {
         4
     }
-    let _v = v
+    let _ = v
     0
 }
 

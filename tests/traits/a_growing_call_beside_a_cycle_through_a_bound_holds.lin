@@ -20,7 +20,9 @@ struct Echo {
 }
 
 impl Show for Plain {
-    fn show[U: Copyable](self: Plain, _depth: UInt8, _value: U) -> UInt8 {
+    fn show[U: Copyable](self: Plain, depth: UInt8, value: U) -> UInt8 {
+        let _ = borrow depth
+        let _ = borrow value
         self.size
     }
 }
@@ -32,7 +34,8 @@ impl Show for Echo {
 }
 
 impl Measure for Plain {
-    fn measure[U: Copyable](self: Plain, _value: U) -> UInt8 {
+    fn measure[U: Copyable](self: Plain, value: U) -> UInt8 {
+        let _ = borrow value
         self.size
     }
 }

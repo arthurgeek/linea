@@ -10,7 +10,7 @@ fn step(value: Float32) -> Float32 {
 
 fn evolve(value: Float32, rounds: UInt64) -> Float32 {
     var current = value
-    for _round in UInt64(0)..rounds {
+    for _ in UInt64(0)..rounds {
         current = step(current)
     }
     current
@@ -46,11 +46,11 @@ fn inputs() -> [Float32; benchmark_count] {
 bench "CPU ordinary" -> Result[bench.Measurement, mem.Oom] {
     let values = inputs()
     let rounds = bench.black_box(UInt64(32))
-    bench.iter([values, rounds] |_iteration| bench.black_box(transform(values, rounds)))
+    bench.iter([values, rounds] |_| bench.black_box(transform(values, rounds)))
 }
 
 bench "CPU @simd" -> Result[bench.Measurement, mem.Oom] {
     let values: @simd [Float32; benchmark_count] = inputs()
     let rounds = bench.black_box(UInt64(32))
-    bench.iter([values, rounds] |_iteration| bench.black_box(transform(values, rounds)))
+    bench.iter([values, rounds] |_| bench.black_box(transform(values, rounds)))
 }

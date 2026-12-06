@@ -138,7 +138,7 @@ impl[S: Transport] Stream[S, mem.SystemAllocator] {
         server.close()
         let stream = opened.unwrap()
         let waiting = !stream.handshaken
-        let (_transport, _sent) = stream.finish()
+        let (_, _) = stream.finish()
         testing.assert(waiting, "a stream accepted later shook hands before it was used")?
     }
 
@@ -214,7 +214,7 @@ impl[S: Transport, A: Allocator] Stream[S, A] {
         client.close()
         let reason: Option[Reason] = match opened {
             Ok(stream) => {
-                let _closed = stream.close()
+                match stream.close() { _ => {} }
                 .None
             },
             Err(OpenFailure { transport: _, error: Tls(refused) }) => .Some(refused.reason),
@@ -258,7 +258,7 @@ impl[S: Transport, A: Allocator] Stream[S, A] {
         &stream.set_handshake_deadline(time.Deadline.after(time.Duration.from_nanoseconds(0)))
         defer var buffer = mem.system().acquire(8).unwrap()
         let answered = &stream.read_plain(&buffer, offset: 0, count: 8)
-        let (_transport, _sent) = stream.finish()
+        let (_, _) = stream.finish()
         let expired = match answered {
             Err(Transport(error)) => error.category == .TimedOut,
             _ => false,
@@ -324,14 +324,14 @@ impl[S: Transport, A: Allocator] Stream[S, A] {
 
     test "a server requiring a client certificate refuses a client without one" {
         let server = ServerConfig.open(server_chain, server_key, client_auth: .Required, client_roots: test_ca).unwrap()
-        let (server_reason, _client_failed) = refused_both(server, client_config())
+        let (server_reason, _) = refused_both(server, client_config())
         testing.assert_eq(server_reason, .Some(Reason.NoCertificate), "a client without a certificate was served")?
     }
 
     test "a server requiring a client certificate refuses one no trusted root issued" {
         let server = ServerConfig.open(server_chain, server_key, client_auth: .Required, client_roots: test_ca).unwrap()
         let client = ClientConfig.open(roots: test_ca, certificate_chain: outsider_chain, private_key: outsider_key).unwrap()
-        let (server_reason, _client_failed) = refused_both(server, client)
+        let (server_reason, _) = refused_both(server, client)
         testing.assert_eq(server_reason, .Some(Reason.UnknownIssuer), "a client certificate from an unknown root was accepted")?
     }
 
@@ -432,7 +432,7 @@ impl[S: Transport, A: Allocator] Stream[S, A] {
     test "a server refuses a client that shares none of its protocols" {
         let server = ServerConfig.open(server_chain, server_key, alpn: "h2").unwrap()
         let client = ClientConfig.open(roots: test_ca, alpn: "spdy/3").unwrap()
-        let (server_reason, _client_failed) = refused_both(server, client)
+        let (server_reason, _) = refused_both(server, client)
         testing.assert_eq(server_reason, .Some(Reason.NoProtocol), "a client sharing no protocol was served")?
     }
 
@@ -527,7 +527,7 @@ impl[S: Transport, A: Allocator] Stream[S, A] {
         &self.restore(lent_incoming, incoming)
         if taken < 0 {
             self.held = 0
-            let _alerted = &self.transmit()
+            match &self.transmit() { _ => {} }
             return .Err(.Tls(refusal(operation, taken)))
         }
         // A session holding no plaintext takes at least one record, so a
@@ -599,12 +599,12 @@ impl[S: Transport, A: Allocator] Stream[S, A] {
                 client.close()
                 var stream = opened.unwrap()
                 write_all_plain(&stream, "last words".as_bytes()).unwrap()
-                let (transport, _sent) = stream.finish()
+                let (transport, _) = stream.finish()
                 var after = transport
                 // Six thousand bytes of what looks like application data
                 // follow the close_notify.
                 defer let junk = Vec.filled(count: 6000, value: UInt8(23)).unwrap()
-                let _junk_sent = &after.send(junk.as_slice(), deadline: time.never).unwrap()
+                let _ = &after.send(junk.as_slice(), deadline: time.never).unwrap()
                 after.close().unwrap()
                 "".to_owned().unwrap()
             },
@@ -754,7 +754,7 @@ impl[S: Transport, A: Allocator] Stream[S, A] {
         server.close()
         let stream = opened.unwrap()
         let reads = stream.inspect_transport(|transport: Unread| transport.reads)
-        let (_transport, _sent) = stream.finish()
+        let (_, _) = stream.finish()
         testing.assert_eq(reads, UInt64(7), "the transport was not lent to be observed")?
     }
 
@@ -773,7 +773,7 @@ impl[S: Transport, A: Allocator] Stream[S, A] {
         var stream = opened.unwrap()
         &stream.update_transport(|inout transport: Unread| transport.reads += 1)
         let reads = stream.inspect_transport(|transport: Unread| transport.reads)
-        let (_transport, _sent) = stream.finish()
+        let (_, _) = stream.finish()
         testing.assert_eq(reads, UInt64(1), "the transport was not lent to be configured")?
     }
 }
@@ -831,7 +831,7 @@ impl[A: Allocator] Stream[Connection, A] {
         server.close()
         let stream = opened.unwrap()
         var writer = stream.writer()
-        let _sent = io.write_all(&writer, "through the writer".as_bytes()).unwrap()
+        let _ = io.write_all(&writer, "through the writer".as_bytes()).unwrap()
         stream.close().unwrap()
         let (heard, done) = client.recv()
         done.close()
@@ -902,7 +902,8 @@ impl[A: Allocator] Stream[Connection, A] {
 impl[A: Allocator] io.ByteWriter for StreamWriter[A] {
     type Error = io.IoError
 
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -910,7 +911,8 @@ impl[A: Allocator] io.ByteWriter for StreamWriter[A] {
         self.owner.send_through(bytes)
     }
 
-    fn flush(inout _self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+    fn flush(inout self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+        let _ = borrow self
         .Ok(0)
     }
 }
@@ -923,7 +925,7 @@ impl[S: Transport + io.Close, A: Allocator] Stream[S, A] where S.CloseError: Int
         let closed = transport.close()
         match sent {
             Err(error) => {
-                let _closed = closed
+                match closed { _ => {} }
                 .Err(error.io_error())
             },
             Ok(_) => match closed {
@@ -952,7 +954,7 @@ impl[S: Transport + io.Close, A: Allocator] io.Close for Stream[S, A] where S.Cl
 
 impl[S: Transport + io.Close, A: Allocator] Release for Stream[S, A] where S.CloseError: Into[io.IoError] {
     fn release(sink self: Self) {
-        let _closed = self.close()
+        match self.close() { _ => {} }
     }
 }
 
@@ -974,7 +976,8 @@ impl[S: Transport, A: Allocator] io.ByteWriter for Stream[S, A] {
     type Error = io.IoError
 
     // A write is sent before it answers, so nothing waits.
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -985,7 +988,8 @@ impl[S: Transport, A: Allocator] io.ByteWriter for Stream[S, A] {
         }
     }
 
-    fn flush(inout _self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+    fn flush(inout self: Self) -> Result[UInt64, io.WriteFailure[io.IoError]] where carries() {
+        let _ = borrow self
         .Ok(0)
     }
 }
@@ -997,11 +1001,18 @@ struct Unread {
 }
 
 impl Transport for Unread {
-    fn receive[A: Allocator](inout _self: Self, inout _buffer: mem.Buffer[A], _offset: UInt64, _count: UInt64, _deadline: time.Deadline) -> Result[UInt64, io.IoError] where carries() {
+    fn receive[A: Allocator](inout self: Self, inout buffer: mem.Buffer[A], offset: UInt64, count: UInt64, deadline: time.Deadline) -> Result[UInt64, io.IoError] where carries() {
+        let _ = borrow self
+        let _ = borrow buffer
+        let _ = borrow offset
+        let _ = borrow count
+        let _ = borrow deadline
         .Ok(0)
     }
 
-    fn send(inout _self: Self, bytes: mem.Slice[UInt8], _deadline: time.Deadline) -> Result[UInt64, io.IoError] where carries() {
+    fn send(inout self: Self, bytes: mem.Slice[UInt8], deadline: time.Deadline) -> Result[UInt64, io.IoError] where carries() {
+        let _ = borrow self
+        let _ = borrow deadline
         .Ok(bytes.length())
     }
 }
@@ -1009,11 +1020,14 @@ impl Transport for Unread {
 impl io.Close for Unread {
     type CloseError = io.IoError
 
-    fn close(sink _self: Self) -> Result[(), io.IoError] where carries() {
+    fn close(sink self: Self) -> Result[(), io.IoError] where carries() {
+        let _ = borrow self
         .Ok(())
     }
 }
 
 impl Release for Unread {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }

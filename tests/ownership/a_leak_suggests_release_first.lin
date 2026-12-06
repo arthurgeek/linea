@@ -7,7 +7,7 @@ struct Ticket {
 }
 
 impl Ticket {
-    fn _print(sink self: Self) {
+    pub fn print(sink self: Self) {
         let Ticket { number: _ } = self
     }
 }
@@ -19,6 +19,7 @@ impl Release for Ticket {
 }
 
 fn main() -> UInt8 {
-    let _ticket = Ticket { number = 4 }
+    let ticket = Ticket { number = 4 }
+    let _ = borrow ticket
     0
 }

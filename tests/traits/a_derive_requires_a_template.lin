@@ -6,6 +6,6 @@ struct Mark {
 }
 
 fn main() -> UInt8 {
-    let _mark: Mark = .{ value = 1 }
+    let _: Mark = .{ value = 1 }
     0
 }

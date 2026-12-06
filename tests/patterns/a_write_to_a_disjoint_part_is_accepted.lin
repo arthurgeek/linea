@@ -4,10 +4,10 @@ fn main() -> UInt8 {
     var pair: (Option[UInt8], UInt8) = (.Some(4), 1)
     let seen = match read pair {
         (Some(first), _) => {
-            pair._1 = 7
+            pair.1 = 7
             first
         },
         (None, _) => 0,
     }
-    seen + pair._1 - 11
+    seen + pair.1 - 11
 }

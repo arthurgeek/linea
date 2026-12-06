@@ -3,7 +3,7 @@ struct Wrap[T: Copyable] {
     value: T,
 }
 
-fn helper[T: Copyable](_value: T, remaining: UInt8) -> UInt8 {
+fn helper[T: Copyable](_: T, remaining: UInt8) -> UInt8 {
     repeat(UInt8(7), remaining)
 }
 

@@ -3270,15 +3270,13 @@ pub const Reach = struct {
         }
     }
 
-    /// Whether a `use` could bring `trait` into scope: this module has an
-    /// import route to the trait's, the question `Program.importRoute`
-    /// answers. The root module and a module beneath a directory such as
-    /// `my-lib` are reached by no import, so a trait either declares is not
-    /// offered as missing a `use`.
+    /// Whether a `use` could bring `trait` into scope: the declaring module
+    /// must be importable and the trait visible from this module.
     fn usable(self: Reach, trait: node.DeclId) bool {
         const m = self.moduleOf(trait);
         if (m == .none or m.index() >= self.source_program.modules.len) return true;
-        return self.source_program.importRoute(self.from, m) != null;
+        return self.source_program.importRoute(self.from, m) != null and
+            resolve_mod.memberIsReachable(self.ast, self.source_program, trait, m, self.from);
     }
 
     fn memberTakes(self: Reach, member: node.DeclId, kind: MemberSought) bool {
@@ -23152,7 +23150,9 @@ const Checker = struct {
             );
         }
 
-        try self.checkRuntimeSymbol(d, library);
+        // Generic selectors are compiler-owned declarations. Their callable
+        // shape is checked below and again after monomorphization.
+        if (!library or self.raw_accesses.typedGpuArity(d) == null) try self.checkRuntimeSymbol(d, library);
 
         if (library and self.float_math_candidates.operationOf(d) != null) {
             if (self.float_math.operationOf(d) != null) return;
@@ -24072,7 +24072,7 @@ const Checker = struct {
         if (signature != .callable) return false;
         const raw = self.raw_accesses;
         const contracts = signature.callable.contracts;
-        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
+        if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_release_is_empty or d == raw.number_address or raw.processText(d) != null) return contracts.len == 0;
         // Each slot holds a copy of the value, so the array carries what the
         // value carries, and no more.
         if (d == raw.array_filled) {
@@ -24095,21 +24095,31 @@ const Checker = struct {
     }
 
     fn validStorageSignature(self: *Checker, d: DeclId) !bool {
-        if (self.raw_accesses.selectsGpu(d)) {
+        if (self.raw_accesses.typedGpuKind(d)) |kind| {
+            const arity = kind.arity().?;
+            const parameter_count = if (kind == .map_reduce_typed) 2 else arity + 1;
+            if (self.ast.declVisibility(d) != .private or self.ast.declTypeParams(d).len != parameter_count) return false;
+            const signature = switch (self.builder.get(self.decl_signatures.get(d))) {
+                .callable => |signature| signature,
+                else => return false,
+            };
+            const types = self.builder.view();
+            return if (kind == .map_reduce_typed) types.validMapReduceSelectorSignature(signature, d) else types.validTypedGpuSelectorSignature(signature, arity, d);
+        }
+        if (self.raw_accesses.gpuSelectorKind(d)) |kind| {
             if (self.ast.declVisibility(d) != .private or self.ast.declTypeParams(d).len != 0) return false;
             const signature = switch (self.builder.get(self.decl_signatures.get(d))) {
                 .callable => |signature| signature,
                 else => return false,
             };
-            const arity: ?u32 = if (d == self.raw_accesses.gpu_matmul_function) null else if (d == self.raw_accesses.gpu_function) 1 else 2;
-            return self.builder.view().validGpuSelectorSignature(signature, arity);
+            return self.builder.view().validGpuSelectorSignature(signature, kind);
         }
 
         if (self.raw_accesses.erasure(d)) return self.validErasureSignature(d);
         if (!self.validStorageEffects(d)) return false;
         const raw = self.raw_accesses;
         if (d == raw.span or d == raw.buffer_span or d == raw.subspan or d == raw.slice_place or d == raw.view_place or raw.processText(d) != null) return self.validSpanSignature(d);
-        const count: usize = if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slice_address or d == raw.number_address) 1 else 2;
+        const count: usize = if (d == raw.benchmark_barrier or d == raw.stride or d == raw.slot_release_is_empty or d == raw.slice_address or d == raw.number_address) 1 else 2;
         const tps = self.ast.declTypeParams(d);
         if (tps.len != count or self.ast.declVisibility(d) != .private) return false;
         const result = try self.declaredResultType(d);
@@ -24158,12 +24168,23 @@ const Checker = struct {
                 buffer_args.len == 1 and buffer_args[0] == self.param_types[d.index()][1] and
                 try self.declaredParamType(d, 1) == .u64 and ps[1].convention == .read;
         }
-        if (d == raw.stride) {
+        if (d == raw.stride or d == raw.slot_release_is_empty) {
             const shape = try self.declaredParamType(d, 0);
             const declared = self.program.libraryDeclIn("mem", "SlotType") orelse return false;
             const applied = self.builder.appliedTo(shape);
-            return result == .u64 and ps[0].convention == .read and self.builder.view().declOfType(shape) == declared and
-                applied.len == 1 and applied[0] == self.param_types[d.index()][0];
+            const element = self.param_types[d.index()][0];
+            if (ps.len == 0 or ps[0].convention != .read or self.builder.view().declOfType(shape) != declared or
+                applied.len != 1 or applied[0] != element) return false;
+            if (d == raw.stride) return ps.len == 1 and result == .u64;
+            if (ps.len != 2 or ps[1].convention != .read or result != .bool_) return false;
+            const releaser = try self.declaredParamType(d, 1);
+            const callable = switch (self.builder.get(releaser)) {
+                .callable => |signature| signature,
+                else => return false,
+            };
+            const args = self.builder.view().callableParams(callable);
+            return callable.result == .unit and callable.invocation == .read and callable.contracts.len == 0 and
+                args.len == 1 and args[0].ty == element and args[0].convention == .sink;
         }
         const element = self.param_types[d.index()][0];
         const allocator = self.param_types[d.index()][1];
@@ -24829,7 +24850,7 @@ const Checker = struct {
                 .declared => |decl| decl,
                 else => continue,
             };
-            if (!self.ast.declIsExtern(callee) or self.raw_accesses.selectsGpu(callee)) continue;
+            if (!self.ast.declIsExtern(callee) or self.raw_accesses.typed(callee)) continue;
             const declared = self.ast.declParams(callee);
             for (call.args, 0..) |arg, i| {
                 if (arg == ExprId.none or i >= declared.len) continue;
@@ -28903,7 +28924,8 @@ const Checker = struct {
         // A `.` with nothing after it. The parser said so where the name
         // belongs, and naming the token that stands there as a field nobody
         // declared would describe one mistake twice.
-        if (self.ast.tokenTag(self.ast.exprMain(id)) != .identifier) {
+        const selector = self.ast.tokenTag(self.ast.exprMain(id));
+        if (selector != .identifier and selector != .int_literal) {
             return try self.record(id, .poison);
         }
 
@@ -42635,9 +42657,11 @@ fn typingAsPrelude(gpa: std.mem.Allocator, text: []const u8, sink: *Sink) !struc
     return .{ .ast = ast, .res = res, .typing = typing };
 }
 
+// Resolution sees an ordinary module. typingAsPrelude supplies its tuple
+// identity to the checker after resolution for tests of positional literals.
 const own_tuple2 =
     \\@copyable
-    \\pub struct Tuple2[A, B] { _0: A, _1: B }
+    \\pub struct Tuple2[A, B] { first: A, second: B }
     \\
 ;
 
@@ -48851,7 +48875,7 @@ test "a where subject can depend on a length" {
         \\
         \\impl[T, let n: UInt64] Mark for [T; n] {}
         \\
-        \\fn count[let n: UInt64](_values: [UInt8; n]) -> UInt8
+        \\fn count[let n: UInt64](_: [UInt8; n]) -> UInt8
         \\where [UInt8; n]: Mark {
         \\    0
         \\}
@@ -48872,7 +48896,7 @@ test "a where subject with a constant length remains closed" {
         \\
         \\impl[T, let n: UInt64] Mark for [T; n] {}
         \\
-        \\fn count(_values: [UInt8; 1]) -> UInt8
+        \\fn count(_: [UInt8; 1]) -> UInt8
         \\where [UInt8; 1]: Mark {
         \\    0
         \\}
@@ -48892,7 +48916,7 @@ test "a where subject can depend on a callable parameter length" {
     _ = try checkSourceInto(arena.allocator(),
         \\trait Mark {}
         \\
-        \\fn _count[let n: UInt64](_values: [UInt8; n]) -> UInt8
+        \\pub fn count[let n: UInt64](_: [UInt8; n]) -> UInt8
         \\where fn(values: [UInt8; n]) -> UInt8: Mark {
         \\    0
         \\}
@@ -48909,7 +48933,7 @@ test "a where subject can depend on a callable result length" {
     _ = try checkSourceInto(arena.allocator(),
         \\trait Mark {}
         \\
-        \\fn _count[let n: UInt64](_values: [UInt8; n]) -> UInt8
+        \\pub fn count[let n: UInt64](_: [UInt8; n]) -> UInt8
         \\where fn() -> [UInt8; n]: Mark {
         \\    0
         \\}
@@ -49118,12 +49142,12 @@ test "parameter heads require every parameter in the implementation key" {
 test "parameter heads do not discharge cyclic prerequisites" {
     const cases = [_][]const u8{
         \\trait Route { fn route(self: Self) -> UInt8 }
-        \\impl[T: Route] Route for T { fn route(_self: T) -> UInt8 { 1 } }
+        \\impl[T: Route] Route for T { fn route(self: T) -> UInt8 { let _ = borrow self; 1 } }
         \\fn main() -> UInt8 { Route.route(UInt8(0)) }
         ,
         \\trait Route { fn route(self: Self) -> UInt8 }
         \\trait Allowed {}
-        \\impl[T: Allowed] Route for T { fn route(_self: T) -> UInt8 { 1 } }
+        \\impl[T: Allowed] Route for T { fn route(self: T) -> UInt8 { let _ = borrow self; 1 } }
         \\impl[T: Route] Allowed for T {}
         \\fn main() -> UInt8 { Route.route(UInt8(0)) }
         ,
@@ -49142,7 +49166,7 @@ test "parameter heads preserve closed Integer domains before default selection" 
     const sink = try diagnose(arena.allocator(),
         \\trait Measure { fn measure(self: Self) -> UInt8 }
         \\impl[T: Integer] Measure for T { fn measure(self: T) -> UInt8 { UInt8(self) } }
-        \\default impl[T] Measure for T { fn measure(_self: T) -> UInt8 { 9 } }
+        \\default impl[T] Measure for T { fn measure(self: T) -> UInt8 { let _ = borrow self; 9 } }
         \\fn main() -> UInt8 { let value = false; value.measure() }
     );
     if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{s}: {s}\n", .{ @tagName(diagnostic.code.?), diagnostic.message });
@@ -49156,7 +49180,7 @@ test "default implementations select concrete and nominal generic query types" {
         \\trait Queryable { type Query; fn accepts(value: Self, query: Self.Query) -> Bool }
         \\default impl[T] Queryable for T {
         \\    type Query = T
-        \\    fn accepts(_value: T, _query: T) -> Bool { true }
+        \\    fn accepts(value: T, query: T) -> Bool { let _ = borrow value; let _ = borrow query; true }
         \\}
         \\struct Box[T] { value: T }
         \\impl Queryable for Bool {
@@ -49179,10 +49203,10 @@ test "default implementations cannot bypass an ordinary bound" {
     defer arena.deinit();
     const sink = try diagnose(arena.allocator(),
         \\trait Selected { fn selected(value: Self) -> UInt8 }
-        \\default impl[T] Selected for T { fn selected(_value: T) -> UInt8 { 1 } }
+        \\default impl[T] Selected for T { fn selected(value: T) -> UInt8 { let _ = borrow value; 1 } }
         \\trait Permitted {}
         \\struct Box[T] { value: T }
-        \\impl[T: Permitted] Selected for Box[T] { fn selected(_value: Box[T]) -> UInt8 { 2 } }
+        \\impl[T: Permitted] Selected for Box[T] { fn selected(value: Box[T]) -> UInt8 { let _ = borrow value; 2 } }
         \\fn main() -> UInt8 {
         \\    let value: Box[Bool] = .{ value = false }
         \\    Selected.selected(value)
@@ -49198,7 +49222,7 @@ test "default implementations do not equate an open associated query with its re
         \\trait Queryable { type Query; fn accepts(value: Self, query: Self.Query) -> Bool }
         \\default impl[T] Queryable for T {
         \\    type Query = T
-        \\    fn accepts(_value: T, _query: T) -> Bool { true }
+        \\    fn accepts(value: T, query: T) -> Bool { let _ = borrow value; let _ = borrow query; true }
         \\}
         \\fn same[T: Queryable](value: T) -> Bool { Queryable.accepts(value, value) }
         \\fn main() -> UInt8 { if same(false) { 0 } else { 1 } }
@@ -49210,9 +49234,9 @@ test "default implementations cannot discharge cyclic ordinary requirements" {
     const cases = [_][]const u8{
         \\trait Selected { fn selected(self: Self) -> UInt8 }
         \\struct Box[T] { value: T }
-        \\default impl[T] Selected for T { fn selected(_self: T) -> UInt8 { 1 } }
+        \\default impl[T] Selected for T { fn selected(self: T) -> UInt8 { let _ = borrow self; 1 } }
         \\impl[T] Selected for Box[T] where Box[T]: Selected {
-        \\    fn selected(_self: Box[T]) -> UInt8 { 2 }
+        \\    fn selected(self: Box[T]) -> UInt8 { let _ = borrow self; 2 }
         \\}
         \\fn main() -> UInt8 {
         \\    let value: Box[Bool] = .{ value = false }
@@ -49222,9 +49246,9 @@ test "default implementations cannot discharge cyclic ordinary requirements" {
         \\trait Selected { fn selected(self: Self) -> UInt8 }
         \\trait Required {}
         \\struct Box[T] { value: T }
-        \\default impl[T] Selected for T { fn selected(_self: T) -> UInt8 { 1 } }
+        \\default impl[T] Selected for T { fn selected(self: T) -> UInt8 { let _ = borrow self; 1 } }
         \\impl[T] Selected for Box[T] where Box[T]: Required {
-        \\    fn selected(_self: Box[T]) -> UInt8 { 2 }
+        \\    fn selected(self: Box[T]) -> UInt8 { let _ = borrow self; 2 }
         \\}
         \\impl[T] Required for Box[T] where Box[T]: Selected {}
         \\fn main() -> UInt8 {

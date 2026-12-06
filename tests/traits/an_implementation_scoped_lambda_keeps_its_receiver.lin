@@ -3,7 +3,7 @@ struct Holder[T] {
 }
 
 impl[T] Holder[T] {
-    fn invoke[F: fn(sink value: T) -> T](_self: Holder[T], sink value: T, f: F) -> T where carries(value, f) {
+    fn invoke[F: fn(sink value: T) -> T](_: Holder[T], sink value: T, f: F) -> T where carries(value, f) {
         f(value)
     }
 

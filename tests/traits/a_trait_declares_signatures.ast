@@ -1,14 +1,14 @@
 program decls=4
   decl function "of" tokens 10..19
-    in _Measure
+    in Measure
     param read "x" : Self
     returns UInt8
   decl function "scaled" tokens 19..32
-    in _Measure
+    in Measure
     param read "x" : Self
     param read "by" : UInt8
     returns UInt8
-  decl trait_ "_Measure" tokens 7..33
+  decl pub trait_ "Measure" tokens 6..33
   decl function "main" tokens 33..42
     returns UInt8
     expr %1 block tokens 39..42

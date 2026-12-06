@@ -1,7 +1,7 @@
 trait Source[A] {
     type Item
 
-    fn supply(_value: A) -> Self
+    fn supply(_: A) -> Self
 }
 
 struct Box {}
@@ -9,7 +9,7 @@ struct Box {}
 impl[A] Source[A] for Box {
     type Item = A
 
-    fn supply(_value: A) -> Self {
+    fn supply(_: A) -> Self {
         .{}
     }
 }

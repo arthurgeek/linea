@@ -1,0 +1,13 @@
+error[T-Bound]: `T` requires `Element`, and `UInt8` does not implement it
+ --> tests/gpu/unadmitted_tensor_element.lin:6:32
+  |
+6 |     defer let invalid = device.upload(bytes.as_slice(), [bytes.length()]).unwrap()
+  |                                ^^^^^^ the library declares both `UInt8` and `Element`; wrap it in a type this program declares that implements `Element`
+error[T-DeferLet]: `tensor.Tensor[UInt8, 1, gpu.Resident[mem.GpuBuffer, UInt8]]` implements no `Release`, so it has no single ending `defer let` may choose
+ --> tests/gpu/unadmitted_tensor_element.lin:6:5
+  |
+6 |     defer let invalid = device.upload(bytes.as_slice(), [bytes.length()]).unwrap()
+  |     ^^^^^^^^^^^^^^^^^ write `let`, then `defer` the operation that ends it on every path
+  |
+  = help: `tensor.Tensor[T, rank, S]` implements `Release` when `S` implements `Storage[UInt8]`, and `gpu.Resident[mem.GpuBuffer, UInt8]` does not
+  = help: `gpu.Resident[R, T]` implements `Storage[UInt8]` when `T` implements `Element`, and `UInt8` does not

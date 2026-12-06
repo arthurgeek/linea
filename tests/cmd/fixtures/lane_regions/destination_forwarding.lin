@@ -1,0 +1,86 @@
+import std.mem
+
+fn shade(value: Float32) -> Float32 {
+    value * value + 0.25
+}
+
+fn produce(real: [Float32; 64]) -> [Float32; 64] {
+    var results: [Float32; 64] = mem.filled(0.0)
+    for ordinal in UInt64(0)..64 {
+        results[ordinal] = shade(real[ordinal])
+    }
+    results
+}
+
+fn no_updates(real: [Float32; 64]) -> [Float32; 64] {
+    var results: [Float32; 64] = mem.filled(1.0)
+    for ordinal in UInt64(0)..0 {
+        results[ordinal] = shade(real[ordinal])
+    }
+    results
+}
+
+fn partial(real: [Float32; 64]) -> [Float32; 64] {
+    var results: [Float32; 64] = mem.filled(1.0)
+    for ordinal in UInt64(0)..32 {
+        results[ordinal] = shade(real[ordinal])
+    }
+    results
+}
+
+fn checked(real: [Float32; 64]) -> [Float32; 64] {
+    var results: [Float32; 64] = mem.filled(1.0)
+    for ordinal in UInt64(0)..64 {
+        results[ordinal] = Float32(UInt32(real[ordinal]))
+    }
+    results
+}
+
+fn observed(real: [Float32; 64]) -> [Float32; 64] {
+    var results: [Float32; 64] = mem.filled(1.0)
+    let prior = results[63]
+    for ordinal in UInt64(0)..64 {
+        results[ordinal] = shade(real[ordinal]) + prior
+    }
+    results
+}
+
+fn copy_finished(real: [Float32; 64], inout destination: mem.View[Float32]) {
+    let finished = produce(real)
+    for ordinal in UInt64(0)..64 {
+        destination[ordinal] = finished[ordinal]
+    }
+}
+
+fn shade_into(real: [Float32; 64], inout destination: mem.View[Float32]) {
+    for ordinal in UInt64(0)..64 {
+        destination[ordinal] = shade(real[ordinal])
+    }
+}
+
+fn main() -> UInt8 {
+    let axis: [Float32; 64] = mem.filled(2.0)
+    let qualified: @simd [Float32; 64] = axis
+    defer var both = mem.Vec.filled(128, Float32(1.0)).unwrap()
+    &both.split(
+        64,
+        inout [read qualified] |inout before: mem.View[Float32], inout after: mem.View[Float32]| {
+            copy_finished(qualified, &before)
+            shade_into(qualified, &after)
+        },
+    )
+    for ordinal in UInt64(0)..64 {
+        if both[ordinal] != both[64 + ordinal] || both[ordinal] != 4.25 {
+            return 1
+        }
+    }
+    let zero = no_updates(qualified)
+    let prefix = partial(qualified)
+    let converted = checked(qualified)
+    let observed_result = observed(qualified)
+    if zero[0] == 1.0 && zero[63] == 1.0 && prefix[31] == 4.25 && prefix[32] == 1.0 && converted[63] == 2.0 && observed_result[63] == 5.25 {
+        0
+    } else {
+        2
+    }
+}

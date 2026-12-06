@@ -3,6 +3,6 @@ fn convert(value: Int8) -> Float64 {
 }
 
 fn main() -> UInt8 {
-    let _answer = convert(-128)
+    let _ = convert(-128)
     0
 }

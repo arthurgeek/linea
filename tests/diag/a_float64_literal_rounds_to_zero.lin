@@ -1,5 +1,5 @@
 fn main() -> UInt8 {
     let tiny = 1e-400
-    let _unused = tiny
+    let _ = tiny
     0
 }

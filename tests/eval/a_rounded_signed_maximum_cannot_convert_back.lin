@@ -3,6 +3,6 @@ fn roundtrip(value: Int64) -> Int64 {
 }
 
 fn main() -> UInt8 {
-    let _answer = roundtrip(9223372036854775807)
+    let _ = roundtrip(9223372036854775807)
     0
 }

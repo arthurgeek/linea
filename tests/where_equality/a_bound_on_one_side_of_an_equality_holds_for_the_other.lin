@@ -1,7 +1,7 @@
 // `A.Item: Discardable` is written on one side of the equality, and the body
 // drops a `B.Item`: the two are one type, so the bound covers both.
-fn skip_one[A: Iterator, B: Iterator](inout _first: A, inout second: B) where B.Item == A.Item, A.Item: Discardable {
-    let _skipped = &second.next()
+fn skip_one[A: Iterator, B: Iterator](inout _: A, inout second: B) where B.Item == A.Item, A.Item: Discardable {
+    let _ = &second.next()
 }
 
 fn main() -> UInt8 {

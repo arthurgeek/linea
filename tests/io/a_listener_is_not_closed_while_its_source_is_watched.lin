@@ -10,7 +10,8 @@ struct Watching {
 }
 
 impl io.Pollable for Watching {
-    fn readiness(self: Self, _interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+    fn readiness(self: Self, interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+        let _ = borrow interest
         let ready: io.Readiness[net.Listener] = .Wait(copy(self.source))
         ready.within(self)
     }
@@ -26,7 +27,7 @@ fn main() -> UInt8 {
         Wait(source) => source,
     }
     var waiting: task.WaitSet[Watching] = task.WaitSet.open()
-    let _key = &waiting.readable(Watching { source }, |sink ready| ready).unwrap()
+    let _ = &waiting.readable(Watching { source }, |sink ready| ready).unwrap()
     listener.close().unwrap()
     waiting.close().finish().unwrap()
     0

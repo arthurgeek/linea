@@ -27,7 +27,7 @@ impl Lookup[UInt8] for Board {
     }
 }
 
-fn _either[C: Lookup[UInt64] + Lookup[UInt8]](sink v: C.Elem) -> C.Elem {
+pub fn either[C: Lookup[UInt64] + Lookup[UInt8]](sink v: C.Elem) -> C.Elem {
     v
 }
 

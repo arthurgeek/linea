@@ -19,12 +19,14 @@ struct K {
 impl Measure for K {
     type Item = Holder[K]
 
-    fn of(_x: Self) -> Self.Item {
+    fn of(x: Self) -> Self.Item {
+        let _ = borrow x
         .{ v = .{ v = .{ n = 1 } } }
     }
 }
 
-fn _keep(_h: Holder[K]) -> UInt8 {
+pub fn keep(h: Holder[K]) -> UInt8 {
+    let _ = borrow h
     1
 }
 

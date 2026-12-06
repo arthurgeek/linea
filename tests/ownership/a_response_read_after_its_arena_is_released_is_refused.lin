@@ -4,7 +4,8 @@
 import std.http
 import std.io
 
-fn greet[P: Allocator](inout _: (), request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn greet[P: Allocator](inout _: (), request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     let name = request.query().unwrap_or("stranger")
     http.text(request, "hello, {name}")
 }
@@ -20,7 +21,7 @@ fn main() -> UInt8 {
     exchange.release()
     match answered {
         Ok(response) => {
-            let _printed = io.println("{response.status().code()}")
+            match io.println("{response.status().code()}") { _ => {} }
             0
         },
         Err(_) => 1,

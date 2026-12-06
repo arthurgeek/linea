@@ -1,4 +1,5 @@
-fn probe[T = Location](_at: T = caller) -> UInt8 {
+fn probe[T = Location](at: T = caller) -> UInt8 {
+    let _ = borrow at
     0
 }
 

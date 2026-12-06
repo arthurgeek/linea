@@ -19,7 +19,7 @@ impl Measure for Account {
     }
 }
 
-fn weighed[T: Measure](_x: T) -> UInt8 {
+fn weighed[T: Measure](_: T) -> UInt8 {
     1
 }
 

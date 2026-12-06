@@ -2,7 +2,7 @@
 // instantiated twice and the two instantiations are two functions. What names
 // an instantiation has to say what it was made with, and an array's element
 // and length are the whole of what it is.
-fn eat[T](_x: T) -> UInt8 {
+fn eat[T](_: T) -> UInt8 {
     1
 }
 

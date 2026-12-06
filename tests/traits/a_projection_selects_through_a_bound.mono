@@ -1,11 +1,11 @@
 struct Leaf { n: UInt8 }
 
-struct Middle { _n: UInt8 }
+struct Middle { n_field: UInt8 }
 
-struct Top { _n: UInt8 }
+struct Top { n_field: UInt8 }
 
 fn ;main() -> UInt8 {
-    let t: Top = .{ _n = 1 }
+    let t: Top = .{ n_field = 1 }
     let l: Leaf = ;deep[Top](t)
     l.n
 }
@@ -14,10 +14,12 @@ fn ;deep[Top](o: Top) -> Leaf {
     Middle;;Inner.peek(Top;;Outer.mid(o))
 }
 
-fn Top;;Outer.mid(_self: Top) -> Middle {
-    .{ _n = 2 }
+fn Top;;Outer.mid(self: Top) -> Middle {
+    let _ = borrow self
+    .{ n_field = 2 }
 }
 
-fn Middle;;Inner.peek(sink _self: Middle) -> Leaf {
+fn Middle;;Inner.peek(sink self: Middle) -> Leaf {
+    let _ = borrow self
     .{ n = 5 }
 }

@@ -10,14 +10,14 @@ fn expect_initialization(reason: confined.OpenError) {
 
 fn main() -> UInt8 {
     match confined.try_open(1) {
-        Ok(_active) => panic("creation should fail"),
+        Ok(_) => panic("creation should fail"),
         Err(failure) => match failure {
             Empty(reason) => expect_creation(reason),
-            Closing(_, _, _closing) => panic("unexpected closing authority"),
+            Closing(_, _, _) => panic("unexpected closing authority"),
         },
     }
     let closing = match confined.try_open(2) {
-        Ok(_active) => panic("initialization should fail"),
+        Ok(_) => panic("initialization should fail"),
         Err(failure) => match failure {
             Closing(reason, code, closing) => {
                 expect_initialization(reason)
@@ -29,12 +29,12 @@ fn main() -> UInt8 {
             Empty(_) => panic("lost combined failure"),
         },
     }
-    match closing.retry() { Ok(_) => (), Err(_closing) => panic("partial cleanup retry failed") }
+    match closing.retry() { Ok(_) => (), Err(_) => panic("partial cleanup retry failed") }
     match confined.try_open(3) {
-        Ok(_active) => panic("initialization should fail after allocation"),
+        Ok(_) => panic("initialization should fail after allocation"),
         Err(failure) => match failure {
             Empty(reason) => expect_initialization(reason),
-            Closing(_, _, _closing) => panic("successful cleanup left authority"),
+            Closing(_, _, _) => panic("successful cleanup left authority"),
         },
     }
     let active = confined.open()
@@ -51,7 +51,7 @@ fn main() -> UInt8 {
         Err(_) => panic("recovered operation failed"),
     }
     let closing = match active.shutdown() { Err(closing) => closing, Ok(_) => panic("close should fail once") }
-    match closing.retry() { Ok(_) => (), Err(_closing) => panic("final retry failed") }
+    match closing.retry() { Ok(_) => (), Err(_) => panic("final retry failed") }
     if !confined.balanced() {
         panic("initialization failure leaked native state")
     }

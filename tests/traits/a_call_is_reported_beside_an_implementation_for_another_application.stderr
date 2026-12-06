@@ -1,8 +1,8 @@
 error[N-Undefined]: undefined name `Nope`
- --> tests/traits/a_call_is_reported_beside_an_implementation_for_another_application.lin:9:22
+ --> tests/traits/a_call_is_reported_beside_an_implementation_for_another_application.lin:9:21
   |
-9 |     fn from(sink _s: Nope) -> Self {
-  |                      ^^^^ no type with this name is declared here
+9 |     fn from(sink _: Nope) -> Self {
+  |                     ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
  --> tests/traits/a_call_is_reported_beside_an_implementation_for_another_application.lin:8:11
   |

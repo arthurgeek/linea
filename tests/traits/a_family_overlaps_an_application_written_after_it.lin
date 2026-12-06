@@ -10,7 +10,8 @@ trait Weigh {
 }
 
 impl[T] Weigh for Crate[T] {
-    fn weigh(_self: Self) -> UInt8 {
+    fn weigh(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }

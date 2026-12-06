@@ -9,6 +9,6 @@ fn twice(n: UInt8) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _kind = shapes.big()
+    let _ = shapes.big()
     twice(2) + figures.make().size
 }

@@ -12,7 +12,7 @@ struct Key {
     id: UInt8,
 }
 
-fn shown[S: Show](_s: S) -> UInt8 {
+fn shown[S: Show](_: S) -> UInt8 {
     5
 }
 

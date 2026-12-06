@@ -4,7 +4,8 @@ use counter.Counter
 
 // `Shareable` admits a value two tasks may read at once. A counter is read
 // through C, which has not said it allows that.
-fn read_from_any_task[T: Shareable](_value: T) -> UInt8 {
+fn read_from_any_task[T: Shareable](value: T) -> UInt8 {
+    let _ = borrow value
     0
 }
 

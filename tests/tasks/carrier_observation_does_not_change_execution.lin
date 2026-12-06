@@ -37,7 +37,7 @@ fn main() -> UInt8 {
     task.start(system_body, on: io.system()).unwrap().close()
     var simulation = io.Simulation.open(seed: 3).unwrap()
     let simulated = &simulation.run(
-        |inout _world| {
+        |inout _| {
             var none_seen = false
             let simulated_body = sink [inout none_seen] |sink me: Chan[End]| {
                 time.sleep(time.Duration.from_nanoseconds(0))

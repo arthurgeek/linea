@@ -281,7 +281,7 @@ impl[A: Allocator, T: Decode[A]] Decode[A] for Option[T] {
     }
 
     fn missing(allocator: A) -> Result[Self, DecodeError[A]] {
-        let _handle = copy(allocator)
+        let _ = copy(allocator)
         .Ok(.None)
     }
 }
@@ -783,7 +783,7 @@ impl Equivalent for JsonOwnedDecodeKey {}
 
 impl hash.Hash for JsonOwnedDecodeKey {
     fn hash(self: Self) -> UInt64 {
-        let _name = self.name.view()
+        let _ = self.name.view()
         // Distinct decoded names share a bucket search without comparing equal.
         1
     }

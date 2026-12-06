@@ -8,7 +8,8 @@ struct Word {
 }
 
 impl Display for Word {
-    fn fmt[W: Writer](_self: Word, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+    fn fmt[W: Writer](self: Word, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+        let _ = borrow self
         Writer.write_str(&w, "word")
     }
 }
@@ -24,7 +25,7 @@ fn make() -> Entry {
 
 fn main() -> UInt8 {
     let entry = make()
-    let _line = "{make().word} {entry.word}"
-    let _again = "{entry.word}"
+    let _ = "{make().word} {entry.word}"
+    let _ = "{entry.word}"
     entry.rank + entry.word.extra
 }

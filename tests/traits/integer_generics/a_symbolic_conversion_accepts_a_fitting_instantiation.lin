@@ -1,4 +1,4 @@
-fn converted[T: Integer](_type_witness: T) -> T {
+fn converted[T: Integer](_: T) -> T {
     T(256)
 }
 

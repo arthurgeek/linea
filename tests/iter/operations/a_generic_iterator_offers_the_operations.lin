@@ -4,13 +4,13 @@ import std.io
 
 // Weigh any iterator's items at two units each.
 fn weight[I: Iterator + Discardable](sink values: I) -> UInt64 where I.Item: Discardable {
-    values.map(|sink _value| UInt64(2)).fold(0, |sink total, sink units| total + units)
+    values.map(|sink _| UInt64(2)).fold(0, |sink total, sink units| total + units)
 }
 
 // Count the items of any iterator whose items may be dropped.
 fn count[I: Iterator + Discardable](sink values: I) -> UInt64 where I.Item: Discardable {
     var total: UInt64 = 0
-    for _value in values {
+    for _ in values {
         total += 1
     }
     total

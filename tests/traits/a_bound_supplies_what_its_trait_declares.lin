@@ -5,7 +5,7 @@ trait Lookup[I] {
     fn at(self: Self, i: I) -> Elem where carries(self, i)
 }
 
-fn reach[C: Lookup](_c: C) -> UInt8 {
+fn reach[C: Lookup](_: C) -> UInt8 {
     7
 }
 

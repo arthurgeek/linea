@@ -63,6 +63,111 @@ base; retain modified and untracked inputs or a complete source manifest for a
 dirty build. The executable and compiler hashes identify the measured artifacts.
 Keep the machine/OS description and timing conditions with the raw output.
 
+## Automatic CPU view traversal
+
+The view traversal probe measures a disjoint fill under automatic
+partitioning. It starts each run both inside and outside a fiber loop, with
+one, two, or four carriers. It allocates the view's storage before timing and
+checks every element after each sample. The CSV includes the actual number of
+ranges.
+
+```sh
+zig-out/bin/linea build -O3 bench/view_traversal.lin -o /tmp/linea-view-traversal
+/tmp/linea-view-traversal > /tmp/linea-view-traversal.csv
+```
+
+The one-shot task probe separates preparation, start and completion. Variant
+0 receives a `UInt64` over the session and joins. Variant 1 lends a result
+slot to the worker and reads it after the join. Both check the same result.
+The CSV gives cumulative nanoseconds at each boundary. Subtract consecutive
+columns per sample to obtain the time spent in each phase.
+
+```sh
+zig-out/bin/linea build -O3 bench/task_fork_phases.lin -o /tmp/linea-task-fork-phases
+/tmp/linea-task-fork-phases > /tmp/linea-task-fork-phases.csv
+```
+
+Both probes check their results with the production runtime. Build a
+separate binary with `--check-storage` when comparing allocator costs.
+The checking allocator protects pages around temporary buffers, which can
+dominate short task timings.
+
+`bench/view_granularity.lin` compares automatic traversal, cost-guided
+traversal and one, two, four, eight and twelve ranges per carrier on an
+eight-carrier loop. Cost-guided cases use exact estimates per element,
+per 64-element block, or per eighth of the view. A fourth case shifts the
+64-element estimates one eighth of the view backwards, moving the skewed
+workload's estimated heavy region to the end. Estimates are built
+before timing. Work
+0 uses one checksum update per element. Work 1 uses 24. Work 2 uses 128
+updates for the first eighth of the view and one for the rest. The CSV
+uses batch count zero when the planner chooses the range count. Each
+sample verifies the entire output against serial evaluation.
+
+```sh
+zig-out/bin/linea build -O3 bench/view_granularity.lin -o /tmp/linea-view-granularity
+/tmp/linea-view-granularity > /tmp/linea-view-granularity.csv
+```
+
+`bench/view_cut_quality.lin` compares the estimated peak range cost
+from the production planner with even splitting and exhaustive search.
+It covers all cost vectors over 0, 1 and 4 for four through eight units,
+two through four workers, and every feasible minimum range length. Each
+case verifies the number and extent of the ranges observed by the worker.
+It repeats each traversal with every estimate multiplied by `UInt64.max / 32`
+and checks that the worker ranges match and the estimated peak scales exactly.
+The CSV reports suboptimal plans and the largest gap above the exact
+optimum in estimate units.
+
+```sh
+zig-out/bin/linea build -O3 bench/view_cut_quality.lin -o /tmp/linea-view-cut-quality
+/tmp/linea-view-cut-quality > /tmp/linea-view-cut-quality.csv
+```
+
+## Deferred GPU maps
+
+Run `bench/gpu_deferred.lin` on a Vulkan device with the release compiler
+and production runtime. The CSV records alternating eager-dependent and
+deferred runs with the same resident input. Timing includes describing and
+submitting the chain and waiting for completion. The probe checks the length
+and every result bit after timing.
+
+```sh
+zig-out/bin/linea build -O3 bench/gpu_deferred.lin -o /tmp/linea-gpu-deferred
+/tmp/linea-gpu-deferred > /tmp/linea-gpu-deferred.csv
+```
+
+`bench/gpu_deferred_reduce.lin` runs the same prefix map and ordered
+reduction through three paths. The CSV records an eager dependent fused
+reduction as path 0, explicit dependent materialization as path 1, and
+deferred planning as path 2. Warmups include all three paths, so this
+compares warmed pipelines. The probe validates the scalar result after
+timing.
+
+`bench/gpu_deferred_join.lin` runs two branches of two maps each, then
+a matrix product with an epilogue and a final encoding map. The CSV uses
+path 0 for eager execution, 1 for a pending join and 2 for a deferred join.
+Timing starts with resident inputs and ends when the result is ready.
+All paths rotate through the same schedule. The probe verifies the shape
+and compares every result bit with an integer oracle after timing. Its
+inputs vary across rows, columns and the inner dimension.
+
+```sh
+zig-out/bin/linea build -O3 bench/gpu_deferred_join.lin -o /tmp/linea-gpu-deferred-join
+/tmp/linea-gpu-deferred-join > /tmp/linea-gpu-deferred-join.csv
+```
+
+`bench/gpu_deferred_cartesian.lin` maps two resident axes and feeds them to a
+Cartesian join and an encoding map. Path 0 runs the operations eagerly.
+Path 1 submits one deferred plan. The timings end at completion. Shape and
+bitwise agreement with an independent integer calculation are checked after
+each timed frame.
+
+```sh
+zig-out/bin/linea build -O3 bench/gpu_deferred_cartesian.lin -o /tmp/linea-gpu-deferred-cartesian
+/tmp/linea-gpu-deferred-cartesian > /tmp/linea-gpu-deferred-cartesian.csv
+```
+
 For a new run, `bench/capture.zig` records this provenance automatically
 from an explicit JSON build manifest. It runs the existing executable with the
 arguments after `--`, without a shell or any workload changes. All paths in the
@@ -174,3 +279,43 @@ linea test -O3 --deny-skips --filter GPU bench/execution_policies
 The first command needs a supported GPU for its GPU cases. Keep comparisons
 between matching policies and data-handling boundaries; changing granularity
 also changes scheduling and copy overhead.
+
+## Mandelbrot native SIMD control
+
+On AArch64, run the control from the Nix development shell after building
+the compiler and production runtime. The script builds in a temporary copy
+of the renderer module. It uses the same coordinate axes, palette,
+per-point analytic shortcuts, and separately rounded Float32 recurrence
+as the Linea renderer. The timing excludes coordinate preparation,
+framebuffer allocation, SDL upload and presentation. The benchmark turns
+off whole-viewport and periodic shortcuts for the matched comparison.
+
+```sh
+LINEA_RUNTIME="$PWD/zig-out/lib/liblinea_rt.a" bench/build_mandelbrot_neon.sh /tmp/linea-mandelbrot-neon
+/tmp/linea-mandelbrot-neon > /tmp/linea-mandelbrot-neon.csv
+```
+
+The ten paths rotate through each trial at all seven original viewports,
+from reset through the 2,400× boundary, interior and exterior. Each path
+uses 8 or 96 row ranges. The Linea paths use the renderer's task traversal
+and the shared scoped traversal, respectively, with the same row function.
+Each uses seven carriers and the caller. The native control also uses
+seven persistent threads and the caller, advancing one, two or four independent four-lane NEON packets
+per recurrence round. Every frame is checked against the serial renderer
+after timing.
+
+Pass `--direct` to include checked writes into the borrowed row view at
+both partition counts. The `direct` paths use dynamic bounds on every tile.
+The `fixed-direct` paths keep a static bound on full tiles and use the dynamic
+loop for the tail. At width 1920 the last tile contains 128 pixels. Both paths
+use the same scoped traversal and numerical function as the other Linea
+paths. Compare the emitted packet widths and checks before interpreting the
+timing as a measure of the tile copy.
+
+```sh
+/tmp/linea-mandelbrot-neon --direct > /tmp/linea-mandelbrot-direct.csv
+```
+
+Run `/tmp/linea-mandelbrot-neon --tail-check` to verify all paths on a
+1932-pixel row. That width exercises the eight- and four-pixel remainder
+paths in the four-packet control.

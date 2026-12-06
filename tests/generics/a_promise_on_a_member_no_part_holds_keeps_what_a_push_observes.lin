@@ -61,6 +61,6 @@ fn main() -> UInt8 {
     restock(&shelves, shelf_of(4))
     let length = UInt8(shelves.length())
     arena.release()
-    let _printed = io.println("shelves stocked: {length}")
+    match io.println("shelves stocked: {length}") { _ => {} }
     length
 }

@@ -287,20 +287,54 @@ counted branch while preserving dependencies between blocks.
 
 The emitter can advance two independent packets in a single divergent loop
 when the selected target width permits interleaving. The eligible call path
-has one divergent loop, and any other numerical helpers are non-iterating and
-non-failing. Acyclic wrappers pass independent activity masks into the paired
-callee. Each packet keeps its own lane activity, numerical snapshots and
+has one divergent loop. Other numerical helpers are non-iterating, and
+potentially failing checks run only after the iterative call returns.
+Acyclic wrappers pass independent activity masks into the paired callee. Each packet keeps its own lane activity, numerical snapshots and
 results. A common countdown is sufficient because every active packet charges
 one unit per step. The paired traversal admits immutable fixed-array reads
 and writes to fresh storage or a borrowed view. A borrowed destination
 uses the same whole-interval bounds, overflow and overlap guards before
-starting the paired traversal. A checked addition of an unchanged scalar
-parameter can shift a borrowed interval. The preheader reads the parameter
-slot and checks the shifted end before using the shifted base for packet
-addresses and overlap checks. Checked table reads gather under the lane bounds
+starting the paired traversal. A certified runtime bound caps the interval
+used for planning. At execution, the guarded count determines how many
+complete groups can run. The original scalar loop starts at the first
+uncommitted element, including when the interval is shorter than a group.
+A checked addition of an unchanged scalar parameter can shift a borrowed
+interval. The preheader reads the parameter slot and checks the shifted end
+before using the shifted base for packet addresses and overlap checks.
+Checked table reads gather under the lane bounds
 predicate. The traversal stages the group's writes until both packets complete
 and all active checks pass. A failed check or budget exhaustion replays the
-group from its first element in the original scalar traversal. The same planner-selected
+group from its first element in the original scalar traversal. The target
+planner receives a separate operation list when the paired proof eliminates
+a bounded conversion or comparison. The compiler uses that list only for a
+supported paired schedule. Static gathers account for their narrowed offset
+once, and an original offset used only by replaced addresses is omitted.
+For a complete private numerical array result, the emitter proves that the
+result slot is unobserved until the selected loop overwrites its full
+extent. Initializer removal requires a reusable callee proof that every
+reachable operation is non-failing and uses only scalar values and private
+storage. Its sole backward edge, if any, must advance the counter of a
+MIR-verified constant-bound index loop. Reads and writes through inline field
+projections use the same private frame-slot proof as SIMD observation analysis.
+The proof stops at an address loaded from a field. Conditional result slots share
+storage through the aggregate lifetime proof described in the MIR verifier
+section.
+
+A checked terminal copy into an exclusive view can use its proved contiguous
+prefix and replace the traversal with one guarded byte copy after production.
+The extent and descriptor overlap guards run before the copy. A complete
+transparent producer can receive the guarded view address through its ordinary
+result ABI when the destination also satisfies alignment and disjointness
+from the producer's incoming storage. The complete overwrite must be
+non-failing, and any skipped setup must be unable to fail or alter the
+array being copied. The emitter proves each producer once and shares the
+answer with its call sites. Setup and observation proofs use the same
+direct frame-slot origin. Skipped setup uses one constant-check rule in
+both lane functions and vector regions. The original traversal supplies
+ordered checks when a guard fails. Partial copies preserve all computation and checks in
+the original producer.
+
+The same planner-selected
 width applies to each of the two independent recurrences.
 When the paired leaf has an exact floating-point induction with a constant
 limit, the header guard and backedge prove how many steps can run. The
@@ -334,8 +368,10 @@ groups. Odd bounds use one step between activity checks.
 Other result expressions retain the masked exit blend. Paired leaves without
 a sufficient bound keep the countdown and ordered replay.
 Checked float-to-integer conversions use the same truncation bounds as scalar
-emission. The vector emitter substitutes zero for invalid operands before
-conversion and records failures only for active lanes. A failing packet
+emission. Scalar emission branches once on the ordered range and classifies
+NaNs only on failure, keeping the distinct trap reasons. The vector emitter
+substitutes zero for invalid operands before conversion and records failures
+only for active lanes. A failing packet
 replays scalar execution to report the first NaN or out-of-range conversion.
 
 The retained type pool records the canonical `std.num.Matrix` declaration.
@@ -910,8 +946,10 @@ locals nest inside it, so editor queries see the same names resolution uses.
 
 A re-export binds the original declaration, so following a chain of re-exports
 costs no more than following one alias, and visibility is checked at each `use`.
-Unused bindings are reported by the resolver ([N-Unused], [M-Unused]) with two
-deferrals. A `use` that binds a trait is never reported, because methods reach
+The loader records whether the primary root includes all of its sources.
+The resolver uses that fact to check internal declarations for disuse, since a
+partial load may omit a sibling caller. It reports unused bindings
+([N-Unused], [M-Unused]) with two deferrals. A `use` that binds a trait is never reported, because methods reach
 the trait without naming it and which calls did is the checker's answer, made
 after this pass. A function or import named only by postfix calls is left to the
 checker (`reportDeferredUnused`), which knows whether each call reached an
@@ -2316,6 +2354,14 @@ handle scalar values. Aggregate moves copy into independent destination
 storage. The library decides
 which slots are live and when ownership moves between them.
 
+The vector's release walk asks a private typed primitive about the exact
+function value selected for `Release.release`. Lowering recognizes a directly
+named empty body with a plain parameter and an element stride divisible by
+its alignment. The library still takes and checks the highest slot when the
+range is nonempty. Every remaining offset is smaller and aligned, so the
+range needs no further checks or release calls in that case. Unknown and
+effectful releasers keep the reverse-order walk.
+
 A lending walk evaluates its head once. Its traversal initializer receives
 that value through the resolver's recorded receiver binding under the selected
 implementation's type substitution. The same evaluated head roots subsequent
@@ -2383,9 +2429,26 @@ multiplicity, immediate dominators and dominator-tree intervals for one checked
 MIR function. Storage verification consumes those facts while keeping its entity
 state and join trails local; lane and region consumers use the same producer.
 Public queries use `BlockId`, report a located cycle edge, and define dominance
-only for reachable blocks. An acyclic reachable reverse postorder is a topological
-order. The extraction preserves the existing semidominator algorithm and ordering;
-its retained and construction storage is sized by the function's blocks and edges.
+only for reachable blocks. MIR local values, SIMD admission and GPU range
+propagation use the same reachable backward-edge query. An acyclic reachable
+reverse postorder is a topological order. A transpose walk in reverse postorder gives topological ranks of strongly
+connected components in one pass over the function's blocks and edges. Aggregate
+slot coalescing first requires direct source initializers and a transfer
+that dominates every destination observation. These ranks show which
+initializers can run after the transfer. A recurring initializer must lead
+straight to the transfer without intervening effects. In that case each
+destination borrow must go into a private closure environment with one use
+by a non-foreign inout call in the same block. The call returns Unit and
+has no retention contract. This proof relies on ownership checking the
+callee and the calls it makes. A store into an object that can outlive
+the call requires the corresponding retention contract, including a store
+through another inout argument or through a call that retains its input.
+Ownership rejects a capture that escapes through a task or another object.
+MIR verification checks the lowered call signature and storage roles.
+The coalescer can therefore end the borrow at the call's return even when
+the callee mutates its private environment or has several paths.
+The use index visits each operand once. Control-flow storage is sized by the
+function's blocks and edges.
 
 Function-local verification uses one reusable scratch arena, reset after each
 function description and body. Its retained capacity follows the largest body
@@ -2747,6 +2810,19 @@ type and transfer, then omits the temporary and move. Initializing and
 replacing an existing place use different paths so a call can still read the
 old value of a place being replaced.
 
+A counted SIMD producer can use the fresh ABI result buffer as its private
+array slot. The admitted region must overwrite the complete layout from
+index zero, with one unguarded unit-stride store per iteration and no replay
+or checked effects. Its normal exit must dominate each return of the slot.
+Only the proved store, a fresh initialization transfer, and the return may
+use the slot address. Emission binds the slot pointer to the ABI result
+buffer and omits the final copy. Before removing an initializer call, the
+emitter also proves that its reachable operations are non-failing and use
+only scalar inputs and private frame storage. A cyclic initializer requires
+a verified counted loop. The verifier and emitter share the check that the
+counter update immediately precedes the jump into the loop header. A
+borrowed output still has its own extent and alias checks before SIMD writes.
+
 `storage_addr` shares the raw-access address renderer: the verified integer
 base becomes a pointer, and a non-inbounds byte GEP applies the verified offset.
 This retains pointer provenance without promising non-overlap or no-wrap and
@@ -2767,6 +2843,14 @@ scalar emission, an earlier unsigned element-index check and a checked byte
 extent imply the offset, element end and final byte-bound checks when all
 three use the same index, length and constant stride in one block. The
 emitter retains the earlier guards and the alignment check.
+
+The offset and end overflow checks can also share the unsigned index limit
+`(UInt64.max - width) / stride` when their source locations match and only
+pure operations intervene. When width equals a power-of-two stride and the
+byte length is already available, a matching storage check admits only
+`index < length / stride`. That proves both the bounds and the arithmetic.
+The failure path uses the unsigned limit to report overflow before a storage
+bounds failure. The live-index and alignment checks and the MIR witnesses remain.
 
 A callback an `extern` takes lowers to `foreign_function_addr`, the address of
 a C-callable entry to one concrete function; the verifier refuses the value
@@ -2811,7 +2895,10 @@ matrix entry selected by those primitives. Admission traverses each root's call
 graph with sparse function records, function-sized block reachability maps and
 an explicit stack. It refuses recursion and operations outside the scalar
 profile. Device bodies admit Float32 and Bool values, local mutation, arithmetic,
-comparisons, branches, loops, returns and direct calls. Local fixed Float32
+comparisons, branches, loops, returns and direct calls. Float32-to-UInt32
+and UInt32-to-Float32 bit reinterpretations retain the existing i32 encoding.
+Internal scalar arguments, results and comparisons can carry those UInt32
+values. Local fixed Float32
 arrays and certified fixed matrices use Function-storage word memrefs. Internal
 helpers accept independent copies of numeric aggregate arguments and write
 aggregate results into caller-owned buffers. Admission checks the convention
@@ -2823,6 +2910,10 @@ alignment and containment for the width its instruction reads or writes. Each
 copy proves those facts at both ends for its full width, including copies into
 caller argument and return buffers. Within one allocation the byte ranges must
 be disjoint or designate the same fixed starting address.
+
+Host transfer proofs and GPU admission share checked integer endpoint and
+comparison arithmetic in `backend/integer_intervals.zig`. Each pass
+chooses its proof width and checks the result against the target representation.
 
 `backend/gpu_ranges.zig` derives integer intervals from the existing MIR and its
 verified generated-loop witnesses. Only exactly representable values use device
@@ -2842,29 +2933,185 @@ table and selectors return zero for a missing entry; the library maps that to
 `GpuError.UnsupportedFunction` without changing source acceptance or running a
 CPU fallback.
 
-Float32 values travel as raw `i32` bits and Boolean registers as `i1`. Local
-slots use Function-storage memrefs; Boolean slots use `i32`, encoded and decoded
-at their stores and loads. The production `gpu/float32.mlir` functions implement
-arithmetic and comparisons with integer32 and Boolean operations only, retaining
-binary32 rounding, subnormals and canonical computed NaNs. Copies and transfers
-retain bits and negation flips the sign bit. Matrix products call strict
-multiply and add separately. Reduction uses the fixed strided/halving order
-specified in the language definition, with explicit absent-lane state.
+Device buffer transfers and launch wrappers carry raw `i32` bits. A
+binary body returning UInt32 has its own certified selector and a zip-only
+image. Its return travels directly through the same four-byte storage
+boundary. Float32-result images also supply the reduction and uniform
+entries. Qualified
+native images use `f32` for ordinary Float32 function parameters, results,
+local variables and private aggregate elements. Native, guarded and replay
+arithmetic helpers also accept Float32 operands and return Float32 numerical
+results. They use integer bits to classify values, repair the product sign
+or call the exact software implementation. Local slots use Function-storage
+memrefs. Boolean registers use `i1` and their slots use `i32`, encoded and
+decoded at stores and loads.
 
-Whole-array Float32 arithmetic uses ordinary scalar MIR and the same word
+Every admitted kernel has a portable image with raw-word working values and
+the integer binary32 reference in `gpu/float32.mlir`. Kernels with addition,
+subtraction, multiplication or comparisons also get two device-specific
+arithmetic profiles from `gpu/arithmetic.zig`. Both request Float32
+round-to-nearest-even and signed-zero, infinity and NaN preservation at every
+entry point. The full native profile also requires denormal preservation.
+
+The guarded profile checks operand magnitudes in their original bit
+representation. For example, an addition with a sufficiently large operand
+cannot produce a subnormal through cancellation, and flushing a subnormal
+second operand cannot change its rounded result. Two adjacent small normals
+can subtract to a subnormal and take the software path. A known operand may
+establish the guard during emission. Arithmetic requests separate rounding
+with `NoContraction`. The shared floating-point representation analysis
+tracks which computed NaN bits and zero signs can reach returns, calls,
+bitcasts or addressable storage. It follows negation and stores to observed
+scalar slots. SIMD uses the same operand rules with its reaching snapshots.
+Ordinary emission uses the same walk with calls treated as ABI boundaries.
+Addition, subtraction and multiplication can propagate a zero sign, and division can
+turn a zero sign into an infinity sign. Native helpers omit NaN canonicalization
+or multiplication sign repair when their respective bits are unobservable.
+A forward walk over private scalar slots also proves some products' signs
+from identical operands or known operand sign bits. This proof includes
+positive and negative zero and does not depend on a successful replay guard.
+Legacy native images set a proven sign with a bit operation. The strict FMA
+image uses a positive-zero addend when the product has a proven positive sign.
+It rounds that product once and yields positive zero when the product rounds
+to zero. NaN canonicalization and denormal checks follow the same rules in
+each image.
+The integer reference normalizes significands with a highest-set-bit
+instruction. Subtracting its index from 31 gives the leading-zero count,
+including 32 when the input is zero and the instruction returns −1.
+Before multiplying significands, it can return signed zero when the
+sum of effective biased exponents is at most 102. Each finite operand
+is strictly below the next power of two, so the bound proves a product
+below half the smallest subnormal. Infinity and NaN encodings cannot
+pass the bound.
+For addition with two zero exponent fields, the reference adds signed
+integer counts of the smallest subnormal. The absolute sum is below
+2²⁴, so its count is also the Float32 magnitude encoding, including
+a carry into the first normal exponent. The sign bit preserves
+negative zero when both inputs are negative zero. Subtraction uses
+the same path after changing the second operand's sign.
+General division uses the reference because Vulkan permits a larger error than
+correctly rounded binary32 division. Division by a signed power of two with a
+normal, exact reciprocal uses strict multiplication. Both operations round the
+same exact result once. Guarded profiles use the reciprocal's exponent to qualify
+the multiplication and preserve subnormal results through the exact path.
+Copies and transfers retain bits and
+negation flips the sign bit. Matrix products call strict multiply and add
+separately. In native profiles their accumulator is Float32, with NaN
+canonicalization at the final storage write. The accumulator starts at
+positive zero. Binary32 addition rounded to nearest-even can produce
+negative zero only when both operands are negative zero. Any nonzero exact
+sum has magnitude at least one subnormal unit. The accumulator therefore
+cannot distinguish the signs of zero products, and native multiplication
+omits zero-sign repair in this kernel. The guarded matrix image also
+carries an input classifier and a four-output tiled entry. A product of
+two finite nonzero values with magnitudes at least 2^-50 rounds to a
+multiple of 2^-123. The ordered sum stays on that grid, so neither the
+products nor the sums can be subnormal. The classifier checks both
+input extents for that operand bound before the tiled entry uses native
+arithmetic. Strict explicit FMA support, aligned output tiles and device
+dispatch limits establish legality. The runtime's execution planner
+measures profitability by device, pipeline and shape. Separate classifier
+evidence follows the exact input generations. A write or reuse invalidates
+that evidence while leaving the shape's measurements available.
+
+The classified submission initializes indirect arguments for the tiled
+grid and disables the ordinary grid. Rejecting workgroups disable the
+tiled grid and enable the ordinary one. All rejecting workgroups write
+the same arguments atomically. A compute-to-indirect memory barrier
+makes the writes visible to both recorded dispatches. The classifier
+uses the submission's private argument buffer at the ordinary output
+binding. Both matrix entries use the real output binding. Input and
+output pins, the argument buffer, and all pipeline references survive
+until the one fence settles. If classification selects the ordinary entry,
+the runtime observes the private dispatch arguments after the fence and
+records the ordinary choice for those inputs. The ordinary matrix path also
+serves unsupported devices and shapes.
+
+Reduction uses the fixed strided and halving order specified in the
+language definition. The native fold loads four successive words of
+each lane into a register value before making the same ordered callback
+calls. A scalar tail handles partial packets. At width w the smallest
+source index in lane i's right subtree is i+w. The input length determines
+its presence, and a nonempty right subtree implies a nonempty left
+sibling. The tree keeps its synchronization and skips absent inputs
+without a shared presence array or a synthetic identity.
+
+Fixed Float32 and UInt32 arrays use the same private aggregate ABI. A buffer's
+element type determines its device memref type. Address proofs check that a
+load, store or copy uses that element representation and remains aligned and
+within the originating buffer. The range proof can encode an exact UInt32 to
+UInt64 conversion in one device word, including when a subsequent bounded
+operation uses it as an array index.
+
+Dense, nonempty UInt32 array constants use their verified MIR static layout
+as a module-scope SPIR-V initializer. The emitter writes each referenced static
+once per image, and a checked lookup addresses it directly. An aggregate read
+by value still copies into function storage. The address proof excludes
+writes into the static even though its SPIR-V storage class is Private.
+
+Bounded Float32 induction uses the same natural-loop proof for guarded
+replay and checked GPU integer conversion. SIMD and GPU share the exact
+count interval and the representation check for integer storage of a
+counter initializer. Each reached device return contributes an exact count
+interval or makes the function's summary unknown. The GPU index analysis
+carries a proved conversion into later integer checks while the source
+result type remains UInt32 or UInt64.
+
+An invocation with a set replay mask substitutes the proved minimum
+before a speculative Float32-to-integer conversion. The unchanged-mask
+path already satisfies the interval proof. Both cases give an integer
+in that interval, including when a failed comparison takes a different
+branch or leaves a loop early. This keeps all dependent arithmetic,
+including nonzero divisor proofs and static table offsets, inside their
+proved domains before exact replay can replace the discarded result.
+
+The strict Float64 image uses Float64 SSA for the ordinary callable and
+aligns its storage elements to eight bytes. Numerical submission requires
+native Float64 with rounding-to-nearest-even, denormal preservation and
+signed-zero, infinity and NaN preservation. Addition,
+subtraction and multiplication set `NoContraction` and canonicalize
+computed NaNs. Homogeneous mapping, ordered reduction and matrix
+multiplication use native Float64 storage when their callables can execute
+without Int64. A native reduction seed occupies bytes 8–15 of the push
+constants. Division calls the Int64 quotient helper, which rounds binary64
+significands exactly, including subnormal results. Division and bit-exact
+negation require Int64. Mixed conversions request identical denormal and
+rounding modes for both widths, so they also work when the device couples
+those modes. Both widths must support the requested modes independently
+of the advertised independence level. The device tensor
+interface reports unavailable capability before dispatch on an
+incompatible device, and typed transfers can still preserve all input bits.
+
+Whole-array Float32 arithmetic uses ordinary scalar MIR and the same private
 storage and aggregate call ABI. Device admission checks the generated counted
 loop and its index witnesses, scalar operations, and the source and destination
 extents. Each loop writes independent elements using the strict Float32
 helpers. Negation flips each element's sign bit. The device selects its own
 execution profile. Other lane types and remainder remain outside this profile.
-Ordinary UInt64 loops without generated-loop witnesses, including the current
-`mem.filled` expansion, remain unsupported.
+The compiler-generated `mem.filled` loop carries the same counted-loop
+witness. Ordinary UInt64 loops without a witness remain unsupported.
 
 Source device functions are `func.func` with ordinary `cf` control flow and
 memref locals, staged with SPIR-V helpers, globals and wrappers in a private
 `gpu.module`. Map, reduction and matrix wrappers keep the runtime entry
 conventions; their calls to source device bodies are converted with the bodies.
 The emitter allocates through its caller and runs no subprocesses.
+
+The runtime plans independent output invocations against the device's dispatch
+limits. Elementwise images provide 32-, 64-, and 128-thread entry points
+that call the same numerical body with the same arithmetic modes.
+The runtime admits only widths and grids the device can launch. It times
+legal widths on requested work and caches the faster median for each
+concrete pipeline and dispatch shape. The shared runtime execution policy
+controls exploration, retry and resampling. Overlap discards the sample. Reduction and matrix entries encode the fixed size their
+algorithms require.
+
+A dispatch uses one row of workgroups when the work fits on the X axis
+and a compact two-dimensional grid otherwise. The wrapper receives its
+own width for flattening, reconstructs the original UInt32 indices and
+skips padding. The plan bounds the padded grid so those indices cannot
+wrap. The descriptor records whether its wrapper supports that grid and
+which images carry the elementwise width variants.
 
 `src/driver/gpu.zig` owns source/intermediate files and validated image buffers.
 `toolchain.gpuStructuredImage` lifts `cf` to SCF, canonicalizes, converts functions
@@ -2877,15 +3124,124 @@ arithmetic helpers are private, so nested DCE removes helpers unreachable from
 the entry point. Top-level symbol DCE removes the private staging module.
 Translation serializes the
 root SPIR-V module and `spirv-val` validates it for Vulkan 1.1 before its bytes
-are handed to CPU emission. Every tool invocation belongs to toolchain code;
-failed builds retain their inputs for diagnosis.
+are handed to CPU emission. While the MLIR serializer lacks the required
+extension encodings, a byte-level finalization step can also produce an image
+using `SPV_KHR_float_controls2` and `SPV_KHR_fma` from each validated native
+arithmetic image. It uses one explicit correctly rounded FMA per source
+addition, subtraction or multiplication. It keeps nearest-even rounding,
+denormal modes and existing guards, and disallows contraction and
+reassociation with an empty fast-math mask. The driver validates that image too.
+Every tool invocation belongs to toolchain code, and failed builds retain their
+inputs for diagnosis.
 
-The host embeds 24-byte immutable descriptors containing image address, byte
-length and kind. The runtime uses storage bindings input/left 0, output 1 and
-right 2, a 16-byte push-constant range and local size 64. Map uses the count
+Guarded unary, uniform and binary maps can accumulate arithmetic proofs across
+an entire scalar invocation. The emitter admits this form when every reachable
+helper is pure scalar code and each cyclic helper has a single header that can
+take an existing loop exit. Native operations accumulate failures in an
+invocation-local integer mask. Each verified header exits if the mask is
+nonzero, so a value computed outside the proof cannot enter an unbounded
+loop. A nonzero mask discards the result and reexecutes the original
+arguments through the individually guarded implementation. Reduction continues
+to use the original binary body.
+
+An admitted replay loop can store a Float32 counter in an integer slot.
+The proof requires a private scalar initialized once to a nonnegative exact
+integer, a fresh header load compared with an exact limit no greater than
+2²⁴, and a single `+1` update under the true bound. The comparison and
+increment then use integers. Float32 reads, including the returned value,
+are rebuilt exactly from the slot. A negative-zero initializer retains its
+original representation. Exact replay still executes the source operations.
+
+An admitted counted replay helper can select one specialized version when
+two or more guarded sums or differences in its natural loop read unchanged
+Float32 parameters. The dispatch checks the same sufficient exponent
+predicate that the guarded arithmetic already uses. The qualified version
+then uses native additive operations with those operands and keeps the
+rest of the replay machinery. The generic version runs whenever any
+entry predicate fails. Short counted loops retain a single version.
+
+A stronger predicate can qualify unchanged addends with magnitude at
+least 2⁻²⁶. A nonzero finite sum with such an addend has magnitude at
+least 2⁻⁵⁰, the minimum spacing near cancellation. A private Float32 slot
+can carry a magnitude bound across a control-flow join only when every
+store, including initialization, proves it. The analysis uses constant
+stores and additions or subtractions with qualified parameters to
+establish these bounds. Products propagate the sum of operand exponents.
+A sum or difference is safe when both operands are zero or have sufficient
+spacing to prevent subnormal cancellation. The stronger entry predicate
+is used only when it removes additional guards from the counted loop.
+The generic guarded path and exact replay remain available.
+
+When every operation in the stronger qualified body leaves the replay
+mask unchanged, its dispatch checks the mask before entering that
+body. The qualified loop then needs only its ordinary condition.
+Mask effects use the same arithmetic admission used by emission, and
+the acyclic call graph is visited in callee-first order. A qualified
+body with a potentially mask-writing operation or callee keeps the
+header check. The generic path still polls at its original header,
+including when entered with a mask already set. The invocation wrapper
+continues to reject every speculative result with a set mask.
+
+Speculative multiplication can reuse a previous magnitude check along a
+path with a single incoming edge. The analysis ties repeated loads to the
+current local value and restores facts before following a sibling edge.
+If only one operand has an established bound, the existing one-operand
+guard checks the other at the generic multiplication threshold.
+Multiplication by `1.0` or `-1.0` preserves the operand bits or flips the
+sign bit, with canonicalization where the NaN representation is observable.
+It accepts subnormals and establishes no new magnitude bound for replay.
+Float32 representation demands cross direct calls in a complete device image.
+An observed parameter propagates its demand to the corresponding argument at
+every call site. An observed call result propagates to the callee's returns.
+One shared body takes the strongest demand from its callers. The entry result,
+bit observations and addressed slots retain their representation guarantees.
+An inspection projection can omit called bodies, so it treats call and return
+boundaries conservatively.
+Joins and loop headers retain proven bounds on private slots and start with
+fresh path facts. A checked multiplication
+establishes a normal-or-zero result or a nonfinite result. Multiplication
+by a literal of magnitude at least one also retains the operand's lower
+bound. These facts hold while the exact flag is true. A failed earlier
+check still triggers the same exact replay.
+
+A bounded scalar entry can also prove a complete invocation on a
+Float32 lattice. One magnitude check on each entry operand establishes
+the initial lattice and a lower bound on nonzero finite values.
+Constants, private slots, joins and acyclic scalar callees propagate
+both facts. Multiplication combines the operand spacings and
+magnitude bounds. Addition and subtraction use the finer operand
+spacing to allow for cancellation. The counter update must dominate
+every backedge before the analysis uses the iteration limit.
+The analysis has a fixed work budget and requires every floating
+operation to exclude subnormal effects. A successful proof emits a
+native body reached by the entry check. Other input lanes take the
+existing guarded and exact paths.
+
+The entry proof also tracks whether an observable arithmetic result can
+be NaN. A finite literal added to a known non-NaN value cannot produce
+NaN, even if the other value is infinite. The proof merges all visits to
+an instruction, including calls to a shared helper and loop iterations.
+Only a native entry-qualified operation proved on every visit can omit
+its canonicalization. Signed-zero handling follows the same representation
+demands as in the guarded and exact paths.
+
+The host embeds immutable kernel descriptors. Each has the portable image
+address, length and operation kind. A tagged kind adds two address/length
+pairs for the guarded and full native images. On device creation the runtime
+queries Vulkan float-control properties (core in 1.2, or the enabled
+`VK_KHR_shader_float_controls` extension on 1.1). A further descriptor flag
+adds the corresponding FMA image pair. The runtime enables both extensions
+and checks for FloatControls2 and correctly rounded Float32 FMA before it can
+prefer those images. Submission chooses a compatible image before the pipeline
+lookup. The runtime uses storage bindings input/left 0, output 1 and
+right 2 and a 16-byte push-constant range. Map uses the count
 word; binary images also expose uniform-map and zip entry points. Uniform map
 uses count and uniform bits; zip uses count and right binding 2; reduction uses
-count and initial bits; matrix multiplication uses output
+count and initial bits. A word outer map passes width and height. Its
+rectangular dispatch reads the two axes independently and writes in row-major
+order. If the rectangle exceeds device workgroup-count limits, the same
+body runs under linear dispatch and derives the two indices from the
+invocation offset. Matrix multiplication uses output
 count, rows, inner dimension and columns. Runtime validation checks kind,
 extents, dimensions, overflow and common device ownership before dispatch.
 Only successful constructor outputs become owned handles, apart from a valid
@@ -2894,17 +3250,208 @@ partial pipeline returned on pipeline-creation failure, which is also released.
 Each device caches up to eight compute pipelines and their descriptor and
 pipeline layouts. The key consists of the SPIR-V bytes and entry point.
 Each submission retains its pipeline through completion, so replacing a
-cache entry leaves in-flight work valid. Descriptor sets, commands and
-fences belong to individual submissions.
+cache entry leaves in-flight work valid. A device can keep two completed
+single-set recordings, each with its descriptor pool, command pool and
+fence. Each idle recording retains its pipeline layout and holds no buffer
+pins. A submission can take the entry for its exact pipeline exclusively,
+reset the fence, record its commands, and update every storage binding.
+Completion keeps one recording per pipeline and evicts the oldest idle
+entry when both slots are occupied. Classified matrix dispatches use
+their own two-set recordings.
+
+The device keeps eight matrix timing records keyed by concrete pipeline
+and shape. A legal aligned output can start on the regular recording,
+then warm and time both recordings on real requests. Regular calibration
+samples use pinned input bytes to establish a comparable input range.
+One compiler constant supplies the magnitude bound in both the shader
+and the host descriptor. Every classified recording runs the device
+classifier before its indirect launch. Only accepted classifications
+contribute tiled samples. Matrix epilogues use the same classifier and
+tiled traversal as an unmapped product when all three buffers use four-byte
+elements. The epilogue receives the fully rounded and canonicalized dot
+product before storage. A ready recommendation can guide a request
+that starts with other work active. Its timing and operand evidence
+are left untouched. An observation from an isolated start can still
+publish evidence after overlap if both operand generations remain
+current. A competing write invalidates the generation when it reserves
+the buffer, before queue order is established.
+
+Matrix, elementwise and deferred planning use the same preparation policy.
+A cold candidate can warm up when ordinary requests have funded its setup
+and the recent ordinary interval could recover that cost within one
+calibration window. The estimate is charged to the budget when the trial
+starts. Other candidates can train as their own costs permit. Calibration
+takes one warmup and three usable samples per explored candidate. While a
+cold rival waits, the planner keeps a calibrated incumbent and periodically
+checks its speed and the ordinary budget. Budgeted alternative probes also
+detect when a rival becomes faster. Preparation failures before submission
+retry the ordinary recording and back off the failing candidate for a
+bounded number of eligible requests. Timing samples still require isolated
+execution.
+
+Deferred timing history follows the admitted stage sequence, shader identities
+and shapes. Right operands, uniform values and reduction seeds are bound for
+each request. A stream can develop a timing history while changing these
+values, and periodic candidate measurements account for changes in their
+execution cost.
+
+A separate cache keeps up to sixteen input-generation pairs. Classifier
+rejections dispatch regular execution for those generations, and host
+writes, device writes and storage reuse advance the generation. Repeated
+rejections space fresh-input probes farther apart. An accepted probe
+restores the ordinary sampling interval. Calibration scans run only on
+isolated regular samples while the device reference lock excludes new
+reservations and host access.
+
+Each device can retain one idle tensor job output allocation up to 32 MiB.
+A new job can take an exact-size allocation from that slot. Its result stays
+private until dispatch succeeds and fully writes it. Live outputs and pending
+submissions keep their own references, so only the last release can return
+storage to the slot. Cached storage holds no device reference and is destroyed
+on device close. A fresh device allocation first discards any unmatched idle
+output. Arena-backed jobs retain the arena's own allocation and lifetime rules.
+
+Typed tensor storage keeps the result element in its type after submission.
+The library's sealed element capability selects the matching compiler image
+and admits only storage representations that can be copied into a typed
+object without an invalid bit pattern. A prepared elementwise pipeline
+holds observations of its inputs and one certified callable; it has no
+output allocation or pending native state. Completion consumes the
+plan, produces the final tensor in the left input's allocation domain
+and validates its shape. A named function or captureless lambda can compose
+ordinary numerical functions over its input elements. Instance discovery
+resolves the calls to concrete functions, and the backend admits the entire
+call graph as one body. Its intermediate values remain local to each invocation.
+A reusable elementwise computation stores the certified image identity.
+Each binding establishes fresh observations without changing that identity.
+
+A pending operation owns its unpublished output and the submission. A
+dependent map, zip, mapped reduction or matrix product consumes that
+pending value, reserves output in the same allocation domain and queues a
+read of the earlier output on the same device. It can change the element
+type while retaining that allocation domain. A reduction changes the rank
+to zero. Matrix products keep their classified and ordinary recording
+choices. The next dispatch's compute barrier makes the predecessor's
+writes visible.
+The submission retains its predecessor and settles the predecessor's
+status before publishing the result. Earlier failures propagate even
+when the successor's fence reports success. An empty dependent map settles the dependency without
+recording a device dispatch.
+Joining two pending inputs consumes distinct submission chains. The runtime
+checks each input's result generation before reserving the writes. The left
+chain supplies the result domain and can hand off its existing worker. The
+right chain retains its own worker, so the join can observe its terminal
+status without creating a third completion worker for two live inputs.
+
+Tensor download allocates its owned host snapshot in the runtime. The
+runtime copies the mapped range before handing the allocation to the
+library, which settles it through the ordinary system allocator. A failed
+read releases the unpublished allocation. This permits uninitialized
+allocation in the production runtime while the checking allocator still
+tracks the extent.
+
+A byte download into an exclusively lent vector reuses its backing storage
+when capacity suffices. The runtime excludes concurrent device use and
+invalidates the mapped source before writing. A refusal leaves every
+destination byte untouched. The vector publishes its new length only after
+the copy succeeds. When the existing vector is too small, the runtime fills
+a new owned snapshot before the library replaces and releases the old one.
 
 The C runtime retains the device through buffers and buffers through submissions,
 including repeated references when matrix operands alias. Queue submission is
-externally synchronized. A detached native completion thread waits for a fence;
-callers use the existing park and fiber machinery, so a pending GPU wait does not
-occupy a carrier. Failure paths release acquired resources exactly once and
-never destroy a resource still referenced by pending commands. `std.tensor`
-owns rank, shapes and completed-value operations; sequential CPU and GPU storage
-implement the same storage trait. The GPU adapter waits directly in the calling
+externally synchronized. An independent submission acquires a detached
+native fence waiter. A successfully queued dependent submission can take
+over its predecessor's waiter and continue the chain with that same worker.
+A pending zip or matrix product can consume two independent predecessors.
+It settles its own fence and both predecessors before publishing a result.
+A device can keep one idle waiter and wakes it when it has a job or when the
+device closes. Callers use the existing park and fiber machinery, so a
+pending GPU wait does not occupy a carrier. Failure paths release acquired
+resources exactly once and retain resources referenced by pending commands.
+Admission bounds the number of native submissions per device and dependency
+chain. It admits the oldest eligible waiter first. A chain at its limit
+leaves other callers eligible, and independent work can use reserved slots.
+The runtime tracks shared and reserved credits separately so independent
+work in reserved slots cannot delay admission when shared capacity returns.
+A deferred plan builds an
+ordered list of admitted stage descriptions on the host. It can begin with
+an input observation alone. A phantom type distinguishes that empty
+description from a submittable plan, and each appended stage yields the
+submittable type. At submission the
+runtime can record several stages behind one fence. Each stage has a separate
+descriptor set, and compute barriers order reads and writes to two alternating
+private ranges. The final dispatch writes directly to a nonempty result.
+If the final logical stage yields an empty result, the last dispatch still
+writes to a private range sized for its own output. The scratch budget can
+split the batch at the last stage with a nonempty output. After successful
+settlement and recording teardown, the device can retain two
+private scratch buffers for reuse. Idle buffers hold no device reference.
+Active and idle scratch share one budget charged at their actual Vulkan
+allocation sizes. The runtime evicts idle scratch before comparing the
+requested Vulkan allocation with the batch's own charge. An ordinary plan
+that can fit once another batch retires drops its partial reservation and
+parks until retirement or device loss. Older ordinary waiters get the
+first attempt at returned scratch so a stream of smaller batches cannot
+overtake a blocked reservation. Work requiring no scratch continues, and
+optional plans can use their ordinary recording instead of waiting. If the requested allocations exceed the batch
+budget, the runtime retries before the last logical stage that grew either
+scratch range. All longer prefixes require the same rejected capacities. This
+search happens before allocating the arena result or queuing commands. The
+returned length and byte extent describe the longest accepted prefix of
+complete logical stages. A stage that expands into multiple dispatches
+stays within one recording. The recording retains
+its pipelines and scratch until settlement and copies the host stage
+descriptions before returning.
+Deferred joins keep the two descriptions as typed children and append
+later stages to the joined result. The queue contract receives the left
+allocation domain separately from those descriptions. Each child uses
+the same prefix batching as a linear plan. The join queues two pending
+branches and their consumer in order, with branch outputs retained on the
+device until their consumers settle. Binary maps, matrix products and
+Cartesian maps use the same branch description and two-dependency settlement.
+A Cartesian join consumes two rank-one descriptions and changes the result
+to rank two.
+An outer-map stage uses the previous vector as its column input and pins a
+separate resident row vector. The stage changes the logical extent to the
+checked Cartesian product. It uses the eager operation's rectangular or
+flattened grid choice and participates in the same scratch reuse and
+workgroup selection as other elementwise stages.
+A reduction stage changes the logical extent to one. When both forms are
+admitted, the device planner compares complete recordings with the mapper
+inside the ordered reduction and with a separate parallel map. The compiler
+records both callable pairs by following the arguments of each selector call.
+Preparation failure can fall back to the ordinary recording without
+reserving another arena output.
+A batch can try classified tiling for its first legal matrix stage after
+its own ordinary execution earns the preparation budget. The planner
+measures complete recordings with these choices separately and together
+when both fit within the dispatch limit. The classifier reads the actual
+queue-ordered operands and selects the tiled or ordered matrix dispatch.
+A matrix at the start of a batch can reuse classification evidence from the
+same resident operand generations. A timed classified recording reads only
+its indirect dispatch metadata after the measured interval. The barrier
+makes both the classifier's writes and the initial transfer visible to
+the host. Rejected probes leave tiled timings untouched and delay the next
+attempt on unknown operands. Ordinary fallbacks forced by known rejection
+do not invalidate a tiled timing plan. New generations can be tried again,
+and intermediates stay on the device.
+Its argument storage shares the batch scratch budget, and both indirect
+passes count toward the recording limit. Optional preparation failures use the
+ordinary recording and its original arena output.
+Deferred batches can also compare the ordinary recording with versions that
+use 32- or 128-thread workgroups in eligible elementwise stages. Each stage
+uses its ordinary launch when the alternate width exceeds a device or grid
+limit. The planner measures widths separately for ordered and materialized
+reductions because a materialized reduction may add a parallel map. It
+reuses those measurements when deciding whether to try combining an
+alternate width with a classifier. The combination earns a trial when every
+timed sample of that width beats every baseline sample for the same stage
+sequence. The planner times complete recordings and charges missing
+pipelines to the preparation budget. If optional recording
+fails before submission, the ordinary recording uses the same scratch
+capacity and result reservation.
+`std.tensor` owns rank, shapes and completed-value operations. Sequential
+CPU and GPU storage implement the same storage trait. The GPU adapter waits directly in the calling
 task. Ordinary task startup selects concurrency and execution context, without
 a delivery task, private loop or new root-executor default. Public callable
 adapters carry an opaque `mem.GpuKernel` token, not a forgeable native address.
@@ -3013,10 +3560,10 @@ No temporary runtime buffer becomes a Str, and both sides use bounded storage.
 (`linea_float64_to_bits` and its kin) whose provider is lowering: the checker
 holds them to the runtime table, `RawAccesses.float_bits` records the checked
 declarations, and lowering replaces each call with one `bit_cast`
-instruction, emitted as `arith.bitcast`. Emission writes every NaN-producing
-float result (`addf`, `subf`, `mulf`, `divf`, `extf`, `truncf`, math calls) as
-`%nr`, then defines the value with `canonicalNan`: a select of the positive
-quiet NaN where the result is unordered with itself (ADR 0249). A `Float64`
+instruction, emitted as `arith.bitcast`. When arithmetic results can expose
+NaN bits, emission writes the raw result as `%nr`, then defines the value
+with `canonicalNan`, a select of the positive quiet NaN where the result is
+unordered with itself (ADR 0249). Math calls keep this boundary. A `Float64`
 from C passes through the same writer, `writeCanonicalNan`, where it crosses:
 an extern call's result, a value C left behind an `inout` argument, and each
 float parameter of an export or callback entry. Negation, loads, stores and
@@ -3227,20 +3774,29 @@ results. Globals, types and generated entry support remain. It never prepares
 device images. `--target=gpu --stage=lowered` stops after production device
 admission and emission. GPU `--stage=spirv` uses the production conversion
 boundary, including ABI/VCE preparation and symbol DCE, and stops before binary
-serialization and Vulkan validation. Host `--stage=spirv` is a usage error.
+serialization and Vulkan validation. GPU `--stage=image` disassembles the
+validated, serialized production image through `spirv-dis`. It selects
+`--gpu-profile=software` by default, or `guarded`, `preserve`,
+`guarded-fma` or `preserve-fma` as requested. Selection filters production
+kernel roots without projecting their dependencies or inventing an image
+when the selected profile is unavailable. Both device stages require
+`--target=gpu`. `--gpu-profile` applies only to the image stage.
 `--detail=compact|full` controls presentation independently of scope. Compact
 uses a FunctionId-indexed source-name view, emits bodies before support and
 omits backend presentation attributes. Full retains backend symbols and
 attributes. `--locations` opts into inline locations independently and defaults
 to off. User scope omits generated derive bodies unless explicitly selected.
-The device software arithmetic library is externalized for user scope and
-retained for all scope, regardless of detail. Typed imports are held to the
+The lowered and SPIR-V MLIR stages show the portable profile. The
+software arithmetic library is externalized for user scope and retained
+for all scope in those stages, regardless of detail. Image disassembly
+always keeps the production symbols and bodies. Typed imports are held to the
 actual production helper headers. An explicit scalar selection needs no launch
 wrapper or its globals. No presentation option adds optimization passes.
 
 Device imports carry SPIR-V linkage attributes; required generated support is
-identified as a retained dependency closure. No dump contains image payloads.
-Inspection modules are for reading and MLIR verification, not standalone execution.
+identified as a retained dependency closure. Inspection emits text.
+The MLIR projections are for reading and MLIR verification and can contain
+external linkage imports.
 In particular, user-scope SPIR-V linkage imports externalize helper bodies and
 are not a claim that the projection serializes into a valid Vulkan shader.
 Production images retain those bodies and pass the separate SPIR-V validator;

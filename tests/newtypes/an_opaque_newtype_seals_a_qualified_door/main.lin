@@ -4,8 +4,8 @@
 import vault
 
 fn main() -> UInt8 {
-    let _t = vault.mint()
-    let _a = vault.Token(1)
-    let _b = vault.Token?(1)
+    let _ = vault.mint()
+    let _ = vault.Token(1)
+    let _ = vault.Token?(1)
     0
 }

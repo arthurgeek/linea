@@ -7,6 +7,6 @@ struct Point {
 alias Spot = Point
 
 fn main() -> UInt8 {
-    let _p = Spot(3)
+    let _ = Spot(3)
     0
 }

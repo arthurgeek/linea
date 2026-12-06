@@ -5,7 +5,8 @@ trait Supplies[S] {
 struct Source {}
 
 impl Supplies[UInt8] for Source {
-    fn supply(_self: Self) -> UInt8 {
+    fn supply(self: Self) -> UInt8 {
+        let _ = borrow self
         7
     }
 }
@@ -19,7 +20,8 @@ trait Tag {
 }
 
 impl[T: Supplies[UInt16]] Tag for Holder[T] {
-    fn tag(_self: Self) -> UInt8 {
+    fn tag(self: Self) -> UInt8 {
+        let _ = borrow self
         9
     }
 }

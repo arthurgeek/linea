@@ -4,6 +4,6 @@
 fn main() -> UInt8 {
     var n: UInt8 = 3
     n = 2
-    let _xs: [UInt8; n] = [1, 2, 3]
+    let _: [UInt8; n] = [1, 2, 3]
     n
 }

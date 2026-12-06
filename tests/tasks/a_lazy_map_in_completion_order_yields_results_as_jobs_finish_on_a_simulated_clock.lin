@@ -28,7 +28,7 @@ fn finishing(sink n: UInt64) -> UInt64 {
 fn walked(policy: Policy, order: Order, count: UInt64) -> (UInt64, UInt64) {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let answer = &sim.run(
-        [policy, order, count] |inout _world| -> (UInt64, UInt64) {
+        [policy, order, count] |inout _| -> (UInt64, UInt64) {
             let started = time.Instant.now()
             defer var mapped = task.lazy_map(UInt64(1)..=count, finishing, order: order, policy: copy(policy))
             var digits = UInt64(0)
@@ -71,7 +71,7 @@ fn stopped_after_the_first() -> (UInt64, UInt64, UInt64, Bool) {
     var log = testing.TestAllocator.open(mem.system()).unwrap()
     var sim = io.Simulation.open(seed: 1).unwrap()
     let (first, after, next_item) = &sim.run(
-        inout [inout log] |inout _world| -> (UInt64, UInt64, UInt64) {
+        inout [inout log] |inout _| -> (UInt64, UInt64, UInt64) {
             var mapped = task.lazy_map_in(log.handle(), UInt64(1)..=100, finishing, order: .Completion, policy: Policy.Threads(3))
             var first = UInt64(0)
             for n in &mapped {

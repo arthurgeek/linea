@@ -16,13 +16,17 @@ struct Wrap[T] {
 }
 
 impl[T, U] Give[T] for Pair[T, U] {
-    fn give(_self: Self, _v: T) -> UInt8 {
+    fn give(self: Self, v: T) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow v
         5
     }
 }
 
 impl[T, U] Give[Wrap[T]] for Pair[T, U] {
-    fn give(_self: Self, _v: Wrap[T]) -> UInt8 {
+    fn give(self: Self, v: Wrap[T]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow v
         9
     }
 }

@@ -37,7 +37,7 @@ struct Tray {
 
 impl Release for Tray {
     fn release(sink self: Tray) {
-        let Tray { loaves: _loaves } = self
+        let Tray { loaves: _ } = self
     }
 }
 

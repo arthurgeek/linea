@@ -24,13 +24,14 @@ struct Desk[L: Ledger] {
     claim: Claim[L],
 }
 
-fn tally[L: Ledger](sink _desk: Desk[L], count: UInt8) -> UInt8 {
+fn tally[L: Ledger](sink desk: Desk[L], count: UInt8) -> UInt8 {
+    let _ = borrow desk
     count + 1
 }
 
 fn main() -> UInt8 {
     let first = tally(Desk[Shop] { claim = Claim[Shop] { entry = 7 } }, 0)
     let second = tally(Desk[Shop] { claim = Claim[Shop] { entry = 9 } }, first)
-    let _printed = io.println("desks dropped: {second}")
+    match io.println("desks dropped: {second}") { _ => {} }
     second
 }

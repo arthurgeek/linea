@@ -4,6 +4,6 @@ struct Matrix {
 
 fn main() -> UInt8 {
     let value = Matrix { data = [[1.0, 2.0], [3.0, 4.0]] }
-    let _product = value * value
+    let _ = value * value
     0
 }

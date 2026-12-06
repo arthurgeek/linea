@@ -1,4 +1,4 @@
-fn _minimum() -> Bool {
+pub fn minimum() -> Bool {
     Bool.min
 }
 

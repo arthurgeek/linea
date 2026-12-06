@@ -11,7 +11,7 @@ struct Ticket {
 fn main() -> UInt8 {
     var sim = io.Simulation.open(seed: 1).unwrap()
     var runs = UInt64(0)
-    var body = inout [sink ticket = Ticket { number = 7 }, inout runs] |inout _world: io.World| -> UInt64 {
+    var body = inout [sink ticket = Ticket { number = 7 }, inout runs] |inout _: io.World| -> UInt64 {
         runs += 1
         ticket.number
     }

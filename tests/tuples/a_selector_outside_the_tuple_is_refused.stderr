@@ -1,0 +1,5 @@
+error[T-UnknownField]: `(UInt8, UInt8)` has no field `8`
+ --> tests/tuples/a_selector_outside_the_tuple_is_refused.lin:3:5
+  |
+3 |     pair.8
+  |     ^^^^^^ not a field of this value

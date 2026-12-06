@@ -5,7 +5,10 @@ trait Census {
 struct Poll { count: UInt8 }
 
 impl Census for Poll {
-    fn tally[X: Iterator, Y: Iterator](self: Self, _a: X, _b: Y, _mark: Y.Item) -> UInt8 where Y.Item == X.Item {
+    fn tally[X: Iterator, Y: Iterator](self: Self, a: X, b: Y, mark: Y.Item) -> UInt8 where Y.Item == X.Item {
+        let _ = borrow a
+        let _ = borrow b
+        let _ = borrow mark
         self.count
     }
 }

@@ -21,9 +21,9 @@ fn smaller[T: Ordered](a: T, b: T) -> Bool {
 }
 
 fn main() -> UInt8 {
-    let _ok = smaller(1, 2)
+    let _ = smaller(1, 2)
     let a: Key = .{ value = 1 }
     let b: Key = .{ value = 2 }
-    let _no = smaller(a, b)
+    let _ = smaller(a, b)
     0
 }

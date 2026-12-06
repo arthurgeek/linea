@@ -63,7 +63,9 @@ test "standard error is descriptor two" {
 // wrapper never owned it, so a type holding one, such as a logger, can be
 // released whatever it writes to.
 impl Release for Descriptor {
-    fn release(sink _self: Self) {}
+    fn release(sink self: Self) {
+        let _ = borrow self
+    }
 }
 
 test "releasing a descriptor leaves it open" {
@@ -76,7 +78,8 @@ test "releasing a descriptor leaves it open" {
 impl ByteWriter for Descriptor {
     type Error = IoError
 
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -94,7 +97,8 @@ impl ByteWriter for Descriptor {
         }
     }
 
-    fn flush(inout _self: Self) -> Result[UInt64, WriteFailure[IoError]] where carries() {
+    fn flush(inout self: Self) -> Result[UInt64, WriteFailure[IoError]] where carries() {
+        let _ = borrow self
         .Ok(0)
     }
 }
@@ -103,7 +107,7 @@ impl Writer for Descriptor {
     type Error = IoError
 
     fn write_str(inout self: Self, s: Str) -> Result[(), IoError] where carries() {
-        let _written = write_all(&self, s.as_bytes())?
+        let _ = write_all(&self, s.as_bytes())?
         .Ok(())
     }
 }

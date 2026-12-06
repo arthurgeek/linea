@@ -1,11 +1,11 @@
 // `carries` is an upper bound, so a function whose result depends on fewer
 // parameters than a callable type allows is a value of that type, just as it
 // meets a callable bound with that signature.
-fn first(left: Str, _right: Str) -> Str where carries(left) {
+fn first(left: Str, _: Str) -> Str where carries(left) {
     copy(left)
 }
 
-fn constant(_left: Str, _right: Str) -> Str where carries() {
+fn constant(_: Str, _: Str) -> Str where carries() {
     "fixed"
 }
 

@@ -2,7 +2,7 @@
 // no fields, a trait that promises something and declares nothing, and an
 // implementation of such a trait. A brace opening a line of its own says
 // something follows it, and nothing does.
-struct _Empty {}
+struct Empty {}
 
 trait Same {
     fn alike(self: Self, other: Self) -> Bool

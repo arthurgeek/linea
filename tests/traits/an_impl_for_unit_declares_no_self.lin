@@ -5,7 +5,8 @@ trait Value {
 }
 
 impl Value for () {
-    fn value(_self: Self) -> UInt8 {
+    fn value(self: Self) -> UInt8 {
+        let _ = borrow self
         7
     }
 }

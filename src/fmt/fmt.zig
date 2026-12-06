@@ -4504,8 +4504,8 @@ test "a type argument list breaks on a written trailing comma" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    try check(arena.allocator(), "fn pick[A, B](sink a: A, sink _b: B) -> A { a }\nfn main() -> UInt8 { let r: Result[UInt8, Bool,] = .Ok(pick[UInt8, Bool,](1, true)); r.unwrap_or(0) }\n",
-        \\fn pick[A, B](sink a: A, sink _b: B) -> A {
+    try check(arena.allocator(), "fn pick[A, B](sink a: A, sink b: B) -> A { a }\nfn main() -> UInt8 { let r: Result[UInt8, Bool,] = .Ok(pick[UInt8, Bool,](1, true)); r.unwrap_or(0) }\n",
+        \\fn pick[A, B](sink a: A, sink b: B) -> A {
         \\    a
         \\}
         \\
@@ -4527,13 +4527,13 @@ test "a comment inside type arguments before a call stays inside the brackets" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    try check(arena.allocator(), "fn empty[T]() -> Option[T] { .None }\nfn main() -> UInt8 {\n    let _a = empty[ // why\n        UInt8,\n    ]()\n    0\n}\n",
+    try check(arena.allocator(), "fn empty[T]() -> Option[T] { .None }\nfn main() -> UInt8 {\n    let a = empty[ // why\n        UInt8,\n    ]()\n    0\n}\n",
         \\fn empty[T]() -> Option[T] {
         \\    .None
         \\}
         \\
         \\fn main() -> UInt8 {
-        \\    let _a = empty[
+        \\    let a = empty[
         \\        // why
         \\        UInt8,
         \\    ]()
@@ -4547,15 +4547,15 @@ test "type arguments before a call print as they were written" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    try check(arena.allocator(), "fn empty[T]() -> Option[T] { .None }\nfn main() -> UInt8 { let _a = empty[UInt8](); let _b = empty[[UInt8;2]](); let _c = empty[fn() -> UInt8](); 0 }\n",
+    try check(arena.allocator(), "fn empty[T]() -> Option[T] { .None }\nfn main() -> UInt8 { let a = empty[UInt8](); let b = empty[[UInt8;2]](); let c = empty[fn() -> UInt8](); 0 }\n",
         \\fn empty[T]() -> Option[T] {
         \\    .None
         \\}
         \\
         \\fn main() -> UInt8 {
-        \\    let _a = empty[UInt8]()
-        \\    let _b = empty[[UInt8; 2]]()
-        \\    let _c = empty[fn() -> UInt8]()
+        \\    let a = empty[UInt8]()
+        \\    let b = empty[[UInt8; 2]]()
+        \\    let c = empty[fn() -> UInt8]()
         \\    0
         \\}
         \\
@@ -4587,7 +4587,7 @@ test "a trailing-comma generic list finds its outer bracket after a callable bou
         \\trait Give[phantom T] {}
         \\fn take[
         \\    F: Give[fn(read value: UInt8) -> UInt8],
-        \\](_value: F) {}
+        \\](value: F) {}
         \\fn main() -> UInt8 { 0 }
         \\
     ,
@@ -4595,7 +4595,7 @@ test "a trailing-comma generic list finds its outer bracket after a callable bou
         \\
         \\fn take[
         \\    F: Give[fn(read value: UInt8) -> UInt8],
-        \\](_value: F) {}
+        \\](value: F) {}
         \\
         \\fn main() -> UInt8 {
         \\    0
@@ -5595,12 +5595,12 @@ test "formatter preserves written selection bases and groups" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const want =
-        \\fn select[T](_value: module.Box[T].Item) -> (Box[T]).Item.Next {
+        \\fn select[T](value: module.Box[T].Item) -> (Box[T]).Item.Next {
         \\    panic("unused")
         \\}
         \\
     ;
-    try check(arena.allocator(), "fn select[T](_value:module.Box [T] . Item)->(Box[T]).Item.Next{panic(\"unused\")}", want);
+    try check(arena.allocator(), "fn select[T](value:module.Box [T] . Item)->(Box[T]).Item.Next{panic(\"unused\")}", want);
     try check(arena.allocator(), want, want);
 }
 

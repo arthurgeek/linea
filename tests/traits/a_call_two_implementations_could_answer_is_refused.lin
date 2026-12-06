@@ -9,13 +9,17 @@ trait Scale[T] {
 struct Ruler {}
 
 impl Scale[UInt8] for Ruler {
-    fn scale(_self: Self, _by: UInt8) -> UInt8 {
+    fn scale(self: Self, by: UInt8) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow by
         1
     }
 }
 
 impl Scale[UInt16] for Ruler {
-    fn scale(_self: Self, _by: UInt16) -> UInt8 {
+    fn scale(self: Self, by: UInt16) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow by
         2
     }
 }

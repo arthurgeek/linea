@@ -11,7 +11,7 @@ trait Walk {
 }
 
 struct Runner {
-    _n: UInt8,
+    n: UInt8,
 }
 
 impl Walk for Runner {
@@ -22,6 +22,6 @@ impl Walk for Runner {
 }
 
 fn main() -> UInt8 {
-    let r: Runner = .{ _n = 0 }
+    let r: Runner = .{ n = 0 }
     Walk.walk(r, 1)
 }

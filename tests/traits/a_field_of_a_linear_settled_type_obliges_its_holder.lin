@@ -20,6 +20,7 @@ struct Tray {
 }
 
 fn main() -> UInt8 {
-    let _tray = Tray { held = .{ number = 4 } }
+    let tray = Tray { held = .{ number = 4 } }
+    let _ = borrow tray
     0
 }

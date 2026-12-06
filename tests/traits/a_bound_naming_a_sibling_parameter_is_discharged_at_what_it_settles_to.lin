@@ -21,7 +21,7 @@ struct Marker {
     v: UInt8,
 }
 
-fn reach[I, C: Lookup[I]](_c: C, _i: I) -> UInt8 {
+fn reach[I, C: Lookup[I]](_: C, _: I) -> UInt8 {
     4
 }
 

@@ -1,0 +1,132 @@
+import std.gpu
+import std.mem
+
+fn shift(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn encode(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn join(left: Float32, right: UInt32) -> UInt32 {
+    (left - Float32.from_bits(right)).to_bits()
+}
+
+fn run(device: gpu.Device, count: UInt64) -> Result[Bool, gpu.GpuError] {
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let left_values = [Float32(10.0), 20.0, 30.0]
+    let right_values = [Float32(5.0), 6.0, 7.0]
+    let left = left_arena.handle().upload(left_values.as_slice().subspan(0, count).unwrap(), [count])?
+    let right = right_arena.handle().upload(right_values.as_slice().subspan(0, count).unwrap(), [count])?
+    defer let first = gpu.submit_map(left, shift)?.then_map(shift)?
+    let second = gpu.submit_map(right, shift)?.then_map(encode)?
+    let pending = gpu.zip_pending(first, second, join)?
+    let result = pending.wait()?
+    &right_arena.reset()?
+    defer let output = gpu.download(result)?
+    &left_arena.reset()?
+    .Ok(output.length() == count && (count == 0 || (output[0] == Float32(6.0).to_bits() && output[1] == Float32(15.0).to_bits() && output[2] == Float32(24.0).to_bits())))
+}
+
+fn product(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let values = [Float32(1.0), 2.0]
+    let left = left_arena.handle().upload(values.as_slice(), [UInt64(1), 2])?
+    let right = right_arena.handle().upload(values.as_slice(), [UInt64(2), 1])?
+    defer let first = gpu.submit_map(left, shift)?
+    let second = gpu.submit_map(right, shift)?
+    let pending = gpu.matmul_pending(first, second, encode)?
+    let result = pending.wait()?
+    &right_arena.reset()?
+    let shape_ok = result.dimensions() == [UInt64(1), 1]
+    defer let output = gpu.download(result)?
+    &left_arena.reset()?
+    .Ok(shape_ok && output.length() == 1 && output[0] == Float32(13.0).to_bits())
+}
+
+fn incompatible_shapes(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let values = [Float32(1.0), 2.0]
+    defer let left = device.upload(values.as_slice(), [UInt64(2)])?
+    defer let right = device.upload(values.as_slice().subspan(0, 1).unwrap(), [UInt64(1)])?
+    defer let first = gpu.submit_map(left, shift)?
+    let second = gpu.submit_map(right, encode)?
+    .Ok(
+        match gpu.zip_pending(first, second, join) {
+            Err(error) => match error {
+                Shape => true,
+                _ => false,
+            },
+            Ok(pending) => {
+                pending.release()
+                false
+            },
+        },
+    )
+}
+
+fn half(value: UInt32) -> UInt32 {
+    value / 2
+}
+
+fn smaller(left: UInt32, right: UInt32) -> UInt32 {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+fn deferred_branches(device: gpu.Device, count: UInt64) -> Result[Bool, gpu.GpuError] {
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let left_values = [Float32(10.0), 20.0, 30.0]
+    let right_values = [Float32(5.0), 6.0, 7.0]
+    let left = left_arena.handle().upload(left_values.as_slice().subspan(0, count).unwrap(), [count])?
+    let right = right_arena.handle().upload(right_values.as_slice().subspan(0, count).unwrap(), [count])?
+    defer let first = gpu.prepare_map(left, shift)?.then_map(shift)?
+    let second = gpu.prepare_map(right, shift)?.then_map(encode)?
+    defer let graph = gpu.zip_deferred(first, second, join)?.then_map(half)?
+    let third = gpu.prepare_map(right, encode)?
+    let merged = gpu.zip_deferred(graph, third, smaller)?
+    defer let pending = merged.submit()?
+    &right_arena.reset()?
+    let result = pending.wait()?
+    defer let output = gpu.download(result)?
+    &left_arena.reset()?
+    .Ok(output.length() == count && (count == 0 || (output[0] == half(Float32(6.0).to_bits()) && output[1] == half(Float32(15.0).to_bits()) && output[2] == half(Float32(24.0).to_bits()))))
+}
+
+fn refused_deferred_join(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let values = [Float32(1.0)]
+    defer let input = device.upload(values.as_slice(), [UInt64(1)])?
+    defer let left_memory = mem.TestAllocator.open(mem.system()).unwrap()
+    defer let right_memory = mem.TestAllocator.open(mem.system()).unwrap()
+    defer let left = gpu.prepare_map_in(left_memory.handle(), input, shift)?
+    let right = gpu.prepare_map_in(right_memory.handle(), input, encode)?
+    left_memory.fail_at(.Some(left_memory.attempts() + 1))
+    let refused = match gpu.zip_deferred(left, right, join) {
+        Err(error) => match error {
+            Allocation => true,
+            _ => false,
+        },
+        Ok(plan) => {
+            plan.release()
+            false
+        },
+    }
+    .Ok(refused && left_memory.all_disposed() && right_memory.all_disposed())
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    .Ok(
+        if run(device, 3)? && run(device, 0)? && product(device)? && incompatible_shapes(device)? && deferred_branches(device, 3)? && deferred_branches(device, 0)? && refused_deferred_join(device)? {
+            0
+        } else {
+            1
+        },
+    )
+}

@@ -3,6 +3,6 @@
 fn main() -> UInt8 {
     let r: Range[UInt8] = "a".."f"
     let lo = r.lo
-    let _hi = r.hi
+    let _ = r.hi
     lo
 }

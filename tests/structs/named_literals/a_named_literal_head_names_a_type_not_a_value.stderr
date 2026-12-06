@@ -1,15 +1,15 @@
 error[N-NotAType]: `wrap` is not a type
- --> tests/structs/named_literals/a_named_literal_head_names_a_type_not_a_value.lin:9:18
+ --> tests/structs/named_literals/a_named_literal_head_names_a_type_not_a_value.lin:9:13
   |
-9 |     let _field = wrap.inner { x = 2 }
-  |                  ^^^^^^^^^^ a named literal's head is a type
+9 |     let _ = wrap.inner { x = 2 }
+  |             ^^^^^^^^^^ a named literal's head is a type
 error[N-NotAType]: `Shape` is not a type
-  --> tests/structs/named_literals/a_named_literal_head_names_a_type_not_a_value.lin:10:18
+  --> tests/structs/named_literals/a_named_literal_head_names_a_type_not_a_value.lin:10:13
    |
-10 |     let _trait = Shape { r = 1 }
-   |                  ^^^^^ a named literal's head is a type
+10 |     let _ = Shape { r = 1 }
+   |             ^^^^^ a named literal's head is a type
 error[N-NotAType]: `main` is not a type
-  --> tests/structs/named_literals/a_named_literal_head_names_a_type_not_a_value.lin:11:21
+  --> tests/structs/named_literals/a_named_literal_head_names_a_type_not_a_value.lin:11:13
    |
-11 |     let _function = main { r = 1 }
-   |                     ^^^^ a named literal's head is a type
+11 |     let _ = main { r = 1 }
+   |             ^^^^ a named literal's head is a type

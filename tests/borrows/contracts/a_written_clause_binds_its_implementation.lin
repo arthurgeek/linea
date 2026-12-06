@@ -11,12 +11,13 @@ trait Handler {
 struct Echo {}
 
 impl Handler for Echo {
-    fn handle(_self: Self, request: Request) -> Str where carries() {
+    fn handle(self: Self, request: Request) -> Str where carries() {
+        let _ = borrow self
         copy(request.name)
     }
 }
 
 fn main() -> UInt8 {
-    let _echoed = Echo {}.handle(Request { name = "world" })
+    let _ = Echo {}.handle(Request { name = "world" })
     0
 }

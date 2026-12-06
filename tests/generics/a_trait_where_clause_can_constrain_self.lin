@@ -9,7 +9,8 @@ where Self: Copyable {
 }
 
 impl Duplicable for Token {
-    fn duplicate(_self: Token) -> Token {
+    fn duplicate(self: Token) -> Token {
+        let _ = borrow self
         panic("not called")
     }
 }

@@ -12,12 +12,12 @@ error[T-Mismatch]: `Failing` writes `Result[T, Int64]` here, and this is a `Resu
 29 |     Failing.Err("no")
    |     ^^^^^^^^^^^ the alias fixes this type
 error[T-Mismatch]: expected `Str`, found `Int64`
-  --> tests/aliases/a_generic_alias_head_keeps_what_it_writes.lin:33:29
+  --> tests/aliases/a_generic_alias_head_keeps_what_it_writes.lin:33:24
    |
 17 |     fn make(sink a: A, sink b: B) -> Pair[A, B] where carries(a, b) {
    |                  - expected because of this parameter
-33 |     let _keyed = Keyed.make(1, 2)
-   |                             ^ expected `Str`, found `Int64`
+33 |     let _ = Keyed.make(1, 2)
+   |                        ^ expected `Str`, found `Int64`
 error[T-Mismatch]: `T` was already settled as `UInt8`, and this is a `Str`
   --> tests/aliases/a_generic_alias_head_keeps_what_it_writes.lin:38:5
    |

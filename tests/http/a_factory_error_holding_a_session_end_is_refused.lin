@@ -31,7 +31,7 @@ fn routes() -> Result[http.Router[()], Desk] {
 }
 
 fn main() -> UInt8 {
-    let _served = http.listen_and_serve(net.loopback(8080), routes) else |failed| {
+    let _ = http.listen_and_serve(net.loopback(8080), routes) else |failed| {
         failed.release()
         return 1
     }

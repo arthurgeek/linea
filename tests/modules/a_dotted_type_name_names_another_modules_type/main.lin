@@ -19,6 +19,6 @@ fn total(p: pct.Pair[UInt8]) -> UInt8 {
 
 fn main() -> UInt8 {
     let t: pct.Thing = pct.thing()
-    let _s = kept(pct.Score(4))
+    let _ = kept(pct.Score(4))
     width(t) + total(.{ a = 1, b = 2 })
 }

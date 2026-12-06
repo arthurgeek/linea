@@ -5,7 +5,7 @@ fn record(count: UInt8) -> Result[(), UInt8] {
     if count > 9 {
         return .Err(count)
     }
-    let _seen = count
+    let _ = count
     .Ok(())
 }
 

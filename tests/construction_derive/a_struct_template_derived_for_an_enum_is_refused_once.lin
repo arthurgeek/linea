@@ -8,6 +8,6 @@ enum Volume {
 }
 
 fn main() -> UInt8 {
-    let _volume = Volume.Quiet
+    let _ = Volume.Quiet
     0
 }

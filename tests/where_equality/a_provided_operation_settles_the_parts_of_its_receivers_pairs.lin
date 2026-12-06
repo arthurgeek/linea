@@ -8,7 +8,7 @@ trait Ledger {
     fn last_amount[L: Discardable, R: Discardable](sink self: Self) -> Option[R] where Self.Iter.Item == (L, R), Self.Iter: Discardable {
         var last: Option[R] = .None
         for entry in self.entries() {
-            let (_label, amount) = entry
+            let (_, amount) = entry
             last = .Some(amount)
         }
         last

@@ -22,7 +22,7 @@ fn ;main() -> UInt8 {
 }
 
 fn ;greet(n: std.text.Str = "];x;[", p: P = P { a = 1, b = 2 }) -> UInt8 {
-    let _n = std.text;Str.length(n)
+    let _ = std.text;Str.length(n)
     p.a + p.b
 }
 
@@ -31,7 +31,7 @@ fn ;id[fn$28read$3astd.text.Str$3avalue$3a$22];x;[$22,read$3aP$3avalue$3a0$3drec
 }
 
 fn ;hail(n: std.text.Str = "]", p: P = P { a = 1, b = 2 }) -> UInt8 {
-    let _n = std.text;Str.length(n)
+    let _ = std.text;Str.length(n)
     p.a + p.b
 }
 

@@ -32,7 +32,8 @@ struct Chooser[T] {
 impl[T: Discardable] Pick for Chooser[T] {
     type Out = UInt8
 
-    fn take(sink _self: Chooser[T]) -> UInt8 {
+    fn take(sink self: Chooser[T]) -> UInt8 {
+        let _ = borrow self
         4
     }
 }

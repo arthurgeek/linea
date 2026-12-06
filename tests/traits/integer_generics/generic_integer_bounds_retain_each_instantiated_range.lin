@@ -1,8 +1,8 @@
-fn lower[T: Integer](_type_witness: T) -> Int64 {
+fn lower[T: Integer](_: T) -> Int64 {
     Int64(T.min)
 }
 
-fn upper[T: Integer](_type_witness: T) -> UInt64 {
+fn upper[T: Integer](_: T) -> UInt64 {
     UInt64(T.max)
 }
 

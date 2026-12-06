@@ -31,6 +31,6 @@ impl Sequence for Counter {
 
 fn main() -> UInt8 {
     let c: Counter = .{ n = 3 }
-    for _x in c {}
+    for _ in c {}
     0
 }

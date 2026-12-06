@@ -1,6 +1,6 @@
 // `take` returns what the box holds. For a `Box[UInt8]` that is a `UInt8`,
 // which owes nothing, so taking the box with `take` settles it and the report
-// names `_held.take()`.
+// names `held.take()`.
 @linear
 struct Box[T] {
     item: T,
@@ -14,7 +14,8 @@ impl[T] Box[T] {
 }
 
 fn main() -> UInt8 {
-    let _held: Box[UInt8] = .{ item = 3 }
+    let held: Box[UInt8] = .{ item = 3 }
+    let _ = borrow held
     let used: Box[UInt8] = .{ item = 4 }
     used.take()
 }

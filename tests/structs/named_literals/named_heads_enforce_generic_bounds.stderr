@@ -1,5 +1,5 @@
 error[T-Bound]: `T` requires `Copyable`, and `Token` does not have that capability
- --> tests/structs/named_literals/named_heads_enforce_generic_bounds.lin:7:16
+ --> tests/structs/named_literals/named_heads_enforce_generic_bounds.lin:7:13
   |
-7 |     let _box = Box[Token] { value = token }
-  |                ^^^ mark `Token` `@copyable`, or drop the bound
+7 |     let _ = Box[Token] { value = token }
+  |             ^^^ mark `Token` `@copyable`, or drop the bound

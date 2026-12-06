@@ -14,7 +14,7 @@ fn main() -> UInt8 {
         sink [read held] |sink me: Chan[End]| {
             match read held {
                 Some(c) => {
-                    let _t = c.total()
+                    let _ = c.total()
                 },
                 None => {},
             }

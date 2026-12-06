@@ -21,7 +21,7 @@ fn from_left[T: Left](t: T) -> T.Item {
     t.left()
 }
 
-fn _both[T: Both](t: T) -> T.Item {
+pub fn both[T: Both](t: T) -> T.Item {
     from_left(t)
 }
 

@@ -1,4 +1,4 @@
-fn upper[T: Integer](_type_witness: T) -> T {
+fn upper[T: Integer](_: T) -> T {
     let value: T = 127
     value
 }

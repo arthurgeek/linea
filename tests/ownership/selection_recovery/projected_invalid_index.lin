@@ -10,6 +10,6 @@ impl Index[UInt64] for Grid {
 
 fn main() -> UInt8 {
     let grid: Grid = .{ cells = [1] }
-    let _wrong: Bool = grid[9]
+    let _: Bool = grid[9]
     0
 }

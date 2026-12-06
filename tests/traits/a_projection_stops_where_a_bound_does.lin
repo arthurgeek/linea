@@ -12,7 +12,7 @@ trait Outer {
     fn mid(self: Self) -> Self.Mid
 }
 
-fn _deeper[O: Outer](_o: O) -> O.Mid.Item.Rest {
+pub fn deeper[O: Outer](_: O) -> O.Mid.Item.Rest {
     0
 }
 

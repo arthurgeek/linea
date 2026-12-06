@@ -17,6 +17,6 @@ impl HasItem for Source {
 }
 
 fn main() -> UInt8 {
-    let _source: Source = .{ marker = 0 }
+    let _: Source = .{ marker = 0 }
     0
 }

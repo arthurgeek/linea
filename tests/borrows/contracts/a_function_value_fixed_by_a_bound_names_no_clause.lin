@@ -4,7 +4,8 @@ fn apply[F: fn(read a: String, read b: String) -> Str where borrows(a)](a: Strin
     UInt8(f(a, b).length())
 }
 
-fn second(_a: String, b: String) -> Str where borrows(_a) {
+fn second(a: String, b: String) -> Str where borrows(a) {
+    let _ = borrow a
     b.view()
 }
 

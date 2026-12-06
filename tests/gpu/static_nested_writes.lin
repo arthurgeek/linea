@@ -1,0 +1,12 @@
+let words: [[UInt32; 2]; 2] = [[1, 2], [3, 4]]
+
+fn overwrite(inout word: UInt32) {
+    word = 0
+}
+
+fn main() -> UInt8 {
+    words[1][0] = 99
+    let row = borrow words[0]
+    overwrite(&(*row)[1])
+    0
+}

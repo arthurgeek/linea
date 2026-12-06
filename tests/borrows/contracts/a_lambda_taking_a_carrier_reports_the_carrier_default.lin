@@ -14,6 +14,6 @@ fn main() -> UInt8 {
         }
     }
     let session = Session { user = "ada" }
-    let _picked = pick(session, "x")
+    let _ = pick(session, "x")
     0
 }

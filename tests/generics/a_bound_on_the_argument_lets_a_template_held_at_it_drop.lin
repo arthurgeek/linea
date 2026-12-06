@@ -5,11 +5,11 @@ struct Crate[T] {
     contents: T,
 }
 
-fn ship[T: Discardable](sink _crate: Crate[T]) -> UInt8 {
+fn ship[T: Discardable](sink _: Crate[T]) -> UInt8 {
     1
 }
 
-fn stow[T](sink _crate: Crate[T]) -> UInt8
+fn stow[T](sink _: Crate[T]) -> UInt8
 where T: Discardable {
     2
 }

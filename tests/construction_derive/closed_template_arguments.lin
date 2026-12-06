@@ -1,9 +1,9 @@
 trait Echo[A: Copyable] {
-    fn echo(_self: Self, sink input: A) -> A where carries(input)
+    fn echo(_: Self, sink input: A) -> A where carries(input)
 }
 
 template impl[Parameter: Copyable] Echo[Parameter] {
-    fn echo(_self: Self, sink input: Parameter) -> Parameter where carries(input) {
+    fn echo(_: Self, sink input: Parameter) -> Parameter where carries(input) {
         input
     }
 }

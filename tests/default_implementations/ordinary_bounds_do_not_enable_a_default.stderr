@@ -1,7 +1,7 @@
 error[T-Bound]: `Selected` requires `Self` to implement it, and `Box[Bool]` does not
-  --> tests/default_implementations/ordinary_bounds_do_not_enable_a_default.lin:23:23
+  --> tests/default_implementations/ordinary_bounds_do_not_enable_a_default.lin:25:23
    |
-23 |     Selected.selected(value)
+25 |     Selected.selected(value)
    |                       ^^^^^ implement `Permitted` for `Bool`, or reach the operation on one that does
    |
    = help: `Box[T]` implements `Selected` when `T` implements `Permitted`, and `Bool` does not

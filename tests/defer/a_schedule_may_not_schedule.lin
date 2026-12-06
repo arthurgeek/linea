@@ -35,7 +35,7 @@ impl Release for Lamp {
 
 fn nested_binding() {
     defer {
-        defer let _lamp = Lamp { id = 1 }
+        defer let _ = Lamp { id = 1 }
     }
 }
 

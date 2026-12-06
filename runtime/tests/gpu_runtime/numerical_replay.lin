@@ -1,0 +1,65 @@
+import std.gpu
+import std.tensor
+
+fn product_until_nonzero(value: Float32, factor: Float32) -> Float32 {
+    var product = Float32(0.0)
+    while product == 0.0 {
+        product = value * factor
+    }
+    product
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let values: [Float32; 4] = [
+        3.0, Float32.from_bits(8388608), Float32.from_bits(1), -2.0,
+    ]
+    let factors: [Float32; 4] = [0.5, 0.5, 2.0, 3.0]
+    let expected: [UInt32; 4] = [1069547520, 4194304, 2, 3233808384]
+    defer let device = gpu.Device.open()?
+    defer let left = device.upload(values.as_slice(), [UInt64(4)])?
+    defer let right = device.upload(factors.as_slice(), [UInt64(4)])?
+    defer let output = left.zip_with(right, product_until_nonzero)?
+    defer let result = gpu.download(output)?
+    for i in UInt64(0)..4 {
+        if result[i].to_bits() != expected[i] {
+            return .Ok(1)
+        }
+    }
+    let scales = [
+        Float32.from_bits(1), Float32.from_bits(8388608), 1.0, -2.0,
+    ]
+    defer let scaled_input = device.upload(scales.as_slice(), [UInt64(4)])?
+    defer let scaled = scaled_input.zip_with(scaled_input, double_until_nonzero)?
+    defer let scaled_bits = gpu.download(scaled)?
+    for i in UInt64(0)..4 {
+        if scaled_bits[i].to_bits() != double_until_nonzero(scales[i], scales[i]).to_bits() {
+            return .Ok(2)
+        }
+    }
+    defer let mapped = scaled_input.map(double_value)?
+    defer let mapped_bits = gpu.download(mapped)?
+    let uniform_values = [Float32.from_bits(2), Float32.from_bits(8388608), 1.0, -2.0]
+    defer let uniform_input = device.upload(uniform_values.as_slice(), [UInt64(4)])?
+    defer let uniform = uniform_input.map(tensor.uniform(product_until_nonzero, 0.5))?
+    defer let uniform_bits = gpu.download(uniform)?
+    // A half-scale keeps the minimum normal input nonzero but subnormal.
+    let doubled = [UInt32(2), 16777216, 1073741824, 3229614080]
+    let halved = [UInt32(1), 4194304, 1056964608, 3212836864]
+    for i in UInt64(0)..4 {
+        if mapped_bits[i].to_bits() != doubled[i] { return .Ok(3) }
+        if uniform_bits[i].to_bits() != halved[i] { return .Ok(4) }
+    }
+    .Ok(0)
+}
+
+fn double_value(value: Float32) -> Float32 {
+    double_until_nonzero(value, 0.0)
+}
+
+fn double_until_nonzero(value: Float32, _: Float32) -> Float32 {
+    var product = Float32(0.0)
+    while product == 0.0 {
+        product = value * 2.0
+    }
+    product
+}

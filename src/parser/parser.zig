@@ -3262,7 +3262,10 @@ const Parser = struct {
                 if (try self.stepOverTypeIntruders(.s_struct, "a struct holds its fields, and `impl Name { .. }` holds what it can do")) continue;
                 if (self.cursor.at(.r_brace)) break;
 
-                const fname = try self.expectName(.s_field, "expected a field name", "a field is a name and a type");
+                const fname = if (self.cursor.at(.int_literal) and self.cursor.textOf(before).len == 1)
+                    self.cursor.advance()
+                else
+                    try self.expectName(.s_field, "expected a field name", "a field is a name and a type");
                 if (fname == .none) {} else if (self.cursor.eat(.colon) == null) {
                     try self.reportAt(.s_field, self.cursor.current(), "expected `:`", "a field is always annotated");
                 } else {
@@ -3271,7 +3274,7 @@ const Parser = struct {
                         const written = try self.parseWrittenType();
                         // A keyword taken in the field's name declares no
                         // field, so no literal is asked to give it a value.
-                        if (self.cursor.tags[fname.index()] == .identifier) try self.builder.addField(.{
+                        if (isFieldName(self.cursor.tags[fname.index()])) try self.builder.addField(.{
                             .name = fname,
                             .written = written,
                             .type_end = self.justPassed(),
@@ -4068,10 +4071,10 @@ const Parser = struct {
         return .{ .start = self.cursor.spanAt(first).start, .end = self.cursor.spanAt(self.cursor.previousToken()).end };
     }
 
-    fn parseContractPath(self: *Parser) !node.ContractPath {
+    fn parseContractPath(self: *Parser, is_result: bool) !node.ContractPath {
         const start = self.cursor.current();
         const first: u32 = @intCast(self.builder.contract_steps.items.len);
-        const parsed = try self.parseContractProjection();
+        const parsed = try self.parseContractProjection(is_result);
         return .{
             .written = .{ .start = start, .end = parsed.end },
             .root = parsed.root,
@@ -4083,7 +4086,7 @@ const Parser = struct {
 
     /// Prefix dereferences follow their operand's postfix fields in the settled
     /// path. Parentheses retain their spelling without creating value expressions.
-    fn parseContractProjection(self: *Parser) std.mem.Allocator.Error!ContractProjection {
+    fn parseContractProjection(self: *Parser, is_result: bool) std.mem.Allocator.Error!ContractProjection {
         const start = self.cursor.current();
         if (self.atNestingLimit()) {
             try self.refuseToDescend(start, "this contract path nests too deeply");
@@ -4094,12 +4097,12 @@ const Parser = struct {
         defer self.depth -= 1;
 
         if (self.cursor.eat(.star)) |at| {
-            const operand = try self.parseContractProjection();
+            const operand = try self.parseContractProjection(is_result);
             try self.builder.contract_steps.append(self.gpa, .{ .dereference = at });
             return operand;
         }
         var parsed: ContractProjection = if (self.cursor.eat(.l_paren) != null) grouped: {
-            var inner = try self.parseContractProjection();
+            var inner = try self.parseContractProjection(is_result);
             if (self.cursor.eat(.r_paren)) |close| {
                 inner.end = TokenId.at(close.index() + 1);
             } else {
@@ -4107,7 +4110,7 @@ const Parser = struct {
             }
             break :grouped inner;
         } else named: {
-            const head = self.cursor.eat(.identifier) orelse {
+            const head = (if (is_result) self.eatFieldName() else self.cursor.eat(.identifier)) orelse {
                 try self.reportAt(.s_name, start, "expected a parameter name", "a contract names a parameter or its projections");
                 return .{ .root = .none, .end = start };
             };
@@ -4115,7 +4118,7 @@ const Parser = struct {
         };
         while (self.cursor.eat(.dot) != null) {
             const at = self.cursor.current();
-            const field = self.cursor.eat(.identifier) orelse {
+            const field = self.eatFieldName() orelse {
                 try self.reportAt(.s_name, at, "expected a field name", "a contract path names a field after the dot");
                 break;
             };
@@ -4123,6 +4126,17 @@ const Parser = struct {
             parsed.end = TokenId.at(field.index() + 1);
         }
         return parsed;
+    }
+
+    fn isFieldName(tag: Tag) bool {
+        return tag == .identifier or tag == .int_literal;
+    }
+
+    fn eatFieldName(self: *Parser) ?TokenId {
+        const tag = self.cursor.peek();
+        // A number on the next line can begin an expression of its own.
+        if (tag == .int_literal and self.cursor.precededByNewline()) return null;
+        return if (isFieldName(tag)) self.cursor.advance() else null;
     }
 
     fn atContract(self: *const Parser) bool {
@@ -4150,14 +4164,14 @@ const Parser = struct {
         }
         var target: node.ContractPath = .empty;
         if (kind != .retains and self.cursor.eat(.dot) != null) {
-            target = try self.parseContractPath();
+            target = try self.parseContractPath(true);
             if (self.cursor.eat(.colon) == null) {
                 try self.reportAt(.s_type, self.cursor.current(), "expected `:`", "a result target precedes its sources");
             }
         }
         var destination: node.ContractPath = .empty;
         if (kind == .retains) {
-            destination = try self.parseContractPath();
+            destination = try self.parseContractPath(false);
             if (self.cursor.eat(.colon) == null) {
                 try self.reportAt(.s_type, self.cursor.current(), "expected `:`", "retention names a destination before its sources");
             }
@@ -4165,7 +4179,7 @@ const Parser = struct {
         const source_start = contracts.items.len;
         while (!self.cursor.atEnd() and !self.cursor.at(.r_paren)) {
             const borrows_source = kind == .retains and self.cursor.eat(.keyword_borrow) != null;
-            const source = try self.parseContractPath();
+            const source = try self.parseContractPath(false);
             try contracts.append(self.gpa, .{ .kind = kind, .at = at, .source = source, .target = target, .destination = destination, .borrows_source = borrows_source });
             if (self.cursor.eat(.comma) == null) break;
         }
@@ -7405,8 +7419,9 @@ const Parser = struct {
                 const dot = self.cursor.current();
                 _ = self.cursor.advance();
                 const name = self.cursor.current();
-                const named = self.cursor.eat(.identifier) != null;
-                path = path and named;
+                const is_identifier = self.cursor.at(.identifier);
+                const named = self.eatFieldName() != null;
+                path = path and is_identifier;
                 if (!named) {
                     try self.reportAt(.s_name, name, "expected a name after `.`", "a `.` selects a part");
                 }
@@ -10742,7 +10757,7 @@ test "qualified trait references parse in every trait position" {
         \\@derive(protocol.Marker)
         \\struct Item {}
         \\impl protocol.Parent for Item {}
-        \\fn accepts[T: protocol.Parent](_value: T) where T: protocol.Parent {}
+        \\fn accepts[T: protocol.Parent](value: T) where T: protocol.Parent {}
         \\fn main() -> UInt8 { 0 }
     );
     try testing.expectEqual(@as(u32, 0), got.errors);
@@ -11568,9 +11583,9 @@ test "written selections follow applied grouped and chained bases" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const got = try parseProgramText(arena.allocator(),
-        \\fn first[T](_value: Box[T].Item) -> module.Box[T].Item { panic("unused") }
-        \\fn second[T](_value: (Box[T]).Item.Next) -> [UInt8; 2].Item { panic("unused") }
-        \\fn third[T](_value: (fn(read value: T) -> T).Item) {}
+        \\fn first[T](value: Box[T].Item) -> module.Box[T].Item { panic("unused") }
+        \\fn second[T](value: (Box[T]).Item.Next) -> [UInt8; 2].Item { panic("unused") }
+        \\fn third[T](value: (fn(read value: T) -> T).Item) {}
     );
     try testing.expectEqual(@as(u32, 0), got.errors);
     try testing.expect(std.mem.indexOf(u8, got.dump, "module.Box[T].Item") != null);
@@ -11583,7 +11598,7 @@ test "written selection missing member preserves following declarations" {
     defer arena.deinit();
     const gpa = arena.allocator();
     const source: Source = .{ .path = "t.lin", .text =
-        \\fn broken[T](_value: Box[T].) {}
+        \\fn broken[T](value: Box[T].) {}
         \\fn main() -> UInt8 { 0 }
     };
     var sink = Sink.init(gpa);
@@ -11606,7 +11621,7 @@ test "written selection height includes its completed base" {
     defer arena.deinit();
     const gpa = arena.allocator();
     var source: std.ArrayList(u8) = .empty;
-    try source.appendSlice(gpa, "fn consume(_value: ");
+    try source.appendSlice(gpa, "fn consume(value: ");
     for (0..max_nesting / 2) |_| try source.appendSlice(gpa, "Box[");
     try source.appendSlice(gpa, "UInt8");
     for (0..max_nesting / 2) |_| try source.append(gpa, ']');
@@ -12866,9 +12881,9 @@ test "benchmark declarations refuse invalid case shapes" {
 
 test "simd qualified array type syntax accepts numeric and Bool lanes" {
     const cases = [_][]const u8{
-        "fn consume(_value: @simd [Float32; 4]) {}",
-        "fn consume(_value: @simd [Bool; 9]) {}",
-        "fn consume[let n: UInt64](_value: @simd [Float32; n]) {}",
+        "fn consume(value: @simd [Float32; 4]) {}",
+        "fn consume(value: @simd [Bool; 9]) {}",
+        "fn consume[let n: UInt64](value: @simd [Float32; n]) {}",
     };
     for (cases) |text| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -12881,7 +12896,7 @@ test "simd qualified array type syntax accepts numeric and Bool lanes" {
 test "simd qualified array refuses a nonarray as a type error" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const codes = try codesOf(arena.allocator(), "fn consume(_value: @simd Float32) {}");
+    const codes = try codesOf(arena.allocator(), "fn consume(value: @simd Float32) {}");
     try testing.expect(std.mem.indexOfScalar(?Code, codes, .s_nesting) == null);
     try testing.expect(std.mem.indexOfScalar(?Code, codes, .s_type) != null);
 }
@@ -12891,7 +12906,7 @@ test "simd qualified array syntax reaches every written type position" {
         "fn produce() -> @simd [Float32; 4] { [1.0, 2.0, 3.0, 4.0] }",
         "fn produce(values: borrow @simd [Float32; 4]) -> borrow @simd [Float32; 4] where borrows(values) { values }",
         "fn local() { let values: @simd [Float32; 4] = [1.0, 2.0, 3.0, 4.0] }",
-        "fn take(_f: fn() -> @simd [Float32; 4]) {}",
+        "fn take(callback: fn() -> @simd [Float32; 4]) {}",
         "fn local() { let f = [] || -> @simd [Float32; 4] { [1.0, 2.0, 3.0, 4.0] } }",
         "enum Packet { Data(@simd [Float32; 4]) }",
         "struct Holder { values: @simd [Float32; 4] }",
@@ -12907,10 +12922,10 @@ test "simd qualified array syntax reaches every written type position" {
 
 test "simd generic arguments use the ordinary written type reader" {
     const cases = [_][]const u8{
-        "fn consume(_values: mem.Vec[@simd [Float32; 3]]) {}",
-        "fn local() { let _values = make[@simd [Float32; 3]]() }",
+        "fn consume(values: mem.Vec[@simd [Float32; 3]]) {}",
+        "fn local() { let values = make[@simd [Float32; 3]]() }",
         "type Wrapped = Wrapper[@simd [Float32; 3]]",
-        "fn consume(_values: Wrapper[borrow @simd [Bool; 9]]) {}",
+        "fn consume(values: Wrapper[borrow @simd [Bool; 9]]) {}",
     };
     for (cases) |text| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

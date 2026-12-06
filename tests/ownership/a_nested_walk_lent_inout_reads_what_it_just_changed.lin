@@ -6,7 +6,7 @@ fn main() -> UInt8 {
     var total: UInt64 = 0
     for inout row in grid {
         for inout list in row {
-            let _p = &list.push(1)
+            match &list.push(1) { _ => {} }
             total += list.as_slice().length()
         }
     }

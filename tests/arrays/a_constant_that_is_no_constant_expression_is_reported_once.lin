@@ -36,19 +36,19 @@ enum Choice {
 }
 
 fn take(
-    _shelf: borrow Shelf,
-    _crate: borrow Crate,
-    _row: borrow Row,
-    _rack: borrow Rack[UInt8],
-    _choice: borrow Choice,
-    _direct: borrow [UInt8; chosen],
-    _called: fn(read given: [UInt8; count]) -> UInt8,
+    _: borrow Shelf,
+    _: borrow Crate,
+    _: borrow Row,
+    _: borrow Rack[UInt8],
+    _: borrow Choice,
+    _: borrow [UInt8; chosen],
+    _: fn(read given: [UInt8; count]) -> UInt8,
 ) -> UInt8 {
     0
 }
 
 fn main() -> UInt8 {
-    let _held: [UInt8; chosen] = [1]
-    let _taker = take
+    let _: [UInt8; chosen] = [1]
+    let _ = take
     0
 }

@@ -20,8 +20,8 @@ module {
     %s0 = llvm.alloca %z0 x !llvm.ptr {alignment = 8 : i64} : (i64) -> !llvm.ptr
     cf.br ^b0
   ^b0:
-    %fa0 = func.constant @"lin.;impossible" : (i64) -> i64 loc("tests/codegen/a_never_parameter_uses_the_zero_sized_convention.lin":6:54)
-    %v0 = builtin.unrealized_conversion_cast %fa0 : (i64) -> i64 to !llvm.ptr loc("tests/codegen/a_never_parameter_uses_the_zero_sized_convention.lin":6:54)
+    %fa0 = func.constant @"lin.;impossible" : (i64) -> i64 loc("tests/codegen/a_never_parameter_uses_the_zero_sized_convention.lin":6:41)
+    %v0 = builtin.unrealized_conversion_cast %fa0 : (i64) -> i64 to !llvm.ptr loc("tests/codegen/a_never_parameter_uses_the_zero_sized_convention.lin":6:41)
     llvm.store %v0, %s0 : !llvm.ptr, !llvm.ptr loc("tests/codegen/a_never_parameter_uses_the_zero_sized_convention.lin":6:5)
     %v2 = arith.constant 0 : i64 loc("tests/codegen/a_never_parameter_uses_the_zero_sized_convention.lin":7:5)
     func.return %v2 : i64 loc("tests/codegen/a_never_parameter_uses_the_zero_sized_convention.lin":7:5)

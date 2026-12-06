@@ -15,8 +15,8 @@ fn close_answers_an_arrived_signal_delivered() {
     let answers = &sim.run(
         |inout world| {
             var waiting: WaitSet[io.SignalShare] = WaitSet.open()
-            let _one = &waiting.signal(.User1, |sink share| share).unwrap()
-            let _two = &waiting.signal(.User2, |sink share| share).unwrap()
+            let _ = &waiting.signal(.User1, |sink share| share).unwrap()
+            let _ = &waiting.signal(.User2, |sink share| share).unwrap()
             &world.deliver(.User1)
             &world.deliver(.User2)
             let first = &waiting.next().unwrap()
@@ -38,9 +38,9 @@ fn close_answers_an_arrived_signal_delivered() {
 fn close_answers_a_quiet_signal_undelivered() {
     var sim = io.Simulation.open(seed: 12).unwrap()
     let delivered = &sim.run(
-        |inout _world| {
+        |inout _| {
             var waiting: WaitSet[io.SignalShare] = WaitSet.open()
-            let _one = &waiting.signal(.User1, |sink share| share).unwrap()
+            let _ = &waiting.signal(.User1, |sink share| share).unwrap()
             var left = waiting.close()
             let share = &left.pop().unwrap()
             let delivered = share.delivered()

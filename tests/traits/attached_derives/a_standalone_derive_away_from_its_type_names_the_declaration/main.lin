@@ -6,7 +6,8 @@ trait Count[phantom A] {
 }
 
 template impl[A] Count[A] {
-    fn count(_self: Self) -> UInt8 {
+    fn count(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }

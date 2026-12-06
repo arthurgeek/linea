@@ -89,7 +89,8 @@ test "owned rendering outlives its input owner" {
 struct PartialRenderFixture {}
 
 impl Display for PartialRenderFixture {
-    fn fmt[W: Writer](_self: Self, inout w: W) -> Result[(), W.Error] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        let _ = borrow self
         &w.write_str("a")?
         &w.write_str("0123456789")
     }
@@ -134,13 +135,15 @@ test "boolean renderers name both values" {
 // `Never` has no values, so rendering one is unreachable. These let a type
 // such as `Option[Never]` render, where the `Never` case cannot occur.
 impl Display for Never {
-    fn fmt[W: Writer](self: Self, inout _w: W) -> Result[(), W.Error] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        let _ = borrow w
         match read self {}
     }
 }
 
 impl Debug for Never {
-    fn debug[W: Writer](self: Self, inout _w: W) -> Result[(), W.Error] {
+    fn debug[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        let _ = borrow w
         match read self {}
     }
 }
@@ -222,7 +225,8 @@ test "string debug quotes escapes and preserves utf8 scalars" {
 
 // Unit renders as `()`, so a whole `Result[(), E]` can be compared and reported.
 impl Debug for () {
-    fn debug[W: Writer](_self: (), inout w: W) -> Result[(), W.Error] {
+    fn debug[W: Writer](self: (), inout w: W) -> Result[(), W.Error] {
+        let _ = borrow self
         &w.write_str("()")
     }
 }
@@ -280,7 +284,7 @@ impl Writer for RefusingRendererWriter {
     type Error = UInt8
 
     fn write_str(inout self: Self, s: Str) -> Result[(), UInt8] where carries() {
-        let _bytes = s.length()
+        let _ = s.length()
         let read RefusingRendererWriter(calls) = self
         self = RefusingRendererWriter(calls + 1)
         .Err(renderer_refusal)

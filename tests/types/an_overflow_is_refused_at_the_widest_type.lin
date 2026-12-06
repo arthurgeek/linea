@@ -4,6 +4,6 @@
 // product of two of its values is refused rather than carried.
 fn main() -> UInt8 {
     let a: UInt64 = 18446744073709551615
-    let _b: UInt64 = a * a
+    let _: UInt64 = a * a
     0
 }

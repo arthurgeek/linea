@@ -79,7 +79,7 @@ fn parse_options(args: env.Args) -> Result[Options, UInt8] {
         let help = cmd.format_help(borrow matches) else |_| {
             return .Err(1)
         }
-        let _written = io.print(help.view())
+        match io.print(help.view()) { _ => () }
         help.release()
         return .Err(0)
     }

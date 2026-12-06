@@ -36,7 +36,7 @@ fn main() -> UInt8 {
     let limits = [UInt64(1), 2, 3]
     let reader = issue(
         sink [read limits] || {
-            let _first = limits[0]
+            let _ = limits[0]
         },
     )
     let first = limits[0]

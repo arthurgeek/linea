@@ -14,7 +14,7 @@ template impl Zero where reflect.target: struct, reflect.components: Zero {
             reflect.product,
             |component| {
                 let callback = |number: UInt64| number
-                let _seen = callback(number: UInt64(7))
+                let _ = callback(number: UInt64(7))
                 let value: component.Type = Zero.zero()
                 value
             },

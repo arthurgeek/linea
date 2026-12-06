@@ -6,7 +6,7 @@ struct Key {
 }
 
 fn take(sink k: Key) {
-    let Key { n: _n } = k
+    let Key { n: _ } = k
 }
 
 fn go(flag: Bool) -> UInt8 {

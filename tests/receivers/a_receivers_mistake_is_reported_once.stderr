@@ -1,15 +1,15 @@
 error[T-UnknownOperation]: `[UInt64; 3]` has no operation `bogus`
- --> tests/receivers/a_receivers_mistake_is_reported_once.lin:7:17
+ --> tests/receivers/a_receivers_mistake_is_reported_once.lin:7:13
   |
-7 |     let _view = xs.bogus().view()
-  |                 ^^^^^^^^ no operation of this name is declared for this type
+7 |     let _ = xs.bogus().view()
+  |             ^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `[UInt64; 3]` has no operation `bogus`
- --> tests/receivers/a_receivers_mistake_is_reported_once.lin:8:19
+ --> tests/receivers/a_receivers_mistake_is_reported_once.lin:8:13
   |
-8 |     let _length = xs.bogus().length()
-  |                   ^^^^^^^^ no operation of this name is declared for this type
+8 |     let _ = xs.bogus().length()
+  |             ^^^^^^^^ no operation of this name is declared for this type
 error[T-UnknownOperation]: `[UInt64; 3]` has no operation `bogus`
- --> tests/receivers/a_receivers_mistake_is_reported_once.lin:9:20
+ --> tests/receivers/a_receivers_mistake_is_reported_once.lin:9:13
   |
-9 |     let _missing = xs.bogus().absent()
-  |                    ^^^^^^^^ no operation of this name is declared for this type
+9 |     let _ = xs.bogus().absent()
+  |             ^^^^^^^^ no operation of this name is declared for this type

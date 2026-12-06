@@ -384,12 +384,12 @@ fn sum_in_three() -> Result[UInt64, task.PrepareError] {
     // before it, so no task is left running when the reason is handed on.
     let first_slot = task.prepare(low).settled()?
     let second_slot = task.prepare(middle).settled() else |reason| {
-        let _unrun = first_slot.cancel()
+        let _ = first_slot.cancel()
         return .Err(reason)
     }
     let third_slot = task.prepare(high).settled() else |reason| {
-        let _unrun = first_slot.cancel()
-        let _also_unrun = second_slot.cancel()
+        let _ = first_slot.cancel()
+        let _ = second_slot.cancel()
         return .Err(reason)
     }
     // Starting cannot fail, and all three start before any is waited for, so
@@ -1275,11 +1275,11 @@ enum Asked {
 fn ask_within(sink peer: Reply, limit: time.Duration) -> Asked {
     var waiting: task.WaitSet[Waited] = task.WaitSet.open()
     let answer = &waiting.received(peer, |sink ready| Waited.Answer(ready))
-    let timer = &waiting.after(limit, (), |sink _expired| Waited.Late)
+    let timer = &waiting.after(limit, (), |sink _| Waited.Late)
     let asked = match &waiting.next() {
         Some(Answer(peer)) => {
             // The reply won. The timer is taken back unfired.
-            let _unfired = &waiting.take(timer)
+            let _ = &waiting.take(timer)
             let (number, done) = peer.recv()
             done.close()
             Asked.Answered(number)
@@ -1455,7 +1455,7 @@ error[T-Mismatch]: expected `Chan[Recv[T, N], H]`, found `Chan[Send[UInt64, End]
 21  |     let _key = &waiting.received(sending, |sink ready| Waited.Ready(ready))
     |                                  ^^^^^^^ expected `Chan[Recv[T, N], H]`, found `Chan[Send[UInt64, End], ()]`
    ::: std/task/wait_set.lin
-295 | ... nk ready: Chan[Recv[T, N], H]) -> M](inout self: Self, sink chan: Chan[Recv[T, N], H], sink wrap: W) -> Registered[Chan[ ...
+297 | ... nk ready: Chan[Recv[T, N], H]) -> M](inout self: Self, sink chan: Chan[Recv[T, N], H], sink wrap: W) -> Registered[Chan[ ...
     |                                                                 ---- expected because of this parameter
 ```
 
@@ -1500,7 +1500,7 @@ fn main() -> Result[UInt8, io.IoError] {
         |inout world| {
             let started = time.Instant.now()
             var waiting: task.WaitSet[Woke] = task.WaitSet.open()
-            let _stop = &waiting.signal(.Terminate, |sink share| Woke.Stop(share)).unwrap()
+            let _ = &waiting.signal(.Terminate, |sink share| Woke.Stop(share)).unwrap()
             var timer = &waiting.after(time.Duration.from_seconds(1), UInt64(1), |sink n| Woke.Tick(n))
             var ticks = UInt64(0)
             loop {
@@ -1519,7 +1519,7 @@ fn main() -> Result[UInt8, io.IoError] {
                 }
             }
             // The next tick was registered and never fired.
-            let _unfired = &waiting.take(timer)
+            let _ = &waiting.take(timer)
             waiting.close().finish().unwrap()
             (ticks, started.elapsed().nanoseconds() / 1000000000)
         },
@@ -1562,6 +1562,34 @@ Each accepts an optional `policy: task.Policy` argument:
 - `Policy.Automatic` is the default and sizes the worker limit to the processors available to the process.
 - `Policy.Sequential`: runs every job on the caller, one after another, starts no task and is completely deterministic.
 - `Policy.Threads(max)`: runs at most `max` jobs at once, on tasks of their own. `map`, `all` and `lazy_map` start at most `max` worker tasks, and a worker that finishes takes the next items at once, so a call starts no more tasks however many items it maps; `join`, `join3` and `join4` run up to `max` jobs at once, on `max - 1` tasks of their own and the caller. `.Threads(1)` runs the jobs in turn on the caller, and a `max` of 0 stops the program.
+
+For an existing mutable `mem.View`, `task.reduce_view` lends disjoint,
+contiguous ranges to the worker callback and combines their answers in range
+order. A logical unit can span multiple elements, such as a whole row.
+`minimum_units_per_worker:` limits how finely the view is split, and
+`policy:` caps the number of ranges. The caller executes one range,
+and each other range needs at most one worker. A refused task preparation
+runs its portion on the caller with the same split and reduction order.
+To get the same result across worker counts, use a combine operation that
+can combine the answers to adjacent ranges. The `reduce_view_in` form
+takes a shareable allocator for the workers. With `.Automatic`, these
+traversals also use the selected Io's available execution lanes. A fiber
+loop supplies its carrier count, and a caller outside that loop runs one
+additional range if another processor is available. A simulation uses one
+range. An explicit `.Threads(max)` continues to choose the worker bound.
+
+When units differ in cost, `task.reduce_view_costed` also takes a slice with
+one unsigned estimate per logical unit. It uses the estimates to balance
+the work across contiguous ranges while keeping the same worker cap and
+minimum range size. Estimates can use any consistent scale, such as the
+expected number of iterations per row. Each logical unit stays whole, so
+smaller units let the split distribute work concentrated in one area.
+It keeps the ordinary equal-unit split if a weighted split would give a
+worker more estimated work than the busiest ordinary range. Equal
+estimates, an overflowing total, and a refused planning allocation also
+use the ordinary split. The
+`reduce_view_costed_in` form takes a shareable allocator for the split
+points and worker bodies.
 
 `independent_work.lin`:
 
@@ -1846,7 +1874,7 @@ and the test at the end of the file:
 test "pages come back fastest first" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     defer let report = &sim.run(
-        |inout _world| -> String {
+        |inout _| -> String {
             defer var arrived = fetch_fastest_first(listed())
             var report = String.new()
             for arrival in arrived.as_slice() {

@@ -57,6 +57,7 @@ fn main() -> UInt8 {
         None => 0,
     }
     let Held = Counter { Count = 1 }.Count
-    let _whole = Strings.parse_float64("1.5")
+    let whole = Strings.parse_float64("1.5")
+    let _ = borrow whole
     Add(apply(Clamp, found)) + shift() + halved + Held - 11 + For()
 }

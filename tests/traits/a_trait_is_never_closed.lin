@@ -5,7 +5,7 @@
 // Two reports for one missing brace, which is the shape of a delimiter
 // mistake: the parser cannot know where the trait was meant to end, so it
 // says what it found rather than guessing.
-trait _Measure {
+pub trait Measure {
     fn of(x: Self) -> UInt8
 
 fn main() -> UInt8 {

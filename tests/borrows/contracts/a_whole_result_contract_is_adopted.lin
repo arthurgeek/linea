@@ -16,7 +16,8 @@ struct Greeter {
 }
 
 impl[T] Handler[T] for Greeter {
-    fn handle(_self: Self, request: Request[T]) -> Option[Str] {
+    fn handle(self: Self, request: Request[T]) -> Option[Str] {
+        let _ = borrow self
         .Some(copy(request.name))
     }
 }
@@ -33,7 +34,7 @@ fn main() -> UInt8 {
     let first = serve(greeter, numbered)
     let second = serve(greeter, flagged)
     motd.release()
-    let _first = io.println(first.unwrap_or("none"))
-    let _second = io.println(second.unwrap_or("none"))
+    match io.println(first.unwrap_or("none")) { _ => {} }
+    match io.println(second.unwrap_or("none")) { _ => {} }
     0
 }

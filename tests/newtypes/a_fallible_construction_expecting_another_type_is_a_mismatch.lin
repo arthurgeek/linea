@@ -9,7 +9,7 @@ fn parse(stars: UInt8) -> Option[UInt8] {
 }
 
 fn main() -> UInt8 {
-    let _unrated: Option[Rating[Film]] = .None
+    let _: Option[Rating[Film]] = .None
     match parse(3) {
         Some(stars) => stars,
         None => 0,

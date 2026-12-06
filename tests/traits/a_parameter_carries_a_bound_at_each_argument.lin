@@ -18,7 +18,9 @@ impl Lookup[UInt64] for Board {
 }
 
 impl Lookup[Bool] for Board {
-    fn at(_self: Board, _i: Bool) -> UInt8 {
+    fn at(self: Board, i: Bool) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow i
         1
     }
 }

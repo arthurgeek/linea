@@ -47,6 +47,12 @@ const ParsedFile = @import("../parser/parser.zig").ParsedFile;
 const instantiate = @import("../sema/instantiate.zig").instantiate;
 const Purpose = @import("../sema/resolve.zig").Purpose;
 
+pub const Scope = enum {
+    entry,
+    /// Include all modules when the check names the owning library's directory.
+    check_library,
+};
+
 /// The first element of an import path that reaches the `std` dependency
 /// rather than the importing root. A directory of the program with that name
 /// cannot capture it, so what `std` means does not depend on what happens to
@@ -171,7 +177,7 @@ pub fn loadFromMemory(
     with_library: bool,
     ownership: MemoryOwnership,
 ) !Program {
-    return loadInputs(gpa, .{ .memory = ownership }, table, sink, interner, entry, null, files, purpose, with_library, null);
+    return loadInputs(gpa, .{ .memory = ownership }, table, sink, interner, entry, null, files, purpose, with_library, null, .entry);
 }
 
 /// Parsed embedded library storage shared by compilations in one driver session.
@@ -249,10 +255,10 @@ pub const LibraryPrefix = struct {
         std.debug.assert(table.count() == 0 and interner.count() == 0);
         // The library compiled as itself shares nothing with the copy a
         // prefix holds; it is loaded on its own.
-        if (try isStandard(gpa, files, dirOfEntry(entry))) return loadInputs(gpa, .{ .memory = ownership }, table, sink, interner, entry, null, files, purpose, true, null);
+        if (try isStandard(gpa, files, dirOfEntry(entry))) return loadInputs(gpa, .{ .memory = ownership }, table, sink, interner, entry, null, files, purpose, true, null, .entry);
         interner.* = try Interner.initPrefix(gpa, &self.interner);
         for (self.table.sources.items) |source| _ = try table.add(gpa, source);
-        return loadInputs(gpa, .{ .memory = ownership }, table, sink, interner, entry, null, files, purpose, true, self);
+        return loadInputs(gpa, .{ .memory = ownership }, table, sink, interner, entry, null, files, purpose, true, self, .entry);
     }
 };
 
@@ -316,7 +322,7 @@ pub const CheckedLibrary = struct {
         purpose: Purpose,
         ownership: MemoryOwnership,
     ) !Program {
-        return self.loadModuleFromMemory(gpa, table, sink, interner, entry, null, files, purpose, ownership);
+        return self.loadModuleFromMemory(gpa, table, sink, interner, entry, null, files, purpose, ownership, .entry);
     }
 
     /// `loadFromMemory` with `module`, a directory inside the source root
@@ -333,8 +339,9 @@ pub const CheckedLibrary = struct {
         files: []const InMemoryFile,
         purpose: Purpose,
         ownership: MemoryOwnership,
+        scope: Scope,
     ) !Program {
-        return self.loadInputs(gpa, .{ .memory = ownership }, table, sink, interner, entry, module, files, purpose);
+        return self.loadInputs(gpa, .{ .memory = ownership }, table, sink, interner, entry, module, files, purpose, scope);
     }
 
     /// `loader.loadFromDisk`, with the library's sources in place of
@@ -348,8 +355,9 @@ pub const CheckedLibrary = struct {
         interner: *Interner,
         entry: []const u8,
         purpose: Purpose,
+        scope: Scope,
     ) !Program {
-        return loadFromDiskWith(gpa, io, table, sink, interner, entry, purpose, true, self);
+        return loadFromDiskWith(gpa, io, table, sink, interner, entry, purpose, true, self, scope);
     }
 
     /// `reading`, with its reads shared through `shared` unless the caller
@@ -371,11 +379,12 @@ pub const CheckedLibrary = struct {
         module: ?[]const u8,
         files: []const InMemoryFile,
         purpose: Purpose,
+        scope: Scope,
     ) !Program {
         std.debug.assert(table.count() == 0 and interner.count() == 0);
         // The library compiled as itself shares nothing with the copy a
         // prefix holds; it is loaded on its own.
-        if (try isStandard(gpa, files, dirOfEntry(entry))) return loader_mod.loadInputs(gpa, given, table, sink, interner, entry, module, files, purpose, true, null);
+        if (try isStandard(gpa, files, dirOfEntry(entry))) return loader_mod.loadInputs(gpa, given, table, sink, interner, entry, module, files, purpose, true, null, scope);
         const diagnostics = sink.checkpoint();
         interner.* = try Interner.initPrefix(gpa, &self.resolved.interner);
         for (self.sources.table.sources.items) |source| _ = try table.add(gpa, source);
@@ -403,7 +412,7 @@ pub const CheckedLibrary = struct {
             },
             .disk => input,
         };
-        var candidate = try loader_mod.loadInputs(gpa, candidate_input, table, sink, interner, entry, module, files, purpose, true, &self.sources);
+        var candidate = try loader_mod.loadInputs(gpa, candidate_input, table, sink, interner, entry, module, files, purpose, true, &self.sources, scope);
         const compatible = try self.resolved.canResume(gpa, &candidate, interner);
         const kept = switch (input) {
             .memory => |ownership| ownership == .borrow or ownership == .borrow_reading_disk,
@@ -420,7 +429,7 @@ pub const CheckedLibrary = struct {
             interner.* = try Interner.initPrefix(gpa, &self.resolved.interner);
             for (self.sources.table.sources.items) |source| _ = try table.add(gpa, source);
         }
-        return loader_mod.loadInputs(gpa, input, table, sink, interner, entry, module, files, purpose, true, if (compatible) &self.sources else null);
+        return loader_mod.loadInputs(gpa, input, table, sink, interner, entry, module, files, purpose, true, if (compatible) &self.sources else null, scope);
     }
 
     pub fn checkProgram(
@@ -476,6 +485,7 @@ fn loadInputs(
     purpose: Purpose,
     with_library: bool,
     prefix: ?*const LibraryPrefix,
+    scope: Scope,
 ) !Program {
     const zone = tracy.beginZone(@src(), "load");
     defer zone.end();
@@ -545,12 +555,15 @@ fn loadInputs(
     // is why loading follows imports. What a root's tests are is a different
     // question with a different answer: a module written to hold tests is
     // exactly the one nothing imports, so answering it by reachability finds
-    // none of them and says so in a transcript that reads as success.
+    // none of them and says so in a transcript that reads as success. A
+    // library checked from its own directory also needs all possible callers
+    // of its internal declarations.
     //
     // Idempotent, because a module already loaded is returned rather than
     // loaded twice -- one directory is one module however many routes reach
     // it, and this is another route.
-    if (purpose != .program and !entry_is_file) {
+    const load_own_modules = purpose != .program or (scope == .check_library and declared.kind == .library and module == null);
+    if (load_own_modules and !entry_is_file) {
         for (sorted) |f| {
             // A named module's tests are its own and those beneath it.
             if (module) |named| if (!within(dirOf(f.path), named)) continue;
@@ -559,14 +572,6 @@ fn loadInputs(
             if (!l.ownedByPrimary(dirOf(f.path))) continue;
             _ = try l.load(dirOf(f.path), null, .primary);
         }
-    }
-
-    // What else an import written in the root could load, before the library
-    // is loaded and the loader reads its directories instead.
-    const unloaded = try l.unloadedRoutes(sorted);
-    errdefer {
-        for (unloaded) |route| gpa.free(route);
-        gpa.free(unloaded);
     }
 
     // A program with no readable entry still has to be a program: every pass
@@ -647,6 +652,14 @@ fn loadInputs(
             m.externs = grantedTo(held.externs, route, held.name);
         }
     }
+    // What remains unread in the primary root, whose directory map is
+    // distinct from the embedded library's.
+    const unloaded = try l.unloadedModules(if (entry_is_file) entry else null);
+    errdefer {
+        for (unloaded.routes) |route| gpa.free(route);
+        gpa.free(unloaded.routes);
+    }
+
     const roots = try l.rootFacts();
     errdefer {
         for (roots) |r| r.deinit(gpa);
@@ -689,7 +702,8 @@ fn loadInputs(
         // tests it.
         .kind = kind,
         .roots = roots,
-        .unloaded_routes = unloaded,
+        .unloaded_routes = unloaded.routes,
+        .primary_scope_complete = !unloaded.has_sources,
         .native = foreign.native,
         .link = foreign.link,
         .ast = ast,
@@ -827,8 +841,9 @@ pub fn loadFromDisk(
     entry: []const u8,
     purpose: Purpose,
     with_library: bool,
+    scope: Scope,
 ) !Program {
-    return loadFromDiskWith(gpa, io, table, sink, interner, entry, purpose, with_library, null);
+    return loadFromDiskWith(gpa, io, table, sink, interner, entry, purpose, with_library, null, scope);
 }
 
 /// The library modules the program at `entry` imports, directly or through
@@ -838,14 +853,14 @@ pub fn loadFromDisk(
 /// loaded without the library, so a program that cannot pays nothing for
 /// reading one; a program that does not load is answered null too, and the
 /// ordinary load reports why.
-pub fn resumableLibraryOf(gpa: std.mem.Allocator, io: std.Io, entry: []const u8, purpose: Purpose) !?[]const []const u8 {
+pub fn resumableLibraryOf(gpa: std.mem.Allocator, io: std.Io, entry: []const u8, purpose: Purpose, scope: Scope) !?[]const []const u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
     var table: FileTable = .empty;
     var sink = Sink.init(scratch);
     var interner: Interner = .empty;
-    const program = loadFromDiskWith(scratch, io, &table, &sink, &interner, entry, purpose, false, null) catch return null;
+    const program = loadFromDiskWith(scratch, io, &table, &sink, &interner, entry, purpose, false, null, scope) catch return null;
     return resumableLibraryIn(gpa, &program);
 }
 
@@ -895,6 +910,7 @@ fn loadFromDiskWith(
     purpose: Purpose,
     with_library: bool,
     resumed_from: ?*const CheckedLibrary,
+    scope: Scope,
 ) !Program {
     // A command line says which it means and is believed. Bounded by the
     // directory the compiler was run in, so a manifest further up names
@@ -924,8 +940,8 @@ fn loadFromDiskWith(
         try files.append(gpa, .{ .path = listed.path, .text = listed.text orelse "" });
     }
 
-    if (resumed_from) |checked| return checked.loadInputs(gpa, .{ .disk = io }, table, sink, interner, given, found.module, files.items, purpose);
-    return loadInputs(gpa, .{ .disk = io }, table, sink, interner, given, found.module, files.items, purpose, with_library, null);
+    if (resumed_from) |checked| return checked.loadInputs(gpa, .{ .disk = io }, table, sink, interner, given, found.module, files.items, purpose, scope);
+    return loadInputs(gpa, .{ .disk = io }, table, sink, interner, given, found.module, files.items, purpose, with_library, null, scope);
 }
 
 /// Whether an import can name the directory at `relative`, a `/`-separated
@@ -2981,10 +2997,11 @@ const Loader = struct {
     /// The import route of every directory of the root's own that holds
     /// sources and that nothing loaded, once each, in the order `files`
     /// names them: what an `import` written in the root could load besides
-    /// what it does, for a help offering one.
+    /// what it does, for a help offering one. Also records whether any sources
+    /// were left unread, including those without an import route.
     ///
     /// **Bound:** one pass over the files.
-    fn unloadedRoutes(self: *Loader, files: []const InMemoryFile) LoadError![]const []const u8 {
+    fn unloadedModules(self: *Loader, only: ?[]const u8) LoadError!struct { routes: []const []const u8, has_sources: bool } {
         var routes: std.ArrayList([]const u8) = .empty;
         errdefer {
             for (routes.items) |route| self.gpa.free(route);
@@ -2992,16 +3009,24 @@ const Loader = struct {
         }
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         const a = self.scratch.allocator();
-        for (files) |f| {
+        var has_sources = false;
+        for (self.files) |f| {
             if (!std.mem.endsWith(u8, f.path, ".lin")) continue;
             const dir = dirOf(f.path);
-            if (std.mem.eql(u8, dir, self.primary_dir) or self.by_dir.contains(dir)) continue;
+            if (self.by_dir.contains(dir)) {
+                if (only) |file| {
+                    if (std.mem.eql(u8, dir, self.primary_dir) and !std.mem.eql(u8, f.path, file)) has_sources = true;
+                }
+                continue;
+            }
             if (!self.ownedByPrimary(dir)) continue;
+            has_sources = true;
+            if (std.mem.eql(u8, dir, self.primary_dir)) continue;
             if ((try seen.getOrPut(a, dir)).found_existing) continue;
             if (!try self.importableDir(dir, .primary)) continue;
             try routes.append(self.gpa, try self.routeTo(dir, .primary));
         }
-        return routes.toOwnedSlice(self.gpa);
+        return .{ .routes = try routes.toOwnedSlice(self.gpa), .has_sources = has_sources };
     }
 
     fn ownedByPrimary(self: *const Loader, dir: []const u8) bool {
@@ -4986,7 +5011,7 @@ test "a path naming no file is refused as that path" {
     // walk would return that program and answer nothing about what was named.
     try testing.expectError(
         error.FileNotFound,
-        loadFromDisk(gpa, testing.io, &table, &sink, &interner, absent, .program, false),
+        loadFromDisk(gpa, testing.io, &table, &sink, &interner, absent, .program, false, .entry),
     );
 }
 
@@ -5006,12 +5031,12 @@ test "disk loading reads source bytes only for reached modules" {
     var table: FileTable = .empty;
     var sink = Sink.init(gpa);
     var interner: Interner = .empty;
-    const program = try loadFromDisk(gpa, testing.io, &table, &sink, &interner, root, .program, false);
+    const program = try loadFromDisk(gpa, testing.io, &table, &sink, &interner, root, .program, false, .entry);
     try testing.expectEqual(@as(usize, 1), program.modules.len);
     try testing.expect(!sink.hasErrors());
 
     // Test discovery reaches modules even when the entry imports none of them.
-    try testing.expectError(error.SourceTooLarge, loadFromDisk(gpa, testing.io, &table, &sink, &interner, root, .tests, false));
+    try testing.expectError(error.SourceTooLarge, loadFromDisk(gpa, testing.io, &table, &sink, &interner, root, .tests, false, .entry));
 }
 
 test "an import names a directory whose every name is an identifier, outside `std`" {
@@ -5240,14 +5265,14 @@ test "a dependency path follows a `..` after a symlink as the file system does, 
         var table: FileTable = .empty;
         var sink = Sink.init(gpa);
         var interner: Interner = .empty;
-        _ = try loadFromDisk(gpa, testing.io, &table, &sink, &interner, try std.fs.path.join(gpa, &.{ root, "app/main.lin" }), .program, false);
+        _ = try loadFromDisk(gpa, testing.io, &table, &sink, &interner, try std.fs.path.join(gpa, &.{ root, "app/main.lin" }), .program, false, .entry);
         try testing.expect(!sink.hasErrors());
     }
     {
         var table: FileTable = .empty;
         var sink = Sink.init(gpa);
         var interner: Interner = .empty;
-        _ = try loadFromDisk(gpa, testing.io, &table, &sink, &interner, try std.fs.path.join(gpa, &.{ root, "looped/main.lin" }), .program, false);
+        _ = try loadFromDisk(gpa, testing.io, &table, &sink, &interner, try std.fs.path.join(gpa, &.{ root, "looped/main.lin" }), .program, false, .entry);
         try testing.expectEqual(@as(usize, 1), sink.items().len);
         try testing.expectEqual(Code.m_dependency, sink.items()[0].code.?);
         try testing.expect(std.mem.indexOf(u8, sink.items()[0].message, "symbolic link") != null);
@@ -7636,6 +7661,19 @@ test "a sanitized module instruments every function it defines and only then" {
     }
 }
 
+// These fixtures load custom standard-library sources as the owning root so
+// the embedded copies are not used. Give the retained prefix the identity it
+// has when the loader reads the standard library as a dependency.
+fn identifyStandardLibraryFixture(gpa: std.mem.Allocator, program: *Program) !void {
+    const modules = try gpa.dupe(Module, program.modules);
+    for (modules) |*module| {
+        try testing.expect(module.library);
+        module.root = standard_root;
+    }
+    program.modules = modules;
+    program.kind = .library;
+}
+
 test "checked unused library delegation resumes generic indexing and traversal" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -7671,8 +7709,7 @@ test "checked unused library delegation resumes generic indexing and traversal" 
         false,
         .borrow,
     );
-    prefix.sources.program.kind = .library;
-    for (prefix.sources.program.modules) |module| try testing.expect(module.library);
+    try identifyStandardLibraryFixture(sources_gpa, &prefix.sources.program);
     prefix.resolved = try @import("../sema/resolve.zig").resolveLibraryPrefix(gpa, &prefix.sources.program, &prefix.sources.interner, &library_sink);
     defer prefix.resolved.deinit();
     prefix.checked = try @import("../sema/typecheck.zig").typecheckLibraryPrefix(gpa, &prefix.resolved.result.expanded, &prefix.resolved.result.resolution, &library_sink);
@@ -8408,8 +8445,7 @@ test "slow: checked construction derives survive library reuse and fallback" {
         false,
         .borrow,
     );
-    prefix.sources.program.kind = .library;
-    for (prefix.sources.program.modules) |module| try testing.expect(module.library);
+    try identifyStandardLibraryFixture(sources_gpa, &prefix.sources.program);
     prefix.resolved = try @import("../sema/resolve.zig").resolveLibraryPrefix(gpa, &prefix.sources.program, &prefix.sources.interner, &library_sink);
     defer prefix.resolved.deinit();
     prefix.checked = try @import("../sema/typecheck.zig").typecheckLibraryPrefix(gpa, &prefix.resolved.result.expanded, &prefix.resolved.result.resolution, &library_sink);
@@ -8630,6 +8666,8 @@ test "slow: GPU selector declarations have their certified signatures" {
         .{ .before = "linea_gpu_function(body: fn(value: Float32) -> Float32) -> UInt64", .after = "linea_gpu_function(body: fn(value: Float32) -> Float32) -> UInt64 where carries(body)", .refusal = null },
         .{ .before = "linea_gpu_matmul_function() -> UInt64", .after = "linea_gpu_matmul_function(count: UInt64 = 0) -> UInt64", .refusal = .t_extern_runtime },
         .{ .before = "linea_gpu_matmul_function() -> UInt64", .after = "linea_gpu_matmul_function() -> UInt32" },
+        .{ .before = "linea_gpu_unary_typed[I, T](body: fn(value: I) -> T where carries())", .after = "linea_gpu_unary_typed[I, T](body: fn(value: T) -> I where carries())" },
+        .{ .before = "linea_gpu_binary_typed[L, R, T](body: fn(left: L, right: R) -> T where carries())", .after = "linea_gpu_binary_typed[L, R, T](body: fn(left: R, right: L) -> T where carries())" },
     };
     for (cases) |case| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -8656,14 +8694,19 @@ test "slow: GPU selector declarations have their certified signatures" {
             defer held.deinit();
             try testing.expect(case.refusal == null);
             const raw = held.typing.raw_accesses;
-            for ([_]struct { decl: DeclId, arity: ?u32 }{
-                .{ .decl = raw.gpu_function, .arity = 1 },
-                .{ .decl = raw.gpu_reduce_function, .arity = 2 },
-                .{ .decl = raw.gpu_matmul_function, .arity = null },
+            for ([_]struct { decl: DeclId, kind: @import("../sema/types.zig").GpuSelectorKind }{
+                .{ .decl = raw.gpu_function, .kind = .map },
+                .{ .decl = raw.gpu_reduce_function, .kind = .reduce },
+                .{ .decl = raw.gpu_matmul_function, .kind = .matmul },
             }) |selector| {
                 try testing.expect(selector.decl != .none);
                 const signature = held.typing.get(held.typing.declSignature(selector.decl)).callable;
-                try testing.expect(held.typing.validGpuSelectorSignature(signature, selector.arity));
+                try testing.expect(held.typing.validGpuSelectorSignature(signature, selector.kind));
+            }
+            for ([_]DeclId{ raw.gpu_unary_typed, raw.gpu_binary_typed }, 1..) |decl, arity| {
+                try testing.expect(decl != .none);
+                const signature = held.typing.get(held.typing.declSignature(decl)).callable;
+                try testing.expect(held.typing.validTypedGpuSelectorSignature(signature, @intCast(arity), decl));
             }
         } else |err| if (err != error.InvalidLibraryPrefix) return err;
         if (case.refusal) |code| {
@@ -9089,10 +9132,10 @@ test "simd returned components preserve independent generic argument positions" 
         \\    let requested: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
         \\    let forward = independent(requested, plain)
         \\    let reverse = independent(plain, requested)
-        \\    let forward_first = forward._0 + forward._0
-        \\    let forward_second = forward._1 + forward._1
-        \\    let reverse_first = reverse._0 + reverse._0
-        \\    let reverse_second = reverse._1 + reverse._1
+        \\    let forward_first = forward.0 + forward.0
+        \\    let forward_second = forward.1 + forward.1
+        \\    let reverse_first = reverse.0 + reverse.0
+        \\    let reverse_second = reverse.1 + reverse.1
         \\    UInt8(forward_first[0] + forward_second[0] + reverse_first[0] + reverse_second[0])
         \\}
     );
@@ -9141,8 +9184,8 @@ test "simd component inputs specialize unchanged ordinary tuple parameters indep
     var sink = Sink.init(gpa);
     var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
         \\fn components(pair: ([Float32; 4], [Float32; 4])) -> Float32 {
-        \\    let first = pair._0 + pair._0
-        \\    let second = pair._1 + pair._1
+        \\    let first = pair.0 + pair.0
+        \\    let second = pair.1 + pair.1
         \\    first[0] + second[0]
         \\}
         \\fn main() -> UInt8 {
@@ -13446,7 +13489,7 @@ test "named module discovery retains its own functions and reached imports only"
         \\pub fn unrelated() -> @simd [UInt8; 2] { [1, 2] }
         },
     };
-    const program = try loadInputs(gpa, .{ .memory = .borrow }, &table, &sink, &names, "project", "project/selected", files, .program, false, null);
+    const program = try loadInputs(gpa, .{ .memory = .borrow }, &table, &sink, &names, "project", "project/selected", files, .program, false, null, .entry);
     var semantics = try checkProgram(gpa, gpa, &program, &names, &sink, .program);
     defer semantics.deinit(gpa);
     try testing.expect(!sink.hasErrors());
@@ -19726,7 +19769,7 @@ test "slow: simd kept body source certificates refuse mismatched bytes and unkno
         // embedded source is intentionally ineligible for prefix reuse; the
         // ordinary program loader would discard it and reload the binary's
         // library. Naming a module of this root keeps every accepted byte.
-        var program = try loadInputs(gpa, .{ .memory = .borrow }, &table, &sink, &names, library.prelude_dir, "std/kept_witness_check", files, .program, false, null);
+        var program = try loadInputs(gpa, .{ .memory = .borrow }, &table, &sink, &names, library.prelude_dir, "std/kept_witness_check", files, .program, false, null, .entry);
         defer program.deinit(gpa);
         // The fixture asks for a program over this supplied library copy;
         // the library's manifest still owns module identities/extern grants,

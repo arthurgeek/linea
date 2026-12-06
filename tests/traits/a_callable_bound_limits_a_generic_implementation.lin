@@ -1,5 +1,5 @@
 trait Show {
-    fn show(_self: Self) -> UInt8
+    fn show(_: Self) -> UInt8
 }
 
 struct Holder[T] {
@@ -7,7 +7,7 @@ struct Holder[T] {
 }
 
 impl[T: fn(read value: UInt8) -> UInt8] Show for Holder[T] {
-    fn show(_self: Holder[T]) -> UInt8 {
+    fn show(_: Holder[T]) -> UInt8 {
         0
     }
 }

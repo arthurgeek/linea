@@ -9,7 +9,7 @@ error[S-Expr]: expected an expression
 3 |     let answer: UInt8 = 0
   |     ^ this is not the start of an expression
 error[T-ArraySize]: an inferred array length needs an array literal to count
- --> tests/arrays/inferred_length/missing_initializer_recovers.lin:2:26
+ --> tests/arrays/inferred_length/missing_initializer_recovers.lin:2:20
   |
-2 |     let _values: [UInt8; _]
-  |                          ^ supply an array literal or write an explicit length
+2 |     let _: [UInt8; _]
+  |                    ^ supply an array literal or write an explicit length

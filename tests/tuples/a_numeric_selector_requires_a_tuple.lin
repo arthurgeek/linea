@@ -1,0 +1,6 @@
+struct Point { x: UInt8, y: UInt8 }
+
+fn main() -> UInt8 {
+    let point = Point { x = 4, y = 7 }
+    point.0
+}

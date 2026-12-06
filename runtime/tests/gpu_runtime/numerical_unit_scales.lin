@@ -1,0 +1,56 @@
+import std.gpu
+
+fn positive(value: Float32) -> Float32 {
+    value * 1.0
+}
+
+fn negative(value: Float32) -> Float32 {
+    -1.0 * value
+}
+
+fn later_scale(value: Float32, factor: Float32) -> Float32 {
+    var result = value
+    var round = Float32(0.0)
+    while round < 1.0 {
+        result = (result * 1.0) * factor
+        round = round + 1.0
+    }
+    result
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    let values = [
+        Float32(0.0),
+        -0.0,
+        1.0,
+        -1.0,
+        Float32.from_bits(1),
+        Float32.from_bits(2147483649),
+        Float32.from_bits(2139095040),
+        Float32.from_bits(4286578688),
+        Float32.from_bits(2139095041),
+        Float32.from_bits(4290772993),
+    ]
+    let factors = [Float32(2.0), 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+    defer let device = gpu.Device.open()?
+    defer let input = device.upload(values.as_slice(), [UInt64(10)])?
+    defer let other = device.upload(factors.as_slice(), [UInt64(10)])?
+    defer let unchanged = input.map(positive)?
+    defer let negated = input.map(negative)?
+    defer let chained = input.zip_with(other, later_scale)?
+    defer let a = gpu.download(unchanged)?
+    defer let b = gpu.download(negated)?
+    defer let c = gpu.download(chained)?
+    for i in UInt64(0)..10 {
+        if a[i].to_bits() != positive(values[i]).to_bits() {
+            return .Ok(1)
+        }
+        if b[i].to_bits() != negative(values[i]).to_bits() {
+            return .Ok(2)
+        }
+        if c[i].to_bits() != later_scale(values[i], factors[i]).to_bits() {
+            return .Ok(3)
+        }
+    }
+    .Ok(0)
+}

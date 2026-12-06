@@ -22,7 +22,7 @@ fn main() -> UInt8 {
     }
     let worker = task.start(
         sink [read held] |sink me: Chan[End]| {
-            let _n = held.length()
+            let _ = held.length()
             me.close()
         },
     ).unwrap()

@@ -1,6 +1,6 @@
 enum Failure { Code(UInt8) }
 
 fn main() -> UInt8 {
-    let _make = Failure.Code
+    let _ = Failure.Code
     0
 }

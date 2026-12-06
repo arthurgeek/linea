@@ -11,11 +11,13 @@ struct Crate[T] {
     tray: Tray[T],
 }
 
-fn ship[T: Discardable](sink _crate: Crate[T]) -> UInt8 {
+fn ship[T: Discardable](sink crate: Crate[T]) -> UInt8 {
+    let _ = borrow crate
     1
 }
 
-fn hoard[U: Owned](sink _crate: Crate[U]) -> UInt8 {
+fn hoard[U: Owned](sink crate: Crate[U]) -> UInt8 {
+    let _ = borrow crate
     2
 }
 

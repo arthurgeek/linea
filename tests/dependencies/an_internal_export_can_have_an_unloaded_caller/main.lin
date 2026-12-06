@@ -1,0 +1,5 @@
+import support
+
+fn main() -> UInt8 {
+    support.answer()
+}

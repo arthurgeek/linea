@@ -78,7 +78,7 @@ fn open_store(name: Str, memory: Bool) -> Result[Store, OpenError] {
             let connected = if memory {
                 Book.open_in_memory(owned_name.view())
             } else {
-                Book.initialize(owned_name.view()).and_then([owned_name] |sink _initialized| Book.connect(owned_name.view()))
+                Book.initialize(owned_name.view()).and_then([owned_name] |sink _| Book.connect(owned_name.view()))
             }
             match connected {
                 Ok(book) => {
@@ -171,7 +171,7 @@ test "fiber clients sign and read without acquiring the database thread" {
         let before = task.current_carrier().unwrap()
         defer let store = Store.in_memory("fiber_clients_sign_and_read").unwrap()
         let client = store.client()
-        let system_owner = store.owner.client().call(|inout _state: Option[Book]| task.current_carrier().is_none())
+        let system_owner = store.owner.client().call(|inout _: Option[Book]| task.current_carrier().is_none())
         client.sign("Ada", "Hello from a fiber").unwrap()
         defer let entries = client.newest(10).unwrap()
         let correct = entries.length() == 1 && entries[0].name.view() == "Ada" && entries[0].message.view() == "Hello from a fiber"

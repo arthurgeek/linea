@@ -3,7 +3,7 @@
 // under the same dot, and neither is something a value can have.
 import pct
 
-fn width(_t: pct.thing) -> UInt8 {
+fn width(_: pct.thing) -> UInt8 {
     3
 }
 

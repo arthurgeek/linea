@@ -63,7 +63,8 @@ test "a cookie error displays its reason" {
 // A refused cookie is the handler's own mistake, so a handler that propagates
 // one with `?` answers 500.
 impl[P: Allocator] From[CookieError] for Error[P] {
-    fn from(sink _source: CookieError) -> Error[P] {
+    fn from(sink source: CookieError) -> Error[P] {
+        let _ = borrow source
         Error.new(.InternalServerError)
     }
 }
@@ -611,7 +612,7 @@ impl[P: Allocator] Response[P] {
             var response = text(sent.request(), "ok").unwrap()
             &response.set_cookie("v", value, path: "/").unwrap()
             let header = response.header("Set-Cookie").unwrap()
-            let (pair, _attributes) = header.split_once("; ").unwrap()
+            let (pair, _) = header.split_once("; ").unwrap()
             defer var returned = exchange.request("GET", "/").unwrap()
             &returned.add_header("Cookie", pair).unwrap()
             testing.assert(cookie_reads(returned.request(), "v", .Some(value)), "a value did not read back as it was set")?

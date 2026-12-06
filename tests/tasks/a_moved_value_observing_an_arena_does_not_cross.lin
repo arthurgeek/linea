@@ -12,7 +12,8 @@ fn main() -> UInt8 {
     defer let arena = mem.Arena.open(mem.system(), 64)
     let handle = arena.handle()
     let body = sink [sink handle] |sink me: Chan[End]| {
-        let _bytes = handle.acquire(8)
+        let bytes = handle.acquire(8)
+        let _ = borrow bytes
         me.close()
     }
     let slot = task.prepare(body).unwrap()

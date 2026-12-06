@@ -25,7 +25,7 @@ let nanoseconds_per_millisecond: UInt64 = 1000000
 test "inherited resolves in the task that uses it" {
     var sim = Simulation.open(seed: 1).unwrap()
     let captured = current()
-    let (selected, simulated) = &sim.run(|inout _world| (inherited.runtime_identity(), inherited.is_simulated()))
+    let (selected, simulated) = &sim.run(|inout _| (inherited.runtime_identity(), inherited.is_simulated()))
     sim.close()
     testing.assert_eq(captured, system(), "capturing the current Io changed it later")?
     testing.assert(selected != captured.runtime_identity(), "inherited captured the caller's earlier Io")?
@@ -34,7 +34,7 @@ test "inherited resolves in the task that uses it" {
 
 test "the io inside a run is its simulation" {
     var sim = Simulation.open(seed: 1).unwrap()
-    let (inside, simulated) = &sim.run(|inout _world| (current(), current().is_simulated()))
+    let (inside, simulated) = &sim.run(|inout _| (current(), current().is_simulated()))
     sim.close()
     testing.assert(inside != system(), "the Io inside a run was the system")?
     testing.assert(simulated, "the Io inside a run was not a simulation")?
@@ -130,8 +130,8 @@ impl Simulation {
     test "a simulation opens with the default network or the one given" {
         var plain = Simulation.open(seed: 1).unwrap()
         var slow = Simulation.open(seed: 1, network: Network { latency_ms = 250, ..Network.default() }).unwrap()
-        let plain_ms = &plain.run(|inout _world| time.Instant.now().monotonic_nanoseconds())
-        let slow_ms = &slow.run(|inout _world| time.Instant.now().monotonic_nanoseconds())
+        let plain_ms = &plain.run(|inout _| time.Instant.now().monotonic_nanoseconds())
+        let slow_ms = &slow.run(|inout _| time.Instant.now().monotonic_nanoseconds())
         plain.close()
         slow.close()
         testing.assert_eq(plain_ms, slow_ms, "two simulations started their clocks at different instants")?
@@ -158,7 +158,7 @@ impl Simulation {
         let outer = linea_io_switch(self.identity)
         var world = World { identity = self.identity }
         let answer = &body(&world)
-        let _restored = linea_io_switch(outer)
+        let _ = linea_io_switch(outer)
         answer
     }
 
@@ -166,7 +166,7 @@ impl Simulation {
         var sim = Simulation.open(seed: 1).unwrap()
         let started = time.Instant.now()
         let slept = &sim.run(
-            |inout _world| {
+            |inout _| {
                 let before = time.Instant.now()
                 time.sleep(time.Duration.from_seconds(3600))
                 before.elapsed()
@@ -204,7 +204,7 @@ impl Simulation {
 
     test "a closed simulation leaves the system current" {
         var sim = Simulation.open(seed: 1).unwrap()
-        &sim.run(|inout _world| {})
+        &sim.run(|inout _| {})
         sim.close()
         testing.assert_eq(current(), system(), "a closed simulation stayed current")?
     }

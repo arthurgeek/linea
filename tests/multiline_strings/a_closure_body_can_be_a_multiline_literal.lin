@@ -1,5 +1,5 @@
 fn main() -> UInt8 {
-    let title = |_n: UInt8|
+    let title = |_: UInt8|
         \\Chapter
     UInt8(title(1).length()) - 7
 }

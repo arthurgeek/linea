@@ -14,7 +14,7 @@ struct Holder {
 fn main() -> UInt8 {
     var ticket = Ticket.Seat(1)
     let holder = Holder { row = 2 }
-    let _lent = lookup(&ticket)
-    let _read = lookup(holder.row)
+    let _ = lookup(&ticket)
+    let _ = lookup(holder.row)
     0
 }

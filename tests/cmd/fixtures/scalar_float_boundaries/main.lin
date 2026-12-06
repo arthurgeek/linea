@@ -1,0 +1,44 @@
+extern fn observe_float_bits(value: Float64) -> UInt64
+
+fn aggregate_field(left: Float32, right: Float32) -> UInt32 {
+    let fields = [left - right, 0.0]
+    fields[0].to_bits()
+}
+
+fn store_indirect(inout result: [Float32; 1], left: Float32, right: Float32) {
+    result[0] = left - right
+}
+
+fn branch_join(subtract: Bool, left: Float32, right: Float32) -> UInt32 {
+    let value = if subtract {
+        left - right
+    } else {
+        left * right
+    }
+    value.to_bits()
+}
+
+fn call_foreign(left: Float64, right: Float64) -> UInt64 {
+    observe_float_bits(left - right)
+}
+
+fn main() -> UInt8 {
+    let nan = Float32.from_bits(4286578699)
+    let canonical = UInt32(2143289344)
+    if aggregate_field(nan, 1.0) != canonical {
+        return 1
+    }
+    var result = [Float32(0.0)]
+    store_indirect(&result, nan, 1.0)
+    if result[0].to_bits() != canonical {
+        return 2
+    }
+    if branch_join(true, nan, 1.0) != canonical || branch_join(false, nan, 1.0) != canonical {
+        return 3
+    }
+    let wide_nan = Float64.from_bits(18442240474082181131)
+    if call_foreign(wide_nan, 1.0) != 9221120237041090560 {
+        return 4
+    }
+    0
+}

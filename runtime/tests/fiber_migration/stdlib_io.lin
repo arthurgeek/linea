@@ -45,7 +45,7 @@ fn main() -> UInt8 {
 
         let before_socket = task.current_carrier().unwrap()
         let temporary = net.listen(net.loopback(0)).unwrap()
-        let _bound = temporary.local_address().unwrap()
+        let _ = temporary.local_address().unwrap()
         temporary.close().unwrap()
         let Accepted { connection: accepted, address: _ } = &listener.accept().unwrap()
         var connection = accepted

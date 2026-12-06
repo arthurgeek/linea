@@ -83,7 +83,7 @@ fn serve(port: UInt16, clients: UInt64) -> UInt8 {
     }
     let address = listener.local_address() else |error| {
         io.eprintln("cannot read the listening address: {error}")
-        let _closed = listener.close()
+        match listener.close() { _ => () }
         return 1
     }
     io.eprintln("listening on {address}")
@@ -115,7 +115,7 @@ fn accept_clients(inout listener: net.Listener, clients: UInt64) -> Bool {
         var open = connection
         echo(&open, address)
         // The connection is closed here, once, whether or not the echo worked.
-        let _closed = open.close()
+        match open.close() { _ => () }
         served += 1
     }
     true
@@ -131,7 +131,7 @@ fn echo(inout connection: net.Connection, client: net.Address) {
         failure.release()
         return
     }
-    let _written = io.write_all(&connection, received.as_slice()) else |error| {
+    let _ = io.write_all(&connection, received.as_slice()) else |error| {
         io.eprintln("cannot echo to {client}: {error}")
         return
     }
@@ -162,17 +162,17 @@ fn send(port: UInt16, messages: Vec[Str]) -> UInt8 {
 fn exchange(inout connection: net.Connection, messages: Vec[Str]) -> Bool {
     defer var text = String.new()
     for read message in messages {
-        let _line = io.line(message, &text) else |_| {
+        let _ = io.line(message, &text) else |_| {
             io.eprintln("a message is too long to send")
             return false
         }
     }
-    let _written = io.write_all(&connection, text.view().as_bytes()) else |error| {
+    let _ = io.write_all(&connection, text.view().as_bytes()) else |error| {
         io.eprintln("cannot send: {error}")
         return false
     }
     // Shutting down writes tells the server nothing more is coming.
-    let _shut = &connection.shutdown_write() else |error| {
+    let _ = &connection.shutdown_write() else |error| {
         io.eprintln("cannot finish sending: {error}")
         return false
     }
@@ -190,7 +190,7 @@ fn exchange(inout connection: net.Connection, messages: Vec[Str]) -> Bool {
 fn echo_text(text: Str) -> String {
     var listener = net.listen(net.loopback(0)).unwrap()
     var client = net.connect(listener.local_address().unwrap()).unwrap()
-    let _sent = io.write_all(&client, text.as_bytes()).unwrap()
+    let _ = io.write_all(&client, text.as_bytes()).unwrap()
     &client.shutdown_write().unwrap()
     let Accepted { connection, address } = &listener.accept().unwrap()
     var server = connection

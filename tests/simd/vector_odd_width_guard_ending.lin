@@ -5,7 +5,7 @@ fn main() -> UInt8 {
     // an eight-byte boundary followed immediately by the checking allocator's guard.
     let singles: mem.Vec[@simd [Float32; 3]] = mem.Vec.from_fn(
         count: 2,
-        initializer: |_index| {
+        initializer: |_| {
             let lanes: @simd [Float32; 3] = [1.0, 2.0, 3.0]
             lanes
         },
@@ -15,7 +15,7 @@ fn main() -> UInt8 {
     // One 24-byte Float64 value also ends exactly at that guard boundary.
     let doubles: mem.Vec[@simd [Float64; 3]] = mem.Vec.from_fn(
         count: 1,
-        initializer: |_index| {
+        initializer: |_| {
             let lanes: @simd [Float64; 3] = [1.0, 2.0, 3.0]
             lanes
         },
@@ -28,10 +28,10 @@ fn main() -> UInt8 {
         1
     }
     var pending_doubles = doubles.drain()
-    for _row in &pending_doubles {}
+    for _ in &pending_doubles {}
     pending_doubles.finish().unwrap()
     var pending_singles = singles.drain()
-    for _row in &pending_singles {}
+    for _ in &pending_singles {}
     pending_singles.finish().unwrap()
     answer
 }

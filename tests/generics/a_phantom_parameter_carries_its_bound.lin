@@ -28,13 +28,15 @@ enum Downstream {
 }
 
 impl Source for Upstream {
-    fn label(_self: Upstream) -> UInt8 {
+    fn label(self: Upstream) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl Source for Downstream {
-    fn label(_self: Downstream) -> UInt8 {
+    fn label(self: Downstream) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

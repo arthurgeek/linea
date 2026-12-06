@@ -33,7 +33,8 @@ struct Crate[T] {
 impl[T: Copyable] Nested for Crate[T] {
     type Up = Crate[[T; 1]]
 
-    fn tag(_self: Self) -> UInt8 {
+    fn tag(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 

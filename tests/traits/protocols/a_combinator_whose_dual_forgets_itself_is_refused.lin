@@ -12,6 +12,6 @@ impl[N: Protocol] Protocol for Quiet[N] {
 }
 
 fn main() -> UInt8 {
-    let _quiet: Quiet[End] = .{}
+    let _: Quiet[End] = .{}
     0
 }

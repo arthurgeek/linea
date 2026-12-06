@@ -1,13 +1,13 @@
 error[N-Undefined]: undefined name `Nope`
- --> tests/recovery/a_variant_under_an_unknown_type_is_still_checked.lin:4:15
+ --> tests/recovery/a_variant_under_an_unknown_type_is_still_checked.lin:4:12
   |
-4 |     let _one: Nope = .Some(
-  |               ^^^^ no type with this name is declared here
+4 |     let _: Nope = .Some(
+  |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/recovery/a_variant_under_an_unknown_type_is_still_checked.lin:10:17
+  --> tests/recovery/a_variant_under_an_unknown_type_is_still_checked.lin:10:13
    |
-10 |     let _many: [Nope; 1] = [
-   |                 ^^^^ no type with this name is declared here
+10 |     let _: [Nope; 1] = [
+   |             ^^^^ no type with this name is declared here
 error[T-Mismatch]: expected `UInt8`, found `Str`
  --> tests/recovery/a_variant_under_an_unknown_type_is_still_checked.lin:6:28
   |

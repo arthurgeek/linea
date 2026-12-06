@@ -9,7 +9,7 @@ use box_office.Refund
 
 fn main() -> UInt8 {
     let ticket = Ticket.sell(14)
-    let _refund = ticket.refund
-    let _seats = ticket.seats
+    let _ = ticket.refund
+    let _ = ticket.seats
     ticket.refund()
 }

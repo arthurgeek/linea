@@ -22,7 +22,7 @@ impl Holder for Box {
     type Iter = S[Box]
 }
 
-fn _use_it(s: S[Box]) -> UInt8 {
+pub fn use_it(s: S[Box]) -> UInt8 {
     s.a.n
 }
 

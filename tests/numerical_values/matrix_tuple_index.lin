@@ -6,7 +6,7 @@ impl Index[(UInt64, UInt64)] for Grid {
     type Elem = Int32
 
     proj at(inout self: Self, i: (UInt64, UInt64)) -> Int32 where carries(self) {
-        self.cells[i._0][i._1]
+        self.cells[i.0][i.1]
     }
 }
 

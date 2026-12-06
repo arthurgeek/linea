@@ -7,7 +7,10 @@ trait Structural {
 }
 
 template impl Structural {
-    fn value[X: First, Y: Relation[X]](_self: Self, _first: X, _second: Y) -> UInt8 {
+    fn value[X: First, Y: Relation[X]](self: Self, first: X, second: Y) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow first
+        let _ = borrow second
         7
     }
 }

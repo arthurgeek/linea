@@ -299,7 +299,7 @@ impl Encode for SwallowedCodecFailure {
         &encoder.begin_array(&writer)?
         match &encoder.value(&writer, invalid) {
             Ok(_) => {},
-            Err(Writer(_error)) => panic("unexpected writer failure"),
+            Err(Writer(_)) => panic("unexpected writer failure"),
             Err(InvalidState) => {},
             Err(DepthLimit) => {},
             Err(NonFiniteNumber) => {},
@@ -613,16 +613,16 @@ impl Encoder {
     test "encoder bounds nested containers at 128" {
         defer var output = String.new()
         var encoder = Encoder.new()
-        for _depth in UInt64(0)..hard_depth {
+        for _ in UInt64(0)..hard_depth {
             &encoder.begin_array(&output).unwrap()
         }
-        for _depth in UInt64(0)..hard_depth {
+        for _ in UInt64(0)..hard_depth {
             &encoder.end_array(&output).unwrap()
         }
         let finished: Result[(), EncodeError[mem.Oom]] = &encoder.finish()
         testing.assert(finished.is_ok(), "encoder rejected its exact depth boundary")?
         var excessive = Encoder.new()
-        for _depth in UInt64(0)..hard_depth {
+        for _ in UInt64(0)..hard_depth {
             &excessive.begin_array(&output).unwrap()
         }
         let refused = match &excessive.begin_array(&output) {

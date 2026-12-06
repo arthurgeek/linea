@@ -10,13 +10,15 @@ trait Run {
 }
 
 impl Run for fn(a: Meters) -> Str where carries(a) {
-    fn go(_self: Self) -> UInt8 {
+    fn go(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl Run for fn(a: Meters) -> Str where carries() {
-    fn go(_self: Self) -> UInt8 {
+    fn go(self: Self) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

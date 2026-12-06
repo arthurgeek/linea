@@ -15,12 +15,12 @@ fn some() -> Option[UInt8] {
     Option.Some(7)
 }
 
-fn wants_a_big(_b: Big) -> UInt8 {
+fn wants_a_big(_: Big) -> UInt8 {
     1
 }
 
 fn annotated() -> Option[UInt8] {
-    let _n: Big = some()?
+    let _: Big = some()?
     Option.Some(2)
 }
 
@@ -36,7 +36,7 @@ fn main() -> UInt8 {
     match annotated() {
         Some(a) => match as_an_argument() {
             Some(b) => match as_a_tail() {
-                Some(_c) => a + b,
+                Some(_) => a + b,
                 None => 0,
             },
             None => 0,

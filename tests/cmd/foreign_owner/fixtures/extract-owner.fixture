@@ -2,10 +2,10 @@ import confined
 
 fn main() -> UInt8 {
     let active = confined.open()
-    let _owner = active.owner
+    let _ = active.owner
     match active.shutdown() {
         Ok(_) => (),
-        Err(closing) => match closing.retry() { Ok(_) => (), Err(_closing) => panic("retry failed") },
+        Err(closing) => match closing.retry() { Ok(_) => (), Err(_) => panic("retry failed") },
     }
     0
 }

@@ -9,7 +9,7 @@ struct Note {
 }
 
 fn check(text: Str) -> UInt8 {
-    let _failure = text.ParseError.Syntax(0)
+    let _ = text.ParseError.Syntax(0)
     text.validate_utf8()
     0
 }
@@ -19,7 +19,7 @@ fn length_of(text: Note) -> UInt64 {
 }
 
 fn main() -> UInt8 {
-    let _none: Option[text.ParseError] = .None
+    let _: Option[text.ParseError] = .None
     let note: Note = .{ body = "ok" }
     check(note.body) + UInt8.try_from(length_of(note)).unwrap_or(0)
 }

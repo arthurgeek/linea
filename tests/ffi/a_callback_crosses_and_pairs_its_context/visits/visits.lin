@@ -6,12 +6,19 @@ struct Tally {
 extern fn visit_flags(visit: fn(flag: Bool) -> Int32) -> Int32
 
 // The callback's context is a `Tally`, and the call lends none to C.
-extern fn _visit_unpaired(visit: fn(inout tally: Tally, square: Int32) -> Int32) -> Int32
+extern fn visit_unpaired(visit: fn(inout tally: Tally, square: Int32) -> Int32) -> Int32
 
 // C may call the callback many times, so it is a plain `fn`.
-extern fn _visit_once(visit: sink fn(square: Int32) -> Int32) -> Int32
+extern fn visit_once(visit: sink fn(square: Int32) -> Int32) -> Int32
 
 pub fn run() -> Int32 {
+    let _ = visit_unpaired(
+        |inout tally: Tally, square: Int32| {
+            tally.total += Int64(square)
+            square
+        },
+    )
+    let _ = visit_once(sink [] |square: Int32| square)
     visit_flags(
         |flag: Bool| -> Int32 {
             if flag {

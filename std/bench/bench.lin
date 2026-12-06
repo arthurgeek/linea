@@ -84,7 +84,7 @@ impl Schedule {
     pub fn measure[T: Discardable, F: inout fn(iteration: UInt64) -> T](self: Self, inout body: F) -> UInt64 {
         let start = time.Instant.now()
         for iteration in UInt64(0)..self.batch_size {
-            let _observed = black_box(&body(black_box(iteration)))
+            let _ = black_box(&body(black_box(iteration)))
         }
         time.Instant.now().since(start).nanoseconds()
     }
@@ -93,7 +93,7 @@ impl Schedule {
     pub fn try_measure[E, T: Discardable, F: inout fn(iteration: UInt64) -> Result[T, E]](self: Self, inout body: F) -> Result[UInt64, E] {
         let start = time.Instant.now()
         for iteration in UInt64(0)..self.batch_size {
-            let _observed = black_box(&body(black_box(iteration))?)
+            let _ = black_box(&body(black_box(iteration))?)
         }
         .Ok(time.Instant.now().since(start).nanoseconds())
     }
@@ -141,16 +141,16 @@ test "benchmark schedule validates counts and rotates measured and warmup rounds
 }
 
 fn observe_iteration(iteration: UInt64) {
-    let _value = black_box(iteration)
+    let _ = black_box(iteration)
 }
 
 test "benchmark callbacks accept functions, closures and return the first error" {
     let schedule = Schedule.new(0, 5, 1, 1).unwrap()
-    let _function_time = schedule.measure(observe_iteration)
+    let _ = schedule.measure(observe_iteration)
     let offset: UInt64 = 9
-    let _closure_time = schedule.measure(
+    let _ = schedule.measure(
         [offset] |iteration| {
-            let _sum = black_box(offset + iteration)
+            let _ = black_box(offset + iteration)
         },
     )
     var calls: UInt64 = 0
@@ -192,7 +192,7 @@ test "benchmark observation preserves aggregate floating bits and returns each o
     }
     var numbers: mem.Vec[UInt64] = mem.Vec.new()
     &numbers.push(91).unwrap()
-    let (_elapsed, returned) = measure_once(sink [sink numbers] || numbers)
+    let (_, returned) = measure_once(sink [sink numbers] || numbers)
     let value = returned[0]
     returned.release()
     testing.assert_eq(value, UInt64(91), "the caller lost its result")?
@@ -209,7 +209,7 @@ test "benchmark statistics sort elapsed times and use the upper median" {
 }
 
 test "benchmark observation preserves empty values and carried views" {
-    let _unit = black_box(())
+    let _ = black_box(())
     let empty: [UInt8; 0] = []
     let returned = black_box(empty)
     testing.assert_eq(returned.length(), UInt64(0), "an empty array gained elements")?

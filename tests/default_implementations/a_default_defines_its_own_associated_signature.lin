@@ -7,7 +7,9 @@ trait Queryable {
 default impl[T] Queryable for T {
     type Query = T
 
-    fn accepts(_self: Self, _query: Self.Query) -> Bool {
+    fn accepts(self: Self, query: Self.Query) -> Bool {
+        let _ = borrow self
+        let _ = borrow query
         true
     }
 }

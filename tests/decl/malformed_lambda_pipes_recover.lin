@@ -1,5 +1,5 @@
 fn broken() -> UInt8 {
-    let _bad = |: UInt8| 1
+    let _ = |: UInt8| 1
     2
 }
 

@@ -155,7 +155,7 @@ impl[H: Allocator] TestAllocator[H] {
         defer let arena = Arena.open(system(), 1024)
         defer let log = TestAllocator.open(arena.handle()).unwrap()
         let kept = log.handle().acquire(16).unwrap()
-        let _dropped = log.handle().acquire(8).unwrap()
+        let _ = log.handle().acquire(8).unwrap()
         let both = log.outstanding()
         kept.release()
         testing.assert_eq(both, UInt64(2), "two buffers not given back were not counted")?
@@ -270,7 +270,7 @@ impl[H: Allocator] Release for TestAllocator[H] {
 test "a test allocator over an arena is released with a dropped buffer" {
     defer let arena = Arena.open(system(), 1024)
     let log = TestAllocator.open(arena.handle()).unwrap()
-    let _dropped = log.handle().acquire(8).unwrap()
+    let _ = log.handle().acquire(8).unwrap()
     let outstanding = log.outstanding()
     log.release()
     testing.assert_eq(outstanding, UInt64(1), "the dropped buffer was not counted")?

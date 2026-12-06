@@ -1,13 +1,13 @@
 trait Echo[A: Copyable] {
     type Item
 
-    fn echo(_self: Self, input: A) -> Item where carries(input)
+    fn echo(_: Self, input: A) -> Item where carries(input)
 }
 
 impl[A: Copyable] Echo[A] for UInt64 {
     type Item = A
 
-    fn echo(_self: UInt64, input: A) -> A where carries(input) {
+    fn echo(_: UInt64, input: A) -> A where carries(input) {
         copy(input)
     }
 }

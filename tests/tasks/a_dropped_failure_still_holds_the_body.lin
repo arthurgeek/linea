@@ -19,7 +19,9 @@ fn main() -> UInt8 {
     }
     match task.prepare(body) {
         Ok(slot) => slot.start().close(),
-        Err(_failure) => {},
+        Err(failure) => {
+            let _ = borrow failure
+        },
     }
     0
 }

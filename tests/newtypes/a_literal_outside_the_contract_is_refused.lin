@@ -2,7 +2,7 @@
 // the value, the range and the type.
 type Percent = UInt8 where it in 0..=99
 
-fn wants(_p: Percent) -> UInt8 {
+fn wants(_: Percent) -> UInt8 {
     0
 }
 

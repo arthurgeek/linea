@@ -28,7 +28,7 @@ fn wrap[T: Copyable](v: T) -> Empty[T] {
 fn main() -> UInt8 {
     let guard: UInt64 = 12297829382473034410
     let e = wrap({})
-    let _nothing = copy(e.v)
+    let _ = copy(e.v)
 
     if guard != 12297829382473034410 {
         1

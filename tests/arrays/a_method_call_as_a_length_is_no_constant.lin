@@ -4,11 +4,11 @@
 // and the length is reported for its form.
 let limit: UInt8 = 3
 
-fn take(_row: borrow [UInt8; limit.min(2)]) -> UInt8 {
+fn take(_: borrow [UInt8; limit.min(2)]) -> UInt8 {
     0
 }
 
 fn main() -> UInt8 {
-    let _taker = take
+    let _ = take
     limit
 }

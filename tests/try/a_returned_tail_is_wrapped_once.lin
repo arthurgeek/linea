@@ -11,6 +11,6 @@ fn pick() -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _r = pick()
+    let _ = pick()
     0
 }

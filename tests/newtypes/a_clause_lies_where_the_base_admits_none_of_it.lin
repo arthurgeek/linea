@@ -4,6 +4,6 @@
 type Bad = UInt8 where it in 500..=600
 
 fn main() -> UInt8 {
-    let _b = Bad?(50)
+    let _ = Bad?(50)
     0
 }

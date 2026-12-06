@@ -7,6 +7,7 @@ fn issue(sink item: UInt8) -> Option[Ticket] {
 
 fn main() -> UInt8 {
     var mapped = (UInt8(0)..1).filter_map(issue)
-    let _ticket = Iterator.next(&mapped).unwrap()
+    let ticket = Iterator.next(&mapped).unwrap()
+    let _ = borrow ticket
     0
 }

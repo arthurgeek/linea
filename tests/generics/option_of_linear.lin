@@ -6,6 +6,7 @@ enum Key {
 }
 
 fn main() -> UInt8 {
-    let _held: Option[Key] = .Some(Key.Forged(1))
+    let held: Option[Key] = .Some(Key.Forged(1))
+    let _ = borrow held
     1
 }

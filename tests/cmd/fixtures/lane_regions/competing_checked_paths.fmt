@@ -3,7 +3,7 @@ import std.mem
 
 fn slow(value: Int64, rounds: UInt64) -> Int64 {
     var current = value
-    for _i in UInt64(0)..rounds {
+    for _ in UInt64(0)..rounds {
         current = 20 / current
     }
     current

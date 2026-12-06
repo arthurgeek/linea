@@ -38,6 +38,6 @@ fn main() -> UInt8 {
     &tally.bump()
     let reset = |inout value: UInt8| -> () { value = 0 }
     reset(&bill)
-    let _pair = pair()
+    let _ = pair()
     bill + tally.count
 }

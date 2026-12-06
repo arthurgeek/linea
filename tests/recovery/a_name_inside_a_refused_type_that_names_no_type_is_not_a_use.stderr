@@ -1,5 +1,5 @@
 error[S-Nesting]: this type nests too deeply
-  --> tests/recovery/a_name_inside_a_refused_type_that_names_no_type_is_not_a_use.lin:21:7028
+  --> tests/recovery/a_name_inside_a_refused_type_that_names_no_type_is_not_a_use.lin:21:7026
    |
 21 | ... tion[Option[Option[Option[Option[Option[Option[Option[Option[fn(read helper: UInt8) -> UInt8]]]]]]]]]]]]]]]]]]]]]]]]]]]] ...
    |                                                                 ^ the limit is 1000 levels

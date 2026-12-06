@@ -9,10 +9,10 @@ error[T-DeferLet]: `Box[Str]` implements no `Release`, so it has no single endin
 30 |     defer let from_var = held
    |     ^^^^^^^^^^^^^^^^^^ write `let`, then `defer` the operation that ends it on every path
 error[T-Bound]: `T` requires `Owned`, and `Str` can carry a borrow: it holds a view of storage it does not own
-  --> tests/defer_let/a_refused_call_does_not_excuse_a_value_built_apart_from_it.lin:31:27
+  --> tests/defer_let/a_refused_call_does_not_excuse_a_value_built_apart_from_it.lin:31:23
    |
-31 |     let (_kept, built) = (keep(s.view()), Box[Str] { item = s.view() })
-   |                           ^^^^ `Str` is not `Owned`; pass a value whose type owns everything it holds, or drop the bound
+31 |     let (_, built) = (keep(s.view()), Box[Str] { item = s.view() })
+   |                       ^^^^ `Str` is not `Owned`; pass a value whose type owns everything it holds, or drop the bound
 error[T-DeferLet]: `Box[Str]` implements no `Release`, so it has no single ending `defer let` may choose
   --> tests/defer_let/a_refused_call_does_not_excuse_a_value_built_apart_from_it.lin:32:5
    |

@@ -4,6 +4,6 @@ fn first(pair: (UInt8, Str)) -> UInt8 {
     let (n, _) = pair
 //  ^ keyword.storage
 //       ^ variable
-    n + pair._0
+    n + pair.0
 //           ^ variable.other.member
 }

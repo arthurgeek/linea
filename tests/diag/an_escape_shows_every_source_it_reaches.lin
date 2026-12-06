@@ -1,7 +1,8 @@
 // [O-Escapes]. A view returned from a function may come only from a source
 // its `where` clause names. Every return that reaches another source is
 // shown, however many there are.
-fn pick(_a: String, b0: String, b1: String, b2: String, b3: String, b4: String, b5: String, b6: String, b7: String, b8: String, b9: String, b10: String, flag: UInt8) -> Str where borrows(_a) {
+fn pick(a: String, b0: String, b1: String, b2: String, b3: String, b4: String, b5: String, b6: String, b7: String, b8: String, b9: String, b10: String, flag: UInt8) -> Str where borrows(a) {
+    let _ = borrow a
     if flag == 0 {
         b0.view()
     } else if flag == 1 {

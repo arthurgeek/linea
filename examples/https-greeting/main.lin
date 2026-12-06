@@ -47,7 +47,7 @@ fn fetch(address: net.Address, request: Str) -> String {
     let opened = tls.Stream.connect(client, net.connect(address).unwrap(), server_name: "localhost")
     client.close()
     var stream = opened.unwrap()
-    let _sent = io.write_all(&stream, request.as_bytes()).unwrap()
+    let _ = io.write_all(&stream, request.as_bytes()).unwrap()
     let bytes = io.read_all(&stream, max_bytes: 4096).unwrap()
     stream.close().unwrap()
     let text = Str.from_bytes(bytes.as_slice()).unwrap().to_owned().unwrap()

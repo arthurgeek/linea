@@ -7,7 +7,7 @@ enum Lane {
 }
 
 fn first() -> Lane {
-    let _chosen = true
+    let _ = true
     ._1
 }
 

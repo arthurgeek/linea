@@ -1,0 +1,22 @@
+import std.env
+import std.mem
+
+fn at(values: mem.Vec[UInt32], index: UInt64) -> UInt32 {
+    values[index]
+}
+
+fn main() -> UInt8 {
+    defer var values: mem.Vec[UInt32] = mem.Vec.new()
+    &values.push(13).unwrap()
+    let count = env.args().count()
+    let index = if count == 3 {
+        UInt64.max
+    } else {
+        count - 1
+    }
+    if at(values, index) == 13 {
+        0
+    } else {
+        1
+    }
+}

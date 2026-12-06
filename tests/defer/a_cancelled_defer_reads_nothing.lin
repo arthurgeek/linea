@@ -15,11 +15,11 @@ fn take(sink key: Key) -> UInt8 {
 fn run(early: Bool) -> UInt8 {
     let key: Key = .{ id = 1 }
     defer {
-        let _seen = peek(key)
-        let _gone = take(key)
+        let _ = peek(key)
+        let _ = take(key)
     }
     if early {
-        let _taken = take(key)
+        let _ = take(key)
         return 1
     }
     2

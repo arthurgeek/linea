@@ -19,7 +19,7 @@ fn main() -> UInt8 {
     let active = UInt64(129)
     let loaded: [Float32; 129] = simd.load_partial(source, active, Float32.from_bits(4286578689))
     defer var destination: mem.Vec[Float32] = mem.Vec.filled(130, Float32.from_bits(123)).unwrap()
-    var write = inout [loaded, active] |inout _left: mem.View[Float32], inout right: mem.View[Float32]| {
+    var write = inout [loaded, active] |inout _: mem.View[Float32], inout right: mem.View[Float32]| {
         simd.store_partial(&right, loaded, active)
     }
     &destination.split(1, &write)

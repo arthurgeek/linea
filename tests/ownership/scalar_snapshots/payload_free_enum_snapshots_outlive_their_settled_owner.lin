@@ -5,7 +5,7 @@ enum State { Open, Closed }
 struct Owner { state: State }
 
 fn close(sink owner: Owner) {
-    let Owner { state: _state } = owner
+    let Owner { state: _ } = owner
 }
 
 fn main() -> UInt8 {

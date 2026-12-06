@@ -10,7 +10,8 @@ trait Weighed {
 }
 
 default impl[T] Weighed for T {
-    fn weight(_self: Self) -> UInt8 {
+    fn weight(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }

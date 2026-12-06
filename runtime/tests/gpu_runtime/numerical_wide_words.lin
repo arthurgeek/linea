@@ -1,0 +1,132 @@
+import std.gpu
+
+fn half_signed(value: Int64) -> Int64 {
+    value / 2
+}
+
+fn half_unsigned(value: UInt64) -> UInt64 {
+    value / 2
+}
+
+fn smaller_signed(left: Int64, right: Int64) -> Int64 {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+fn larger_unsigned(short: UInt32, wide: UInt64) -> UInt64 {
+    if UInt64(short) > wide {
+        UInt64(short)
+    } else {
+        wide
+    }
+}
+
+fn larger_word(left: UInt64, right: UInt64) -> UInt64 {
+    if left > right {
+        left
+    } else {
+        right
+    }
+}
+
+fn narrow_zip(wide: UInt64, short: UInt32) -> UInt32 {
+    UInt32(wide % 17) + short % 17
+}
+
+fn overflow_signed(value: Int64) -> Int64 {
+    value + 1
+}
+
+fn overflow_unsigned(value: UInt64) -> UInt64 {
+    value + 1
+}
+
+fn refused[T: Release](sink answer: Result[T, gpu.GpuError]) -> Bool {
+    match answer {
+        Ok(value) => {
+            value.release()
+            false
+        },
+        Err(error) => error == .UnsupportedFunction,
+    }
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    let signed = [Int64.min, -1, -4294967297, Int64.max, 0]
+    let unsigned: [UInt64; 5] = [9223372036854775808, UInt64.max, 18446744069414584319, 9223372036854775807, 0]
+    let short = [UInt32(1), 2, 3, 4, UInt32.max]
+    let shape = [signed.length()]
+    defer let signed_input = device.upload(signed.as_slice(), shape)?
+    defer let unsigned_input = device.upload(unsigned.as_slice(), shape)?
+    defer let short_input = device.upload(short.as_slice(), shape)?
+    defer let signed_copy = gpu.download(signed_input)?
+    defer let unsigned_copy = gpu.download(unsigned_input)?
+    defer let signed_bytes = gpu.download_bytes(signed_input)?
+    defer let unsigned_bytes = gpu.download_bytes(unsigned_input)?
+    if signed_copy.length() != signed.length() || unsigned_copy.length() != unsigned.length() || signed_bytes.length() != signed.length() * 8 || unsigned_bytes.length() != signed_bytes.length() {
+        return .Ok(1)
+    }
+    for i in UInt64(0)..signed_bytes.length() {
+        if signed_bytes[i] != unsigned_bytes[i] {
+            return .Ok(2)
+        }
+    }
+    defer let halved_signed = gpu.map(signed_input, half_signed)?
+    defer let halved_unsigned = gpu.map(unsigned_input, half_unsigned)?
+    defer let signed_zip = gpu.zip_with(signed_input, halved_signed, smaller_signed)?
+    defer let unsigned_zip = gpu.zip_with(short_input, unsigned_input, larger_unsigned)?
+    defer let mixed_zip = gpu.zip_with(unsigned_input, short_input, narrow_zip)?
+    defer let signed_halves = gpu.download(halved_signed)?
+    defer let unsigned_halves = gpu.download(halved_unsigned)?
+    defer let signed_minima = gpu.download(signed_zip)?
+    defer let unsigned_maxima = gpu.download(unsigned_zip)?
+    defer let narrowed = gpu.download(mixed_zip)?
+    for i in UInt64(0)..signed.length() {
+        if signed_copy[i] != signed[i] || unsigned_copy[i] != unsigned[i] || signed_halves[i] != half_signed(signed[i]) || unsigned_halves[i] != half_unsigned(unsigned[i]) {
+            return .Ok(3)
+        }
+        if signed_minima[i] != smaller_signed(signed[i], signed_halves[i]) || unsigned_maxima[i] != larger_unsigned(short[i], unsigned[i]) || narrowed[i] != narrow_zip(unsigned[i], short[i]) {
+            return .Ok(4)
+        }
+    }
+    if !refused(gpu.map(signed_input, overflow_signed)) || !refused(gpu.map(unsigned_input, overflow_unsigned)) {
+        return .Ok(5)
+    }
+    defer let signed_reduced = gpu.reduce_map(signed_input, Int64.max, half_signed, smaller_signed)?
+    let unsigned_seed: UInt64 = 18446744073709551360
+    defer let unsigned_reduced = gpu.reduce_map(unsigned_input, unsigned_seed, half_unsigned, larger_word)?
+    defer let signed_minimum = gpu.download(signed_reduced)?
+    defer let unsigned_maximum = gpu.download(unsigned_reduced)?
+    if signed_minimum.length() != 1 || unsigned_maximum.length() != 1 || signed_minimum[0] != Int64.min / 2 || unsigned_maximum[0] != unsigned_seed {
+        return .Ok(6)
+    }
+
+    let signed_plan = gpu.prepare_map(signed_input, half_signed)?.then_reduce_map(Int64.max, half_signed, smaller_signed)?
+    defer let signed_deferred = signed_plan.submit()?.wait()?
+    let unsigned_plan = gpu.prepare_map(unsigned_input, half_unsigned)?.then_reduce_map(unsigned_seed, half_unsigned, larger_word)?
+    defer let unsigned_deferred = unsigned_plan.submit()?.wait()?
+    defer let signed_quarter = gpu.download(signed_deferred)?
+    defer let unsigned_deferred_maximum = gpu.download(unsigned_deferred)?
+    if signed_quarter.length() != 1 || unsigned_deferred_maximum.length() != 1 || signed_quarter[0] != Int64.min / 4 || unsigned_deferred_maximum[0] != unsigned_seed {
+        return .Ok(7)
+    }
+
+    let empty: [Int64; 0] = []
+    defer let empty_input = device.upload(empty.as_slice(), [empty.length()])?
+    defer let empty_reduced = gpu.reduce_map(empty_input, Int64.min, half_signed, smaller_signed)?
+    defer let empty_seed = gpu.download(empty_reduced)?
+    defer let empty_bits = gpu.download_bytes(empty_reduced)?
+    if empty_seed.length() != 1 || empty_seed[0] != Int64.min || empty_bits.length() != 8 {
+        return .Ok(8)
+    }
+    for i in UInt64(0)..8 {
+        if empty_bits[i] != signed_bytes[i] {
+            return .Ok(9)
+        }
+    }
+    .Ok(0)
+}

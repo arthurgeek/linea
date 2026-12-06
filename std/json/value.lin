@@ -54,10 +54,10 @@ fn take_array[A: Allocator](sink node: Node[A]) -> Vec[Value[A], A] where carrie
     match node {
         Array(values) => values,
         Null => panic("expected an array node"),
-        Boolean(_flag) => panic("expected an array node"),
-        Number(_number) => panic("expected an array node"),
-        String(_string) => panic("expected an array node"),
-        Object(_object) => panic("expected an array node"),
+        Boolean(_) => panic("expected an array node"),
+        Number(_) => panic("expected an array node"),
+        String(_) => panic("expected an array node"),
+        Object(_) => panic("expected an array node"),
     }
 }
 
@@ -66,10 +66,10 @@ fn take_object[A: Allocator](sink node: Node[A]) -> collections.Map[String[A], V
     match node {
         Object(values) => values,
         Null => panic("expected an object node"),
-        Boolean(_flag) => panic("expected an object node"),
-        Number(_number) => panic("expected an object node"),
-        String(_string) => panic("expected an object node"),
-        Array(_array) => panic("expected an object node"),
+        Boolean(_) => panic("expected an object node"),
+        Number(_) => panic("expected an object node"),
+        String(_) => panic("expected an object node"),
+        Array(_) => panic("expected an object node"),
     }
 }
 

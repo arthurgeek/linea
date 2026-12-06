@@ -1,6 +1,6 @@
-@derive(From[fn(_x: UInt8) -> UInt8])
+@derive(From[fn(x: UInt8) -> UInt8])
 enum Step {
-    Apply(fn(_x: UInt8) -> UInt8),
+    Apply(fn(x: UInt8) -> UInt8),
     Skip,
 }
 

@@ -1,5 +1,5 @@
 error[T-Bound]: `fn() -> UInt8` does not implement `Equatable`
- --> tests/decl/callable_equality_needs_equatable.lin:4:23
+ --> tests/decl/callable_equality_needs_equatable.lin:4:19
   |
-4 |     let _same = first == second
-  |                       ^^ only the library, which declares `Equatable`, may implement it for `fn() -> UInt8`; compare values of a type that implements it
+4 |     let _ = first == second
+  |                   ^^ only the library, which declares `Equatable`, may implement it for `fn() -> UInt8`; compare values of a type that implements it

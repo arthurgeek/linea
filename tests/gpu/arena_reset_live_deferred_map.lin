@@ -1,0 +1,17 @@
+import std.gpu
+
+fn encode(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    defer var arena = gpu.Arena.open(device, 65536).unwrap()
+    let values = [Float32(1.0)]
+    let input = arena.handle().upload(values.as_slice(), [values.length()]).unwrap()
+    let plan = gpu.prepare_map(input, encode).unwrap()
+    &arena.reset().unwrap()
+    let pending = plan.submit().unwrap()
+    pending.release()
+    0
+}

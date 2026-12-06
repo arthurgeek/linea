@@ -77,12 +77,25 @@ pub fn tokenizeInto(
 
     var lexer: Lexer = .{ .gpa = gpa, .text = source.text, .file = file };
     defer lexer.deeper.deinit(gpa);
+    var digits: [10]StringId = @splat(.none);
     while (true) {
+        const previous = lexer.previous;
+        const before = lexer.index;
         var t = try lexer.next(sink);
-        // Only an identifier carries a name. A reserved word is told from an
-        // identifier by its tag, and nothing looks either up by text.
         if (t.tag == .identifier) {
             t.name = try interner.intern(gpa, t.span.slice(source.text));
+        } else if (t.tag == .int_literal) {
+            const spelling = t.span.slice(source.text);
+            // The prelude's tuple declarations name their components with
+            // single digits. Intern each possible spelling at most once per
+            // file; longer ordinals occur only at a selector.
+            if (spelling.len == 1) {
+                const name = &digits[spelling[0] - '0'];
+                if (name.* == .none) name.* = try interner.intern(gpa, spelling);
+                t.name = name.*;
+            } else if (followsDot(previous, source.text[before..t.span.start])) {
+                t.name = try interner.intern(gpa, spelling);
+            }
         }
         // Whether a literal's escapes can be read, asked through the routine
         // that later writes out what they mean -- so what is validated here
@@ -104,6 +117,10 @@ pub fn tokenizeInto(
         try list.append(gpa, t);
         if (t.tag == .eof) break;
     }
+}
+
+fn followsDot(previous: Tag, gap: []const u8) bool {
+    return previous == .dot and std.mem.indexOfScalar(u8, gap, '\n') == null;
 }
 
 /// Whether the whole of this text is read as one identifier.
@@ -158,6 +175,7 @@ const Lexer = struct {
     /// through every helper.
     file: FileId,
     index: u32 = 0,
+    previous: Tag = .eof,
     /// What each interpolation currently open holds, innermost last: its
     /// brace depth, and its parenthesis and bracket depth.
     ///
@@ -559,6 +577,12 @@ const Lexer = struct {
     }
 
     fn next(self: *Lexer, sink: ?*Sink) std.mem.Allocator.Error!Token {
+        const t = try self.nextToken(sink);
+        if (!t.tag.isTrivia()) self.previous = t.tag;
+        return t;
+    }
+
+    fn nextToken(self: *Lexer, sink: ?*Sink) std.mem.Allocator.Error!Token {
         if (self.spec_next) {
             self.spec_next = false;
             if (self.formatSpec()) |spec| return spec;
@@ -694,6 +718,10 @@ const Lexer = struct {
                     if (!std.ascii.isDigit(c)) break;
                     self.index += 1;
                 }
+
+                // In `pair.0.1` the dot has already started a selector on
+                // this line, so another dot starts a new selector.
+                if (followsDot(self.previous, self.text[before..start])) return self.make(.int_literal, start);
 
                 // A `.` joins the number only when a digit follows it. That
                 // one byte of lookahead is what keeps `0..9` three tokens and
@@ -1263,12 +1291,12 @@ test "eof token is empty and at the end" {
     try testing.expectEqual(@as(u32, 0), eof.len());
 }
 
-test "only identifiers carry a name" {
+test "identifiers and ordinal spellings carry names" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
 
-    const source: Source = .{ .path = "t.lin", .text = "let total = 1;" };
+    const source: Source = .{ .path = "t.lin", .text = "let total = 1; total.1.0" };
     var sink = Sink.init(gpa);
     var interner: Interner = .empty;
     var tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);
@@ -1278,7 +1306,7 @@ test "only identifiers carry a name" {
     const names = slice.items(.name);
 
     for (tags, names) |tag, name| {
-        if (tag == .identifier) {
+        if (tag == .identifier or tag == .int_literal) {
             try testing.expect(name != .none);
         } else {
             // A reserved word is told from an identifier by its tag, so it
@@ -1286,7 +1314,9 @@ test "only identifiers carry a name" {
             try testing.expectEqual(StringId.none, name);
         }
     }
-    try testing.expectEqual(@as(u32, 1), interner.count());
+    try testing.expectEqualSlices(Tag, &.{ .identifier, .dot, .int_literal, .dot, .int_literal }, tags[5..10]);
+    try testing.expectEqual(names[3], names[7]);
+    try testing.expectEqual(@as(u32, 3), interner.count());
 }
 
 test "two occurrences of a name share one handle" {
@@ -1296,7 +1326,7 @@ test "two occurrences of a name share one handle" {
 
     // The two `x` tokens are different slices of the source, which is exactly
     // what makes comparing them by bytes the thing worth avoiding.
-    const source: Source = .{ .path = "t.lin", .text = "let x = 1; x" };
+    const source: Source = .{ .path = "t.lin", .text = "let x = 10; x" };
     var sink = Sink.init(gpa);
     var interner: Interner = .empty;
     var tokens = try tokenize(gpa, &source, .from(0), &sink, &interner);

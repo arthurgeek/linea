@@ -15,11 +15,11 @@ struct Wrap[T] {
 
 // A list of two, and a list of one. Written over the same types so the two
 // spellings differ only in where the nesting sits.
-fn two[A: Discardable, B: Discardable](sink _a: A, sink _b: B) -> UInt8 {
+fn two[A: Discardable, B: Discardable](sink _: A, sink _: B) -> UInt8 {
     1
 }
 
-fn one[T: Discardable](sink _t: T) -> UInt8 {
+fn one[T: Discardable](sink _: T) -> UInt8 {
     2
 }
 
@@ -27,7 +27,7 @@ fn one[T: Discardable](sink _t: T) -> UInt8 {
 // another. An inherent `impl` generic over its head is one member per
 // receiver, so the head alone would spell one symbol for all of them.
 impl[T: Discardable] Wrap[T] {
-    fn mix[U: Discardable](sink _self: Wrap[T], sink _other: U) -> UInt8 {
+    fn mix[U: Discardable](sink _: Wrap[T], sink _: U) -> UInt8 {
         4
     }
 }

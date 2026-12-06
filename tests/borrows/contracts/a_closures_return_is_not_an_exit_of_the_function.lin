@@ -15,7 +15,7 @@ fn count(flag: Bool) -> UInt8 {
 fn greeting(flag: Bool) -> Str {
     let line = String.new()
     defer line.release()
-    let _n = [flag] || -> UInt8 {
+    let _ = [flag] || -> UInt8 {
         if flag {
             return 1
         }

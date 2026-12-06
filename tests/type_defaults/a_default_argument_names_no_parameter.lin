@@ -1,4 +1,4 @@
-struct _Pair[A, B = A] {
+pub struct Pair[A, B = A] {
     first: A,
     second: B,
 }

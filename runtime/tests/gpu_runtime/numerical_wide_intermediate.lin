@@ -1,0 +1,80 @@
+import std.gpu
+
+fn half(value: Int64) -> Int64 {
+    value / 2
+}
+
+fn signed(value: Int32) -> Int32 {
+    let shifted = Int64(value) - 4294967296
+    Int32(half(shifted) % 17)
+}
+
+fn unsigned(value: UInt32) -> UInt32 {
+    UInt32((UInt64(value) + 4294967296) % 17)
+}
+
+fn signed_bad(value: Int32) -> Int32 {
+    Int32(Int64(value) + 4294967296)
+}
+
+fn unsigned_bad(value: UInt32) -> UInt32 {
+    UInt32(UInt64(value) - 1)
+}
+
+fn minimum_remainder(value: Int32) -> Int32 {
+    Int32(Int64(value) % -1)
+}
+
+fn minimum_division_bad(value: Int32) -> Int32 {
+    Int32(((Int64.min + Int64(value % 2 + 1)) / -1) % 17)
+}
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    let signed_values = [Int32.min, -1, 0, Int32.max]
+    let unsigned_values = [UInt32(0), 17, UInt32.max, 42]
+    defer let signed_input = device.upload(signed_values.as_slice(), [signed_values.length()]).unwrap()
+    defer let unsigned_input = device.upload(unsigned_values.as_slice(), [unsigned_values.length()]).unwrap()
+    defer let signed_output = gpu.map(signed_input, signed).unwrap()
+    defer let unsigned_output = gpu.map(unsigned_input, unsigned).unwrap()
+    defer let minimum_output = gpu.map(signed_input, minimum_remainder).unwrap()
+    let signed_values_on_host = gpu.download(signed_output).unwrap()
+    defer signed_values_on_host.release()
+    let unsigned_values_on_host = gpu.download(unsigned_output).unwrap()
+    defer unsigned_values_on_host.release()
+    let minima_on_host = gpu.download(minimum_output).unwrap()
+    defer minima_on_host.release()
+    for i in UInt64(0)..signed_values.length() {
+        if signed_values_on_host.as_slice()[i] != signed(signed_values[i]) || unsigned_values_on_host.as_slice()[i] != unsigned(unsigned_values[i]) || minima_on_host.as_slice()[i] != 0 {
+            return 1
+        }
+    }
+    match gpu.map(signed_input, signed_bad) {
+        Ok(answer) => {
+            answer.release()
+            return 2
+        },
+        Err(error) => if error != .UnsupportedFunction {
+            return 2
+        },
+    }
+    match gpu.map(unsigned_input, unsigned_bad) {
+        Ok(answer) => {
+            answer.release()
+            return 3
+        },
+        Err(error) => if error != .UnsupportedFunction {
+            return 3
+        },
+    }
+    match gpu.map(signed_input, minimum_division_bad) {
+        Ok(answer) => {
+            answer.release()
+            return 4
+        },
+        Err(error) => if error != .UnsupportedFunction {
+            return 4
+        },
+    }
+    0
+}

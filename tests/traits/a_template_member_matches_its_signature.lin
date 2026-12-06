@@ -3,7 +3,9 @@ trait Structural {
 }
 
 template impl Structural {
-    fn value(_self: Self, _amount: Int64) -> UInt8 {
+    fn value(self: Self, amount: Int64) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow amount
         0
     }
 }

@@ -26,7 +26,7 @@ impl Measure for Counter {
     }
 }
 
-fn _passed_along[W: Measure](sink v: W.Item) -> W.Item {
+pub fn passed_along[W: Measure](sink v: W.Item) -> W.Item {
     let held: W.Item = v
     held
 }

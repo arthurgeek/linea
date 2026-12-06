@@ -4,14 +4,20 @@
 struct Marker {}
 
 fn count_after[T: Discardable](sink first: T, sink count: UInt8) -> UInt8 {
-    let callback = [sink _first = first, sink _count = count] || {}
-    let { _first: _, _count: kept } = callback.into_captures()
+    let callback = [sink captured_first = first, sink captured_count = count] || {
+        let _ = borrow captured_first
+        let _ = borrow captured_count
+    }
+    let { captured_first: _, captured_count: kept } = callback.into_captures()
     kept
 }
 
 fn count_before[T: Discardable](sink count: UInt8, sink last: T) -> UInt8 {
-    let callback = [sink _count = count, sink _last = last] || {}
-    let { _count: kept, _last: _ } = callback.into_captures()
+    let callback = [sink captured_count = count, sink captured_last = last] || {
+        let _ = borrow captured_count
+        let _ = borrow captured_last
+    }
+    let { captured_count: kept, captured_last: _ } = callback.into_captures()
     kept
 }
 

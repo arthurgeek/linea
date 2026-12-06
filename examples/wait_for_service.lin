@@ -31,7 +31,7 @@ fn wait_for(address: net.Address, deadline: time.Deadline) -> Waited {
         attempts += 1
         match net.connect(address, deadline: deadline) {
             Ok(connection) => {
-                let _closed = connection.close()
+                match connection.close() { _ => () }
                 return .Ready(attempts)
             },
             // `next_pause` answers `None` once a pause would end past the
@@ -49,7 +49,7 @@ fn wait_for(address: net.Address, deadline: time.Deadline) -> Waited {
 test "a service that is listening is ready at the first attempt" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let waited = &sim.run(
-        |inout _world| {
+        |inout _| {
             let listener = net.listen(net.loopback(5432)).unwrap()
             let waited = wait_for(net.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
             listener.close().unwrap()
@@ -65,7 +65,7 @@ test "a service that is listening is ready at the first attempt" {
 test "a service that never listens is given up on before the deadline" {
     var sim = io.Simulation.open(seed: 1).unwrap()
     let (waited, took) = &sim.run(
-        |inout _world| {
+        |inout _| {
             let started = time.Instant.now()
             let waited = wait_for(net.loopback(5432), time.Deadline.after(time.Duration.from_seconds(1)))
             (waited, started.elapsed())

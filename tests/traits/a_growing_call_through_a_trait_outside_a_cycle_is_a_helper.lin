@@ -11,11 +11,11 @@ struct Sink {
 }
 
 trait Take {
-    fn take[S: Discardable](self: Self, sink _s: S) -> UInt8
+    fn take[S: Discardable](self: Self, sink _: S) -> UInt8
 }
 
 impl Take for Sink {
-    fn take[S: Discardable](self: Sink, sink _s: S) -> UInt8 {
+    fn take[S: Discardable](self: Sink, sink _: S) -> UInt8 {
         self.n
     }
 }

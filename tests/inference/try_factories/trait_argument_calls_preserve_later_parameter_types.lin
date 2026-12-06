@@ -5,7 +5,8 @@ trait Accepts[A: Discardable, B: Discardable] {
 struct Receiver {}
 
 impl Accepts[UInt8, UInt64] for Receiver {
-    fn accept(_self: Self, sink first: UInt8, sink second: UInt64) -> UInt8 {
+    fn accept(self: Self, sink first: UInt8, sink second: UInt64) -> UInt8 {
+        let _ = borrow self
         if first == 1 && second == 7 {
             0
         } else {

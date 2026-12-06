@@ -2,6 +2,6 @@
 // and a name binder are both accepted without a type to take apart.
 fn main() -> UInt8 {
     for (a, b) in return 7 {
-        let _z = a + b
+        let _ = a + b
     }
 }

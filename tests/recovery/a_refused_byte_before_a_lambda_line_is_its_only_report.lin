@@ -3,7 +3,7 @@
 // line is the body's tail rather than an operand of the line above, and the
 // byte is the only report.
 fn make() -> fn() -> UInt8 {
-    let _first: UInt8 = 1 é
+    let _: UInt8 = 1 é
     || 2
 }
 

@@ -47,7 +47,7 @@ impl[A: Allocator] Release for Fields[A] {
 
 impl[A: Allocator] FromField[A] for Bool {
     fn field(input: Input, allocator: A, name: Str) -> Result[Self, Failure] where carries(.Ok: allocator) {
-        let _handle = copy(allocator)
+        let _ = copy(allocator)
         if name != "enabled" || input.fail_at == 3 {
             return .Err(.Field)
         }

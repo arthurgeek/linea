@@ -10,7 +10,7 @@ impl Select[fn(read mode: First = .Preserve) -> UInt8] for Holder {}
 
 impl Select[fn(read mode: Second = .Preserve) -> UInt8] for Holder {}
 
-fn require[T: Select[fn(read mode: First = First.Preserve) -> UInt8] + Select[fn(read mode: Second = Second.Preserve) -> UInt8]](_value: T) -> UInt8 {
+fn require[T: Select[fn(read mode: First = First.Preserve) -> UInt8] + Select[fn(read mode: Second = Second.Preserve) -> UInt8]](_: T) -> UInt8 {
     0
 }
 

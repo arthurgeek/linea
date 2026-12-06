@@ -1,8 +1,8 @@
 error[O-Copy]: `Key` does not permit copying
-  --> tests/ownership/a_copy_of_a_linear_element.lin:12:18
+  --> tests/ownership/a_copy_of_a_linear_element.lin:12:13
    |
-12 |     let _other = copy(ks[0])
-   |                  ^^^^^^^^^^^ move the value, or declare a copyable representation
+12 |     let _ = copy(ks[0])
+   |             ^^^^^^^^^^^ move the value, or declare a copyable representation
 error[O-Leak]: `ks` (a linear `[Key; 2]`) is still owned when this path leaves
   --> tests/ownership/a_copy_of_a_linear_element.lin:11:9
    |

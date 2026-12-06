@@ -13,7 +13,7 @@ fn main() -> UInt8 {
     var values: Vec[mem.Buffer[mem.Handle[mem.SystemAllocator]], mem.SystemAllocator] = Vec.new()
     match Vec.push(&values, element) {
         Ok(_) => {},
-        Err(_failure) => panic("push failed"),
+        Err(_) => panic("push failed"),
     }
     let observed = mem.Buffer.load(values[0], 0)
     let taken = match Vec.remove(&values, 0) {
@@ -22,7 +22,7 @@ fn main() -> UInt8 {
     }
     match Vec.finish(values) {
         Ok(_) => {},
-        Err(_held) => panic("the vector was not empty"),
+        Err(_) => panic("the vector was not empty"),
     }
     Release.release(arena)
     let retained = mem.Buffer.load(taken, 0)

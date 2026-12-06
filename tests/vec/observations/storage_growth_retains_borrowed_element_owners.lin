@@ -3,7 +3,7 @@ import std.mem
 fn main() -> UInt8 {
     var number: UInt64 = 7
     var values: Vec[borrow UInt64, mem.SystemAllocator] = Vec.new()
-    for _index in UInt64(0)..9 {
+    for _ in UInt64(0)..9 {
         Vec.push(&values, borrow number).unwrap()
     }
     number = 8

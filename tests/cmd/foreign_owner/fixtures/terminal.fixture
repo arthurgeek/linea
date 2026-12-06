@@ -7,7 +7,7 @@ fn main() -> UInt8 {
     let closing = match active.shutdown() { Err(closing) => closing, Ok(_) => panic("unexpected settlement") }
     let closing = match closing.retry() { Err(closing) => closing, Ok(_) => panic("unexpected settlement") }
     match closing.retry() {
-        Err(_closing) => panic("EXPLICIT_TERMINAL_POLICY_NO_NORMAL_SETTLEMENT"),
+        Err(_) => panic("EXPLICIT_TERMINAL_POLICY_NO_NORMAL_SETTLEMENT"),
         Ok(_) => panic("unexpected settlement"),
     }
 }

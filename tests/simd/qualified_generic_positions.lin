@@ -7,10 +7,10 @@ fn main() -> UInt8 {
     let qualified: @simd [Float32; 4] = [5.0, 6.0, 7.0, 8.0]
     let forward = independent(qualified, ordinary)
     let reverse = independent(ordinary, qualified)
-    let fq = forward._0 + forward._0
-    let fp = forward._1 + forward._1
-    let rp = reverse._0 + reverse._0
-    let rq = reverse._1 + reverse._1
+    let fq = forward.0 + forward.0
+    let fp = forward.1 + forward.1
+    let rp = reverse.0 + reverse.0
+    let rq = reverse.1 + reverse.1
     for index in UInt64(0)..4 {
         let q = qualified[index] + qualified[index]
         let p = ordinary[index] + ordinary[index]

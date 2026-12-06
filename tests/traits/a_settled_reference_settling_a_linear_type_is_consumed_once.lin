@@ -20,11 +20,13 @@ trait Holds[A] {
 impl Holds[UInt8] for Coins {
     type Item = Coin
 
-    fn of(x: Self, _a: UInt8) -> Self.Item where carries() {
+    fn of(x: Self, a: UInt8) -> Self.Item where carries() {
+        let _ = borrow a
         .{ minted = x.count }
     }
 
-    fn spend(_x: Self, a: UInt8, sink v: Self.Item) -> UInt8 {
+    fn spend(x: Self, a: UInt8, sink v: Self.Item) -> UInt8 {
+        let _ = borrow x
         let Coin { minted } = v
         minted + a
     }

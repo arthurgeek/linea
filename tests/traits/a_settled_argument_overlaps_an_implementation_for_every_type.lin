@@ -17,13 +17,17 @@ trait Weighs[U] {
 struct Scale {}
 
 impl[T] Weighs[UInt8] for T {
-    fn weigh(_self: Self, _value: UInt8) -> UInt8 {
+    fn weigh(self: Self, value: UInt8) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow value
         1
     }
 }
 
 impl Weighs[Probe.Reading] for Scale {
-    fn weigh(_self: Self, _value: UInt8) -> UInt8 {
+    fn weigh(self: Self, value: UInt8) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow value
         2
     }
 }

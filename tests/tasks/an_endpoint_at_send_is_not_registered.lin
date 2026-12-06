@@ -21,7 +21,7 @@ fn main() -> UInt8 {
     }
     let handle = task.start(body).unwrap().detach()
     var waiting: task.WaitSet[Waited] = task.WaitSet.open()
-    let _key = &waiting.received(handle, |sink ready| Waited.Ready(ready))
+    let _ = &waiting.received(handle, |sink ready| Waited.Ready(ready))
     waiting.close().finish().unwrap()
     0
 }

@@ -6,7 +6,7 @@ struct Cell[T] {
 }
 
 impl Cell {
-    fn _zero() -> Cell[UInt8] {
+    pub fn zero() -> Cell[UInt8] {
         .{ v = 0 }
     }
 }

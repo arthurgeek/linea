@@ -17,7 +17,7 @@ fn main() -> UInt8 {
 
     var p: Pair = .{ a = 4, b = 5 }
     match read p {
-        Pair { a: _q, b: r } => {
+        Pair { a: _, b: r } => {
             // The binder names `p.b`, so writing `p.a` overlaps nothing it
             // could be reading.
             p.a = 9

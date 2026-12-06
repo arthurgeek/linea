@@ -3,7 +3,7 @@
 import std.text
 
 fn main() -> UInt8 {
-    let _unused: Option[text.ParseError] = .None
+    let _: Option[text.ParseError] = .None
     var total: UInt64 = 0
     for text in ["ab", "cde"] {
         total = total + text.length()

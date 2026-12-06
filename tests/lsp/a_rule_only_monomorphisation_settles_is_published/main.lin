@@ -15,53 +15,53 @@ enum P[T] {
     Nothing,
 }
 
-fn l1[T: Discardable](sink _v: T) -> UInt8 {
+fn l1[T: Discardable](sink _: T) -> UInt8 {
     let w: P[T] = .Nothing
     l2(w)
 }
 
-fn l2[T: Discardable](sink _v: T) -> UInt8 {
+fn l2[T: Discardable](sink _: T) -> UInt8 {
     let w: P[T] = .Nothing
     l3(w)
 }
 
-fn l3[T: Discardable](sink _v: T) -> UInt8 {
+fn l3[T: Discardable](sink _: T) -> UInt8 {
     let w: P[T] = .Nothing
     l4(w)
 }
 
-fn l4[T: Discardable](sink _v: T) -> UInt8 {
+fn l4[T: Discardable](sink _: T) -> UInt8 {
     let w: P[T] = .Nothing
     l5(w)
 }
 
-fn l5[T: Discardable](sink _v: T) -> UInt8 {
+fn l5[T: Discardable](sink _: T) -> UInt8 {
     let w: P[T] = .Nothing
     l6(w)
 }
 
-fn l6[T: Discardable](sink _v: T) -> UInt8 {
+fn l6[T: Discardable](sink _: T) -> UInt8 {
     let w: P[T] = .Nothing
     l7(w)
 }
 
-fn l7[T: Discardable](sink _v: T) -> UInt8 {
+fn l7[T: Discardable](sink _: T) -> UInt8 {
     let w: P[T] = .Nothing
     l8(w)
 }
 
-fn l8[T: Discardable](sink _v: T) -> UInt8 {
+fn l8[T: Discardable](sink _: T) -> UInt8 {
     let w: P[T] = .Nothing
     l9(w)
 }
 
-fn l9[T: Discardable](sink _v: T) -> UInt8 {
+fn l9[T: Discardable](sink _: T) -> UInt8 {
     let w: P[T] = .Nothing
     l10(w)
 }
 
-fn l10[T: Discardable](sink _v: T) -> UInt8 {
-    let _w: P[T] = .Nothing
+fn l10[T: Discardable](sink _: T) -> UInt8 {
+    let _: P[T] = .Nothing
     0
 }
 

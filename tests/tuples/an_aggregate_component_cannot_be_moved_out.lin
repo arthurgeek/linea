@@ -6,6 +6,6 @@ struct Ticket {
 
 fn main() -> UInt8 {
     let t: (UInt8, Ticket) = (1, .{ number = 2 })
-    let moved = t._1
+    let moved = t.1
     moved.number
 }

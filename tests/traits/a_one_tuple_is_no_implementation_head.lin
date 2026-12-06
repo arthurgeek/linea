@@ -5,7 +5,8 @@ trait Show {
 }
 
 impl Show for (UInt8,) {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }

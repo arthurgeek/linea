@@ -10,6 +10,7 @@ struct Bag {
 }
 
 fn main() -> UInt8 {
-    let _b: Bag = .{ ts = [.{ it = 1 }, .{ it = 2 }] }
+    let b: Bag = .{ ts = [.{ it = 1 }, .{ it = 2 }] }
+    let _ = borrow b
     0
 }

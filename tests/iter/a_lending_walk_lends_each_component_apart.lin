@@ -7,5 +7,5 @@ fn main() -> UInt8 {
         b = 1
         total += a
     }
-    total + pairs[0]._1 + pairs[1]._1 - 6
+    total + pairs[0].1 + pairs[1].1 - 6
 }

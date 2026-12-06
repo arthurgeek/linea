@@ -5,7 +5,9 @@ struct First {}
 struct Later {}
 
 impl Equatable for First {
-    fn equals(_self: First, _other: First) -> Bool {
+    fn equals(self: First, other: First) -> Bool {
+        let _ = borrow self
+        let _ = borrow other
         match io.println("first") {
             Ok(_) => {},
             Err(_) => {},
@@ -15,7 +17,9 @@ impl Equatable for First {
 }
 
 impl Equatable for Later {
-    fn equals(_self: Later, _other: Later) -> Bool {
+    fn equals(self: Later, other: Later) -> Bool {
+        let _ = borrow self
+        let _ = borrow other
         match io.println("later") {
             Ok(_) => {},
             Err(_) => {},

@@ -3,7 +3,7 @@ struct Reading { number: UInt8 }
 fn main() -> UInt8 {
     let reading: Reading = .{ number = 7 }
     let positions = 0..2
-    let { values, iterator: _remaining } = positions.map(
+    let { values, iterator: _ } = positions.map(
         [reading] |sink item| {
             let _ = item
             borrow reading

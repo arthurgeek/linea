@@ -43,12 +43,12 @@ fn race(sink first: Quote, sink second: Quote, deadline: time.Duration) -> Outco
     var waiting: task.WaitSet[Raced] = task.WaitSet.open()
     let a = &waiting.received(first, |sink ready| Raced.Quoted(ready, "north"))
     let b = &waiting.received(second, |sink ready| Raced.Quoted(ready, "south"))
-    let timer = &waiting.after(deadline, (), |sink _expired| Raced.TooLate)
+    let timer = &waiting.after(deadline, (), |sink _| Raced.TooLate)
     let outcome = match &waiting.next() {
         Some(Quoted(winner, name)) => {
             let (cents, done) = winner.recv()
             done.close()
-            let _unfired = &waiting.take(timer)
+            let _ = &waiting.take(timer)
             // The loser is whichever key still answers.
             let loser = match &waiting.take(a) {
                 Some(quote) => quote,

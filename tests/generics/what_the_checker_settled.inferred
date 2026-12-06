@@ -19,8 +19,8 @@ fn wrap[T: Copyable](x: T) -> Cell[T] {
 fn main() -> UInt8 {
     let small: UInt8 = 3
     let d: Cell[UInt8] = wrap[UInt8](small)
-    let _wide: Cell[Int64] = wrap[Int64](300)
-    let _none: Maybe[Bool] = Maybe[Bool].None
-    let _some: Maybe[Bool] = Maybe[Bool].Some(true)
+    let _: Cell[Int64] = wrap[Int64](300)
+    let _: Maybe[Bool] = Maybe[Bool].None
+    let _: Maybe[Bool] = Maybe[Bool].Some(true)
     d.v
 }

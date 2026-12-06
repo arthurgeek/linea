@@ -3,20 +3,26 @@ program decls=5
     in HasCallable
     requires fn(read value: UInt8) -> UInt8
   decl trait_ "HasCallable" tokens 0..16
-  decl function "_needs_callable" tokens 16..38
+  decl function "needs_callable" tokens 16..43
     type param "F" : fn(read value: UInt8) -> UInt8
-    param read "_value" : F
-    expr %0 block tokens 36..38
-  decl function "_forwards" tokens 38..77
+    param read "value" : F
+    expr %2 block tokens 36..43
+      stmt %0 let_decl tokens 37..42 "_"
+        expr %1 borrow tokens 40..42
+          expr %0 name_ref tokens 41..42 "value"
+  decl pub function "forwards" tokens 43..88
     type param "H" : HasCallable
     type param "F" : fn(read callback: H.Item) -> UInt8
     param read "value" : H.Item
-    param read "_callback" : F
-    expr %4 block tokens 71..77
-      expr %3 call tokens 72..76
-        expr %1 name_ref tokens 72..73 "_needs_callable"
-        expr %2 name_ref tokens 74..75 "value"
-  decl function "main" tokens 77..86
+    param read "callback" : F
+    expr %8 block tokens 77..88
+      stmt %1 let_decl tokens 78..83 "_"
+        expr %4 borrow tokens 81..83
+          expr %3 name_ref tokens 82..83 "callback"
+      expr %7 call tokens 83..87
+        expr %5 name_ref tokens 83..84 "needs_callable"
+        expr %6 name_ref tokens 85..86 "value"
+  decl function "main" tokens 88..97
     returns UInt8
-    expr %6 block tokens 83..86
-      expr %5 int_literal tokens 84..85 "0"
+    expr %10 block tokens 94..97
+      expr %9 int_literal tokens 95..96 "0"

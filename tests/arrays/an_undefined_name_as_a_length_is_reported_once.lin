@@ -5,11 +5,11 @@ struct Shelf {
     items: [UInt8; missing],
 }
 
-fn take(_shelf: borrow Shelf, _row: borrow [UInt8; absent]) -> UInt8 {
+fn take(_: borrow Shelf, _: borrow [UInt8; absent]) -> UInt8 {
     0
 }
 
 fn main() -> UInt8 {
-    let _taker = take
+    let _ = take
     0
 }

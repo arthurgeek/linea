@@ -16,7 +16,7 @@ enum Either[T, E] {
 }
 
 fn main() -> UInt8 {
-    let _nothing = Maybe.None
-    let _partial = Either.Ok(3)
+    let _ = Maybe.None
+    let _ = Either.Ok(3)
     1
 }

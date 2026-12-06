@@ -1,0 +1,8 @@
+import std.gpu
+
+fn main() -> UInt8 {
+    defer let device = gpu.Device.open().unwrap()
+    let bytes = [UInt8(1), 2]
+    defer let invalid = device.upload(bytes.as_slice(), [bytes.length()]).unwrap()
+    0
+}

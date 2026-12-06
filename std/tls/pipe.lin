@@ -117,7 +117,8 @@ impl Transport for PipeEnd {
         }
     }
 
-    fn send(inout self: Self, bytes: mem.Slice[UInt8], _deadline: time.Deadline) -> Result[UInt64, io.IoError] where carries() {
+    fn send(inout self: Self, bytes: mem.Slice[UInt8], deadline: time.Deadline) -> Result[UInt64, io.IoError] where carries() {
+        let _ = borrow deadline
         var copied: Vec[UInt8] = Vec.new()
         &copied.append_slice(bytes).unwrap()
         let side = self.side
@@ -138,7 +139,7 @@ impl io.Close for PipeEnd {
 
 impl Release for PipeEnd {
     fn release(sink self: Self) {
-        let _closed = self.close()
+        match self.close() { _ => {} }
     }
 }
 
@@ -255,11 +256,11 @@ fn handshake_reasons(sink server: ServerConfig, sink client: ClientConfig, name:
 fn opened_reason(sink opened: Result[Stream[PipeEnd], OpenFailure[PipeEnd]]) -> Option[Reason] {
     match opened {
         Ok(stream) => {
-            let _closed = stream.close()
+            match stream.close() { _ => {} }
             .None
         },
         Err(OpenFailure { transport, error }) => {
-            let _closed = transport.close()
+            match transport.close() { _ => {} }
             match error {
                 Tls(refused) => .Some(refused.reason),
                 _ => .Some(.Protocol),
@@ -270,7 +271,7 @@ fn opened_reason(sink opened: Result[Stream[PipeEnd], OpenFailure[PipeEnd]]) -> 
 
 // Why the client refused the server, connecting to `name`.
 fn refused_reason(sink server: ServerConfig, sink client: ClientConfig, name: Str) -> Option[Reason] {
-    let (_server_reason, client_reason) = handshake_reasons(server, client, name)
+    let (_, client_reason) = handshake_reasons(server, client, name)
     client_reason
 }
 
@@ -340,7 +341,7 @@ fn resumed_once(sink server: ServerConfig, client: ClientConfig) -> (ServerConfi
 fn truncated_read() -> Option[Reason] {
     let server = server_config()
     let client = client_config()
-    let (_served, reason) = over_pipe(
+    let (_, reason) = over_pipe(
         sink [sink server] |sink end: PipeEnd| -> Bool {
             let opened = Stream.accept(server, end)
             server.close()
@@ -357,8 +358,8 @@ fn truncated_read() -> Option[Reason] {
                 Err(Tls(refused)) => .Some(refused.reason),
                 Err(_) => .None,
             }
-            let (transport, _sent) = stream.finish()
-            let _closed = transport.close()
+            let (transport, _) = stream.finish()
+            match transport.close() { _ => {} }
             reason
         },
     )
@@ -370,11 +371,11 @@ fn truncated_read() -> Option[Reason] {
 fn timed_out[S: Transport + io.Close](sink opened: Result[Stream[S], OpenFailure[S]]) -> Bool where S.CloseError: Into[io.IoError] {
     match opened {
         Ok(stream) => {
-            let _closed = stream.close()
+            match stream.close() { _ => {} }
             false
         },
         Err(OpenFailure { transport, error }) => {
-            let _closed = transport.close()
+            match transport.close() { _ => {} }
             match error {
                 Transport(reason) => reason.category == .TimedOut,
                 _ => false,

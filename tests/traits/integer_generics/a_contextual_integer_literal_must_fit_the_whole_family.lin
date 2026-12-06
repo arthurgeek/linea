@@ -1,4 +1,4 @@
-fn _too_large[T: Integer]() -> T {
+pub fn too_large[T: Integer]() -> T {
     let value: T = 256
     value
 }

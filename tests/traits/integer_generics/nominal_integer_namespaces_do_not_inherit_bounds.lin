@@ -1,6 +1,6 @@
 type Count = UInt8
 
-fn _maximum() -> Count {
+pub fn maximum() -> Count {
     Count.max
 }
 

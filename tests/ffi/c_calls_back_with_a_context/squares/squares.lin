@@ -30,9 +30,9 @@ pub fn sum_past(limit: Int64) -> (Int64, Int32) {
 // A lambda that captures nothing is one fixed function, so C can call it too.
 pub fn count_squares(count: Int32) -> Int64 {
     var tally = Tally { total = 0, limit = 1000000 }
-    let _visited = squares_visit(
+    let _ = squares_visit(
         count,
-        |inout counted: Tally, _square: Int32| -> Int32 {
+        |inout counted: Tally, _: Int32| -> Int32 {
             counted.total += 1
             0
         },

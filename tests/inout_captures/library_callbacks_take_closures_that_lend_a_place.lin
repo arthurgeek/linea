@@ -94,7 +94,7 @@ fn main() -> Result[UInt8, io.IoError] {
     var made: UInt64 = 0
     &totals.upsert(
         2,
-        inout [inout made] |query: UInt64, _allocator: mem.SystemAllocator| -> Result[collections.Entry[UInt64, UInt64], mem.Oom] where carries() {
+        inout [inout made] |query: UInt64, _: mem.SystemAllocator| -> Result[collections.Entry[UInt64, UInt64], mem.Oom] where carries() {
             made += 1
             .Ok(.{ key = query, value = 1 })
         },
@@ -117,7 +117,7 @@ fn main() -> Result[UInt8, io.IoError] {
             held.release()
             .Ok(())
         },
-        inout [inout judged] |_error| {
+        inout [inout judged] |_| {
             judged += 1
             true
         },

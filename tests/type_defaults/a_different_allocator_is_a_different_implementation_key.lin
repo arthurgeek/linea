@@ -8,20 +8,20 @@ struct Shelf[T, A: Allocator = SystemAllocator] {
 }
 
 trait Takes[phantom T] {
-    fn takes(_self: Self) -> UInt8
+    fn takes(_: Self) -> UInt8
 }
 
 @copyable
 struct Counter {}
 
 impl Takes[Shelf[UInt8]] for Counter {
-    fn takes(_self: Self) -> UInt8 {
+    fn takes(_: Self) -> UInt8 {
         1
     }
 }
 
 impl Takes[Shelf[UInt8, mem.Handle[SystemAllocator]]] for Counter {
-    fn takes(_self: Self) -> UInt8 {
+    fn takes(_: Self) -> UInt8 {
         2
     }
 }

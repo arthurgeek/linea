@@ -60,13 +60,13 @@ fn main() -> UInt8 {
         on: execution,
     ).unwrap().start()
     var first_writer = first_peer
-    let _first_sent = io.write_all(&first_writer, "x".as_bytes()).unwrap()
+    let _ = io.write_all(&first_writer, "x".as_bytes()).unwrap()
     first_writer.release()
     var second_writer = second_peer
-    let _second_sent = io.write_all(&second_writer, "x".as_bytes()).unwrap()
+    let _ = io.write_all(&second_writer, "x".as_bytes()).unwrap()
     second_writer.release()
     var third_writer = third_peer
-    let _third_sent = io.write_all(&third_writer, "x".as_bytes()).unwrap()
+    let _ = io.write_all(&third_writer, "x".as_bytes()).unwrap()
     third_writer.release()
     first.close()
     second.close()

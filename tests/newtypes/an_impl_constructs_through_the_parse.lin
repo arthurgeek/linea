@@ -12,11 +12,11 @@ impl Percent {
 
 fn main() -> UInt8 {
     let some: UInt8 = match Percent.widen(50) {
-        Some(_p) => 1,
+        Some(_) => 1,
         None => 0,
     }
     let none: UInt8 = match Percent.widen(150) {
-        Some(_p) => 0,
+        Some(_) => 0,
         None => 1,
     }
     some + none * 2

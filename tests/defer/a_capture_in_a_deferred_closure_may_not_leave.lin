@@ -11,7 +11,7 @@ fn maybe(present: Bool) -> Option[UInt8] {
 }
 
 fn run[F: fn() -> UInt8](f: F) {
-    let _n = f()
+    let _ = f()
 }
 
 fn questions(present: Bool) -> Option[UInt8] {
@@ -31,6 +31,6 @@ fn returns(present: Bool) -> UInt8 {
 }
 
 fn main() -> UInt8 {
-    let _answered = questions(false)
+    let _ = questions(false)
     returns(true)
 }

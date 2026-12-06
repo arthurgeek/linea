@@ -13,7 +13,7 @@ template impl Zero where reflect.target: struct, reflect.components: Zero {
         reflect.construct(
             reflect.product,
             |component| {
-                let _descriptor = component
+                let _ = component
                 let value: component.Type = Zero.zero()
                 value
             },

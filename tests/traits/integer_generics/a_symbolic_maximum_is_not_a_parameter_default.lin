@@ -1,4 +1,4 @@
-fn _maximum[T: Integer](value: T = T.max) -> UInt64 {
+pub fn maximum[T: Integer](value: T = T.max) -> UInt64 {
     UInt64(value)
 }
 

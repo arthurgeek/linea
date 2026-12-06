@@ -37,7 +37,7 @@ struct Holder[W: Measure] {
     v: W.Item,
 }
 
-fn _same(a: Holder[Counter], b: Holder[Flag]) -> Bool {
+pub fn same(a: Holder[Counter], b: Holder[Flag]) -> Bool {
     a.v == b.v
 }
 

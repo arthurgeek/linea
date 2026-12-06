@@ -1,4 +1,4 @@
-fn duplicate[T](_marker: T, number: UInt8) -> UInt8 {
+fn duplicate[T](_: T, number: UInt8) -> UInt8 {
     let saved = copy(number)
     number + saved
 }

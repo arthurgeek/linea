@@ -18,7 +18,7 @@ struct Shelf[S: Source] {
     box: Box[S],
 }
 
-fn share[T: Shareable](_value: T) -> UInt8 {
+fn share[T: Shareable](_: T) -> UInt8 {
     1
 }
 

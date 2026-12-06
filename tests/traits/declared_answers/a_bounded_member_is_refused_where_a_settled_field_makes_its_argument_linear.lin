@@ -33,7 +33,7 @@ impl[T: Discardable] Pick for Chooser[T] {
     type Out = UInt8
 
     fn drop_it(sink self: Self) -> UInt8 {
-        let _gone = self
+        let _ = self
         1
     }
 }

@@ -9,7 +9,8 @@ use io.println
 struct DebugOnly {}
 
 impl Debug for DebugOnly {
-    fn debug[W: Writer](_self: DebugOnly, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+    fn debug[W: Writer](self: DebugOnly, inout w: W) -> Result[(), W.Error] where carries(.Err: w) {
+        let _ = borrow self
         Writer.write_str(&w, "debug-only")
     }
 }

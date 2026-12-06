@@ -31,6 +31,7 @@ pub fn written() -> Float64 {
 
 pub fn handed_over() -> Float64 {
     var received = Received { value = 0.0 }
-    let _status = nans_handed_over(keep, &received)
+    let status = nans_handed_over(keep, &received)
+    let _ = borrow status
     received.value
 }

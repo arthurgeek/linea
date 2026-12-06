@@ -6,7 +6,7 @@ trait Field[A: Allocator] {
 
 impl[A: Allocator] Field[A] for UInt64 {
     fn field(allocator: A) -> UInt64 where carries(allocator) {
-        let _handle = copy(allocator)
+        let _ = copy(allocator)
         7
     }
 }

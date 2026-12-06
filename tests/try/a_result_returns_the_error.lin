@@ -10,7 +10,7 @@ fn err() -> Result[UInt8, Bad] {
 }
 
 fn go() -> Result[UInt8, Bad] {
-    let _n = err()?
+    let _ = err()?
     Result.Ok(9)
 }
 

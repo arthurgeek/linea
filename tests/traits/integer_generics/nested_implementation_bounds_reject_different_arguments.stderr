@@ -1,7 +1,7 @@
 error[T-Bound]: `Tag` requires `Self` to implement it, and `Holder[UInt16, Source]` does not
-  --> tests/traits/integer_generics/nested_implementation_bounds_reject_different_arguments.lin:34:13
+  --> tests/traits/integer_generics/nested_implementation_bounds_reject_different_arguments.lin:36:13
    |
-34 |     Tag.tag(held)
+36 |     Tag.tag(held)
    |             ^^^^ implement `Supplies[Nested[UInt16]]` for `Source`, or reach the operation on one that does
    |
    = help: `Holder[T, U]` implements `Tag` when `U` implements `Supplies[Nested[UInt16]]`, and `Source` does not

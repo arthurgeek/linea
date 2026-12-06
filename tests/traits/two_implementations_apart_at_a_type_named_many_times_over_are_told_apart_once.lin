@@ -45,13 +45,17 @@ trait Give[T] {
 struct Holder {}
 
 impl[T] Give[P[UInt8, A30[T]]] for Holder {
-    fn give(_self: Self, _x: P[UInt8, A30[T]]) -> UInt8 {
+    fn give(self: Self, x: P[UInt8, A30[T]]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow x
         1
     }
 }
 
 impl[T] Give[P[Bool, A30[T]]] for Holder {
-    fn give(_self: Self, _x: P[Bool, A30[T]]) -> UInt8 {
+    fn give(self: Self, x: P[Bool, A30[T]]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow x
         0
     }
 }

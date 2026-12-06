@@ -47,7 +47,7 @@ fn main() -> UInt8 {
         on: execution,
     ).unwrap().start()
     var peer = first_peer
-    let _sent = io.write_all(&peer, "x".as_bytes()).unwrap()
+    let _ = io.write_all(&peer, "x".as_bytes()).unwrap()
     peer.release()
     let (ready, first_end) = first.recv()
     if ready != 1 {
@@ -60,7 +60,7 @@ fn main() -> UInt8 {
         },
         on: execution,
     ).unwrap()
-    let _unrun = unused.cancel()
+    let _ = unused.cancel()
     let second = task.prepare(
         sink [sink second_connection, inout second_passed] |sink me: Chan[End]| {
             var stream = second_connection
@@ -74,7 +74,7 @@ fn main() -> UInt8 {
     // Reclaim the first task while the second request still awaits its byte.
     first_end.close()
     var second_writer = second_peer
-    let _sent_second = io.write_all(&second_writer, "x".as_bytes()).unwrap()
+    let _ = io.write_all(&second_writer, "x".as_bytes()).unwrap()
     second_writer.release()
     second.close()
     if first_passed && second_passed {

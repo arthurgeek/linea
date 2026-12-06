@@ -28,7 +28,7 @@ fn main() -> UInt8 {
     var held = keep(s.view())
     held = Box[Str] { item = s.view() }
     defer let from_var = held
-    let (_kept, built) = (keep(s.view()), Box[Str] { item = s.view() })
+    let (_, built) = (keep(s.view()), Box[Str] { item = s.view() })
     defer let from_tuple = built
     defer let from_if = if s.view().length() > 2 {
         keep(s.view())

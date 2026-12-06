@@ -15,7 +15,8 @@ bench "a local nominal lookalike" -> Result[Measurement, mem.Oom] {
 struct Unsettled {}
 
 impl Display for Unsettled {
-    fn fmt[W: Writer](_self: Self, inout w: W) -> Result[(), W.Error] {
+    fn fmt[W: Writer](self: Self, inout w: W) -> Result[(), W.Error] {
+        let _ = borrow self
         "unsettled".fmt(&w)
     }
 }

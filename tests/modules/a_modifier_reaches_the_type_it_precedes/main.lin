@@ -8,7 +8,7 @@ import inner
 
 pub use inner.Wrapped
 
-pub trait _Measure {
+pub trait Measure {
     fn of(x: Self) -> UInt8
 }
 

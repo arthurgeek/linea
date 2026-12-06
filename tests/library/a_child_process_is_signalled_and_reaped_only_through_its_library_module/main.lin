@@ -9,7 +9,7 @@ extern fn linea_process_kill(pid: Int32) -> Int64
 
 fn main() -> UInt8 {
     var status: UInt64 = 0
-    let _killed = linea_process_kill(1)
-    let _waited = linea_process_wait(1, &status)
+    let _ = linea_process_kill(1)
+    let _ = linea_process_wait(1, &status)
     0
 }

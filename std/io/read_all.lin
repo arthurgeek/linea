@@ -172,7 +172,9 @@ struct ExcessReadFixture {}
 impl Reader for ExcessReadFixture {
     type Error = UInt8
 
-    fn read_some[A: Allocator](inout _self: Self, inout _buffer: mem.Buffer[A], offset: UInt64, count: UInt64) -> Result[UInt64, UInt8] where carries() {
+    fn read_some[A: Allocator](inout self: Self, inout buffer: mem.Buffer[A], offset: UInt64, count: UInt64) -> Result[UInt64, UInt8] where carries() {
+        let _ = borrow self
+        let _ = borrow buffer
         .Ok(offset + count + 1)
     }
 }

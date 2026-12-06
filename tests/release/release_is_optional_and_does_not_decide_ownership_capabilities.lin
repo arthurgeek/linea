@@ -23,7 +23,7 @@ struct Stamp {
 
 impl Release for Stamp {
     fn release(sink self: Self) {
-        let Stamp { code: _code } = self
+        let Stamp { code: _ } = self
     }
 }
 
@@ -33,7 +33,7 @@ fn commit(sink tx: Transaction) -> UInt8 {
 }
 
 fn rollback(sink tx: Transaction, inout count: UInt8) {
-    let Transaction { code: _code } = tx
+    let Transaction { code: _ } = tx
     count = count + 1
 }
 

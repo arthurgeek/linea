@@ -2,7 +2,7 @@ fn to_float[T: Integer](value: T) -> Float64 {
     Float64(value)
 }
 
-fn from_float[T: Integer](_witness: T, value: Float64) -> T {
+fn from_float[T: Integer](_: T, value: Float64) -> T {
     T(value)
 }
 

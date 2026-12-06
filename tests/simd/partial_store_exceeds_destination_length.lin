@@ -4,7 +4,7 @@ import std.simd
 fn main() -> UInt8 {
     defer var destination: mem.Vec[UInt32] = mem.Vec.filled(4, UInt32(99)).unwrap()
     let values = [UInt32(11), 13, 17, 19, 23, 29, 31, 37, 41]
-    var write = inout [values] |inout _left: mem.View[UInt32], inout right: mem.View[UInt32]| {
+    var write = inout [values] |inout _: mem.View[UInt32], inout right: mem.View[UInt32]| {
         simd.store_partial(&right, values, 4)
     }
     &destination.split(1, &write)

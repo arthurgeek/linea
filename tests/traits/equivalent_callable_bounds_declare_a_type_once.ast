@@ -3,12 +3,18 @@ program decls=4
     in Give
   decl trait_ "Give" tokens 0..10
     phantom type param "U"
-  decl function "_take" tokens 10..61
+  decl pub function "take" tokens 10..72
     type param "F" : Give[fn(read value: UInt8 = 1 + 1) -> UInt8] + Give[fn(read value: UInt8 = 2) -> UInt8]
-    param read "_value" : F
-    param read "_item" : F.Item
-    expr %4 block tokens 59..61
-  decl function "main" tokens 61..70
+    param read "value" : F
+    param read "item" : F.Item
+    expr %8 block tokens 60..72
+      stmt %0 let_decl tokens 61..66 "_"
+        expr %5 borrow tokens 64..66
+          expr %4 name_ref tokens 65..66 "value"
+      stmt %1 let_decl tokens 66..71 "_"
+        expr %7 borrow tokens 69..71
+          expr %6 name_ref tokens 70..71 "item"
+  decl function "main" tokens 72..81
     returns UInt8
-    expr %6 block tokens 67..70
-      expr %5 int_literal tokens 68..69 "0"
+    expr %10 block tokens 78..81
+      expr %9 int_literal tokens 79..80 "0"

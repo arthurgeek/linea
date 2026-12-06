@@ -4,65 +4,65 @@ error[N-Undefined]: undefined name `Nope`
 15 | let refused_constant: Nope = match .None {
    |                       ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:25:21
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:25:12
    |
-25 |     let _scrutinee: Nope = match .None {
-   |                     ^^^^ no type with this name is declared here
+25 |     let _: Nope = match .None {
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:31:21
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:31:12
    |
-31 |     let _condition: Nope = if .None == .None {
-   |                     ^^^^ no type with this name is declared here
+31 |     let _: Nope = if .None == .None {
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:41:17
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:41:12
    |
-41 |     let _index: Nope = numbers[.None]
-   |                 ^^^^ no type with this name is declared here
+41 |     let _: Nope = numbers[.None]
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:43:19
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:43:12
    |
-43 |     let _operand: Nope = 1 + (match .None { _ => 1 })
-   |                   ^^^^ no type with this name is declared here
+43 |     let _: Nope = 1 + (match .None { _ => 1 })
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:45:20
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:45:12
    |
-45 |     let _argument: Nope = take(.None)
-   |                    ^^^^ no type with this name is declared here
+45 |     let _: Nope = take(.None)
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:47:18
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:47:12
    |
-47 |     let _vector: Nope = first(Vec.new())
-   |                  ^^^^ no type with this name is declared here
+47 |     let _: Nope = first(Vec.new())
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:49:20
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:49:12
    |
-49 |     let _receiver: Nope = Vec.new().len()
-   |                    ^^^^ no type with this name is declared here
+49 |     let _: Nope = Vec.new().len()
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:51:16
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:51:12
    |
-51 |     let _body: Nope = || match .None { _ => 1 }
-   |                ^^^^ no type with this name is declared here
+51 |     let _: Nope = || match .None { _ => 1 }
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:53:22
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:53:12
    |
-53 |     let _components: Nope = (.None, match .None { _ => 1 })
-   |                      ^^^^ no type with this name is declared here
+53 |     let _: Nope = (.None, match .None { _ => 1 })
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:55:18
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:55:12
    |
-55 |     let _copied: Nope = copy(.None)
-   |                  ^^^^ no type with this name is declared here
+55 |     let _: Nope = copy(.None)
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:57:18
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:57:12
    |
-57 |     let _looped: Nope = loop {
-   |                  ^^^^ no type with this name is declared here
+57 |     let _: Nope = loop {
+   |            ^^^^ no type with this name is declared here
 error[N-Undefined]: undefined name `Nope`
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:69:17
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:69:12
    |
-69 |     let _found: Nope = for n in [1, 2] {
-   |                 ^^^^ no type with this name is declared here
+69 |     let _: Nope = for n in [1, 2] {
+   |            ^^^^ no type with this name is declared here
 error[T-Infer]: the type of this variant cannot be determined
   --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:15:36
    |
@@ -74,92 +74,92 @@ error[T-Infer]: the type of this variant cannot be determined
 19 | let named_constant: Int64 = match .None {
    |                                   ^^^^^ name its enum, or give the binding a type
 error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:25:34
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:25:25
    |
-25 |     let _scrutinee: Nope = match .None {
-   |                                  ^^^^^ name its enum, or give the binding a type
+25 |     let _: Nope = match .None {
+   |                         ^^^^^ name its enum, or give the binding a type
 error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:28:41
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:28:26
    |
-28 |     let _scrutinee_named: Int64 = match .None {
-   |                                         ^^^^^ name its enum, or give the binding a type
+28 |     let _: Int64 = match .None {
+   |                          ^^^^^ name its enum, or give the binding a type
 error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:31:31
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:31:22
    |
-31 |     let _condition: Nope = if .None == .None {
+31 |     let _: Nope = if .None == .None {
+   |                      ^^^^^ name its enum, or give the binding a type
+error[T-Infer]: the type of this variant cannot be determined
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:36:23
+   |
+36 |     let _: Int64 = if .None == .None {
+   |                       ^^^^^ name its enum, or give the binding a type
+error[T-Infer]: the type of this variant cannot be determined
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:41:27
+   |
+41 |     let _: Nope = numbers[.None]
+   |                           ^^^^^ name its enum, or give the binding a type
+error[T-Infer]: the type of this variant cannot be determined
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:42:28
+   |
+42 |     let _: Int64 = numbers[.None]
+   |                            ^^^^^ name its enum, or give the binding a type
+error[T-Infer]: the type of this variant cannot be determined
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:43:30
+   |
+43 |     let _: Nope = 1 + (match .None { _ => 1 })
+   |                              ^^^^^ name its enum, or give the binding a type
+error[T-Infer]: the type of this variant cannot be determined
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:44:31
+   |
+44 |     let _: Int64 = 1 + (match .None { _ => 1 })
    |                               ^^^^^ name its enum, or give the binding a type
 error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:36:38
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:45:24
    |
-36 |     let _condition_named: Int64 = if .None == .None {
-   |                                      ^^^^^ name its enum, or give the binding a type
+45 |     let _: Nope = take(.None)
+   |                        ^^^^^ name its enum, or give the binding a type
 error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:41:32
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:46:25
    |
-41 |     let _index: Nope = numbers[.None]
-   |                                ^^^^^ name its enum, or give the binding a type
+46 |     let _: Int64 = take(.None)
+   |                         ^^^^^ name its enum, or give the binding a type
+error[T-Infer]: nothing here says what `T` is
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:47:25
+   |
+47 |     let _: Nope = first(Vec.new())
+   |                         ^^^^^^^^^ no argument determines it, and nothing expects a type of it
+error[T-Infer]: nothing here says what `T` is
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:48:26
+   |
+48 |     let _: Int64 = first(Vec.new())
+   |                          ^^^^^^^^^ no argument determines it, and nothing expects a type of it
+error[T-Infer]: nothing here says what `T` is
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:49:19
+   |
+49 |     let _: Nope = Vec.new().len()
+   |                   ^^^^^^^^^ no argument determines it, and nothing expects a type of it
+error[T-Infer]: nothing here says what `T` is
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:50:21
+   |
+50 |     let _: UInt64 = Vec.new().len()
+   |                     ^^^^^^^^^ no argument determines it, and nothing expects a type of it
 error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:42:39
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:51:28
    |
-42 |     let _index_named: Int64 = numbers[.None]
-   |                                       ^^^^^ name its enum, or give the binding a type
+51 |     let _: Nope = || match .None { _ => 1 }
+   |                            ^^^^^ name its enum, or give the binding a type
 error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:43:37
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:52:37
    |
-43 |     let _operand: Nope = 1 + (match .None { _ => 1 })
+52 |     let _: fn() -> Int64 = || match .None { _ => 1 }
    |                                     ^^^^^ name its enum, or give the binding a type
 error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:44:44
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:53:33
    |
-44 |     let _operand_named: Int64 = 1 + (match .None { _ => 1 })
-   |                                            ^^^^^ name its enum, or give the binding a type
+53 |     let _: Nope = (.None, match .None { _ => 1 })
+   |                                 ^^^^^ name its enum, or give the binding a type
 error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:45:32
+  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:54:51
    |
-45 |     let _argument: Nope = take(.None)
-   |                                ^^^^^ name its enum, or give the binding a type
-error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:46:39
-   |
-46 |     let _argument_named: Int64 = take(.None)
-   |                                       ^^^^^ name its enum, or give the binding a type
-error[T-Infer]: nothing here says what `T` is
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:47:31
-   |
-47 |     let _vector: Nope = first(Vec.new())
-   |                               ^^^^^^^^^ no argument determines it, and nothing expects a type of it
-error[T-Infer]: nothing here says what `T` is
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:48:38
-   |
-48 |     let _vector_named: Int64 = first(Vec.new())
-   |                                      ^^^^^^^^^ no argument determines it, and nothing expects a type of it
-error[T-Infer]: nothing here says what `T` is
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:49:27
-   |
-49 |     let _receiver: Nope = Vec.new().len()
-   |                           ^^^^^^^^^ no argument determines it, and nothing expects a type of it
-error[T-Infer]: nothing here says what `T` is
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:50:35
-   |
-50 |     let _receiver_named: UInt64 = Vec.new().len()
-   |                                   ^^^^^^^^^ no argument determines it, and nothing expects a type of it
-error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:51:32
-   |
-51 |     let _body: Nope = || match .None { _ => 1 }
-   |                                ^^^^^ name its enum, or give the binding a type
-error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:52:47
-   |
-52 |     let _body_named: fn() -> Int64 = || match .None { _ => 1 }
-   |                                               ^^^^^ name its enum, or give the binding a type
-error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:53:43
-   |
-53 |     let _components: Nope = (.None, match .None { _ => 1 })
-   |                                           ^^^^^ name its enum, or give the binding a type
-error[T-Infer]: the type of this variant cannot be determined
-  --> tests/arrays/a_refused_annotation_excuses_only_what_it_would_have_settled.lin:54:67
-   |
-54 |     let _components_named: (Option[UInt8], Int64) = (.None, match .None { _ => 1 })
-   |                                                                   ^^^^^ name its enum, or give the binding a type
+54 |     let _: (Option[UInt8], Int64) = (.None, match .None { _ => 1 })
+   |                                                   ^^^^^ name its enum, or give the binding a type

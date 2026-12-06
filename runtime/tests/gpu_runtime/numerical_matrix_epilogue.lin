@@ -1,0 +1,152 @@
+import std.gpu
+
+fn finished(value: Float32) -> UInt32 {
+    (-value).to_bits()
+}
+
+fn negate(value: Float64) -> Float64 {
+    -value
+}
+
+fn shift(value: Float64) -> Float64 {
+    value + 1.0
+}
+
+fn check_wide(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let inputs = [Float64.from_bits(1), Float64.from_bits(9218868437227405313)]
+    let factors = [Float64(1.0), 2.0]
+    defer let left = device.upload(inputs.as_slice(), [UInt64(2), 1])?
+    defer let right = device.upload(factors.as_slice(), [UInt64(1), 2])?
+    defer let fused = gpu.matmul_map(left, right, shift)?
+    defer let actual = gpu.download(fused)?
+    if fused.dimensions() != [UInt64(2), 2] || actual.length() != 4 {
+        return .Ok(false)
+    }
+    for row in UInt64(0)..2 {
+        for column in UInt64(0)..2 {
+            if actual[row * 2 + column].to_bits() != shift(Float64(0.0) + inputs[row] * factors[column]).to_bits() {
+                return .Ok(false)
+            }
+        }
+    }
+    defer let typed = gpu.map(left, shift)?
+    defer let typed_values = gpu.download(typed)?
+    if typed_values.length() != inputs.length() {
+        return .Ok(false)
+    }
+    for row in UInt64(0)..inputs.length() {
+        if typed_values[row].to_bits() != shift(inputs[row]).to_bits() {
+            return .Ok(false)
+        }
+    }
+    let maybe_legacy = left.map(shift)
+    match maybe_legacy {
+        Ok(output) => {
+            defer let legacy = output
+            defer let values = gpu.download(legacy)?
+            for row in UInt64(0)..inputs.length() {
+                if values[row].to_bits() != typed_values[row].to_bits() {
+                    return .Ok(false)
+                }
+            }
+        },
+        Err(error) => {
+            if error != .Unavailable {
+                return .Err(error)
+            }
+        },
+    }
+    let maybe_negated = gpu.matmul_map(left, right, negate)
+    defer let negated = match maybe_negated {
+        Ok(output) => output,
+        Err(error) => return if error == .Unavailable {
+            .Ok(true)
+        } else {
+            .Err(error)
+        },
+    }
+    defer let words = gpu.download(negated)?
+    if words.length() != actual.length() {
+        return .Ok(false)
+    }
+    for row in UInt64(0)..2 {
+        for column in UInt64(0)..2 {
+            if words[row * 2 + column].to_bits() != negate(Float64(0.0) + inputs[row] * factors[column]).to_bits() {
+                return .Ok(false)
+            }
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    let values = [Float32(1.0), Float32.from_bits(1), -0.0, Float32.from_bits(2139095041)]
+    let multipliers = [Float32(1.0), 0.0, -3.0, 4.0, 2.0, Float32.from_bits(2139095040)]
+    defer let left = device.upload(values.as_slice(), [UInt64(2), 2])?
+    defer let right = device.upload(multipliers.as_slice(), [UInt64(2), 3])?
+    defer let eager_product = left.matmul(right)?
+    defer let eager = gpu.map(eager_product, finished)?
+    defer let expected = gpu.download(eager)?
+    defer let fused = gpu.matmul_map(left, right, finished)?
+    defer let actual = gpu.download(fused)?
+    if fused.dimensions() != [UInt64(2), 3] || actual.length() != 6 || actual.as_slice() != expected.as_slice() {
+        return .Ok(1)
+    }
+
+    for row in UInt64(0)..2 {
+        for column in UInt64(0)..3 {
+            var rounded = Float32(0.0)
+            for k in UInt64(0)..2 {
+                rounded += values[row * 2 + k] * multipliers[k * 3 + column]
+            }
+            if actual[row * 3 + column] != finished(rounded) {
+                return .Ok(2)
+            }
+        }
+    }
+
+    let no_values: [Float32; 0] = []
+    defer let no_columns = device.upload(no_values.as_slice(), [UInt64(2), 0])?
+    defer let no_rows = device.upload(no_values.as_slice(), [UInt64(0), 3])?
+    defer let zero_inner = gpu.matmul_map(no_columns, no_rows, finished)?
+    defer let zeros = gpu.download(zero_inner)?
+    if zero_inner.dimensions() != [UInt64(2), 3] || zeros.length() != 6 {
+        return .Ok(3)
+    }
+    for i in UInt64(0)..zeros.length() {
+        if zeros[i] != 2147483648 {
+            return .Ok(4)
+        }
+    }
+    defer let empty_right = device.upload(multipliers.as_slice(), [UInt64(3), 2])?
+    defer let empty = gpu.matmul_map(no_rows, empty_right, finished)?
+    if empty.dimensions() != [UInt64(0), 2] {
+        return .Ok(5)
+    }
+    match check_wide(device) {
+        Ok(matches) => {
+            if !matches {
+                return .Ok(6)
+            }
+        },
+        Err(error) => {
+            if error != .Unavailable {
+                return .Err(error)
+            }
+        },
+    }
+    match gpu.matmul_map(right, left, finished) {
+        Ok(wrong) => {
+            wrong.release()
+            .Ok(7)
+        },
+        Err(error) => .Ok(
+            if error == .Shape {
+                0
+            } else {
+                8
+            },
+        ),
+    }
+}

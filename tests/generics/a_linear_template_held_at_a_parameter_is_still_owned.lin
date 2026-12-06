@@ -22,7 +22,8 @@ struct Desk[L: Ledger] {
     claim: Claim[L],
 }
 
-fn drop_desk[L: Ledger](sink _desk: Desk[L]) -> UInt8 {
+fn drop_desk[L: Ledger](sink desk: Desk[L]) -> UInt8 {
+    let _ = borrow desk
     0
 }
 

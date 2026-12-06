@@ -33,7 +33,7 @@ fn main() -> UInt8 {
                 panic("environment iteration lost a variable name")
             }
         }
-        let _path = env.variable("PATH")
+        let _ = env.variable("PATH")
         changed_carrier(before_process, "process observations pinned their calling continuation")
 
         let before_random = task.current_carrier().unwrap()

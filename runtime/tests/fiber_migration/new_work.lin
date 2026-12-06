@@ -16,7 +16,7 @@ fn main() -> UInt8 {
         worker_entries += 1
         let first = task.current_carrier().unwrap()
         var value = UInt64(91)
-        for _index in 0..32768 {
+        for _ in 0..32768 {
             value += 3
         }
         if first != task.current_carrier().unwrap() {
@@ -26,14 +26,14 @@ fn main() -> UInt8 {
         me.close()
     }
     let waiting = task.prepare(worker, on: execution).unwrap()
-    for _index in 0..3 {
+    for _ in 0..3 {
         let unused = task.prepare(
             sink [] |sink me: Chan[End]| {
                 me.close()
             },
             on: execution,
         ).unwrap()
-        let _unrun = unused.cancel()
+        let _ = unused.cancel()
     }
     var busy_entries = UInt64(0)
     var iterations = UInt64(0)

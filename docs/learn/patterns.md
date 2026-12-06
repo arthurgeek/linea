@@ -12,7 +12,7 @@ refused insert or push into its reason, dropping what it handed back:
 
 <!-- guide: excerpt docs/learn/03-errors.md -->
 ```linea
-let _earlier = &bookings.insert(room, nights).settled()?
+let _ = &bookings.insert(room, nights).settled()?
 ```
 
 Gather a chain into a new `Vec`; `else` handles the refusal and `iterator: _`

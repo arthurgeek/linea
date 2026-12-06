@@ -40,8 +40,8 @@ fn fresh[T: Produce](input: [Float32; 4]) -> T {
     T.make(input)
 }
 
-fn dispatch[T: Produce, _P: Child[T]](input: [Float32; 4]) -> [Float32; 4] {
-    _P.make(input)
+fn dispatch[T: Produce, Provider: Child[T]](input: [Float32; 4]) -> [Float32; 4] {
+    Provider.make(input)
 }
 
 fn main() -> UInt8 {

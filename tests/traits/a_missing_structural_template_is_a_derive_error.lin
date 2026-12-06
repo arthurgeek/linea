@@ -6,6 +6,6 @@ struct Stamp {
 }
 
 fn main() -> UInt8 {
-    let _stamp: Stamp = .{ value = 1 }
+    let _: Stamp = .{ value = 1 }
     0
 }

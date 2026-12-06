@@ -242,7 +242,9 @@ struct Echoing {
 
 // `Echoing` answers with the id its request carries, or "none".
 impl[P: Allocator, T] Handler[T, P] for Echoing {
-    fn serve_http(inout self: Self, inout _state: T, request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn serve_http(inout self: Self, inout state: T, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let _ = borrow body
         self.served += 1
         let id = request.header(request_id_header).unwrap_or("none")
         text(request, id)
@@ -432,7 +434,9 @@ struct SelfIdentifying {
 }
 
 impl[P: Allocator, T] Handler[T, P] for SelfIdentifying {
-    fn serve_http(inout self: Self, inout _state: T, request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn serve_http(inout self: Self, inout state: T, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow state
+        let _ = borrow body
         self.served += 1
         var answer = text(request, "x")?
         &answer.set_header("X-Request-Id", "mine")?
@@ -468,7 +472,7 @@ test "a request the handler never saw is logged without an id" {
     for _ in 0..8192 {
         &request.append("b").unwrap()
     }
-    let _sent = io.write_all(&client, request.as_bytes()).unwrap()
+    let _ = io.write_all(&client, request.as_bytes()).unwrap()
     request.release()
     let file = log.capture()
     var served = with_request_ids(logged(file.logger(minimum: .Info), health_router()))

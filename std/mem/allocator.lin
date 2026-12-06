@@ -9,7 +9,7 @@ pub enum SystemAllocator {
 }
 
 // Accept any Equivalent value, so a call proves its argument's type is one.
-fn system_allocator_test_accepts_equivalent[T: Equivalent](_value: T) -> Bool {
+fn system_allocator_test_accepts_equivalent[T: Equivalent](_: T) -> Bool {
     true
 }
 
@@ -84,7 +84,8 @@ impl Allocator for SystemAllocator {
     type Obligation = SystemAllocation
 
     // A disposed buffer is freed, so its memory can be handed out again.
-    fn reclaims(_self: Self) -> Bool {
+    fn reclaims(self: Self) -> Bool {
+        let _ = borrow self
         true
     }
 
@@ -115,7 +116,7 @@ impl Allocator for SystemAllocator {
         // which borrows it, so the buffer is taken apart only after the call.
         let at: Address[UInt8] = address_in(b, 0)
         linea_free(address.raw(at), b.allocated, Buffer.alignment)
-        let Buffer { at: _, len: _length, allocated: _allocated, allocator: System, obligation: SystemAllocation {} } = b
+        let Buffer { at: _, len: _, allocated: _, allocator: System, obligation: SystemAllocation {} } = b
     }
 }
 

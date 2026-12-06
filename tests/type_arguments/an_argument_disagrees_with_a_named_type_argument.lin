@@ -5,6 +5,6 @@ fn same[T](sink value: T) -> T {
 }
 
 fn main() -> UInt8 {
-    let _flag = same[UInt8](true)
+    let _ = same[UInt8](true)
     0
 }

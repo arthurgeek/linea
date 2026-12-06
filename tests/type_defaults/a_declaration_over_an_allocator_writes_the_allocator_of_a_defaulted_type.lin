@@ -13,27 +13,28 @@ struct Pair[X, Y] {
     second: Y,
 }
 
-fn _from_function[A: Allocator](sink shelf: Shelf[UInt8, A]) -> Shelf[UInt8] where carries(shelf) {
+pub fn from_function[A: Allocator](sink shelf: Shelf[UInt8, A]) -> Shelf[UInt8] where carries(shelf) {
     shelf
 }
 
-struct _Holder[A: Allocator] {
+struct Holder[A: Allocator] {
     handle: A,
     inner: Shelf[UInt8],
 }
 
-impl[A: Allocator] _Holder[A] {
-    fn _inner_of(sink self: Self) -> Shelf[UInt8] where carries(self) {
+impl[A: Allocator] Holder[A] {
+    pub fn inner_of(sink self: Self) -> Shelf[UInt8] where carries(self) {
         self.inner
     }
 }
 
-trait _Keeps[A: Allocator] {
-    fn _keep(self: Self, allocator: A) -> Shelf[UInt8]
+pub trait Keeps[A: Allocator] {
+    fn keep(self: Self, allocator: A) -> Shelf[UInt8]
 }
 
-alias _Mine[A: Allocator] = Pair[A, Shelf[UInt8]]
+alias Mine[A: Allocator] = Pair[A, Shelf[UInt8]]
 
 fn main() -> UInt8 {
+    let _: Option[Mine[SystemAllocator]] = .None
     0
 }

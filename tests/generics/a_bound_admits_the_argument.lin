@@ -15,7 +15,7 @@ fn twin[T: Copyable](x: T) -> T {
     copy(x)
 }
 
-fn drop_it[T: Discardable](sink _x: T) -> UInt8 {
+fn drop_it[T: Discardable](sink _: T) -> UInt8 {
     0
 }
 
@@ -25,7 +25,7 @@ struct Held[T: Discardable] {
 
 fn main() -> UInt8 {
     let k: Key = .Forged(1)
-    let _kept: Held[Key] = .{ v = Key.Forged(2) }
-    let _copy: Key = twin(k)
+    let _: Held[Key] = .{ v = Key.Forged(2) }
+    let _: Key = twin(k)
     drop_it(Key.Forged(3))
 }

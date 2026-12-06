@@ -4,8 +4,9 @@
 const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const transfer = @import("state_transfer.zig");
+const integers = @import("integer_intervals.zig");
 
-pub const Interval = struct { min: i128, max: i128 };
+pub const Interval = integers.Bounds(i128);
 pub const Binding = struct { location: transfer.LocationId, value: Interval };
 pub const InitialOrder = struct { left: transfer.LocationId, right: transfer.LocationId, order: std.math.Order };
 const GuardKey = struct { id: transfer.GuardId, context: transfer.ContextId };
@@ -67,15 +68,13 @@ pub const Evaluation = struct {
                     },
                     .neg => {
                         const operand = try self.operandValue(view, 0) orelse break :scalar null;
-                        const low = @subWithOverflow(@as(i128, 0), operand.max);
-                        const high = @subWithOverflow(@as(i128, 0), operand.min);
-                        break :scalar if (low[1] == 0 and high[1] == 0) .{ .min = low[0], .max = high[0] } else null;
+                        break :scalar integers.operation(i128, .sub, .{ .min = 0, .max = 0 }, operand);
                     },
-                    .add, .sub, .mul => break :scalar operation(body.tagOf(instruction), try self.operandValue(view, 0) orelse break :scalar null, try self.operandValue(view, 1) orelse break :scalar null),
+                    .add, .sub, .mul => break :scalar integers.operation(i128, body.tagOf(instruction), try self.operandValue(view, 0) orelse break :scalar null, try self.operandValue(view, 1) orelse break :scalar null),
                     .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => {
                         const tag = body.tagOf(instruction);
                         if (try self.relatedComparison(view, tag)) |comparison| break :scalar comparison;
-                        break :scalar operation(tag, try self.operandValue(view, 0) orelse break :scalar null, try self.operandValue(view, 1) orelse break :scalar null);
+                        break :scalar integers.operation(i128, tag, try self.operandValue(view, 0) orelse break :scalar null, try self.operandValue(view, 1) orelse break :scalar null);
                     },
                     else => break :scalar null,
                 }
@@ -184,44 +183,9 @@ pub fn safeCheck(body: *const mir.Mir, instruction: mir.InstId, operand: Interva
         else => false,
     };
 }
-fn operation(tag: mir.Inst.Tag, a: Interval, b: Interval) ?Interval {
-    switch (tag) {
-        .add, .sub => {
-            const low = if (tag == .add) @addWithOverflow(a.min, b.min) else @subWithOverflow(a.min, b.max);
-            const high = if (tag == .add) @addWithOverflow(a.max, b.max) else @subWithOverflow(a.max, b.min);
-            return if (low[1] == 0 and high[1] == 0) .{ .min = low[0], .max = high[0] } else null;
-        },
-        .mul => {
-            const products = .{ @mulWithOverflow(a.min, b.min), @mulWithOverflow(a.min, b.max), @mulWithOverflow(a.max, b.min), @mulWithOverflow(a.max, b.max) };
-            var low: i128 = std.math.maxInt(i128);
-            var high: i128 = std.math.minInt(i128);
-            inline for (products) |product| {
-                if (product[1] != 0) return null;
-                low = @min(low, product[0]);
-                high = @max(high, product[0]);
-            }
-            return .{ .min = low, .max = high };
-        },
-        else => {
-            const yes = switch (tag) {
-                .cmp_eq => a.min == a.max and b.min == b.max and a.min == b.min,
-                .cmp_ne => a.max < b.min or b.max < a.min,
-                .cmp_lt => a.max < b.min,
-                .cmp_le => a.max <= b.min,
-                .cmp_gt => a.min > b.max,
-                .cmp_ge => a.min >= b.max,
-                else => return null,
-            };
-            const no = switch (tag) {
-                .cmp_eq => a.max < b.min or b.max < a.min,
-                .cmp_ne => a.min == a.max and b.min == b.max and a.min == b.min,
-                .cmp_lt => a.min >= b.max,
-                .cmp_le => a.min > b.max,
-                .cmp_gt => a.max <= b.min,
-                .cmp_ge => a.max < b.min,
-                else => return null,
-            };
-            return if (yes) .{ .min = 1, .max = 1 } else if (no) .{ .min = 0, .max = 0 } else .{ .min = 0, .max = 1 };
-        },
-    }
+pub fn safeConstantCheck(body: *const mir.Mir, instruction: mir.InstId) bool {
+    const operand = body.checkOf(instruction).value;
+    if (body.tagOf(operand) != .constant or body.typeOf(operand).isFloat()) return false;
+    const value = body.constantOf(operand);
+    return safeCheck(body, instruction, .{ .min = value, .max = value });
 }

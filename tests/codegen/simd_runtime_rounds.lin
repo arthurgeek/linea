@@ -7,7 +7,7 @@ fn step(value: Float32) -> Float32 {
 
 fn compute(value: Float32, rounds: UInt64) -> Float32 {
     var current = value
-    for _index in UInt64(0)..rounds {
+    for _ in UInt64(0)..rounds {
         current = step(current)
     }
     current
@@ -25,7 +25,7 @@ fn crosses_sign_bit(value: Float32) -> Float32 {
     var current = value
     let first: UInt64 = 9223372036854775806
     let end: UInt64 = 9223372036854775810
-    for _index in first..end {
+    for _ in first..end {
         current = step(current)
     }
     current

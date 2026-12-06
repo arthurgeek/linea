@@ -1,0 +1,9 @@
+import std.env
+import std.mem
+
+fn main() -> UInt8 {
+    let count = env.args().count()
+    let values: mem.Vec[Float32] = mem.Vec.from_fn(count, |i| Float32(i)).unwrap()
+    values.release()
+    0
+}

@@ -14,13 +14,14 @@ struct Greeter {
 }
 
 impl Handler for Greeter {
-    fn handle(self: Self, _request: Request) -> Str {
+    fn handle(self: Self, request: Request) -> Str {
+        let _ = borrow request
         copy(self.motd)
     }
 }
 
 fn main() -> UInt8 {
     let greeter = Greeter { motd = "hi" }
-    let _greeting = greeter.handle(Request { name = "world" })
+    let _ = greeter.handle(Request { name = "world" })
     0
 }

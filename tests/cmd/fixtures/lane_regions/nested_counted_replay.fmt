@@ -3,7 +3,7 @@ import std.mem
 
 fn recurrence(value: Float32, rounds: UInt64) -> Float32 {
     var current = value
-    for _round in UInt64(0)..rounds {
+    for _ in UInt64(0)..rounds {
         current = 20.0 / current
     }
     current
@@ -11,7 +11,7 @@ fn recurrence(value: Float32, rounds: UInt64) -> Float32 {
 
 fn nested(value: Float32, passes: UInt64, rounds: UInt64) -> Float32 {
     var current = value
-    for _pass in UInt64(0)..passes {
+    for _ in UInt64(0)..passes {
         current = recurrence(current, rounds)
     }
     current

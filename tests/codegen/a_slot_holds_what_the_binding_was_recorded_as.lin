@@ -11,7 +11,7 @@ struct Big {
 }
 
 fn f(sink b: Big) -> Big {
-    let _x: Big = return b
+    let _: Big = return b
     b
 }
 

@@ -12,7 +12,7 @@ trait Pad {
 }
 
 trait Weigh {
-    fn weigh(s: Self, _grams: UInt8) -> UInt8
+    fn weigh(s: Self, weight: UInt8) -> UInt8
 }
 
 impl Pad for UInt8 {
@@ -29,5 +29,5 @@ impl Weigh for UInt8 {
 
 fn main() -> UInt8 {
     let c: UInt8 = 3
-    c.pad(width: 1) + c.weigh(_grams: 1)
+    c.pad(width: 1) + c.weigh(weight: 1)
 }

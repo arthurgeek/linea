@@ -12,12 +12,14 @@ trait Tag {
 impl[X, Y] Tag for Pair[X, Y] {
     type Item = X
 
-    fn touch(_self: Self) -> UInt8 {
+    fn touch(self: Self) -> UInt8 {
+        let _ = borrow self
         7
     }
 }
 
-fn accept[T: Tag](owner: T, _item: T.Item) -> UInt8 {
+fn accept[T: Tag](owner: T, item: T.Item) -> UInt8 {
+    let _ = borrow item
     Tag.touch(owner)
 }
 

@@ -3,11 +3,11 @@ trait Measure {
 }
 
 template impl Measure where reflect.components: Measure {
-    fn measure(_self: Self) -> UInt8 {
-        match read _self {
+    fn measure(self: Self) -> UInt8 {
+        match read self {
             reflect.case => {
                 for component in reflect.components {
-                    component.of(_self).measure()
+                    component.of(self).measure()
                 }
             },
         }

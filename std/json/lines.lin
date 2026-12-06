@@ -82,7 +82,7 @@ impl[R: io.Reader] Lines[R, mem.SystemAllocator] {
         let second = &lines.next().unwrap().unwrap()
         defer second.release()
         let ended = finished(&lines.next())
-        let _source = lines.abandon()
+        let _ = lines.abandon()
         testing.assert_eq(first.as_uint64().unwrap(), UInt64(1), "the first line changed")?
         testing.assert_eq(second.at(0).unwrap().as_uint64().unwrap(), UInt64(2), "the second line changed")?
         testing.assert(ended, "a stream of two lines gave a third item")?
@@ -104,7 +104,7 @@ impl[R: io.Reader, A: Allocator] Lines[R, A] {
         var lines = Lines.open_in(arena.handle(), LinesSource.of(r#"{"name":"tea"}"#)).unwrap()
         let document = &lines.next().unwrap().unwrap()
         defer document.release()
-        let _source = lines.abandon()
+        let _ = lines.abandon()
         testing.assert_eq(document.get("name").unwrap().as_str().unwrap(), "tea", "a document read into an arena changed")?
     }
 
@@ -112,7 +112,7 @@ impl[R: io.Reader, A: Allocator] Lines[R, A] {
         let arena = mem.Arena.open(mem.system(), size: 0)
         let refused = match Lines.open_in(arena.handle(), LinesSource.of("1\n")) {
             Ok(lines) => {
-                let _source = lines.abandon()
+                let _ = lines.abandon()
                 false
             },
             Err(failure) => failure.resource.position == 0,
@@ -133,7 +133,7 @@ impl[R: io.Reader, A: Allocator] Lines[R, A] {
         let document = &lines.next().unwrap().unwrap()
         document.release()
         let after = lines.line_number()
-        let _source = lines.abandon()
+        let _ = lines.abandon()
         testing.assert_eq(start, UInt64(0), "a reader counted a line it had not read")?
         testing.assert_eq(after, UInt64(3), "the line of the first document was not its number in the stream")?
     }
@@ -155,7 +155,7 @@ impl[R: io.Reader, A: Allocator] Lines[R, A] {
             units += entry.units
             entry.release()
         }
-        let _source = stock.abandon()
+        let _ = stock.abandon()
         testing.assert_eq(units, UInt64(15), "the decoded lines lost a value")?
     }
 
@@ -292,7 +292,7 @@ test "a malformed line names its line and reading continues" {
     let last = &lines.next().unwrap().unwrap()
     defer last.release()
     let ended = finished(&lines.next())
-    let _source = lines.abandon()
+    let _ = lines.abandon()
     testing.assert(failed, "a malformed line was not a syntax error on line 2")?
     testing.assert_eq(last.as_uint64().unwrap(), UInt64(3), "the line after a malformed one was lost")?
     testing.assert(ended, "the stream did not end after its last line")?
@@ -305,7 +305,7 @@ test "crlf and a missing final newline end lines" {
     let second = &lines.next().unwrap().unwrap()
     defer second.release()
     let ended = finished(&lines.next())
-    let _source = lines.abandon()
+    let _ = lines.abandon()
     testing.assert(first.as_bool().unwrap() && !second.as_bool().unwrap() && ended, "line endings changed the documents")?
 }
 
@@ -327,7 +327,7 @@ test "a line past the input limit is skipped and reported" {
     }
     let next = &lines.next().unwrap().unwrap()
     defer next.release()
-    let _source = lines.abandon()
+    let _ = lines.abandon()
     testing.assert(refused, "a line past the limit was not an input limit error on line 1")?
     testing.assert_eq(next.as_uint64().unwrap(), UInt64(12), "the line after a long one was lost")?
 }
@@ -340,7 +340,7 @@ test "a final carriage return ends the last line as a crlf does" {
     let last = &lines.next().unwrap().unwrap()
     defer last.release()
     let ended = finished(&lines.next())
-    let _source = lines.abandon()
+    let _ = lines.abandon()
     testing.assert_eq(first.as_uint64().unwrap(), UInt64(1234), "a line ended by crlf changed")?
     testing.assert_eq(last.as_uint64().unwrap(), UInt64(5678), "a final line ended by a carriage return was refused")?
     testing.assert(ended, "the stream did not end after its last line")?
@@ -359,7 +359,7 @@ test "a zero input limit reports every line that is not blank" {
             },
         }
     }
-    let _source = lines.abandon()
+    let _ = lines.abandon()
     defer refused.release()
     testing.assert_eq(refused.view(), "line 1: input too long at byte 0;line 3: input too long at byte 0;", "a zero limit did not refuse each line once")?
 }
@@ -383,7 +383,7 @@ test "a line that is not utf8 is skipped and reported" {
     }
     let next = &lines.next().unwrap().unwrap()
     defer next.release()
-    let _source = lines.abandon()
+    let _ = lines.abandon()
     testing.assert(refused, "a line that is not UTF-8 was not reported at its byte")?
     testing.assert_eq(next.as_uint64().unwrap(), UInt64(5), "the line after one that is not UTF-8 was lost")?
 }
@@ -407,7 +407,7 @@ test "a failing stream ends reading with the line it was reading" {
     }
     let counted = lines.line_number()
     let ended = finished(&lines.next())
-    let _source = lines.abandon()
+    let _ = lines.abandon()
     testing.assert(stopped, "a failed read was not reported at the line being read")?
     testing.assert_eq(counted, UInt64(2), "the line a failed read was on was not counted")?
     testing.assert(ended, "reading went on after the stream failed")?
@@ -441,7 +441,7 @@ test "each allocation failure is reported or read" -> Result[(), testing.Failure
                     },
                 }
             }
-            let _source = lines.abandon()
+            let _ = lines.abandon()
             outcome
         },
         |refused| refused,
@@ -468,7 +468,7 @@ impl[T: Decode[A], R: io.Reader, A: Allocator] DecodedLines[T, R, A] {
         var numbers = lines.decoded[UInt8]()
         let seven = &numbers.next().unwrap().unwrap()
         let line = numbers.line_number()
-        let _source = numbers.abandon()
+        let _ = numbers.abandon()
         testing.assert_eq(seven, UInt8(7), "the decoded value changed")?
         testing.assert_eq(line, UInt64(2), "the decoded value's line changed")?
     }
@@ -524,7 +524,7 @@ test "a line that does not decode names its line and the field" {
             },
         }
     }
-    let _source = stock.abandon()
+    let _ = stock.abandon()
     defer names.release()
     defer problems.release()
     testing.assert_eq(names.view(), "teaoats", "the lines around a failure were lost")?
@@ -578,7 +578,7 @@ test "encoded lines read back as the values written" {
         units += entry.units
         entry.release()
     }
-    let _source = stock.abandon()
+    let _ = stock.abandon()
     testing.assert_eq(output.view(), two_stock_lines, "the encoded lines changed")?
     testing.assert_eq(units, UInt64(15), "the encoded lines did not read back")?
 }

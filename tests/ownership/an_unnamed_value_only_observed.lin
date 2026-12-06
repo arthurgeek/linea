@@ -21,7 +21,7 @@ fn mko() -> Outer {
     .{ a = .{ n = 1 }, b = 2 }
 }
 
-fn observes(_o: Outer) -> UInt8 {
+fn observes(_: Outer) -> UInt8 {
     1
 }
 

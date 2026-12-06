@@ -5,7 +5,8 @@ trait Census[I: Iterator] {
 struct Poll[I] { items: I, count: UInt8 }
 
 impl[I: Iterator] Census[I] for Poll[I] where I.Item == UInt8 {
-    fn tally(self: Self, _sample: I) -> UInt8 {
+    fn tally(self: Self, sample: I) -> UInt8 {
+        let _ = borrow sample
         self.count
     }
 }

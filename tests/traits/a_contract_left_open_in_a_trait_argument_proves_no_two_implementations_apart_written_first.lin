@@ -7,18 +7,23 @@ trait Take[F] {
 struct Shelf {}
 
 impl[T] Take[fn(a: T) -> Str where carries(a)] for Shelf {
-    fn take(_self: Self, _f: fn(a: T) -> Str where carries(a)) -> UInt8 {
+    fn take(self: Self, f: fn(a: T) -> Str where carries(a)) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow f
         1
     }
 }
 
 impl[U] Take[fn(a: U) -> Str where carries()] for Shelf {
-    fn take(_self: Self, _f: fn(a: U) -> Str where carries()) -> UInt8 {
+    fn take(self: Self, f: fn(a: U) -> Str where carries()) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow f
         2
     }
 }
 
-fn lit(_a: UInt8) -> Str where carries() {
+fn lit(a: UInt8) -> Str where carries() {
+    let _ = borrow a
     "k"
 }
 

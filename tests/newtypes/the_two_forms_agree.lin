@@ -6,14 +6,14 @@ type Percent = UInt8 where it in 0..=99
 
 fn matchesSome(sink k: UInt8) -> UInt8 {
     match Percent?(k) {
-        Some(_p) => 1,
+        Some(_) => 1,
         None => 0,
     }
 }
 
 fn matchesNone(sink k: UInt8) -> UInt8 {
     match Percent?(k) {
-        Some(_p) => 0,
+        Some(_) => 0,
         None => 1,
     }
 }

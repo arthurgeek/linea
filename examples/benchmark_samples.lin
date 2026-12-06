@@ -21,7 +21,7 @@ fn main() -> Result[UInt8, Error] {
                 checksum += bench.black_box(iteration * iteration)
             },
         )
-        let _index = schedule.sample_index(round) else {
+        let _ = schedule.sample_index(round) else {
             continue
         }
         &samples.push(elapsed).settled()?

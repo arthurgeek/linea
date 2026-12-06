@@ -5,18 +5,18 @@ struct Config { width: UInt8 }
 struct Holder {}
 
 trait Get[phantom F] {
-    fn get(_self: Self) -> UInt8
+    fn get(_: Self) -> UInt8
 }
 
 impl Get[fn(config: Config = .{ width = 7 }) -> UInt8] for Holder {
-    fn get(_self: Self) -> UInt8 {
+    fn get(_: Self) -> UInt8 {
         let f = |n: UInt8| n + 1
         f(1)
     }
 }
 
 impl Get[fn(config: Config = .{ width = 8 }) -> UInt8] for Holder {
-    fn get(_self: Self) -> UInt8 {
+    fn get(_: Self) -> UInt8 {
         let f = |n: UInt8| n + 2
         f(1)
     }

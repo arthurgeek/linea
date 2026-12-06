@@ -8,14 +8,16 @@ struct App {
     last: Str,
 }
 
-fn remember[P: Allocator](inout app: App, request: http.Request[P], inout _incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn remember[P: Allocator](inout app: App, request: http.Request[P], inout incoming: http.RequestBody[P]) -> Result[http.Response[P], http.Error[P]] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     app.last = request.path()
     http.text(request, "ok")
 }
 
 fn main() -> UInt8 {
     var router: http.Router[App, mem.SystemAllocator] = http.Router.new()
-    let _registered = &router.route_raw("GET /", remember)
+    let registered = &router.route_raw("GET /", remember)
+    let _ = borrow registered
     let server = http.with_state(App { last = "" }, router)
     server.release()
     0

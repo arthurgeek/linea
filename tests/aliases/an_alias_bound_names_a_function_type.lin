@@ -9,6 +9,6 @@ fn measure[T: Meters](sink value: T) -> T {
 }
 
 fn main() -> UInt8 {
-    let _stepped = Step.apply(1)
+    let _ = Step.apply(1)
     UInt8(measure(UInt64(3)))
 }

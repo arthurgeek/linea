@@ -10,6 +10,6 @@ struct Shelf {
 }
 
 fn main() -> UInt8 {
-    let _shelf: Option[Shelf] = .None
+    let _: Option[Shelf] = .None
     0
 }

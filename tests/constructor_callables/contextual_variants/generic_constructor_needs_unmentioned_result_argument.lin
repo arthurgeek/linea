@@ -5,6 +5,6 @@ fn wrap[U: Discardable, F: fn(sink value: UInt8) -> Wrapped[UInt8, U]](value: UI
 }
 
 fn main() -> UInt8 {
-    let _wrapped = wrap(7, .Value)
+    let _ = wrap(7, .Value)
     0
 }

@@ -1,0 +1,60 @@
+import std.io
+import std.mem
+import std.task
+import std.testing
+
+fn counts(sink left: (UInt64, UInt64), sink right: (UInt64, UInt64)) -> (UInt64, UInt64) {
+    (left.0 + right.0, left.1 + right.1)
+}
+
+fn paint[A: mem.Allocator + Shareable](allocator: A, inout words: mem.Vec[UInt32, mem.SystemAllocator], policy: task.Policy, on: io.Io) -> Option[(UInt64, UInt64)] {
+    var answer: Option[(UInt64, UInt64)] = .None
+    let length = words.length()
+    var run = inout [inout answer, read allocator, policy, on] |inout view: mem.View[UInt32], inout _: mem.View[UInt32]| {
+        let offsets = [UInt32(1), 2]
+        let work = [read offsets] |inout lane: mem.View[UInt32], first: UInt64| -> (UInt64, UInt64) {
+            for unit in UInt64(0)..(lane.length() / 2) {
+                for at in UInt64(0)..2 {
+                    lane[unit * 2 + at] += UInt32((first + unit) * 2) + offsets[at]
+                }
+            }
+            (lane.length(), 1)
+        }
+        answer = task.reduce_view_in(allocator, &view, 2, work, counts, minimum_units_per_worker: 2, policy: policy, on: on)
+    }
+    &words.split(length, &run)
+    answer
+}
+
+fn main() -> UInt8 {
+    let execution = io.Loop.open(carriers: 3).unwrap()
+    defer let log = testing.SharedTestAllocator.open(mem.system()).unwrap()
+    defer var words = mem.Vec.filled(14, UInt32(0)).unwrap()
+    let expected = [UInt32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    if paint(log.handle(), &words, .Threads(20), execution) != .Some((UInt64(14), UInt64(3))) || words.as_slice() != expected.as_slice() {
+        return 1
+    }
+    if log.attempts() != 2 || !log.all_disposed() {
+        return 2
+    }
+    defer var empty: mem.Vec[UInt32] = mem.Vec.new()
+    if paint(log.handle(), &empty, .Threads(3), execution) != .None {
+        return 3
+    }
+    defer var serial = mem.Vec.filled(14, UInt32(0)).unwrap()
+    if paint(log.handle(), &serial, .Sequential, execution) != .Some((UInt64(14), UInt64(1))) || serial.as_slice() != expected.as_slice() {
+        return 4
+    }
+    if log.attempts() != 2 {
+        return 5
+    }
+    log.fail_at(.Some(4))
+    defer var refused = mem.Vec.filled(14, UInt32(0)).unwrap()
+    if paint(log.handle(), &refused, .Threads(20), execution) != .Some((UInt64(14), UInt64(3))) || refused.as_slice() != expected.as_slice() {
+        return 6
+    }
+    if log.attempts() != 4 || !log.all_disposed() {
+        return 7
+    }
+    0
+}

@@ -7,13 +7,13 @@ struct Pair[A, B] {
 }
 
 impl[T] Pair[T, T] {
-    fn _same() -> UInt8 {
+    pub fn same() -> UInt8 {
         1
     }
 }
 
 impl[T, U] Pair[T, UInt8] {
-    fn _loose() -> UInt8 {
+    pub fn loose() -> UInt8 {
         3
     }
 }

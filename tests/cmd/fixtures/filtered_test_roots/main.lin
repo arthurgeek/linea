@@ -5,5 +5,5 @@ test "kept case" {
 }
 
 test "excluded case" {
-    let _answer = unselected_test_must_not_link()
+    let _ = unselected_test_must_not_link()
 }

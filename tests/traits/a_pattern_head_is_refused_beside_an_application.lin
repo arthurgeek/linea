@@ -12,7 +12,8 @@ trait Count {
 }
 
 impl[T] Count for Crate[Option[T]] {
-    fn count(_self: Self) -> UInt8 {
+    fn count(self: Self) -> UInt8 {
+        let _ = borrow self
         0
     }
 }

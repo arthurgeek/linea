@@ -2,6 +2,7 @@
 //! and transferring validated image ownership to the host emitter's caller.
 const std = @import("std");
 const backend = @import("../backend/gpu.zig");
+const spirv_fma = @import("../backend/gpu/spirv_fma.zig");
 const mir = @import("../mir/mir.zig");
 const Sink = @import("../diagnostics/sink.zig").Sink;
 const toolchain = @import("toolchain.zig");
@@ -16,20 +17,29 @@ const Intermediates = struct {
     source: []const u8,
     checked: []const u8,
     image: []const u8,
+    fma_image: ?[]const u8,
 
-    fn init(gpa: std.mem.Allocator, prefix: []const u8, function: mir.FunctionId) !Intermediates {
-        const source = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}.mlir", .{ prefix, function.index() });
+    fn init(gpa: std.mem.Allocator, prefix: []const u8, function: mir.FunctionId, mode: []const u8, profile: backend.Profile) !Intermediates {
+        const suffix = switch (profile) {
+            .software => "",
+            .guarded => ".guarded",
+            .preserve => ".preserve",
+        };
+        const source = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}{s}.mlir", .{ prefix, function.index(), mode, suffix });
         errdefer gpa.free(source);
-        const checked = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}.checked.mlir", .{ prefix, function.index() });
+        const checked = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}{s}.checked.mlir", .{ prefix, function.index(), mode, suffix });
         errdefer gpa.free(checked);
-        const image = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}.spv", .{ prefix, function.index() });
-        return .{ .source = source, .checked = checked, .image = image };
+        const image = try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}{s}.spv", .{ prefix, function.index(), mode, suffix });
+        errdefer gpa.free(image);
+        const fma_image = if (profile == .software) null else try std.fmt.allocPrint(gpa, "{s}.gpu-{d}{s}{s}-fma.spv", .{ prefix, function.index(), mode, suffix });
+        return .{ .source = source, .checked = checked, .image = image, .fma_image = fma_image };
     }
 
     fn deinit(self: Intermediates, gpa: std.mem.Allocator) void {
         gpa.free(self.source);
         gpa.free(self.checked);
         gpa.free(self.image);
+        if (self.fma_image) |path| gpa.free(path);
     }
 
     fn finish(self: Intermediates, io: std.Io, succeeded: bool, keep: bool, retain_failure: bool) void {
@@ -37,16 +47,25 @@ const Intermediates = struct {
     }
 
     fn remove(self: Intermediates, io: std.Io) void {
-        for ([_][]const u8{ self.source, self.checked, self.image }) |path|
-            std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        for ([_]?[]const u8{ self.source, self.checked, self.image, self.fma_image }) |maybe_path| {
+            if (maybe_path) |path| std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        }
     }
 };
 
 /// Frees the image bytes and their containing array. A tool failure instead
 /// transfers its output buffer to the caller, just as toolchain.build does.
 pub fn deinitImages(gpa: std.mem.Allocator, images: []backend.Image) void {
-    for (images) |image| gpa.free(image.bytes);
+    for (images) |image| freeImage(gpa, image);
     gpa.free(images);
+}
+
+fn freeImage(gpa: std.mem.Allocator, image: backend.Image) void {
+    gpa.free(image.bytes);
+    if (image.guarded) |bytes| gpa.free(bytes);
+    if (image.preserve) |bytes| gpa.free(bytes);
+    if (image.guarded_fma) |bytes| gpa.free(bytes);
+    if (image.preserve_fma) |bytes| gpa.free(bytes);
 }
 
 /// Removes the inputs belonging to these images after the complete host
@@ -58,19 +77,24 @@ pub fn removeInputs(
     prefix: []const u8,
     images: []const backend.Image,
 ) void {
-    for (images) |image| removeInput(gpa, io, prefix, image.function);
+    for (images) |image| removeInput(gpa, io, prefix, .{ .function = image.function, .kind = image.kind, .other = image.other });
 }
 
-/// Cleanup after host emission needs only the source identities, not MIR or
-/// the image bytes already embedded in the host module.
-pub fn removeFunctionInputs(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, functions: []const mir.FunctionId) void {
-    for (functions) |function| removeInput(gpa, io, prefix, function);
+/// Host emission only retains the identities of its device images.
+pub const Input = backend.ImageIdentity;
+
+pub fn removeRecordedInputs(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, inputs: []const Input) void {
+    for (inputs) |input| removeInput(gpa, io, prefix, input);
 }
 
-fn removeInput(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, function: mir.FunctionId) void {
-    const path = Intermediates.init(gpa, prefix, function) catch return;
-    defer path.deinit(gpa);
-    path.remove(io);
+fn removeInput(gpa: std.mem.Allocator, io: std.Io, prefix: []const u8, input: Input) void {
+    var suffix: [32]u8 = undefined;
+    const mode = input.suffix(&suffix);
+    for (std.enums.values(backend.Profile)) |profile| {
+        const path = Intermediates.init(gpa, prefix, input.function, mode, profile) catch continue;
+        defer path.deinit(gpa);
+        path.remove(io);
+    }
 }
 
 /// MIR verification and candidate admission belong to the backend. The driver
@@ -92,11 +116,15 @@ pub fn prepare(
         gpa.free(sources);
     }
 
-    const images = try gpa.alloc(backend.Image, sources.len);
+    var root_count: usize = 0;
+    for (sources) |source| {
+        if (source.profile == .software) root_count += 1;
+    }
+    const images = try gpa.alloc(backend.Image, root_count);
     var image_count: usize = 0;
     var succeeded = false;
     defer if (!succeeded) {
-        for (images[0..image_count]) |image| gpa.free(image.bytes);
+        for (images[0..image_count]) |image| freeImage(gpa, image);
         gpa.free(images);
     };
 
@@ -111,7 +139,9 @@ pub fn prepare(
     };
 
     for (sources, 0..) |source, i| {
-        paths[i] = try Intermediates.init(gpa, prefix, source.function);
+        var suffix: [32]u8 = undefined;
+        const input: Input = .{ .function = source.function, .kind = source.kind, .other = source.other };
+        paths[i] = try Intermediates.init(gpa, prefix, source.function, input.suffix(&suffix), source.profile);
         path_count += 1;
         const path = paths[i];
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path.source, .data = source.mlir });
@@ -121,8 +151,31 @@ pub fn prepare(
         };
         if (failure) |refusal| return .{ .failure = refusal };
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path.image, gpa, .unlimited);
-        images[i] = .{ .function = source.function, .bytes = bytes, .kind = source.kind };
-        image_count += 1;
+        switch (source.profile) {
+            .software => {
+                images[image_count] = .{
+                    .function = source.function,
+                    .other = source.other,
+                    .bytes = bytes,
+                    .kind = source.kind,
+                    .strict_f64 = source.strict_f64,
+                    .mixed_conversion = source.mixed_conversion,
+                    .int64_storage = source.int64_storage,
+                };
+                image_count += 1;
+            },
+            .guarded, .preserve => {
+                const image = &images[image_count - 1];
+                std.debug.assert(image.function == source.function and image.kind == source.kind and image.other == source.other);
+                if (source.profile == .guarded) image.guarded = bytes else image.preserve = bytes;
+                const fma_path = path.fma_image.?;
+                if (try spirv_fma.variant(gpa, bytes)) |fma_bytes| {
+                    if (source.profile == .guarded) image.guarded_fma = fma_bytes else image.preserve_fma = fma_bytes;
+                    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fma_path, .data = fma_bytes });
+                    if (try toolchain.validateGpuImage(gpa, io, fma_path)) |refusal| return .{ .failure = refusal };
+                } else std.Io.Dir.cwd().deleteFile(io, fma_path) catch {};
+            },
+        }
     }
     succeeded = true;
     return .{ .images = images };
@@ -137,16 +190,18 @@ test "driver compilation GPU preparation failures settle test inputs only" {
     defer t.allocator.free(directory);
     const prefix = try std.fs.path.join(t.allocator, &.{ directory, "artifact" });
     defer t.allocator.free(prefix);
-    const paths = try Intermediates.init(t.allocator, prefix, .at(7));
-    defer paths.deinit(t.allocator);
-    for ([_]bool{ true, false }) |retain_failure| {
-        for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path|
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "prepared" });
-        paths.finish(io, false, true, retain_failure);
-        for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path| {
-            if (retain_failure) {
-                try std.Io.Dir.cwd().access(io, path, .{});
-            } else try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    for (std.enums.values(backend.Profile)) |profile| {
+        const paths = try Intermediates.init(t.allocator, prefix, .at(7), "", profile);
+        defer paths.deinit(t.allocator);
+        for ([_]bool{ true, false }) |retain_failure| {
+            for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path|
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "prepared" });
+            paths.finish(io, false, true, retain_failure);
+            for ([_][]const u8{ paths.source, paths.checked, paths.image }) |path| {
+                if (retain_failure) {
+                    try std.Io.Dir.cwd().access(io, path, .{});
+                } else try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+            }
         }
     }
 }

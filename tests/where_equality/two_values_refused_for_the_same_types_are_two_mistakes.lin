@@ -15,7 +15,7 @@ impl[A: Iterator, B: Iterator] Iterator for Chain2[A, B] where B.Item == A.Item 
 }
 
 fn main() -> UInt8 {
-    let _joined = (UInt8(0)..3).chain(UInt16(5)..9)
+    let _ = (UInt8(0)..3).chain(UInt16(5)..9)
     var mine: Chain2[Range[UInt8], Range[UInt16]] = .{ first = UInt8(0)..3, second = UInt16(5)..9 }
     match &mine.next() {
         Some(v) => v,

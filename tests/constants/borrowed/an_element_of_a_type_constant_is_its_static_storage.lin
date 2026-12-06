@@ -23,7 +23,7 @@ fn table(i: UInt64) -> borrow Int64 where carries() {
     borrow Limits.table[i]
 }
 
-fn name[T](_pair: Pair[T]) -> borrow Str where carries() {
+fn name[T](_: Pair[T]) -> borrow Str where carries() {
     borrow Pair.names[1]
 }
 

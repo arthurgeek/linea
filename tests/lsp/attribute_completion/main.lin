@@ -9,6 +9,6 @@ fn main() -> UInt8 {
     point.value
 }
 
-fn _accepts[T: Score](_value: T) -> UInt8 {
+pub fn accepts[T: Score](_: T) -> UInt8 {
     0
 }

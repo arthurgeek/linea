@@ -5,7 +5,7 @@ fn half(value: Float32) -> Float32 {
 }
 
 fn steal[B: tensor.MapBody](body: B) {
-    let _admission = body._admit_map(.{})
+    let _ = body.admit_map(.{})
 }
 
 fn add(left: Float32, right: Float32) -> Float32 {
@@ -13,7 +13,7 @@ fn add(left: Float32, right: Float32) -> Float32 {
 }
 
 fn steal_binary[B: tensor.BinaryBody](body: B) {
-    let _admission = body._admit_binary(.{})
+    let _ = body.admit_binary(.{})
 }
 
 fn main() -> UInt8 {

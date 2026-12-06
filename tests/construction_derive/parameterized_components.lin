@@ -1,20 +1,21 @@
 trait Count[A] {
-    fn count(self: Self, _context: A) -> UInt64 where carries()
+    fn count(self: Self, context: A) -> UInt64 where carries()
 }
 
 impl[A] Count[A] for UInt64 {
-    fn count(self: UInt64, _context: A) -> UInt64 where carries() {
+    fn count(self: UInt64, context: A) -> UInt64 where carries() {
+        let _ = borrow context
         self
     }
 }
 
 template impl[A] Count[A] where reflect.components: Count[A] {
-    fn count(self: Self, _context: A) -> UInt64 where carries() {
+    fn count(self: Self, context: A) -> UInt64 where carries() {
         var total: UInt64 = 0
         match read self {
             reflect.case => {
                 for component in reflect.components {
-                    total += Count.count(component.of(self), _context)
+                    total += Count.count(component.of(self), context)
                 }
             },
         }

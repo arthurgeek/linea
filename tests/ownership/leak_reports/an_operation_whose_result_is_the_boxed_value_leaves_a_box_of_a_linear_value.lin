@@ -19,7 +19,8 @@ impl[T] Box[T] {
 }
 
 fn main() -> UInt8 {
-    let _held: Box[Ticket] = .{ item = Ticket { code = 3 } }
+    let held: Box[Ticket] = .{ item = Ticket { code = 3 } }
+    let _ = borrow held
     let used: Box[Ticket] = .{ item = Ticket { code = 4 } }
     let Ticket { code } = used.take()
     code

@@ -6,23 +6,23 @@ error[T-Literal]: `Float32` cannot hold 1e39
 3 |     open
   |     ---- settled to `Float32` here
 error[T-Literal]: `Float32` cannot hold 1e40
- --> tests/diag/literal_range_errors_stay_with_their_body.lin:7:31
+ --> tests/diag/literal_range_errors_stay_with_their_body.lin:7:22
   |
-7 |     let _annotated: Float32 = 1e40
-  |                     ------- expected because of this annotation
-  |                               ^^^^ literal is out of range for its type
+7 |     let _: Float32 = 1e40
+  |            ------- expected because of this annotation
+  |                      ^^^^ literal is out of range for its type
 error[T-Mismatch]: expected `UInt8`, found `Bool`
- --> tests/diag/literal_range_errors_stay_with_their_body.lin:8:25
+ --> tests/diag/literal_range_errors_stay_with_their_body.lin:8:20
   |
-8 |     let _wrong: UInt8 = true
-  |                 ----- expected because of this annotation
-  |                         ^^^^ expected `UInt8`, found `Bool`
+8 |     let _: UInt8 = true
+  |            ----- expected because of this annotation
+  |                    ^^^^ expected `UInt8`, found `Bool`
 error[T-Mismatch]: expected `UInt8`, found `Bool`
-  --> tests/diag/literal_range_errors_stay_with_their_body.lin:14:23
+  --> tests/diag/literal_range_errors_stay_with_their_body.lin:14:20
    |
-14 |     let _bad: UInt8 = true
-   |               ----- expected because of this annotation
-   |                       ^^^^ expected `UInt8`, found `Bool`
+14 |     let _: UInt8 = true
+   |            ----- expected because of this annotation
+   |                    ^^^^ expected `UInt8`, found `Bool`
 error[T-Literal]: `UInt8` cannot hold 300
   --> tests/diag/literal_range_errors_stay_with_their_body.lin:13:16
    |
@@ -31,14 +31,14 @@ error[T-Literal]: `UInt8` cannot hold 300
 15 |     open
    |     ---- settled to `UInt8` here
 error[T-Literal]: `UInt8` cannot hold 400
-  --> tests/diag/literal_range_errors_stay_with_their_body.lin:19:29
+  --> tests/diag/literal_range_errors_stay_with_their_body.lin:19:20
    |
-19 |     let _annotated: UInt8 = 400
-   |                     ----- expected because of this annotation
-   |                             ^^^ literal is out of range for its type
+19 |     let _: UInt8 = 400
+   |            ----- expected because of this annotation
+   |                    ^^^ literal is out of range for its type
 error[T-Mismatch]: expected `UInt8`, found `Bool`
-  --> tests/diag/literal_range_errors_stay_with_their_body.lin:20:25
+  --> tests/diag/literal_range_errors_stay_with_their_body.lin:20:20
    |
-20 |     let _wrong: UInt8 = true
-   |                 ----- expected because of this annotation
-   |                         ^^^^ expected `UInt8`, found `Bool`
+20 |     let _: UInt8 = true
+   |            ----- expected because of this annotation
+   |                    ^^^^ expected `UInt8`, found `Bool`

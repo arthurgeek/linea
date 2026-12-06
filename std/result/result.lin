@@ -12,7 +12,7 @@ pub enum Result[T, E] {
 }
 
 // Accept any Equivalent value, so a call proves its argument's type is one.
-fn result_test_accepts_equivalent[T: Equivalent](_value: T) -> Bool {
+fn result_test_accepts_equivalent[T: Equivalent](_: T) -> Bool {
     true
 }
 
@@ -375,7 +375,7 @@ impl[T, E] Result[T, E] {
 
     test trap "unwrap traps on err" -> Result[(), testing.Failure] {
         let failure: Result[UInt8, UInt8] = .Err(3)
-        let _unwrapped = failure.unwrap()
+        let _ = failure.unwrap()
         .Ok(())
     }
 
@@ -397,7 +397,7 @@ impl[T, E] Result[T, E] {
 
     test trap "expect traps on err" -> Result[(), testing.Failure] {
         let failure: Result[UInt8, UInt8] = .Err(3)
-        let _expected = failure.expect("a success that failed")
+        let _ = failure.expect("a success that failed")
         .Ok(())
     }
 

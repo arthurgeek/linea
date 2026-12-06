@@ -800,7 +800,7 @@ fn account_for(session: Session, role: Str) -> Str {
 
 fn main() -> UInt8 {
     let session = Session { user = "ada" }
-    let _printed = io.println(account_for(session, "admin"))
+    match io.println(account_for(session, "admin")) { _ => () }
     0
 }
 ```
@@ -845,7 +845,7 @@ fn choose(session: Session, fallback: Str) -> Str where carries(fallback) {
 
 fn main() -> UInt8 {
     let session = Session { user = "ada" }
-    let _printed = io.println(choose(session, "guest"))
+    match io.println(choose(session, "guest")) { _ => () }
     0
 }
 ```

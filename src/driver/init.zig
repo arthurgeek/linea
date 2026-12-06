@@ -329,7 +329,7 @@ test "init starts programs and libraries the compiler accepts" {
         var files: FileTable = .{};
         var sink = Sink.init(gpa);
         var interner: Interner = .{};
-        const program = try loader.loadFromDisk(gpa, testing.io, &files, &sink, &interner, root, .tests, true);
+        const program = try loader.loadFromDisk(gpa, testing.io, &files, &sink, &interner, root, .tests, true, .entry);
         try testing.expect(!sink.hasErrors());
         try testing.expectEqual(kind, program.kind);
         const semantics = try loader.checkWhole(gpa, testing.allocator, &program, &interner, &sink, .tests);

@@ -6,7 +6,7 @@ fn main() -> UInt8 {
     let kept = Vec.from_fn(count: 3, initializer: |index| index + 1).unwrap()
     let total = kept.fold(0, |sink sum, sink value| sum + value)
     kept.release()
-    let _unused = doubled
-    let _also = total
+    let _ = doubled
+    let _ = total
     0
 }

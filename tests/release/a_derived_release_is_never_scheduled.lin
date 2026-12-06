@@ -16,6 +16,7 @@ struct Holder {
 }
 
 fn main() -> UInt8 {
-    let _value: Holder = .{ leaf = .Value }
+    let value: Holder = .{ leaf = .Value }
+    let _ = borrow value
     0
 }

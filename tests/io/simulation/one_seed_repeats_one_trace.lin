@@ -15,13 +15,13 @@ fn exchange(seed: UInt64) -> (UInt64, UInt64) {
     let network = io.Network { latency_ms = 5, jitter_ms = 20, chunk_bytes = 3, ..io.Network.default() }
     var sim = io.Simulation.open(seed, network).unwrap()
     let elapsed = &sim.run(
-        |inout _world| {
+        |inout _| {
             let started = time.Instant.now()
             var listener = net.listen(net.loopback(80)).unwrap()
             var client = net.connect(net.loopback(80)).unwrap()
             let Accepted { connection, address: _ } = &listener.accept().unwrap()
             var server = connection
-            let _sent = io.write_all(&client, "a dozen bytes".as_bytes()).unwrap()
+            let _ = io.write_all(&client, "a dozen bytes".as_bytes()).unwrap()
             var buffer = mem.system().acquire(16).unwrap()
             var received: UInt64 = 0
             while received < 13 {

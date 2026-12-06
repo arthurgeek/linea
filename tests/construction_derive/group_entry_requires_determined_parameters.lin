@@ -6,11 +6,11 @@ trait Marker {}
 template impl Marker {}
 
 trait Count[A] {
-    fn count(_self: Self, _context: A) -> UInt64
+    fn count(_: Self, _: A) -> UInt64
 }
 
 template impl[A] Count[A] {
-    fn count(_self: Self, _context: A) -> UInt64 {
+    fn count(_: Self, _: A) -> UInt64 {
         0
     }
 }

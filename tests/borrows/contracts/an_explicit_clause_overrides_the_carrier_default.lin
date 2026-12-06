@@ -17,6 +17,6 @@ fn pick(session: Session, other: Str) -> Str where carries(other) {
 
 fn main() -> UInt8 {
     let session = Session { user = "ada" }
-    let _printed = io.println(pick(session, "other"))
+    match io.println(pick(session, "other")) { _ => {} }
     0
 }

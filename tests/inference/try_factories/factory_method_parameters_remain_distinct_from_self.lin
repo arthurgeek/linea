@@ -3,7 +3,8 @@ trait Factory {
 }
 
 impl Factory for UInt64 {
-    fn make[T](_input: T) -> Result[Self, UInt8] {
+    fn make[T](input: T) -> Result[Self, UInt8] {
+        let _ = borrow input
         .Ok(7)
     }
 }

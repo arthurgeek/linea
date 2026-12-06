@@ -20,8 +20,8 @@ fn nothing[T]() -> Option[T] {
 fn main() -> UInt8 {
     let count = 3
     let shelf = Shelf { width = count }
-    let _first = shelf.empty[count]()
-    let _second = nothing[count]()
-    let _third = shelf.empty[Shelve]()
+    let _ = shelf.empty[count]()
+    let _ = nothing[count]()
+    let _ = shelf.empty[Shelve]()
     shelf.width
 }

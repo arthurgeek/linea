@@ -17,7 +17,7 @@ struct Held[T: Discardable] {
     h: T,
 }
 
-fn take(_h: Held[Mid[Key]]) -> UInt8 {
+fn take(_: Held[Mid[Key]]) -> UInt8 {
     1
 }
 

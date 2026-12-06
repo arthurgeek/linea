@@ -17,7 +17,8 @@ where T: Discardable {
 }
 
 impl Convert[UInt8] for UInt8 {
-    fn convert(_self: UInt8, sink value: UInt8) -> UInt8 {
+    fn convert(self: UInt8, sink value: UInt8) -> UInt8 {
+        let _ = borrow self
         value
     }
 }

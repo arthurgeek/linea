@@ -34,7 +34,7 @@ fn main() -> UInt8 {
         if native_process.observe() <= 0 {
             panic("the native process identifier was invalid")
         }
-        for _index in 0..64 {
+        for _ in 0..64 {
             time.sleep(time.Duration.from_nanoseconds(0))
             if bound != task.current_carrier().unwrap() {
                 panic("a stolen continuation lost its subsequent native affinity")

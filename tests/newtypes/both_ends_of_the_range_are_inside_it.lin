@@ -10,15 +10,15 @@ fn main() -> UInt8 {
     let Percent(high) = Percent(99)
 
     let bottom: UInt8 = match Percent?(0) {
-        Some(_p) => 1,
+        Some(_) => 1,
         None => 0,
     }
     let top: UInt8 = match Percent?(99) {
-        Some(_p) => 2,
+        Some(_) => 2,
         None => 0,
     }
     let past: UInt8 = match Percent?(100) {
-        Some(_p) => 4,
+        Some(_) => 4,
         None => 0,
     }
 

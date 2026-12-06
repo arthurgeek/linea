@@ -9,7 +9,8 @@ trait Supplies[S] {
 struct Source {}
 
 impl Supplies[Nested[UInt8]] for Source {
-    fn supply(_self: Self) -> Nested[UInt8] {
+    fn supply(self: Self) -> Nested[UInt8] {
+        let _ = borrow self
         .{ value = 7 }
     }
 }
@@ -24,7 +25,8 @@ trait Tag {
 }
 
 impl[T, U: Supplies[Nested[T]]] Tag for Holder[T, U] {
-    fn tag(_self: Self) -> UInt8 {
+    fn tag(self: Self) -> UInt8 {
+        let _ = borrow self
         9
     }
 }

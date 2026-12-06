@@ -2,9 +2,9 @@
 Applied and grouped type selections
 ==================
 
-fn first[T](_value: module.Wrapper[T].Item) -> (Wrapper[T]).Item.Next {}
-fn second(_value: [UInt8; 2].Item) {}
-fn third[T](_value: (fn(read value: T) -> T).Item) {}
+fn first[T](value: module.Wrapper[T].Item) -> (Wrapper[T]).Item.Next {}
+fn second(value: [UInt8; 2].Item) {}
+fn third[T](value: (fn(read value: T) -> T).Item) {}
 
 ---
 

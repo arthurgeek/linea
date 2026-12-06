@@ -12,6 +12,6 @@ fn value(sink coin: Coin) -> UInt8 {
 fn main() -> UInt8 {
     let spend: fn(sink coin: Coin) -> UInt8 = value
     let coin: Coin = .Struck(7)
-    let _first = spend(coin)
+    let _ = spend(coin)
     spend(coin)
 }

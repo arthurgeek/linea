@@ -17,7 +17,8 @@ trait Shut {
 }
 
 impl[T] Shut for Box[T] {
-    fn get(_x: Self) -> UInt8 {
+    fn get(x: Self) -> UInt8 {
+        let _ = borrow x
         5
     }
 }

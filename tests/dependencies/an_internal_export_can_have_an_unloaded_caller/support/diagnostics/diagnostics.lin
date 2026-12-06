@@ -1,0 +1,5 @@
+import common
+
+pub fn status() -> UInt8 {
+    common.diagnostic_status()
+}

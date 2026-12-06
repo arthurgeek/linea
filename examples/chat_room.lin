@@ -65,7 +65,7 @@ fn member(count: UInt64, pause: time.Duration) -> Member {
 // Seat a member in the room's wait set. The wrap remembers the seat, so the
 // room knows who is speaking when the member's turn is delivered.
 fn seat(inout room: task.WaitSet[Turn], number: UInt64, sink member: Member) {
-    let _key = &room.offered(member, [sink number] |sink ready| Turn.Spoke(number, ready))
+    let _ = &room.offered(member, [sink number] |sink ready| Turn.Spoke(number, ready))
 }
 
 // Run the room until every member has left, and answer how many lines each

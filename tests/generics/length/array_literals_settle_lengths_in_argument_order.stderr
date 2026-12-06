@@ -1,20 +1,20 @@
 error[T-Mismatch]: `n` was already settled as `2`, and this settles it as `3`
- --> tests/generics/length/array_literals_settle_lengths_in_argument_order.lin:8:27
-  |
-8 |     let _long = both(two, [3, 4, 5])
-  |                           ^^^^^^^^^ one length parameter, two lengths
+  --> tests/generics/length/array_literals_settle_lengths_in_argument_order.lin:10:23
+   |
+10 |     let _ = both(two, [3, 4, 5])
+   |                       ^^^^^^^^^ one length parameter, two lengths
 error[T-Mismatch]: `n` was already settled as `3`, and this settles it as `2`
- --> tests/generics/length/array_literals_settle_lengths_in_argument_order.lin:9:34
-  |
-9 |     let _short = both([3, 4, 5], two)
-  |                                  ^^^ one length parameter, two lengths
+  --> tests/generics/length/array_literals_settle_lengths_in_argument_order.lin:11:29
+   |
+11 |     let _ = both([3, 4, 5], two)
+   |                             ^^^ one length parameter, two lengths
 error[T-Mismatch]: `n` was already settled as `2`, and this settles it as `3`
-  --> tests/generics/length/array_literals_settle_lengths_in_argument_order.lin:10:45
+  --> tests/generics/length/array_literals_settle_lengths_in_argument_order.lin:12:38
    |
-10 |     let _named = both(_second: two, _first: [3, 4, 5])
-   |                                             ^^^^^^^^^ one length parameter, two lengths
+12 |     let _ = both(second: two, first: [3, 4, 5])
+   |                                      ^^^^^^^^^ one length parameter, two lengths
 error[T-Mismatch]: `n` was already settled as `3`, and this settles it as `2`
-  --> tests/generics/length/array_literals_settle_lengths_in_argument_order.lin:11:30
+  --> tests/generics/length/array_literals_settle_lengths_in_argument_order.lin:13:25
    |
-11 |     let _typed = both(three, two)
-   |                              ^^^ one length parameter, two lengths
+13 |     let _ = both(three, two)
+   |                         ^^^ one length parameter, two lengths

@@ -7,7 +7,7 @@ extern fn counter_open() -> UInt64
 // C keeps or frees what the callback answers, while a copy may still name it.
 extern fn counter_keep(give: fn(n: Int32) -> Handle) -> Int32
 
-fn give(_n: Int32) -> Handle {
+fn give(_: Int32) -> Handle {
     Handle(counter_open())
 }
 

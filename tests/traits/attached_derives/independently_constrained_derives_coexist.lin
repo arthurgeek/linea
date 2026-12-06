@@ -6,7 +6,7 @@ template impl Tagged {}
 @derive(Equatable where T: Equatable)
 struct Cell[T] { value: T }
 
-fn tagged[T: Tagged](_value: T) -> Bool {
+fn tagged[T: Tagged](_: T) -> Bool {
     true
 }
 

@@ -16,7 +16,7 @@ impl Measure for Counter {
     type Item = UInt8
 
     fn of(x: Self) -> Self.Item {
-        let _held: Self. = 0
+        let _: Self. = 0
         x.at
     }
 }

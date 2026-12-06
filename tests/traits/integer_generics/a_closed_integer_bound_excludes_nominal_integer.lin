@@ -1,6 +1,6 @@
 type Count = UInt8
 
-fn accept[T: Integer](_value: T) -> UInt8 {
+fn accept[T: Integer](_: T) -> UInt8 {
     0
 }
 

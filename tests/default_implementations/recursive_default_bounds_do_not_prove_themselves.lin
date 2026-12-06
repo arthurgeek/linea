@@ -5,7 +5,8 @@ trait First {
 trait Second {}
 
 default impl[T: Second] First for T {
-    fn first(_self: T) -> UInt8 {
+    fn first(self: T) -> UInt8 {
+        let _ = borrow self
         0
     }
 }

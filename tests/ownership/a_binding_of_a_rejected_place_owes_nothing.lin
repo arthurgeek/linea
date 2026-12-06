@@ -13,7 +13,7 @@ fn redeem(sink ticket: Ticket) -> UInt8 {
 
 fn main() -> UInt8 {
     let ticket = Ticket.Seat(1)
-    let _unnamed: Ticket = nope
-    let _unselected: Ticket = ticket.row
+    let _: Ticket = nope
+    let _: Ticket = ticket.row
     redeem(ticket)
 }

@@ -47,7 +47,7 @@ fn main() -> UInt8 {
     defer var output = mem.Vec.filled(UInt64(40), UInt8(255)).unwrap()
     &output.split(
         1,
-        inout [read requested, read table] |inout _head: mem.View[UInt8], inout row: mem.View[UInt8]| {
+        inout [read requested, read table] |inout _: mem.View[UInt8], inout row: mem.View[UInt8]| {
             lookup(requested, table, bench.black_box(UInt64(3)), &row)
         },
     )

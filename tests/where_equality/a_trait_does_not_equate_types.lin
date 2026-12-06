@@ -11,7 +11,7 @@ trait Bytes: Source where Self.Item == UInt8 {
     fn byte(self: Self) -> UInt8
 }
 
-fn _first_byte[B: Bytes](source: B) -> UInt8 {
+pub fn first_byte[B: Bytes](source: B) -> UInt8 {
     source.byte()
 }
 

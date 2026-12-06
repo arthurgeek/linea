@@ -1,4 +1,4 @@
-fn first_of[T: Copyable](value: T, _other: T) -> T where carries(value) {
+fn first_of[T: Copyable](value: T, _: T) -> T where carries(value) {
     copy(value)
 }
 

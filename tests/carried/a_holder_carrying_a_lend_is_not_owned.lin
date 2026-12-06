@@ -18,7 +18,7 @@ fn redeem[F](sink ticket: Ticket[F]) -> UInt64 {
     number
 }
 
-fn count_owned[T: Owned](_value: T) -> UInt64 {
+fn count_owned[T: Owned](_: T) -> UInt64 {
     1
 }
 

@@ -6,7 +6,7 @@ struct Box[T] {
 }
 
 impl From[Nope] for Box[Bool] {
-    fn from(sink _s: Nope) -> Self {
+    fn from(sink _: Nope) -> Self {
         Box[Bool] { held = true }
     }
 }

@@ -14,7 +14,7 @@ impl[T, U: Build[T]] Deliver[U] for T {
 
 struct Output {}
 
-fn require[T: Deliver[Output]](_source: T) -> UInt8 {
+fn require[T: Deliver[Output]](_: T) -> UInt8 {
     0
 }
 

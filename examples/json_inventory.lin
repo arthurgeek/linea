@@ -44,7 +44,8 @@ enum InventoryError {
 // A refused allocation becomes `Allocation`. `mem.Oom` has the one case
 // `Exhausted`, so the variant keeps nothing of it.
 impl From[mem.Oom] for InventoryError {
-    fn from(sink _source: mem.Oom) -> InventoryError {
+    fn from(sink source: mem.Oom) -> InventoryError {
+        let _ = source
         .Allocation
     }
 }

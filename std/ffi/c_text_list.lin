@@ -47,6 +47,6 @@ impl CTextList {
 
     test trap "an index past the count stops the program" {
         let empty = CTextList(0)
-        let _entry = empty.get(0, count: 0)
+        let _ = empty.get(0, count: 0)
     }
 }

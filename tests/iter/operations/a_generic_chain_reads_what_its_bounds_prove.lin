@@ -13,7 +13,7 @@ impl Heavy for UInt64 {
 
 // Count the items of any sequence that are heavy.
 fn count_heavy[S: Sequence](sink values: S) -> UInt64 where S.Iter: Discardable, S.Iter.Item: Heavy + Discardable {
-    values.filter(|value| value.heavy()).fold(0, |sink total, sink _value| total + 1)
+    values.filter(|value| value.heavy()).fold(0, |sink total, sink _| total + 1)
 }
 
 fn main() -> UInt8 {

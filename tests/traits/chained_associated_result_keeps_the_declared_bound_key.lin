@@ -11,7 +11,9 @@ struct Samples {}
 impl Readings[UInt8] for Samples {
     type Reading = Bool
 
-    fn at(_self: Self, _key: UInt8) -> Bool {
+    fn at(self: Self, key: UInt8) -> Bool {
+        let _ = borrow self
+        let _ = borrow key
         false
     }
 }
@@ -19,7 +21,9 @@ impl Readings[UInt8] for Samples {
 impl Readings[UInt64] for Samples {
     type Reading = UInt8
 
-    fn at(_self: Self, _key: UInt64) -> UInt8 {
+    fn at(self: Self, key: UInt64) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow key
         7
     }
 }
@@ -43,11 +47,13 @@ impl Source for Meter {
     type Store = Samples
     type Other = Samples
 
-    fn inherited(_self: Self) -> UInt8 {
+    fn inherited(self: Self) -> UInt8 {
+        let _ = borrow self
         9
     }
 
-    fn reading(_self: Self) -> UInt8 {
+    fn reading(self: Self) -> UInt8 {
+        let _ = borrow self
         let samples: Samples = .{}
         samples.at(UInt64(0))
     }

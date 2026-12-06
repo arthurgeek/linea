@@ -11,8 +11,8 @@ fn consume(sink token: Token) -> UInt8 {
 
 fn main() -> UInt8 {
     let value: UInt8 = 3
-    let _free = || value
+    let _ = || value
     let token: Token = Token.Held(4)
-    let _linear = || consume(token)
+    let _ = || consume(token)
     0
 }

@@ -3,7 +3,7 @@ struct Picker {
     f: fn(read a: String, read b: String) -> Str where borrows(a),
 }
 
-fn second(_a: String, b: String) -> Str {
+fn second(_: String, b: String) -> Str {
     b.view()
 }
 

@@ -1,23 +1,23 @@
 error[T-Bound]: `T` requires `Copyable`, and `Pair[Plain]` does not have that capability
-  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:38:18
+  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:38:14
    |
-38 |     for _step in keep(first) {}
-   |                  ^^^^ mark `Pair` `@copyable`, or drop the bound
+38 |     for _ in keep(first) {}
+   |              ^^^^ mark `Pair` `@copyable`, or drop the bound
 error[T-For]: `Pair[Plain]` implements no `Sequence`
-  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:38:18
+  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:38:14
    |
-38 |     for _step in keep(first) {}
-   |                  ^^^^^^^^^^^ a `for` walks what a `Sequence` says how to walk
+38 |     for _ in keep(first) {}
+   |              ^^^^^^^^^^^ a `for` walks what a `Sequence` says how to walk
 error[T-Bound]: `T` requires `Copyable`, and `Pair[Plain]` does not have that capability
-  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:40:18
+  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:40:14
    |
-40 |     for _step in wrap(second) {}
-   |                  ^^^^ mark `Pair` `@copyable`, or drop the bound
+40 |     for _ in wrap(second) {}
+   |              ^^^^ mark `Pair` `@copyable`, or drop the bound
 error[T-For]: `Option[Pair[Plain]]` implements no `Sequence`
-  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:40:18
+  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:40:14
    |
-40 |     for _step in wrap(second) {}
-   |                  ^^^^^^^^^^^^ a `for` walks what a `Sequence` says how to walk
+40 |     for _ in wrap(second) {}
+   |              ^^^^^^^^^^^^ a `for` walks what a `Sequence` says how to walk
 error[T-Bound]: `T` requires `Copyable`, and `Pair[Plain]` does not have that capability
   --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:42:19
    |
@@ -29,15 +29,15 @@ error[T-UnknownOperation]: `Option[Pair[Plain]]` has no operation `shout`
 43 |     wrapped.shout()
    |     ^^^^^^^^^^^^^ no operation of this name is declared for this type
 error[T-Bound]: `T` requires `Copyable`, and `Pair[Plain]` does not have that capability
-  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:45:18
+  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:45:14
    |
-45 |     for _step in pick(fourth, UInt8(3)) {}
-   |                  ^^^^ mark `Pair` `@copyable`, or drop the bound
+45 |     for _ in pick(fourth, UInt8(3)) {}
+   |              ^^^^ mark `Pair` `@copyable`, or drop the bound
 error[T-For]: `UInt8` implements no `Sequence`
-  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:45:18
+  --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:45:14
    |
-45 |     for _step in pick(fourth, UInt8(3)) {}
-   |                  ^^^^^^^^^^^^^^^^^^^^^^ a `for` walks what a `Sequence` says how to walk
+45 |     for _ in pick(fourth, UInt8(3)) {}
+   |              ^^^^^^^^^^^^^^^^^^^^^^ a `for` walks what a `Sequence` says how to walk
 error[T-Bound]: `T` requires `Copyable`, and `Pair[Plain]` does not have that capability
   --> tests/generics/a_bound_refused_call_with_a_generic_result_hides_nothing.lin:47:5
    |

@@ -16,6 +16,6 @@ fn open[P: Protocol]() -> Chan[P] {
 
 fn main() -> UInt8 {
     let ended: Chan[End] = open()
-    let _wrong: Chan[UInt8] = open()
+    let _: Chan[UInt8] = open()
     UInt8(ended.endpoint)
 }

@@ -13,8 +13,8 @@ fn main() -> UInt8 {
             return 1
         },
         Err(refused) => {
-            let { collected: _partial, failure } = refused
-            let { reason: _reason, value } = failure
+            let { collected: _, failure } = refused
+            let { reason: _, value } = failure
             value
         },
     }

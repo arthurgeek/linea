@@ -200,7 +200,7 @@ test "a symbol carries the kind the parser gave its declaration" {
         \\
         \\    test "an account measures its balance" {
         \\        let a: Account = .{ balance = limit }
-        \\        let _measured = Measure.of(a)
+        \\        let _ = Measure.of(a)
         \\    }
         \\}
         \\
@@ -271,7 +271,7 @@ test "a unit implementation symbol names its complete head" {
         \\}
         \\
         \\impl Value for () {
-        \\    fn value(_self: ()) -> UInt8 { 7 }
+        \\    fn value(self: ()) -> UInt8 { let _ = borrow self; 7 }
         \\}
         \\
         \\fn main() -> UInt8 { Value.value(()) }
@@ -300,7 +300,7 @@ test "a tuple implementation symbol names its complete head" {
         \\}
         \\
         \\impl Value for (UInt8, Bool) {
-        \\    fn value(_self: Self) -> UInt8 { 7 }
+        \\    fn value(self: Self) -> UInt8 { let _ = borrow self; 7 }
         \\}
         \\
         \\fn main() -> UInt8 { 0 }
@@ -326,9 +326,9 @@ test "a callable implementation symbol names its complete head" {
     var checked = try analysis_mod.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text =
         \\trait Marker {}
         \\
-        \\impl Marker for fn(_x: UInt8) -> Option[UInt8] {}
+        \\impl Marker for fn(number: UInt8) -> Option[UInt8] {}
         \\
-        \\impl Marker for fn(_x: UInt8) -> borrow Option[UInt8] {}
+        \\impl Marker for fn(number: UInt8) -> borrow Option[UInt8] {}
         \\
         \\fn main() -> UInt8 { 0 }
         \\
@@ -343,7 +343,7 @@ test "a callable implementation symbol names its complete head" {
     var seen: usize = 0;
     for (found) |symbol| {
         if (symbol.kind != .Object) continue;
-        const want = if (seen == 0) "fn(_x: UInt8) -> Option[UInt8]" else "fn(_x: UInt8) -> borrow Option[UInt8]";
+        const want = if (seen == 0) "fn(number: UInt8) -> Option[UInt8]" else "fn(number: UInt8) -> borrow Option[UInt8]";
         try testing.expectEqualStrings(want, symbol.name);
         seen += 1;
     }

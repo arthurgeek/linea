@@ -21,7 +21,7 @@ enum Temp {
 }
 
 fn main() -> UInt8 {
-    let _thermo = Thermo {}
+    let _ = Thermo {}
     match Temp.Hot(Kelvin { degrees = 7 }) {
         Hot(kelvin) => kelvin.degrees - 7,
         Unknown => 1,

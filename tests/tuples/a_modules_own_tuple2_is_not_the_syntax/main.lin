@@ -11,13 +11,15 @@ trait Show {
 }
 
 impl[A, B] Show for (A, B) {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl[A, B] Show for Tuple2[A, B] {
-    fn show(_self: Self) -> UInt8 {
+    fn show(self: Self) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

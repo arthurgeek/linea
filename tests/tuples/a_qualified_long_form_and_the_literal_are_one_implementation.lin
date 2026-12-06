@@ -10,13 +10,17 @@ trait Takes[T] {
 }
 
 impl Takes[tuple.Tuple2[UInt8, Bool]] for P {
-    fn take(_self: Self, _value: tuple.Tuple2[UInt8, Bool]) -> UInt8 {
+    fn take(self: Self, value: tuple.Tuple2[UInt8, Bool]) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow value
         1
     }
 }
 
 impl Takes[(UInt8, Bool)] for P {
-    fn take(_self: Self, _value: (UInt8, Bool)) -> UInt8 {
+    fn take(self: Self, value: (UInt8, Bool)) -> UInt8 {
+        let _ = borrow self
+        let _ = borrow value
         2
     }
 }

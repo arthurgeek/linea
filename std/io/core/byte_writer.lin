@@ -51,7 +51,8 @@ struct ShortByteWriter {
 impl ByteWriter for ShortByteWriter {
     type Error = UInt8
 
-    fn pending_bytes(_self: Self) -> UInt64 {
+    fn pending_bytes(self: Self) -> UInt64 {
+        let _ = borrow self
         0
     }
 
@@ -73,7 +74,8 @@ impl ByteWriter for ShortByteWriter {
         .Ok(count)
     }
 
-    fn flush(inout _self: Self) -> Result[UInt64, WriteFailure[UInt8]] {
+    fn flush(inout self: Self) -> Result[UInt64, WriteFailure[UInt8]] {
+        let _ = borrow self
         .Ok(0)
     }
 }

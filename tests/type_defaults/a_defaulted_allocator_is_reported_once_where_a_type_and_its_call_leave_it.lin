@@ -13,7 +13,7 @@ impl[T, A: Allocator] Buf[T, A] {
     }
 }
 
-fn _count[P: Allocator](_allocator: P) -> UInt64 {
+pub fn count[P: Allocator](_: P) -> UInt64 {
     let buffer: Buf[UInt8] = Buf.empty()
     buffer.items.length()
 }

@@ -11,7 +11,7 @@ struct Box {
 fn main() -> UInt8 {
     let b: Box = .{ t = Tiny(-5) }
     let Tiny(v) = copy(b.t)
-    let _b = b
+    let _ = b
     if v < 0 {
         1
     } else {

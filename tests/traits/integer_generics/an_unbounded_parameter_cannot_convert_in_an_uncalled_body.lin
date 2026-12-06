@@ -1,4 +1,4 @@
-fn _converted[T](value: T) -> UInt8 {
+pub fn converted[T](value: T) -> UInt8 {
     UInt8(value)
 }
 

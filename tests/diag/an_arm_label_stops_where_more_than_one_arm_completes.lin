@@ -40,7 +40,7 @@ fn nested_arm(small: UInt8, big: UInt16, c: UInt8) -> UInt8 {
     } else {
         small
     }
-    let _v = v
+    let _ = v
     0
 }
 

@@ -6,7 +6,7 @@ fn narrow(value: UInt8) -> UInt8 {
 
 fn main() -> UInt8 {
     let k = 5
-    let _small = match k {
+    let _ = match k {
         0..10 => true,
         _ => false,
     }

@@ -50,7 +50,7 @@ impl[H: Observer, S: log.Sink, A: Allocator] Observer for Logged[H, S, A] where 
                     }
                 }
                 let fields: Access[P] = .{ exchange = copy(exchange), duration }
-                let _dropped = self.logger.log(level_of(exchange), "request", fields)
+                match self.logger.log(level_of(exchange), "request", fields) { _ => {} }
             },
             AcceptRetried(retry) => self.logger.warn("accepting a connection failed", log.field("error", retry.error).and("retry_in", retry.pause)),
             Listening(address) => self.logger.info("listening", log.field("address", address)),
@@ -220,13 +220,17 @@ struct Counting {
 }
 
 impl[P: Allocator, T] Handler[T, P] for Counting {
-    fn serve_http(inout _self: Self, inout _state: T, request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+    fn serve_http(inout self: Self, inout state: T, request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] {
+        let _ = borrow self
+        let _ = borrow state
+        let _ = borrow body
         text(request, "ok")
     }
 }
 
 impl Observer for Counting {
-    fn observe[P: Allocator](inout self: Self, _event: Event[P]) {
+    fn observe[P: Allocator](inout self: Self, event: Event[P]) {
+        let _ = borrow event
         self.observed += 1
     }
 }

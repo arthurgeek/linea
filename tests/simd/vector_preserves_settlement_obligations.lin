@@ -1,7 +1,7 @@
 @linear
 struct Ticket { number: UInt8 }
 
-fn _discard(sink lanes: @simd [Ticket; 1]) {
+pub fn discard(sink lanes: @simd [Ticket; 1]) {
     let _ = lanes
 }
 

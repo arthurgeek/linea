@@ -24,8 +24,8 @@ module {
   ^b0:
     %v0 = arith.constant 0x3FF8000000000000 : f64 loc("tests/codegen/a_float_is_held_in_d.lin":6:22)
     llvm.store %v0, %s0 : f64, !llvm.ptr loc("tests/codegen/a_float_is_held_in_d.lin":6:5)
-    %v2 = llvm.load %s0 : !llvm.ptr -> f64 loc("tests/codegen/a_float_is_held_in_d.lin":7:23)
-    %v3 = func.call @"lin.;identity"(%v2) : (f64) -> f64 loc("tests/codegen/a_float_is_held_in_d.lin":7:14)
+    %v2 = llvm.load %s0 : !llvm.ptr -> f64 loc("tests/codegen/a_float_is_held_in_d.lin":7:22)
+    %v3 = func.call @"lin.;identity"(%v2) : (f64) -> f64 loc("tests/codegen/a_float_is_held_in_d.lin":7:13)
     llvm.store %v3, %s1 : f64, !llvm.ptr loc("tests/codegen/a_float_is_held_in_d.lin":7:5)
     %v5 = arith.constant 0 : i64 loc("tests/codegen/a_float_is_held_in_d.lin":8:5)
     func.return %v5 : i64 loc("tests/codegen/a_float_is_held_in_d.lin":8:5)

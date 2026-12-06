@@ -6,7 +6,8 @@ use requirements.Allowed
 struct Gate {}
 
 impl requirements.Allowed for Gate {
-    fn bounded(active: UInt64, _divisor: UInt64) -> UInt64 {
+    fn bounded(active: UInt64, divisor: UInt64) -> UInt64 {
+        let _ = borrow divisor
         active
     }
 }

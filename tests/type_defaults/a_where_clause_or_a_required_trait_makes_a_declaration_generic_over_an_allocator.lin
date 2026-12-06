@@ -4,11 +4,11 @@ use mem.Allocator
 
 trait Pool: Allocator {}
 
-fn _from_where[A](_names: Vec[Str], _allocator: A) -> UInt8 where A: Allocator {
+pub fn from_where[A](_: Vec[Str], _: A) -> UInt8 where A: Allocator {
     0
 }
 
-fn _from_supertrait[A: Pool](_names: Vec[Str], _allocator: A) -> UInt8 {
+pub fn from_supertrait[A: Pool](_: Vec[Str], _: A) -> UInt8 {
     0
 }
 
@@ -17,7 +17,7 @@ struct Holder[A] where A: Allocator {
 }
 
 impl[A] Holder[A] where A: Allocator {
-    fn _count(_self: Self, _names: Vec[Str]) -> UInt8 {
+    pub fn count(_: Self, _: Vec[Str]) -> UInt8 {
         0
     }
 }

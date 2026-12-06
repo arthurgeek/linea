@@ -15,13 +15,15 @@ impl Probe for S {
 }
 
 impl Tr for (UInt8, Bool) {
-    fn tr(_self: Self) -> UInt8 {
+    fn tr(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl Tr for (S.Reading, Bool) {
-    fn tr(_self: Self) -> UInt8 {
+    fn tr(self: Self) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

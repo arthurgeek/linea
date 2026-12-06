@@ -1,6 +1,6 @@
 // A default is worked out without running anything, and a block is run. The
 // unit default is written `()`.
-fn settle(_value: () = {}) -> UInt8 {
+fn settle(_: () = {}) -> UInt8 {
     0
 }
 

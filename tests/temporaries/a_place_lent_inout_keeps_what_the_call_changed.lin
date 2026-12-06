@@ -15,7 +15,7 @@ fn visit_each[F: inout fn(value: UInt64)](count: UInt64, inout visit: F) {
 }
 
 fn main() -> Result[UInt8, IoError] {
-    var counting = inout [sink seen = UInt64(0)] |_value: UInt64| {
+    var counting = inout [sink seen = UInt64(0)] |_: UInt64| {
         seen += 1
     }
     visit_each(2, &counting)

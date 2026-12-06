@@ -1,7 +1,7 @@
 fn main() -> UInt8 {
     let owner = "one,two".to_owned().unwrap()
     let source = owner.view().split(",").unwrap()
-    let { values, iterator: _remaining } = source.collect().unwrap()
+    let { values, iterator: _ } = source.collect().unwrap()
     owner.release()
     let result: UInt8 = if values[0] == "one" {
         0

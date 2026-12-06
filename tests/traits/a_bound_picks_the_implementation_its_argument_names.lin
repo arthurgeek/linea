@@ -26,7 +26,8 @@ impl Lookup[UInt64] for Board {
 impl Lookup[Bool] for Board {
     type Elem = Bool
 
-    fn at(_self: Board, i: Bool) -> Bool {
+    fn at(self: Board, i: Bool) -> Bool {
+        let _ = borrow self
         i
     }
 }

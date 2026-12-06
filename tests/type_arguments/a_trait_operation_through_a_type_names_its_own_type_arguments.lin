@@ -3,7 +3,7 @@
 // `UInt8`, while the type before the dot settles `Self`. Brackets naming a type
 // argument the operation does not declare are refused.
 trait Pack {
-    fn packed[T](_item: T) -> Self
+    fn packed[T](_: T) -> Self
 }
 
 struct Crate {
@@ -11,7 +11,7 @@ struct Crate {
 }
 
 impl Pack for Crate {
-    fn packed[T](_item: T) -> Crate {
+    fn packed[T](_: T) -> Crate {
         .{ items = 1 }
     }
 }

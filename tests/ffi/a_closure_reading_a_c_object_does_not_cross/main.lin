@@ -15,7 +15,7 @@ fn main() -> UInt8 {
     let reader = [read tally] |n: Int64| tally.total() + n
     let worker = task.start(
         sink [read reader] |sink me: Chan[End]| {
-            let _x = reader(1)
+            let _ = reader(1)
             me.close()
         },
     ).unwrap()

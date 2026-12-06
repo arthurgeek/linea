@@ -29,7 +29,8 @@ impl Pair for One {
 }
 
 impl[T: Pair] Give[T.A] for Holder[T] {
-    fn give(self: Self, _u: T.A) -> T.A where carries(self) {
+    fn give(self: Self, u: T.A) -> T.A where carries(self) {
+        let _ = borrow u
         Pair.a(self.v)
     }
 }

@@ -2,7 +2,7 @@ import std.mem
 
 use mem.Lender
 
-fn inspect[A: Allocator](_allocator: A) -> UInt8 {
+fn inspect[A: Allocator](_: A) -> UInt8 {
     0
 }
 

@@ -15,7 +15,7 @@ fn kept_buffer_offset(body_stride: UInt64) -> UInt64 {
 }
 
 // The bytes a task whose body is `body` keeps when they come from `allocator`.
-internal fn kept_bytes[F, A: Allocator](_body: F, _allocator: A) -> UInt64 {
+internal fn kept_bytes[F, A: Allocator](_: F, _: A) -> UInt64 {
     let body_shape: SlotType[F] = .Type
     let buffer_shape: SlotType[Buffer[A]] = .Type
     kept_buffer_offset(slot_stride(body_shape)) + slot_stride(buffer_shape)
@@ -58,7 +58,7 @@ internal fn take_kept_body[F](at: Address[F]) -> F {
 // Move the buffer out of the bytes `keep_body` filled, whose body was taken,
 // and release it, which returns the bytes. `at` is the buffer's own address,
 // which the runtime hands back as `keep_body` answered it.
-internal fn release_kept_bytes[A: Allocator](at: Address[Buffer[A]], _len: UInt64) {
+internal fn release_kept_bytes[A: Allocator](at: Address[Buffer[A]], _: UInt64) {
     let buffer_shape: SlotType[Buffer[A]] = .Type
     let extent = slot_stride(buffer_shape)
     var buffer_slot: Storage[Buffer[A], SystemAllocator] = .{ buffer = .None, allocator = system(), at = copy(at), len = extent }

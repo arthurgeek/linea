@@ -11,7 +11,7 @@ enum Letter {
 }
 
 fn id[T](sink v: T) -> T {
-    let _letter = Letter.T
+    let _ = Letter.T
     v
 }
 

@@ -8,6 +8,6 @@ fn ;main() -> UInt8 {
     Account;;Measure.of[Bool](a, flag) + Account;;Measure.of[Bool](a, flag)
 }
 
-fn Account;;Measure.of[Bool](x: Account, _u: Bool) -> UInt8 {
+fn Account;;Measure.of[Bool](x: Account, _: Bool) -> UInt8 {
     x.balance
 }

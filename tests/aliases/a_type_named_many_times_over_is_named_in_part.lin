@@ -36,6 +36,6 @@ alias A29[T] = P[A28[T], A28[T]]
 alias A30[T] = P[A29[T], A29[T]]
 
 fn main() -> UInt8 {
-    let _value: A30[UInt8] = 5
+    let _: A30[UInt8] = 5
     0
 }

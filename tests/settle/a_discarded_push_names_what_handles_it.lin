@@ -13,6 +13,7 @@ fn main() -> UInt8 {
     var names: Vec[Str] = Vec.new()
     defer names.release()
     let _ = &names.push("Bo")
-    let _remembered = remember(&names)
+    let remembered = remember(&names)
+    let _ = borrow remembered
     UInt8(names.length())
 }

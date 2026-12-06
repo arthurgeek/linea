@@ -60,7 +60,7 @@ impl ClientConfig {
             System => 0,
             Insecure_AcceptAnyCertificate => 1,
         }
-        match mem._tls_client_config(roots.as_bytes(), code, certificate_chain.as_bytes(), private_key.as_bytes(), alpn.as_bytes()) {
+        match mem.tls_client_config(roots.as_bytes(), code, certificate_chain.as_bytes(), private_key.as_bytes(), alpn.as_bytes()) {
             Ok(built) => .Ok(.{ built }),
             Err(answer) => .Err(refusal(.Open, answer)),
         }
@@ -157,7 +157,7 @@ impl ServerConfig {
             Optional => 1,
             Required => 2,
         }
-        match mem._tls_server_config(certificate_chain.as_bytes(), private_key.as_bytes(), client_roots.as_bytes(), code, alpn.as_bytes()) {
+        match mem.tls_server_config(certificate_chain.as_bytes(), private_key.as_bytes(), client_roots.as_bytes(), code, alpn.as_bytes()) {
             Ok(built) => .Ok(.{ built }),
             Err(answer) => .Err(refusal(.Open, answer)),
         }

@@ -6,6 +6,6 @@
 fn main() -> UInt8 {
     var names: Vec[Str] = Vec.new()
     defer names.release()
-    let _pushed = &names.push("Ada").settled()
+    match &names.push("Ada").settled() { _ => {} }
     UInt8(names.length())
 }

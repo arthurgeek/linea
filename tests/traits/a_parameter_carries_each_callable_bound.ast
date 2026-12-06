@@ -1,16 +1,19 @@
 program decls=3
-  decl function "_needs_wide" tokens 0..22
+  decl function "needs_wide" tokens 0..27
     type param "F" : fn(read value: UInt16) -> UInt16
-    param read "_f" : F
-    expr %0 block tokens 20..22
-  decl function "_forwards" tokens 22..59
+    param read "f" : F
+    expr %2 block tokens 20..27
+      stmt %0 let_decl tokens 21..26 "_"
+        expr %1 borrow tokens 24..26
+          expr %0 name_ref tokens 25..26 "f"
+  decl pub function "forwards" tokens 27..65
     type param "F" : fn(read value: UInt8) -> UInt8 + fn(read value: UInt16) -> UInt16
     param read "f" : F
-    expr %4 block tokens 53..59
-      expr %3 call tokens 54..58
-        expr %1 name_ref tokens 54..55 "_needs_wide"
-        expr %2 name_ref tokens 56..57 "f"
-  decl function "main" tokens 59..68
+    expr %6 block tokens 59..65
+      expr %5 call tokens 60..64
+        expr %3 name_ref tokens 60..61 "needs_wide"
+        expr %4 name_ref tokens 62..63 "f"
+  decl function "main" tokens 65..74
     returns UInt8
-    expr %6 block tokens 65..68
-      expr %5 int_literal tokens 66..67 "0"
+    expr %8 block tokens 71..74
+      expr %7 int_literal tokens 72..73 "0"

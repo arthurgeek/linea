@@ -12,6 +12,6 @@ fn make() -> Pair[Session] {
 }
 
 fn main() -> UInt8 {
-    let _pair = make()
+    let _ = make()
     0
 }

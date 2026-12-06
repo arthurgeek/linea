@@ -1,6 +1,6 @@
 alias Chain = Option[Chain]
 
 fn main() -> UInt8 {
-    let _unused: Chain = .None
+    let _: Chain = .None
     0
 }

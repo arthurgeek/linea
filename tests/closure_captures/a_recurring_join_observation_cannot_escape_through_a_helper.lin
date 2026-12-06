@@ -1,0 +1,28 @@
+// A checked helper that retains its argument cannot move an observation of
+// a loop's joined array into another capture that outlives this iteration.
+fn keep(inout saved: borrow UInt64, value: borrow UInt64) where retains(saved: value) {
+    saved = copy(value)
+}
+
+fn retained(limit: UInt64) -> UInt64 {
+    let initial = UInt64(0)
+    var saved = borrow initial
+    var step = UInt64(0)
+    while step < limit {
+        let numbers = if step % 2 == 0 {
+            [step, 2, 3]
+        } else {
+            [4, step, 6]
+        }
+        var visit = inout [inout saved, numbers] || {
+            keep(&saved, borrow numbers[0])
+        }
+        &visit()
+        step += 1
+    }
+    *saved
+}
+
+fn main() -> UInt8 {
+    UInt8(retained(2))
+}

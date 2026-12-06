@@ -1,5 +1,5 @@
 fn main() -> UInt8 {
     let input: @simd [Bool; 2] = [true, false]
-    let _result = input + input
+    let _ = input + input
     0
 }

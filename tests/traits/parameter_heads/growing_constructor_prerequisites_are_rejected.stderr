@@ -1,7 +1,7 @@
 error[T-Bound]: `Route` requires `Self` to implement it, and `Box[UInt8]` does not
-  --> tests/traits/parameter_heads/growing_constructor_prerequisites_are_rejected.lin:15:17
+  --> tests/traits/parameter_heads/growing_constructor_prerequisites_are_rejected.lin:16:17
    |
-15 |     Route.route(value)
+16 |     Route.route(value)
    |                 ^^^^^ another implementation of `Route` for `Box[Box[Box[Box[Box[UInt8]]]]]` would overlap the one that matches it; reach the operation on one that does
    |
    = help: `Box[T]` implements `Route` when `Box[Box[T]]` implements `Route`, and `Box[Box[UInt8]]` does not

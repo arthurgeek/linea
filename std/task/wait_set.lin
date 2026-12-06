@@ -148,7 +148,9 @@ struct WaitTestReady {
 }
 
 impl Pollable for WaitTestReady {
-    fn readiness(_self: Self, _interest: Interest) -> Readiness[Self] where borrows(_self) {
+    fn readiness(self: Self, interest: Interest) -> Readiness[Self] where borrows(self) {
+        let _ = borrow self
+        let _ = interest
         .Now
     }
 }
@@ -173,7 +175,7 @@ fn wait_test_nothing(sink woke: Option[WaitTestWoke]) -> Bool {
     match woke {
         None => true,
         Some(delivered) => {
-            let _kind = wait_test_settle(delivered)
+            let _ = wait_test_settle(delivered)
             false
         },
     }
@@ -210,7 +212,7 @@ impl[M] WaitSet[M] {
 
     // Erase `wrap` into the callable that turns the bytes a `T` is kept in
     // into an `M`.
-    fn wrapping[T, W: Release + fn(sink ready: T) -> M](_self: Self, sink wrap: W) -> mem.Closure[fn(sink value: mem.Buffer[mem.SystemAllocator]) -> M] where carries(wrap) {
+    fn wrapping[T, W: Release + fn(sink ready: T) -> M](_: Self, sink wrap: W) -> mem.Closure[fn(sink value: mem.Buffer[mem.SystemAllocator]) -> M] where carries(wrap) {
         mem.Closure.open(
             [sink wrap] |sink value: mem.Buffer[mem.SystemAllocator]| -> M {
                 wrap(mem.take_value[T](value))
@@ -303,7 +305,7 @@ impl[M] WaitSet[M] {
 
     test "a registered endpoint is delivered once its peer sends" {
         var waiting: WaitSet[WaitTestWoke] = WaitSet.open()
-        let _key = &waiting.received(wait_test_sender(41), |sink ready| WaitTestWoke.Sent(ready))
+        let _ = &waiting.received(wait_test_sender(41), |sink ready| WaitTestWoke.Sent(ready))
         let number = wait_test_settle(&waiting.next().unwrap())
         let empty = wait_test_nothing(&waiting.next())
         waiting.close().finish().unwrap()
@@ -329,7 +331,7 @@ impl[M] WaitSet[M] {
         }
         var waiting: WaitSet[WaitTestWoke] = WaitSet.open()
         let choosing: Chan[Offer[End, End], ()] = prepare(body).unwrap().start().detach()
-        let _key = &waiting.offered(choosing, |sink ready| WaitTestWoke.Chose(ready))
+        let _ = &waiting.offered(choosing, |sink ready| WaitTestWoke.Chose(ready))
         let kind = wait_test_settle(&waiting.next().unwrap())
         waiting.close().finish().unwrap()
         testing.assert_eq(kind, UInt64(1001), "the offering endpoint was not delivered")?
@@ -353,7 +355,7 @@ impl[M] WaitSet[M] {
             me.close()
         }
         var waiting: WaitSet[WaitTestWoke] = WaitSet.open()
-        let _key = &waiting.returned(
+        let _ = &waiting.returned(
             prepare(body).unwrap().start(),
             |sink done| {
                 done.close()
@@ -426,7 +428,7 @@ impl[M] WaitSet[M] {
 
     test "a value that is ready now is delivered at once" {
         var waiting: WaitSet[WaitTestWoke] = WaitSet.open()
-        let _key = &waiting.readable(WaitTestReady { tag = 5 }, |sink ready| WaitTestWoke.Always(ready)).unwrap()
+        let _ = &waiting.readable(WaitTestReady { tag = 5 }, |sink ready| WaitTestWoke.Always(ready)).unwrap()
         let tag = wait_test_settle(&waiting.next().unwrap())
         waiting.close().finish().unwrap()
         testing.assert_eq(tag, UInt64(5), "a value ready at once was not delivered")?
@@ -441,7 +443,7 @@ impl[M] WaitSet[M] {
 
     test "a value that is writable at once is delivered" {
         var waiting: WaitSet[WaitTestWoke] = WaitSet.open()
-        let _key = &waiting.writable(WaitTestReady { tag = 6 }, |sink ready| WaitTestWoke.Always(ready)).unwrap()
+        let _ = &waiting.writable(WaitTestReady { tag = 6 }, |sink ready| WaitTestWoke.Always(ready)).unwrap()
         let tag = wait_test_settle(&waiting.next().unwrap())
         waiting.close().finish().unwrap()
         testing.assert_eq(tag, UInt64(6), "a value writable at once was not delivered")?
@@ -513,8 +515,8 @@ impl[M] WaitSet[M] {
 
     test "each next delivers one of several ready sources" {
         var waiting: WaitSet[WaitTestWoke] = WaitSet.open()
-        let _a = &waiting.readable(WaitTestReady { tag = 1 }, |sink ready| WaitTestWoke.Always(ready)).unwrap()
-        let _b = &waiting.readable(WaitTestReady { tag = 2 }, |sink ready| WaitTestWoke.Always(ready)).unwrap()
+        let _ = &waiting.readable(WaitTestReady { tag = 1 }, |sink ready| WaitTestWoke.Always(ready)).unwrap()
+        let _ = &waiting.readable(WaitTestReady { tag = 2 }, |sink ready| WaitTestWoke.Always(ready)).unwrap()
         let first = wait_test_settle(&waiting.next().unwrap())
         let second = wait_test_settle(&waiting.next().unwrap())
         let empty = wait_test_nothing(&waiting.next())
@@ -554,7 +556,7 @@ impl[M] WaitSet[M] {
         var other: WaitSet[WaitTestWoke] = WaitSet.open()
         let far = time.Duration.from_seconds(3600)
         let first = &one.after(far, UInt64(1), |sink n| WaitTestWoke.Tick(n))
-        let _theirs = &other.after(far, UInt64(2), |sink n| WaitTestWoke.Tick(n))
+        let _ = &other.after(far, UInt64(2), |sink n| WaitTestWoke.Tick(n))
         let stolen = &other.take(first).is_none()
         let taken = &one.take(first).unwrap()
         let second = &one.after(far, UInt64(3), |sink n| WaitTestWoke.Tick(n))
@@ -621,8 +623,8 @@ impl[M] WaitSet[M] {
 
     test "closing a set answers what it still holds" {
         var waiting: WaitSet[WaitTestWoke] = WaitSet.open()
-        let _peer = &waiting.received(wait_test_sender(30), |sink ready| WaitTestWoke.Sent(ready))
-        let _timer = &waiting.after(time.Duration.from_seconds(3600), UInt64(4), |sink n| WaitTestWoke.Tick(n))
+        let _ = &waiting.received(wait_test_sender(30), |sink ready| WaitTestWoke.Sent(ready))
+        let _ = &waiting.after(time.Duration.from_seconds(3600), UInt64(4), |sink n| WaitTestWoke.Tick(n))
         var left = waiting.close()
         let count = left.length()
         var total = UInt64(0)
@@ -639,7 +641,7 @@ impl[M] WaitSet[M] {
 
     test "closing a set answers a signal registration undelivered" {
         var waiting: WaitSet[WaitTestWoke] = WaitSet.open()
-        let _stop = &waiting.signal(.User2, |sink share| WaitTestWoke.Stop(share)).unwrap()
+        let _ = &waiting.signal(.User2, |sink share| WaitTestWoke.Stop(share)).unwrap()
         var left = waiting.close()
         let woke = &left.pop()
         left.finish().unwrap()
@@ -650,7 +652,7 @@ impl[M] WaitSet[M] {
                 delivered
             },
             Some(other) => {
-                let _kind = wait_test_settle(other)
+                let _ = wait_test_settle(other)
                 true
             },
             None => true,

@@ -6,13 +6,15 @@ trait Run {
 }
 
 impl[V, X] Run for fn(a: V) -> X where carries() {
-    fn go(_self: Self) -> UInt8 {
+    fn go(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl[T, U] Run for fn(a: T) -> U where carries(a) {
-    fn go(_self: Self) -> UInt8 {
+    fn go(self: Self) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

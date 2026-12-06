@@ -8,7 +8,7 @@ let widths: [UInt8; row().length()] = [1, 2]
 
 fn main() -> UInt8 {
     var counts = [UInt8(1), UInt8(2)]
-    let _flags: [Bool; counts.length()] = [true, false]
+    let _: [Bool; counts.length()] = [true, false]
     counts[0] = 3
     widths[0]
 }

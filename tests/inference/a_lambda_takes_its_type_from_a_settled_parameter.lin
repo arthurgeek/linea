@@ -1,6 +1,6 @@
 // `first` settles `T` as a function type, and a settled type flows into every
 // argument, so the lambda's `value` needs no annotation.
-fn pick[T](sink first: T, _second: T) -> T where carries(first) {
+fn pick[T](sink first: T, _: T) -> T where carries(first) {
     first
 }
 

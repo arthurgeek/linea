@@ -57,7 +57,7 @@ pub enum Oom {
 }
 
 // Accept any Equivalent value, so a call proves its argument's type is one.
-fn oom_test_accepts_equivalent[T: Equivalent](_value: T) -> Bool {
+fn oom_test_accepts_equivalent[T: Equivalent](_: T) -> Bool {
     true
 }
 
@@ -195,7 +195,7 @@ impl[A: Allocator] Buffer[A] {
     test trap "load traps past the end" -> Result[(), testing.Failure] {
         let a = system()
         let b = testing.allocated(a.acquire(16), "a buffer of sixteen bytes was refused")?
-        let _loaded = b.load(16)
+        let _ = b.load(16)
         b.release()
         .Ok(())
     }
@@ -203,7 +203,7 @@ impl[A: Allocator] Buffer[A] {
     test trap "load traps at a misaligned offset" -> Result[(), testing.Failure] {
         let a = system()
         let b = testing.allocated(a.acquire(16), "a buffer of sixteen bytes was refused")?
-        let _loaded = b.load(1)
+        let _ = b.load(1)
         b.release()
         .Ok(())
     }
@@ -247,7 +247,7 @@ impl[A: Allocator] Buffer[A] {
     test trap "load_byte traps past the end" -> Result[(), testing.Failure] {
         let a = system()
         let b = testing.allocated(a.acquire(8), "a buffer of eight bytes was refused")?
-        let _loaded = b.load_byte(8)
+        let _ = b.load_byte(8)
         b.release()
         .Ok(())
     }
@@ -271,7 +271,7 @@ impl Oom {
 
     // Write the report `report` writes to `w`, ignoring a failed write since
     // the status is the answer, and return status 1.
-    internal fn report_to[T: Display, W: core.Writer](_self: Self, what: T, inout w: W) -> UInt8 where W.Error: Discardable {
+    internal fn report_to[T: Display, W: core.Writer](_: Self, what: T, inout w: W) -> UInt8 where W.Error: Discardable {
         match core.line("error: not enough memory for {what}", &w) {
             _ => {},
         }

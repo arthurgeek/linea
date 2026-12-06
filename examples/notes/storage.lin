@@ -191,7 +191,7 @@ impl NoteStore {
             &title.append("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl").unwrap()
         }
         &title.append("!").unwrap()
-        let _id = &store.add(title.view(), .Normal, Vec.new()).unwrap()
+        let _ = &store.add(title.view(), .Normal, Vec.new()).unwrap()
         let saved = &store.save().is_ok()
         let reopened = if saved {
             match NoteStore.open(copy(path)) {
@@ -204,7 +204,7 @@ impl NoteStore {
         } else {
             true
         }
-        let _removed = fs.remove_file(path)
+        match fs.remove_file(path) { _ => () }
         testing.assert(reopened, "save published notes the next open refused")?
         .Ok(())
     }

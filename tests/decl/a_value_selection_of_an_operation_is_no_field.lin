@@ -25,8 +25,8 @@ impl Door {
 
 fn main() -> UInt8 {
     let door = Door.make()
-    let _made = door.make
-    let _closed = door.close
-    let _opened = door.open
+    let _ = door.make
+    let _ = door.close
+    let _ = door.open
     Door.close(door.open())
 }

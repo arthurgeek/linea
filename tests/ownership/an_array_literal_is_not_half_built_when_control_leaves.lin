@@ -7,7 +7,7 @@ struct Key {
 }
 
 fn go(sink d: Key) -> UInt8 {
-    let _pair = [d, return 7]
+    let _ = [d, return 7]
     8
 }
 

@@ -5,8 +5,8 @@ struct Seed {
 }
 
 fn main() -> UInt8 {
-    let _a = missing.parse[UInt8]()
-    let _b = nothing_here[UInt8](3)
-    let _c = Seed.make[UInt8](1)
+    let _ = missing.parse[UInt8]()
+    let _ = nothing_here[UInt8](3)
+    let _ = Seed.make[UInt8](1)
     0
 }

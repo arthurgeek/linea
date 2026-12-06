@@ -7,11 +7,11 @@ extern fn linea_task_start(task: UInt64, entry: fn(endpoint: UInt64, at: UInt64,
 
 extern fn linea_chan_close(endpoint: UInt64)
 
-fn run(endpoint: UInt64, _at: UInt64, _len: UInt64) {
+fn run(endpoint: UInt64, _: UInt64, _: UInt64) {
     linea_chan_close(endpoint)
 }
 
-fn release_nothing(_at: UInt64, _len: UInt64) {}
+fn release_nothing(_: UInt64, _: UInt64) {}
 
 fn main() -> UInt8 {
     let prepared = linea_task_prepare_on(65536, 0)

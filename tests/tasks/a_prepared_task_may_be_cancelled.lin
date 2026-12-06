@@ -17,7 +17,7 @@ fn main() -> Result[UInt8, io.IoError] {
         runs += 1
         me.close()
     }
-    let _unrun = match task.prepare_in(arena.handle(), body, stack: task.default_stack_bytes) {
+    let _ = match task.prepare_in(arena.handle(), body, stack: task.default_stack_bytes) {
         Ok(slot) => slot.cancel(),
         Err(failure) => {
             let Unstarted { body, reason: _ } = failure

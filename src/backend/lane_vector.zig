@@ -5,6 +5,7 @@ const std = @import("std");
 const mir = @import("../mir/mir.zig");
 const lanes = @import("lane_functions.zig");
 const floating = @import("floating.zig");
+const address_bounds = @import("address_bounds.zig");
 const TypeId = @import("../sema/types.zig").TypeId;
 
 pub const ComputationError = std.mem.Allocator.Error || std.Io.Writer.Error;
@@ -57,25 +58,39 @@ fn pairStep(module: *const mir.Module, report: *const lanes.Report, root: lanes.
     const plan = &report.plans[recipe.plan.index()];
     if (recipe.result != .varying or plan.counted != null) return null;
     const f = module.functionOf(recipe.function);
-    var next: ?lanes.Call = null;
-    for (plan.blocks) |block| for (f.instsOf(block)) |id| switch (f.tagOf(id)) {
-        .check, .float_to_int => return null,
-        .div, .rem => if (!f.typeOf(id).isFloat()) return null,
-        .call, .call_indirect => {
+    const Site = struct { call: lanes.Call, block: mir.BlockId, position: usize };
+    var iterative: ?Site = null;
+    for (plan.blocks) |block| for (f.instsOf(block), 0..) |id, position| {
+        const tag = f.tagOf(id);
+        if (tag != .call and tag != .call_indirect) continue;
+        const call = report.calls[recipe.call_ids[id.index()].?.index()];
+        const callee = report.recipes[call.callee.index()];
+        if (!report.plans[callee.plan.index()].may_iterate) continue;
+        if (iterative != null or plan.divergent != null) return null;
+        iterative = .{ .call = call, .block = block, .position = position };
+    };
+
+    for (plan.blocks) |block| for (f.instsOf(block), 0..) |id, position| {
+        if (plan.omits(id)) continue;
+        const tag = f.tagOf(id);
+        const may_fail = if (tag == .call or tag == .call_indirect) blk: {
             const call = report.calls[recipe.call_ids[id.index()].?.index()];
             const callee = report.recipes[call.callee.index()];
-            const callee_plan = report.plans[callee.plan.index()];
-            if (!callee_plan.may_iterate) {
-                if (callee_plan.may_fail) return null;
-            } else {
-                if (next != null or plan.divergent != null) return null;
-                next = call;
-            }
-        },
-        else => {},
+            const callee_plan = &report.plans[callee.plan.index()];
+            break :blk !callee_plan.may_iterate and callee_plan.may_fail;
+        } else lanes.packetMayFail(f, id) or ((tag == .div or tag == .rem) and !f.typeOf(id).isFloat());
+        if (!may_fail) continue;
+
+        // A fallible epilogue must follow the call along every path that
+        // reaches it. A later block in the emission order can still be
+        // a sibling branch that did not execute the iterative call.
+        const site = iterative orelse return null;
+        if (block == site.block) {
+            if (position <= site.position) return null;
+        } else if (!plan.flow.dominates(site.block, block)) return null;
     };
     if (plan.divergent) |loop| return .{ .loop = loop };
-    return if (next) |call| .{ .call = call } else null;
+    return if (iterative) |site| .{ .call = site.call } else null;
 }
 
 pub fn canPairDivergent(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) bool {
@@ -89,8 +104,8 @@ pub fn canPairDivergent(module: *const mir.Module, report: *const lanes.Report, 
 
 /// A paired count may cross a wrapper as an integer only when the
 /// wrapper consumes it as a direct return and each other exit is an exact count.
-pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) ?u32 {
-    var maximum: u32 = 0;
+pub fn pairedCountRange(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) ?floating.ExactCountRange {
+    var count_range: ?floating.ExactCountRange = null;
     var current = root;
     while (pairStep(module, report, current)) |step| {
         const recipe = report.recipes[current.index()];
@@ -101,7 +116,8 @@ pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report
                 const induction = lanes.divergentInduction(module, plan, loop) orelse return null;
                 const initial = (induction.count_result orelse return null).initial;
                 if (induction.steps > speculation_budget) return null;
-                return @max(maximum, initial, induction.limit);
+                const counter: floating.ExactCountRange = .counter(initial, induction.limit);
+                return if (count_range) |known| counter.join(known) else counter;
             },
             .call => |call| {
                 for (plan.blocks) |block| {
@@ -110,7 +126,8 @@ pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report
                         const result = f.unaryOf(terminal);
                         if (result != call.instruction) {
                             const literal = lanes.selectedFloatLiteral(module, plan, result) orelse return null;
-                            maximum = @max(maximum, lanes.exactCount(literal) orelse return null);
+                            const exit_count: floating.ExactCountRange = .singleton(lanes.exactCount(literal) orelse return null);
+                            count_range = if (count_range) |known| known.join(exit_count) else exit_count;
                         }
                     }
                     for (f.instsOf(block)) |id| {
@@ -126,6 +143,80 @@ pub fn pairedCountMaximum(module: *const mir.Module, report: *const lanes.Report
         }
     }
     return null;
+}
+
+/// A certified integer-count leaf can run without sharing a speculative
+/// countdown with the other packet. Its callers may consume a checked
+/// epilogue or return the count.
+pub fn boundedPair(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) bool {
+    var recipe = root;
+    while (pairStep(module, report, recipe)) |step| switch (step) {
+        .loop => |loop| {
+            const plan = &report.plans[report.recipes[recipe.index()].plan.index()];
+            const proof = lanes.divergentInduction(module, plan, loop) orelse return false;
+            return proof.count_result != null and proof.steps <= speculation_budget;
+        },
+        .call => |call| recipe = call.callee,
+    };
+    return false;
+}
+
+pub const CountEpilogue = struct {
+    conversion: mir.InstId,
+    range: floating.ExactCountRange,
+
+    fn provesComparison(self: CountEpilogue, f: *const mir.Mir, id: mir.InstId) bool {
+        const comparison = address_bounds.UnsignedLimit.fromComparison(f, id) orelse return false;
+        return comparison.admits(self.conversion, self.range.max);
+    }
+
+    pub fn removes(self: CountEpilogue, f: *const mir.Mir, id: mir.InstId) bool {
+        return id == self.conversion or self.provesComparison(f, id);
+    }
+};
+
+/// Visit only the call path that paired emission follows. The exact count
+/// proof then visits direct-return wrappers below an epilogue until the
+/// next conversion or the leaf, so each interval is visited once.
+pub fn pairedCostEpilogues(gpa: std.mem.Allocator, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId) ![]const ?CountEpilogue {
+    var proofs: []?CountEpilogue = &.{};
+    var current = root;
+    while (pairStep(module, report, current)) |step| switch (step) {
+        .loop => break,
+        .call => |call| {
+            if (countEpilogue(module, report, current, call)) |proof| {
+                if (proofs.len == 0) {
+                    proofs = try gpa.alloc(?CountEpilogue, report.recipes.len);
+                    @memset(proofs, null);
+                }
+                proofs[current.index()] = proof;
+            }
+            current = call.callee;
+        },
+    };
+    return proofs;
+}
+
+fn countEpilogue(module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, call: lanes.Call) ?CountEpilogue {
+    const recipe = report.recipes[root.index()];
+    const plan = &report.plans[recipe.plan.index()];
+    const f = module.functionOf(recipe.function);
+    var conversion: mir.InstId = .none;
+    for (plan.blocks) |block| {
+        if (f.tagOf(f.terminatorOf(block)) == .ret and f.unaryOf(f.terminatorOf(block)) == call.instruction) return null;
+        for (f.instsOf(block)) |id| {
+            var storage: [6]mir.InstId = undefined;
+            const refs = f.operandRefs(id, &storage);
+            if (std.mem.indexOfScalar(mir.InstId, refs.fixed, call.instruction) == null and
+                std.mem.indexOfScalar(mir.InstId, refs.args, call.instruction) == null) continue;
+            if (conversion != .none or f.tagOf(id) != .float_to_int) return null;
+            conversion = id;
+        }
+    }
+    if (conversion == .none) return null;
+    const range = pairedCountRange(module, report, call.callee) orelse return null;
+    if (!range.fitsInteger(f.typeOf(conversion))) return null;
+    return .{ .conversion = conversion, .range = range };
 }
 
 pub const PairedReduction = struct {
@@ -150,17 +241,22 @@ pub fn emitPairedScoped(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *cons
         try function.run(.at(index));
     }
     var current = root;
+    var return_count = integer_count;
     while (true) {
         const step = pairStep(module, report, current).?;
-        try emitPairedRecipe(gpa, w, module, report, current, width, namespace, step, integer_count, reduction);
+        const epilogue = if (!return_count and step == .call) countEpilogue(module, report, current, step.call) else null;
+        try emitPairedRecipe(gpa, w, module, report, current, width, namespace, step, return_count, epilogue, reduction);
         switch (step) {
             .loop => break,
-            .call => |call| current = call.callee,
+            .call => |call| {
+                current = call.callee;
+                return_count = return_count or epilogue != null;
+            },
         }
     }
 }
 
-fn emitPairedRecipe(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace, step: PairStep, integer_count: bool, reduction: PairedReduction) Error!void {
+fn emitPairedRecipe(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mir.Module, report: *const lanes.Report, root: lanes.RecipeId, width: u32, namespace: Namespace, step: PairStep, integer_count: bool, epilogue: ?CountEpilogue, reduction: PairedReduction) Error!void {
     const recipe = &report.recipes[root.index()];
     var packets: [2]Function = undefined;
     var initialized: usize = 0;
@@ -199,7 +295,7 @@ fn emitPairedRecipe(gpa: std.mem.Allocator, w: *std.Io.Writer, module: *const mi
     try w.writeAll(") attributes {llvm.linkage = #llvm.linkage<internal>} {\n");
     switch (step) {
         .loop => |loop| try emitPairedLoop(gpa, w, &packets, loop, &returns, integer_count, reduction),
-        .call => |call| try emitPairedWrapper(gpa, &packets, call, &returns, integer_count),
+        .call => |call| try emitPairedWrapper(gpa, &packets, call, &returns, integer_count, epilogue),
     }
     try w.writeAll("    func.return ");
     try first.writeCarries(&returns, false);
@@ -391,7 +487,7 @@ fn emitPairedLoop(gpa: std.mem.Allocator, w: *std.Io.Writer, packets: *[2]Functi
     }
 }
 
-fn emitPairedWrapper(gpa: std.mem.Allocator, packets: *[2]Function, call: lanes.Call, returns: *[4]Value, integer_count: bool) Error!void {
+fn emitPairedWrapper(gpa: std.mem.Allocator, packets: *[2]Function, call: lanes.Call, returns: *[4]Value, integer_count: bool, epilogue: ?CountEpilogue) Error!void {
     const first = &packets[0];
     const target = first.report.recipes[call.callee.index()];
     const f = first.f;
@@ -404,6 +500,22 @@ fn emitPairedWrapper(gpa: std.mem.Allocator, packets: *[2]Function, call: lanes.
     for (first.plan.blocks) |block| {
         for (packets) |*packet| try packet.beginBlock(block);
         for (f.instsOf(block)) |id| {
+            if (epilogue) |count| {
+                if (id == count.conversion) {
+                    for (packets) |*packet| {
+                        packet.values[id.index()] = packet.values[call.instruction.index()].?;
+                        packet.values[id.index()].?.ty = f.typeOf(id);
+                    }
+                    continue;
+                }
+                if (count.provesComparison(f, id)) {
+                    for (packets) |*packet| {
+                        var operations = packet.primitiveEmitter();
+                        packet.values[id.index()] = try operations.allLanes();
+                    }
+                    continue;
+                }
+            }
             if (id != call.instruction) {
                 for (packets) |*packet| try packet.instruction(id);
                 continue;
@@ -416,10 +528,11 @@ fn emitPairedWrapper(gpa: std.mem.Allocator, packets: *[2]Function, call: lanes.
             }
             supplied[supplied.len - 1] = first.budget.?;
             var operations = first.primitiveEmitter();
-            const called = try operations.invokePaired(call.callee, first.namespace.?, if (integer_count) .u64 else f.typeOf(id), supplied);
+            const called = try operations.invokePaired(call.callee, first.namespace.?, if (integer_count or epilogue != null) .u64 else f.typeOf(id), supplied);
             for (packets, 0..) |*packet, ordinal| {
                 packet.values[id.index()] = called[ordinal * 2];
-                packet.failed = called[ordinal * 2 + 1];
+                var packet_operations = packet.primitiveEmitter();
+                try addIncomingMask(&packet_operations, &packet.failed, called[ordinal * 2 + 1]);
             }
         }
         const terminal = f.terminatorOf(block);
@@ -475,7 +588,8 @@ pub fn unsupported(module: *const mir.Module, report: *const lanes.Report) ?Capa
                 .constant => lanes.scalarValue(f.typeOf(id)) or f.typeOf(id) == .unit,
                 .store, .call, .call_indirect => true,
                 .add, .sub, .mul, .div, .rem, .neg => f.typeOf(id).isFloat() or lanes.integerArithmetic(f, id),
-                .check => lanes.packetCheck(f, id),
+                .check => lanes.packetCheck(f, id) or lanes.boundsCheck(f, id),
+                .load_indirect => plan.staticRead(id) != null,
                 .int_to_float, .float_extend, .float_truncate, .bit_cast => true,
                 .float_to_int => f.typeOf(id).integerInfo() != null,
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => lanes.scalarValue(f.typeOf(f.binaryOf(id).lhs)),
@@ -917,6 +1031,46 @@ pub fn combineMask(operations: *Operations, op: []const u8, lhs: Value, rhs: Val
     return result;
 }
 
+/// Read only lanes whose checked index and control predicates both hold.
+pub fn checkedGather(operations: *Operations, base: []const u8, index_value: Value, predicate_value: Value, control: ?Value, result: Value, bytes: u64, offset_bits: u8, storage_type: []const u8) ComputationError!void {
+    var index = try operations.promote(index_value, .varying);
+    if (index.integer_bits != offset_bits) {
+        var converted = operations.fresh(.u64, .varying);
+        converted.integer_bits = offset_bits;
+        var from_buffer: [40]u8 = undefined;
+        var to_buffer: [40]u8 = undefined;
+        try operations.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{
+            converted.text(),                            if (offset_bits == 32) "trunci" else "extui",
+            index.text(),                                operations.valueType(&from_buffer, index),
+            operations.valueType(&to_buffer, converted),
+        });
+        index = converted;
+    }
+    const predicate = try operations.maskAs(try operations.promote(predicate_value, .varying), 1);
+    const active = if (control) |guard|
+        try combineMask(operations, "andi", predicate, try operations.maskAs(guard, 1))
+    else
+        predicate;
+    const stride = operations.fresh(.u64, .varying);
+    const offsets = operations.fresh(.u64, .varying);
+    const pointers = operations.fresh(.u64, .varying);
+    const zeros = operations.fresh(result.ty, .varying);
+    var index_buffer: [40]u8 = undefined;
+    var mask_buffer: [40]u8 = undefined;
+    const index_type = operations.valueType(&index_buffer, index);
+    const mask_type = operations.valueType(&mask_buffer, active);
+    const w = operations.w;
+    try w.print("    {s} = arith.constant dense<{d}> : {s}\n", .{ stride.text(), bytes, index_type });
+    try w.print("    {s} = arith.muli {s}, {s} : {s}\n", .{ offsets.text(), index.text(), stride.text(), index_type });
+    try w.print("    {s} = llvm.getelementptr {s}[{s}] : (!llvm.ptr, {s}) -> vector<{d}x!llvm.ptr>, i8\n", .{ pointers.text(), base, offsets.text(), index_type, operations.width });
+    try w.print("    {s} = arith.constant dense<0x0> : {s}\n", .{ zeros.text(), storage_type });
+    // Pointer formation makes no inbounds claim. Only the masked intrinsic
+    // accesses memory, so an inactive lane never dereferences its address.
+    try w.print("    {s} = llvm.intr.masked.gather {s}, {s}, {s} {{alignment = {d} : i32}} : (vector<{d}x!llvm.ptr>, {s}, {s}) -> {s}\n", .{
+        result.text(), pointers.text(), active.text(), zeros.text(), bytes, operations.width, mask_type, storage_type, storage_type,
+    });
+}
+
 pub fn addIncomingMask(operations: *Operations, destination: *?Value, mask: Value) std.Io.Writer.Error!void {
     destination.* = if (destination.*) |prior| try combineMask(operations, "ori", prior, mask) else mask;
 }
@@ -1141,25 +1295,7 @@ fn observeFloatBits(gpa: std.mem.Allocator, f: *const mir.Mir, plan: *const lane
         }
         for (f.instsOf(block)) |id| {
             if (plan.omits(id)) continue;
-            switch (f.tagOf(id)) {
-                .load,
-                .store,
-                .neg,
-                .add,
-                .sub,
-                .mul,
-                .div,
-                .float_extend,
-                .float_truncate,
-                .cmp_eq,
-                .cmp_ne,
-                .cmp_lt,
-                .cmp_le,
-                .cmp_gt,
-                .cmp_ge,
-                => continue,
-                else => {},
-            }
+            if (floating.representationUse(f.tagOf(id)) != .observe_bits) continue;
             var scratch: [6]mir.InstId = undefined;
             const refs = f.operandRefs(id, &scratch);
             for ([2][]const mir.InstId{ refs.fixed, refs.args }) |run|
@@ -1388,9 +1524,38 @@ const Function = struct {
                 return;
             },
             .store => return,
+            .load_indirect => {
+                const access = self.plan.staticRead(id).?;
+                var operations = self.primitiveEmitter();
+                const base = operations.fresh(.u64, .uniform);
+                try self.w.print("    {s} = llvm.mlir.addressof @linea_static{d} : !llvm.ptr\n", .{ base.text(), access.table });
+                var narrowed = result;
+                if (result.ty.integerInfo() != null and access.bytes < 8) {
+                    narrowed = operations.fresh(result.ty, .varying);
+                    narrowed.integer_bits = @intCast(access.bytes * 8);
+                }
+                var storage_buffer: [40]u8 = undefined;
+                const storage_type = self.valueType(&storage_buffer, narrowed);
+                try checkedGather(&operations, base.text(), self.values[access.checked.index.index()].?, self.values[access.checked.check.index()].?, self.active, narrowed, access.bytes, access.offset_bits, storage_type);
+                if (narrowed.integer_bits != result.integer_bits) {
+                    var value_buffer: [40]u8 = undefined;
+                    const conversion = if (result.ty.integerInfo().?.signed) "extsi" else "extui";
+                    try self.w.print("    {s} = arith.{s} {s} : {s} to {s}\n", .{ result.text(), conversion, narrowed.text(), storage_type, self.valueType(&value_buffer, result) });
+                }
+                self.values[id.index()] = result;
+                return;
+            },
             .check => {
                 const check = self.f.checkOf(id);
                 const raw = self.values[check.value.index()].?;
+                if (lanes.boundsCheck(self.f, id)) {
+                    var operations = self.primitiveEmitter();
+                    const accepted = try operations.promote(raw, .varying);
+                    const failed = try combineMask(&operations, "xori", accepted, try operations.allLanes());
+                    self.values[id.index()] = raw;
+                    try recordFailure(&operations, &self.failed, self.active, failed);
+                    return;
+                }
                 if (lanes.redundantDivisionCheck(self.f, id) or lanes.redundantConversionCheck(self.f, id)) {
                     self.values[id.index()] = raw;
                     self.values[id.index()].?.ty = result.ty;

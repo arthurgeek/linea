@@ -3,7 +3,10 @@ trait Plain[T] {
 }
 
 impl Plain[UInt8] for UInt8 {
-    fn accept(_self: Self, _value: UInt8) {}
+    fn accept(self: Self, value: UInt8) {
+        let _ = borrow self
+        let _ = borrow value
+    }
 }
 
 @derive(Plain[UInt8])

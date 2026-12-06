@@ -5,7 +5,8 @@ trait Route {
 trait Allowed {}
 
 impl[T: Allowed] Route for T {
-    fn route(_self: T) -> UInt8 {
+    fn route(self: T) -> UInt8 {
+        let _ = borrow self
         1
     }
 }

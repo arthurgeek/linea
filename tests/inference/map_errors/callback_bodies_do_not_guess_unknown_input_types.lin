@@ -1,4 +1,4 @@
-fn invoke[S, U, F: fn(sink error: S) -> U](_transform: F) -> UInt8 {
+fn invoke[S, U, F: fn(sink error: S) -> U](_: F) -> UInt8 {
     0
 }
 

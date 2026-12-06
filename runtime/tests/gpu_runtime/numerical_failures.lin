@@ -1,4 +1,5 @@
 import std.gpu
+import std.mem
 import std.tensor
 
 fn identity(value: Float32) -> Float32 {
@@ -14,17 +15,31 @@ fn cpu_only(value: Float32) -> Float32 {
 }
 
 fn recursive(value: Float32) -> Float32 {
-    if value <= 0.0 { 0.0 } else { recursive(value - 1.0) + 1.0 }
+    if value <= 0.0 {
+        0.0
+    } else {
+        recursive(value - 1.0) + 1.0
+    }
 }
 
 fn mutual_left(value: Float32) -> Float32 {
-    if value <= 0.0 { 0.0 } else { mutual_right(value - 1.0) + 1.0 }
+    if value <= 0.0 {
+        0.0
+    } else {
+        mutual_right(value - 1.0) + 1.0
+    }
 }
 
-fn mutual_right(value: Float32) -> Float32 { mutual_left(value) }
+fn mutual_right(value: Float32) -> Float32 {
+    mutual_left(value)
+}
 
 fn indirect(value: Float32) -> Float32 {
-    let selected: fn(value: Float32) -> Float32 = if value < 0.0 { cpu_only } else { identity }
+    let selected: fn(value: Float32) -> Float32 = if value < 0.0 {
+        cpu_only
+    } else {
+        identity
+    }
     selected(value)
 }
 
@@ -52,8 +67,76 @@ fn array_inout(value: Float32) -> Float32 {
 fn refuses(input: tensor.Tensor[Float32, 2, gpu.Storage], body: fn(value: Float32) -> Float32) -> Bool {
     match input.map(body) {
         Err(reason) => reason == .UnsupportedFunction,
-        Ok(value) => { value.release(); false },
+        Ok(value) => {
+            value.release()
+            false
+        },
     }
+}
+
+fn prepared_plans(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    let values = [Float32(1.0), 2.0]
+    defer let left = device.upload(values.as_slice(), [values.length()])?
+    defer let right = device.upload(values.as_slice(), [values.length()])?
+    let empty_values: [Float32; 0] = []
+    defer let empty = device.upload(empty_values.as_slice(), [empty_values.length()])?
+    match gpu.prepare_zip(left, empty, add) {
+        Err(Shape) => {},
+        _ => return .Ok(false),
+    }
+
+    let zip = gpu.prepare_zip(left, right, add)?
+    let outer = gpu.prepare_outer(left, right, |column, row| column - row)?
+    let empty_plan = gpu.prepare_outer(empty, right, add)?
+    defer let grid = outer.complete()?
+    defer let paired = zip.complete()?
+    defer let empty_grid = empty_plan.complete()?
+    defer let grid_values = gpu.download(grid)?
+    defer let paired_values = gpu.download(paired)?
+    let expected_grid = [Float32(0.0), 1.0, -1.0, 0.0]
+    let expected_pairs = [Float32(2.0), 4.0]
+    .Ok(grid_values.as_slice() == expected_grid.as_slice() && paired_values.as_slice() == expected_pairs.as_slice() && empty_grid.dimensions() == [right.dimensions()[0], UInt64(0)])
+}
+
+fn prepared_arena_failure(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(device, 65536)?
+    let values: [Float32; 129] = mem.filled(1.0)
+    let left = left_arena.handle().upload(values.as_slice(), [values.length()])?
+    let right = right_arena.handle().upload(values.as_slice(), [values.length()])?
+    let plan = gpu.prepare_outer(left, right, add)?
+    match plan.complete() {
+        Err(Allocation) => {},
+        _ => return .Ok(false),
+    }
+    &left_arena.reset()?
+    &right_arena.reset()?
+
+    let small = [Float32(1.0), 2.0]
+    let left_again = left_arena.handle().upload(small.as_slice(), [small.length()])?
+    let right_again = right_arena.handle().upload(small.as_slice(), [small.length()])?
+    let discarded = gpu.prepare_zip(left_again, right_again, add)?
+    let _ = discarded
+    &left_arena.reset()?
+    &right_arena.reset()?
+    .Ok(true)
+}
+
+fn prepared_different_devices(device: gpu.Device) -> Result[Bool, gpu.GpuError] {
+    defer let other_device = gpu.Device.open()?
+    defer var left_arena = gpu.Arena.open(device, 65536)?
+    defer var right_arena = gpu.Arena.open(other_device, 65536)?
+    let values = [Float32(1.0), 2.0]
+    let left = left_arena.handle().upload(values.as_slice(), [values.length()])?
+    let right = right_arena.handle().upload(values.as_slice(), [values.length()])?
+    let plan = gpu.prepare_zip(left, right, add)?
+    match plan.complete() {
+        Err(Runtime(_)) => {},
+        _ => return .Ok(false),
+    }
+    &left_arena.reset()?
+    &right_arena.reset()?
+    .Ok(true)
 }
 
 fn main() -> UInt8 {
@@ -103,18 +186,35 @@ fn main() -> UInt8 {
     if !unsupported {
         return 4
     }
-    if recursive(3.0) != 3.0 || mutual_left(3.0) != 3.0 || indirect(3.0) != 3.0 { return 8 }
-    if !refuses(matrix, recursive) || !refuses(matrix, mutual_left) || !refuses(matrix, indirect) { return 9 }
-    if wide_index(1.0) != 1.0 { return 11 }
-    if !refuses(matrix, wide_index) { return 12 }
-    if array_inout(3.0) != 12.0 { return 13 }
-    if !refuses(matrix, array_inout) { return 14 }
+    if recursive(3.0) != 3.0 || mutual_left(3.0) != 3.0 || indirect(3.0) != 3.0 {
+        return 8
+    }
+    if !refuses(matrix, recursive) || !refuses(matrix, mutual_left) || !refuses(matrix, indirect) {
+        return 9
+    }
+    if wide_index(1.0) != 1.0 {
+        return 11
+    }
+    if !refuses(matrix, wide_index) {
+        return 12
+    }
+    if array_inout(3.0) != 12.0 {
+        return 13
+    }
+    if !refuses(matrix, array_inout) {
+        return 14
+    }
     let factor = Float32(2.0)
     let captured = match matrix.map([factor] |value: Float32| value * factor) {
         Err(reason) => reason == .UnsupportedFunction,
-        Ok(value) => { value.release(); false },
+        Ok(value) => {
+            value.release()
+            false
+        },
     }
-    if !captured { return 10 }
+    if !captured {
+        return 10
+    }
     let empty_values: [Float32; 0] = []
     defer let empty = device.upload(empty_values.as_slice(), [UInt64.max, UInt64(0)]).unwrap()
     defer let empty_output = empty.map(identity).unwrap()
@@ -133,6 +233,15 @@ fn main() -> UInt8 {
         if original[i].to_bits() != values[i].to_bits() {
             return 7
         }
+    }
+    if !prepared_plans(device).unwrap() {
+        return 15
+    }
+    if !prepared_arena_failure(device).unwrap() {
+        return 16
+    }
+    if !prepared_different_devices(device).unwrap() {
+        return 17
     }
     0
 }

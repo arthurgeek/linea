@@ -7,7 +7,7 @@ fn main() -> UInt8 {
     }
     &tick()
     &tick()
-    let { step: _step, count: lent } = tick.into_captures()
+    let { step: _, count: lent } = tick.into_captures()
     let seen = *lent
     seen + count
 }

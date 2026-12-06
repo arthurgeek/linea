@@ -13,7 +13,7 @@ trait Lookup[I] {
     fn at(self: Self, i: I) -> Elem where carries(self, i)
 }
 
-fn _pass[C: Lookup[Swap[UInt8, Bool]] + Lookup[Pair[UInt8, Bool]]](sink v: C.Elem) -> C.Elem {
+pub fn pass[C: Lookup[Swap[UInt8, Bool]] + Lookup[Pair[UInt8, Bool]]](sink v: C.Elem) -> C.Elem {
     v
 }
 

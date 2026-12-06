@@ -28,7 +28,7 @@ impl Protocol for Other {
 }
 
 fn main() -> UInt8 {
-    let _liar: Liar = .{}
-    let _boss: Boss = .{}
+    let _: Liar = .{}
+    let _: Boss = .{}
     0
 }

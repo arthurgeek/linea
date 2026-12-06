@@ -3,13 +3,15 @@ trait Label {
 }
 
 default impl[T: Copyable] Label for T {
-    fn label(_self: T) -> UInt8 {
+    fn label(self: T) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 default impl[T: Integer] Label for T {
-    fn label(_self: T) -> UInt8 {
+    fn label(self: T) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

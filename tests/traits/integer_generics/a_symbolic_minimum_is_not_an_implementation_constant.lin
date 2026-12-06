@@ -1,8 +1,8 @@
-struct _Holder[T: Integer] {
+pub struct Holder[T: Integer] {
     value: T,
 }
 
-impl[T: Integer] _Holder[T] {
+impl[T: Integer] Holder[T] {
     pub let minimum: T = T.min
 }
 

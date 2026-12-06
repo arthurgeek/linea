@@ -12,7 +12,7 @@ fn main() -> UInt8 {
         1
     }
     var pending = storage.drain()
-    for _row in &pending {}
+    for _ in &pending {}
     pending.finish().unwrap()
     answer
 }

@@ -1,11 +1,11 @@
-struct _Board[I] {
+pub struct Board[I] {
     values: [UInt8; 128],
     key: I,
 }
 
-impl[I: Integer] Index[I] for _Board[I] via values
+impl[I: Integer] Index[I] for Board[I] via values
 
-impl[I: Integer + Ordered + Steppable] _Board[I] {
+impl[I: Integer + Ordered + Steppable] Board[I] {
     trav positions via values
 }
 

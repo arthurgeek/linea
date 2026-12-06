@@ -5,6 +5,6 @@ fn main() -> UInt8 {
     defer let device = gpu.Device.open().unwrap()
     let tensor = device.upload(values.as_slice(), [UInt64(1)]).unwrap()
     tensor.release()
-    let _dimensions = tensor.dimensions()
+    let _ = tensor.dimensions()
     0
 }

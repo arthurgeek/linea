@@ -30,7 +30,7 @@ its earlier addition. The packet must report the first lane's multiplication.
 
 The checked call still executes when its result is unused.
 
-  $ awk '/output\[i\] = compute/ { print "        let _discarded = compute(values[i])"; print "        output[i] = values[i]"; next } { print }' packed.lin > discarded.lin
+  $ awk '/output\[i\] = compute/ { print "        let _ = compute(values[i])"; print "        output[i] = values[i]"; next } { print }' packed.lin > discarded.lin
   $ if PATH="$PWD/no-vectorizers:$PATH" sh -c 'linea run --check-storage -O3 discarded.lin > discarded.out 2> discarded.err; exit "$?"' 2>/dev/null; then echo 'discarded call lost its failure'; exit 1; fi
   $ sed 's/discarded[.]lin/scalar.lin/g' discarded.err > normalized.err
   $ cmp scalar.err normalized.err

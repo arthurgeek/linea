@@ -17,7 +17,8 @@ trait Spend {
 }
 
 template impl Spend where reflect.target: struct {
-    fn spend(_self: Self) -> UInt8 {
+    fn spend(self: Self) -> UInt8 {
+        let _ = borrow self
         let t = Ticket.Seat(1)
         let go = || redeem(t)
         go()

@@ -44,7 +44,7 @@ fn main() -> UInt8 {
     }
     let else_returns = |x: UInt8| {
         let h = if x != 3 {
-            let _q = half(x)?
+            let _ = half(x)?
             7
         } else {
             return half(1 + 1)

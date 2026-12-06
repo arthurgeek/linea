@@ -1,7 +1,7 @@
 error[T-Mismatch]: expected `String[A]`, found `String[mem.SystemAllocator]`
-  --> tests/mem/a_system_string_in_a_generic_allocator_names_the_allocators.lin:12:9
+  --> tests/mem/a_system_string_in_a_generic_allocator_names_the_allocators.lin:13:9
    |
-12 |     .Ok(line)
+13 |     .Ok(line)
    |     --- expected because of what this variant carries
    |         ^^^^ expected `String[A]`, found `String[mem.SystemAllocator]`
    |

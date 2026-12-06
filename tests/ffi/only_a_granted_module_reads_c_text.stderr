@@ -4,10 +4,10 @@ error[M-Foreign]: `copy_bytes` is `std.ffi`'s, and only a module its root's mani
 10 |     text.copy_bytes(length: 4096).unwrap().release()
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ leave this to a module that is granted, which copies what C holds into an ordinary Linea value
 error[M-Foreign]: `length` is `std.ffi`'s, and only a module its root's manifest grants may use it
-  --> tests/ffi/only_a_granted_module_reads_c_text/main.lin:12:19
+  --> tests/ffi/only_a_granted_module_reads_c_text/main.lin:12:13
    |
-12 |     let _length = found.inner.text.length()
-   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^ leave this to a module that is granted, which copies what C holds into an ordinary Linea value
+12 |     let _ = found.inner.text.length()
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^ leave this to a module that is granted, which copies what C holds into an ordinary Linea value
 error[M-Foreign]: `to_owned` is `std.ffi`'s, and only a module its root's manifest grants may use it
   --> tests/ffi/only_a_granted_module_reads_c_text/main.lin:14:9
    |

@@ -3,7 +3,7 @@
 alias Step = fn(inout total: UInt8)
 
 fn main() -> UInt8 {
-    let _step: fn(inout total: UInt8) = 5
+    let _: fn(inout total: UInt8) = 5
     Step.call()
     0
 }

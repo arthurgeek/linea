@@ -29,15 +29,16 @@ module's own `main`, and refuses a module that declares none.
   [3]
 
 Discovery follows calls from a named module without a main, including a
-private root that instantiates a generic in an imported module. The
-concrete precondition is known only after that call is specialized.
+private root that instantiates a generic in an imported module. The private
+function refers to itself without calling itself. The concrete precondition
+is known only after the generic call is specialized.
 
   $ mkdir -p app/diagnostics app/relay app/limits
-  $ printf 'pub fn limited[let lanes: UInt64](_values: [UInt8; lanes]) -> UInt64 where requires(lanes <= 3) { lanes }\n' > app/limits/count.lin
+  $ printf 'pub fn limited[let lanes: UInt64](_: [UInt8; lanes]) -> UInt64 where requires(lanes <= 3) { lanes }\n' > app/limits/count.lin
   $ printf 'import limits\npub fn forward[let count: UInt64](values: [UInt8; count]) -> UInt64 { limits.limited[count](values) }\n' > app/relay/forward.lin
-  $ printf 'import relay\nfn _private() -> UInt64 { relay.forward[3]([1, 2, 3]) }\n' > app/diagnostics/check.lin
+  $ printf 'import relay\nfn private_answer() -> UInt64 {\n    let _ = private_answer\n    relay.forward[3]([1, 2, 3])\n}\n' > app/diagnostics/check.lin
   $ linea check app/diagnostics/check.lin
-  $ printf 'import relay\nfn _private() -> UInt64 { relay.forward[4]([1, 2, 3, 4]) }\n' > app/diagnostics/check.lin
+  $ printf 'import relay\nfn private_answer() -> UInt64 {\n    let _ = private_answer\n    relay.forward[4]([1, 2, 3, 4])\n}\n' > app/diagnostics/check.lin
   $ linea check app/diagnostics/check.lin > result.out 2> result.err; test "$?" -eq 1
   $ grep -Fq 'error[T-Precondition]' result.err
   $ grep -Fq 'app/relay/forward.lin' result.err

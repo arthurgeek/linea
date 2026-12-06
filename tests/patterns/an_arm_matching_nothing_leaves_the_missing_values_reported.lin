@@ -9,14 +9,14 @@ enum Mode {
     C,
 }
 
-fn _backwards(sink pair: (UInt8, Mode)) -> UInt8 {
+pub fn backwards(sink pair: (UInt8, Mode)) -> UInt8 {
     match pair {
         (0..=100, _) => 1,
         (255..=101, A) => 2,
     }
 }
 
-fn _outside(sink pair: (Digit, Mode)) -> UInt8 {
+pub fn outside(sink pair: (Digit, Mode)) -> UInt8 {
     match pair {
         (Digit(0..=9), A) => 1,
         (Digit(12), B) => 2,

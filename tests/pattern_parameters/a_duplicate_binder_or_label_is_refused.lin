@@ -15,7 +15,7 @@ fn labels(entry (a, b): (UInt8, UInt8), entry (c, d): (UInt8, UInt8)) -> UInt8 {
 }
 
 fn own(entry (entry, other): (UInt8, UInt8), pair: (UInt8, UInt8)) -> UInt8 {
-    entry + other + pair._0
+    entry + other + pair.0
 }
 
 fn main() -> UInt8 {

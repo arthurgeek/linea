@@ -15,7 +15,7 @@ fn main() -> UInt8 {
             panic("a fiber lost its inherited execution context")
         }
         let reserved = task.prepare(sink [] |sink child: Chan[End]| child.close()).unwrap()
-        let _unrun = reserved.cancel()
+        let _ = reserved.cancel()
         let child = task.start(sink [] |sink child: Chan[Send[UInt64, End]]| {
             child.send(42).close()
         }).unwrap()
@@ -38,7 +38,7 @@ fn main() -> UInt8 {
         let before_owner = task.current_carrier().unwrap()
         let owner = task.own(UInt64(3)).unwrap()
         let client = owner.client()
-        for _job in 0..2 {
+        for _ in 0..2 {
             let moved = client.call(|inout state: UInt64| {
                 let original = task.current_carrier().unwrap()
                 state += 2

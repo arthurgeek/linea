@@ -2,6 +2,6 @@
 // the line of its `match` took the brace that closes it, so the line below,
 // which writes no arm, is the next statement.
 fn main() -> UInt8 {
-    let _said = match 1 { 1 => "x }
+    let _ = match 1 { 1 => "x }
     nope
 }

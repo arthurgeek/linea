@@ -11,7 +11,7 @@ struct Box[T] {
 
 impl At[UInt8] for UInt8 {}
 
-fn accept[T: Ready](_value: T) -> UInt8 {
+fn accept[T: Ready](_: T) -> UInt8 {
     8
 }
 

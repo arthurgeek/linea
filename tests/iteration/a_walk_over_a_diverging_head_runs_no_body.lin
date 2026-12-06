@@ -2,6 +2,6 @@
 // without a sequence to take an element from.
 fn main() -> UInt8 {
     for item in return 7 {
-        let _copy = item
+        let _ = item
     }
 }

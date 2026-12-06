@@ -4,7 +4,7 @@ extern fn precondition_body() -> UInt64
 
 fn combine(first: UInt64, second: UInt64) -> UInt64
 where requires(first > second) {
-    let _body = precondition_body()
+    let _ = precondition_body()
     first + second
 }
 

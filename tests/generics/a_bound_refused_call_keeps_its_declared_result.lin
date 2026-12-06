@@ -7,11 +7,11 @@ struct Pair {
     right: UInt8,
 }
 
-fn label[T: Copyable](_value: T) -> Str {
+fn label[T: Copyable](_: T) -> Str {
     "pair"
 }
 
-fn width(_text: UInt8) -> UInt8 {
+fn width(_: UInt8) -> UInt8 {
     2
 }
 

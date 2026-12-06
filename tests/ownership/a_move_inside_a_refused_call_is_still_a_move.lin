@@ -14,6 +14,6 @@ fn redeem(sink ticket: Ticket) -> UInt8 {
 
 fn main() -> UInt8 {
     let ticket = Ticket.Seat(4)
-    let _found = lookup(redeem(ticket))
+    let _ = lookup(redeem(ticket))
     redeem(ticket)
 }

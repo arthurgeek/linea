@@ -40,7 +40,7 @@ fn main() -> UInt8 {
         match batch(3, false, factory) {
             Ok(_) => (),
             Err(failure) => {
-                let Unstarted { body: _body, reason: _ } = failure
+                let Unstarted { body: _, reason: _ } = failure
                 panic("batch unexpectedly refused")
             },
         }
@@ -61,7 +61,7 @@ fn main() -> UInt8 {
         },
         on: io.system(),
     ).unwrap()
-    let _unstarted = cancelled.cancel()
+    let _ = cancelled.cancel()
     if !work.balanced() {
         panic("batch leaked a task or lost/repeated rejected work")
     }

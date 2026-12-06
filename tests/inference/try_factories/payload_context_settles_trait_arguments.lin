@@ -5,7 +5,8 @@ trait Factory[T] {
 struct Builder {}
 
 impl Factory[UInt64] for Builder {
-    fn make(_self: Self) -> Result[UInt64, UInt8] {
+    fn make(self: Self) -> Result[UInt64, UInt8] {
+        let _ = borrow self
         .Ok(7)
     }
 }

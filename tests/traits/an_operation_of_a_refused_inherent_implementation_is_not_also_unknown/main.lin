@@ -6,7 +6,7 @@ import lib
 use lib.Counter
 
 impl Counter {
-    fn peek(_self: Self) -> UInt8 {
+    fn peek(_: Self) -> UInt8 {
         0
     }
 }

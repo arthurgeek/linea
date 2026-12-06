@@ -14,11 +14,11 @@ impl Layer for Trunk {
     type Inner = Leaf
 }
 
-fn leaf_first[J: Layer, I: Layer, T](_root: J) -> UInt8 where I.Inner == T, J.Inner == I {
+fn leaf_first[J: Layer, I: Layer, T](_: J) -> UInt8 where I.Inner == T, J.Inner == I {
     3
 }
 
-fn root_first[J: Layer, I: Layer, T](_root: J) -> UInt8 where J.Inner == I, I.Inner == T {
+fn root_first[J: Layer, I: Layer, T](_: J) -> UInt8 where J.Inner == I, I.Inner == T {
     3
 }
 

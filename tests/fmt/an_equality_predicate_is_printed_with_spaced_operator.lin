@@ -3,7 +3,7 @@
 fn last_second[L, R: Discardable, S: Sequence](sink pairs: S) -> Option[R] where S.Iter.Item==(L, R),L: Copyable,S.Iter: Discardable {
     var last: Option[R] = .None
     for pair in pairs {
-        let (_first, second) = pair
+        let (_, second) = pair
         last = .Some(second)
     }
     last

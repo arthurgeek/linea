@@ -21,7 +21,7 @@ trait _1 {
 }
 
 impl Cell {
-    pub fn _1[T](c: Cell, _t: T) -> UInt8 {
+    pub fn _1[T](c: Cell, _: T) -> UInt8 {
         c.v
     }
 }

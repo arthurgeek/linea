@@ -3,6 +3,6 @@
 fn main() -> UInt8 {
     var place: (UInt8, UInt8) = (1, 2)
     let read (a, b) = place
-    place._0 = 9
+    place.0 = 9
     a + b
 }

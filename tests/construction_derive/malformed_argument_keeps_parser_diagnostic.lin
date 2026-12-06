@@ -1,9 +1,11 @@
 trait Measure[A] {
-    fn measure(_self: Self, _context: A) -> UInt64
+    fn measure(self: Self, context: A) -> UInt64
 }
 
 template impl[A] Measure[A] {
-    fn measure(_self: Self, _context: A) -> UInt64 {
+    fn measure(self: Self, context: A) -> UInt64 {
+        let _ = borrow self
+        let _ = borrow context
         0
     }
 }
@@ -12,6 +14,6 @@ template impl[A] Measure[A] {
 struct Product {}
 
 fn main() -> UInt8 {
-    let _product: Product = .{}
+    let _: Product = .{}
     0
 }

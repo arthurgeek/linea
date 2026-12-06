@@ -1,4 +1,4 @@
 fn main() -> UInt8 {
-    let _x: Float64 = 2
+    let _: Float64 = 2
     0
 }

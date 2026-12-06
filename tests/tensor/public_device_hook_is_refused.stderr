@@ -1,10 +1,10 @@
-error[T-Impl]: `MapBody` declares no `_device_kernel`
-  --> tests/tensor/public_device_hook_is_refused.lin:16:8
+error[T-Impl]: `MapBody` declares no `admit_map`
+  --> tests/tensor/public_device_hook_is_refused.lin:17:8
    |
-16 |     fn _device_kernel(_self: Self) -> mem.GpuKernel {
-   |        ^^^^^^^^^^^^^^ declare it on the trait, or move it to an inherent `impl`
-error[T-Impl]: `BinaryBody` declares no `_device_kernel`
-  --> tests/tensor/public_device_hook_is_refused.lin:28:8
+17 |     fn admit_map(self: Self) -> mem.GpuKernel {
+   |        ^^^^^^^^^ declare it on the trait, or move it to an inherent `impl`
+error[T-Impl]: `BinaryBody` declares no `admit_binary`
+  --> tests/tensor/public_device_hook_is_refused.lin:31:8
    |
-28 |     fn _device_kernel(_self: Self) -> mem.GpuKernel {
-   |        ^^^^^^^^^^^^^^ declare it on the trait, or move it to an inherent `impl`
+31 |     fn admit_binary(self: Self) -> mem.GpuKernel {
+   |        ^^^^^^^^^^^^ declare it on the trait, or move it to an inherent `impl`

@@ -18,10 +18,10 @@ fn main() -> UInt8 {
     let after_chain = array_library.outer(qualified) + Float32(1.0)
     let left_qualified = array_library.independent(qualified, ordinary)
     let right_qualified = array_library.independent(ordinary, qualified)
-    let left_component = left_qualified._0 + Float32(1.0)
-    let right_component = left_qualified._1 + Float32(1.0)
-    let swapped_left_component = right_qualified._0 + Float32(1.0)
-    let swapped_right_component = right_qualified._1 + Float32(1.0)
+    let left_component = left_qualified.0 + Float32(1.0)
+    let right_component = left_qualified.1 + Float32(1.0)
+    let swapped_left_component = right_qualified.0 + Float32(1.0)
+    let swapped_right_component = right_qualified.1 + Float32(1.0)
     let plain_added = array_library.add(ordinary, ordinary)
     let left_added = array_library.add(qualified, ordinary)
     let right_added = array_library.add(ordinary, qualified)
@@ -56,16 +56,16 @@ fn main() -> UInt8 {
     if !raw_equal(after_chain, [Float32(11.0), 13.0, 15.0, 17.0]) {
         return 4
     }
-    if !raw_equal(left_qualified._0, [Float32(10.0), 12.0, 14.0, 16.0]) {
+    if !raw_equal(left_qualified.0, [Float32(10.0), 12.0, 14.0, 16.0]) {
         return 5
     }
-    if !raw_equal(left_qualified._1, [Float32(2.0), 4.0, 6.0, 8.0]) {
+    if !raw_equal(left_qualified.1, [Float32(2.0), 4.0, 6.0, 8.0]) {
         return 6
     }
-    if !raw_equal(right_qualified._0, [Float32(2.0), 4.0, 6.0, 8.0]) {
+    if !raw_equal(right_qualified.0, [Float32(2.0), 4.0, 6.0, 8.0]) {
         return 7
     }
-    if !raw_equal(right_qualified._1, [Float32(10.0), 12.0, 14.0, 16.0]) {
+    if !raw_equal(right_qualified.1, [Float32(10.0), 12.0, 14.0, 16.0]) {
         return 8
     }
     if !raw_equal(left_component, [Float32(11.0), 13.0, 15.0, 17.0]) {

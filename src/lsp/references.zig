@@ -692,7 +692,7 @@ test "qualified trait references are indexed with their declaration" {
         \\
         \\struct Item {}
         \\impl protocol.Marker for Item {}
-        \\fn accepts[T: protocol.Marker](_value: T) {}
+        \\fn accepts[T: protocol.Marker](_: T) {}
         \\
         \\fn main() -> UInt8 {
         \\    let item: Item = .{}
@@ -1027,7 +1027,7 @@ const derived_operation =
     \\}
     \\
     \\template impl Structural {
-    \\    fn value(_self: Self) -> UInt8 { 7 }
+    \\    fn value(self: Self) -> UInt8 { let _ = borrow self; 7 }
     \\}
     \\
     \\@derive(Structural)
@@ -1068,13 +1068,13 @@ pub const structural_derive_source =
     \\    fn value(self: Self) -> UInt8
     \\}
     \\template impl Plain {
-    \\    fn value(_self: Self) -> UInt8 { 1 }
+    \\    fn value(self: Self) -> UInt8 { let _ = borrow self; 1 }
     \\}
     \\@derive(Plain)
     \\struct Generated {}
     \\
     \\fn main() -> UInt8 {
-    \\    let _box: Box[UInt64] = .{ value = 1 }
+    \\    let _: Box[UInt64] = .{ value = 1 }
     \\    0
     \\}
     \\
@@ -1273,8 +1273,8 @@ const two_applications =
     \\}
     \\
     \\impl Measure for Crate[Bool] {
-    \\    fn of(_x: Self) -> UInt8 {
-    \\        2
+    \\    fn of(x: Self) -> UInt8 {
+    \\        let _ = borrow x; 2
     \\    }
     \\}
     \\
@@ -1297,7 +1297,7 @@ test "a trait operation supplied for two applications of one type is used at bot
 
     const signature = std.mem.indexOf(u8, two_applications, "fn of(x: Self) -> UInt8\n").? + 3;
     const first = std.mem.indexOf(u8, two_applications, "fn of(x: Self) -> UInt8 {").? + 3;
-    const second = std.mem.indexOf(u8, two_applications, "fn of(_x: Self) -> UInt8 {").? + 3;
+    const second = std.mem.lastIndexOf(u8, two_applications, "fn of(x: Self) -> UInt8 {").? + 3;
     const dotted = std.mem.indexOf(u8, two_applications, "a.of()").? + 2;
     const other = std.mem.indexOf(u8, two_applications, "w.of()").? + 2;
 

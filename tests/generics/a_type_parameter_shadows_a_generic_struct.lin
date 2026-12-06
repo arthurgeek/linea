@@ -14,6 +14,6 @@ struct S[Other] {
 
 fn main() -> UInt8 {
     let s: S[UInt8] = .{ v = .{ inner = 4 } }
-    let _o: Other[UInt8] = .{ inner = 1 }
+    let _: Other[UInt8] = .{ inner = 1 }
     s.v.inner - 4
 }

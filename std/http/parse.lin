@@ -210,7 +210,7 @@ test "a read timeout answers 408" {
     let unstarted = Fragments { bytes = "".as_bytes(), position = 0, step = 4, failure = .Some(copy(timeout)) }
     var queued_reader = io.BufferedReader.open_in(arena.handle(), capacity: 16, reader: unstarted).unwrap()
     let queued_outcome = read_request(&queued_reader, arena.handle(), Limits.default())
-    let _unstarted = queued_reader.abandon()
+    let _ = queued_reader.abandon()
     let queued_error = match queued_outcome {
         Ok(_) => return testing.assert(false, "an unread request that timed out was accepted"),
         Err(error) => error,
@@ -221,7 +221,7 @@ test "a read timeout answers 408" {
     let source = Fragments { bytes = input.as_bytes(), position = 0, step = 4, failure = .Some(copy(timeout)) }
     var reader = io.BufferedReader.open_in(arena.handle(), capacity: 16, reader: source).unwrap()
     let outcome = read_request(&reader, arena.handle(), Limits.default())
-    let _source = reader.abandon()
+    let _ = reader.abandon()
     let error = match outcome {
         Ok(_) => return testing.assert(false, "a request that timed out was accepted"),
         Err(error) => error,
@@ -395,7 +395,7 @@ fn read_status_line[R: io.Reader, A: Allocator](inout reader: io.BufferedReader[
         }
         return .Err(.Status(.BadRequest))
     }
-    let (digits, _reason) = rest.split_once(" ") else {
+    let (digits, _) = rest.split_once(" ") else {
         (rest, "")
     }
     if digits.length() != 3 {
@@ -420,7 +420,7 @@ fn status_line_of(input: Str, step: UInt64) -> Result[StatusLine, RequestError] 
     let source = Fragments { bytes = input.as_bytes(), position = 0, step, failure = .None }
     var reader = io.BufferedReader.open(capacity: 16, reader: source).unwrap()
     let outcome = read_status_line(&reader, 64)
-    let _source = reader.abandon()
+    let _ = reader.abandon()
     outcome
 }
 
@@ -607,7 +607,7 @@ fn read_body[R: io.Reader, A: Allocator](inout reader: io.BufferedReader[R, A], 
             Input(failure) => input_failure(failure),
             Limit => .Status(.ContentTooLarge),
             Ended(_) => .Status(.BadRequest),
-            Allocation(_reason) => .Status(.InternalServerError),
+            Allocation(_) => .Status(.InternalServerError),
             RecoveryRequired => .Status(.InternalServerError),
             InvalidProgress => .Status(.InternalServerError),
         }),
@@ -620,8 +620,8 @@ fn line_failure[E: Into[io.IoError]](sink error: io.LineError[E], limit_status: 
     match error {
         Input(failure) => input_failure(failure),
         Limit => .Status(copy(limit_status)),
-        Allocation(_reason) => .Status(.InternalServerError),
-        Encoding(_problem) => .Status(.InternalServerError),
+        Allocation(_) => .Status(.InternalServerError),
+        Encoding(_) => .Status(.InternalServerError),
         RecoveryRequired => .Status(.InternalServerError),
         ResumeUnavailable => .Status(.InternalServerError),
         InvalidProgress => .Status(.InternalServerError),
@@ -795,7 +795,7 @@ fn read_in_steps[P: Allocator](memory: mem.Handle[P], sink bytes: mem.Slice[UInt
     let source = Fragments { bytes = bytes, position = 0, step = step, failure = .None }
     var reader = io.BufferedReader.open_in(memory, capacity: 16, reader: source).unwrap()
     let outcome = read_request(&reader, memory, limits)
-    let _source = reader.abandon()
+    let _ = reader.abandon()
     outcome
 }
 
@@ -817,7 +817,7 @@ test "a head is read without waiting for its body" {
     let source = Fragments { bytes = input.as_bytes(), position = 0, step = 7, failure = .None }
     var reader = io.BufferedReader.open(capacity: 16, reader: source).unwrap()
     let head = read_request_head(&reader, arena.handle(), Limits.default()).unwrap()
-    let _source = reader.abandon()
+    let _ = reader.abandon()
     testing.assert_eq(head.length, Option.Some(UInt64(5000)), "head parsing read the body")?
     .Ok(())
 }

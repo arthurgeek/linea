@@ -697,7 +697,7 @@ fn read_whole_response(input: Str, step: UInt64, bodiless_request: Bool = false)
     let source = Fragments { bytes = input.as_bytes(), position = 0, step, failure = .None }
     var reader = io.BufferedReader.open(capacity: 16, reader: source).unwrap()
     let outcome = read_head_and_body(&reader, bodiless_request)
-    let _source = reader.abandon()
+    let _ = reader.abandon()
     outcome
 }
 
@@ -1434,7 +1434,7 @@ impl[A: Allocator] Client[A] {
             match self.allocator.acquire(read_chunk_bytes) {
                 Ok(chunk) => {
                     var buffer = chunk
-                    let _drained = drain_body(&reading, &buffer, self.limits.drain_bytes)
+                    match drain_body(&reading, &buffer, self.limits.drain_bytes) { _ => {} }
                     buffer.release()
                 },
                 Err(_) => {},
@@ -1745,7 +1745,7 @@ impl[A: Allocator] Client[A] {
 
 impl[A: Allocator] Release for Client[A] {
     fn release(sink self: Self) {
-        let _closed = self.close()
+        match self.close() { _ => {} }
     }
 }
 
@@ -2038,7 +2038,7 @@ fn asked_while_serving(connections: UInt64, ask: fn(port: UInt16) -> String, ser
         },
     ).unwrap().start()
     let limits = Limits { connections = .Some(connections), idle_timeout_ms = server_idle_ms, ..Limits.default() }
-    let _served = serve(listener, client_test_router, limits: limits, policy: .Sequential)
+    match serve(listener, client_test_router, limits: limits, policy: .Sequential) { _ => {} }
     let (answer, done) = asking.recv()
     done.close()
     answer
@@ -2066,7 +2066,7 @@ fn asked_while_serving_securely(connections: UInt64, ask: fn(port: UInt16) -> St
     ).unwrap().start()
     let config = tls.ServerConfig.open(test_server_chain, test_server_key).unwrap()
     let limits = Limits { connections = .Some(connections), idle_timeout_ms = 2000, ..Limits.default() }
-    let _served = serve(listener, client_test_router, limits: limits, policy: .Sequential, tls: .Some(borrow config))
+    match serve(listener, client_test_router, limits: limits, policy: .Sequential, tls: .Some(borrow config)) { _ => {} }
     config.close()
     let (answer, done) = asking.recv()
     done.close()
@@ -2095,11 +2095,11 @@ fn asked_while_serving_both(plain_connections: UInt64, secure_connections: UInt6
     ).unwrap().start()
     let config = tls.ServerConfig.open(test_server_chain, test_server_key).unwrap()
     let limits = Limits { connections = .Some(secure_connections), idle_timeout_ms = 2000, ..Limits.default() }
-    let _served = serve(secure, client_test_router, limits: limits, policy: .Sequential, tls: .Some(borrow config))
+    match serve(secure, client_test_router, limits: limits, policy: .Sequential, tls: .Some(borrow config)) { _ => {} }
     config.close()
     let (answer, done) = asking.recv()
     done.close()
-    let (_plain_served, finished) = serving_plain.recv()
+    let (_, finished) = serving_plain.recv()
     finished.close()
     answer
 }
@@ -2129,11 +2129,11 @@ fn asked_while_serving_raw_tls(ask: fn(port: UInt16) -> String) -> String {
     config.close()
     var stream = opened.unwrap()
     defer var buffer = mem.system().acquire(1024).unwrap()
-    let _heard = &stream.read_some(&buffer, offset: 0, count: 1024)
-    let _sent = io.write_all(&stream, answer_with_extra.as_bytes())
+    match &stream.read_some(&buffer, offset: 0, count: 1024) { _ => {} }
+    match io.write_all(&stream, answer_with_extra.as_bytes()) { _ => {} }
     let (answer, done) = asking.recv()
     done.close()
-    let _closed = stream.close()
+    match stream.close() { _ => {} }
     answer
 }
 
@@ -2148,10 +2148,10 @@ fn asked_while_dribbling(ask: fn(port: UInt16) -> String) -> String {
             me.send(ask(port)).close()
         },
     ).unwrap().start()
-    var handler = |sink connection: net.Connection, _peer: net.Address| {
+    var handler = |sink connection: net.Connection, _: net.Address| {
         dribble_body(connection)
     }
-    let _served = net.serve(listener, &handler, connections: .Some(1))
+    match net.serve(listener, &handler, connections: .Some(1)) { _ => {} }
     let (answer, done) = asking.recv()
     done.close()
     answer
@@ -2191,10 +2191,10 @@ fn asked_while_recording(ask: fn(port: UInt16) -> String) -> String {
             me.send(ask(port)).close()
         },
     ).unwrap().start()
-    var handler = [port] |sink connection: net.Connection, _peer: net.Address| {
+    var handler = [port] |sink connection: net.Connection, _: net.Address| {
         echo_chunked_request(connection, port)
     }
-    let _served = net.serve(listener, &handler, connections: .Some(1))
+    match net.serve(listener, &handler, connections: .Some(1)) { _ => {} }
     let (answer, done) = asking.recv()
     done.close()
     answer
@@ -2234,7 +2234,7 @@ fn echo_chunked_request(sink connection: net.Connection, port: UInt16) {
     seen.release()
     var connection = reader.abandon()
     let head = fmt.render_owned("HTTP/1.1 200 OK\r\nContent-Length: {answered.length()}\r\nConnection: close\r\n\r\n").unwrap()
-    let _sent = io.write_all(&connection, head.as_bytes()).is_ok() && io.write_all(&connection, answered.as_bytes()).is_ok()
+    let _ = io.write_all(&connection, head.as_bytes()).is_ok() && io.write_all(&connection, answered.as_bytes()).is_ok()
     head.release()
     answered.release()
     connection.release()
@@ -2256,15 +2256,18 @@ fn client_test_router() -> Router[()] {
     router
 }
 
-fn say_hello[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn say_hello[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     text(request, "hello")
 }
 
-fn say_moved[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn say_moved[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     redirect(request, .Found, "/hello")
 }
 
-fn say_circle[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn say_circle[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     redirect(request, .Found, "/circle")
 }
 
@@ -2273,11 +2276,13 @@ fn say_echo[P: Allocator](inout _: (), request: Request[P], inout body: RequestB
     text(request, said)
 }
 
-fn say_bounce[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn say_bounce[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     redirect(request, .Found, request.query().unwrap_or("/"))
 }
 
-fn say_auth[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn say_auth[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     text(
         request,
         if request.header("Authorization").is_some() {
@@ -2288,7 +2293,8 @@ fn say_auth[P: Allocator](inout _: (), request: Request[P], inout _body: Request
     )
 }
 
-fn say_long[P: Allocator](inout _: (), request: Request[P], inout _body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(_body), retains(_body: _body) {
+fn say_long[P: Allocator](inout _: (), request: Request[P], inout body: RequestBody[P]) -> Result[Response[P], Error[P]] where carries(request), borrows(body), retains(body: body) {
+    let _ = borrow body
     text(request, "a body longer than the bound its reader gives")
 }
 

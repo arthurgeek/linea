@@ -20,18 +20,21 @@ struct Desk[L: Ledger] {
     drawer: Drawer[L],
 }
 
-fn _tally[L: Ledger + Discardable](sink _desk: Desk[L]) -> UInt8
+pub fn tally[L: Ledger + Discardable](sink desk: Desk[L]) -> UInt8
 where L.Entry: Discardable {
+    let _ = borrow desk
     1
 }
 
-fn _close[K: Ledger](sink _desk: Desk[K]) -> UInt8
+pub fn close[K: Ledger](sink desk: Desk[K]) -> UInt8
 where K.Entry: Discardable {
+    let _ = borrow desk
     2
 }
 
-fn _count[J: Ledger + Discardable](sink _desk: Desk[J]) -> UInt8
+pub fn count[J: Ledger + Discardable](sink desk: Desk[J]) -> UInt8
 where J.Entry: Discardable {
+    let _ = borrow desk
     3
 }
 

@@ -9,6 +9,7 @@ struct Point {
 fn main() -> UInt8 {
     let point: Point = .{ x = 1 }
     var out: UInt8 = 0
-    let _written = point.fmt(&out)
+    let written = point.fmt(&out)
+    let _ = borrow written
     out
 }

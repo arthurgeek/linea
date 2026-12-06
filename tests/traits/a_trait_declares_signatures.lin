@@ -3,9 +3,8 @@
 // declaration form the grammar did not otherwise have.
 //
 // Several of them, because a trait with one signature says nothing about
-// whether the list is a list. Written `_Measure` because nothing here names
-// it: a bound is what names a trait, and a bound naming one is its own case.
-trait _Measure {
+// whether the list is a list. A bound naming a trait is its own case.
+pub trait Measure {
     fn of(x: Self) -> UInt8
 
     fn scaled(x: Self, by: UInt8) -> UInt8

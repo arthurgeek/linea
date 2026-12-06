@@ -34,6 +34,6 @@ fn main() -> UInt8 {
     var h: Handle = .{ id = 1 }
     let t: Tag = .{ at = 2 }
     let n: UInt8 = Render.draw(t, &h)
-    let Handle { id: _k } = h
+    let Handle { id: _ } = h
     n
 }

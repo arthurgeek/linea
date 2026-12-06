@@ -7,23 +7,23 @@ struct Pair {
     right: UInt8,
 }
 
-fn count[T: Copyable](_value: T) -> UInt8 {
+fn count[T: Copyable](_: T) -> UInt8 {
     2
 }
 
-fn label[T: Copyable](_value: T) -> Str {
+fn label[T: Copyable](_: T) -> Str {
     "pair"
 }
 
 fn main() -> UInt8 {
     let first: Pair = .{ left = 1, right = 2 }
-    for _step in count(first) {}
+    for _ in count(first) {}
     let second: Pair = .{ left = 3, right = 4 }
     let name = label(second)
     name.shout()
     let third: Pair = .{ left = 5, right = 6 }
     let total: UInt8 = count(third)
-    for _step in total {}
+    for _ in total {}
     let fourth: Pair = .{ left = 7, right = 8 }
     var renamed = label(fourth)
     renamed = "other"

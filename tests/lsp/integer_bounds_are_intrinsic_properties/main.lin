@@ -1,8 +1,8 @@
-fn upper[T: Integer](_witness: T) -> T {
+fn upper[T: Integer](_: T) -> T {
     T.max
 }
 
-fn lower[T: Integer](_witness: T) -> T {
+fn lower[T: Integer](_: T) -> T {
     T.min
 }
 

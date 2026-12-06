@@ -16,7 +16,8 @@ const Program = @import("../syntax/program.zig").Program;
 const Documents = @import("documents.zig").Documents;
 const loader = @import("../driver/loader.zig");
 
-/// Iterates over non-library source files eligible for diagnostic publication.
+/// Iterates over source files eligible for diagnostic publication. The
+/// bundled standard library is excluded when it is loaded as a dependency.
 /// Scans the program's modules and files once, using two indexes and no list.
 pub const Files = struct {
     program: *const Program,
@@ -26,7 +27,7 @@ pub const Files = struct {
     pub fn next(self: *Files) ?FileId {
         while (self.module < self.program.modules.len) {
             const m = self.program.modules[self.module];
-            if (m.library or self.file == m.files.len) {
+            if (m.root == .standard or self.file == m.files.len) {
                 self.module += 1;
                 self.file = 0;
                 continue;
@@ -283,6 +284,27 @@ test "a diagnostic is published as the rule, the range and the labels it carries
     try testing.expectEqual(@as(u32, 1), first.range.start.line);
     try testing.expectEqual(@as(u32, 19), first.range.start.character);
     try testing.expectEqual(@as(u32, 23), first.range.end.character);
+}
+
+test "the owning standard library publishes unused internal declarations" {
+    const gpa = testing.allocator;
+    var messages = std.heap.ArenaAllocator.init(gpa);
+    defer messages.deinit();
+
+    var checked = try analysis_mod.of(gpa, gpa, test_library.get(), &.{
+        .{ .path = "std/linea.json", .text = "{ \"kind\": \"library\", \"name\": \"std\" }" },
+        .{ .path = "std/std.lin", .text = "pub fn root_value() -> UInt8 { 0 }\n" },
+        .{ .path = "std/utility/utility.lin", .text = "internal fn unused_value() -> UInt8 { 0 }\n" },
+    }, "std");
+    defer checked.deinit();
+
+    const file = checked.fileNamed("std/utility/utility.lin") orelse return error.TestUnexpectedResult;
+    const publication = try Publication.init(messages.allocator(), &checked);
+    const published = try publication.forFile(messages.allocator(), file, .@"utf-16");
+
+    try testing.expectEqual(@as(usize, 1), published.len);
+    try testing.expectEqualStrings("N-Unused", published[0].code.?.string);
+    try testing.expectEqual(lsp.types.Diagnostic.Severity.Error, published[0].severity.?);
 }
 
 test "a position counts UTF-16 code units, not bytes" {

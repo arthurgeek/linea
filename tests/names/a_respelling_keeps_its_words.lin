@@ -18,7 +18,7 @@ fn XMLHttpRequest() -> UInt8 {
     1
 }
 
-fn pick[self](_value: self) -> UInt8 {
+fn pick[self](_: self) -> UInt8 {
     0
 }
 
@@ -41,8 +41,8 @@ enum Wrap[held] {
 }
 
 fn main() -> UInt8 {
-    let _arch = Arch.x86_64
-    let _missing = Arch.not_found
-    let _wrapped: Wrap[UInt8] = .Empty
+    let _ = Arch.x86_64
+    let _ = Arch.not_found
+    let _: Wrap[UInt8] = .Empty
     IPv4Addr() + XMLHttpRequest() + pick(true) + limit() + LIMIT + Text() - 11
 }

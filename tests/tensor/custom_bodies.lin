@@ -8,7 +8,8 @@ struct Twice {}
 impl MapBody for Twice {
     type Element = Float32
 
-    fn call(_self: Self, value: Float32) -> Float32 {
+    fn call(self: Self, value: Float32) -> Float32 {
+        let _ = borrow self
         value * 2.0
     }
 }
@@ -18,7 +19,8 @@ struct Add {}
 impl BinaryBody for Add {
     type Element = Float32
 
-    fn call(_self: Self, left: Float32, right: Float32) -> Float32 {
+    fn call(self: Self, left: Float32, right: Float32) -> Float32 {
+        let _ = borrow self
         left + right
     }
 }

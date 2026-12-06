@@ -1,4 +1,4 @@
-fn pair[F](_callback: F, value: UInt8) -> UInt8 {
+fn pair[F](_: F, value: UInt8) -> UInt8 {
     value
 }
 

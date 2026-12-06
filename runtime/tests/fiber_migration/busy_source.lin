@@ -31,11 +31,11 @@ fn main() -> UInt8 {
     let running_worker = task.prepare(worker, on: execution).unwrap().start()
     // Reserve and cancel the other placements, so the busy task starts on the
     // worker's original carrier. No other application task runs on the thieves.
-    for _index in 0..3 {
+    for _ in 0..3 {
         let unused = task.prepare(sink [] |sink me: Chan[End]| {
             me.close()
         }, on: execution).unwrap()
-        let _body = unused.cancel()
+        let _ = unused.cancel()
     }
     var busy_entries = UInt64(0)
     var iterations = UInt64(0)

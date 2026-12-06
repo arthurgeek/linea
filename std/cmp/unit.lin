@@ -1,7 +1,9 @@
 import std.testing
 
 impl Equatable for () {
-    fn equals(_self: (), _other: ()) -> Bool {
+    fn equals(self: (), other: ()) -> Bool {
+        let _ = borrow self
+        let _ = borrow other
         true
     }
 }

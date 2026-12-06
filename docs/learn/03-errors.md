@@ -1292,7 +1292,7 @@ fn book(
 ) -> Result[(), mem.Oom] {
     // Booking a room again replaces its entry and hands back the earlier one,
     // which `book` drops.
-    let _earlier = &bookings.insert(room, nights).settled()?
+    let _ = &bookings.insert(room, nights).settled()?
     .Ok(())
 }
 
@@ -1325,10 +1325,10 @@ owned value and `mem.Oom` has no conversion from it, so the program is refused:
 <!-- guide: unchecked the error an edit of the program above produces -->
 ```
 error[T-TryAnswer]: this `?` may fail with `collections.InsertFailure[UInt64, UInt64]`, and no `From[collections.InsertFailure[UInt64, UInt64]] for mem.Oom` implementation converts it to the function's error type
-  --> bookings_unsettled.lin:15:20
+  --> bookings_unsettled.lin:15:13
    |
-15 |     let _earlier = &bookings.insert(room, nights)?
-   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `?` converts what an error says through `From`, and this failure also holds a value it would give up
+15 |     let _ = &bookings.insert(room, nights)?
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `?` converts what an error says through `From`, and this failure also holds a value it would give up
    |
    = help: call `.settled()` before `?`: it releases what `collections.InsertFailure[UInt64, UInt64]` hands back and keeps its reason, `mem.Oom`
 ```
@@ -1369,7 +1369,7 @@ fn book(
     if room < 100 {
         return .Err(.NoSuchRoom)
     }
-    let _earlier = &bookings.insert(room, nights).settled()?
+    let _ = &bookings.insert(room, nights).settled()?
     .Ok(())
 }
 
@@ -1399,10 +1399,10 @@ Without `settled()`, `?` has no conversion from the whole failure to
 <!-- guide: unchecked the error an edit of the program above produces -->
 ```
 error[T-TryAnswer]: this `?` may fail with `collections.InsertFailure[UInt64, UInt64]`, and no `From[collections.InsertFailure[UInt64, UInt64]] for BookingError` implementation converts it to the function's error type
-  --> bookings_unsettled.lin:23:20
+  --> bookings_unsettled.lin:23:13
    |
-23 |     let _earlier = &bookings.insert(room, nights)?
-   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `?` converts what an error says through `From`, and this failure also holds a value it would give up
+23 |     let _ = &bookings.insert(room, nights)?
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `?` converts what an error says through `From`, and this failure also holds a value it would give up
    |
    = help: call `.settled()` before `?`: it releases what `collections.InsertFailure[UInt64, UInt64]` hands back and keeps its reason, `mem.Oom`
 ```

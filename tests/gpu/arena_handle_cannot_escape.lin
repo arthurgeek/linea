@@ -7,6 +7,6 @@ fn escape(device: gpu.Device) -> gpu.ArenaHandle {
 
 fn main() -> UInt8 {
     defer let device = gpu.Device.open().unwrap()
-    let _handle = escape(device)
+    let _ = escape(device)
     0
 }

@@ -1462,7 +1462,7 @@ fn remove_and_report(path: Str) -> Result[(), io.IoError] {
 
 fn main() -> Result[UInt8, io.IoError] {
     let draft = fs.Path.from_str("draft.txt").unwrap()
-    let _written = fs.write_file(draft, "first draft".as_bytes(), .Replace) else |_| {
+    let _ = fs.write_file(draft, "first draft".as_bytes(), .Replace) else |_| {
         return .Ok(1)
     }
     remove_and_report("draft.txt")?
@@ -1623,7 +1623,7 @@ impl Database {
         let code = sqlite3_prepare_v2(self.handle, ffi.bytes(sql), Int32(sql.length()), &address, 0)
         if code != ok {
             if address != 0 {
-                let _finalized = sqlite3_finalize(StatementHandle(address))
+                let _ = sqlite3_finalize(StatementHandle(address))
             }
             return .Err(.{ code = code })
         }
@@ -1632,7 +1632,7 @@ impl Database {
 
     pub fn close(sink self: Self) {
         let Database { handle: handle } = self
-        let _closed = sqlite3_close_v2(handle)
+        let _ = sqlite3_close_v2(handle)
     }
 }
 
@@ -1675,7 +1675,7 @@ impl Statement {
 
     pub fn finish(sink self: Self) {
         let Statement { handle: handle, database: _ } = self
-        let _finalized = sqlite3_finalize(handle)
+        let _ = sqlite3_finalize(handle)
     }
 }
 
@@ -1697,14 +1697,14 @@ use sqlite.Error
 
 fn run(database: Database, sql: Str) -> Result[(), Error] {
     defer var statement = database.prepare(sql)?
-    let _row = &statement.step()?
+    let _ = &statement.step()?
     .Ok(())
 }
 
 fn add(database: Database, name: Str) -> Result[(), Error] {
     defer var insert = database.prepare("INSERT INTO guests VALUES (?1)")?
     &insert.bind_text(1, name)?
-    let _row = &insert.step()?
+    let _ = &insert.step()?
     .Ok(())
 }
 
@@ -1712,13 +1712,13 @@ fn main() -> Result[UInt8, io.IoError] {
     defer var database = Database.open(":memory:") else |_| {
         return .Ok(1)
     }
-    let _created = run(database, "CREATE TABLE guests (name TEXT)") else |_| {
+    let _ = run(database, "CREATE TABLE guests (name TEXT)") else |_| {
         return .Ok(2)
     }
-    let _first = add(database, "Grace") else |_| {
+    let _ = add(database, "Grace") else |_| {
         return .Ok(3)
     }
-    let _second = add(database, "Ada") else |_| {
+    let _ = add(database, "Ada") else |_| {
         return .Ok(4)
     }
     defer var names = database.prepare("SELECT name FROM guests ORDER BY name") else |_| {
@@ -1948,9 +1948,9 @@ pub fn sum_past(limit: Int64) -> (Int64, Int32) {
 // A lambda that captures nothing is one fixed function, so C can call it too.
 pub fn count_squares(count: Int32) -> Int64 {
     var tally = Tally { total = 0, limit = 1000000 }
-    let _visited = squares_visit(
+    let _ = squares_visit(
         count,
-        |inout counted: Tally, _square: Int32| -> Int32 {
+        |inout counted: Tally, _: Int32| -> Int32 {
             counted.total += 1
             0
         },
@@ -2090,20 +2090,20 @@ fn collect(inout rows: Rows, count: Int32, values: ffi.CTextList, names: ffi.CTe
     for column in 0..columns {
         match names.get(column, count: columns).to_owned() {
             Ok(text) => {
-                let _appended = &rows.lines.append(text.view())
+                match &rows.lines.append(text.view()) { _ => () }
                 text.release()
             },
             Err(_) => {},
         }
-        let _equals = &rows.lines.append("=")
+        match &rows.lines.append("=") { _ => () }
         match values.get(column, count: columns).to_owned() {
             Ok(text) => {
-                let _appended = &rows.lines.append(text.view())
+                match &rows.lines.append(text.view()) { _ => () }
                 text.release()
             },
             Err(_) => {},
         }
-        let _space = &rows.lines.append(if column + 1 == columns { "\n" } else { " " })
+        match &rows.lines.append(if column + 1 == columns { "\n" } else { " " }) { _ => () }
     }
     0
 }
@@ -2150,7 +2150,7 @@ impl Database {
 
     pub fn close(sink self: Self) {
         let Database { handle: handle } = self
-        let _closed = sqlite3_close_v2(handle)
+        let _ = sqlite3_close_v2(handle)
     }
 }
 ```

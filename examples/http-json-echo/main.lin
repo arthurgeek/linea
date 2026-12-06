@@ -163,13 +163,15 @@ struct Stats {
 
 // `stats` reads the count `echo` keeps in the shared state. The call answers
 // the count, a copy the owning task hands back.
-fn stats(inout ctx: Ctx, request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn stats(inout ctx: Ctx, request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     let echoed = ctx.app.call(|inout app: App| app.echoed)
     http.json(request, Stats { echoed })
 }
 
 // `health` does not use the state, so it does not ask for it.
-fn health(request: http.Request, inout _incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(_incoming), retains(_incoming: _incoming) {
+fn health(request: http.Request, inout incoming: http.RequestBody) -> Result[http.Response, http.Error] where carries(request), borrows(incoming), retains(incoming: incoming) {
+    let _ = borrow incoming
     http.text(request, "ok")
 }
 

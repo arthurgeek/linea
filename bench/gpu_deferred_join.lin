@@ -1,0 +1,100 @@
+import std.bench
+import std.gpu
+import std.io
+import std.mem
+import std.time
+
+fn shift(value: Float32) -> Float32 {
+    value + 1.0
+}
+
+fn double(value: Float32) -> Float32 {
+    value * 2.0
+}
+
+fn encode(value: Float32) -> UInt32 {
+    value.to_bits()
+}
+
+fn left_input(row: UInt64, k: UInt64) -> UInt64 {
+    row % 3 + k % 5
+}
+
+fn right_input(k: UInt64, column: UInt64) -> UInt64 {
+    k % 5 + column % 7
+}
+
+fn reference_bits(row: UInt64, inner: UInt64, column: UInt64) -> UInt32 {
+    var sum = UInt64(0)
+    for k in UInt64(0)..inner {
+        let left = 2 * (left_input(row, k) + 1)
+        let right = 2 * (right_input(k, column) + 1)
+        sum += left * right
+    }
+    Float32(sum + 1).to_bits()
+}
+
+fn compare(device: gpu.Device, rows: UInt64, inner: UInt64, columns: UInt64) -> Result[Bool, gpu.GpuError] {
+    defer let lhs = mem.Vec.from_fn(rows * inner, [inner] |i| Float32(left_input(i / inner, i % inner))).unwrap()
+    defer let rhs = mem.Vec.from_fn(inner * columns, [columns] |i| Float32(right_input(i / columns, i % columns))).unwrap()
+    defer let left = device.upload(lhs.as_slice(), [rows, inner])?
+    defer let right = device.upload(rhs.as_slice(), [inner, columns])?
+    // The inputs repeat across three row classes and seven column classes.
+    // All products and sums fit exactly in Float32 for these shapes.
+    defer let expected = mem.Vec.from_fn(21, [inner] |i| reference_bits(i / 7, inner, i % 7)).unwrap()
+    let schedule = bench.Schedule.new(warmups: 32, repetitions: 1, samples: 21, cases: 3).unwrap()
+    for round in UInt64(0)..schedule.rounds() {
+        for turn in UInt64(0)..schedule.cases() {
+            let mode = schedule.case_at(round, turn).unwrap()
+            let start = time.Instant.now()
+            defer let result = match mode {
+                0 => {
+                    defer let left_stage = gpu.map(left, shift)?
+                    defer let right_stage = gpu.map(right, shift)?
+                    defer let left_mapped = gpu.map(left_stage, double)?
+                    defer let right_mapped = gpu.map(right_stage, double)?
+                    defer let product = gpu.matmul_map(left_mapped, right_mapped, shift)?
+                    gpu.map(product, encode)?
+                },
+                1 => {
+                    defer let first = gpu.submit_map(left, shift)?.then_map(double)?
+                    let second = gpu.submit_map(right, shift)?.then_map(double)?
+                    gpu.matmul_pending(first, second, shift)?.then_map(encode)?.wait()?
+                },
+                _ => {
+                    defer let first = gpu.prepare_map(left, shift)?.then_map(double)?
+                    let second = gpu.prepare_map(right, shift)?.then_map(double)?
+                    gpu.matmul_deferred(first, second, shift)?.then_map(encode)?.submit()?.wait()?
+                },
+            }
+            let nanoseconds = start.elapsed().nanoseconds()
+            if result.dimensions() != [rows, columns] {
+                return .Ok(false)
+            }
+            defer let received = gpu.download(result)?
+            if received.length() != rows * columns {
+                return .Ok(false)
+            }
+            for i in UInt64(0)..received.length() {
+                let row = (i / columns) % 3
+                let column = i % columns % 7
+                if received[i] != expected[row * 7 + column] {
+                    return .Ok(false)
+                }
+            }
+            if schedule.sample_index(round).is_some() {
+                io.println("{rows},{inner},{columns},{mode},{round},{nanoseconds}").unwrap()
+            }
+        }
+    }
+    .Ok(true)
+}
+
+fn main() -> Result[UInt8, gpu.GpuError] {
+    defer let device = gpu.Device.open()?
+    io.println("rows,inner,columns,path,trial,nanoseconds").unwrap()
+    if !compare(device, 16, 7, 32)? || !compare(device, 128, 128, 128)? || !compare(device, 512, 512, 528)? {
+        return .Ok(1)
+    }
+    .Ok(0)
+}

@@ -17,7 +17,8 @@ pub trait Close: Release {
 impl Close for Descriptor {
     type CloseError = Never
 
-    fn close(sink _self: Self) -> Result[(), Never] where carries() {
+    fn close(sink self: Self) -> Result[(), Never] where carries() {
+        let _ = borrow self
         .Ok(())
     }
 }

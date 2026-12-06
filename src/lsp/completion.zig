@@ -2350,7 +2350,7 @@ test "a point in a body is offered what the chain makes visible there" {
 test "a length parameter in the editor is completed in its function" {
     const gpa = testing.allocator;
     const text =
-        \\fn count[let width: UInt64](_items: [Bool; width]) -> UInt64 {
+        \\fn count[let width: UInt64](_: [Bool; width]) -> UInt64 {
         \\    width
         \\}
         \\fn main() -> UInt8 {
@@ -2635,7 +2635,8 @@ test "what the reader wrote stays as written when a stop is added beside it" {
         \\}
         \\
         \\impl Priced for Str {
-        \\    fn plus(_self: Self, amount: UInt8) -> UInt8 {
+        \\    fn plus(self: Self, amount: UInt8) -> UInt8 {
+        \\        let _ = borrow self
         \\        amount
         \\    }
         \\}
@@ -2861,10 +2862,10 @@ test "a local is offered from the statement after the one that declares it" {
     const text =
         \\fn main() -> UInt8 {
         \\    let x: UInt8 = 1
-        \\    let _before = x
+        \\    let earlier = x
         \\    let x: Bool = true
         \\    let late: UInt8 = 2
-        \\    if x { _before } else { late }
+        \\    if x { earlier } else { late }
         \\}
         \\
     ;
@@ -2875,13 +2876,13 @@ test "a local is offered from the statement after the one that declares it" {
 
     // Between the two `x`, the name is the first one, and what is declared
     // further down is not there to name.
-    const early = std.mem.indexOf(u8, text, "_before = x").? + "_before = ".len;
+    const early = std.mem.indexOf(u8, text, "earlier = x").? + "earlier = ".len;
     const before = try offeredReading(gpa, &checked, file, early, .unsupported);
     defer free(gpa, before);
     try testing.expectEqualStrings("UInt8", (try requireItem(before, "x")).detail.?);
     try testing.expectError(error.TestExpectedCompletion, requireItem(before, "late"));
     // A binding is not in scope inside the expression that initialises it.
-    try testing.expectError(error.TestExpectedCompletion, requireItem(before, "_before"));
+    try testing.expectError(error.TestExpectedCompletion, requireItem(before, "earlier"));
 
     // An initialiser not yet written, or left unfinished, is still the
     // statement's: its own name is not offered, and an earlier binding of the
@@ -2951,7 +2952,7 @@ test "a local is offered from the statement after the one that declares it" {
     defer free(gpa, after);
     try testing.expectEqualStrings("Bool", (try requireItem(after, "x")).detail.?);
     _ = try requireItem(after, "late");
-    _ = try requireItem(after, "_before");
+    _ = try requireItem(after, "earlier");
     // A function is in scope wherever it is named in its module.
     _ = try requireItem(before, "main");
 }
@@ -3177,8 +3178,8 @@ test "completion releases only initialized trait use edits on allocation failure
         \\    fn second(self: Self) -> UInt8
         \\}
         \\impl Readings for Counter {
-        \\    fn first(_self: Self) -> UInt8 { 1 }
-        \\    fn second(_self: Self) -> UInt8 { 2 }
+        \\    fn first(self: Self) -> UInt8 { let _ = borrow self; 1 }
+        \\    fn second(self: Self) -> UInt8 { let _ = borrow self; 2 }
         \\}
     ;
     var checked = try analysis_mod.of(gpa, gpa, test_library.get(), &.{
@@ -3309,16 +3310,16 @@ test "completion uses scoped capabilities through phantom type arguments" {
         \\struct Box[T] { value: T }
         \\struct Marker[phantom T] {}
         \\impl[T] Marker[T] {
-        \\    fn base(_self: Self) -> UInt8 { 0 }
+        \\    fn base(self: Self) -> UInt8 { let _ = borrow self; 0 }
         \\}
         \\trait Inspect { fn inspect(self: Self) -> UInt8 }
         \\impl[T: Copyable] Inspect for Marker[T] {
-        \\    fn inspect(_self: Self) -> UInt8 { 1 }
+        \\    fn inspect(self: Self) -> UInt8 { let _ = borrow self; 1 }
         \\}
-        \\fn _bounded[S: Source](bounded: Marker[Box[S.Item]]) -> UInt8 where S.Item: Copyable {
+        \\pub fn bounded_case[S: Source](bounded: Marker[Box[S.Item]]) -> UInt8 where S.Item: Copyable {
         \\    bounded.base()
         \\}
-        \\fn _unbounded[S: Source](unbounded: Marker[Box[S.Item]]) -> UInt8 {
+        \\pub fn unbounded_case[S: Source](unbounded: Marker[Box[S.Item]]) -> UInt8 {
         \\    unbounded.base()
         \\}
         \\fn main() -> UInt8 { 0 }
@@ -3353,16 +3354,16 @@ test "completion evaluates constructed capability predicates absent from source 
         \\struct Box[T] { value: T }
         \\struct Marker[phantom T] {}
         \\impl[T] Marker[T] {
-        \\    fn base(_self: Self) -> UInt8 { 0 }
+        \\    fn base(self: Self) -> UInt8 { let _ = borrow self; 0 }
         \\}
         \\trait Inspect { fn inspect(self: Self) -> UInt8 }
         \\impl[T] Inspect for Marker[T] where Box[T]: Copyable {
-        \\    fn inspect(_self: Self) -> UInt8 { 1 }
+        \\    fn inspect(self: Self) -> UInt8 { let _ = borrow self; 1 }
         \\}
-        \\fn _bounded[S: Source](bounded: Marker[S.Item]) -> UInt8 where S.Item: Copyable {
+        \\pub fn bounded_case[S: Source](bounded: Marker[S.Item]) -> UInt8 where S.Item: Copyable {
         \\    bounded.base()
         \\}
-        \\fn _unbounded[S: Source](unbounded: Marker[S.Item]) -> UInt8 {
+        \\pub fn unbounded_case[S: Source](unbounded: Marker[S.Item]) -> UInt8 {
         \\    unbounded.base()
         \\}
         \\fn main() -> UInt8 { 0 }
@@ -3447,7 +3448,7 @@ const namespace_program =
     \\}
     \\
     \\fn main() -> UInt8 {
-    \\    let _held: Colour = Colour.Red
+    \\    let _: Colour = Colour.Red
     \\    let p: Pair = Pair.made(1)
     \\    Measure.weight(p)
     \\}
@@ -3591,7 +3592,7 @@ test "both projections of a where equality offer their declared member" {
     const gpa = testing.allocator;
     const text =
         \\trait Source { type Item }
-        \\fn _same[A: Source, B: Source](_a: A, _b: B) where A.Item == B.Item {}
+        \\pub fn same[A: Source, B: Source](_: A, _: B) where A.Item == B.Item {}
         \\fn main() -> UInt8 { 0 }
     ;
     for ([_][]const u8{ "A.Item", "B.Item" }) |written| {
@@ -3608,7 +3609,7 @@ test "written type selection completion preserves promised members" {
         \\    type Item
         \\    fn take(sink self: Self) -> Self.Item
         \\}
-        \\fn _take[I: Source](sink source: I) -> I.Item { Source.take(source) }
+        \\pub fn take[I: Source](sink source: I) -> I.Item { Source.take(source) }
         \\fn main() -> UInt8 { 0 }
     ;
     for ([_][]const u8{ "Self.Item", "I.Item" }) |written| {
@@ -3630,7 +3631,7 @@ test "written type selection completion offers a supertrait's members under a su
         \\    fn count(self: Self) -> UInt64
         \\    fn first(sink self: Self) -> Self.Item
         \\}
-        \\fn _take[I: Counted](sink source: I) -> I.Item { Source.take(source) }
+        \\pub fn take[I: Counted](sink source: I) -> I.Item { Source.take(source) }
         \\fn main() -> UInt8 { 0 }
     ;
     // The second `Self.Item` is the one inside `Counted`.
@@ -4257,7 +4258,7 @@ test "a local that shadows a module is completed as the local in an expression a
     const text =
         \\import std.text
         \\fn size(text: Str) -> UInt64 {
-        \\    let _unused: Option[text.ParseError] = .None
+        \\    let _: Option[text.ParseError] = .None
         \\    text.length()
         \\}
         \\fn main() -> UInt8 {
@@ -4289,7 +4290,7 @@ test "an unfinished dot on a local that shadows a module offers the local's memb
     const text =
         \\import std.text
         \\fn size(text: Str) -> UInt64 {
-        \\    let _unused: Option[text.ParseError] = .None
+        \\    let _: Option[text.ParseError] = .None
         \\    text.
         \\}
     ;
@@ -4306,8 +4307,8 @@ test "a half-typed name in a generic argument completes a module type only for a
         \\import std.text
         \\struct Row[T, let n: UInt64] { items: [T; n] }
         \\fn size(text: Str) -> UInt64 {
-        \\    let _row: Option[Row[te, te]] = .None
-        \\    let _partial: Option[Row[te]] = .None
+        \\    let _: Option[Row[te, te]] = .None
+        \\    let _: Option[Row[te]] = .None
         \\    text.length()
         \\}
     ;
@@ -4330,21 +4331,22 @@ test "a half-typed name in a nested type keeps its parameter kind when an outer 
         \\import std.text
         \\struct Row[T, let n: UInt64] { items: [T; n] }
         \\fn size(text: Str) -> UInt64 {
-        \\    let _partial: Option[Row[Option[te]]] = .None
-        \\    let _complete: Option[Row[Option[te], 0]] = .None
-        \\    let _length: Option[Row[Row[UInt8, te]]] = .None
+        \\    let _: Option[Row[Option[te]]] = .None
+        \\    let _: Option[Row[Option[te], 0]] = .None
+        \\    let _: Option[Row[Row[UInt8, te]]] = .None
         \\    text.length()
         \\}
     ;
     var checked = try analysis_mod.of(gpa, gpa, test_library.get(), &.{.{ .path = "main.lin", .text = text }}, "main.lin");
     defer checked.deinit();
     const cases = [_]struct { prefix: []const u8, offers_type: bool }{
-        .{ .prefix = "_partial: Option[Row[Option[te", .offers_type = true },
-        .{ .prefix = "_complete: Option[Row[Option[te", .offers_type = true },
-        .{ .prefix = "_length: Option[Row[Row[UInt8, te", .offers_type = false },
+        .{ .prefix = "Option[Row[Option[te]]]", .offers_type = true },
+        .{ .prefix = "Option[Row[Option[te], 0]]", .offers_type = true },
+        .{ .prefix = "Option[Row[Row[UInt8, te]]]", .offers_type = false },
     };
     for (cases) |case| {
-        const offset = std.mem.indexOf(u8, text, case.prefix).? + case.prefix.len;
+        const start = std.mem.indexOf(u8, text, case.prefix).?;
+        const offset = start + std.mem.indexOf(u8, case.prefix, "te").? + "te".len;
         const items = try offeredIn(gpa, &checked, checked.fileNamed("main.lin").?, offset);
         defer free(gpa, items);
         const offers_type = for (items) |item| {
@@ -4360,10 +4362,10 @@ test "a half-typed name in a method's type argument can complete a module type" 
         \\import std.text
         \\struct Shelf {}
         \\impl Shelf {
-        \\    fn empty[T](_self: Shelf) -> Option[T] { .None }
+        \\    fn empty[T](self: Shelf) -> Option[T] { let _ = borrow self; .None }
         \\}
         \\fn size(text: Str, shelf: Shelf) -> UInt64 {
-        \\    let _item = shelf.empty[te]()
+        \\    let _ = shelf.empty[te]()
         \\    text.length()
         \\}
     ;
@@ -4378,7 +4380,7 @@ test "a half-typed name completes no module items a local shadows in an expressi
     const text =
         \\import std.text
         \\fn size(text: Str) -> UInt64 {
-        \\    let _unused: Option[te] = .None
+        \\    let _: Option[te] = .None
         \\    let later = te
         \\    later.length()
         \\}

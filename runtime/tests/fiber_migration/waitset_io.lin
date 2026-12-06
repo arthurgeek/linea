@@ -29,8 +29,8 @@ fn main() -> UInt8 {
         entries += 1
         let first = task.current_carrier().unwrap()
         var waiting: WaitSet[Woke] = WaitSet.open()
-        let _retained = &waiting.after(time.Duration.from_seconds(60), UInt64(73), |sink n| Woke.Kept(n))
-        let _readable = &waiting.readable(connection, |sink ready| Woke.Readable(ready)).unwrap()
+        let _ = &waiting.after(time.Duration.from_seconds(60), UInt64(73), |sink n| Woke.Kept(n))
+        let _ = &waiting.readable(connection, |sink ready| Woke.Readable(ready)).unwrap()
         let ready = match &waiting.next().unwrap() {
             Readable(ready) => ready,
             Kept(_) => panic("the retained timer fired before the socket"),
@@ -60,7 +60,7 @@ fn main() -> UInt8 {
         me.close()
     }
     let running = task.prepare(body, on: execution).unwrap().start()
-    let _sent = io.write_all(&peer, "x".as_bytes()).unwrap()
+    let _ = io.write_all(&peer, "x".as_bytes()).unwrap()
     running.close()
     peer.release()
     if passed && entries == 1 {

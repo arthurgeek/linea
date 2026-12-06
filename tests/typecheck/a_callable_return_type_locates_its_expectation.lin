@@ -1,4 +1,4 @@
-fn _gives_number() -> fn(read x: UInt8) -> UInt8 {
+pub fn gives_number() -> fn(read x: UInt8) -> UInt8 {
     0
 }
 

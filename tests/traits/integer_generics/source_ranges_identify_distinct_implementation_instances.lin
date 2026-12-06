@@ -3,7 +3,9 @@ trait SourceRange[S] {
 }
 
 impl[S: Integer, T: Integer] SourceRange[S] for T {
-    fn maximum(_target: T, _source: S) -> UInt64 {
+    fn maximum(target: T, source: S) -> UInt64 {
+        let _ = borrow target
+        let _ = borrow source
         UInt64(S.max)
     }
 }

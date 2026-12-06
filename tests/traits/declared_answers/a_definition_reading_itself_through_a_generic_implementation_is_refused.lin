@@ -19,7 +19,7 @@ impl Sensor for Ay {
 }
 
 fn main() -> UInt8 {
-    let _w = W[Ay] { t = Ay {} }
+    let _ = W[Ay] { t = Ay {} }
     let x: Ay.Reading = .None
     match x {
         Some(_) => 1,

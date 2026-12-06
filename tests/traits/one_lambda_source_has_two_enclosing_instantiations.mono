@@ -1,5 +1,5 @@
 fn ;main() -> UInt8 {
-    let _truth = ;apply[Bool](true)
+    let _ = ;apply[Bool](true)
     ;apply[UInt8](UInt8(7))
 }
 

@@ -21,7 +21,8 @@ trait Weighs[U] {
 struct Scale {}
 
 impl Weighs[Stored] for Scale {
-    fn weigh(_self: Self, value: Stored) -> UInt8 {
+    fn weigh(self: Self, value: Stored) -> UInt8 {
+        let _ = borrow self
         value
     }
 }
@@ -29,7 +30,8 @@ impl Weighs[Stored] for Scale {
 struct Balance {}
 
 impl Weighs[Stored] for Balance {
-    fn weigh(_self: Self, value: Stored) -> UInt8 {
+    fn weigh(self: Self, value: Stored) -> UInt8 {
+        let _ = borrow self
         value + 1
     }
 }

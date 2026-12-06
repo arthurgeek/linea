@@ -5,13 +5,15 @@ trait Handle[T] {
 }
 
 impl[T] Handle[T] for fn(input: UInt64) -> UInt64 {
-    fn handle(self: Self, _input: T) -> UInt64 {
+    fn handle(self: Self, input: T) -> UInt64 {
+        let _ = borrow input
         self(1)
     }
 }
 
 impl Handle[Bool] for fn(input: UInt64) -> UInt64 {
-    fn handle(self: Self, _input: Bool) -> UInt64 {
+    fn handle(self: Self, input: Bool) -> UInt64 {
+        let _ = borrow input
         self(2)
     }
 }

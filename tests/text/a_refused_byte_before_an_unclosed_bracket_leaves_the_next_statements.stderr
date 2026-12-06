@@ -1,97 +1,97 @@
 error[S-Char]: unexpected character 'é'
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:14:18
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:16:17
    |
-14 |     let _a = [1, é [
-   |                  ^ not a valid token
+16 |     let _ = [1, é [
+   |                 ^ not a valid token
 error[S-Char]: unexpected character 'é'
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:20:23
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:22:22
    |
-20 |     let _a = three(1, é (
-   |                       ^ not a valid token
+22 |     let _ = three(1, é (
+   |                      ^ not a valid token
 error[S-Char]: unexpected character 'é'
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:26:18
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:28:17
    |
-26 |     let _a = (1, é {
-   |                  ^ not a valid token
+28 |     let _ = (1, é {
+   |                 ^ not a valid token
 error[S-Char]: unexpected character 'é'
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:32:18
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:34:17
    |
-32 |     let _a = [1, é {
-   |                  ^ not a valid token
+34 |     let _ = [1, é {
+   |                 ^ not a valid token
 error[S-Char]: unexpected character 'é'
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:39:14
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:41:14
    |
-39 |         1 => é {
+41 |         1 => é {
    |              ^ not a valid token
 error[S-Bracket]: expected `]`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:15:5
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:17:5
    |
-15 |     let _z = true + 1
+17 |     let _ = true + 1
    |     ^^^ an array literal is written `[a, b, c]`
 error[S-Paren]: expected `)`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:21:5
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:23:5
    |
-21 |     let _z = true + 1
+23 |     let _ = true + 1
    |     ^^^ this call is never closed
 error[S-Paren]: unclosed `(`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:26:14
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:28:13
    |
-26 |     let _a = (1, é {
-   |              ^ this tuple is never closed
+28 |     let _ = (1, é {
+   |             ^ this tuple is never closed
 error[S-Bracket]: expected `]`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:33:5
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:35:5
    |
-33 |     let _z = true + 1
+35 |     let _ = true + 1
    |     ^^^ an array literal is written `[a, b, c]`
 error[S-Match]: expected `,`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:40:5
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:42:5
    |
-40 |     let _z = true + 1
+42 |     let _ = true + 1
    |     ^^^ arms are separated by commas
 error[S-Match]: expected a pattern
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:40:5
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:42:5
    |
-40 |     let _z = true + 1
+42 |     let _ = true + 1
    |     ^^^ an arm begins with a variant, `_`, a number, a string, `true` or `false`
 error[S-Brace]: unclosed `{`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:37:25
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:39:25
    |
-37 | fn in_an_arm() -> UInt8 {
+39 | fn in_an_arm() -> UInt8 {
    |                         ^ this body is never closed
 error[T-Operands]: expected `Bool`, found `Int64`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:15:21
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:17:20
    |
-15 |     let _z = true + 1
-   |              ---- expected because of this operand
-   |                     ^ expected `Bool`, found `Int64`
-error[T-MissingArgument]: `_c` receives no argument
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:20:14
+17 |     let _ = true + 1
+   |             ---- expected because of this operand
+   |                    ^ expected `Bool`, found `Int64`
+error[T-MissingArgument]: `c` receives no argument
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:22:13
    |
-9  | fn three(_a: UInt8, b: UInt8, _c: UInt8) -> UInt8 {
-   |                               -- declared here
-20 |     let _a = three(1, é (
-   |              ^^^^^^^^^^^^ every parameter receives one
+9  | fn three(a: UInt8, b: UInt8, c: UInt8) -> UInt8 {
+   |                              - declared here
+22 |     let _ = three(1, é (
+   |             ^^^^^^^^^^^^ every parameter receives one
 error[T-Operands]: expected `Bool`, found `Int64`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:21:21
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:23:20
    |
-21 |     let _z = true + 1
-   |              ---- expected because of this operand
-   |                     ^ expected `Bool`, found `Int64`
+23 |     let _ = true + 1
+   |             ---- expected because of this operand
+   |                    ^ expected `Bool`, found `Int64`
 error[T-Operands]: expected `Bool`, found `Int64`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:27:21
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:29:20
    |
-27 |     let _z = true + 1
-   |              ---- expected because of this operand
-   |                     ^ expected `Bool`, found `Int64`
+29 |     let _ = true + 1
+   |             ---- expected because of this operand
+   |                    ^ expected `Bool`, found `Int64`
 error[T-Operands]: expected `Bool`, found `Int64`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:33:21
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:35:20
    |
-33 |     let _z = true + 1
-   |              ---- expected because of this operand
-   |                     ^ expected `Bool`, found `Int64`
+35 |     let _ = true + 1
+   |             ---- expected because of this operand
+   |                    ^ expected `Bool`, found `Int64`
 error[T-Mismatch]: expected `UInt8`, found `()`
-  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:37:25
+  --> tests/text/a_refused_byte_before_an_unclosed_bracket_leaves_the_next_statements.lin:39:25
    |
-37 | fn in_an_arm() -> UInt8 {
+39 | fn in_an_arm() -> UInt8 {
    |                   ----- expected because of this return type
    |                         ^ this body produces nothing

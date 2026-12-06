@@ -635,7 +635,8 @@ impl[H: Allocator] Allocator for Handle[H] {
 
     // A disposed reservation's bytes come back only when the arena is rewound
     // or released.
-    fn reclaims(_self: Self) -> Bool {
+    fn reclaims(self: Self) -> Bool {
+        let _ = borrow self
         false
     }
 

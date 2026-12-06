@@ -6,7 +6,7 @@
 import pct
 
 trait Holds[T] {
-    fn of(s: Self, _t: T) -> UInt8
+    fn of(s: Self, _: T) -> UInt8
 }
 
 struct Coins {
@@ -14,7 +14,7 @@ struct Coins {
 }
 
 impl Holds[pct.Thing] for Coins {
-    fn of(s: Self, _t: pct.Thing) -> UInt8 {
+    fn of(s: Self, _: pct.Thing) -> UInt8 {
         s.n
     }
 }
@@ -23,7 +23,7 @@ fn main() -> UInt8 {
     let c: Coins = .{ n = 5 }
     let t = pct.make()
     let r = Holds.of(c, t)
-    let _c = c
-    let _t = t
+    let _ = c
+    let _ = t
     r
 }

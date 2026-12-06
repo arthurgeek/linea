@@ -221,7 +221,7 @@ test "generated parameters do not enter the source region property" {
         \\    fn value(self: Self) -> UInt8
         \\}
         \\template impl Value {
-        \\    fn value(_self: Self) -> UInt8 { 7 }
+        \\    fn value(self: Self) -> UInt8 { let _ = borrow self; 7 }
         \\}
         \\@derive(Value)
         \\struct Mark { value: UInt8 }

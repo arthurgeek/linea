@@ -20,7 +20,7 @@ impl Measure for Counter {
     }
 }
 
-fn _counts[W: Measure](v: W.Item) -> UInt8 {
+pub fn counts[W: Measure](v: W.Item) -> UInt8 {
     v + 1
 }
 

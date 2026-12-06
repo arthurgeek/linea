@@ -35,7 +35,7 @@ fn main() -> UInt8 {
         match collections.Map.insert(&values, .{ id }, .{ id = id + 10 }).unwrap() {
             None => {},
             Some(entry) => {
-                let _settled = settle(entry)
+                let _ = settle(entry)
                 panic("distinct keys replaced one another")
             },
         }

@@ -8,7 +8,7 @@ alias Step[T] = fn(inout total: T)
 
 struct Purse[T] {
     coins: UInt8,
-    _unit: Option[T],
+    unit: Option[T],
 }
 
 impl[T] Give[Step[T]] for Purse[T] {

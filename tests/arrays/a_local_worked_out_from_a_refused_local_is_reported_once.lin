@@ -4,6 +4,6 @@
 fn main() -> UInt8 {
     let count: UInt8 = true
     let twice = count + 1
-    let _held: [UInt8; twice] = [1]
+    let _: [UInt8; twice] = [1]
     0
 }

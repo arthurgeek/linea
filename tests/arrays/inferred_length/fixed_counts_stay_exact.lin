@@ -1,4 +1,4 @@
-fn take(_values: [UInt8; 3]) -> UInt8 {
+fn take(_: [UInt8; 3]) -> UInt8 {
     0
 }
 

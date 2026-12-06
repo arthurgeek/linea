@@ -608,8 +608,8 @@ impl Backoff {
 
     test "a reset backoff starts again at its first pause" {
         var backoff = Backoff.new(first: Duration.from_milliseconds(5), longest: Duration.from_seconds(1))
-        let _first = &backoff.next_pause(never)
-        let _second = &backoff.next_pause(never)
+        let _ = &backoff.next_pause(never)
+        let _ = &backoff.next_pause(never)
         &backoff.reset()
         testing.assert_eq(&backoff.next_pause(never), Option.Some(Duration.from_milliseconds(5)), "a reset did not start the pauses again")?
     }

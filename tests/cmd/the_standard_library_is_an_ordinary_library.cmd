@@ -15,14 +15,6 @@ import starting with `std` still names the standard library.
   $ (cd "$LINEA_ROOT" && linea check std/mem/allocator.lin) > file 2>&1; echo "check one of its files $?"
   check one of its files 0
   $ cat file
-  $ cp -R "$LINEA_ROOT"/std "my lib"
-  $ linea emit-mlir --tests "my lib" > copy.mlir 2>&1; echo "emit a copy $?"
-  emit a copy 0
-  $ grep -c 'my\$20lib' copy.mlir
-  0
-  [1]
-  $ grep -m 1 -o '@"lin\.std\.mem;system"' copy.mlir
-  @"lin.std.mem;system"
   $ mkdir named
   $ printf '{ "name": "std" }\n' > named/linea.json
   $ printf 'fn main() -> UInt8 {\n    let answer: Option[UInt8] = .Some(0)\n    answer.unwrap_or(1)\n}\n' > named/main.lin

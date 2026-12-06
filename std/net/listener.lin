@@ -70,7 +70,7 @@ test "a second listener on one address is in use" {
     let bound = first.local_address().unwrap()
     let refused = match listen(bound) {
         Ok(second) => {
-            let _closed = second.close()
+            match second.close() { _ => {} }
             false
         },
         Err(AddressInUse) => true,
@@ -213,7 +213,7 @@ impl Listener {
         match connection.peer_address() {
             Ok(address) => .Ok(Accepted { connection = connection, address = address }),
             Err(reason) => {
-                let _closed = connection.close()
+                match connection.close() { _ => {} }
                 return .Err(reason)
             },
         }
@@ -227,7 +227,7 @@ impl Listener {
         let network = io.Network { latency_ms = 10, ..io.Network.default() }
         var sim = io.Simulation.open(seed: 1, network: network).unwrap()
         let (early, on_time, waited) = &sim.run(
-            |inout _world| {
+            |inout _| {
                 var listener = listen(loopback(80)).unwrap()
                 let client = connect(loopback(80)).unwrap()
                 let connected = time.Instant.now()
@@ -257,7 +257,7 @@ impl Listener {
     test "an accept whose deadline has passed times out with no client" {
         var sim = io.Simulation.open(seed: 1).unwrap()
         let expired = &sim.run(
-            |inout _world| {
+            |inout _| {
                 var listener = listen(loopback(80)).unwrap()
                 let expired = timed_out(&listener.accept_by(time.Deadline.after(time.Duration.from_nanoseconds(0))))
                 listener.close().unwrap()
@@ -273,7 +273,7 @@ impl Listener {
 fn timed_out(sink outcome: Result[Accepted, NetError]) -> Bool {
     match outcome {
         Ok(Accepted { connection, address: _ }) => {
-            let _closed = connection.close()
+            match connection.close() { _ => {} }
             false
         },
         Err(Io(reason)) => match read reason.category { TimedOut => true, _ => false },
@@ -291,7 +291,8 @@ test "only a timed_out accept is timed_out" {
 
 // A listener is ready to read once a connection waits to be accepted.
 impl io.Pollable for Listener {
-    fn readiness(self: Self, _interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+    fn readiness(self: Self, interest: io.Interest) -> io.Readiness[Self] where borrows(self) {
+        let _ = borrow interest
         .Wait(io.source(self, self.fd))
     }
 }
@@ -310,7 +311,7 @@ impl io.Close for Listener {
 fn accept_once[L: Acceptor](sink acceptor: L) -> Result[Address, NetError] {
     var accepting = acceptor
     let accepted = &accepting.accept()
-    let _closed = accepting.close()
+    match accepting.close() { _ => {} }
     let Accepted { connection, address } = accepted?
     connection.close().unwrap()
     .Ok(address)
@@ -328,6 +329,6 @@ test "a listener accepts through the acceptor trait" {
 impl Release for Listener {
     fn release(sink self: Self) {
         let Listener { fd: fd } = self
-        let _closed = close_descriptor(fd)
+        match close_descriptor(fd) { _ => {} }
     }
 }

@@ -1,0 +1,27 @@
+import std.num
+
+use num.Mappable
+
+let words = [UInt32(7), 501, 4294967295, 3]
+
+fn lookup(index: UInt32) -> UInt32 {
+    words[UInt64(index)]
+}
+
+fn conditional_lookup(index: UInt32) -> UInt32 {
+    if index == UInt32.max {
+        15
+    } else {
+        lookup(index)
+    }
+}
+
+fn main() -> UInt8 {
+    let indices: @simd [UInt32; 8] = [0, 1, 2, 3, UInt32.max, 1, 2, 3]
+    let result = indices.map(conditional_lookup)
+    if result == [UInt32(7), 501, UInt32.max, 3, 15, 501, UInt32.max, 3] {
+        0
+    } else {
+        1
+    }
+}

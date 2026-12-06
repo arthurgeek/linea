@@ -1,4 +1,4 @@
-fn keep[F](sink callback: F, _tick: UInt8) -> F where carries(callback) {
+fn keep[F](sink callback: F, _: UInt8) -> F where carries(callback) {
     callback
 }
 

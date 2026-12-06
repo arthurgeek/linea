@@ -27,12 +27,12 @@ const runner = @import("runner.zig");
 /// existing loader to discover all owned case modules, including unimported
 /// ones for a directory. A named file retains the loader's file-only contract.
 fn loadInspection(gpa: std.mem.Allocator, io: std.Io, table: *FileTable, sink: *Sink, interner: *Interner, path: []const u8) !@import("../syntax/program.zig").Program {
-    var program = try loader.loadFromDisk(gpa, io, table, sink, interner, path, .program, true);
+    var program = try loader.loadFromDisk(gpa, io, table, sink, interner, path, .program, true, .entry);
     if (sink.hasErrors() or inspection.hasEntryPoint(&program)) return program;
     program.deinit(gpa);
     table.deinit(gpa);
     table.* = .empty;
-    return loader.loadFromDisk(gpa, io, table, sink, interner, path, .benchmarks, true);
+    return loader.loadFromDisk(gpa, io, table, sink, interner, path, .benchmarks, true, .entry);
 }
 
 /// Where a test binary, or the program `run` executes, is built.
@@ -98,7 +98,7 @@ pub const exit_io: u8 = 74;
 /// classified before this is asked.
 fn refusalStatus(tool: toolchain.Tool) u8 {
     return switch (tool) {
-        .mlir_opt, .mlir_translate, .llvm_opt, .spirv_val => exit_defect,
+        .mlir_opt, .mlir_translate, .llvm_opt, .spirv_val, .spirv_dis => exit_defect,
         .cc, .target_plan => exit_io,
     };
 }
@@ -186,13 +186,69 @@ pub const Out = struct {
     }
 };
 
-/// Device inspection calls the production producer and conversion boundary,
-/// stopping before either image serialization or Vulkan validation.
+fn dumpGpuImageInspection(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, sink: *Sink, definitions: []const bool, program: *const @import("../syntax/expanded_program.zig").ExpandedProgram, request: inspection.Request, scratch: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !?u8 {
+    const prefix = try toolchain.uniqueTarget(gpa, io, scratch, "linea-inspection-image");
+    defer gpa.free(prefix);
+    const images = switch (try gpu_driver.prepare(gpa, io, module, sink, prefix, false, true)) {
+        .images => |images| images,
+        .defect => return exit_defect,
+        .failure => |failure| return try gpuInspectionFailure(gpa, err, failure),
+    };
+    defer gpu_driver.deinitImages(gpa, images);
+
+    const path = try std.fmt.allocPrint(gpa, "{s}.spv", .{prefix});
+    defer gpa.free(path);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const profile = request.gpu_profile orelse .software;
+    var found = false;
+    for (images) |image| {
+        if (!definitions[image.function.index()] and (image.other == .none or !definitions[image.other.index()])) continue;
+        const bytes = (switch (profile) {
+            .software => image.bytes,
+            .guarded => image.guarded,
+            .preserve => image.preserve,
+            .@"guarded-fma" => image.guarded_fma,
+            .@"preserve-fma" => image.preserve_fma,
+        }) orelse continue;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+        switch (try toolchain.disassembleGpuImage(gpa, io, path)) {
+            .failure => |failure| return try gpuInspectionFailure(gpa, err, failure),
+            .output => |assembly| {
+                defer gpa.free(assembly);
+                if (!found) try inspection.writeHeader(out, program, module, definitions);
+                try out.print("; Device implementation {d}; production {s} image.\n", .{ image.function.index(), @tagName(profile) });
+                try out.writeAll(assembly);
+                found = true;
+            },
+        }
+    }
+    if (!found) {
+        try err.print("error: no production {s} GPU image matches the selected source functions\n", .{@tagName(profile)});
+        return exit_usage;
+    }
+    return null;
+}
+
+fn gpuInspectionFailure(gpa: std.mem.Allocator, err: *std.Io.Writer, failure: toolchain.Failure) !u8 {
+    defer gpa.free(failure.output);
+    if (failure.missing) {
+        try err.print("error: '{s}' not found on PATH\n", .{failure.tool.command()});
+        return exit_io;
+    }
+    try err.writeAll(failure.output);
+    return refusalStatus(failure.tool);
+}
+
+/// Device inspection calls the production producer. The lowered and spirv
+/// stages stop before image serialization and Vulkan validation.
 fn dumpGpuInspection(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Module, sink: *Sink, definitions: []const bool, program: *const @import("../syntax/expanded_program.zig").ExpandedProgram, request: inspection.Request, display_names: ?[]const ?[]const u8, scratch: []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !?u8 {
     if (!@import("build_options").gpu) {
         try err.writeAll("error: GPU inspection is disabled in this compiler build\n");
         return exit_usage;
     }
+    if (request.stage == .image)
+        return dumpGpuImageInspection(gpa, io, module, sink, definitions, program, request, scratch, out, err);
     const sources = (try gpu_backend.emitAllInspected(gpa, module, sink, .{
         .definitions = definitions,
         .display_names = display_names,
@@ -227,14 +283,9 @@ fn dumpGpuInspection(gpa: std.mem.Allocator, io: std.Io, module: *const mir.Modu
             .staging => try toolchain.lowerStructuredGpuSource(gpa, io, input, checked),
         };
         if (failure) |failed| {
-            defer gpa.free(failed.output);
-            if (failed.missing) {
-                try err.print("error: '{s}' not found on PATH\n", .{failed.tool.command()});
-                return exit_io;
-            }
-            try err.writeAll(failed.output);
-            try err.print("note: inspection input retained at '{s}'\n", .{input});
-            return refusalStatus(failed.tool);
+            const status = try gpuInspectionFailure(gpa, err, failed);
+            if (!failed.missing) try err.print("note: inspection input retained at '{s}'\n", .{input});
+            return status;
         }
         const text = try std.Io.Dir.cwd().readFileAlloc(io, checked, gpa, .unlimited);
         defer gpa.free(text);
@@ -317,7 +368,8 @@ const inspection_commands = [_]cli.Command{
         .help = "inspect source-focused MLIR (not a standalone executable)",
         .options = &(source_inspection_options ++ [_]cli.Option{
             .{ .name = "--target", .arity = .value, .metavar = "host|gpu", .help = "backend to inspect (default: host)" },
-            .{ .name = "--stage", .arity = .value, .metavar = "lowered|spirv", .help = "stop at this stage (default: lowered; spirv requires gpu)" },
+            .{ .name = "--stage", .arity = .value, .metavar = "lowered|spirv|image", .help = "inspection stage (default: lowered, spirv and image require gpu)" },
+            .{ .name = "--gpu-profile", .arity = .value, .metavar = "software|guarded|preserve|guarded-fma|preserve-fma", .help = "production image variant (default: software)" },
             .{ .name = "--locations", .arity = .flag, .help = "include inline source locations (default: off)" },
         }),
     },
@@ -538,7 +590,7 @@ const NativeAction = struct {
         program: struct { args: []const []const u8, output: ?toolchain.RunOutput = null },
     };
     options: toolchain.Options,
-    gpu_functions: []const mir.FunctionId = &.{},
+    gpu_inputs: []const gpu_driver.Input = &.{},
     keep: bool,
     execution: Execution,
 
@@ -547,8 +599,8 @@ const NativeAction = struct {
     fn retained(self: NativeAction, gpa: std.mem.Allocator) !NativeAction {
         const options = try retainOptions(gpa, self.options);
         errdefer freeOptions(gpa, options);
-        const functions = try gpa.dupe(mir.FunctionId, self.gpu_functions);
-        errdefer gpa.free(functions);
+        const inputs = try gpa.dupe(gpu_driver.Input, self.gpu_inputs);
+        errdefer gpa.free(inputs);
         const execution: Execution = switch (self.execution) {
             .build => .build,
             .tests => |job| blk: {
@@ -571,12 +623,12 @@ const NativeAction = struct {
                 break :blk .{ .program = .{ .args = args, .output = output } };
             },
         };
-        return .{ .options = options, .gpu_functions = functions, .keep = self.keep, .execution = execution };
+        return .{ .options = options, .gpu_inputs = inputs, .keep = self.keep, .execution = execution };
     }
 
     fn deinit(self: NativeAction, gpa: std.mem.Allocator) void {
         freeOptions(gpa, self.options);
-        gpa.free(self.gpu_functions);
+        gpa.free(self.gpu_inputs);
         switch (self.execution) {
             .build => {},
             .tests => |job| {
@@ -599,7 +651,7 @@ const NativeAction = struct {
             .tests => {
                 std.Io.Dir.cwd().deleteFile(io, self.options.out_path) catch {};
                 self.options.mid.remove(io);
-                gpu_driver.removeFunctionInputs(gpa, io, self.options.out_path, self.gpu_functions);
+                gpu_driver.removeRecordedInputs(gpa, io, self.options.out_path, self.gpu_inputs);
             },
             .program => |*job| if (job.output) |*output| output.remove(io),
         }
@@ -618,7 +670,7 @@ const NativeAction = struct {
         }
         if (!self.keep) {
             self.options.mid.remove(io);
-            gpu_driver.removeFunctionInputs(gpa, io, self.options.out_path, self.gpu_functions);
+            gpu_driver.removeRecordedInputs(gpa, io, self.options.out_path, self.gpu_inputs);
         }
         switch (self.execution) {
             .tests => |job| {
@@ -848,10 +900,10 @@ fn prepareArtifact(
         .native = req.native,
         .link = req.link,
     };
-    const functions = try gpa.alloc(mir.FunctionId, gpu_images.len);
-    defer gpa.free(functions);
-    for (gpu_images, functions) |image, *function| function.* = image.function;
-    const borrowed: NativeAction = .{ .options = build_opts, .gpu_functions = functions, .keep = req.keep, .execution = execution };
+    const inputs = try gpa.alloc(gpu_driver.Input, gpu_images.len);
+    defer gpa.free(inputs);
+    for (gpu_images, inputs) |image, *input| input.* = .{ .function = image.function, .kind = image.kind, .other = image.other };
+    const borrowed: NativeAction = .{ .options = build_opts, .gpu_inputs = inputs, .keep = req.keep, .execution = execution };
     const owned = try retainNativeAction(gpa, durable, io, borrowed);
     handed_off = true;
     return .{ .ready = owned };
@@ -987,6 +1039,11 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
                     try stderr_w.writeAll("error: invalid --stage value\n");
                     return exit_usage;
                 };
+            } else if (std.mem.eql(u8, o.name, "--gpu-profile")) {
+                inspect.gpu_profile = std.meta.stringToEnum(inspection.GpuProfile, o.value) orelse {
+                    try stderr_w.writeAll("error: invalid --gpu-profile value\n");
+                    return exit_usage;
+                };
             } else if (std.mem.eql(u8, o.name, "--function")) {
                 inspect.function = o.value;
             } else if (std.mem.eql(u8, o.name, "--detail")) {
@@ -1106,12 +1163,13 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     // resume is read from its own files before the entry, so a program that
     // cannot reads no entry and hashes no executable; with the cache off,
     // nothing is asked.
+    const load_scope: loader.Scope = if (is_check) .check_library else .entry;
     const cache_dir = if (is_check or is_run or is_build or is_test)
         try library_cache.directory(gpa, process.minimal.environ)
     else
         null;
     const checked_library: ?*loader.CheckedLibrary = if (cache_dir) |dir|
-        if (try loader.resumableLibraryOf(gpa, io, file_path, purpose)) |modules| try library_cache.open(process.gpa, io, dir, modules) else null
+        if (try loader.resumableLibraryOf(gpa, io, file_path, purpose, load_scope)) |modules| try library_cache.open(process.gpa, io, dir, modules) else null
     else
         null;
     defer if (checked_library) |checked| checked.deinit();
@@ -1122,9 +1180,9 @@ fn prepare(process: std.process.Init, gpa: std.mem.Allocator, durable: std.mem.A
     const loaded = if (inspection_roots)
         loadInspection(gpa, io, &table, &sink, &interner, file_path)
     else if (checked_library) |checked|
-        checked.loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose)
+        checked.loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose, load_scope)
     else
-        loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose, true);
+        loadFromDisk(gpa, io, &table, &sink, &interner, file_path, purpose, true, load_scope);
     var program = loaded catch |e| {
         // A manifest that was read and says what its root cannot be is not a
         // read failure, so it is said on its own.
@@ -1653,8 +1711,8 @@ test "semantic inspection is independent of debugging exposure" {
 test "inspection command owns its selection options" {
     const cmd = spec.find("dump-mlir");
     try testing.expect(cmd != null);
-    for ([_][]const u8{ "--scope", "--target", "--stage", "--function", "--detail", "--locations" }) |name| {
-        if (std.mem.eql(u8, name, "--target") or std.mem.eql(u8, name, "--stage") or std.mem.eql(u8, name, "--locations")) try testing.expectEqualStrings("dump-mlir", spec.declaredBy(name).?.name);
+    for ([_][]const u8{ "--scope", "--target", "--stage", "--gpu-profile", "--function", "--detail", "--locations" }) |name| {
+        if (std.mem.eql(u8, name, "--target") or std.mem.eql(u8, name, "--stage") or std.mem.eql(u8, name, "--gpu-profile") or std.mem.eql(u8, name, "--locations")) try testing.expectEqualStrings("dump-mlir", spec.declaredBy(name).?.name);
         for ([_][]const u8{ "emit-mlir", "check", "run", "build" }) |other| {
             var it: cli.Iterator = .{ .spec = spec, .command = spec.find(other).?, .args = &.{name} };
             try testing.expect(it.next() == null);
@@ -1820,7 +1878,7 @@ test "driver compilation releases source storage before native action and retain
     const target = try source.dupe(u8, "/tmp/owned-test");
     const borrowed: NativeAction = .{
         .options = .{ .mid = try toolchain.Intermediates.of(source, target), .out_path = target, .runtime_path = try source.dupe(u8, "/tmp/runtime.a"), .opt = try source.dupe(u8, "0"), .sanitize = try source.dupe(u8, "address"), .native = native, .link = links },
-        .gpu_functions = try source.dupe(mir.FunctionId, &.{.at(3)}),
+        .gpu_inputs = try source.dupe(gpu_driver.Input, &.{.{ .function = .at(3), .kind = .zip_typed }}),
         .keep = false,
         .execution = .{ .tests = .{ .all = tests, .root = try source.dupe(u8, "library root"), .filter = try source.dupe(u8, "owned"), .benchmarks = true, .deny_skips = true } },
     };
@@ -1841,7 +1899,7 @@ test "driver compilation releases source storage before native action and retain
     try testing.expectEqualStrings("/tmp/runtime.a", owned.options.runtime_path.?);
     try testing.expectEqualStrings("/tmp/owned-test.mlir", owned.options.mid.ir);
     try testing.expectEqualStrings("address", owned.options.sanitize.?);
-    try testing.expectEqual(mir.FunctionId.at(3), owned.gpu_functions[0]);
+    try testing.expectEqual(gpu_driver.Input{ .function = .at(3), .kind = .zip_typed }, owned.gpu_inputs[0]);
 }
 
 test "driver compilation retains run arguments and janitor paths past source release" {
@@ -1862,7 +1920,7 @@ test "driver compilation retains run arguments and janitor paths past source rel
     args[1] = try source.dupe(u8, "λ");
     const borrowed: NativeAction = .{
         .options = .{ .mid = try toolchain.Intermediates.of(source, output.path), .out_path = output.path, .runtime_path = null, .opt = "0" },
-        .gpu_functions = &.{},
+        .gpu_inputs = &.{},
         .keep = false,
         .execution = .{ .program = .{ .args = args, .output = output } },
     };
@@ -1885,7 +1943,7 @@ fn retainNativeFailureCase(gpa: std.mem.Allocator) !void {
     const all = [_]NativeAction.Test{.{ .decl = .at(9), .qualified_name = "module.case", .expects_trap = true }};
     const borrowed: NativeAction = .{
         .options = .{ .mid = .{ .ir = "a.mlir", .lowered = "a.mlir.llvm", .assembly = "a.ll" }, .out_path = "a", .runtime_path = "runtime.a", .opt = "0", .sanitize = "address", .native = &.{"source.c"}, .link = &.{"sqlite3"} },
-        .gpu_functions = &.{.at(3)},
+        .gpu_inputs = &.{.{ .function = .at(3), .kind = .matmul_map_typed }},
         .keep = true,
         .execution = .{ .tests = .{ .all = &all, .root = "root", .filter = "case" } },
     };
@@ -1968,7 +2026,7 @@ test "driver compilation failed handoff settles test artifacts and preserves fai
         for (paths) |path| try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "prepared" });
         const borrowed: NativeAction = .{
             .options = .{ .mid = mid, .out_path = target, .runtime_path = null, .opt = "0" },
-            .gpu_functions = &.{.at(7)},
+            .gpu_inputs = &.{.{ .function = .at(7), .kind = .map }},
             .keep = false,
             .execution = if (is_test) .{ .tests = .{ .all = &.{}, .root = "test.lin", .filter = "" } } else .build,
         };

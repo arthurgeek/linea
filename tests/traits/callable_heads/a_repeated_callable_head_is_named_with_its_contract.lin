@@ -5,13 +5,15 @@ trait Pick {
 }
 
 impl Pick for fn(b: Str, a: Str) -> Str where carries(a) {
-    fn pick(_self: Self) -> UInt8 {
+    fn pick(self: Self) -> UInt8 {
+        let _ = borrow self
         1
     }
 }
 
 impl Pick for fn(b: Str, a: Str) -> Str where carries(a) {
-    fn pick(_self: Self) -> UInt8 {
+    fn pick(self: Self) -> UInt8 {
+        let _ = borrow self
         2
     }
 }

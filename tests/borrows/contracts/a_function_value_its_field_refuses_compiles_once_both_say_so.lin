@@ -4,7 +4,8 @@ struct Picker {
     f: fn(read a: String, read b: String) -> Str where borrows(a, b),
 }
 
-fn second(_a: String, b: String) -> Str where borrows(_a, b) {
+fn second(a: String, b: String) -> Str where borrows(a, b) {
+    let _ = borrow a
     b.view()
 }
 
