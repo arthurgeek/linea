@@ -117,6 +117,8 @@ pub const TrapKind = enum(u8) {
 pub const Inst = struct {
     tag: Tag,
     result_role: ResultRole = .value,
+    /// Storage reached by an array value or managed address.
+    array_storage: types_mod.ArrayStorage = .ordinary,
     /// The type this instruction produces. Terminators produce nothing and
     /// carry `.unit`.
     ty: TypeId,
@@ -1221,6 +1223,7 @@ pub const Mir = struct {
     param_count: u32,
     /// What every local's slot holds, indexed alongside `locals`.
     slot_roles: []const SlotRole,
+    slot_arrays: []const types_mod.ArrayStorage,
     /// The file the function was written in.
     ///
     /// The default source file keeps ordinary instruction spans compact.
@@ -1233,6 +1236,7 @@ pub const Mir = struct {
     /// too wide for a register is returned by a different convention and the
     /// backend has to know which one at both ends of a call.
     return_type: TypeId,
+    return_array: types_mod.ArrayStorage,
     /// The exact substituted structural callable signature of this body.
     signature: TypeId,
     /// Which call instruction each written call expression lowered to. A
@@ -1272,6 +1276,7 @@ pub const Mir = struct {
         gpa.free(self.blocks);
         gpa.free(self.locals);
         gpa.free(self.slot_roles);
+        gpa.free(self.slot_arrays);
         gpa.free(self.extra);
         self.* = undefined;
     }
@@ -1374,6 +1379,18 @@ pub const Mir = struct {
 
     pub fn typeOf(self: *const Mir, i: InstId) TypeId {
         return self.insts.items(.ty)[i.index()];
+    }
+
+    pub fn storageOf(self: *const Mir, i: InstId) types_mod.StorageType {
+        return .{ .ty = self.typeOf(i), .array = self.insts.items(.array_storage)[i.index()] };
+    }
+
+    pub fn slotStorageOf(self: *const Mir, local: LocalId) types_mod.StorageType {
+        return .{ .ty = self.locals[local.index()], .array = self.slot_arrays[local.index()] };
+    }
+
+    pub fn returnStorage(self: *const Mir) types_mod.StorageType {
+        return .{ .ty = self.return_type, .array = self.return_array };
     }
 
     pub fn resultRoleOf(self: *const Mir, i: InstId) ResultRole {
@@ -1667,9 +1684,11 @@ pub const Mir = struct {
         call_sites: std.ArrayList(Mir.CallSite) = .empty,
         param_count: u32 = 0,
         return_type: TypeId = .unit,
+        return_array: types_mod.ArrayStorage = .ordinary,
         signature: TypeId = .poison,
         locals: std.ArrayList(TypeId) = .empty,
         slot_roles: std.ArrayList(SlotRole) = .empty,
+        slot_arrays: std.ArrayList(types_mod.ArrayStorage) = .empty,
         /// While set, every instruction built takes this span. A body spliced in
         /// from another declaration may come from another file, and a function
         /// holds one file, so its instructions carry the site that spliced it.
@@ -1696,6 +1715,7 @@ pub const Mir = struct {
             self.call_sites.deinit(self.gpa);
             self.locals.deinit(self.gpa);
             self.slot_roles.deinit(self.gpa);
+            self.slot_arrays.deinit(self.gpa);
             self.* = undefined;
         }
 
@@ -1733,10 +1753,16 @@ pub const Mir = struct {
         }
 
         pub fn addLocal(self: *Builder, ty: TypeId, role: SlotRole) !LocalId {
+            return self.addStorageLocal(.{ .ty = ty, .array = .ordinary }, role);
+        }
+
+        pub fn addStorageLocal(self: *Builder, storage: types_mod.StorageType, role: SlotRole) !LocalId {
             const i: u32 = @intCast(self.locals.items.len);
-            try self.locals.append(self.gpa, ty);
+            try self.locals.append(self.gpa, storage.ty);
             errdefer _ = self.locals.pop();
             try self.slot_roles.append(self.gpa, role);
+            errdefer _ = self.slot_roles.pop();
+            try self.slot_arrays.append(self.gpa, storage.array);
             return LocalId.at(i);
         }
 
@@ -1993,6 +2019,9 @@ pub const Mir = struct {
             const slot_roles = try self.slot_roles.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(slot_roles);
 
+            const slot_arrays = try self.slot_arrays.toOwnedSlice(self.gpa);
+            errdefer self.gpa.free(slot_arrays);
+
             const call_sites = try self.call_sites.toOwnedSlice(self.gpa);
             errdefer self.gpa.free(call_sites);
 
@@ -2020,7 +2049,9 @@ pub const Mir = struct {
                 .param_count = self.param_count,
                 .signature = self.signature,
                 .slot_roles = slot_roles,
+                .slot_arrays = slot_arrays,
                 .return_type = self.return_type,
+                .return_array = self.return_array,
                 .insts = insts,
                 .block_insts = block_insts,
                 .blocks = blocks,

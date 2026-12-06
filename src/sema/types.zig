@@ -494,6 +494,17 @@ fn arrayCountIn(pool: []const Type, length: TypeId) ?u32 {
 /// Physical storage for a fixed array, independent of its logical type.
 pub const ArrayStorage = enum { ordinary, columnar };
 
+/// A settled storage representation. A context that has no settled answer
+/// holds no descriptor. An ordinary array must be selected explicitly.
+pub const StorageType = struct {
+    ty: TypeId,
+    array: ArrayStorage,
+
+    pub fn compatible(self: StorageType, other: StorageType) bool {
+        return self.ty == other.ty and self.array == other.array;
+    }
+};
+
 /// One named part of a structure.
 pub const Field = struct {
     name: []const u8,
@@ -744,13 +755,19 @@ const Arrangement = struct {
         return made;
     }
 
-    fn fieldLayout(self: Arrangement, index: usize) Layout {
-        const ty = self.fields.items(.ty)[index];
-        return switch (self.fields.items(.layout)[index]) {
-            .ordinary => self.layoutOf(ty),
-            .columnar => self.columnarArrayLayout(ty, null) orelse
-                Layout.recorded(Layout.stop, 1, true),
+    fn fieldStorage(self: Arrangement, index: usize) StorageType {
+        return .{ .ty = self.fields.items(.ty)[index], .array = self.fields.items(.layout)[index] };
+    }
+
+    fn storageLayout(self: Arrangement, storage: StorageType) ?Layout {
+        return switch (storage.array) {
+            .ordinary => self.layoutOf(storage.ty),
+            .columnar => self.columnarArrayLayout(storage.ty, null),
         };
+    }
+
+    fn fieldLayout(self: Arrangement, index: usize) Layout {
+        return self.storageLayout(self.fieldStorage(index)) orelse Layout.recorded(Layout.stop, 1, true);
     }
 
     /// Arrange the record's top-level fields by column. A field's elements
@@ -9918,6 +9935,11 @@ pub const Typing = struct {
         return self.arrangement().layoutOf(t);
     }
 
+    pub fn storageLayout(self: *const Typing, storage: StorageType) ?Layout {
+        self.readsParts(storage.ty);
+        return self.arrangement().storageLayout(storage);
+    }
+
     /// Arrange a concrete fixed array of records by column using the same
     /// field layouts as an ordinary record. The caller owns the descriptors.
     /// A symbolic, non-record, or oversized array has no physical answer here.
@@ -10028,10 +10050,13 @@ pub const Typing = struct {
     }
 
     pub fn fieldType(self: *const Typing, t: TypeId, i: u32) TypeId {
-        if (self.get(t) == .closure) return self.fieldType(self.get(t).closure.environment, i);
+        return self.fieldStorage(t, i).ty;
+    }
+
+    pub fn fieldStorage(self: *const Typing, t: TypeId, i: u32) StorageType {
+        if (self.get(t) == .closure) return self.fieldStorage(self.get(t).closure.environment, i);
         self.readsParts(t);
-        const x = self.get(t).struct_;
-        return self.fields.items(.ty)[x.first_field + i];
+        return self.arrangement().fieldStorage(self.get(t).struct_.first_field + i);
     }
 
     /// Resolves a normalized field-name ID through the same field lookup as
@@ -17516,6 +17541,29 @@ test "columnar layout places unequal field strides without changing the ordinary
     try testing.expectEqual(@as(u32, 1), layout.columns[2].stride);
 }
 
+test "equal-sized arrays have incompatible ordinary and columnar storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const point = try builder.addStruct("Point", .copyable, &.{
+        .{ .name = "x", .ty = .u32 },
+        .{ .name = "y", .ty = .u32 },
+    });
+    const pair = try builder.arrayOf(point, 2);
+    const ordinary: StorageType = .{ .ty = pair, .array = .ordinary };
+    const columnar: StorageType = .{ .ty = pair, .array = .columnar };
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+
+    try testing.expectEqual(ordinary.ty, columnar.ty);
+    try testing.expectEqual(typing.storageLayout(ordinary).?, typing.storageLayout(columnar).?);
+    try testing.expect(!ordinary.compatible(columnar));
+    try testing.expect(ordinary.compatible(ordinary));
+    try testing.expect(columnar.compatible(columnar));
+    try testing.expect(typing.storageLayout(.{ .ty = .u32, .array = .columnar }) == null);
+}
+
 test "columnar layout inside a record determines the following field offset" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -17550,6 +17598,7 @@ test "columnar layout inside a record determines the following field offset" {
     var typing = try builder.finish(.empty);
     try testing.expectEqual(pair, typing.fieldType(ordinary, 1));
     try testing.expectEqual(pair, typing.fieldType(columnar, 1));
+    try testing.expect(!typing.fieldStorage(ordinary, 1).compatible(typing.fieldStorage(columnar, 1)));
     try testing.expectEqual(@as(u32, 56), typing.fieldOffset(ordinary, 2));
     try testing.expectEqual(@as(u32, 64), typing.layoutOf(ordinary).size);
     try testing.expectEqual(@as(u32, 8), typing.fieldOffset(columnar, 1));

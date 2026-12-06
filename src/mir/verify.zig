@@ -219,7 +219,15 @@ pub fn verify(
             .id = FunctionId.at(@intCast(i)),
             .enum_parts = &enum_parts,
         };
-        if (!try v.verify()) ok = false;
+        if (!try v.verify()) {
+            ok = false;
+        } else if (f.return_array == .columnar or
+            std.mem.indexOfScalar(types_mod.ArrayStorage, f.slot_arrays, .columnar) != null or
+            std.mem.indexOfScalar(types_mod.ArrayStorage, f.insts.items(.array_storage), .columnar) != null)
+        {
+            try v.reportFunction("columnar storage has no verified lowering", .{});
+            ok = false;
+        }
     }
     if (!ok) return false;
     for (module.functions, 0..) |*function, i| {
@@ -1084,6 +1092,10 @@ const Function = struct {
                 "there are {d} slot(s) and {d} slot role(s)",
                 .{ mir.locals.len, mir.slot_roles.len },
             );
+            return false;
+        }
+        if (mir.slot_arrays.len != mir.locals.len) {
+            try self.reportFunction("there are {d} slot(s) and {d} storage layout(s)", .{ mir.locals.len, mir.slot_arrays.len });
             return false;
         }
         return true;
@@ -2281,6 +2293,9 @@ const Function = struct {
                 .store_raw => try self.moves(id, mir.typeOf(id), "writes"),
                 .copy_value, .move_value => {
                     const p = mir.binaryOf(id);
+                    if (mir.storageOf(p.lhs).array != mir.storageOf(p.rhs).array) {
+                        try self.reportInstruction(id, "%{d} copies between incompatible physical layouts", .{id.index()});
+                    }
                     try self.writable(id, places[p.lhs.index()], "copies into");
                     try self.through(id, places[p.lhs.index()], mir.typeOf(id), "copies into");
                     try self.through(id, places[p.rhs.index()], mir.typeOf(id), "copies from");
@@ -2340,10 +2355,13 @@ const Function = struct {
 
     fn loadedValue(self: *Function, id: InstId) std.mem.Allocator.Error!void {
         const local = self.mir.localOf(id);
-        if (self.mir.typeOf(id) == self.mir.locals[local.index()]) return;
-        try self.reportInstruction(id, "%{d} loads a value of a different type from slot ${d}", .{
-            id.index(), local.index(),
-        });
+        const result = self.mir.storageOf(id);
+        const slot = self.mir.slotStorageOf(local);
+        if (result.ty != slot.ty) {
+            try self.reportInstruction(id, "%{d} loads a value of a different type from slot ${d}", .{ id.index(), local.index() });
+        } else if (!result.compatible(slot)) {
+            try self.reportInstruction(id, "%{d} loads a slot with a different physical layout", .{id.index()});
+        }
     }
 
     /// Checks that an instruction whose whole content is moving bytes moves
@@ -2608,7 +2626,18 @@ const Function = struct {
                     .call => try self.typedArguments(id),
                     .call_indirect => try self.typedIndirectArguments(id),
                     .load => try self.loadedValue(id),
-                    .load_indirect => _ = try self.indirectAddress(id, mir.unaryOf(id), false, "reads"),
+                    .addr_of => {
+                        if (mir.storageOf(id).array != mir.slotStorageOf(mir.localOf(id)).array) {
+                            try self.reportInstruction(id, "%{d} addresses a slot with a different physical layout", .{id.index()});
+                        }
+                    },
+                    .load_indirect => {
+                        const address = mir.unaryOf(id);
+                        _ = try self.indirectAddress(id, address, false, "reads");
+                        if (mir.storageOf(address).array != mir.storageOf(id).array) {
+                            try self.reportInstruction(id, "%{d} reads through an address with a different physical layout", .{id.index()});
+                        }
+                    },
                     .load_raw => _ = try self.indirectAddress(id, mir.rawAccessOf(id).address, true, "reads"),
                     .store => try self.storedValue(id),
                     .store_indirect => {
@@ -2671,6 +2700,8 @@ const Function = struct {
                 try self.reportInstruction(id, "%{d} returns a value through an indirect return", .{id.index()});
             } else if (self.mir.typeOf(value) != self.mir.return_type) {
                 try self.reportInstruction(id, "%{d} returns an address of the wrong type", .{id.index()});
+            } else if (!self.mir.storageOf(value).compatible(self.mir.returnStorage())) {
+                try self.reportInstruction(id, "%{d} returns an address with a different physical layout", .{id.index()});
             }
             return;
         }
@@ -2711,6 +2742,8 @@ const Function = struct {
             try self.reportInstruction(id, "%{d} ordinary call targets a Never-returning function", .{id.index()});
         } else if (!is_noreturn and self.mir.typeOf(id) != result_type) {
             try self.reportInstruction(id, "%{d} call result type differs from its target", .{id.index()});
+        } else if (!is_noreturn and self.mir.storageOf(id).array != callee.return_array) {
+            try self.reportInstruction(id, "%{d} call result uses a different physical layout from its target", .{id.index()});
         }
         // A call passing the wrong number of them is `arguments`' to report,
         // and nothing here would add to it.
@@ -2743,6 +2776,10 @@ const Function = struct {
                     "%{d} passes managed address argument {d} with the wrong type",
                     .{ id.index(), i },
                 );
+                continue;
+            }
+            if (wants_address and !self.mir.storageOf(a).compatible(callee.slotStorageOf(LocalId.at(@intCast(i))))) {
+                try self.reportInstruction(id, "%{d} passes managed address argument {d} with a different physical layout", .{ id.index(), i });
                 continue;
             }
             const loss = if (wants_address) null else self.pointerTransportLoss(wants, self.mir.typeOf(a));
@@ -5832,6 +5869,82 @@ test "the entry point returns a register, so a slot escaping it is reported" {
     const got = try h.run();
     try testing.expect(!got.ok);
     try expectSaid(got.said, "returns the address of a slot in this frame");
+}
+
+test "a byte copy refuses unequal layouts for the same array type and size" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    const array = Harness.callback_array;
+    const source = try b.addLocal(array, .value);
+    const destination = try b.addLocal(array, .value);
+    const entry = try b.addBlock();
+    const src = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = array, .span = Span.empty, .data = .{ .local = source } });
+    const dst = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = array, .span = Span.empty, .data = .{ .local = destination } });
+    _ = try b.addInst(entry, .{ .tag = .copy_value, .ty = array, .span = Span.empty, .data = .{ .binary = .{ .lhs = dst, .rhs = src } } });
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const a: types_mod.StorageType = .{ .ty = array, .array = .ordinary };
+    const c: types_mod.StorageType = .{ .ty = array, .array = .columnar };
+    try testing.expectEqual(h.module.types.storageLayout(a).?, h.module.types.storageLayout(c).?);
+    try testing.expect((try h.run()).ok);
+
+    @constCast(h.module.functions[0].slot_arrays)[destination.index()] = .columnar;
+    h.module.functions[0].insts.items(.array_storage)[dst.index()] = .columnar;
+    const mutated = try h.run();
+    try testing.expect(!mutated.ok);
+    try expectSaid(mutated.said, "copies between incompatible physical layouts");
+}
+
+test "a direct call requires the callee's physical array layout" {
+    const gpa = testing.allocator;
+    const array = Harness.callback_array;
+    var caller = Builder.init(gpa);
+    defer caller.deinit();
+    const entry = try caller.addBlock();
+    const slot = try caller.addStorageLocal(.{ .ty = array, .array = .columnar }, .value);
+    const input = try caller.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = array, .array_storage = .columnar, .span = Span.empty, .data = .{ .local = slot } });
+    const call = try caller.addCall(entry, .value, .unit, Span.empty, FunctionId.at(1), &.{input});
+    _ = try caller.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = call } });
+
+    var callee = Builder.init(gpa);
+    defer callee.deinit();
+    const body = try callee.addBlock();
+    callee.param_count = 1;
+    _ = try callee.addLocal(array, .managed_address);
+    const unit = try callee.addInst(body, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try callee.setTerminator(body, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    const functions = try gpa.alloc(Mir, 2);
+    functions[0] = try caller.finish(entry, .from(0));
+    functions[1] = try callee.finish(body, .from(0));
+    var h = try Harness.init(gpa, functions);
+    defer h.deinit();
+    const result = try h.run();
+    try testing.expect(!result.ok);
+    try expectSaid(result.said, "passes managed address argument 0 with a different physical layout");
+}
+
+test "an indirect return requires the declared physical array layout" {
+    const gpa = testing.allocator;
+    const array = Harness.callback_array;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    b.return_type = array;
+    b.return_array = .columnar;
+    const entry = try b.addBlock();
+    const slot = try b.addLocal(array, .value);
+    const addr = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = array, .span = Span.empty, .data = .{ .local = slot } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = addr } });
+
+    var h = try Harness.init(gpa, try behindTheEntry(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const result = try h.run();
+    try testing.expect(!result.ok);
+    try expectSaid(result.said, "returns an address with a different physical layout");
 }
 
 test "a copy sized from the wrong end is reported at the narrow end" {
