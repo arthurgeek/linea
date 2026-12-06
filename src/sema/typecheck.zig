@@ -770,6 +770,7 @@ fn typecheckInternal(
     defer c.length_reads.deinit(gpa);
     defer c.selected_places.deinit(gpa);
     defer c.place_projections.deinit(gpa);
+    defer c.columnar_locals.deinit(gpa);
     defer c.swizzles.deinit(gpa);
     defer c.implicit_test_successes.deinit(gpa);
     defer c.try_conversions.deinit(gpa);
@@ -1595,7 +1596,7 @@ fn typecheckInternal(
         c.current = program.moduleOf(d);
         c.generic = d;
         const annotation = ast.declReturnRef(d);
-        if (annotation.wasWritten()) c.setBindingType(b, try c.bindingTypeCountingLiteral(annotation, ast.declInit(d)));
+        if (annotation.wasWritten()) c.setBindingType(b, try c.bindingTypeCountingLiteral(annotation, ast.declInit(d), false));
         c.generic = node.DeclId.none;
     }
     c.constants_typed = true;
@@ -2067,6 +2068,8 @@ fn typecheckInternal(
     c.try_conversions = .empty;
     typing.place_projections = c.place_projections;
     c.place_projections = .empty;
+    typing.columnar_locals = c.columnar_locals;
+    c.columnar_locals = .empty;
     typing.swizzles = c.swizzles;
     c.swizzles = .empty;
     typing.field_names = c.field_names;
@@ -6457,6 +6460,7 @@ const Checker = struct {
     length_reads: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, types_mod.PlaceProjection) = .empty,
+    columnar_locals: std.AutoHashMapUnmanaged(BindingId, void) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, types_mod.Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     try_conversions: std.AutoHashMapUnmanaged(ExprId, types_mod.TryConversion) = .empty,
@@ -6934,7 +6938,7 @@ const Checker = struct {
         for (prefix.seed.declarations, 0..) |checked, i| self.defaults_folded[i] = checked;
         try self.type_application_arguments.appendSlice(gpa, saved.type_application_arguments);
         for (0..saved.binding_types.len()) |i| self.constant_taken[i] = self.res.kindOf(BindingId.at(@intCast(i))) == .constant;
-        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "construction_contexts", "written_parameter_sources", "adopted_preconditions", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
+        inline for (.{ "literal_values", "conversion_targets", "integer_properties", "length_reads", "selected_places", "place_projections", "columnar_locals", "swizzles", "implicit_test_successes", "try_conversions", "field_names", "type_selections", "value_names_in_type_slots", "contract_variants", "readonly_places", "carried_places", "borrowed_temporaries", "interpolation_positions", "refused", "folded_indices", "constant_values", "field_name_spellings", "type_applications", "construction_contexts", "written_parameter_sources", "adopted_preconditions", "call_type_defaults", "variant_uses", "part_selections", "contract_parameters", "traversal_positions", "binding_labels" }) |field| {
             @field(self, field) = try @field(saved, field).clone(gpa);
         }
         var callable_sources = saved.callable_bound_sources.iterator();
@@ -8896,27 +8900,39 @@ const Checker = struct {
         }
     }
 
-    fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId) !TypeId {
+    fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId, local: bool) !TypeId {
         if (!ref.soa or array == .poison) return array;
-        const element = self.builder.get(array).array.element;
-        if (element == .poison or self.refusedBefore(ref.at)) return .poison;
-        try self.noteRefused(ref.at);
+        const shape = self.builder.get(array).array;
+        const element = shape.element;
+        if (element == .poison) return .poison;
 
-        // At a written type use a generic row can still be symbolic and
-        // record fields can still be incomplete. The declared row kind can
-        // be refused here; concrete capability and layout checks belong to
-        // the specialization that fills those parts.
-        const candidate = switch (self.builder.get(element)) {
-            .struct_ => |row| row.ownership_policy == .copyable,
+        // Generic fields and signatures can still have open row types here.
+        // A concrete local has filled row types and can settle its layout.
+        const row = self.builder.get(element);
+        var candidate = switch (row) {
+            .struct_ => |shape_row| shape_row.ownership_policy == .copyable,
             .parameter => true,
             else => false,
         };
-        if (!candidate) {
-            try self.reportAtToken(.t_soa_layout, ref.at, "an SoA array requires an owned, copyable struct as its element type", "this row cannot use columnar storage", null);
-        } else {
-            try self.reportAtToken(.t_soa_layout, ref.at, "this SoA array has no verified physical layout", "a columnar array requires a verified storage layout", null);
+        if (candidate and local and row == .struct_) {
+            candidate = (try self.builder.capabilityOfWithin(self.generic, element)) == .copyable and
+                !try self.builder.mayCarryDependencies(element);
         }
-        return .poison;
+        const layout = if (candidate and local and row == .struct_)
+            self.builder.view().storageLayout(.{ .ty = array, .array = .columnar })
+        else
+            null;
+        if (!self.refusedBefore(ref.at)) {
+            try self.noteRefused(ref.at);
+            if (!candidate) {
+                try self.reportAtToken(.t_soa_layout, ref.at, "an SoA array requires an owned, copyable struct as its element type", "this row cannot use columnar storage", null);
+            } else {
+                try self.reportAtToken(.t_soa_layout, ref.at, "this SoA array has no verified physical lowering", "columnar emission is not yet admitted", null);
+            }
+        }
+        // Preserve the local's type so place checking can qualify projections
+        // while the diagnostic keeps the program out of lowering.
+        return if (layout != null) array else .poison;
     }
 
     fn typeOfRefOf(
@@ -11257,7 +11273,7 @@ const Checker = struct {
         else
             try self.typeOfRefOf(m, owner, written[0]);
 
-        return self.checkWrittenArrayStorage(ref, try self.arrayTypeWithElement(ref, element));
+        return self.checkWrittenArrayStorage(ref, try self.arrayTypeWithElement(ref, element), false);
     }
 
     /// Resolves a binding's written type, counting each `_` length from the
@@ -11265,7 +11281,7 @@ const Checker = struct {
     /// constants both read their type here, before their elements are
     /// checked. Each dimension reads only its first row; ordinary checking
     /// then verifies every row against the resulting concrete array type.
-    fn bindingTypeCountingLiteral(self: *Checker, written: node.TypeRef, initializer: ExprId) std.mem.Allocator.Error!TypeId {
+    fn bindingTypeCountingLiteral(self: *Checker, written: node.TypeRef, initializer: ExprId, local: bool) std.mem.Allocator.Error!TypeId {
         const ref = self.ast.withoutTypeGroups(written);
         try self.noteRepresentationSource(self.generic, ref);
         if (ref.kind != .array) return self.typeOfRef(ref);
@@ -11284,12 +11300,12 @@ const Checker = struct {
             ExprId.none;
         // An element type that names nothing leaves the length still read,
         // as it is wherever an array type is written.
-        const element = try self.bindingTypeCountingLiteral(arguments[0], element_initializer);
+        const element = try self.bindingTypeCountingLiteral(arguments[0], element_initializer, false);
         const array = if (inferred)
             try self.builder.arrayOf(element, @intCast(items.?.len))
         else
             try self.arrayTypeWithElement(ref, element);
-        return self.checkWrittenArrayStorage(ref, array);
+        return self.checkWrittenArrayStorage(ref, array, local);
     }
 
     /// Reports a `_` length with no array literal to count. `in_binding`
@@ -18408,7 +18424,7 @@ const Checker = struct {
             // initialiser its context: poison, so a literal that needs a type
             // is not reported as lacking one, and nothing in the value is
             // held against a type nobody knows.
-            const ty = try self.bindingTypeCountingLiteral(d.annotation, d.init);
+            const ty = try self.bindingTypeCountingLiteral(d.annotation, d.init, b != .none and d.pattern == .none);
             break :blk .{
                 .ty = ty,
                 .at = self.locOfWritten(d.annotation),
@@ -18479,6 +18495,9 @@ const Checker = struct {
             // nothing more.
             const bound = if (annotated) |a| a.ty else if (d.annotation.wasWritten()) TypeId.poison else t;
             self.setBindingType(b, bound);
+            if (bound != .poison and d.annotation.wasWritten() and self.ast.withoutTypeGroups(d.annotation).soa) {
+                try self.columnar_locals.put(self.gpa, b, {});
+            }
             const labels = if (d.annotation.wasWritten())
                 self.labelSources().ofWritten(d.annotation, bound)
             else if (d.init != ExprId.none) self.calleeLabels(d.init) else null;
@@ -28985,6 +29004,25 @@ const Checker = struct {
         if (self.builder.get(of) == .array) {
             const array = self.builder.get(of).array;
             if (array.element == .poison) return self.record(id, .poison);
+            const owner = self.ast.withoutGroups(base);
+            if (id != self.callee and selector == .identifier and self.ast.exprTag(owner) == .name_ref and
+                self.columnar_locals.contains(self.res.targetOf(owner)))
+            {
+                if (try self.builder.lookupField(array.element, name)) |field| {
+                    if (self.sealedHere(array.element)) return self.reportSealed(id, array.element, "only its own module can read its parts");
+                    const ordinal: types_mod.FieldOrdinal = @enumFromInt(field.index);
+                    try self.field_names.put(self.gpa, self.ast.exprMain(id), .{ .receiver = array.element, .field = ordinal });
+                    try self.place_projections.put(self.gpa, id, .{
+                        .base = base,
+                        .observations = adjustment.observations,
+                        .receiver = of,
+                        .field = ordinal,
+                        .column = true,
+                    });
+                    if (adjustment.observations > 0) try self.readonly_places.put(self.gpa, id, {});
+                    return self.finishSelection(id, try self.builder.arrayOfLength(field.ty, array.length), expected);
+                }
+            }
             if (self.arithmeticHolds(array.element)) {
                 if (types_mod.Swizzle.fromName(base, of, adjustment.observations, name)) |swizzle| {
                     if (self.builder.arrayCount(array.length)) |count| {
@@ -46226,6 +46264,57 @@ test "places under one root overlap by prefix, not by root" {
         \\    bump(&o.inner, copy(o).z)
         \\}
     ));
+}
+
+test "column place source diagnostics distinguish aliasing from disjoint rows and fields" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const decls =
+        \\@(copyable)
+        \\struct Particle { x: UInt8, y: UInt8 }
+        \\pub fn both(inout a: UInt8, inout b: UInt8) {
+        \\    a = 1
+        \\    b = 2
+        \\}
+        \\pub fn column_and_cell(inout column: [UInt8; 2], inout cell: UInt8) {
+        \\    column[0] = 1
+        \\    cell = 2
+        \\}
+        \\fn main() -> UInt8 {
+        \\    var particles: @soa [Particle; 2] = [
+        \\        .{ x = 0, y = 0 }, .{ x = 0, y = 0 },
+        \\    ]
+        \\
+    ;
+    const cases = [_]struct { call: []const u8, aliases: bool }{
+        .{ .call = "both(&particles.x[0], &particles[0].x)", .aliases = true },
+        .{ .call = "both(&particles.x[1], &particles[0].x)", .aliases = false },
+        .{ .call = "both(&particles.x[0], &particles[0].y)", .aliases = false },
+        .{ .call = "both(&particles.x[0], &particles[UInt64(particles[1].y)].x)", .aliases = true },
+        .{ .call = "column_and_cell(&particles.x, &particles[UInt64(particles[1].y)].x)", .aliases = true },
+        .{ .call = "column_and_cell(&particles.x, &particles[UInt64(particles[1].y)].y)", .aliases = false },
+    };
+    for (cases) |case| {
+        var sink = Sink.init(gpa);
+        const text = try std.fmt.allocPrint(gpa, "{s}    {s}\n    particles[0].x\n}}\n", .{ decls, case.call });
+        _ = try checkSourceInto(gpa, text, &sink);
+        var alias_found = false;
+        var gate_found = false;
+        for (sink.items()) |diagnostic| {
+            if (diagnostic.severity != .err) continue;
+            switch (diagnostic.code orelse return error.TestUnexpectedResult) {
+                .n_aliased => alias_found = true,
+                .t_soa_layout => gate_found = true,
+                else => {
+                    std.debug.print("unexpected diagnostic in {s}: {s}\n", .{ case.call, diagnostic.message });
+                    return error.TestUnexpectedResult;
+                },
+            }
+        }
+        try testing.expect(gate_found);
+        try testing.expectEqual(case.aliases, alias_found);
+    }
 }
 
 test "parentheses do not change which places overlap" {

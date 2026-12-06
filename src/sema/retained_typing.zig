@@ -60,7 +60,7 @@ fn attachField(comptime field: std.builtin.Type.StructField, gpa: Allocator, sav
             try mapMap(gpa, relocation, owners)
         else
             null;
-    } else if (comptime in(name, &.{
+    } else if (comptime std.mem.eql(u8, name, "columnar_locals") or in(name, &.{
         "literal_values",            "conversion_targets",    "integer_properties",      "length_reads",           "selected_places",         "place_projections",     "swizzles",
         "implicit_test_successes",   "field_names",           "type_selections",         "contract_variants",      "readonly_places",         "carried_places",        "borrowed_temporaries",
         "constant_values",           "contract_parameters",   "variant_uses",            "part_selections",        "interpolation_positions", "refused",               "folded_indices",

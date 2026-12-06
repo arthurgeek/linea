@@ -7514,6 +7514,7 @@ pub const Typing = struct {
     /// mismatches. Rejected selection steps have no entry.
     selected_places: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     place_projections: std.AutoHashMapUnmanaged(ExprId, PlaceProjection) = .empty,
+    columnar_locals: std.AutoHashMapUnmanaged(ids.BindingId, void) = .empty,
     swizzles: std.AutoHashMapUnmanaged(ExprId, Swizzle) = .empty,
     implicit_test_successes: std.AutoHashMapUnmanaged(ExprId, TypeId) = .empty,
     /// Every `?` that converts its error through `From`. A `?` absent here
@@ -8082,6 +8083,7 @@ pub const Typing = struct {
         self.length_reads.deinit(gpa);
         self.selected_places.deinit(gpa);
         self.place_projections.deinit(gpa);
+        self.columnar_locals.deinit(gpa);
         self.swizzles.deinit(gpa);
         self.implicit_test_successes.deinit(gpa);
         self.try_conversions.deinit(gpa);
