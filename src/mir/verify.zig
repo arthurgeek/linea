@@ -915,7 +915,6 @@ const Function = struct {
 
     fn verify(self: *Function, columnar: bool) std.mem.Allocator.Error!bool {
         if (!try self.references()) return false;
-        if (columnar and !try self.columnProjections()) return false;
         if (!try self.loopRequests()) return false;
         if (!try self.foreignEntriesReachOnlyC()) return false;
 
@@ -925,6 +924,7 @@ const Function = struct {
         defer self.locations = &.{};
 
         if (!try self.roles()) return false;
+        if (columnar and !try self.columnProjections()) return false;
         if (self.mir.index_loops.len == 0) {
             if (@import("index_loops.zig").scopeError(self.mir)) |reason| {
                 try self.report(Span.empty, "invalid counted index loop: {s}", .{reason});
@@ -1698,12 +1698,12 @@ const Function = struct {
         return false;
     }
 
-    const ColumnBound = struct { index: InstId, count: u32 };
-    const ColumnBounds = std.AutoHashMapUnmanaged(ColumnBound, void);
+    const ColumnBound = struct { index: InstId, limit: u32, comparison: mir_mod.Inst.Tag };
+    const ColumnBounds = std.AutoHashMapUnmanaged(ColumnBound, InstId);
 
-    /// Follow each block in execution order. An earlier unsigned comparison
-    /// against this column's exact length is sufficient evidence for a
-    /// forward index. Facts expire at the end of the block.
+    /// Follow each block in execution order. A forward index must be smaller
+    /// than the column's length. A from-end distance must be in 1..=length
+    /// before subtracting it from that length. Facts expire at block end.
     fn columnProjections(self: *Function) std.mem.Allocator.Error!bool {
         const mir = self.mir;
         var bounds: ColumnBounds = .empty;
@@ -1713,7 +1713,10 @@ const Function = struct {
             bounds.clearRetainingCapacity();
             for (mir.instsOf(BlockId.at(@intCast(block)))) |id| {
                 switch (mir.tagOf(id)) {
-                    .check => if (self.columnBound(id)) |bound| try bounds.put(self.gpa, bound, {}),
+                    .check => if (self.columnBound(id)) |bound| {
+                        const first = try bounds.getOrPut(self.gpa, bound);
+                        if (!first.found_existing) first.value_ptr.* = id;
+                    },
                     .field_addr => if (!try self.columnProjection(id, &bounds)) return false,
                     else => {},
                 }
@@ -1725,12 +1728,31 @@ const Function = struct {
     fn columnBound(self: *const Function, id: InstId) ?ColumnBound {
         const mir = self.mir;
         const check = mir.checkOf(id);
-        if (check.kind != .index_out_of_bounds or mir.tagOf(check.value) != .cmp_lt) return null;
-        const comparison = mir.binaryOf(check.value);
-        const info = mir.typeOf(comparison.lhs).integerInfo() orelse return null;
-        if (info.signed or mir.tagOf(comparison.rhs) != .constant or mir.typeOf(comparison.rhs) != .u64) return null;
-        const count = std.math.cast(u32, mir.constantOf(comparison.rhs)) orelse return null;
-        return .{ .index = comparison.lhs, .count = count };
+        if (check.kind != .index_out_of_bounds) return null;
+        const comparison = mir.tagOf(check.value);
+        switch (comparison) {
+            .cmp_lt, .cmp_le, .cmp_ge => {},
+            else => return null,
+        }
+        const values = mir.binaryOf(check.value);
+        const info = mir.typeOf(values.lhs).integerInfo() orelse return null;
+        if (info.signed or mir.tagOf(values.rhs) != .constant or mir.typeOf(values.rhs) != .u64) return null;
+        const limit = std.math.cast(u32, mir.constantOf(values.rhs)) orelse return null;
+        return .{ .index = values.lhs, .limit = limit, .comparison = comparison };
+    }
+
+    fn checkedColumnIndex(self: *const Function, index: InstId, offset: InstId, count: u32, bounds: *const ColumnBounds) bool {
+        if (bounds.get(.{ .index = index, .limit = count, .comparison = .cmp_lt })) |check| {
+            if (self.precedes(check, offset)) return true;
+        }
+        const mir = self.mir;
+        if (mir.tagOf(index) != .sub or mir.typeOf(index) != .u64) return false;
+        const distance = mir.binaryOf(index);
+        const lower = bounds.get(.{ .index = distance.rhs, .limit = 1, .comparison = .cmp_ge }) orelse return false;
+        const upper = bounds.get(.{ .index = distance.rhs, .limit = count, .comparison = .cmp_le }) orelse return false;
+        return mir.tagOf(distance.lhs) == .constant and mir.typeOf(distance.lhs) == .u64 and
+            mir.constantOf(distance.lhs) == count and mir.typeOf(distance.rhs) == .u64 and
+            self.precedes(lower, index) and self.precedes(upper, index) and self.precedes(index, offset);
     }
 
     fn columnProjection(self: *Function, id: InstId, bounds: *const ColumnBounds) std.mem.Allocator.Error!bool {
@@ -1772,7 +1794,7 @@ const Function = struct {
             if (mir.tagOf(scale.rhs) == .constant and mir.typeOf(scale.rhs) == .u64 and
                 mir.constantOf(scale.rhs) == stride)
             {
-                if (bounds.contains(.{ .index = scale.lhs, .count = count.? })) return true;
+                if (self.checkedColumnIndex(scale.lhs, field.offset, count.?, bounds)) return true;
                 try self.reportInstruction(id, "%{d} has no preceding check for this column index", .{id.index()});
                 return false;
             }
@@ -6084,6 +6106,60 @@ test "columnar projections reject a mutated dynamic stride or bounds check" {
     const late_check = try h.run();
     try testing.expect(!late_check.ok);
     try expectSaid(late_check.said, "has no preceding check for this column index");
+}
+
+test "columnar projections require both from-end index bounds" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    const rows = Harness.plain_array;
+    const slot = try b.addStorageLocal(.{ .ty = rows, .array = .columnar }, .value);
+    const entry = try b.addBlock();
+    const base = try b.addInst(entry, .{ .tag = .addr_of, .result_role = .managed_address, .ty = rows, .array_storage = .columnar, .span = Span.empty, .data = .{ .local = slot } });
+    const zero = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 0 } });
+    const column = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = Harness.word_array, .span = Span.empty, .data = .{ .field = .{ .base = base, .offset = zero, .part = .at(0) } } });
+    const back = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 1 } });
+    const one = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 1 } });
+    const length = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 2 } });
+    const lower = try b.addInst(entry, .{ .tag = .cmp_ge, .ty = .bool_, .span = Span.empty, .data = .{ .binary = .{ .lhs = back, .rhs = one } } });
+    const upper = try b.addInst(entry, .{ .tag = .cmp_le, .ty = .bool_, .span = Span.empty, .data = .{ .binary = .{ .lhs = back, .rhs = length } } });
+    var checks: [2]InstId = undefined;
+    for ([_]InstId{ lower, upper }, &checks) |condition, *check| {
+        check.* = try b.addInst(entry, .{ .tag = .check, .ty = .bool_, .span = Span.empty, .data = .{ .check = .{ .value = condition, .kind = .index_out_of_bounds } } });
+    }
+    const index = try b.addInst(entry, .{ .tag = .sub, .ty = .u64, .span = Span.empty, .data = .{ .binary = .{ .lhs = length, .rhs = back } } });
+    const stride = try b.addInst(entry, .{ .tag = .constant, .ty = .u64, .span = Span.empty, .data = .{ .constant = 8 } });
+    const offset = try b.addInst(entry, .{ .tag = .mul, .ty = .u64, .span = Span.empty, .data = .{ .binary = .{ .lhs = index, .rhs = stride } } });
+    _ = try b.addInst(entry, .{ .tag = .field_addr, .result_role = .managed_address, .ty = .u64, .span = Span.empty, .data = .{ .field = .{ .base = column, .offset = offset } } });
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const baseline = try h.run();
+    try testing.expect(!baseline.ok);
+    try expectSaid(baseline.said, "columnar storage has no verified lowering");
+
+    const data = h.module.functions[0].insts.items(.data);
+    data[one.index()].constant = 0;
+    const bad_lower = try h.run();
+    try testing.expect(!bad_lower.ok);
+    try expectSaid(bad_lower.said, "has no preceding check for this column index");
+
+    data[one.index()].constant = 1;
+    data[upper.index()].binary.rhs = back;
+    const bad_upper = try h.run();
+    try testing.expect(!bad_upper.ok);
+    try expectSaid(bad_upper.said, "has no preceding check for this column index");
+
+    data[upper.index()].binary.rhs = length;
+    const instructions = @constCast(h.module.functions[0].instsOf(entry));
+    const check_position = std.mem.indexOfScalar(InstId, instructions, checks[1]).?;
+    const subtract_position = std.mem.indexOfScalar(InstId, instructions, index).?;
+    std.mem.swap(InstId, &instructions[check_position], &instructions[subtract_position]);
+    const late_upper = try h.run();
+    try testing.expect(!late_upper.ok);
+    try expectSaid(late_upper.said, "has no preceding check for this column index");
 }
 
 test "zero-byte columnar projections still require a field and an in-bounds row" {
