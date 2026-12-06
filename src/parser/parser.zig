@@ -4431,13 +4431,26 @@ const Parser = struct {
             try self.builder.addTypeRef(referent);
             return .{ .kind = .borrow, .at = at, .name = .none, .args = .{ .start = start, .end = start + 1 } };
         }
-        var qualified_at: TokenId = .none;
-        if (self.startsSimdType()) {
-            qualified_at = self.cursor.advance();
+        const qualified_at = self.cursor.current();
+        const first_qualifier = self.arrayTypeQualifier();
+        var qualifiers = std.EnumSet(ArrayTypeQualifier).initEmpty();
+        while (self.arrayTypeQualifier()) |qualifier| {
+            const at = self.cursor.advance();
             _ = self.cursor.advance();
+            if (qualifiers.contains(qualifier)) {
+                try self.reportAt(.s_type, at, "an array type repeats its qualifier", "write the qualifier once");
+            }
+            qualifiers.insert(qualifier);
+        }
+        if (first_qualifier) |qualifier| {
             if (!self.cursor.at(.l_bracket)) {
-                try self.reportAt(.s_type, qualified_at, "SIMD qualification requires an array type", "write `@simd [T; N]`");
-                qualified_at = .none;
+                switch (qualifier) {
+                    .simd => try self.reportAt(.s_type, qualified_at, "SIMD qualification requires an array type", "write `@simd [T; N]`"),
+                    .soa => try self.reportAt(.s_type, qualified_at, "SoA qualification requires an array type", "write `@soa [T; N]`"),
+                }
+                qualifiers = .initEmpty();
+            } else if (qualifiers.count() > 1) {
+                try self.reportAt(.s_type, qualified_at, "this array cannot combine SoA and SIMD qualifiers", "request SIMD on a scalar column");
             }
         }
         var base = if (self.cursor.at(.l_bracket))
@@ -4448,8 +4461,9 @@ const Parser = struct {
             try self.parseCallableType()
         else
             try self.parseNamedType();
-        if (qualified_at != .none) {
-            base.simd = true;
+        if (qualifiers.count() != 0) {
+            base.simd = qualifiers.contains(.simd);
+            base.soa = qualifiers.contains(.soa);
             base.at = qualified_at;
         }
         measure.operand();
@@ -4579,14 +4593,20 @@ const Parser = struct {
     fn startsWrittenType(self: *const Parser) bool {
         return self.cursor.at(.identifier) or self.cursor.at(.l_bracket) or
             self.cursor.at(.l_paren) or self.cursor.at(.keyword_borrow) or
-            self.startsCallableType() or self.startsSimdType();
+            self.startsCallableType() or self.arrayTypeQualifier() != null;
     }
 
-    fn startsSimdType(self: *const Parser) bool {
-        if (!self.cursor.at(.at_sign)) return false;
+    const ArrayTypeQualifier = enum { simd, soa };
+
+    fn arrayTypeQualifier(self: *const Parser) ?ArrayTypeQualifier {
+        if (!self.cursor.at(.at_sign)) return null;
         var look = self.cursor;
         _ = look.advance();
-        return look.at(.identifier) and std.mem.eql(u8, look.textOf(look.current()), "simd");
+        if (!look.at(.identifier)) return null;
+        const spelling = look.textOf(look.current());
+        if (std.mem.eql(u8, spelling, "simd")) return .simd;
+        if (std.mem.eql(u8, spelling, "soa")) return .soa;
+        return null;
     }
 
     fn startsCallableType(self: *const Parser) bool {
@@ -12876,6 +12896,36 @@ test "benchmark declarations refuse invalid case shapes" {
             if (std.mem.eql(u8, diagnostic.message, case.message)) found = true;
         }
         try testing.expect(found);
+    }
+}
+
+test "soa qualified array parses at each fixed-array type use" {
+    const cases = [_][]const u8{
+        "fn advance(inout values: @soa [Particle; 2]) {}",
+        "fn arrange() -> @soa [Particle; 2] { [] }",
+        "fn prepare() { let values: @soa [Particle; 2] = [] }",
+        "struct Holder { particles: @soa [Particle; 2] }",
+    };
+    for (cases) |source| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const codes = try codesOf(arena.allocator(), source);
+        try testing.expectEqual(@as(usize, 0), codes.len);
+    }
+}
+
+test "soa qualified array diagnoses nonarrays and unsupported combinations" {
+    const cases = [_][]const u8{
+        "fn advance(inout values: @soa Particle) {}",
+        "fn advance(inout values: @soa @simd [Particle; 2]) {}",
+        "fn advance(inout values: @simd @soa [Particle; 2]) {}",
+        "fn advance(inout values: @soa @soa [Particle; 2]) {}",
+    };
+    for (cases) |source| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const codes = try codesOf(arena.allocator(), source);
+        try testing.expectEqualSlices(?Code, &.{.s_type}, codes);
     }
 }
 

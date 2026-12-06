@@ -8890,9 +8890,18 @@ const Checker = struct {
     /// become a handle. A renderer that read the source instead was answering
     /// a question already answered, and answered it differently: the mono dump
     /// declared one name and referred to the same type by another.
-    fn noteRepresentationSource(self: *Checker, owner: DeclId, ref: node.TypeRef) !void {
-        if (!ref.simd) return;
-        if (self.representation_source_owners) |*owners| try owners.put(self.gpa, owner, {});
+    fn noteRepresentationSource(self: *Checker, owner: DeclId, ref: node.TypeRef) !bool {
+        if (ref.soa) {
+            if (!self.refusedBefore(ref.at)) {
+                try self.noteRefused(ref.at);
+                try self.reportAtToken(.t_soa_layout, ref.at, "this SoA array has no verified physical layout", "a columnar array requires a verified storage layout", null);
+            }
+            return false;
+        }
+        if (ref.simd) {
+            if (self.representation_source_owners) |*owners| try owners.put(self.gpa, owner, {});
+        }
+        return true;
     }
 
     fn typeOfRefOf(
@@ -8901,7 +8910,7 @@ const Checker = struct {
         owner: node.DeclId,
         ref: node.TypeRef,
     ) std.mem.Allocator.Error!TypeId {
-        try self.noteRepresentationSource(owner, ref);
+        if (!try self.noteRepresentationSource(owner, ref)) return .poison;
         switch (ref.kind) {
             .grouped => {
                 const arguments = self.ast.typeArgs(ref.args);
@@ -11243,7 +11252,7 @@ const Checker = struct {
     /// then verifies every row against the resulting concrete array type.
     fn bindingTypeCountingLiteral(self: *Checker, written: node.TypeRef, initializer: ExprId) std.mem.Allocator.Error!TypeId {
         const ref = self.ast.withoutTypeGroups(written);
-        try self.noteRepresentationSource(self.generic, ref);
+        if (!try self.noteRepresentationSource(self.generic, ref)) return .poison;
         if (ref.kind != .array) return self.typeOfRef(ref);
         const arguments = self.ast.typeArgs(ref.args);
         if (arguments.len != 1) return .poison;
