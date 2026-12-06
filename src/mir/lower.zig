@@ -3257,6 +3257,7 @@ const Lowerer = struct {
     }
 
     const ColumnarRow = struct { array: ExprId, index: ExprId };
+    const RowTransfer = enum { gather, scatter };
 
     fn columnarRow(self: *const Lowerer, id: ExprId) ?ColumnarRow {
         if (self.ast.exprTag(id) != .index or self.calls.rangePlaceOf(self.typing, id) != null) return null;
@@ -3273,7 +3274,7 @@ const Lowerer = struct {
         self: *Lowerer,
         subscript: ColumnarRow,
         row: InstId,
-        direction: enum { gather, scatter },
+        direction: RowTransfer,
         span: Span,
     ) std.mem.Allocator.Error!void {
         const array_type = try self.typeAt(subscript.array);
@@ -3282,13 +3283,26 @@ const Lowerer = struct {
         const length = self.types().concreteCount(array.length);
         const index_type = try self.typeAt(subscript.index);
         const position = try self.arrayPosition(length, .{ .wrote = subscript.index }, index_type, span);
-        for (0..self.types().fieldCount(array.element)) |index| {
+        try self.transferColumnFields(base, row, position, direction, span);
+    }
+
+    fn transferColumnFields(
+        self: *Lowerer,
+        array: InstId,
+        row: InstId,
+        position: ArrayPosition,
+        direction: RowTransfer,
+        span: Span,
+    ) std.mem.Allocator.Error!void {
+        const array_type = self.b.insts.items(.ty)[array.index()];
+        const row_type = self.types().get(array_type).array.element;
+        for (0..self.types().fieldCount(row_type)) |index| {
             const field: u32 = @intCast(index);
-            const member = self.types().fieldType(array.element, field);
+            const member = self.types().fieldType(row_type, field);
             if (!self.carriesBytes(member)) continue;
-            const column = try self.columnAddress(base, array_type, field, span);
+            const column = try self.columnAddress(array, array_type, field, span);
             const selected = try self.arrayAddressAt(column, member, position, span);
-            const offset = self.types().fieldOffset(array.element, field);
+            const offset = self.types().fieldOffset(row_type, field);
             const row_field = try self.fieldAddr(row, member, offset, .at(field), span);
             const from, const to = switch (direction) {
                 .gather => .{ selected, row_field },
@@ -4600,10 +4614,18 @@ const Lowerer = struct {
         // reads there cannot come apart.
         self.block = body;
         const item = try self.typeAt(f.args[0]);
-        const stride = try self.emit(.constant, .u64, span, .{ .constant = self.types().strideOf(item) });
-        const offset = try self.emit(.mul, .u64, span, .{ .binary = .{ .lhs = position, .rhs = stride } });
-        const place = try self.emit(.field_addr, item, span, .{ .field = .{ .base = base, .offset = offset } });
-        try self.takeWalked(f.args[0], item, try self.readThrough(place, item, span), span);
+        const row = if (self.b.insts.items(.array_storage)[base.index()] == .columnar) row: {
+            // The header's true edge enters this block. Retain that same
+            // predicate as the verifier's local witness for every column.
+            _ = try self.check(more, .bool_, span, .index_out_of_bounds);
+            const gathered = try self.baseFor(item, span, null);
+            try self.transferColumnFields(base, gathered, .{ .checked = position }, .gather, span);
+            break :row gathered;
+        } else value: {
+            const place = try self.arrayAddressAt(base, item, .{ .checked = position }, span);
+            break :value try self.readThrough(place, item, span);
+        };
+        try self.takeWalked(f.args[0], item, row, span);
 
         try self.loops.append(self.gpa, .{
             .header = header,
@@ -7423,6 +7445,34 @@ test "a columnar row gathers before scattering through a second checked index" {
     var sink = Sink.init(gpa);
     // Source admission and emission remain gated while call layouts are
     // unsettled. The locally lowered addresses must pass every other check.
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    if (sink.items().len != 1) for (sink.items()) |report|
+        std.debug.print("{s}\n", .{report.message});
+    try testing.expectEqual(@as(usize, 1), sink.items().len);
+    try testing.expectStringEndsWith(sink.items()[0].message, "columnar storage has no verified lowering");
+}
+
+test "a columnar owning walk gathers the current row before an early return" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, mass: UInt64, kind: UInt8 }
+        \\fn main() -> UInt8 {
+        \\    let particles: @soa [Particle; 2] = [
+        \\        .{ id = 1, mass = 7, kind = 2 },
+        \\        .{ id = 3, mass = 8, kind = 4 },
+        \\    ]
+        \\    for row in particles {
+        \\        if row.id == 3 { return row.kind }
+        \\    }
+        \\    0
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+
+    var sink = Sink.init(gpa);
     try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
     if (sink.items().len != 1) for (sink.items()) |report|
         std.debug.print("{s}\n", .{report.message});
