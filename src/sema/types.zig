@@ -3164,6 +3164,35 @@ pub const PlaceProjection = struct {
     observations: u32,
     receiver: TypeId,
     field: ?FieldOrdinal = null,
+    /// The selected field is a column of the receiver's fixed array.
+    column: bool = false,
+};
+
+/// A column selection consumes the field and its optional subscript together.
+/// The caller visits the row selection before the field in the logical path,
+/// regardless of their source order. A whole column names every row.
+pub const ColumnPlace = struct {
+    base: ExprId,
+    field: StringId,
+    receiver: TypeId,
+    observations: u32,
+    subscript: ExprId,
+
+    pub fn of(ast: *const @import("../syntax/ast.zig").Ast, projections: *const std.AutoHashMapUnmanaged(ExprId, PlaceProjection), expression: ExprId) ?ColumnPlace {
+        const at = ast.withoutGroups(expression);
+        const subscript = if (ast.exprTag(at) == .index) at else ExprId.none;
+        const selection = if (subscript != .none) ast.withoutGroups(ast.binary(subscript).lhs) else at;
+        if (ast.exprTag(selection) != .field) return null;
+        const projection = projections.get(selection) orelse return null;
+        if (!projection.column) return null;
+        return .{
+            .base = ast.withoutGroups(projection.base),
+            .field = ast.tokenName(ast.exprMain(selection)),
+            .receiver = projection.receiver,
+            .observations = projection.observations,
+            .subscript = subscript,
+        };
+    }
 };
 
 /// A numerical component selection. Lane numbers are coordinates in the

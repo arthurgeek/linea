@@ -27958,13 +27958,34 @@ const Checker = struct {
         return self.substituteOwnBoundType(raw, o);
     }
 
-    /// How many steps a place takes before reaching the name it is rooted at.
-    fn pathDepth(self: *const Checker, id: ExprId) u32 {
-        var n: u32 = 0;
-        var at = self.ast.withoutGroups(id);
-        while (self.placeBase(at) != ExprId.none) : (n += 1) at = self.placeBase(at);
-        return n;
-    }
+    const PlaceCursor = struct {
+        at: ExprId,
+        row: ?Step = null,
+
+        fn next(self: *PlaceCursor, checker: *const Checker) ?Step {
+            if (self.row) |row| {
+                self.row = null;
+                return row;
+            }
+            if (types_mod.ColumnPlace.of(checker.ast, &checker.place_projections, self.at)) |column| {
+                self.at = column.base;
+                self.row = .{ .element = if (column.subscript == .none) null else checker.settledElement(column.subscript) };
+                return .{ .field = column.field };
+            }
+            const base = checker.placeBase(self.at);
+            if (base == .none) return null;
+            const step = checker.placeStep(self.at) orelse return null;
+            self.at = base;
+            return step;
+        }
+
+        fn depth(self: PlaceCursor, checker: *const Checker) u32 {
+            var cursor = self;
+            var n: u32 = 0;
+            while (cursor.next(checker) != null) n += 1;
+            return n;
+        }
+    };
 
     /// The place one step inside this one, or `.none` where this is a root.
     ///
@@ -28042,24 +28063,20 @@ const Checker = struct {
     /// direction. The longer one drops its extra steps first, and what remains
     /// on each side is the prefix the rule asks about.
     fn overlaps(self: *const Checker, a: ExprId, b: ExprId) bool {
-        var x = self.ast.withoutGroups(a);
-        var y = self.ast.withoutGroups(b);
-        var dx = self.pathDepth(x);
-        var dy = self.pathDepth(y);
-        while (dx > dy) : (dx -= 1) x = self.placeBase(x);
-        while (dy > dx) : (dy -= 1) y = self.placeBase(y);
+        var x: PlaceCursor = .{ .at = self.ast.withoutGroups(a) };
+        var y: PlaceCursor = .{ .at = self.ast.withoutGroups(b) };
+        var dx = x.depth(self);
+        var dy = y.depth(self);
+        while (dx > dy) : (dx -= 1) _ = x.next(self);
+        while (dy > dx) : (dy -= 1) _ = y.next(self);
 
         while (dx > 0) : (dx -= 1) {
-            const sx = self.placeStep(x) orelse return false;
-            const sy = self.placeStep(y) orelse return false;
-            if (!sx.conflicts(sy)) return false;
-            x = self.placeBase(x);
-            y = self.placeBase(y);
+            if (!x.next(self).?.conflicts(y.next(self).?)) return false;
         }
 
-        if (self.ast.exprTag(x) != .name_ref or self.ast.exprTag(y) != .name_ref) return false;
-        const root = self.res.targetOf(x);
-        return root != BindingId.none and root == self.res.targetOf(y);
+        if (self.ast.exprTag(x.at) != .name_ref or self.ast.exprTag(y.at) != .name_ref) return false;
+        const root = self.res.targetOf(x.at);
+        return root != BindingId.none and root == self.res.targetOf(y.at);
     }
 
     /// Whether an expression names a place overlapping `marked`, anywhere

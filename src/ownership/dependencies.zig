@@ -618,6 +618,10 @@ const Store = struct {
         return result;
     }
 
+    fn columnPath(self: *Store, field: u96, rows: u96, tail: PathId) !PathId {
+        return self.prepend(rows, try self.prepend(field, tail));
+    }
+
     fn overlaps(self: *const Store, a: PathId, b: PathId) bool {
         return self.matchingStrip(a, b) != null or self.matchingStrip(b, a) != null;
     }
@@ -1275,6 +1279,16 @@ const Analysis = struct {
             if (self.res.constantNamed(step) != .none) {
                 steps.at = step;
                 break;
+            }
+            if (types.ColumnPlace.of(self.ast, &self.typing.place_projections, step)) |column| {
+                const rows = if (column.subscript == .none)
+                    element
+                else
+                    self.arrayElementHead(column.receiver, self.knownIndex(self.ast.binary(column.subscript).rhs, substitution));
+                path = try self.store.columnPath(@intFromEnum(column.field), rows, path);
+                for (0..column.observations) |_| path = try self.store.prepend(observed, path);
+                steps.at = column.base;
+                continue;
             }
             if (self.typing.carried_places.contains(step) and self.ast.exprTag(step) == .index) carried_source = self.ast.binary(step).lhs;
             if (self.typing.call_index.projectionOf(self.typing, step)) |expansion| {
@@ -4338,6 +4352,22 @@ test "a set of many fields over one owner has one owner, and the invalidated one
     const mixed = try store.intern(&facts);
     try std.testing.expectEqualSlices(BindingId, &.{ @enumFromInt(1), @enumFromInt(2) }, try store.ownersOf(mixed, false));
     try std.testing.expectEqualSlices(BindingId, &.{ @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) }, try store.ownersOf(mixed, true));
+}
+
+test "column place paths identify row-first access and protect dynamic indices" {
+    var store: Store = .{ .gpa = std.testing.allocator };
+    defer store.deinit();
+    const x = 7;
+    const y = 8;
+    const nested = try store.prepend(9, .root);
+    const row_first = try store.prepend(elementHead(1), try store.prepend(x, nested));
+    const column_first = try store.columnPath(x, elementHead(1), nested);
+    try std.testing.expectEqual(row_first, column_first);
+    try std.testing.expect(store.overlaps(column_first, try store.columnPath(x, element, .root)));
+    try std.testing.expect(!store.overlaps(column_first, try store.columnPath(y, element, .root)));
+    try std.testing.expect(!store.overlaps(column_first, try store.columnPath(x, elementHead(0), nested)));
+    try std.testing.expect(store.overlaps(try store.prepend(elementHead(1), .root), try store.columnPath(y, element, .root)));
+    try std.testing.expect(store.overlaps(.root, column_first));
 }
 
 test "dependency joins retain only replacements shared by all predecessors" {
