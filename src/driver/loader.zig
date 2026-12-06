@@ -8955,24 +8955,40 @@ test "simd qualifiers preserve unchanged ordinary arithmetic bodies" {
     try testing.expect(try @import("../mir/verify.zig").verify(gpa, &module, &sink));
 }
 
-test "soa qualified array rejects a scalar element in a local binding" {
+test "soa qualified array diagnoses non-record and linear row types" {
     var prefix = try LibraryPrefix.init(testing.allocator);
     defer prefix.deinit();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const gpa = arena.allocator();
-    var sink = Sink.init(gpa);
-    var semantics = try checkedWithLibrary(&prefix, gpa, &sink,
+    const sources = [_][]const u8{
         \\fn main() -> UInt8 {
         \\    let values: @soa [UInt8; 2] = [3, 7]
         \\    values[0]
         \\}
-    );
-    defer semantics.deinit(gpa);
-    for (sink.items()) |diagnostic| {
-        if (diagnostic.code == .t_soa_layout) return;
+        ,
+        \\@(linear)
+        \\struct Token {}
+        \\pub fn process(read values: @soa [Token; 2]) {
+        \\    let _ = borrow values
+        \\}
+        \\fn main() -> UInt8 { 0 }
+        ,
+        \\pub fn process(read values: @soa [borrow UInt8; 2]) {
+        \\    let _ = borrow values
+        \\}
+        \\fn main() -> UInt8 { 0 }
+        ,
+    };
+    for (sources) |source| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var sink = Sink.init(gpa);
+        var semantics = try checkedWithLibrary(&prefix, gpa, &sink, source);
+        defer semantics.deinit(gpa);
+        for (sink.items()) |diagnostic| {
+            if (diagnostic.code == .t_soa_layout and
+                std.mem.indexOf(u8, diagnostic.message, "requires an owned, copyable struct") != null) break;
+        } else return error.TestUnexpectedResult;
     }
-    return error.TestUnexpectedResult;
 }
 
 test "simd requests preserve one logical array type" {

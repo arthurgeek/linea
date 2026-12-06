@@ -8890,18 +8890,33 @@ const Checker = struct {
     /// become a handle. A renderer that read the source instead was answering
     /// a question already answered, and answered it differently: the mono dump
     /// declared one name and referred to the same type by another.
-    fn noteRepresentationSource(self: *Checker, owner: DeclId, ref: node.TypeRef) !bool {
-        if (ref.soa) {
-            if (!self.refusedBefore(ref.at)) {
-                try self.noteRefused(ref.at);
-                try self.reportAtToken(.t_soa_layout, ref.at, "this SoA array has no verified physical layout", "a columnar array requires a verified storage layout", null);
-            }
-            return false;
-        }
+    fn noteRepresentationSource(self: *Checker, owner: DeclId, ref: node.TypeRef) !void {
         if (ref.simd) {
             if (self.representation_source_owners) |*owners| try owners.put(self.gpa, owner, {});
         }
-        return true;
+    }
+
+    fn checkWrittenArrayStorage(self: *Checker, ref: node.TypeRef, array: TypeId) !TypeId {
+        if (!ref.soa or array == .poison) return array;
+        const element = self.builder.get(array).array.element;
+        if (element == .poison or self.refusedBefore(ref.at)) return .poison;
+        try self.noteRefused(ref.at);
+
+        // At a written type use a generic row can still be symbolic and
+        // record fields can still be incomplete. The declared row kind can
+        // be refused here; concrete capability and layout checks belong to
+        // the specialization that fills those parts.
+        const candidate = switch (self.builder.get(element)) {
+            .struct_ => |row| row.ownership_policy == .copyable,
+            .parameter => true,
+            else => false,
+        };
+        if (!candidate) {
+            try self.reportAtToken(.t_soa_layout, ref.at, "an SoA array requires an owned, copyable struct as its element type", "this row cannot use columnar storage", null);
+        } else {
+            try self.reportAtToken(.t_soa_layout, ref.at, "this SoA array has no verified physical layout", "a columnar array requires a verified storage layout", null);
+        }
+        return .poison;
     }
 
     fn typeOfRefOf(
@@ -8910,7 +8925,7 @@ const Checker = struct {
         owner: node.DeclId,
         ref: node.TypeRef,
     ) std.mem.Allocator.Error!TypeId {
-        if (!try self.noteRepresentationSource(owner, ref)) return .poison;
+        try self.noteRepresentationSource(owner, ref);
         switch (ref.kind) {
             .grouped => {
                 const arguments = self.ast.typeArgs(ref.args);
@@ -11242,7 +11257,7 @@ const Checker = struct {
         else
             try self.typeOfRefOf(m, owner, written[0]);
 
-        return self.arrayTypeWithElement(ref, element);
+        return self.checkWrittenArrayStorage(ref, try self.arrayTypeWithElement(ref, element));
     }
 
     /// Resolves a binding's written type, counting each `_` length from the
@@ -11252,7 +11267,7 @@ const Checker = struct {
     /// then verifies every row against the resulting concrete array type.
     fn bindingTypeCountingLiteral(self: *Checker, written: node.TypeRef, initializer: ExprId) std.mem.Allocator.Error!TypeId {
         const ref = self.ast.withoutTypeGroups(written);
-        if (!try self.noteRepresentationSource(self.generic, ref)) return .poison;
+        try self.noteRepresentationSource(self.generic, ref);
         if (ref.kind != .array) return self.typeOfRef(ref);
         const arguments = self.ast.typeArgs(ref.args);
         if (arguments.len != 1) return .poison;
@@ -11270,8 +11285,11 @@ const Checker = struct {
         // An element type that names nothing leaves the length still read,
         // as it is wherever an array type is written.
         const element = try self.bindingTypeCountingLiteral(arguments[0], element_initializer);
-        if (inferred) return self.builder.arrayOf(element, @intCast(items.?.len));
-        return self.arrayTypeWithElement(ref, element);
+        const array = if (inferred)
+            try self.builder.arrayOf(element, @intCast(items.?.len))
+        else
+            try self.arrayTypeWithElement(ref, element);
+        return self.checkWrittenArrayStorage(ref, array);
     }
 
     /// Reports a `_` length with no array literal to count. `in_binding`

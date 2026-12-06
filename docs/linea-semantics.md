@@ -2759,9 +2759,9 @@ and length have the same logical identity, storage layout and scalar alignment.
 Construction uses ordinary array literals, copies and generic functions. There
 is no separate vector wrapper, constructor, conversion or compatibility API.
 
-**[T-SoaLayout]** A written SoA array requires a verified columnar storage
-layout. A request for which the compiler cannot establish that layout is
-refused at the qualifying type use.
+**[T-SoaLayout]** A written SoA array requires an owned, copyable struct as
+its element type and a verified columnar storage layout. A request for which
+the compiler cannot establish those facts is refused at the qualifying type use.
 
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot
