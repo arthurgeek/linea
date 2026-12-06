@@ -657,6 +657,18 @@ pub const Layout = struct {
     pub const scalar: Layout = .{ .size = word, .alignment = word };
 };
 
+/// The physical storage of a fixed array whose record fields are stored
+/// by column. Column order is the record's declaration order.
+pub const ColumnarArrayLayout = struct {
+    storage: Layout,
+    columns: []const Column,
+
+    pub const Column = struct {
+        offset: u32,
+        stride: u32,
+    };
+};
+
 const StampedLayout = struct {
     value: Layout = .scalar,
     generation: u32 = 0,
@@ -9800,6 +9812,45 @@ pub const Typing = struct {
         return self.arrangement().layoutOf(t);
     }
 
+    /// Arrange a concrete fixed array of records by column using the same
+    /// field layouts as an ordinary record. The caller owns the descriptors.
+    /// A symbolic, non-record, or oversized array has no physical answer here.
+    pub fn columnarArrayLayout(
+        self: *const Typing,
+        allocator: std.mem.Allocator,
+        array_type: TypeId,
+    ) std.mem.Allocator.Error!?ColumnarArrayLayout {
+        const array = switch (self.get(array_type)) {
+            .array => |array| array,
+            else => return null,
+        };
+        const count = arrayCountIn(self.pool, array.length) orelse return null;
+        if (self.get(array.element) != .struct_) return null;
+
+        const columns = try allocator.alloc(ColumnarArrayLayout.Column, self.fieldCount(array.element));
+        var completed = false;
+        defer if (!completed) allocator.free(columns);
+
+        var offset: u64 = 0;
+        var alignment: u32 = 1;
+        for (columns, 0..) |*column, field_index| {
+            const field_type = self.fieldType(array.element, @intCast(field_index));
+            const field = self.layoutOf(field_type);
+            if (field.too_wide) return null;
+            const stride = Layout.alignUp(field.size, field.alignment);
+            const start = Layout.alignUp(offset, field.alignment);
+            const end = start +| (stride *| count);
+            if (stride > Layout.max_size or end > Layout.max_size) return null;
+            column.* = .{ .offset = @intCast(start), .stride = @intCast(stride) };
+            offset = end;
+            alignment = @max(alignment, field.alignment);
+        }
+        const storage = Layout.recorded(Layout.alignUp(offset, alignment), alignment, true);
+        if (storage.too_wide) return null;
+        completed = true;
+        return .{ .storage = storage, .columns = columns };
+    }
+
     /// The types a value of one type owns directly, in the order
     /// `CapabilityFacts.recordParts` links them.
     pub const OwnedParts = struct {
@@ -17339,6 +17390,64 @@ test "a declared type has no range, and is named from the pool" {
 
     // A builtin is still spelled the same way through the pool.
     try testing.expectEqualStrings("UInt8", typing.nameOf(.u8));
+}
+
+test "columnar layout places unequal field strides without changing the ordinary array" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const particle = try builder.addStruct("Particle", .copyable, &.{
+        .{ .name = "id", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+        .{ .name = "kind", .ty = .u8 },
+    });
+    const pair = try builder.arrayOf(particle, 2);
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    try testing.expectEqual(@as(u32, 48), typing.layoutOf(pair).size);
+    const layout = (try typing.columnarArrayLayout(gpa, pair)).?;
+    try testing.expectEqual(@as(u32, 32), layout.storage.size);
+    try testing.expectEqual(@as(u32, 8), layout.storage.alignment);
+    try testing.expectEqual(@as(usize, 3), layout.columns.len);
+    try testing.expectEqual(@as(u32, 0), layout.columns[0].offset);
+    try testing.expectEqual(@as(u32, 8), layout.columns[1].offset);
+    try testing.expectEqual(@as(u32, 24), layout.columns[2].offset);
+    try testing.expectEqual(@as(u32, 1), layout.columns[0].stride);
+    try testing.expectEqual(@as(u32, 8), layout.columns[1].stride);
+    try testing.expectEqual(@as(u32, 1), layout.columns[2].stride);
+}
+
+test "columnar layout handles aligned zero strides and rejects oversized columns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const empty_words = try builder.arrayOf(.u64, 0);
+    const mixed = try builder.addStruct("Mixed", .copyable, &.{
+        .{ .name = "first", .ty = .u8 },
+        .{ .name = "empty", .ty = empty_words },
+        .{ .name = "last", .ty = .u8 },
+    });
+    const pair = try builder.arrayOf(mixed, 2);
+    const empty = try builder.arrayOf(mixed, 0);
+    const unit_record = try builder.addStruct("Empty", .copyable, &.{});
+    const empty_rows = try builder.arrayOf(unit_record, 2);
+    const large = try builder.arrayOf(mixed, std.math.maxInt(u32));
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    const layout = (try typing.columnarArrayLayout(gpa, pair)).?;
+    try testing.expectEqual(@as(u32, 16), layout.storage.size);
+    try testing.expectEqual(@as(u32, 8), layout.columns[1].offset);
+    try testing.expectEqual(@as(u32, 0), layout.columns[1].stride);
+    try testing.expectEqual(@as(u32, 8), layout.columns[2].offset);
+    const empty_layout = (try typing.columnarArrayLayout(gpa, empty)).?;
+    try testing.expectEqual(@as(u32, 0), empty_layout.storage.size);
+    try testing.expectEqual(@as(u32, 8), empty_layout.storage.alignment);
+    const empty_record_layout = (try typing.columnarArrayLayout(gpa, empty_rows)).?;
+    try testing.expectEqual(@as(u32, 0), empty_record_layout.storage.size);
+    try testing.expectEqual(@as(usize, 0), empty_record_layout.columns.len);
+    try testing.expect((try typing.columnarArrayLayout(gpa, large)) == null);
 }
 
 test "a field's offset satisfies its own alignment" {
