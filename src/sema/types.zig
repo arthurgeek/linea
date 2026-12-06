@@ -491,10 +491,14 @@ fn arrayCountIn(pool: []const Type, length: TypeId) ?u32 {
     };
 }
 
+/// Physical storage for a fixed array, independent of its logical type.
+pub const ArrayStorage = enum { ordinary, columnar };
+
 /// One named part of a structure.
 pub const Field = struct {
     name: []const u8,
     ty: TypeId,
+    layout: ArrayStorage = .ordinary,
 };
 
 pub const FieldList = std.MultiArrayList(Field);
@@ -740,6 +744,44 @@ const Arrangement = struct {
         return made;
     }
 
+    fn fieldLayout(self: Arrangement, index: usize) Layout {
+        const ty = self.fields.items(.ty)[index];
+        return switch (self.fields.items(.layout)[index]) {
+            .ordinary => self.layoutOf(ty),
+            .columnar => self.columnarArrayLayout(ty, null) orelse
+                Layout.recorded(Layout.stop, 1, true),
+        };
+    }
+
+    /// Arrange the record's top-level fields by column. A field's elements
+    /// keep their declared storage, including any nested qualified fields.
+    fn columnarArrayLayout(self: Arrangement, ty: TypeId, columns: ?[]ColumnarArrayLayout.Column) ?Layout {
+        const array = switch (self.pool[ty.index()]) {
+            .array => |array| array,
+            else => return null,
+        };
+        const count = arrayCountIn(self.pool, array.length) orelse return null;
+        const record = switch (self.pool[array.element.index()]) {
+            .struct_ => |record| record,
+            else => return null,
+        };
+        var offset: u64 = 0;
+        var alignment: u32 = 1;
+        for (0..record.field_count) |i| {
+            const field = self.fieldLayout(record.first_field + i);
+            if (field.too_wide) return null;
+            const stride = Layout.alignUp(field.size, field.alignment);
+            const start = Layout.alignUp(offset, field.alignment);
+            const end = start +| (stride *| count);
+            if (stride > Layout.max_size or end > Layout.max_size) return null;
+            if (columns) |out| out[i] = .{ .offset = @intCast(start), .stride = @intCast(stride) };
+            offset = end;
+            alignment = @max(alignment, field.alignment);
+        }
+        const storage = Layout.recorded(Layout.alignUp(offset, alignment), alignment, true);
+        return if (storage.too_wide) null else storage;
+    }
+
     /// Places a run of parts from `start`, returning the size and alignment of
     /// the whole. One function for a structure's fields and for what a variant
     /// carries, so the two cannot be arranged by different rules.
@@ -747,10 +789,9 @@ const Arrangement = struct {
         var at = start;
         var alignment: u32 = 1;
 
-        const field_types = self.fields.items(.ty);
-        for (field_types[first..][0..count]) |ty| {
-            const l = self.layoutOf(ty);
-            at = @min(Layout.alignUp(at, l.alignment) + l.size, Layout.stop);
+        for (0..count) |i| {
+            const l = self.fieldLayout(first + i);
+            at = if (l.too_wide) Layout.stop else @min(Layout.alignUp(at, l.alignment) + l.size, Layout.stop);
             alignment = @max(alignment, l.alignment);
         }
 
@@ -773,12 +814,11 @@ const Arrangement = struct {
         }
 
         var at: u64 = start;
-        const field_types = self.fields.items(.ty);
-        for (field_types[first..][0..count], 0..) |ty, i| {
-            const l = self.layoutOf(ty);
+        for (0..count) |i| {
+            const l = self.fieldLayout(first + i);
             at = @min(Layout.alignUp(at, l.alignment), Layout.stop);
             if (i == want) break;
-            at = @min(at + l.size, Layout.stop);
+            at = if (l.too_wide) Layout.stop else @min(at + l.size, Layout.stop);
         }
         return @intCast(@min(at, Layout.max_size));
     }
@@ -789,12 +829,11 @@ const Arrangement = struct {
     /// wanted index -- one statement of where a part begins, not two.
     fn place(self: Arrangement, first: u32, count: u32, start: u64) void {
         var at: u64 = start;
-        const field_types = self.fields.items(.ty);
-        for (field_types[first..][0..count], 0..) |ty, i| {
-            const l = self.layoutOf(ty);
+        for (0..count) |i| {
+            const l = self.fieldLayout(first + i);
             at = @min(Layout.alignUp(at, l.alignment), Layout.stop);
             self.offsets[first + i] = @intCast(@min(at, Layout.max_size));
-            at = @min(at + l.size, Layout.stop);
+            at = if (l.too_wide) Layout.stop else @min(at + l.size, Layout.stop);
         }
         self.placed_at[first] = self.generation;
     }
@@ -3017,6 +3056,73 @@ pub const FieldOrdinal = enum(u32) {
         return @intFromEnum(self);
     }
 };
+
+/// A rectangle in the logical storage of a fixed array of records. Row-first
+/// and column-first projections select the same rectangle before subfields
+/// inside a column element are considered.
+pub const RecordArrayPlace = struct {
+    field: ?StringId = null,
+    rows: Rows = .all,
+
+    pub const Rows = union(enum) {
+        all,
+        unknown_index,
+        range: ArrayCoverageRange,
+
+        pub fn overlaps(self: Rows, other: Rows) bool {
+            if (self != .range or other != .range) return true;
+            return self.range.first <= other.range.last and other.range.first <= self.range.last;
+        }
+
+        /// Definite coverage. A dynamic selection can conflict with an
+        /// observation but cannot prove that its storage was overwritten.
+        pub fn contains(self: Rows, other: Rows) bool {
+            if (self == .all) return true;
+            if (self != .range or other != .range) return false;
+            return self.range.first <= other.range.first and other.range.last <= self.range.last;
+        }
+    };
+
+    pub fn overlaps(self: RecordArrayPlace, other: RecordArrayPlace) bool {
+        return (self.field == null or other.field == null or self.field == other.field) and
+            self.rows.overlaps(other.rows);
+    }
+
+    pub fn contains(self: RecordArrayPlace, other: RecordArrayPlace) bool {
+        return (self.field == null or self.field == other.field) and self.rows.contains(other.rows);
+    }
+};
+
+test "record array places intersect both row and field selections" {
+    const x: StringId = @enumFromInt(8);
+    const velocity: StringId = @enumFromInt(9);
+    const row_3: RecordArrayPlace.Rows = .{ .range = .{ .first = 3, .last = 3 } };
+    const row_4: RecordArrayPlace.Rows = .{ .range = .{ .first = 4, .last = 4 } };
+    const x_column: RecordArrayPlace = .{ .field = x };
+    const v_column: RecordArrayPlace = .{ .field = velocity };
+    const x_at_3: RecordArrayPlace = .{ .field = x, .rows = row_3 };
+    const x_at_4: RecordArrayPlace = .{ .field = x, .rows = row_4 };
+    const whole_row_3: RecordArrayPlace = .{ .rows = row_3 };
+    const unknown_x: RecordArrayPlace = .{ .field = x, .rows = .unknown_index };
+    const whole: RecordArrayPlace = .{};
+
+    try testing.expect(!x_column.overlaps(v_column));
+    try testing.expect(x_column.overlaps(x_at_3));
+    try testing.expect(!x_at_3.overlaps(x_at_4));
+    try testing.expect(whole_row_3.overlaps(v_column));
+    try testing.expect(!whole_row_3.overlaps(x_at_4));
+    try testing.expect(unknown_x.overlaps(x_at_3));
+    try testing.expect(!unknown_x.overlaps(v_column));
+    try testing.expect(whole.overlaps(x_at_4));
+
+    try testing.expect(x_column.contains(x_at_3));
+    try testing.expect(whole_row_3.contains(x_at_3));
+    try testing.expect(!x_at_3.contains(x_column));
+    try testing.expect(!x_at_3.contains(unknown_x));
+    try testing.expect(!unknown_x.contains(x_at_3));
+    try testing.expect(!unknown_x.contains(unknown_x));
+    try testing.expect(whole.contains(unknown_x));
+}
 
 pub const FieldIdentity = struct {
     receiver: TypeId,
@@ -9824,30 +9930,13 @@ pub const Typing = struct {
             .array => |array| array,
             else => return null,
         };
-        const count = arrayCountIn(self.pool, array.length) orelse return null;
         if (self.get(array.element) != .struct_) return null;
 
         const columns = try allocator.alloc(ColumnarArrayLayout.Column, self.fieldCount(array.element));
-        var completed = false;
-        defer if (!completed) allocator.free(columns);
-
-        var offset: u64 = 0;
-        var alignment: u32 = 1;
-        for (columns, 0..) |*column, field_index| {
-            const field_type = self.fieldType(array.element, @intCast(field_index));
-            const field = self.layoutOf(field_type);
-            if (field.too_wide) return null;
-            const stride = Layout.alignUp(field.size, field.alignment);
-            const start = Layout.alignUp(offset, field.alignment);
-            const end = start +| (stride *| count);
-            if (stride > Layout.max_size or end > Layout.max_size) return null;
-            column.* = .{ .offset = @intCast(start), .stride = @intCast(stride) };
-            offset = end;
-            alignment = @max(alignment, field.alignment);
-        }
-        const storage = Layout.recorded(Layout.alignUp(offset, alignment), alignment, true);
-        if (storage.too_wide) return null;
-        completed = true;
+        const storage = self.arrangement().columnarArrayLayout(array_type, columns) orelse {
+            allocator.free(columns);
+            return null;
+        };
         return .{ .storage = storage, .columns = columns };
     }
 
@@ -10659,6 +10748,7 @@ pub const Typing = struct {
             for (fields, 0..) |*field, i| field.* = .{
                 .name = self.fields.items(.name)[shape.first_field + i],
                 .ty = self.fields.items(.ty)[shape.first_field + i],
+                .layout = self.fields.items(.layout)[shape.first_field + i],
             };
             var changed = false;
             if (descriptor.enclosing != .none) {
@@ -11384,8 +11474,13 @@ pub const Typing = struct {
                     const run = try self.gpa.alloc(Field, x.field_count);
                     defer self.gpa.free(run);
                     const field_names = self.fields.items(.name);
+                    const field_layouts = self.fields.items(.layout);
                     for (0..x.field_count) |k| {
-                        run[k] = .{ .name = field_names[x.first_field + k], .ty = .poison };
+                        run[k] = .{
+                            .name = field_names[x.first_field + k],
+                            .ty = .poison,
+                            .layout = field_layouts[x.first_field + k],
+                        };
                     }
                     const made = try self.addStruct(name, x.ownership_policy, run);
                     if (x.unshareable) self.markUnshareable(made);
@@ -12771,6 +12866,7 @@ pub const Typing = struct {
             const columns = self.fields.slice();
             for (fields, first_index..) |field, i| columns.items(.name)[i] = field.name;
             for (fields, first_index..) |field, i| columns.items(.ty)[i] = field.ty;
+            for (fields, first_index..) |field, i| columns.items(.layout)[i] = field.layout;
             try self.growOffsets();
             return first;
         }
@@ -13069,6 +13165,7 @@ pub const Typing = struct {
             const columns = self.fields.slice();
             for (fields, first_index..) |field, i| columns.items(.name)[i] = field.name;
             for (fields, first_index..) |field, i| columns.items(.ty)[i] = field.ty;
+            for (fields, first_index..) |field, i| columns.items(.layout)[i] = field.layout;
             try self.growOffsets();
 
             const id: TypeId = @enumFromInt(@as(u32, @intCast(self.pool.items.len)));
@@ -15897,6 +15994,7 @@ pub const Typing = struct {
             const field_types = t.fields.items(.ty);
             @memcpy(field_columns.items(.name), field_names);
             @memcpy(field_columns.items(.ty), field_types);
+            @memcpy(field_columns.items(.layout), t.fields.items(.layout));
             try b.callable_params.appendSlice(gpa, t.callable_params);
             try b.closure_args.appendSlice(gpa, t.closure_args);
             // Callable and closure positions share the type ID domain, but
@@ -17416,6 +17514,52 @@ test "columnar layout places unequal field strides without changing the ordinary
     try testing.expectEqual(@as(u32, 1), layout.columns[0].stride);
     try testing.expectEqual(@as(u32, 8), layout.columns[1].stride);
     try testing.expectEqual(@as(u32, 1), layout.columns[2].stride);
+}
+
+test "columnar layout inside a record determines the following field offset" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var builder = try Typing.Builder.init(gpa);
+    const particle = try builder.addStruct("Particle", .copyable, &.{
+        .{ .name = "id", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+        .{ .name = "kind", .ty = .u8 },
+    });
+    const pair = try builder.arrayOf(particle, 2);
+    const ordinary = try builder.addStruct("Ordinary", .copyable, &.{
+        .{ .name = "prefix", .ty = .u8 },
+        .{ .name = "particles", .ty = pair },
+        .{ .name = "suffix", .ty = .u8 },
+    });
+    const columnar = try builder.addStruct("Columnar", .copyable, &.{
+        .{ .name = "prefix", .ty = .u8 },
+        .{ .name = "particles", .ty = pair, .layout = .columnar },
+        .{ .name = "suffix", .ty = .u8 },
+    });
+    const generic: DeclId = @enumFromInt(1);
+    const prefix = try builder.addParameter("Prefix", generic.index(), 0, .unrestricted, &.{});
+    const template = try builder.addStruct("Generic", .copyable, &.{
+        .{ .name = "prefix", .ty = prefix },
+        .{ .name = "particles", .ty = pair, .layout = .columnar },
+        .{ .name = "suffix", .ty = .u8 },
+    });
+    const instance = try builder.instantiate(template, generic, &.{.u64});
+    try builder.ensureFilled(instance);
+    try builder.setExprCount(0);
+    var typing = try builder.finish(.empty);
+    try testing.expectEqual(pair, typing.fieldType(ordinary, 1));
+    try testing.expectEqual(pair, typing.fieldType(columnar, 1));
+    try testing.expectEqual(@as(u32, 56), typing.fieldOffset(ordinary, 2));
+    try testing.expectEqual(@as(u32, 64), typing.layoutOf(ordinary).size);
+    try testing.expectEqual(@as(u32, 8), typing.fieldOffset(columnar, 1));
+    try testing.expectEqual(@as(u32, 40), typing.fieldOffset(columnar, 2));
+    try testing.expectEqual(@as(u32, 48), typing.layoutOf(columnar).size);
+    try testing.expectEqual(@as(u32, 40), typing.fieldOffset(instance, 2));
+
+    var cloned = try Typing.Builder.reopen(gpa, &typing);
+    defer cloned.deinit();
+    try testing.expectEqual(@as(u32, 40), cloned.view().fieldOffset(columnar, 2));
 }
 
 test "columnar layout handles aligned zero strides and rejects oversized columns" {

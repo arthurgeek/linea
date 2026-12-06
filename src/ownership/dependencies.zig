@@ -116,7 +116,11 @@ fn rangeLast(head: u96) u32 {
 fn headsOverlap(a: u96, b: u96) bool {
     if (a == b) return true;
     if (!isElement(a) or !isElement(b)) return false;
-    return a == element or b == element or (rangeFirst(a) <= rangeLast(b) and rangeFirst(b) <= rangeLast(a));
+    return elementRows(a).overlaps(elementRows(b));
+}
+fn elementRows(head: u96) types.RecordArrayPlace.Rows {
+    if (head == element) return .unknown_index;
+    return .{ .range = .{ .first = rangeFirst(head), .last = rangeLast(head) } };
 }
 fn isElement(head: u96) bool {
     return head == element or head >= indexed_element;

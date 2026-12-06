@@ -19488,6 +19488,7 @@ test "simd task kept body contract identifies checked symbolic source" {
     const columns = copied_fields.slice();
     @memcpy(columns.items(.name), semantics.typing.fields.items(.name));
     @memcpy(columns.items(.ty), semantics.typing.fields.items(.ty));
+    @memcpy(columns.items(.layout), semantics.typing.fields.items(.layout));
     var mutant = semantics.typing;
     mutant.fields = type_tables.FieldColumns.fromSlice(columns);
     const body_field = result_record.first_field + contract.body_address.index();
