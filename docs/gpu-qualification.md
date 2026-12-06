@@ -4413,6 +4413,34 @@ intervals were 9.328–9.490 ms. At maximum-zoom boundary, the display
 presented 119.997 FPS with synchronization disabled and 120.005 FPS with
 it enabled. SDL reported a 120 Hz display in both runs.
 
+### Signed revision GPU retest
+
+The release compiler and production runtime at `28f469da` rebuilt the
+same probes. A compiler unit runner was active during these runs. Three
+alternating pairs used the same 12 warmups, 30 measured frames and
+reused host output as above. All 21 viewport hashes matched the
+independent Metal control. The median paired Linea overhead was 17.7%
+at reset, 23.5% at boundary 4×, 14.4% at boundary 16×, 59.1% at boundary
+100×, 88.1% at maximum boundary, 41.5% at interior and 34.4% at exterior.
+Maximum boundary took 5.24–5.26 ms for Linea and 2.76–2.80 ms for Metal.
+
+The earlier Linea executable also took 4.36–4.78 ms at maximum boundary
+when alternated with the rebuilt one. All 327,608 bytes covering the
+embedded GPU images agreed between those two executables. A second
+control linked identical final renderer code against the two archived
+runtimes. The archive members differed only in `gpu.o` and the symbol
+index. Maximum-boundary times were 5.306, 4.471 and 4.375 ms with the
+earlier runtime and 4.318, 5.355 and 4.294 ms with the current one. Frame
+hashes agreed in all six processes. These samples do not attribute the
+earlier-to-later timing shift to the runtime change. The variation was in
+dispatch through completion, with downloads taking 0.244–0.271 ms.
+
+The presentation probe recorded another 10,080 intervals across all
+seven viewports and both synchronization settings. On the 120 Hz
+display, rates were 119.984–120.015 FPS with p99 intervals of
+9.365–9.470 ms. Maximum boundary sustained 119.998 FPS with
+synchronization off and 120.006 FPS with it on.
+
 ### Exact weighted cuts and fixed-range scheduling
 
 The partition probe repeated all 71,280 original cost cases at scale
