@@ -18322,6 +18322,32 @@ const Checker = struct {
         }
     }
 
+    fn isColumnarArrayPlace(self: *const Checker, value: ExprId) bool {
+        const owner = self.ast.withoutGroups(value);
+        return self.ast.exprTag(owner) == .name_ref and self.columnar_locals.contains(self.res.targetOf(owner));
+    }
+
+    fn isColumnarRowPlace(self: *const Checker, value: ExprId) bool {
+        const row = self.ast.withoutGroups(value);
+        if (self.ast.exprTag(row) != .index) return false;
+        const array = self.ast.binary(row).lhs;
+        if (!self.isColumnarArrayPlace(array)) return false;
+        return switch (self.builder.get(self.builder.exprType(array))) {
+            .array => |shape| shape.element == self.builder.exprType(row),
+            else => false,
+        };
+    }
+
+    fn reportColumnarRowObservation(self: *Checker, row: ExprId) !void {
+        try self.sink.addError(
+            .t_soa_layout,
+            self.ast.fileOfExpr(row),
+            self.ast.exprSpan(row),
+            "a columnar row has no contiguous address",
+            "observe a field or column, or copy the row into ordinary storage first",
+        );
+    }
+
     /// Records that a call lends the place `value` to an `inout` parameter.
     ///
     /// A lend is a write the callee may make, so it asks of a projection
@@ -18329,6 +18355,7 @@ const Checker = struct {
     /// argument records it here, whatever is called: a declared function, a
     /// callable value or a closure.
     fn lendsWritably(self: *Checker, value: ExprId) std.mem.Allocator.Error!void {
+        if (self.isColumnarRowPlace(value)) return self.reportColumnarRowObservation(value);
         var steps = self.ast.placeSteps(value);
         while (steps.next()) |step| {
             if (self.swizzles.get(step)) |swizzle| if (swizzle.count > 1) {
@@ -21660,6 +21687,15 @@ const Checker = struct {
         // walk names each place where it lives, and that is the traversal and
         // the projection together.
         const lends = self.ast.exprTag(id) != .for_;
+        if (lends and self.isColumnarArrayPlace(f.callee)) {
+            try self.sink.addError(
+                .t_soa_layout,
+                self.ast.fileOfExpr(f.callee),
+                self.ast.exprSpan(f.callee),
+                "a columnar array cannot lend whole rows during iteration",
+                "walk the array by value or lend the elements of a column",
+            );
+        }
         const element = if (lends)
             try self.elementLentBy(id, walked, places)
         else
@@ -25507,7 +25543,7 @@ const Checker = struct {
         const contracts = [_]types_mod.CallableContract{.{ .kind = .borrows, .source = .{ .root = .{ .parameter = 0 }, .spelling = "source" } }};
         const signature = try self.builder.internCallable(&parameters, result_type, &contracts, .read);
         const observations = [_]?types_mod.ReceiverAdjustment{adjustment};
-        try self.checkStableArguments(&.{receiver}, &parameters, &observations);
+        try self.checkObservedArguments(&.{receiver}, &parameters, &observations);
         _ = try self.record(call.callee, signature);
         const result = try self.expect(id, result_type, expected);
         if (result == .poison or self.call_of[id.index()] != no_call) return result;
@@ -26082,7 +26118,7 @@ const Checker = struct {
             if (found == .never) argument_diverges = true;
         }
 
-        try self.checkStableArguments(args, params, &.{});
+        try self.checkObservedArguments(args, params, &.{});
         try self.checkExclusivity(args, ExprId.none);
 
         const result_type = if (argument_diverges)
@@ -26172,7 +26208,7 @@ const Checker = struct {
             if (found == .poison) refused = true;
             if (found == .never) argument_diverges = true;
         }
-        try self.checkStableArguments(args, params, &.{});
+        try self.checkObservedArguments(args, params, &.{});
         try self.checkExclusivity(args, ExprId.none);
 
         // The arguments may have settled open types the result names.
@@ -27862,7 +27898,7 @@ const Checker = struct {
         if (source_signature == .callable) {
             for (callable_params, self.builder.callableParams(source_signature.callable)) |*param, source_param| param.stable_address = source_param.stable_address;
         }
-        try self.checkStableArguments(args, callable_params, receiver_adjustments);
+        try self.checkObservedArguments(args, callable_params, receiver_adjustments);
         if (self.ast.declIsExtern(d)) {
             const pool = self.builder.view();
             for (args, callable_params, 0..) |a, param, j| {
@@ -28676,13 +28712,16 @@ const Checker = struct {
         };
     }
 
-    fn checkStableArguments(self: *Checker, args: []const ExprId, params: []const types_mod.CallableParam, observations: []const ?types_mod.ReceiverAdjustment) !void {
+    fn checkObservedArguments(self: *Checker, args: []const ExprId, params: []const types_mod.CallableParam, observations: []const ?types_mod.ReceiverAdjustment) !void {
         for (args, params, 0..) |arg, param, i| {
-            if (!param.stable_address or param.convention != .read) continue;
-            if (arg == .none) continue;
+            if (param.convention != .read or arg == .none) continue;
             if (self.builder.exprType(arg) == .never) continue;
             if (i < observations.len) if (observations[i]) |adjustment| if (adjustment.observations > 0) continue;
-            try self.noteBorrowed(arg);
+            if (param.stable_address) {
+                try self.noteBorrowed(arg);
+            } else if (self.isColumnarRowPlace(arg)) {
+                try self.reportColumnarRowObservation(arg);
+            }
         }
     }
 
@@ -28734,6 +28773,7 @@ const Checker = struct {
     /// constants included, is borrowed where it lives; any other value is
     /// evaluated into a temporary that ends with its statement.
     fn noteBorrowed(self: *Checker, value: ExprId) !void {
+        if (self.isColumnarRowPlace(value)) return self.reportColumnarRowObservation(value);
         if (self.isAPlace(value)) return;
         try self.borrowed_temporaries.put(self.gpa, self.ast.withoutGroups(value), .read);
     }
@@ -28743,6 +28783,7 @@ const Checker = struct {
         const referent = try self.check(operand, null);
         if (referent == .poison) return try self.record(id, .poison);
         if (!self.isAPlace(operand)) return try self.report(.t_lend, id, "an observation requires a place", .{}, "bind the value before borrowing it");
+        if (self.isColumnarRowPlace(operand)) try self.reportColumnarRowObservation(operand);
         return self.expect(id, try self.builder.borrowOf(referent), expected);
     }
 
@@ -29010,10 +29051,7 @@ const Checker = struct {
         if (self.builder.get(of) == .array) {
             const array = self.builder.get(of).array;
             if (array.element == .poison) return self.record(id, .poison);
-            const owner = self.ast.withoutGroups(base);
-            if (id != self.callee and selector == .identifier and self.ast.exprTag(owner) == .name_ref and
-                self.columnar_locals.contains(self.res.targetOf(owner)))
-            {
+            if (id != self.callee and selector == .identifier and self.isColumnarArrayPlace(base)) {
                 if (try self.builder.lookupField(array.element, name)) |field| {
                     if (self.sealedHere(array.element)) return self.reportSealed(id, array.element, "only its own module can read its parts");
                     const ordinal: types_mod.FieldOrdinal = @enumFromInt(field.index);
@@ -46320,6 +46358,60 @@ test "column place source diagnostics distinguish aliasing from disjoint rows an
         }
         try testing.expect(gate_found);
         try testing.expectEqual(case.aliases, alias_found);
+    }
+}
+
+test "a columnar row can be gathered but cannot supply a contiguous observation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const declarations =
+        \\@(copyable)
+        \\struct Particle { x: UInt8, y: UInt8 }
+        \\impl Particle {
+        \\    pub fn advance(inout self: Self) { self.x = 1 }
+        \\    pub fn observe(self: Self) -> borrow Self where borrows(self) { borrow self }
+        \\    pub fn inspect(self: Self) -> UInt8 { self.x }
+        \\    pub fn owned(sink self: Self) -> UInt8 { self.x }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    var particles: @soa [Particle; 2] = [
+        \\        .{ x = 0, y = 0 }, .{ x = 1, y = 2 },
+        \\    ]
+        \\
+    ;
+    const cases = [_]struct { body: []const u8, wants: ?[]const u8 }{
+        .{ .body = "let row = borrow particles[0]\n    row.x", .wants = "a columnar row has no contiguous address" },
+        .{ .body = "&particles[0].advance()\n    particles[0].x", .wants = "a columnar row has no contiguous address" },
+        .{ .body = "let row = particles[0].observe()\n    row.x", .wants = "a columnar row has no contiguous address" },
+        .{ .body = "for read row in particles { let _ = row.x }\n    particles[0].x", .wants = "a columnar array cannot lend whole rows during iteration" },
+        .{ .body = "for inout row in particles { row.x = 1 }\n    particles[0].x", .wants = "a columnar array cannot lend whole rows during iteration" },
+        .{ .body = "particles[0].inspect()", .wants = "a columnar row has no contiguous address" },
+        .{ .body = "copy(particles[0]).inspect()", .wants = null },
+        .{ .body = "let cell = borrow particles[0].x\n    *cell", .wants = null },
+        .{ .body = "let column = borrow particles.x\n    (*column)[0]", .wants = null },
+        .{ .body = "copy(particles[0]).owned()", .wants = null },
+    };
+    for (cases) |case| {
+        const text = try std.fmt.allocPrint(gpa, "{s}    {s}\n}}\n", .{ declarations, case.body });
+        var sink = Sink.init(gpa);
+        _ = try checkSourceInto(gpa, text, &sink);
+        var gate = false;
+        var observed = false;
+        for (sink.items()) |report| {
+            if (report.severity != .err) continue;
+            if (report.code == .t_soa_layout and std.mem.eql(u8, report.message, "this SoA array has no verified physical lowering")) {
+                gate = true;
+            } else if (report.code == .t_soa_layout and case.wants != null and std.mem.eql(u8, report.message, case.wants.?)) {
+                observed = true;
+            } else {
+                std.debug.print("unexpected diagnostic in {s}: {s}\n", .{ case.body, report.message });
+                return error.TestUnexpectedResult;
+            }
+        }
+        try testing.expect(gate);
+        if (observed != (case.wants != null)) std.debug.print("missing columnar observation diagnostic in {s}\n", .{case.body});
+        try testing.expectEqual(case.wants != null, observed);
     }
 }
 

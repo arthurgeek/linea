@@ -2762,6 +2762,9 @@ is no separate vector wrapper, constructor, conversion or compatibility API.
 **[T-SoaLayout]** A written SoA array requires an owned, copyable struct as
 its element type and a verified columnar storage layout. A request for which
 the compiler cannot establish those facts is refused at the qualifying type use.
+A columnar row can supply an owned record value. An observation of a whole row
+or a whole-row lending walk requires a contiguous address and is refused.
+Individual fields and whole columns can be observed.
 
 **[T-SimdExecution]** A requested data-parallel numerical computation must lower to explicit vector
 operations independently of automatic vectorization. If its operations cannot
