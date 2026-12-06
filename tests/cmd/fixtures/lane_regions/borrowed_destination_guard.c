@@ -1,3 +1,5 @@
+#include "../unoptimized_c.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
