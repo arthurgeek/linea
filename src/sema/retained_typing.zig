@@ -32,7 +32,7 @@ pub const unread_fields = [_][]const u8{
 /// (`placed_at` against `generation`, `sorted`, a layout's own generation)
 /// says it was computed, and an unstamped entry holds whatever the
 /// allocation held. Every one is computed again when it is first read.
-pub const layout_memo_fields = [_][]const u8{ "laid_out", "offsets", "placed_at", "by_name", "sorted" };
+pub const layout_memo_fields = [_][]const u8{ "laid_out", "columnar_fields", "offsets", "placed_at", "by_name", "sorted" };
 
 pub fn attach(gpa: Allocator, saved: *const types.Typing, relocation: Relocation) !types.Typing {
     var result = saved.*;
@@ -667,4 +667,34 @@ test "kept body contract attachment owns caller arena allocations" {
         try std.testing.expectEqual(@as(usize, 2), saved.written_parameter_sources.count());
     }
     std.debug.print("kept body attach arena failures: positions={d}, recovered={d}; role/query allocate nothing\n", .{ positions, recovered });
+}
+
+test "attached typing owns its qualified field layout memo" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var b = try types.Typing.Builder.init(gpa);
+    const particle = try b.addStruct("Particle", .copyable, &.{
+        .{ .name = "id", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+        .{ .name = "kind", .ty = .u8 },
+    });
+    const pair = try b.arrayOf(particle, 2);
+    const holder = try b.addStruct("Holder", .copyable, &.{
+        .{ .name = "particles", .ty = pair, .layout = .columnar },
+        .{ .name = "tag", .ty = .u8 },
+    });
+    try b.setExprCount(0);
+    const saved = try b.finish(.empty);
+    try std.testing.expectEqual(@as(u32, 32), saved.fieldOffset(holder, 1));
+    const ordinal = saved.get(holder).struct_.first_field;
+    try std.testing.expectEqual(saved.generation, saved.columnar_fields[ordinal].generation);
+
+    const attached = try attach(gpa, &saved, .{ .source = .{}, .destination = .{} });
+    attached.columnar_fields[ordinal].generation = 0;
+    attached.placed_at[ordinal] = 0;
+    try std.testing.expectEqual(saved.generation, saved.columnar_fields[ordinal].generation);
+    try std.testing.expectEqual(saved.fieldStorage(holder, 0), attached.fieldStorage(holder, 0));
+    try std.testing.expectEqual(@as(u32, 32), attached.fieldOffset(holder, 1));
+    try std.testing.expectEqual(attached.generation, attached.columnar_fields[ordinal].generation);
 }
