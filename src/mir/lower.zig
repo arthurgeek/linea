@@ -469,6 +469,8 @@ pub fn lower(
     else
         try gpuReductionWrappers(gpa, program);
     errdefer gpa.free(gpu_map_reduce_wrappers);
+    var column_layouts = try mir_mod.ColumnLayouts.derive(gpa, &pool, lowered.items);
+    errdefer column_layouts.deinit(gpa);
     const functions = try lowered.toOwnedSlice(gpa);
     // The backend retains source text only. Expanded virtual files collapse
     // through declaration origins before crossing the MIR boundary.
@@ -500,6 +502,7 @@ pub fn lower(
         .types = pool,
         .representations = representations,
         .layouts = layouts,
+        .column_layouts = column_layouts,
         .panic_message_type = if (preludeDecl(ast, resolution, "Str")) |d|
             typing.typeOfDecl(d) orelse .poison
         else

@@ -709,6 +709,41 @@ pub const StaticPart = struct {
     };
 };
 
+/// Physical layouts reached by concrete MIR. All functions using the same
+/// logical array type in columnar storage share its field and extent facts.
+pub const ColumnLayouts = struct {
+    entries: std.AutoHashMapUnmanaged(TypeId, types_mod.ColumnarArrayLayout) = .empty,
+
+    pub fn derive(gpa: std.mem.Allocator, typing: *const types_mod.Typing, functions: []const Mir) (std.mem.Allocator.Error || error{InvalidColumnarType})!ColumnLayouts {
+        var result: ColumnLayouts = .{};
+        errdefer result.deinit(gpa);
+        for (functions) |*f| {
+            if (f.return_array == .columnar) try result.note(gpa, typing, f.return_type);
+            for (f.locals, f.slot_arrays) |ty, mode| {
+                if (mode == .columnar) try result.note(gpa, typing, ty);
+            }
+            for (f.insts.items(.ty), f.insts.items(.array_storage)) |ty, mode| {
+                if (mode == .columnar) try result.note(gpa, typing, ty);
+            }
+        }
+        return result;
+    }
+
+    fn note(self: *ColumnLayouts, gpa: std.mem.Allocator, typing: *const types_mod.Typing, ty: TypeId) (std.mem.Allocator.Error || error{InvalidColumnarType})!void {
+        if (self.entries.contains(ty)) return;
+        if (ty.index() >= typing.pool.len) return error.InvalidColumnarType;
+        const layout = try typing.columnarArrayLayout(gpa, ty) orelse return error.InvalidColumnarType;
+        errdefer gpa.free(layout.columns);
+        try self.entries.put(gpa, ty, layout);
+    }
+
+    pub fn deinit(self: *ColumnLayouts, gpa: std.mem.Allocator) void {
+        var values = self.entries.valueIterator();
+        while (values.next()) |layout| gpa.free(layout.columns);
+        self.entries.deinit(gpa);
+    }
+};
+
 pub const Module = struct {
     /// Extent of the producing compilation's retained FileId domain. This
     /// validates references, not source bytes/spans. Required for overrides;
@@ -794,6 +829,7 @@ pub const Module = struct {
     /// computation and storage boundaries. Neither consumer derives either
     /// answer from the type pool.
     layouts: []const Layout,
+    column_layouts: ColumnLayouts = .{},
     /// The exact prelude `Str` type a panic message must carry.
     panic_message_type: TypeId = .poison,
     /// The exact prelude `Location` type a panic's reported place must carry.
@@ -855,6 +891,16 @@ pub const Module = struct {
         return entryOf(Layout, self.layouts, "type", "layout", @intFromEnum(ty)).*;
     }
 
+    pub fn layoutOfStorage(self: *const Module, storage: types_mod.StorageType) Layout {
+        return switch (storage.array) {
+            .ordinary => self.layoutOf(storage.ty),
+            .columnar => if (self.column_layouts.entries.get(storage.ty)) |layout|
+                layout.storage
+            else
+                std.debug.panic("compiler defect: type {d} has no columnar layout", .{storage.ty.index()}),
+        };
+    }
+
     pub fn representationOf(self: *const Module, ty: TypeId) TypeRepresentation {
         return self.representations.get(ty);
     }
@@ -890,7 +936,7 @@ pub const Module = struct {
                 .enum_tag => Layout.tag_width,
                 .float => |bits| @as(u32, bits) / 8,
                 .unit, .code_pointer, .data_pointer => Layout.word,
-                .bytes => self.layoutOf(mir.locals[local.index()]).size,
+                .bytes => self.layoutOfStorage(mir.slotStorageOf(local)).size,
                 .no_value => std.debug.panic("compiler defect: a Never value cannot occupy a slot", .{}),
                 .invalid => std.debug.panic(
                     "compiler defect: slot ${d} has an invalid storage representation",
@@ -911,7 +957,7 @@ pub const Module = struct {
                 .enum_tag => Layout.tag_width,
                 .float => |bits| @as(u32, bits) / 8,
                 .unit, .code_pointer, .data_pointer => Layout.word,
-                .bytes => self.layoutOf(mir.locals[local.index()]).alignment,
+                .bytes => self.layoutOfStorage(mir.slotStorageOf(local)).alignment,
                 .no_value => std.debug.panic("compiler defect: a Never value cannot occupy a slot", .{}),
                 .invalid => std.debug.panic(
                     "compiler defect: slot ${d} has an invalid storage representation",
@@ -1111,6 +1157,7 @@ pub const Module = struct {
         gpa.free(self.gpu_map_reduce_wrappers);
         self.representations.deinit(gpa);
         self.types.deinit(gpa);
+        self.column_layouts.deinit(gpa);
         gpa.free(self.layouts);
         self.* = undefined;
     }

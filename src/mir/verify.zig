@@ -206,7 +206,7 @@ pub fn verify(
         };
         if (!try v.describes()) ok = false;
     }
-    if (!ok) return false;
+    if (!ok or !try verifyColumnLayouts(gpa, module, sink)) return false;
     for (module.functions, 0..) |*f, i| {
         // Failed retention only loses preheating; reset still releases all
         // temporary values, including on a refused body or allocation failure.
@@ -302,6 +302,34 @@ pub fn verify(
 /// writing each one.
 ///
 /// **Bound:** one pass over each static's parts, and one member lookup per part.
+fn verifyColumnLayouts(gpa: std.mem.Allocator, module: *const Module, sink: *Sink) std.mem.Allocator.Error!bool {
+    var expected = mir_mod.ColumnLayouts.derive(gpa, &module.types, module.functions) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidColumnarType => return columnLayoutDefect(sink),
+    };
+    defer expected.deinit(gpa);
+    if (expected.entries.count() != module.column_layouts.entries.count()) return columnLayoutDefect(sink);
+    var entries = expected.entries.iterator();
+    while (entries.next()) |entry| {
+        const want = entry.value_ptr.*;
+        const got = module.column_layouts.entries.get(entry.key_ptr.*) orelse return columnLayoutDefect(sink);
+        if (!std.meta.eql(want.storage, got.storage) or want.columns.len != got.columns.len) return columnLayoutDefect(sink);
+        for (want.columns, got.columns) |a, b| {
+            if (!std.meta.eql(a, b)) return columnLayoutDefect(sink);
+        }
+    }
+    return true;
+}
+
+fn columnLayoutDefect(sink: *Sink) std.mem.Allocator.Error!bool {
+    try sink.add(.{
+        .severity = .err,
+        .message = "compiler defect: the module does not carry the checked layouts of its columnar storage",
+        .notes = &.{defect_note},
+    });
+    return false;
+}
+
 fn verifyStatics(module: *const Module, sink: *Sink) std.mem.Allocator.Error!bool {
     const members: Members = .{ .module = module };
     for (module.statics, 0..) |entry, i| {
@@ -863,9 +891,6 @@ const Function = struct {
     /// The variant parts of each enum an access reached, indexed once for
     /// the whole module.
     enum_parts: *Members.EnumParts,
-    /// The body arena owns the checked descriptors. Each array's fields are
-    /// laid out once per body regardless of how often it projects a column.
-    column_layouts: std.AutoHashMapUnmanaged(TypeId, ?types_mod.ColumnarArrayLayout) = .empty,
 
     const Location = @import("index_loops.zig").Position;
 
@@ -1825,9 +1850,7 @@ const Function = struct {
             const storage = types.fieldStorage(array.element, wanted);
             if (storage.ty != result.element or storage.array != .ordinary) break :checked null;
 
-            const entry = try self.column_layouts.getOrPut(self.gpa, of);
-            if (!entry.found_existing) entry.value_ptr.* = try types.columnarArrayLayout(self.gpa, of);
-            const layout = entry.value_ptr.* orelse break :checked null;
+            const layout = self.module.column_layouts.entries.get(of) orelse break :checked null;
             break :checked layout.columns[wanted];
         };
         const geometry = checked orelse {
@@ -3061,6 +3084,9 @@ pub const Harness = struct {
         .{ .name = "right", .ty = token },
         .{ .name = "0", .ty = big },
         .{ .name = "0", .ty = big },
+        .{ .name = "id", .ty = .u8 },
+        .{ .name = "mass", .ty = .u64 },
+        .{ .name = "tag", .ty = .u8 },
     };
 
     const all_variants = [_]types_mod.Variant{
@@ -3125,6 +3151,8 @@ pub const Harness = struct {
     const plain_array: TypeId = @enumFromInt(TypeId.builtins.len + 29);
     const word_array: TypeId = @enumFromInt(TypeId.builtins.len + 30);
     const tokens_array: TypeId = @enumFromInt(TypeId.builtins.len + 31);
+    const particle: TypeId = @enumFromInt(TypeId.builtins.len + 32);
+    const particles: TypeId = @enumFromInt(TypeId.builtins.len + 33);
 
     /// What a synthesised signature says beyond what its slots imply: each
     /// parameter's convention, where the slot role's guess is not the one a
@@ -3150,7 +3178,7 @@ pub const Harness = struct {
                 missing_params += function.param_count;
             }
 
-            const fixed_type_count = TypeId.builtins.len + 32;
+            const fixed_type_count = TypeId.builtins.len + 34;
             const pool = try gpa.alloc(types_mod.Type, fixed_type_count + missing_signatures);
             errdefer gpa.free(pool);
             @memcpy(pool[0..TypeId.builtins.len], &TypeId.builtins);
@@ -3177,6 +3205,8 @@ pub const Harness = struct {
             pool[@intFromEnum(plain_array)] = .{ .array = .{ .name = "[Plain; 2]", .element = plain, .length = two } };
             pool[@intFromEnum(word_array)] = .{ .array = .{ .name = "[UInt64; 2]", .element = .u64, .length = two } };
             pool[@intFromEnum(tokens_array)] = .{ .array = .{ .name = "[Tokens; 2]", .element = tokens, .length = two } };
+            pool[@intFromEnum(particle)] = .{ .struct_ = .{ .name = "Particle", .first_field = all_fields.len - 3, .field_count = 3, .ownership_policy = .copyable } };
+            pool[@intFromEnum(particles)] = .{ .array = .{ .name = "[Particle; 2]", .element = particle, .length = two } };
             pool[@intFromEnum(big_borrow)] = .{ .borrow = .{ .referent = big, .name = "borrow Big" } };
             pool[@intFromEnum(pair_borrow)] = .{ .borrow = .{ .referent = pair, .name = "borrow Pair" } };
             pool[@intFromEnum(token)] = .{ .struct_ = .{ .name = "Token", .first_field = 0, .field_count = 0, .ownership_policy = .linear } };
@@ -3266,6 +3296,8 @@ pub const Harness = struct {
         const layouts = try gpa.alloc(Layout, typing.pool.len);
         for (layouts, 0..) |*l, i| l.* = typing.layoutOf(@enumFromInt(@as(u32, @intCast(i))));
         const representations = try mir_mod.deriveRepresentations(gpa, &typing, layouts);
+        var column_layouts = try mir_mod.ColumnLayouts.derive(gpa, &typing, functions);
+        errdefer column_layouts.deinit(gpa);
 
         const names = try gpa.alloc([]const u8, functions.len);
         for (names, 0..) |*n, i| n.* = try std.fmt.allocPrint(gpa, "f{d}", .{i});
@@ -3285,6 +3317,7 @@ pub const Harness = struct {
                 .origins = try gpa.alloc(mir_mod.Origin, 0),
                 .types = typing,
                 .layouts = layouts,
+                .column_layouts = column_layouts,
                 .representations = representations,
                 .panic_message_type = big,
                 .panic_location_type = big,
@@ -6026,6 +6059,31 @@ test "the entry point returns a register, so a slot escaping it is reported" {
     try expectSaid(got.said, "returns the address of a slot in this frame");
 }
 
+test "columnar local slots use their physical extent" {
+    const gpa = testing.allocator;
+    var b = Builder.init(gpa);
+    defer b.deinit();
+    const array = Harness.particles;
+    const ordinary = try b.addLocal(array, .value);
+    const columns = try b.addStorageLocal(.{ .ty = array, .array = .columnar }, .value);
+    const entry = try b.addBlock();
+    const unit = try b.addInst(entry, .{ .tag = .constant, .ty = .unit, .span = Span.empty, .data = .{ .constant = 0 } });
+    _ = try b.setTerminator(entry, .{ .tag = .ret, .ty = .unit, .span = Span.empty, .data = .{ .unary = unit } });
+
+    var h = try Harness.init(gpa, try oneFunction(gpa, try b.finish(entry, .from(0))));
+    defer h.deinit();
+    const function = &h.module.functions[0];
+    try testing.expectEqual(@as(u32, 48), h.module.slotExtentOf(function, ordinary));
+    try testing.expectEqual(@as(u32, 32), h.module.slotExtentOf(function, columns));
+    try testing.expectEqual(@as(u32, 8), h.module.slotAlignmentOf(function, columns));
+
+    const saved = h.module.column_layouts.entries.getPtr(array).?;
+    saved.storage.size = 48;
+    const altered = try h.run();
+    try testing.expect(!altered.ok);
+    try expectSaid(altered.said, "does not carry the checked layouts of its columnar storage");
+}
+
 test "columnar projections reject a relocated column or a wrong element stride" {
     const gpa = testing.allocator;
     var b = Builder.init(gpa);
@@ -6218,6 +6276,7 @@ test "a byte copy refuses unequal layouts for the same array type and size" {
 
     @constCast(h.module.functions[0].slot_arrays)[destination.index()] = .columnar;
     h.module.functions[0].insts.items(.array_storage)[dst.index()] = .columnar;
+    h.module.column_layouts = try mir_mod.ColumnLayouts.derive(gpa, &h.module.types, h.module.functions);
     const mutated = try h.run();
     try testing.expect(!mutated.ok);
     try expectSaid(mutated.said, "copies between incompatible physical layouts");
