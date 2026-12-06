@@ -4441,6 +4441,21 @@ display, rates were 119.984–120.015 FPS with p99 intervals of
 9.365–9.470 ms. Maximum boundary sustained 119.998 FPS with
 synchronization off and 120.006 FPS with it on.
 
+Three more alternating pairs ran after the qualification jobs had
+stopped, using the same executables and inputs. All 21 viewport hashes
+again agreed. The table gives the paired host-ready times in milliseconds
+as Linea/Metal and the median paired overhead.
+
+| Viewport | Pair 1 | Pair 2 | Pair 3 | Linea overhead |
+| --- | ---: | ---: | ---: | ---: |
+| Reset | 1.703/0.834 | 0.931/0.837 | 0.944/0.828 | +14.1% |
+| Boundary 4× | 0.891/0.691 | 0.889/0.711 | 0.879/0.693 | +26.8% |
+| Boundary 16× | 1.012/0.848 | 1.019/0.847 | 1.027/0.878 | +19.4% |
+| Boundary 100× | 1.403/1.418 | 1.421/1.410 | 1.417/1.424 | −0.5% |
+| Maximum boundary | 1.992/2.053 | 1.988/2.028 | 1.998/2.052 | −2.7% |
+| Interior | 0.760/0.651 | 0.776/0.694 | 0.784/0.635 | +16.7% |
+| Exterior | 0.808/0.715 | 0.815/0.608 | 0.843/0.712 | +18.5% |
+
 ### Exact weighted cuts and fixed-range scheduling
 
 The partition probe repeated all 71,280 original cost cases at scale
