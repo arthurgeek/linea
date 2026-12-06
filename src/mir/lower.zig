@@ -1237,10 +1237,12 @@ fn lowerFunction(
     // for the duration of the call. Copying it in would be copying a value
     // nothing can change, which is the copy ADR 0025 reserved the right not to
     // make. A `sink` still copies: the callee owns what it was given.
+    const key = mono.instances.instances[instance_id.index()].key;
     for (0..params.len) |i| {
         const slot_ty = mir_mod.parameterSlotType(mono.pool.erased(param_types[i]));
         const param = typing.callableParams(typing.get(source.signature).callable)[i];
-        _ = try b.addLocal(slot_ty, mir_mod.parameterSlotRole(param, mono.pool.layoutOf(slot_ty).isAggregate()));
+        const storage: types_mod.StorageType = .{ .ty = slot_ty, .array = key.parameterStorage(@intCast(i)) };
+        _ = try b.addStorageLocal(storage, mir_mod.parameterSlotRole(param, mono.pool.layoutOf(slot_ty).isAggregate()));
     }
 
     b.param_count = @intCast(params.len);
@@ -3264,7 +3266,15 @@ const Lowerer = struct {
         if (self.ast.exprTag(id) != .index or self.calls.rangePlaceOf(self.typing, id) != null) return null;
         const subscript = self.ast.binary(id);
         const owner = self.ast.withoutGroups(subscript.lhs);
-        if (self.ast.exprTag(owner) != .name_ref or !self.typing.columnar_locals.contains(self.res.targetOf(owner))) return null;
+        if (self.ast.exprTag(owner) != .name_ref) return null;
+        const binding = self.res.targetOf(owner);
+        if (binding == .none) return null;
+        switch (self.res.kindOf(binding)) {
+            .parameter, .local => {},
+            else => return null,
+        }
+        const slot = self.local_of_binding[binding.index()];
+        if (slot.index() >= self.b.slot_arrays.items.len or self.b.slot_arrays.items[slot.index()] != .columnar) return null;
         return .{ .array = subscript.lhs, .index = subscript.rhs };
     }
 
@@ -7519,6 +7529,63 @@ test "a whole columnar array copy transfers between columnar slots" {
         std.debug.print("{s}\n", .{report.message});
     try testing.expectEqual(@as(usize, 1), sink.items().len);
     try testing.expectStringEndsWith(sink.items()[0].message, "columnar storage has no verified lowering");
+}
+
+test "a columnar argument specializes ordinary row-first callees" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn inspect(particles: [Particle; 2], other: [Particle; 2]) -> UInt8 {
+        \\    particles[1].kind + other[0].id
+        \\}
+        \\fn forward(particles: [Particle; 2], other: [Particle; 2]) -> UInt8 {
+        \\    inspect(particles, other)
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [
+        \\        .{ id = 1, kind = 2 }, .{ id = 3, kind = 4 },
+        \\    ]
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    forward(ordinary, columnar) + forward(columnar, ordinary)
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var targets: [2]FunctionId = undefined;
+    var count: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, index| {
+        if (tag != .call) continue;
+        try testing.expect(count < targets.len);
+        targets[count] = entry.callOf(.at(@intCast(index))).func;
+        count += 1;
+    }
+    try testing.expectEqual(targets.len, count);
+    try testing.expect(targets[0] != targets[1]);
+    for (targets, [_]types_mod.ArrayStorage{ .ordinary, .columnar }) |target, first| {
+        const second: types_mod.ArrayStorage = if (first == .columnar) .ordinary else .columnar;
+        const forward = module.functionOf(target);
+        try testing.expectEqual(first, forward.slotStorageOf(.at(0)).array);
+        try testing.expectEqual(second, forward.slotStorageOf(.at(1)).array);
+        try testing.expectEqual(@as(usize, 1), countTag(forward, .call));
+        for (forward.insts.items(.tag), 0..) |tag, ordinal| {
+            if (tag != .call) continue;
+            const leaf = module.functionOf(forward.callOf(.at(@intCast(ordinal))).func);
+            try testing.expectEqual(first, leaf.slotStorageOf(.at(0)).array);
+            try testing.expectEqual(second, leaf.slotStorageOf(.at(1)).array);
+        }
+    }
+
+    var sink = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    try testing.expectEqual(@as(usize, 5), sink.items().len);
+    for (sink.items()) |report| {
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+    }
 }
 
 test "a tuple literal writes each component through its field address" {

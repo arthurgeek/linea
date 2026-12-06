@@ -941,6 +941,9 @@ pub const InstanceKey = struct {
     /// Canonical parameter/component order for this concrete logical body.
     /// These bits belong to positions, never to the shared logical TypeIds.
     representations: []const bool = &.{},
+    /// Sorted formal positions with columnar storage. Logical substitutions
+    /// still identify their array types; the position supplies the ABI mode.
+    columnar_parameters: []const u32 = &.{},
     component_requests: []const ComponentRequest = &.{},
     type_requests: []const TypeRequest = &.{},
     input_profiles: []const RequestProfileId = &.{},
@@ -951,13 +954,21 @@ pub const InstanceKey = struct {
     self_ty: TypeId,
     impl_args: []const TypeId = &.{},
 
-    /// Every field outside canonical logical body/substitution identity is
-    /// supplied representation input. New slice channels participate without
-    /// a second hand-maintained list; an unknown shape conservatively keeps
-    /// request settlement until its meaning is explicitly classified here.
+    pub fn parameterStorage(self: InstanceKey, ordinal: u32) types_mod.ArrayStorage {
+        const Order = struct {
+            fn compare(wanted: u32, present: u32) std.math.Order {
+                return std.math.order(wanted, present);
+            }
+        };
+        return if (std.sort.binarySearch(u32, self.columnar_parameters, ordinal, Order.compare) != null) .columnar else .ordinary;
+    }
+
+    /// SIMD requests supplement the body, substitutions and physical ABI
+    /// that initial discovery has already settled. Unknown channels keep
+    /// request settlement until explicitly classified here.
     pub fn hasSuppliedRepresentationInputs(self: InstanceKey) bool {
         inline for (@typeInfo(InstanceKey).@"struct".fields) |field| {
-            if (comptime std.mem.eql(u8, field.name, "body") or std.mem.eql(u8, field.name, "args") or std.mem.eql(u8, field.name, "self_ty") or std.mem.eql(u8, field.name, "impl_args")) continue;
+            if (comptime std.mem.eql(u8, field.name, "body") or std.mem.eql(u8, field.name, "args") or std.mem.eql(u8, field.name, "self_ty") or std.mem.eql(u8, field.name, "impl_args") or std.mem.eql(u8, field.name, "columnar_parameters")) continue;
             switch (@typeInfo(field.type)) {
                 .pointer => |pointer| {
                     if (comptime pointer.size == .slice) {
@@ -1000,6 +1011,8 @@ pub const InstanceKey = struct {
             const byte: u8 = @intFromBool(mode);
             h.update(&.{byte});
         }
+        h.update(std.mem.asBytes(&self.columnar_parameters.len));
+        h.update(std.mem.sliceAsBytes(self.columnar_parameters));
         h.update(std.mem.asBytes(&self.component_requests.len));
         for (self.component_requests) |request| {
             h.update(std.mem.asBytes(&request.parameter));
@@ -1029,6 +1042,7 @@ pub const InstanceKey = struct {
             std.mem.eql(TypeId, self.args, other.args) and
             std.mem.eql(TypeId, self.impl_args, other.impl_args) and
             std.mem.eql(bool, self.representations, other.representations) and
+            std.mem.eql(u32, self.columnar_parameters, other.columnar_parameters) and
             componentRequestsEqual(self.component_requests, other.component_requests) and
             typeRequestsEqual(self.type_requests, other.type_requests) and
             std.mem.eql(RequestProfileId, self.input_profiles, other.input_profiles) and creatorResultsEqual(self.creator_results, other.creator_results) and schemaRequestsEqual(self.schema_requests, other.schema_requests);
@@ -1439,6 +1453,7 @@ pub const TableBuilder = struct {
             self.gpa.free(i.key.args);
             self.gpa.free(i.key.impl_args);
             self.gpa.free(i.key.representations);
+            self.gpa.free(i.key.columnar_parameters);
             self.gpa.free(i.key.input_profiles);
             freeRequestPaths(self.gpa, i.key.creator_results);
             freeRequestPaths(self.gpa, i.key.schema_requests);
@@ -1479,6 +1494,7 @@ pub const TableBuilder = struct {
         // specialize; their unknown derived modes do not enter identity.
         if (key.body == .declaration and program.ast.declIsExtern(key.body.declaration)) {
             key.representations = &.{};
+            std.debug.assert(key.columnar_parameters.len == 0);
             key.component_requests = &.{};
             key.type_requests = &.{};
             key.input_profiles = &.{};
@@ -1501,6 +1517,8 @@ pub const TableBuilder = struct {
         errdefer self.gpa.free(owned_impl);
         const owned_modes = try self.gpa.dupe(bool, key.representations);
         errdefer self.gpa.free(owned_modes);
+        const owned_columns = try self.gpa.dupe(u32, key.columnar_parameters);
+        errdefer self.gpa.free(owned_columns);
         const owned_schema_requests = try copyRequestPaths(SchemaRequest, self.gpa, key.schema_requests);
         errdefer freeRequestPaths(self.gpa, owned_schema_requests);
         const owned_creator_results = try copyRequestPaths(CreatorResultRequest, self.gpa, key.creator_results);
@@ -1525,10 +1543,18 @@ pub const TableBuilder = struct {
             .built_in => |built_in| try symbolForGenerated(self.gpa, .built_in, .{ .member = .{ .program = program, .trait = built_in.trait, .member = built_in.member } }, &.{built_in.receiver}, key.self_ty, owned_impl, pool, owned_modes, owned_components, owned_type_requests, request_scope),
         };
         errdefer self.gpa.free(name);
-        if (owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
+        if (owned_columns.len != 0 or owned_profiles.len != 0 or owned_creator_results.len != 0 or owned_schema_requests.len != 0) {
             var profile_name: std.ArrayList(u8) = .empty;
             defer profile_name.deinit(self.gpa);
             try profile_name.appendSlice(self.gpa, name);
+            if (owned_columns.len != 0) {
+                try profile_name.appendSlice(self.gpa, "!soa[");
+                for (owned_columns, 0..) |parameter, ordinal| {
+                    if (ordinal != 0) try profile_name.append(self.gpa, ',');
+                    try profile_name.print(self.gpa, "{d}", .{parameter});
+                }
+                try profile_name.append(self.gpa, ']');
+            }
             if (owned_profiles.len != 0) {
                 try profile_name.appendSlice(self.gpa, "!profiles[");
                 for (owned_profiles, 0..) |profile, ordinal| {
@@ -1548,7 +1574,7 @@ pub const TableBuilder = struct {
         }
         const claimed: u32 = @intCast(self.instances.items.len);
         try self.instances.append(self.gpa, .{
-            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .component_requests = owned_components, .type_requests = owned_type_requests, .input_profiles = owned_profiles, .creator_results = owned_creator_results, .schema_requests = owned_schema_requests },
+            .key = .{ .body = key.body, .args = owned, .self_ty = key.self_ty, .impl_args = owned_impl, .representations = owned_modes, .columnar_parameters = owned_columns, .component_requests = owned_components, .type_requests = owned_type_requests, .input_profiles = owned_profiles, .creator_results = owned_creator_results, .schema_requests = owned_schema_requests },
             .name = name,
         });
         errdefer _ = self.instances.pop();
@@ -2172,8 +2198,42 @@ const Discovery = struct {
         return target.id;
     }
 
+    /// Physical layout evidence for known arguments. A parameter reads the
+    /// ABI of this instance; an annotated local reads its checked binding.
+    fn knownColumnarArgument(self: *const Discovery, expression: ExprId) bool {
+        var at = self.ast.withoutGroups(expression);
+        while (self.ast.exprTag(at) == .marked or self.ast.exprTag(at) == .copy_)
+            at = self.ast.withoutGroups(self.ast.unaryOperand(at));
+        if (self.ast.exprTag(at) != .name_ref and self.ast.exprTag(at) != .param_argument) return false;
+        const binding = self.resolution.targetOf(at);
+        if (binding == .none) return false;
+        if (self.typing.columnar_locals.contains(binding)) return true;
+        if (self.resolution.kindOf(binding) != .parameter) return false;
+
+        const key = self.table.instances.items[self.owner.index()].key;
+        const owns = switch (self.resolution.parameterOwner(binding)) {
+            .declaration => |decl| key.body == .declaration and key.body.declaration == decl,
+            .closure => |closure| key.body == .closure and key.body.closure == closure,
+        };
+        return owns and key.parameterStorage(self.resolution.paramIndexOf(binding)) == .columnar;
+    }
+
     fn internCalled(self: *Discovery, expression: ExprId, key: InstanceKey) !void {
-        const target = try self.table.intern(key, self.program, self.pool);
+        var formed = key;
+        var columns: std.ArrayList(u32) = .empty;
+        defer columns.deinit(self.gpa);
+        if (self.typing.columnar_locals.count() != 0 and
+            (key.body == .closure or (key.body == .declaration and !self.ast.declIsExtern(key.body.declaration))))
+        {
+            if (self.calls.callOf(self.typing, expression)) |normal| {
+                for (normal.args, 0..) |argument, ordinal| {
+                    if (argument != .none and self.knownColumnarArgument(argument))
+                        try columns.append(self.gpa, @intCast(ordinal));
+                }
+                formed.columnar_parameters = columns.items;
+            }
+        }
+        const target = try self.table.intern(formed, self.program, self.pool);
         const facts = self.table.representation_facts.get(self.owner).?;
         try facts.calls.put(self.gpa, expression, target.id);
     }
@@ -3633,6 +3693,7 @@ const RequestFlow = struct {
             self.gpa.free(instance.key.args);
             self.gpa.free(instance.key.impl_args);
             self.gpa.free(instance.key.representations);
+            self.gpa.free(instance.key.columnar_parameters);
             self.gpa.free(instance.key.input_profiles);
             freeRequestPaths(self.gpa, instance.key.creator_results);
             freeRequestPaths(self.gpa, instance.key.schema_requests);
