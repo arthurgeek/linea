@@ -751,16 +751,52 @@ const Arrangement = struct {
     offsets: []u32 = &.{},
 
     fn layoutOf(self: Arrangement, t: TypeId) Layout {
+        if (self.cachedLayout(t)) |cached| return cached;
+        if (self.singleOrdinaryField(t)) |field| return self.layoutOfRecordChain(t, field);
+        return self.rememberLayout(t, self.compute(t));
+    }
+
+    fn cachedLayout(self: Arrangement, t: TypeId) ?Layout {
         const at = @intFromEnum(t);
-        if (at < self.laid_out.len) {
-            const cached = self.laid_out[at];
-            if (cached.generation == self.generation) return cached.value;
+        if (at >= self.laid_out.len) return null;
+        const cached = self.laid_out[at];
+        return if (cached.generation == self.generation) cached.value else null;
+    }
+
+    fn rememberLayout(self: Arrangement, t: TypeId, layout: Layout) Layout {
+        if (t.index() < self.laid_out.len) {
+            self.laid_out[t.index()] = .{ .value = layout, .generation = self.generation };
         }
-        const made = self.compute(t);
-        if (at < self.laid_out.len) {
-            self.laid_out[at] = .{ .value = made, .generation = self.generation };
+        return layout;
+    }
+
+    fn singleOrdinaryField(self: Arrangement, t: TypeId) ?TypeId {
+        const record = switch (self.pool[t.index()]) {
+            .struct_ => |record| record,
+            else => return null,
+        };
+        if (record.field_count != 1) return null;
+        const field = self.fieldStorage(record.first_field);
+        return if (field.array == .ordinary) field.ty else null;
+    }
+
+    /// An ordinary single field starts at zero. Once the innermost record
+    /// rounds that field to its alignment, every enclosing record in this
+    /// chain has the same layout. Walk the chain twice to record that answer
+    /// without using stack space proportional to the number of records.
+    fn layoutOfRecordChain(self: Arrangement, root: TypeId, first_field: TypeId) Layout {
+        var leaf = first_field;
+        const inner = while (true) {
+            if (self.cachedLayout(leaf)) |cached| break cached;
+            leaf = self.singleOrdinaryField(leaf) orelse break self.rememberLayout(leaf, self.compute(leaf));
+        };
+        const width = if (inner.too_wide) Layout.stop else Layout.alignUp(inner.size, inner.alignment);
+        const layout = Layout.recorded(width, inner.alignment, true);
+        var at = root;
+        while (at != leaf) : (at = self.singleOrdinaryField(at).?) {
+            _ = self.rememberLayout(at, layout);
         }
-        return made;
+        return layout;
     }
 
     fn fieldStorage(self: Arrangement, index: usize) StorageType {
@@ -17508,6 +17544,19 @@ test "stamped layout cache matches every pool growth path" {
     try testing.expectEqual(standin, try b.addSettledStandin(7, &.{}, parameter, DeclId.at(41), "Item"));
     try testing.expectEqual(before_standin_hit, b.pool.items.len);
     try expectLayoutCacheMatchesPool(&b);
+}
+
+test "layout of a deep ordinary single-field record chain uses bounded stack space" {
+    const stack = @import("../support/stack.zig");
+    var building = try Typing.Builder.init(testing.allocator);
+    defer building.deinit();
+    var root: TypeId = .u16;
+    for (0..45_000) |_| {
+        root = try building.addStruct("Record", .copyable, &.{.{ .name = "value", .ty = root }});
+    }
+    const layout = try stack.runWithin(3 << 20, Typing.Builder.layoutOf, .{ &building, root });
+    try testing.expectEqual(Layout{ .size = 2, .alignment = 2, .indirect = true }, layout);
+    try testing.expectEqual(building.generation, building.laid_out.items[root.index() - 30_000].generation);
 }
 
 test "reopened stamped layouts start empty" {
