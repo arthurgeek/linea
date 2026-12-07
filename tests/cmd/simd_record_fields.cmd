@@ -49,6 +49,9 @@ Both requests work independently of the automatic LLVM vectorizers.
 
   $ LINEA_REAL_CC=$(command -v cc); export LINEA_REAL_CC
   $ mkdir no-vectorizers; cp "$LINEA_ROOT/tests/cmd/fixtures/lane_regions/no_vectorizers_cc.sh" no-vectorizers/cc; chmod +x no-vectorizers/cc
+  $ no-vectorizers/cc -### -O3 -S -x ir /dev/null > vectorizer-options.log 2>&1
+  $ grep -q '"-cc1"' vectorizer-options.log
+  $ ! grep -Eq '"-vectorize-(loops|slp)"' vectorizer-options.log
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O0 "$source"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O1 "$source"
   $ PATH="$PWD/no-vectorizers:$PATH" linea run --check-storage -O3 "$source"
