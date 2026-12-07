@@ -1874,12 +1874,13 @@ const ArrayResultFlow = struct {
         users: std.ArrayList(Fact) = .empty,
         calls: std.ArrayList(usize) = .empty,
     };
-    const Argument = struct { ordinal: u32, fact: Fact, columnar_required: bool };
+    const Argument = struct { ordinal: u32, expression: ExprId, fact: Fact, columnar_required: bool };
     const StorageUse = struct { instance: InstanceId, use: ArrayStorageUse, array: Fact };
     const QualifiedBinding = struct { source: Value, array: Fact };
     const Assignment = struct { source: Value, from: Fact, to: Fact };
     const Call = struct {
         site: Value,
+        protocol: ?ProtocolRole,
         arguments: []const Argument,
         remaining: usize = 0,
         selected: bool = false,
@@ -2179,35 +2180,52 @@ const ArrayResultFlow = struct {
         const targets = self.table.representation_facts.get(instance).?;
         var calls = targets.calls.iterator();
         while (calls.next()) |entry| {
-            const target = self.table.instances.items[entry.value_ptr.index()].key.body;
-            if (target != .closure and (target != .declaration or self.ast.declIsExtern(target.declaration) or self.ast.declIsExport(target.declaration))) continue;
-            const expr = entry.key_ptr.*;
-            const normal = self.typing.call_index.callOf(self.typing, expr) orelse continue;
-            var arguments: std.ArrayList(Argument) = .empty;
-            for (normal.args, 0..) |arg, ordinal| {
-                if (arg == .none) continue;
-                const ty = try scope.through(pool, self.typing.exprType(arg));
-                if (!canCarryColumnar(pool, ty)) continue;
-                try arguments.append(self.scratch, .{
-                    .ordinal = @intCast(ordinal),
-                    .fact = try self.value(instance, arg),
-                    .columnar_required = target == .declaration and typecheck.qualifiedParameter(self.ast, target.declaration, ordinal),
-                });
-            }
-            if (arguments.items.len == 0) continue;
-            const site: Value = .{ .instance = instance, .expr = expr };
-            const index = self.calls.items.len;
-            try self.by_call.put(self.scratch, site, index);
-            var call: Call = .{ .site = site, .arguments = arguments.items };
-            for (arguments.items) |argument| {
-                const fact = &self.nodes.items[argument.fact.index()];
-                if (fact.ready) continue;
-                call.remaining += 1;
-                try fact.calls.append(self.scratch, index);
-            }
-            try self.calls.append(self.scratch, call);
-            if (call.remaining == 0) try self.ready_calls.append(self.scratch, index);
+            const expression = entry.key_ptr.*;
+            const normal = self.typing.call_index.callOf(self.typing, expression) orelse continue;
+            try self.recordCall(pool, scope, .{ .instance = instance, .expr = expression }, null, entry.value_ptr.*, normal.args);
         }
+        var protocols = targets.protocol_calls.iterator();
+        while (protocols.next()) |entry| {
+            const protocol = entry.key_ptr.*;
+            switch (protocol.role) {
+                .iterate, .next => continue,
+                .equals, .less => {},
+            }
+            if (protocol.placement != null) continue;
+            const pair = self.ast.binary(protocol.expression);
+            const tag = self.ast.exprTag(protocol.expression);
+            const args = protocol.role.comparisonArguments(tag, pair.lhs, pair.rhs);
+            try self.recordCall(pool, scope, .{ .instance = instance, .expr = protocol.expression }, protocol.role, entry.value_ptr.callee, &args);
+        }
+    }
+
+    fn recordCall(self: *ArrayResultFlow, pool: *Typing.Builder, scope: types_mod.Instantiation, site: Value, protocol: ?ProtocolRole, callee: InstanceId, args: []const ExprId) !void {
+        const target = self.table.instances.items[callee.index()].key.body;
+        if (target != .closure and (target != .declaration or self.ast.declIsExtern(target.declaration) or self.ast.declIsExport(target.declaration))) return;
+        var arguments: std.ArrayList(Argument) = .empty;
+        for (args, 0..) |arg, ordinal| {
+            if (arg == .none) continue;
+            const ty = try scope.through(pool, self.typing.exprType(arg));
+            if (!canCarryColumnar(pool, ty)) continue;
+            try arguments.append(self.scratch, .{
+                .ordinal = @intCast(ordinal),
+                .expression = arg,
+                .fact = try self.value(site.instance, arg),
+                .columnar_required = target == .declaration and typecheck.qualifiedParameter(self.ast, target.declaration, ordinal),
+            });
+        }
+        if (arguments.items.len == 0) return;
+        const index = self.calls.items.len;
+        if (protocol == null) try self.by_call.put(self.scratch, site, index);
+        var call: Call = .{ .site = site, .protocol = protocol, .arguments = arguments.items };
+        for (arguments.items) |argument| {
+            const fact = &self.nodes.items[argument.fact.index()];
+            if (fact.ready) continue;
+            call.remaining += 1;
+            try fact.calls.append(self.scratch, index);
+        }
+        try self.calls.append(self.scratch, call);
+        if (call.remaining == 0) try self.ready_calls.append(self.scratch, index);
     }
 
     fn canCarryColumnar(pool: *const Typing.Builder, ty: TypeId) bool {
@@ -2465,16 +2483,18 @@ fn settleArrayResults(
         };
         const call = flow.calls.items[index];
         const targets = out.builder.representation_facts.get(call.site.instance).?;
-        const provisional = targets.calls.get(call.site.expr).?;
-        var key = out.builder.instances.items[provisional.index()].key;
+        const callee = if (call.protocol) |role|
+            &targets.protocol_calls.getPtr(.{ .expression = call.site.expr, .role = role }).?.callee
+        else
+            targets.calls.getPtr(call.site.expr).?;
+        var key = out.builder.instances.items[callee.index()].key;
         var columns: std.ArrayList(u32) = .empty;
         for (call.arguments) |argument| {
             switch (flow.nodes.items[argument.fact.index()].modes) {
                 @intFromEnum(ArrayResultFlow.Mode.ordinary) => if (argument.columnar_required) {
-                    const normal = typing.call_index.callOf(typing, call.site.expr).?;
                     const selected = &flow.calls.items[index];
                     selected.refused = true;
-                    if (selected.layout_mismatch == .none) selected.layout_mismatch = normal.args[argument.ordinal];
+                    if (selected.layout_mismatch == .none) selected.layout_mismatch = argument.expression;
                 },
                 @intFromEnum(ArrayResultFlow.Mode.columnar) => try columns.append(flow.scratch, argument.ordinal),
                 else => flow.calls.items[index].refused = true,
@@ -2485,18 +2505,18 @@ fn settleArrayResults(
         if (!refused) {
             key.columnar_parameters = columns.items;
             const selected = try out.builder.intern(key, program, &out.pool);
-            targets.calls.getPtr(call.site.expr).?.* = selected.id;
+            callee.* = selected.id;
             var next = flow.results.items.len;
             while (next < out.builder.instances.items.len) : (next += 1) {
                 try discoverReporting(gpa, &program.ast, program, resolution, typing, &out.pool, &out.builder, .at(@intCast(next)), disposals, sink);
             }
             if (next != flow.results.items.len) try flow.buildNew(&disposals.value_flow, &out.pool);
         }
-        if (flow.values.get(call.site)) |fact| {
+        if (call.protocol == null) if (flow.values.get(call.site)) |fact| {
             flow.nodes.items[fact.index()].waiting_for_call = false;
             if (refused) flow.seed(fact, .unresolved) else try flow.followCall(call.site, fact);
             try flow.enqueue(fact);
-        }
+        };
     }
     const reached = try collectReachedInstances(flow.scratch, &out.builder, null, null);
     const live = try flow.scratch.alloc(bool, flow.results.items.len);
@@ -3776,19 +3796,38 @@ const Discovery = struct {
         const equals = traitMemberNamed(self.ast, self.resolution, equality, "equals");
         const less = traitMemberNamed(self.ast, self.resolution, comparable, "less");
 
-        switch (tag) {
-            .eq, .ne => if (try self.implemented(equality, equals, &.{}, operand, id)) |found|
-                try self.internImplemented(found),
-            .lt, .gt => if (try self.implemented(comparable, less, &.{}, operand, id)) |found|
-                try self.internImplemented(found),
-            .le, .ge => {
-                if (try self.implemented(comparable, less, &.{}, operand, id)) |found|
-                    try self.internImplemented(found);
-                if (try self.implemented(equality, equals, &.{}, operand, id)) |equal|
-                    try self.internImplemented(equal);
-            },
-            else => unreachable,
+        if (tag != .eq and tag != .ne) {
+            if (try self.implemented(comparable, less, &.{}, operand, id)) |found|
+                try self.comparisonTarget(id, .less, comparable.?, operand, found);
         }
+        if (tag != .lt and tag != .gt) {
+            if (try self.implemented(equality, equals, &.{}, operand, id)) |found|
+                try self.comparisonTarget(id, .equals, equality.?, operand, found);
+        }
+    }
+
+    fn comparisonTarget(self: *Discovery, expression: ExprId, role: ProtocolRole, trait: DeclId, operand: TypeId, found: Implemented) !void {
+        if (!ArrayResultFlow.canCarryColumnar(self.pool, operand)) return self.internImplemented(found);
+        if (self.ast.declIsExtern(found.member) or self.ast.declIsExport(found.member)) {
+            const pair = self.ast.binary(expression);
+            const storage: types_mod.StorageType = .{ .ty = operand, .array = .ordinary };
+            try self.requireArrayStorage(pair.lhs, storage, .callable_abi);
+            try self.requireArrayStorage(pair.rhs, storage, .callable_abi);
+            return self.internImplemented(found);
+        }
+        const target = try self.table.intern(.{
+            .body = .{ .declaration = found.member },
+            .args = &.{},
+            .self_ty = found.held,
+            .impl_args = found.impl_args,
+        }, self.program, self.pool);
+        const facts = self.table.representation_facts.get(self.owner).?;
+        try facts.protocol_calls.put(self.gpa, .{ .expression = expression, .role = role }, .{
+            .callee = target.id,
+            .trait = trait,
+            .receiver = operand,
+            .answers = .bool_,
+        });
     }
 
     fn walkFor(self: *Discovery, id: ExprId, tag: node.Expr.Tag, head: ExprId) std.mem.Allocator.Error!void {

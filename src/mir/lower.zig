@@ -2044,6 +2044,7 @@ const Lowerer = struct {
         const right = try self.expr(pair.rhs);
         if (try self.typeAt(pair.rhs) == .never) return right;
         const by = try self.supplierOf(trait, operand);
+        const order = instantiate_mod.ProtocolRole.less.comparisonArguments(tag, left, right);
         const inclusive = tag == .le or tag == .ge;
         const equality: ?Supplier = if (inclusive) try self.supplierOf(self.library.equatable, operand) else null;
         switch (by) {
@@ -2052,10 +2053,7 @@ const Lowerer = struct {
                 if (equality) |equal_by| {
                     const equal_receiver = if (self.library.equatable) |declared| self.mono.instances.selectedReceiver(declared, &.{}, operand) else operand;
                     if (equal_by == .written or equal_receiver != receiver) {
-                        return if (tag == .le)
-                            self.orderOrEquality(by, equal_by, operand, left, right, left, right, ty, span)
-                        else
-                            self.orderOrEquality(by, equal_by, operand, right, left, left, right, ty, span);
+                        return self.orderOrEquality(id, by, equal_by, operand, order, left, right, ty, span);
                     }
                 }
                 const lhs = try self.observationArgument(left, operand, receiver, false, span);
@@ -2076,12 +2074,10 @@ const Lowerer = struct {
             // equality beside an ordering keeps the order the operands were
             // written in.
             .written => return switch (tag) {
-                .eq => self.operation(by, .equals, operand, left, right, span),
-                .ne => self.negated(try self.operation(by, .equals, operand, left, right, span), span),
-                .lt => self.operation(by, .less, operand, left, right, span),
-                .gt => self.operation(by, .less, operand, right, left, span),
-                .le => self.orderOrEquality(by, equality.?, operand, left, right, left, right, ty, span),
-                .ge => self.orderOrEquality(by, equality.?, operand, right, left, left, right, ty, span),
+                .eq => self.operation(id, by, .equals, operand, left, right, span),
+                .ne => self.negated(try self.operation(id, by, .equals, operand, left, right, span), span),
+                .lt, .gt => self.operation(id, by, .less, operand, order[0], order[1], span),
+                .le, .ge => self.orderOrEquality(id, by, equality.?, operand, order, left, right, ty, span),
                 else => unreachable,
             },
         }
@@ -2108,6 +2104,7 @@ const Lowerer = struct {
     /// the same lookup twice for every comparison written.
     fn operation(
         self: *Lowerer,
+        expression: ExprId,
         by: Supplier,
         op: Operation,
         operand: TypeId,
@@ -2124,6 +2121,18 @@ const Lowerer = struct {
         const right = try self.receiverArgument(b, operand, choice, span);
         switch (by) {
             .written => |row| {
+                if (self.instance_id != .none) {
+                    const role: instantiate_mod.ProtocolRole = switch (op) {
+                        .equals => .equals,
+                        .less => .less,
+                    };
+                    // Physical layouts are fixed across all placements of a
+                    // deferred expression, so the unplaced call is sufficient
+                    // when no execution-specific instance was needed.
+                    const selected = self.mono.instances.protocolAt(self.instance_id, expression, self.placement, role) orelse
+                        self.mono.instances.protocolAt(self.instance_id, expression, null, role);
+                    if (selected) |target| return self.directCall(.bool_, span, .at(target.index()), &.{ left, right });
+                }
                 const sig = switch (op) {
                     .equals => self.library.equals,
                     .less => self.library.less,
@@ -2221,19 +2230,20 @@ const Lowerer = struct {
     /// answers false.
     fn orderOrEquality(
         self: *Lowerer,
+        expression: ExprId,
         by: Supplier,
         equality: Supplier,
         operand: TypeId,
-        first: InstId,
-        second: InstId,
+        order: [2]InstId,
         a: InstId,
         b: InstId,
         ty: TypeId,
         span: Span,
     ) std.mem.Allocator.Error!InstId {
-        const ordered = try self.operation(by, .less, operand, first, second, span);
+        const ordered = try self.operation(expression, by, .less, operand, order[0], order[1], span);
 
         return self.branchToValue(ordered, ty, span, struct {
+            expression: ExprId,
             by: Supplier,
             operand: TypeId,
             a: InstId,
@@ -2246,9 +2256,10 @@ const Lowerer = struct {
             }
 
             fn whenFalse(arms: @This(), l: *Lowerer) std.mem.Allocator.Error!InstId {
-                return l.operation(arms.by, .equals, arms.operand, arms.a, arms.b, arms.span);
+                return l.operation(arms.expression, arms.by, .equals, arms.operand, arms.a, arms.b, arms.span);
             }
         }{
+            .expression = expression,
             .by = equality,
             .operand = operand,
             .a = a,
@@ -10693,4 +10704,63 @@ test "columnar explicit array observation retains its physical projection" {
     for (altered.items()) |report|
         if (std.mem.endsWith(u8, report.message, "changes physical layout through an observation")) return;
     return error.MissingObservationLayoutDiagnostic;
+}
+
+test "columnar comparison specializes both logical operands independently" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\trait Equatable { fn equals(self: Self, other: Self) -> Bool }
+        \\trait Comparable { fn less(self: Self, other: Self) -> Bool }
+        \\@(copyable)
+        \\struct Particle { active: Bool, kind: UInt8 }
+        \\impl Equatable for [Particle; 2] {
+        \\    fn equals(self: Self, other: Self) -> Bool {
+        \\        self[0].active && other[1].active
+        \\    }
+        \\}
+        \\impl Comparable for [Particle; 2] {
+        \\    fn less(self: Self, other: Self) -> Bool {
+        \\        !self[0].active && other[0].active
+        \\    }
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [.{ active = true, kind = 2 }, .{ active = true, kind = 4 }]
+        \\    let columns: @soa [Particle; 2] = [.{ active = true, kind = 2 }, .{ active = true, kind = 4 }]
+        \\    if ordinary == columns && columns == ordinary && ordinary >= columns && columns <= ordinary { 0 } else { 1 }
+        \\}
+    , .gated_soa_with_own_prelude);
+    defer module.deinit(gpa);
+
+    const entry = &module.functions[module.entry.index()];
+    const layouts = [_][2]types_mod.ArrayStorage{
+        .{ .ordinary, .columnar }, // ordinary == columns
+        .{ .columnar, .ordinary }, // columns == ordinary
+        .{ .columnar, .ordinary }, // less for ordinary >= columns
+        .{ .ordinary, .columnar }, // equality for ordinary >= columns
+        .{ .columnar, .ordinary }, // less for columns <= ordinary
+        .{ .columnar, .ordinary }, // equality for columns <= ordinary
+    };
+    var calls: usize = 0;
+    for (0..entry.insts.len) |i| {
+        const id = InstId.at(@intCast(i));
+        if (entry.tagOf(id) != .call) continue;
+        const call = entry.callOf(id);
+        const target = module.functionOf(call.func);
+        if (target.param_count != 2) continue;
+        try testing.expect(calls < layouts.len);
+        for (layouts[calls], call.args, 0..) |mode, arg, ordinal| {
+            try testing.expectEqual(mode, entry.storageOf(arg).array);
+            try testing.expectEqual(mode, target.slotStorageOf(.at(@intCast(ordinal))).array);
+        }
+        calls += 1;
+    }
+    try testing.expectEqual(layouts.len, calls);
+
+    var verified = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &verified));
+    try testing.expect(verified.hasErrors());
+    for (verified.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
 }
