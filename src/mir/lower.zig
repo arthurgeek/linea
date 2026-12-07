@@ -1237,7 +1237,9 @@ fn lowerFunction(
     // for the duration of the call. Copying it in would be copying a value
     // nothing can change, which is the copy ADR 0025 reserved the right not to
     // make. A `sink` still copies: the callee owns what it was given.
-    const key = mono.instances.instances[instance_id.index()].key;
+    const discovered = mono.instances.instances[instance_id.index()];
+    const key = discovered.key;
+    b.return_array = discovered.array_result;
     for (0..params.len) |i| {
         const slot_ty = mir_mod.parameterSlotType(mono.pool.erased(param_types[i]));
         const param = typing.callableParams(typing.get(source.signature).callable)[i];
@@ -1710,6 +1712,30 @@ const Lowerer = struct {
         return value;
     }
 
+    fn knownValueStorage(self: *const Lowerer, expression: ExprId) types_mod.ArrayStorage {
+        var at = self.ast.withoutGroups(expression);
+        while (self.ast.exprTag(at) == .copy_) at = self.ast.withoutGroups(self.ast.unaryOperand(at));
+        switch (self.ast.exprTag(at)) {
+            .call => if (self.instance_id != .none) {
+                if (self.mono.instances.callAt(self.instance_id, at, self.placement)) |target|
+                    return self.mono.instances.instances[target.index()].array_result;
+            },
+            .name_ref, .param_argument => {
+                const binding = self.res.targetOf(at);
+                if (binding == .none) return .ordinary;
+                switch (self.res.kindOf(binding)) {
+                    .parameter, .local => {
+                        const slot = self.local_of_binding[binding.index()];
+                        if (slot.index() < self.b.slot_arrays.items.len) return self.b.slot_arrays.items[slot.index()];
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+        return .ordinary;
+    }
+
     fn lowerLet(self: *Lowerer, s: StmtId) std.mem.Allocator.Error!void {
         const d = self.ast.stmtData(s);
 
@@ -1734,7 +1760,12 @@ const Lowerer = struct {
         // the binding it belongs to is not in scope until this statement ends.
         const storage: types_mod.StorageType = .{
             .ty = ty,
-            .array = if (self.typing.columnar_locals.contains(binding)) .columnar else .ordinary,
+            .array = if (self.typing.columnar_locals.contains(binding))
+                .columnar
+            else if (self.types().get(ty) == .array and self.typing.columnar_locals.count() != 0 and d.init != .none)
+                self.knownValueStorage(d.init)
+            else
+                .ordinary,
         };
         const local = try self.b.addStorageLocal(storage, .value);
         const targets = if (binding != .none and !self.ast.stmtIsMutable(s) and d.init != .none)
@@ -5851,7 +5882,11 @@ const Lowerer = struct {
         callee: FunctionId,
         args: []const InstId,
     ) std.mem.Allocator.Error!InstId {
-        if (ty != .never) return self.b.addCall(self.block, self.mono.callResultRole(ty), ty, span, callee, args);
+        if (ty != .never) {
+            const call = try self.b.addCall(self.block, self.mono.callResultRole(ty), ty, span, callee, args);
+            self.b.insts.items(.array_storage)[call.index()] = self.mono.instances.instances[callee.index()].array_result;
+            return call;
+        }
         _ = try self.b.setCallNoreturn(self.block, span, callee, args);
         return self.afterNoreturn(span);
     }
@@ -5883,9 +5918,8 @@ const Lowerer = struct {
         callee: SourceCallee,
         args: []const InstId,
     ) std.mem.Allocator.Error!InstId {
-        // Discovery records representation specialization against the same
-        // source call for named, generated and closure bodies. All retain
-        // their ordinary array ABI and use this one target selection.
+        // Named, generated and closure bodies use the same recorded target.
+        // Its physical result layout travels with the MIR call.
         const selected = if (self.instance_id == .none) null else self.mono.instances.callAt(self.instance_id, written, self.placement);
         const target = if (selected) |instance| FunctionId.at(instance.index()) else callee.resolve(self.mono);
         const call = try self.directCall(ty, span, target, args);
@@ -7351,7 +7385,17 @@ fn lowerSourceAsPrelude(gpa: std.mem.Allocator, text: []const u8) !Module {
     return lowerSourceAs(gpa, text, .own_prelude);
 }
 
-fn lowerSourceAs(gpa: std.mem.Allocator, text: []const u8, prelude: enum { no_prelude, own_prelude, gated_soa }) !Module {
+const TestPrelude = enum { no_prelude, own_prelude, gated_soa };
+const TestLowering = struct {
+    module: ?Module,
+    reports: []const @import("../diagnostics/diagnostic.zig").Diagnostic,
+};
+
+fn lowerSourceAs(gpa: std.mem.Allocator, text: []const u8, prelude: TestPrelude) !Module {
+    return (try lowerSourceWithReports(gpa, text, prelude)).module orelse error.SourceRejected;
+}
+
+fn lowerSourceWithReports(gpa: std.mem.Allocator, text: []const u8, prelude: TestPrelude) !TestLowering {
     const source: Source = .{ .path = "t.lin", .text = text };
     var sink = Sink.init(gpa);
     var interner: Interner = .empty;
@@ -7376,7 +7420,8 @@ fn lowerSourceAs(gpa: std.mem.Allocator, text: []const u8, prelude: enum { no_pr
     var disposals = try checkOwnershipTree(gpa, &resolved, &typing, &sink);
     defer disposals.deinit(gpa);
     if (sink.hasErrors()) for (sink.items()) |diagnostic| std.debug.print("{any}: {s}\n", .{ diagnostic.code, diagnostic.message });
-    return (try lowerTree(gpa, &resolved, &typing, &disposals, &sink, .program)) orelse error.SourceRejected;
+    const module = try lowerTree(gpa, &resolved, &typing, &disposals, &sink, .program);
+    return .{ .module = module, .reports = sink.items() };
 }
 
 test "a columnar local literal and its row field use the checked column layout" {
@@ -7586,6 +7631,134 @@ test "a columnar argument specializes ordinary row-first callees" {
     for (sink.items()) |report| {
         try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
     }
+}
+
+test "columnar result layout through equal-sized generic identity" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn identity[T](sink value: T) -> T { value }
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [
+        \\        .{ id = 1, kind = 2 }, .{ id = 3, kind = 4 },
+        \\    ]
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    let ordinary_result: [Particle; 2] = identity(ordinary)
+        \\    let columnar_result = identity(columnar)
+        \\    ordinary_result[0].kind + columnar_result[0].kind
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+    const entry = &module.functions[module.entry.index()];
+    var calls: [2]InstId = undefined;
+    var count: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, index| {
+        if (tag != .call) continue;
+        try testing.expect(count < calls.len);
+        calls[count] = .at(@intCast(index));
+        count += 1;
+    }
+    try testing.expectEqual(calls.len, count);
+    const left_id = entry.callOf(calls[0]).func;
+    const right_id = entry.callOf(calls[1]).func;
+    try testing.expect(left_id != right_id);
+    const left = module.functionOf(left_id);
+    const right = module.functionOf(right_id);
+    try testing.expectEqual(left.return_type, right.return_type);
+    try testing.expectEqual(module.layoutOfStorage(left.returnStorage()).size, module.layoutOfStorage(right.returnStorage()).size);
+    try testing.expectEqual(types_mod.ArrayStorage.ordinary, left.slotStorageOf(.at(0)).array);
+    try testing.expectEqual(types_mod.ArrayStorage.columnar, right.slotStorageOf(.at(0)).array);
+    try testing.expectEqual(types_mod.ArrayStorage.ordinary, entry.storageOf(calls[0]).array);
+    try testing.expectEqual(types_mod.ArrayStorage.columnar, entry.storageOf(calls[1]).array);
+    try testing.expectEqual(types_mod.ArrayStorage.ordinary, left.returnStorage().array);
+    try testing.expectEqual(types_mod.ArrayStorage.columnar, right.returnStorage().array);
+
+    var sink = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    try testing.expectEqual(@as(usize, 2), sink.items().len);
+    for (sink.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+}
+
+test "columnar result layout follows reachable returns across an ordinary call chain" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var module = try lowerSourceAs(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn choose(flag: Bool, sink particles: [Particle; 2]) -> [Particle; 2] {
+        \\    if flag { return particles }
+        \\    let snapshot = particles
+        \\    snapshot
+        \\}
+        \\fn relay(flag: Bool, sink particles: [Particle; 2]) -> [Particle; 2] {
+        \\    choose(flag, particles)
+        \\}
+        \\fn fresh(particles: [Particle; 2]) -> [Particle; 2] {
+        \\    [.{ id = particles[1].id, kind = 1 }, .{ id = 2, kind = 3 }]
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    let retained: [Particle; 2] = relay(false, copy(columnar))
+        \\    let made = fresh(columnar)
+        \\    retained[0].kind + made[1].kind
+        \\}
+    , .gated_soa);
+    defer module.deinit(gpa);
+
+    const entry = &module.functions[module.entry.index()];
+    var results: [2]types_mod.ArrayStorage = undefined;
+    var used: usize = 0;
+    for (entry.insts.items(.tag), 0..) |tag, ordinal| {
+        if (tag != .call) continue;
+        const call: InstId = .at(@intCast(ordinal));
+        try testing.expect(used < results.len);
+        results[used] = entry.storageOf(call).array;
+        used += 1;
+    }
+    try testing.expectEqual(results.len, used);
+    try testing.expectEqual([2]types_mod.ArrayStorage{ .columnar, .ordinary }, results);
+    var sink = Sink.init(gpa);
+    try testing.expect(!try @import("verify.zig").verify(gpa, &module, &sink));
+    for (sink.items()) |report|
+        try testing.expectStringEndsWith(report.message, "columnar storage has no verified lowering");
+    try testing.expectEqual(@as(usize, 4), sink.items().len);
+}
+
+test "columnar result layout refuses two reachable incompatible returns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const lowered = try lowerSourceWithReports(gpa,
+        \\@(copyable)
+        \\struct Particle { id: UInt8, kind: UInt8 }
+        \\fn choose(flag: Bool, sink left: [Particle; 2], sink right: [Particle; 2]) -> [Particle; 2] {
+        \\    if flag { return left }
+        \\    right
+        \\}
+        \\fn main() -> UInt8 {
+        \\    let ordinary: [Particle; 2] = [
+        \\        .{ id = 1, kind = 2 }, .{ id = 3, kind = 4 },
+        \\    ]
+        \\    let columnar: @soa [Particle; 2] = [
+        \\        .{ id = 5, kind = 6 }, .{ id = 7, kind = 8 },
+        \\    ]
+        \\    let ambiguous = choose(false, ordinary, columnar)
+        \\    ambiguous[0].kind
+        \\}
+    , .gated_soa);
+    try testing.expect(lowered.module == null);
+    try testing.expectEqual(@as(usize, 1), lowered.reports.len);
+    try testing.expectEqual(Code.t_soa_layout, lowered.reports[0].code.?);
+    try testing.expectEqualStrings("cannot establish one physical layout for this array result", lowered.reports[0].message);
 }
 
 test "a tuple literal writes each component through its field address" {

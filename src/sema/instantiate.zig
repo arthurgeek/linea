@@ -1071,6 +1071,7 @@ fn keyedBody(externs: *const ExternSymbols, body: BodyOrigin) BodyOrigin {
 pub const Instance = struct {
     key: InstanceKey,
     name: []const u8,
+    array_result: types_mod.ArrayStorage = .ordinary,
 };
 
 /// A position in the instance set, in first-discovery order.
@@ -1748,6 +1749,8 @@ fn instantiateWithReceipts(
     }
 
     try settleRepresentationRequests(gpa, program, resolution, typing, disposals, sink, &out, receipt_allocator);
+    if (typing.columnar_locals.count() != 0)
+        try settleArrayResults(gpa, program, resolution, typing, &disposals.value_flow, sink, &out);
 
     // Type sizes require the complete pool. Missing implementations were
     // reported at their call sites during instance discovery.
@@ -1756,6 +1759,264 @@ fn instantiateWithReceipts(
     out.builder.request_owner_names = null;
     try out.pool.seal();
     return out;
+}
+
+fn bindingArrayStorage(typing: *const Typing, resolution: *const Resolution, key: InstanceKey, binding: BindingId) ?types_mod.ArrayStorage {
+    if (binding == .none) return null;
+    if (typing.columnar_locals.contains(binding)) return .columnar;
+    switch (resolution.kindOf(binding)) {
+        .constant => return .ordinary,
+        .parameter => {
+            const owns = switch (resolution.parameterOwner(binding)) {
+                .declaration => |decl| key.body == .declaration and key.body.declaration == decl,
+                .closure => |closure| key.body == .closure and key.body.closure == closure,
+            };
+            if (owns) return key.parameterStorage(resolution.paramIndexOf(binding));
+        },
+        else => {},
+    }
+    return null;
+}
+
+/// Physical result layout is a union of reachable layout origins.
+/// Edges connect checked values and already selected calls. Three bits
+/// can enter any node, so propagation does not rewalk source or call bodies.
+const ArrayResultFlow = struct {
+    const Fact = enum(u32) {
+        _,
+
+        fn index(self: Fact) usize {
+            return @intFromEnum(self);
+        }
+    };
+    const Mode = enum(u3) { ordinary = 1, columnar = 2, unresolved = 4 };
+    const Value = struct { instance: InstanceId, expr: ExprId };
+    const Binding = struct { instance: InstanceId, binding: BindingId };
+    const Node = struct {
+        modes: u3 = 0,
+        users: std.ArrayList(Fact) = .empty,
+    };
+
+    scratch: std.mem.Allocator,
+    ast: *const Ast,
+    typing: *const Typing,
+    resolution: *const Resolution,
+    table: *TableBuilder,
+    nodes: std.ArrayList(Node) = .empty,
+    values: std.AutoHashMapUnmanaged(Value, Fact) = .empty,
+    initializers: std.AutoHashMapUnmanaged(Binding, Fact) = .empty,
+    pending: std.ArrayList(Value) = .empty,
+    results: []?Fact,
+
+    fn add(self: *ArrayResultFlow) !Fact {
+        const id: Fact = @enumFromInt(std.math.cast(u32, self.nodes.items.len) orelse return error.OutOfMemory);
+        try self.nodes.append(self.scratch, .{});
+        return id;
+    }
+
+    fn value(self: *ArrayResultFlow, instance: InstanceId, expr: ExprId) !Fact {
+        const key: Value = .{ .instance = instance, .expr = self.ast.withoutGroups(expr) };
+        const entry = try self.values.getOrPut(self.scratch, key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = try self.add();
+            try self.pending.append(self.scratch, key);
+        }
+        return entry.value_ptr.*;
+    }
+
+    fn connect(self: *ArrayResultFlow, from: Fact, to: Fact) !void {
+        if (from == to) return;
+        try self.nodes.items[from.index()].users.append(self.scratch, to);
+    }
+
+    fn seed(self: *ArrayResultFlow, fact: Fact, mode: Mode) void {
+        self.nodes.items[fact.index()].modes |= @intFromEnum(mode);
+    }
+
+    fn connectValue(self: *ArrayResultFlow, instance: InstanceId, source: ExprId, target: Fact) !void {
+        if (source == .none) return;
+        try self.connect(try self.value(instance, source), target);
+    }
+
+    fn modeOfBinding(self: *const ArrayResultFlow, instance: InstanceId, binding: BindingId) ?Mode {
+        const key = self.table.instances.items[instance.index()].key;
+        return switch (bindingArrayStorage(self.typing, self.resolution, key, binding) orelse return null) {
+            .ordinary => .ordinary,
+            .columnar => .columnar,
+        };
+    }
+
+    fn recordBody(self: *ArrayResultFlow, flow: *const @import("../ownership/cfg.zig").ValueFlow, body: @import("../ownership/cfg.zig").ValueFlow.Body, instance: InstanceId, result: Fact) !void {
+        const operations = flow.operations.slice();
+        for (body.blocks.start..body.blocks.end) |ordinal| {
+            if (flow.dominators[ordinal] == .none) continue;
+            const block = flow.blocks[ordinal];
+            for (flow.values[block.values.start..block.values.end]) |event| {
+                if (event.source == .none) continue;
+                const ty = self.typing.exprType(event.expression);
+                switch (self.typing.get(ty)) {
+                    .array, .parameter => {},
+                    else => continue,
+                }
+                try self.connectValue(instance, event.source, try self.value(instance, event.expression));
+            }
+            for (block.operations.start..block.operations.end) |index| {
+                const source = operations.items(.source)[index];
+                if (source == .none) continue;
+                switch (operations.items(.tag)[index]) {
+                    .returned => {
+                        if (operations.items(.projection)[index] == .whole) {
+                            try self.connectValue(instance, source, result);
+                        } else {
+                            self.seed(result, .unresolved);
+                        }
+                    },
+                    .init => {
+                        if (operations.items(.replaces)[index] or operations.items(.projection)[index] != .whole) continue;
+                        const binding = operations.items(.place)[index].root;
+                        if (binding == .none or self.modeOfBinding(instance, binding) != null) continue;
+                        switch (self.typing.get(self.typing.bindingType(binding))) {
+                            .array, .parameter => {},
+                            else => continue,
+                        }
+                        const input = try self.value(instance, source);
+                        try self.initializers.put(self.scratch, .{ .instance = instance, .binding = binding }, input);
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    fn finishSources(self: *ArrayResultFlow) !void {
+        var at: usize = 0;
+        while (at < self.pending.items.len) : (at += 1) {
+            const item = self.pending.items[at];
+            const fact = self.values.get(item).?;
+            switch (self.ast.exprTag(item.expr)) {
+                .name_ref, .param_argument => {
+                    const binding = self.resolution.targetOf(item.expr);
+                    if (self.modeOfBinding(item.instance, binding)) |mode| {
+                        self.seed(fact, mode);
+                    } else if (self.initializers.get(.{ .instance = item.instance, .binding = binding })) |source| {
+                        try self.connect(source, fact);
+                    } else {
+                        self.seed(fact, .unresolved);
+                    }
+                },
+                .array_literal => self.seed(fact, .ordinary),
+                .copy_, .marked => try self.connectValue(item.instance, self.ast.unaryOperand(item.expr), fact),
+                .block, .conditional, .match_, .match_read, .loop_ => {}, // Edges come from ownership's value events.
+                .call => {
+                    const targets = self.table.representation_facts.get(item.instance).?;
+                    if (targets.calls.get(item.expr)) |callee| {
+                        if (self.results[callee.index()]) |result| {
+                            try self.connect(result, fact);
+                        } else {
+                            const target = self.table.instances.items[callee.index()].key.body;
+                            const external = target == .declaration and self.ast.declIsExtern(target.declaration);
+                            self.seed(fact, if (external) .ordinary else .unresolved);
+                        }
+                    } else {
+                        self.seed(fact, .unresolved);
+                    }
+                },
+                else => self.seed(fact, .unresolved),
+            }
+        }
+    }
+
+    fn propagate(self: *ArrayResultFlow) !void {
+        var work: std.ArrayList(Fact) = .empty;
+        for (self.nodes.items, 0..) |entry, ordinal| {
+            if (entry.modes != 0) try work.append(self.scratch, @enumFromInt(ordinal));
+        }
+        try self.drain(&work);
+        // A returning path with no established origin cannot silently take
+        // the mode of another path. Unseeded cycles are unresolved too.
+        for (self.nodes.items, 0..) |*entry, ordinal| {
+            if (entry.modes != 0) continue;
+            entry.modes = @intFromEnum(Mode.unresolved);
+            try work.append(self.scratch, @enumFromInt(ordinal));
+        }
+        try self.drain(&work);
+    }
+
+    fn drain(self: *ArrayResultFlow, work: *std.ArrayList(Fact)) !void {
+        while (work.pop()) |id| {
+            const entry = self.nodes.items[id.index()];
+            for (entry.users.items) |user| {
+                const modes = &self.nodes.items[user.index()].modes;
+                const combined = modes.* | entry.modes;
+                if (combined == modes.*) continue;
+                modes.* = combined;
+                try work.append(self.scratch, user);
+            }
+        }
+    }
+};
+
+fn settleArrayResults(
+    gpa: std.mem.Allocator,
+    program: *const ExpandedProgram,
+    resolution: *const Resolution,
+    typing: *const Typing,
+    execution: *const @import("../ownership/cfg.zig").ValueFlow,
+    sink: *Sink,
+    out: *Instantiation,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var flow: ArrayResultFlow = .{
+        .scratch = scratch,
+        .ast = &program.ast,
+        .resolution = resolution,
+        .typing = typing,
+        .table = &out.builder,
+        .results = try scratch.alloc(?ArrayResultFlow.Fact, out.builder.instances.items.len),
+    };
+    @memset(flow.results, null);
+    for (out.builder.instances.items, flow.results, 0..) |instance, *result, ordinal| {
+        const source = sourceBody(&program.ast, resolution, typing, instance.key) orelse continue;
+        if (source.body == .none) continue;
+        const parameters = typecheck.bodyParametersOf(&program.ast, resolution, typing, source.decl);
+        const scope = try parameters.instantiation(gpa, instance.key.body, source.decl, instance.key.args, instance.key.self_ty, instance.key.impl_args);
+        defer gpa.free(scope.args);
+        const ty = try scope.through(&out.pool, source.returns);
+        const row = switch (out.pool.get(ty)) {
+            .array => |array| array.element,
+            else => continue,
+        };
+        if (out.pool.get(row) != .struct_) continue;
+        result.* = try flow.add();
+        const body_key: @import("../ownership/cfg.zig").ValueFlow.BodyKey = switch (instance.key.body) {
+            .declaration => |decl| .{ .declaration = decl },
+            .closure => |closure| .{ .closure = typing.closureOf(closure).expr },
+            else => unreachable,
+        };
+        if (execution.bodyFor(body_key)) |body|
+            try flow.recordBody(execution, body, .at(@intCast(ordinal)), result.*.?);
+    }
+    try flow.finishSources();
+    try flow.propagate();
+    for (out.builder.instances.items, flow.results) |*instance, maybe_result| {
+        const result = maybe_result orelse continue;
+        switch (flow.nodes.items[result.index()].modes) {
+            @intFromEnum(ArrayResultFlow.Mode.ordinary) => instance.array_result = .ordinary,
+            @intFromEnum(ArrayResultFlow.Mode.columnar) => instance.array_result = .columnar,
+            else => {
+                const source = sourceBody(&program.ast, resolution, typing, instance.key).?;
+                try sink.addError(
+                    .t_soa_layout,
+                    program.ast.fileOfExpr(source.body),
+                    program.ast.exprSpan(source.body),
+                    "cannot establish one physical layout for this array result",
+                    "all returning paths must produce compatible layouts",
+                );
+            },
+        }
+    }
 }
 
 /// Whether `d` is a member of something generic: an implementation with
@@ -2205,17 +2466,8 @@ const Discovery = struct {
         while (self.ast.exprTag(at) == .marked or self.ast.exprTag(at) == .copy_)
             at = self.ast.withoutGroups(self.ast.unaryOperand(at));
         if (self.ast.exprTag(at) != .name_ref and self.ast.exprTag(at) != .param_argument) return false;
-        const binding = self.resolution.targetOf(at);
-        if (binding == .none) return false;
-        if (self.typing.columnar_locals.contains(binding)) return true;
-        if (self.resolution.kindOf(binding) != .parameter) return false;
-
         const key = self.table.instances.items[self.owner.index()].key;
-        const owns = switch (self.resolution.parameterOwner(binding)) {
-            .declaration => |decl| key.body == .declaration and key.body.declaration == decl,
-            .closure => |closure| key.body == .closure and key.body.closure == closure,
-        };
-        return owns and key.parameterStorage(self.resolution.paramIndexOf(binding)) == .columnar;
+        return bindingArrayStorage(self.typing, self.resolution, key, self.resolution.targetOf(at)) == .columnar;
     }
 
     fn internCalled(self: *Discovery, expression: ExprId, key: InstanceKey) !void {
